@@ -14,7 +14,7 @@ use crate::weights::PackBuf;
 /// Whether a kernel may be launched on the second stream: it has room there for what it adds up in memory, and none of its blocks waits for others that may not have a processor yet, as those of `Way::Step` do.
 pub(super) fn stands_aside(way: Way) -> bool {
     match way {
-        Way::First | Way::Tile | Way::Few | Way::Sixteens | Way::Library => true,
+        Way::First | Way::Whole | Way::Tile | Way::Few | Way::Sixteens | Way::Library => true,
         Way::Step | Way::Many | Way::Decoded => false,
     }
 }
@@ -131,7 +131,7 @@ mod tests {
     /// The step product whose blocks wait for one another, and the ways that need the engine's own room, stay on its own stream.
     #[test]
     fn no_kernel_whose_blocks_wait_for_all_of_them_stands_aside() {
-        let ways = [Way::First, Way::Tile, Way::Few, Way::Sixteens, Way::Library, Way::Step, Way::Many, Way::Decoded];
-        assert_eq!(ways.map(stands_aside), [true, true, true, true, true, false, false, false]);
+        let ways = [Way::First, Way::Whole, Way::Tile, Way::Few, Way::Sixteens, Way::Library, Way::Step, Way::Many, Way::Decoded];
+        assert_eq!(ways.map(stands_aside), [true, true, true, true, true, true, false, false, false]);
     }
 }

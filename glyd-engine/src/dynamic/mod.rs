@@ -1498,6 +1498,13 @@ impl Part {
             + self.small_sc.iter().flatten().map(|b| b.bytes).sum::<usize>()
             + self.moe.iter().map(|b| b.bytes()).sum::<usize>()
             + self.ram.as_ref().map_or(0, |r| r.bytes().0)
+            + self.of_layers().filter_map(|p| p.unpacked.get()).map(|b| b.bytes).sum::<usize>()
+    }
+
+    /// The packed matrices of the layers: the model's own but for its embedding and its LM head, and the two of each shared expert, which its block holds. Not the routed experts'.
+    fn of_layers(&self) -> impl Iterator<Item = &PackBuf> {
+        let own = self.mats.iter().enumerate().filter(|(k, _)| *k != self.d.embed && *k != self.d.lm).filter_map(|(_, w)| w.packed_opt());
+        own.chain(self.moe.iter().filter_map(|b| b.shared()).flat_map(|sx| [&sx.up, &sx.down]))
     }
 
     /// The part's weights as loaded by the family's own loader, with its activations and outputs.
@@ -4476,6 +4483,31 @@ impl Dyn {
         self.first_takes(p, m) && self.skinny.first_rows_take(&p.pack, p.whole_rows())
     }
 
+    /// Whether the products of `m` rows by `p`, up to 16, whatever the rows are, are those of whole rows (src/skinny/whole.rs): of a smaller matrix than that tile has. Exact replies keep theirs.
+    fn whole_takes(&self, p: &PackBuf, m: usize) -> bool {
+        m <= crate::skinny::FIRST_ROWS && !self.even_sums() && self.skinny.whole_takes(&p.pack, p.whole_rows())
+    }
+
+    /// The copies in bf16 of the model's smaller matrices that those products then read (`PackBuf::unpacked`), `most` bytes of them at the most (`LoadPlan::copies`): a layer's and its shared expert's, in the order they
+    /// are loaded, and no matrix whose bytes come from the computer's memory for each pass. Their bytes, 0 where nothing here reads a copy.
+    pub fn unpack_small(&self, most: u64) -> Result<u64> {
+        use crate::skinny::whole;
+        if whole::here().is_none_or(|w| w.reads != whole::Reads::Copy) || self.big.ram.is_some() {
+            return Ok(0);
+        }
+        let mut made = 0;
+        for p in self.big.of_layers() {
+            let bytes = whole::copy_bytes(p.pack.rows as usize, p.pack.cols as usize);
+            let small = whole::shape(p.whole_rows(), p.pack.cols as usize);
+            if small && self.whole_takes(p, 1) && p.unpacked.get().is_none() && made + bytes <= most {
+                let copy = self.skinny.unpacked(self.dev.stream, &p.pack)?;
+                made += p.unpacked.set(copy).map_or(0, |()| bytes);
+            }
+        }
+        self.dev.sync()?;
+        Ok(made)
+    }
+
     /// Whether a pass of `m` rows, over 16, has the kernels of a step's rows: one whose rows all decode; and on a whole Hopper GPU (`dense_hopper::Steps`) any pass of so many rows, a short prompt's or the
     /// end of a long one too.
     fn as_a_step(&self, m: usize) -> bool {
@@ -4819,6 +4851,7 @@ impl Dyn {
         choice::way(m, dec, |ask| {
             Ok(match ask {
                 Ask::First => self.first_rows_take(p, m),
+                Ask::Whole => self.whole_takes(p, m),
                 Ask::Tile => self.tile_takes(p, m) || self.guess_tile_takes(p, m, false),
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
@@ -4840,6 +4873,7 @@ impl Dyn {
         }
         match (way, &self.many) {
             (Way::First, _) => return self.skinny.first(s, &p.pack, x, (y, false), m),
+            (Way::Whole, _) => return self.skinny.whole(s, &p.pack, p.unpacked.get().map(|b| b.ptr), x, (y, false), m),
             (Way::Tile, _) => {
                 #[cfg(feature = "dev")]
                 crate::skinny::count_guesses(self.guess_tile_takes(p, m, false));
@@ -7614,7 +7648,9 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
         let run = |m: &PackBuf| -> Result<()> {
             // SAFETY: live buffers of the sizes the product reads and writes.
             unsafe {
-                if skinny.first_rows_take(&m.pack, m.pack.rows as usize) {
+                if skinny.whole_takes(&m.pack, m.pack.rows as usize) {
+                    skinny.whole(dev.stream, &m.pack, None, x.ptr, (y.ptr, false), 1)
+                } else if skinny.first_rows_take(&m.pack, m.pack.rows as usize) {
                     skinny.first(dev.stream, &m.pack, x.ptr, (y.ptr, false), 1)
                 } else if skinny.chosen(&m.pack, m.pack.rows as usize, d.few_rows_as_before && !skinny.hopper()) {
                     skinny.gemv(dev.stream, &m.pack, x.ptr, y.ptr, 1)

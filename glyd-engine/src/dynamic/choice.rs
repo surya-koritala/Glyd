@@ -11,6 +11,8 @@ use crate::ffi::Result;
 pub(super) enum Way {
     /// The tile of 1 to 16 rows on Hopper (`SkinnyKern::first`).
     First,
+    /// The products of so many rows by the smaller matrices there, a block a few whole outputs (`SkinnyKern::whole`).
+    Whole,
     /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`); on Hopper, of any so many: those that only make guesses, by a draft model's own matrices, and the model's where it is asked for (`dense_hopper::Steps`).
     Tile,
     /// Hopper's of 17 to 64 rows (`DenseHopper::run_step`), where it is asked for.
@@ -31,6 +33,7 @@ pub(super) enum Way {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ask {
     First,
+    Whole,
     Tile,
     Step,
     /// Whether the few-row products take so many rows.
@@ -48,7 +51,7 @@ pub(super) enum Ask {
 /// Over 16 rows, where every one decodes and no tile takes the matrix: the few-row product where the matrix has it, and where a row's bits are not to turn on how many such rows there are every other
 /// matrix's product in launches of 16; where they may, the few-row product where it is the faster one. A prompt's rows over 16 take the product of many rows or the library's, alone or beside rows that decode.
 pub(super) fn way(m: usize, dec: usize, takes: impl Fn(Ask) -> Result<bool>) -> Result<Way> {
-    for (ask, way) in [(Ask::First, Way::First), (Ask::Tile, Way::Tile), (Ask::Step, Way::Step)] {
+    for (ask, way) in [(Ask::Whole, Way::Whole), (Ask::First, Way::First), (Ask::Tile, Way::Tile), (Ask::Step, Way::Step)] {
         if takes(ask)? {
             return Ok(way);
         }
@@ -172,6 +175,7 @@ mod tests {
             Ok(match ask {
                 // (Hopper's own are the block layouts': the lossless one has them where a development build asks for them, `dense_hopper::lossless_asked`)
                 Ask::First => m <= skinny::FIRST_ROWS && shaped && skinny::first_rows(rows, cols) && blocks,
+                Ask::Whole => m <= skinny::FIRST_ROWS && first && skinny::whole::shape(rows, cols) && blocks,
                 Ask::Tile => {
                     // (`SkinnyKern::guesses_take`)
                     let guesses =
@@ -221,8 +225,8 @@ mod tests {
                     assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
                 }
             }
-            // (1 to 16 rows by a small matrix are the library's, whatever 17 to 64 are to have)
-            let small = |few| [Library, Library, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
+            // (1 to 16 rows by a small matrix have a block for a few outputs, whatever 17 to 64 are to have)
+            let small = |few| [Whole, Whole, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
             for (steps, of_replies, of_a_prompt) in [
                 (Steps::Library, Library, Library),
                 (Steps::Own, Sixteens, Library),
@@ -271,8 +275,8 @@ mod tests {
         }
     }
 
-    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): a step's rows by the products of a step, a prompt's by its product of many rows from the work that
-    /// is worth a launch, and one too small for them by the library's as before.
+    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): up to 16 rows by the products of whole rows, more of a step by those of a step, a prompt's by its product
+    /// of many rows from the work that is worth a launch, and one too small for them by the library's as before.
     #[test]
     fn a_shared_experts_matrices_have_their_kernels_on_hopper() {
         use Way::*;
@@ -280,12 +284,12 @@ mod tests {
         let row = |shape, pass| M.map(|m| of(H100, Some(INT6_TAG), shape, m, pass));
         let own = Pass { steps: Steps::Own, ..EXPERTS };
         for shape in [(3712, 2688), (2688, 3712)] {
-            assert_eq!(row(shape, own), [Library, Library, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
-            assert_eq!(row(shape, EXPERTS), [Library, Library, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
-            assert_eq!(row(shape, PROMPT), [Library, Library, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, own), [Whole, Whole, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, EXPERTS), [Whole, Whole, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, PROMPT), [Whole, Whole, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
         }
-        assert_eq!(row((2048, 512), own), [Library, Library, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
-        assert_eq!(row((1024, 2048), own), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+        assert_eq!(row((2048, 512), own), [Whole, Whole, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
+        assert_eq!(row((1024, 2048), own), [Whole, Whole, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
     }
 
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.
@@ -305,7 +309,7 @@ mod tests {
                             Pass { steps: Steps::First, ..STEP },
                         ] {
                             let w = of(gpu, layout, shape, m, pass);
-                            assert!(!matches!(w, Way::First | Way::Step | Way::Many), "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}: {w:?}");
+                            assert!(!matches!(w, Way::First | Way::Whole | Way::Step | Way::Many), "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}: {w:?}");
                         }
                     }
                 }

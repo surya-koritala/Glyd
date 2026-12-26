@@ -177,6 +177,10 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     if kernel.starts_with("fewpair") {
         return Some(cols / 4);
     }
+    // (kernels/whole_rows.cu: a block's warps share the columns, 32 at a time, and begin their sums anew every 16 such shares; the fewest warps of a block are four)
+    if kernel.starts_with("wholerows") {
+        return Some(32 * (cols / 32).div_ceil(4).min(16));
+    }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
         // (`rowtile4al4`: the same tile, its sums begun anew every 16 stages)
         let anew = kernel["rowtile".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('a');
@@ -767,6 +771,8 @@ mod tests {
             (in_a_row("rowtile4l4h", 132, full), in_a_row("rowtile4al4h", 132, full), in_a_row("fold_gemm_int4h_4", 132, full)),
             (Some(1760), Some(512), Some(880))
         );
+        // (blocks of whole outputs: a quarter of 512 columns to each of four warps, and never more than 512 before their sums are begun anew)
+        assert_eq!((in_a_row("wholerows16l6", 128, (2048, 4096, 4)), in_a_row("wholerows8c", 256, (2048, 512, 16))), (Some(512), Some(128)));
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));

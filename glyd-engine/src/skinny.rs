@@ -4,7 +4,7 @@
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--whole-rows] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
 //! card's L2: a card of 96 MB of it gives rates that are too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
@@ -13,6 +13,8 @@ use crate::ffi::{err, Pack, Result, Stream, Words};
 #[cfg(feature = "dev")]
 use crate::gpu_ops::GpuOps;
 use crate::launch;
+
+pub(crate) mod whole;
 
 /// The layouts' numbers (tiers[0] >> 24; glyd-gpu's INT6_TAG, INT5_TAG and INT4_TAG).
 const INT6: u32 = 4;
@@ -68,8 +70,8 @@ pub(crate) const LARGE: usize = 1536;
 const SMALL_FROM: usize = 256;
 /// The rows, and the weights, from which a matrix has that tile for its products of 1 to 16 rows (`first_rows`). `skinnybench` at 1, 4, 8 and 16 rows on 37 shapes (four to six bits and exact four, an H100 NVL): the nine of up to
 /// 4,096 by 2,048 weights had the library's product as the faster one at 1 and 4 rows, the 28 from 2,688 by 4,096 on the tile at every number of rows, in every layout. On an H100 PCIe
-/// the same but for 2,048 by 4,096 and 4,096 by 2,048, which were faster by the tile there. None of the 28 has fewer than 2,048 rows, and a matrix between what was measured keeps the library's. At 17 rows and more the tile is the faster
-/// one for all 37 on both.
+/// the same but for 2,048 by 4,096 and 4,096 by 2,048, which were faster by the tile there. None of the 28 has fewer than 2,048 rows, and a matrix between what was measured is taken as a smaller one: its products are those of whole
+/// rows (`whole`), which were written for these. At 17 rows and more the tile is the faster one for all 37 on both.
 const FIRST_LARGE: usize = 2048;
 const FIRST_WEIGHTS: usize = 2688 * 4096;
 /// The stages of 64 columns that a block has of such a matrix at least. With a stage or two each, over a hundred blocks would write a tile's parts and one of them read them all back, which takes longer than the product.
@@ -116,7 +118,7 @@ impl Tiles {
     }
 }
 
-/// When a product by the tile of 1 to 16 rows begins (`SkinnyKern::first`; kernels/tile.cu, `early`).
+/// When a product of 1 to 16 rows on Hopper begins (`SkinnyKern::first`, `SkinnyKern::whole`; kernels/tile.cu and kernels/whole_rows.cu, `early`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Begins {
     /// When everything queued before it has ended.
@@ -182,7 +184,11 @@ pub struct SkinnyKern {
     few: Option<Few>,
     /// Whether it makes a head's rows too (`heads_take`). GLYD_ENGINE_HEAD_FEW=0 (a development build's): the library's product does, as before it.
     heads_few: bool,
-    /// When these three begin. GLYD_ENGINE_EARLY=0 (a development build's): after everything before them, as other products do.
+    /// The products of 1 to 16 rows by the smaller matrices there (`whole`), which that tile does not take; None too where a development build's GLYD_ENGINE_WHOLE_ROWS=0 asks for the library's.
+    whole: Option<whole::WholeRows>,
+    /// Whether they are asked for by every matrix that they can take, in that tile's place (a development build's GLYD_ENGINE_WHOLE_ROWS=all).
+    whole_all: bool,
+    /// When these begin. GLYD_ENGINE_EARLY=0 (a development build's): after everything before them, as other products do.
     begins: Begins,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
@@ -539,6 +545,8 @@ impl SkinnyKern {
                 None
             },
             heads_few: crate::tune!("GLYD_ENGINE_HEAD_FEW").as_deref() != Some("0"),
+            whole: if first && whole::here().is_some() { Some(whole::WholeRows::load(dev)?) } else { None },
+            whole_all: whole::here().is_some_and(|w| w.all),
             begins: if crate::tune!("GLYD_ENGINE_EARLY").as_deref() == Some("0") { Begins::After } else { Begins::Early },
             first_lossless: if first && few_lossless() {
                 Some((dev.by_args::<crate::kt::rowtile1wl12>()?, tiles!(dev, rowtile2l12, rowtile3l12, rowtile4l12)))
@@ -1154,8 +1162,8 @@ mod tests {
                 places += 1;
             }
         }
-        // (kernels/engine.cu `waits_first`, and the two tiles of 1 to 16 rows, which bring their weights before they wait)
-        assert_eq!(places, 3, "the places where a kernel lets the next begin");
+        // (kernels/engine.cu `waits_first`, and the two tiles of 1 to 16 rows and the products of whole rows, which bring their weights before they wait)
+        assert_eq!(places, 4, "the places where a kernel lets the next begin");
         assert!(crate::kt::WAITS.windows(2).all(|w| w[0] < w[1]));
         assert!(
             ["row_steps", "attn_step_merge", "mix_upl4", "moe_select8"].iter().all(|k| crate::kt::WAITS.binary_search(k).is_ok()),
@@ -1261,6 +1269,8 @@ mod bench {
         ("few 2048 6k", 2048, 6144),
         ("few 2048 4k", 2048, 4096),
         ("few 2048 o", 2048, 2048),
+        ("few 2048 512", 2048, 512),
+        ("many 2048 qkvz", 12288, 2048),
         ("many 3840 qkv", 8192, 3840),
         ("many 3840 up", 30720, 3840),
         ("many 2688 in", 10304, 2688),
@@ -1586,12 +1596,202 @@ mod bench {
         Ok(())
     }
 
+    /// `--whole-rows [--m 1,2,4,8,16] [--shapes A,B] [--bits 4,13,5,6] [--cuts] [--plant]`: the products of 1 to 16 rows by blocks of whole outputs (`SkinnyKern::whole`) at every matrix their kernels take, the weights read
+    /// from the codes and from the copy, against the library's and the tile's: the borders between them are set by it. First their bits: the same by both at every number of rows, for a row in another place too, and with every
+    /// number of outputs a block; nothing written past the rows there are; a rounded sum the float's; and no further from the exact product than the library's. Then the times, each launch by another copy of the matrix so
+    /// that it is read from memory. `--cuts`: the fastest of all cuts beside `whole::cut`'s. `--plant`: one weight of the copy is another, which the comparison has to find.
+    fn wholes(dev: &Dev, lib: &Lib, kern: &SkinnyKern, a: &Args) -> Result<()> {
+        const M: usize = FIRST_ROWS;
+        let list = |name: &str, default: &str| -> Result<Vec<usize>> {
+            a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
+        };
+        let (bits, ms, cycle) = (list("bits", "4,13,5,6")?, list("m", "1,2,4,8,16")?, a.num("mb", 1024usize)? << 20);
+        let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
+        let mut r = Rng(0xFEED_0000_0000_0006);
+        let t = Timer::new()?;
+        let (mut compared, mut bad) = (0, 0);
+        println!("{:<15} {:>6} x {:<6} {:>4} {:>3} | {:>8} {:>8} {:>8} {:>8} (us)", "matrix", "rows", "cols", "bits", "M", "library", "tile", "codes", "copy");
+        for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
+            for &b in &bits {
+                let tier = random_pack(b as u32, rows, cols, &mut r);
+                let copies = (cycle / (tier.data.len() + tier.blocks.len())).clamp(1, 1024);
+                let packs: Vec<Dev1> = (0..copies).map(|_| upload(&tier)).collect::<Result<_>>()?;
+                if !kern.whole_reads(&packs[0].pack, rows) {
+                    println!("{name:<15} {rows:>6} x {cols:<6} {b:>4}: not a matrix the products of whole rows take here");
+                    continue;
+                }
+                let flat: Vec<Buf> = packs.iter().map(|p| kern.unpacked(dev.stream, &p.pack)).collect::<Result<_>>()?;
+                dev.sync()?;
+                if a.has("plant") {
+                    // (one in the middle of the matrix)
+                    flat[0].write(rows * cols / 2 * 2, &[bf16(1.0), bf16(1.0)])?;
+                }
+                let xs: Vec<u16> = (0..M * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+                let x = Buf::new(xs.len() * 2)?;
+                x.write(0, &xs)?;
+                let y = Buf::zeroed(M * rows * 4)?;
+                let ws = Buf::zeroed(lib.linear_workspace(false, rows as i64, cols as i64, M as i64)?.max(16))?;
+                let done = Buf::zeroed(1 << 20)?;
+                let read = |n: usize| -> Result<Vec<u16>> { vals(dev, &y, n) };
+                // SAFETY (all of these): live device buffers of the sizes the products read and write; no launch here writes a matrix or its copy.
+                let go = |i: usize, copy: bool, from: usize, m: usize, wide: bool| unsafe {
+                    kern.whole(dev.stream, &packs[i].pack, copy.then_some(flat[i].ptr), x.ptr + (from * cols * 2) as u64, (y.ptr, wide), m)
+                };
+                let library = |p: &Pack, m: usize| unsafe { lib.linear(p, x.ptr, m as i64, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream) };
+                let tile = |p: &Pack, m: usize| unsafe { kern.first(dev.stream, p, x.ptr, (y.ptr, false), m) };
+                let cut_as = |i: usize, copy: bool, m: usize, c: whole::Cut| unsafe {
+                    kern.whole_cut(dev.stream, &packs[i].pack, copy.then_some(flat[i].ptr), x.ptr, (y.ptr, false), m, c)
+                };
+                go(0, false, 0, M, false)?;
+                let right = read(M * rows)?;
+                let (mut others, mut tried) = ([0usize; 2], 0);
+                for copy in [false, true] {
+                    for m in 1..=M {
+                        for from in [0, M - m] {
+                            dev.sync()?;
+                            y.write(0, &vec![0x7FC0u16; M * rows])?;
+                            go(0, copy, from, m, false)?;
+                            let got = read(M * rows)?;
+                            others[usize::from(copy)] +=
+                                usize::from(got[..m * rows] != right[from * rows..(from + m) * rows] || got[m * rows..].iter().any(|&v| v != 0x7FC0));
+                            tried += 1;
+                        }
+                    }
+                    // (as many warps, and any number of outputs a block)
+                    let warps = whole::cut(rows, 1, kern.sms).warps;
+                    for c in [8, 16, 32, 64].map(|outputs| whole::Cut { outputs, warps }).into_iter().filter(|c| c.made()) {
+                        dev.sync()?;
+                        y.write(0, &vec![0x7FC0u16; M * rows])?;
+                        cut_as(0, copy, M, c)?;
+                        others[usize::from(copy)] += usize::from(read(M * rows)? != right);
+                        tried += 1;
+                    }
+                    go(0, copy, 0, M, true)?;
+                    let mut floats = vec![0f32; M * rows];
+                    dev.sync()?;
+                    y.read(0, &mut floats)?;
+                    others[usize::from(copy)] += usize::from(floats.iter().zip(&right).any(|(&f, &v)| bf16(f) != v));
+                    tried += 1;
+                }
+                library(&packs[0].pack, M)?;
+                let (theirs, w) = (read(M * rows)?, Buf::new(rows * cols * 2)?);
+                // SAFETY: live device buffers of the sizes the decode reads and writes.
+                unsafe { lib.unpack(&packs[0].pack, 0, rows as i64, w.ptr, dev.stream)? };
+                let hat = vals(dev, &w, rows * cols)?;
+                // (the first, a middle and the last rows of W, by every row of x)
+                let (mut e_mine, mut e_lib, mut n2) = (0f64, 0f64, 0f64);
+                for o in (0..64).chain(rows / 2..rows / 2 + 64).chain(rows - 64..rows) {
+                    let of: Vec<f64> = hat[o * cols..(o + 1) * cols].iter().map(|&v| f32_of(v) as f64).collect();
+                    for i in 0..M {
+                        let exact: f64 = of.iter().zip(&xs[i * cols..]).map(|(w, &x)| w * f32_of(x) as f64).sum();
+                        let (p, q) = (f32_of(right[i * rows + o]) as f64 - exact, f32_of(theirs[i * rows + o]) as f64 - exact);
+                        (e_mine, e_lib, n2) = (e_mine + p * p, e_lib + q * q, n2 + exact * exact);
+                    }
+                }
+                let (e_mine, e_lib) = ((e_mine / n2).sqrt(), (e_lib / n2).sqrt());
+                let ok = others == [0; 2] && e_mine <= e_lib * 1.02;
+                compared += tried + 1;
+                bad += usize::from(!ok);
+                println!(
+                    "{} {name:<15} {rows:>6} x {cols:<6} {b:>4}: {e_mine:.4e} off the exact product, the library's {e_lib:.4e}; other bits in {} of the {tried} by the codes and {} by the copy",
+                    if ok { "ok  " } else { "FAIL" },
+                    others[0],
+                    others[1]
+                );
+                let reps = (copies * 2).max(40);
+                for &m in ms.iter().filter(|&&m| (1..=M).contains(&m)) {
+                    let timed = |go: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
+                        (0..copies.min(4)).try_for_each(go)?;
+                        dev.sync()?;
+                        t.start(dev.stream)?;
+                        (0..reps).try_for_each(|i| go(i % copies))?;
+                        Ok(t.stop(dev.stream)? as f64 * 1e3 / reps as f64)
+                    };
+                    let mut us = [f64::MAX; 4];
+                    for _ in 0..3 {
+                        for (way, u) in us.iter_mut().enumerate().filter(|(way, _)| *way != 1 || kern.first_takes(&packs[0].pack, rows)) {
+                            *u = u.min(timed(&|i| match way {
+                                0 => library(&packs[i].pack, m),
+                                1 => tile(&packs[i].pack, m),
+                                _ => go(i, way == 3, 0, m, false),
+                            })?);
+                        }
+                    }
+                    let cell = |u: f64| if u == f64::MAX { "-".into() } else { format!("{u:.1}") };
+                    let mut best = String::new();
+                    if a.has("cuts") {
+                        for copy in [false, true] {
+                            let mut first = (f64::MAX, whole::cut(rows, m, kern.sms));
+                            for c in
+                                [8, 16, 32, 64].into_iter().flat_map(|outputs| [2, 4, 8, 16].map(|warps| whole::Cut { outputs, warps })).filter(|c| c.made())
+                            {
+                                let took = timed(&|i| cut_as(i, copy, m, c))?.min(timed(&|i| cut_as(i, copy, m, c))?);
+                                if took < first.0 {
+                                    first = (took, c);
+                                }
+                            }
+                            best += &format!(
+                                "; {} {:.1} with {} outputs and {} warps",
+                                if copy { "by the copy" } else { "at best, by the codes" },
+                                first.0,
+                                first.1.outputs,
+                                first.1.warps
+                            );
+                        }
+                    }
+                    let c = whole::cut(rows, m, kern.sms);
+                    println!(
+                        "{name:<15} {rows:>6} x {cols:<6} {b:>4} {m:>3} | {:>8} {:>8} {:>8} {:>8}  {} outputs, {} warps{best}",
+                        cell(us[0]),
+                        cell(us[1]),
+                        cell(us[2]),
+                        cell(us[3]),
+                        c.outputs,
+                        c.warps
+                    );
+                }
+            }
+        }
+        println!("{} the products of whole rows: {compared} compared, {bad} matrices wrong", if bad == 0 && compared > 0 { "ok  " } else { "FAIL" });
+        if bad > 0 || compared == 0 {
+            return err("a product of whole rows has other bits at another number of rows or by the copy, or is off, or none was tried");
+        }
+        Ok(())
+    }
+
+    /// Whose the products of a chain's smaller matrices are (`Small::of`): the tile's as the others' are, the library's, or those of whole rows, by the codes or by the copy.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Small {
+        Tile,
+        Library,
+        Codes,
+        Copy,
+    }
+
+    impl Small {
+        /// Whether `w` is one of them: a matrix that products of whole rows are asked for by (every one, with GLYD_ENGINE_WHOLE_ROWS=all), or one the tile is not asked for by.
+        fn of(kern: &SkinnyKern, w: &Pack) -> bool {
+            kern.whole_takes(w, w.rows as usize) || !first_rows(w.rows as usize, w.cols as usize)
+        }
+
+        fn said(self) -> &'static str {
+            match self {
+                Small::Tile => "the tile's products",
+                Small::Library => "the library's products",
+                Small::Codes => "products of whole rows by the codes",
+                Small::Copy => "products of whole rows by a copy",
+            }
+        }
+    }
+
     /// A chain of layers' matrices and values, launched as a step launches them: `Chain::queue`.
     struct Chain<'a> {
         dev: &'a Dev,
         rows: crate::kern::steps::RowKern,
         /// Of each layer: the two halves of its gated block, that block's way back, the attention's inputs and its output.
         layers: Vec<[Dev1; 4]>,
+        /// The copies in bf16 of those that the products of whole rows take.
+        flat: Vec<[Option<Buf>; 4]>,
         /// The hidden size, the block's inner one, the width of the attention's inputs and of its output's input.
         dims: [usize; 4],
         from: Buf,
@@ -1604,8 +1804,8 @@ mod bench {
 
     impl Chain<'_> {
         /// The launches of all layers for `m` rows, their products begun as `begins` says. Every launch reads what the one before it wrote, but for the second of the two products that stand side by side: it reads
-        /// what the launch two before it wrote. `by_size`: the products of the smaller matrices (`first_rows`) are the library's, as a step has them; else all are the tile's. `Unwaited`: the first product of each layer alone, whose rows a norm is still writing (the others keep their wait: no two products may count in the same places at once).
-        fn queue(&self, kern: &mut SkinnyKern, (begins, by_size): (Begins, bool), m: usize) -> Result<()> {
+        /// what the launch two before it wrote. `small`: whose the products of the smaller matrices (`Small::of`) are; the others are the tile's. `Unwaited`: the first product of each layer alone, whose rows a norm is still writing (the others keep their wait: no two products may count in the same places at once).
+        fn queue(&self, kern: &mut SkinnyKern, (begins, small): (Begins, Small), m: usize) -> Result<()> {
             use crate::kern::steps::{lists, Rows};
             let s = self.dev.stream;
             let [d, f, q, o] = self.dims;
@@ -1615,9 +1815,15 @@ mod bench {
                 // SAFETY: live device buffers of the sizes the call reads and writes.
                 unsafe { self.rows.run(s, &of) }
             };
-            let mut product = |w: &Dev1, x: u64, y: u64, begins: Begins| {
+            let mut product = |w: &Dev1, flat: &Option<Buf>, x: u64, y: u64, begins: Begins| {
                 kern.begins = begins;
-                if by_size && !first_rows(w.pack.rows as usize, w.pack.cols as usize) {
+                let small = if Small::of(kern, &w.pack) { small } else { Small::Tile };
+                if matches!(small, Small::Codes | Small::Copy) {
+                    let copy = flat.as_ref().filter(|_| small == Small::Copy).map(|b| b.ptr);
+                    // SAFETY: live device buffers of the sizes the call reads and writes; no launch here writes a matrix or its copy.
+                    return unsafe { kern.whole(s, &w.pack, copy, x, (y, false), m) };
+                }
+                if small == Small::Library {
                     let (ws, done) = &self.lib;
                     // SAFETY: as above; `chain` made the workspace for every matrix and number of rows here.
                     return match unsafe { crate::fold::linear(&w.pack, x, m as i64, y, ws.ptr, ws.bytes, done.ptr, s)? } {
@@ -1630,17 +1836,17 @@ mod bench {
             };
             let waited = if begins == Begins::Unwaited { Begins::Early } else { begins };
             let mut from = self.from.ptr;
-            for [up, down, qkv, back] in &self.layers {
+            for ([up, down, qkv, back], [up2, down2, qkv2, back2]) in self.layers.iter().zip(&self.flat) {
                 norm(from, d, at(0), d)?;
-                product(up, at(0), at(1), begins)?;
+                product(up, up2, at(0), at(1), begins)?;
                 // SAFETY: as above.
                 unsafe { self.rows.run(s, &Rows::gate(lists::GELU_GATE_ROUNDED, at(1), at(2), m as u32, f as i32))? };
-                product(down, at(2), at(3), waited)?;
+                product(down, down2, at(2), at(3), waited)?;
                 norm(at(3), d, at(4), d)?;
-                product(qkv, at(4), at(5), waited)?;
-                product(qkv, at(4), at(6), waited)?;
+                product(qkv, qkv2, at(4), at(5), waited)?;
+                product(qkv, qkv2, at(4), at(6), waited)?;
                 norm(at(6), q, at(7), o)?;
-                product(back, at(7), at(8), waited)?;
+                product(back, back2, at(7), at(8), waited)?;
                 from = at(8);
             }
             // (a copy, which has to wait for the whole end of a launch that began early: src/device.rs, above `LAST`)
@@ -1662,8 +1868,9 @@ mod bench {
 
     /// `--chain [--dims HIDDEN,INNER,QKV,OUT (3840,15360,8192,4096)] [--layers N (8)] [--bits 13] [--m 1,4,16] [--tries N (20)] [--plant]`: the launches of a few layers' matrices and of the norms and the
     /// activation between them, one behind another as a step has them, with products that begin after the launch before them has ended and with products that begin before (`Begins`), in a stream and in a
-    /// graph that is launched again and again: the same bits of all they write in every try, and the time of a layer each way. Where one of the matrices is a smaller one (`first_rows`), a third way too: such matrices' products by
-    /// the library, which begin after the launch before them, between the others that begin early; its bits are its own, the same in every try. `--plant`: products that begin early and do not wait, whose bits have to be others.
+    /// graph that is launched again and again: the same bits of all they write in every try, and the time of a layer each way. Where one of the matrices is a smaller one (`Small::of`), three ways more: such matrices' products by
+    /// the library, which begin after the launch before them, between the others that begin early, and those of whole rows (`SkinnyKern::whole`), by the codes and by the copy, which begin early too; the library's bits are its own and those
+    /// are one another's, the same in every try. `--plant`: products that begin early and do not wait, whose bits have to be others, by the tile and, where the first matrix is a smaller one, by whole rows.
     fn chain(dev: &Dev, kern: &mut SkinnyKern, a: &Args) -> Result<()> {
         let list = |name: &str, default: &str| -> Result<Vec<usize>> {
             a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
@@ -1687,7 +1894,14 @@ mod bench {
         let ones = Buf::new(d.max(o) * 2)?;
         ones.write(0, &vec![bf16(1.0); d.max(o)])?;
         let out = [d, 2 * f, f, d, d, q, q, o, d, d].iter().map(|&k| Ok((Buf::zeroed(FIRST_ROWS * k * 2)?, k))).collect::<Result<Vec<_>>>()?;
-        let small = packs.iter().any(|p| !first_rows(p.rows, p.cols));
+        let smaller = layers[0].each_ref().map(|w| Small::of(kern, &w.pack));
+        let small = smaller.contains(&true);
+        let copy_of = |w: &Dev1| -> Result<Option<Buf>> {
+            match kern.whole_takes(&w.pack, w.pack.rows as usize) {
+                true => kern.unpacked(dev.stream, &w.pack).map(Some),
+                false => Ok(None),
+            }
+        };
         let mut need = 16;
         for p in &packs {
             for m in 1..=FIRST_ROWS {
@@ -1695,13 +1909,21 @@ mod bench {
             }
         }
         let lib = (Buf::zeroed(need)?, Buf::zeroed(4 << 18)?);
-        let c = Chain { dev, rows: crate::kern::steps::RowKern::load(dev)?, layers, dims, from, ones, out, lib };
+        let flat = layers.iter().map(|l| Ok([copy_of(&l[0])?, copy_of(&l[1])?, copy_of(&l[2])?, copy_of(&l[3])?])).collect::<Result<Vec<_>>>()?;
+        dev.sync()?;
+        // (the products of whole rows are here where they take every smaller matrix of the chain)
+        let whole = small && flat[0].iter().zip(smaller).all(|(b, small)| b.is_some() || !small);
+        let c = Chain { dev, rows: crate::kern::steps::RowKern::load(dev)?, layers, flat, dims, from, ones, out, lib };
         let early = if plant { Begins::Unwaited } else { Begins::Early };
-        // (each way, and which of the serial ones it is held to)
-        let ways: &[((Begins, bool), bool)] = match small && !plant {
-            true => &[((Begins::After, false), false), ((Begins::Early, false), false), ((Begins::Early, true), true)],
-            false => &[((Begins::After, false), false), ((early, false), false)],
-        };
+        // (each way, and which of the serial ones, `serial`, it is held to)
+        let serial = [Small::Tile, Small::Library, Small::Codes];
+        let mut ways = vec![((Begins::After, Small::Tile), 0), ((early, Small::Tile), 0)];
+        if small && !plant {
+            ways.push(((Begins::Early, Small::Library), 1));
+        }
+        if whole && (!plant || smaller[0]) {
+            ways.extend([((early, Small::Codes), 2), ((early, Small::Copy), 2)]);
+        }
         let t = Timer::new()?;
         let (mut compared, mut bad) = (0, 0);
         println!(
@@ -1710,13 +1932,15 @@ mod bench {
             if plant { ", the first product of each with no wait (a planted fault)" } else { "" }
         );
         for m in list("m", "1,4,16")?.into_iter().filter(|m| (1..=FIRST_ROWS).contains(m)) {
-            c.spoil()?;
-            c.queue(kern, (Begins::After, false), m)?;
-            let mut wants = vec![c.wrote(m)?];
-            if ways.len() == 3 {
-                c.spoil()?;
-                c.queue(kern, (Begins::After, true), m)?;
-                wants.push(c.wrote(m)?);
+            let mut wants = Vec::new();
+            for (k, &whose) in serial.iter().enumerate() {
+                if ways.iter().any(|w| w.1 == k) {
+                    c.spoil()?;
+                    c.queue(kern, (Begins::After, whose), m)?;
+                    wants.push(c.wrote(m)?);
+                } else {
+                    wants.push(Vec::new());
+                }
             }
             if wants.iter().flatten().flatten().any(|&v| v & 0x7F80 == 0x7F80) {
                 return err(format!("{m} rows: a chain with values that are no numbers"));
@@ -1737,7 +1961,7 @@ mod bench {
                     for (way, others) in others.iter_mut().enumerate() {
                         c.spoil()?;
                         go(way)?;
-                        *others += usize::from(c.wrote(m)? != wants[usize::from(ways[way].1)]);
+                        *others += usize::from(c.wrote(m)? != wants[ways[way].1]);
                         compared += 1;
                     }
                 }
@@ -1760,7 +1984,7 @@ mod bench {
                     if wrong == 0 { "ok  " } else { "FAIL" },
                     us[0],
                     us[1],
-                    us.get(2).map(|us| format!(", {us:.1} with the library's products of the smaller matrices between them")).unwrap_or_default()
+                    ways.iter().zip(&us).skip(2).map(|(((_, whose), _), us)| format!(", {us:.1} with {} of the smaller matrices between them", whose.said())).collect::<String>()
                 );
             }
         }
@@ -2042,6 +2266,9 @@ mod bench {
         pairs_agree(&dev, &kern)?;
         if a.has("shared-tile") {
             return tiles(&dev, &lib, &kern, a);
+        }
+        if a.has("whole-rows") {
+            return wholes(&dev, &lib, &kern, a);
         }
         if a.has("no-speed") {
             return Ok(());

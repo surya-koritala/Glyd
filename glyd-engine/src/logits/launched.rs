@@ -53,8 +53,8 @@ fn stays(name: &str, part: Option<&Launched>) -> Option<&'static str> {
         Some((Of::Product { rows, cols, lossless }, 17..=64)) if product && (lossless || !crate::skinny::first_shape(rows, cols)) => {
             Some("the tile of 17 to 64 rows takes neither the lossless layout nor a matrix so small")
         }
-        Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !(crate::skinny::first_shape(rows, cols) && crate::skinny::first_rows(rows, cols)) => {
-            Some("a matrix too small for the tile of 1 to 16 rows")
+        Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !crate::skinny::first_rows(rows, cols) && !crate::skinny::whole::shape(rows, cols) => {
+            Some("a matrix too small for the products of 1 to 16 rows")
         }
         Some((Of::Product { rows, cols, lossless }, m @ 65..)) if product && !crate::dense_hopper::enough(rows, cols, m, lossless) => {
             Some("a product too small for the tiles of many rows")

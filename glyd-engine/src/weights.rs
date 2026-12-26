@@ -167,6 +167,8 @@ pub struct PackBuf {
     pub heads_of: usize,
     /// Whether it is a draft model's own: its products make guesses, each of which the model checks, so that their last bits part no reply from the one without them (`Dyn::drafts_tile_takes`).
     pub guesses: bool,
+    /// The same matrix in bf16, where the plan has room for it (`LoadPlan::copies`): what its products of a few rows read in the codes' place (`SkinnyKern::whole`). None of `bytes`, which are the pack's.
+    pub unpacked: std::sync::OnceLock<Buf>,
     _bufs: [Buf; 3],
 }
 
@@ -1032,6 +1034,7 @@ impl PackBuf {
             tp_rows: 0,
             heads_of: 0,
             guesses: false,
+            unpacked: Default::default(),
             _bufs: bufs,
         }
     }
@@ -1072,7 +1075,15 @@ impl PackBuf {
 
     /// A matrix whose bytes are elsewhere on the GPU (src/dense_ram.rs: the slot a layer in the computer's memory is copied into before it runs): its pack, no buffers of its own, no bytes counted.
     pub(crate) fn view(pack: Pack) -> Result<PackBuf> {
-        Ok(PackBuf { pack, bytes: 0, tp_rows: 0, heads_of: 0, guesses: false, _bufs: [Buf::new(16)?, Buf::new(16)?, Buf::new(16)?] })
+        Ok(PackBuf {
+            pack,
+            bytes: 0,
+            tp_rows: 0,
+            heads_of: 0,
+            guesses: false,
+            unpacked: Default::default(),
+            _bufs: [Buf::new(16)?, Buf::new(16)?, Buf::new(16)?],
+        })
     }
 
     /// A matrix's shape and no weights (a matrix held in another format beside it, as `MoeLayer::shared8` holds the shared expert's): never multiplied by.
@@ -1089,6 +1100,7 @@ impl PackBuf {
             tp_rows: 0,
             heads_of: 0,
             guesses: false,
+            unpacked: Default::default(),
             _bufs: bufs,
         })
     }
