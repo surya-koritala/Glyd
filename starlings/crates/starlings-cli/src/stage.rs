@@ -148,7 +148,8 @@ fn supervise(
     // (every request comes from the coordinator, one address: its share is every session's, and
     // those of requests that have just ended)
     let share = 2 * pipeline::MAX_SESSIONS;
-    let control = PeerListener::bind(route.listen, ListenerBudget::with_share(share))
+    let budget = ListenerBudget::with_share(share).for_approved(1, route.sessions as usize);
+    let control = PeerListener::bind(route.listen, budget)
         .map_err(security)
         .inspect_err(|e| eprintln!("STAGE_PORT: {} ({e})", route.listen))?;
     // One data listener for each session slot (GLY-190).
@@ -167,9 +168,7 @@ fn supervise(
     };
     // (what connected while the engine loaded was for nobody: no request is sent to a stage
     // before its sample says ready)
-    while let Ok(Some(early)) = control.try_accept() {
-        drop(early);
-    }
+    control.turn_away().map_err(security)?;
     // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     {
@@ -245,13 +244,9 @@ fn supervise(
                 // connection is closed at once, so that the coordinator's request is refused
                 // now as not ready rather than failing when its handshake gives up (10 s).
                 // Nothing is read from it; the listeners stay bound.
-                while let Ok(Some(early)) = control.try_accept() {
-                    drop(early);
-                }
+                control.turn_away().map_err(security)?;
                 for (_, listener, _) in &data {
-                    while let Ok(Some(stale)) = listener.try_accept() {
-                        drop(stale);
-                    }
+                    listener.turn_away().map_err(security)?;
                 }
                 thread::sleep(Duration::from_millis(20));
                 continue;
@@ -291,31 +286,22 @@ fn supervise(
             // flight: a request's peer may connect before this stage has read its Start.
             if busy == 0 {
                 for (_, listener, _) in &data {
-                    while let Ok(Some(stale)) = listener.try_accept() {
-                        drop(stale);
-                    }
+                    listener.turn_away().map_err(security)?;
                 }
             }
+            // Only the coordinator (an address this machine asks it at, a standby's too (#582), or
+            // this host) opens a request; anyone else on the network is dropped before the
+            // handshake, one that says nothing gets none, and a handshake gets 2 s (GLY-366).
             // With every slot serving, a new connection waits in the backlog until one frees.
             let accepted = if busy < route.sessions {
-                control.try_accept()
+                let mut coordinators = fence.coordinators().map_err(security)?;
+                coordinators.push(pin.endpoint().ip());
+                control.try_accept_of(|ip| may_ask(ip, &coordinators))
             } else {
                 Ok(None)
             };
             match accepted {
                 Ok(Some(incoming)) => {
-                    // Only the coordinator (an address this machine asks it at, a standby's too
-                    // (#582), or this host) opens a request; anyone else on the network is
-                    // dropped before the handshake, and a handshake gets 2 s, so silent
-                    // connections cannot hold this one accept loop (GLY-366).
-                    let mut coordinators = fence.coordinators().map_err(security)?;
-                    coordinators.push(pin.endpoint().ip());
-                    if !incoming
-                        .peer_ip()
-                        .is_some_and(|ip| may_ask(ip, &coordinators))
-                    {
-                        continue;
-                    }
                     let incoming = incoming.within(Duration::from_secs(2));
                     // Reload the atomically refreshed leaf for each connection.
                     let identity = Identity::load(&directory, "identity.json").map_err(security)?;

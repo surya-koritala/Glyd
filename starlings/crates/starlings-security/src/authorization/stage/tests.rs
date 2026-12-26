@@ -1927,6 +1927,372 @@ fn stage_accept_drops_junk_and_foreign_connections_and_waits_for_the_granted_pee
     );
 }
 
+/// A handshake with node `to`'s port as whoever holds `local` (no certificate where none) makes it: whether the port answered it. (A
+/// client has all it needs of the port before the port has looked at the client's own certificate.)
+fn stranger(
+    f: &Fixture,
+    to: usize,
+    address: std::net::SocketAddr,
+    local: Option<&crate::Identity>,
+    alpn: &[u8],
+) -> bool {
+    crate::transport::client_until(
+        TcpStream::connect(address).unwrap(),
+        &f.authority.trust().unwrap(),
+        &f.nodes[to].member,
+        local,
+        alpn,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .is_ok()
+}
+/// A machine of another cluster.
+fn foreign() -> crate::Identity {
+    let (_temp, _, mut elsewhere, files) = setup();
+    enrolled(&mut elsewhere, &files, Role::Worker, "foreign")
+}
+
+/// A data port within one second: the approved peer connects as often as it has requests (40 times), and a stranger at the same address,
+/// between those and while one is at work, eight times and no ninth, with no certificate and with another cluster's.
+#[test]
+fn a_data_port_takes_its_peer_forty_times_a_second_and_a_stranger_eight() {
+    let f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker_at(&w0, 0), f.worker_at(&w1, 1)];
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let foreign = foreign();
+    let budget = ListenerBudget::default();
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    // One wait of the port for its peer, which connects after `before`: both ends, and how many the port refused meanwhile.
+    let mut taken = |before: &dyn Fn()| {
+        let grants = [
+            f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+                .unwrap(),
+            f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+                .unwrap(),
+        ];
+        thread::scope(|threads| {
+            let port = threads.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(5);
+                listener.accept_stage(&f.nodes[1], &f.pins[1], &grants[1], address.ip(), until)
+            });
+            before();
+            let peer = PeerStream::connect_stage(
+                TcpStream::connect(address).unwrap(),
+                &f.nodes[0],
+                &f.pins[0],
+                grants[0].clone(),
+            );
+            let (stream, refused) = port.join().unwrap()?;
+            Ok::<_, Error>((stream, peer?, refused))
+        })
+    };
+    let ask = |local| stranger(&f, 1, address, local, crate::Channel::Data.alpn());
+    budget.one_second();
+    let at_work = taken(&|| ()).unwrap();
+    for n in 2..=40 {
+        let of = taken(&|| ()).map(|(.., refused)| refused);
+        assert_eq!(of, Ok(0), "the approved peer's connection {n} of a second");
+    }
+    for (kind, local) in [
+        ("no certificate", None),
+        ("another cluster's certificate", Some(&foreign)),
+    ] {
+        for n in 1..=7 {
+            let of = taken(&|| assert!(ask(local), "stranger {n} of a second, {kind}"));
+            assert_eq!(of.map(|(.., refused)| refused), Ok(1), "{n}, {kind}");
+        }
+        // (the eighth and the ninth in one wait of the port)
+        let of = taken(&|| {
+            assert!(ask(local), "stranger 8 of a second, {kind}");
+            assert!(
+                !ask(local),
+                "a stranger's ninth connection of a second is let into the handshake ({kind})"
+            );
+            budget.one_second();
+        });
+        assert_eq!(of.map(|(.., refused)| refused), Ok(1), "{kind}");
+    }
+    drop(at_work);
+}
+
+/// A request port within one second: the coordinator connects 40 times; a machine of the cluster, which is approved but not the one that
+/// may ask here, eight times and no ninth, as one of another cluster and one with no certificate.
+#[test]
+fn a_request_port_takes_its_coordinator_forty_times_a_second_and_a_stranger_eight() {
+    let f = Fixture::new();
+    let binding = GenerationBinding {
+        version: Version,
+        epoch: f.authority.registry_epoch().unwrap(),
+        model: f.plan.manifest_digest.clone(),
+        profile: f.plan.execution_profile.clone(),
+    };
+    let foreign = foreign();
+    let budget = ListenerBudget::default();
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    // What the port made of the next connection: refused at once, or whether its handshake named the coordinator.
+    let port = || {
+        listener.accept().map(|incoming| {
+            incoming
+                .generation(
+                    &f.nodes[1],
+                    &f.pins[1],
+                    f.registry[1].fence(),
+                    binding.clone(),
+                )
+                .is_ok()
+        })
+    };
+    budget.one_second();
+    for n in 1..=40 {
+        let of = thread::scope(|threads| {
+            let port = threads.spawn(port);
+            let made = GenerationStream::connect(
+                TcpStream::connect(address).unwrap(),
+                f.authority.identity(),
+                &f.authority.trust().unwrap(),
+                f.nodes[1].node(),
+                binding.clone(),
+            );
+            (port.join().unwrap(), made.is_ok())
+        });
+        assert_eq!(
+            of,
+            (Ok(true), true),
+            "the coordinator's connection {n} of a second"
+        );
+    }
+    for (kind, local) in [
+        ("no certificate", None),
+        ("another cluster's certificate", Some(&foreign)),
+        ("another machine's certificate", Some(&f.nodes[0])),
+    ] {
+        budget.one_second();
+        for n in 1..=9 {
+            let of = thread::scope(|threads| {
+                let port = threads.spawn(port);
+                let answered = stranger(&f, 1, address, local, crate::generation::ALPN);
+                (port.join().unwrap(), answered)
+            });
+            let expected = if n < 9 {
+                (Ok(false), true)
+            } else {
+                (Err(Error::Capacity), false)
+            };
+            assert_eq!(of, expected, "stranger {n} of a second, {kind}");
+        }
+    }
+}
+
+/// The connections that arrive at one moment in the tests below: one of every session that a stage holds at most.
+const TOGETHER: usize = 16;
+/// `TOGETHER` connections to `address` that have all arrived before `port` takes the first, each then made a channel by `channel` on a
+/// thread of its own: what `port` says, and how many have their channel.
+fn arrive_together<T, C: Send>(
+    address: std::net::SocketAddr,
+    port: impl FnOnce() -> T,
+    channel: impl Fn(TcpStream) -> Result<C> + Sync,
+) -> (T, usize) {
+    let arrived = std::sync::Barrier::new(TOGETHER + 1);
+    thread::scope(|threads| {
+        let connect = || {
+            let socket = TcpStream::connect(address).unwrap();
+            arrived.wait();
+            channel(socket)
+        };
+        let made: Vec<_> = (0..TOGETHER).map(|_| threads.spawn(connect)).collect();
+        arrived.wait();
+        let port = port();
+        let made: Vec<_> = made.into_iter().map(|m| m.join().unwrap()).collect();
+        (port, made.iter().filter(|m| m.is_ok()).count())
+    })
+}
+
+/// A data port with sixteen of its peer's connections there at one moment: it takes each in its turn, a request's a wait.
+#[test]
+fn a_data_port_takes_sixteen_connections_that_arrive_together() {
+    let f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker_at(&w0, 0), f.worker_at(&w1, 1)];
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let grants = [
+        f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+            .unwrap(),
+        f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+            .unwrap(),
+    ];
+    let budget = ListenerBudget::default();
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    budget.one_second();
+    let take = |_| {
+        let until = Instant::now() + Duration::from_secs(5);
+        listener
+            .accept_stage(&f.nodes[1], &f.pins[1], &grants[1], address.ip(), until)
+            .map(|(_, refused)| refused)
+    };
+    let (taken, made) = arrive_together(
+        address,
+        || (0..TOGETHER).map(take).collect::<Vec<_>>(),
+        |socket| PeerStream::connect_stage(socket, &f.nodes[0], &f.pins[0], grants[0].clone()),
+    );
+    assert_eq!(
+        (taken, made),
+        (vec![Ok(0); TOGETHER], TOGETHER),
+        "the sixteen connections at a data port"
+    );
+}
+
+/// A request port with a request of every session there at one moment: it takes one, ends its handshake and takes the next, as a
+/// stage does, the channels before it still open.
+#[test]
+fn a_request_port_takes_sixteen_connections_that_arrive_together() {
+    let f = Fixture::new();
+    let binding = GenerationBinding {
+        version: Version,
+        epoch: f.authority.registry_epoch().unwrap(),
+        model: f.plan.manifest_digest.clone(),
+        profile: f.plan.execution_profile.clone(),
+    };
+    let budget = ListenerBudget::with_share(2 * TOGETHER).for_approved(1, TOGETHER);
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let trust = f.authority.trust().unwrap();
+    budget.one_second();
+    // (as a stage does: the coordinator's address alone may ask here)
+    let next = || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Some(incoming) = listener.try_accept_of(|ip| ip.is_loopback())? {
+                return Ok(incoming);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(Error::Expired)
+    };
+    let take = |_| {
+        next()?.generation(
+            &f.nodes[1],
+            &f.pins[1],
+            f.registry[1].fence(),
+            binding.clone(),
+        )
+    };
+    let (taken, made) = arrive_together(
+        listener.local_addr().unwrap(),
+        || (0..TOGETHER).map(take).collect::<Vec<_>>(),
+        |socket| {
+            GenerationStream::connect(
+                socket,
+                f.authority.identity(),
+                &trust,
+                f.nodes[1].node(),
+                binding.clone(),
+            )
+        },
+    );
+    let taken: Vec<_> = taken.into_iter().map(|t| t.map(|_| ())).collect();
+    assert_eq!(
+        (taken, made),
+        (vec![Ok(()); TOGETHER], TOGETHER),
+        "the sixteen connections at a request port"
+    );
+}
+
+/// A stage's data port and its request port beside two hundred silent connections from an address that has nothing to ask there: the
+/// approved peer has its channel within a second, and none of the others is kept.
+#[cfg(unix)]
+#[test]
+fn a_stage_s_ports_take_their_peer_beside_two_hundred_connections_from_elsewhere() {
+    let f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker_at(&w0, 0), f.worker_at(&w1, 1)];
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let grants = [
+        f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+            .unwrap(),
+        f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+            .unwrap(),
+    ];
+    let binding = GenerationBinding {
+        version: Version,
+        epoch: f.authority.registry_epoch().unwrap(),
+        model: f.plan.manifest_digest.clone(),
+        profile: f.plan.execution_profile.clone(),
+    };
+    let trust = f.authority.trust().unwrap();
+    let peer: std::net::IpAddr = "::1".parse().unwrap();
+    // Two hundred connections, then the peer's by `connect`, at a port that takes it by `take`.
+    let beside = |what: &str,
+                  take: &(dyn Fn(&PeerListener, Instant) -> bool + Sync),
+                  connect: &dyn Fn(TcpStream) -> bool| {
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("[::]:0".parse().unwrap(), budget.clone()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::scope(|threads| {
+            let taken = threads.spawn(|| take(&listener, Instant::now() + Duration::from_secs(5)));
+            let others: Vec<_> = (0..200)
+                .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+                .collect();
+            let begun = Instant::now();
+            let made = connect(TcpStream::connect((peer, port)).unwrap());
+            let took = begun.elapsed();
+            assert!(
+                made && took < Duration::from_secs(1),
+                "the peer's connection at {what}: {made}, {took:?}"
+            );
+            assert!(taken.join().unwrap(), "{what}");
+            for mut other in others {
+                other
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let read = std::io::Read::read(&mut other, &mut [0]);
+                let kept = matches!(&read, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                assert!(!kept, "{what} keeps a connection from elsewhere");
+            }
+        });
+    };
+    beside(
+        "a data port",
+        &|listener, until| {
+            listener
+                .accept_stage(&f.nodes[1], &f.pins[1], &grants[1], peer, until)
+                .is_ok_and(|(_, refused)| refused == 200)
+        },
+        &|socket| {
+            PeerStream::connect_stage(socket, &f.nodes[0], &f.pins[0], grants[0].clone()).is_ok()
+        },
+    );
+    beside(
+        "a request port",
+        &|listener, until| {
+            while Instant::now() < until {
+                if let Ok(Some(incoming)) = listener.try_accept_of(|ip| ip == peer) {
+                    return incoming
+                        .generation(
+                            &f.nodes[1],
+                            &f.pins[1],
+                            f.registry[1].fence(),
+                            binding.clone(),
+                        )
+                        .is_ok();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            false
+        },
+        &|socket| {
+            let to = f.nodes[1].node();
+            GenerationStream::connect(socket, f.authority.identity(), &trust, to, binding.clone())
+                .is_ok()
+        },
+    );
+}
+
 #[test]
 fn only_a_head_step_returns_a_token() {
     use starlings_protocol::{TensorHeaderDtype, TensorHeaderPhase, TensorHeaderTensorRole};

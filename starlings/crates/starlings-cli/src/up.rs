@@ -1470,7 +1470,10 @@ fn describe(stage: &StageRoute, describe_dir: &Path) -> Result<serde_json::Value
     .map_err(|e| format!("engine launch: {e:?}"))?;
     let described = glyd::describe(&mut stdout, &mut stdin);
     process.stop();
-    described.map_err(|e| format!("engine describe: {e:?}"))
+    described.map_err(|e| match process.last_words().join(" / ") {
+        said if said.is_empty() => format!("engine describe: {e:?}"),
+        said => format!("the engine does not describe the model: {said}"),
+    })
 }
 
 /// The model as this machine's engine describes it: its layers, the boundary its stages hand on
@@ -1950,6 +1953,24 @@ fn wait(
     }
     Ok(())
 }
+/// Why the stage whose daemon wrote `log` did not load, from its last start: the engine's words
+/// where it refused, the file that is not the approved one, else what the engine last wrote before
+/// it ended.
+fn why_not_loaded(log: &str) -> Option<String> {
+    let last = log.rfind("DAEMON_READY").map_or(log, |at| &log[at..]);
+    let refused = last.lines().rev().find_map(|l| {
+        l.strip_prefix("STAGE_ENGINE_REFUSED ")
+            .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
+    });
+    let said = || {
+        let said: Vec<&str> = last
+            .lines()
+            .filter_map(|l| l.strip_prefix("STAGE_ENGINE_SAID "))
+            .collect();
+        (!said.is_empty()).then(|| format!("the engine ended: {}", said.join(" / ")))
+    };
+    refused.map(str::to_owned).or_else(said)
+}
 fn stage_ready(dir: &Path) -> Result<bool> {
     let service = cli(dir, &["cluster", "service"]).unwrap_or_default();
     let service = service
@@ -1960,15 +1981,8 @@ fn stage_ready(dir: &Path) -> Result<bool> {
     if state == "failed" {
         // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line;
         // the model files' check's, where a file is not the approved one, STAGE_MODEL_FILES's)
-        let why = std::fs::read_to_string(dir.join("daemon.log"))
-            .unwrap_or_default()
-            .lines()
-            .rev()
-            .find_map(|l| {
-                l.strip_prefix("STAGE_ENGINE_REFUSED ")
-                    .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
-            })
-            .map(str::to_owned)
+        let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default();
+        let why = why_not_loaded(&log)
             .or_else(|| service["error"].as_str().map(str::to_owned))
             .unwrap_or_default();
         // (the line is this machine's own, its engine's words escaped there; control characters
@@ -5677,6 +5691,23 @@ mod tests {
         assert!(!super::node_name(""));
         assert!(!super::node_name(&"a".repeat(129)));
         assert!(super::node_name("5f0e-11:ab"));
+    }
+
+    /// The latest start's reason, and the engine's refusal before the lines it wrote around it.
+    #[test]
+    fn why_a_stage_did_not_load_is_its_last_starts() {
+        let old = "DAEMON_READY: a\nSTAGE_ENGINE_REFUSED step=prepare error=\"old\"\n";
+        assert_eq!(why_not_loaded(old).unwrap(), "step=prepare error=\"old\"");
+        let died = format!("{old}DAEMON_READY: a\nSTAGE_ENGINE_SAID one\nSTAGE_ENGINE_SAID two\n");
+        assert_eq!(
+            why_not_loaded(&died).unwrap(),
+            "the engine ended: one / two"
+        );
+        let both = format!(
+            "{old}DAEMON_READY: a\nSTAGE_MODEL_FILES: b.safetensors\nSTAGE_ENGINE_SAID two\n"
+        );
+        assert_eq!(why_not_loaded(&both).unwrap(), "b.safetensors");
+        assert_eq!(why_not_loaded(&format!("{old}DAEMON_READY: a\n")), None);
     }
 
     /// #1297: the plan's digest covers its level and form, every stage's layers, every machine's

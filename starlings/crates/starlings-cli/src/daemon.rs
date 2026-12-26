@@ -972,7 +972,13 @@ fn serve(
                     .map(|address| {
                         PeerListener::bind(
                             address,
-                            ListenerBudget::with_share(crate::pipeline::CALLERS),
+                            // (every machine's heartbeats come in at the registry port)
+                            ListenerBudget::with_share(crate::pipeline::CALLERS)
+                                .for_approved(
+                                    crate::pipeline::MAX_STAGES,
+                                    route.stages[0].more_data.len() + 1,
+                                )
+                                .knowing(&budget),
                         )
                     })
                     .transpose()
@@ -987,8 +993,11 @@ fn serve(
         Some(Launch::Files(gives)) => {
             runtime.giving = Some(Giving {
                 files: Arc::new(gives.files()?),
-                listener: PeerListener::bind(gives.listen, ListenerBudget::default())
-                    .map_err(security)?,
+                listener: PeerListener::bind(
+                    gives.listen,
+                    ListenerBudget::default().knowing(&budget),
+                )
+                .map_err(security)?,
             });
         }
         Some(Launch::Standby(..)) | None => (),
