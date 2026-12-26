@@ -733,7 +733,7 @@ mod tests {
         const HOLDERS: usize = 5;
         /// The tenths of a second looked at after the loss.
         const LOOKED: u64 = 1200;
-        let mut took = Vec::new();
+        let mut took = [Vec::new(), Vec::new()];
         for seed in 1..=400u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let from = Instant::now();
@@ -804,18 +804,37 @@ mod tests {
                     m.route = m.choice.wants().unwrap_or((r + 1) % HOLDERS);
                 }
             }
-            took.push(went_on.unwrap_or(LOOKED));
+            let kept = usize::from(also == early);
+            took[kept].push(went_on.unwrap_or(LOOKED));
         }
-        took.sort_unstable();
-        let (half, longest) = (took[took.len() / 2], took[took.len() - 1]);
-        let never = took.iter().filter(|t| **t == LOOKED).count();
-        let said = format!(
-            "in tenths of a second: half within {half}, the longest {longest}, {never} of {} not \
-             within {LOOKED}",
-            took.len()
-        );
-        eprintln!("from the loss to another's going on, {said}");
-        assert!(longest <= 250, "a takeover takes too long: {said}");
+        // A round of asking all five where two are gone: an exchange's whole time and a pause for
+        // each of these, an answer and a pause for the others.
+        let round = 2 * 35 + 3 * 8;
+        // From the silence, each machine asks all to learn what they offer, and all once more to
+        // give its word or to follow the others to where the most are.
+        let all = SILENT.as_millis() as u64 / 100 + 2 * round;
+        // Where the second machine lost is one that was given a word just before, nobody can ask
+        // for it back: it ends with its time, and a round of asking comes after it.
+        let kept = (counts(HOLDERS) + EXCHANGE).as_millis() as u64 / 100 + round;
+        let mut late = Vec::new();
+        for (what, took, most) in [
+            ("every word can be asked back", &mut took[0], all),
+            ("a word is with the second machine lost", &mut took[1], kept),
+        ] {
+            took.sort_unstable();
+            let (half, longest) = (took[took.len() / 2], took[took.len() - 1]);
+            let never = took.iter().filter(|t| **t == LOOKED).count();
+            let said = format!(
+                "{what}: half of {} within {half} tenths of a second, the longest {longest} of at \
+                 most {most}, {never} not within {LOOKED}",
+                took.len()
+            );
+            eprintln!("from the loss to another's going on, {said}");
+            if longest > most {
+                late.push(said);
+            }
+        }
+        assert!(late.is_empty(), "a takeover takes too long: {late:?}");
     }
 
     /// Machines, standbys and links that come and go, in random orders. No number is ever gone on
