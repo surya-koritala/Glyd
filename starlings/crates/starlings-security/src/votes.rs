@@ -817,9 +817,10 @@ mod tests {
         // for it back: it ends with its time, and a round of asking comes after it.
         let kept = (counts(HOLDERS) + EXCHANGE).as_millis() as u64 / 100 + round;
         let mut late = Vec::new();
+        let [free, held] = &mut took;
         for (what, took, most) in [
-            ("every word can be asked back", &mut took[0], all),
-            ("a word is with the second machine lost", &mut took[1], kept),
+            ("every word can be asked back", free, all),
+            ("a word is with the second machine lost", held, kept),
         ] {
             took.sort_unstable();
             let (half, longest) = (took[took.len() / 2], took[took.len() - 1]);
