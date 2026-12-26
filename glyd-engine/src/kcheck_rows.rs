@@ -548,7 +548,21 @@ pub fn speed() -> Result<()> {
 
     println!("\nthe norms of many rows, in the L2 and out of it: a share of a row's sum a thread, and eight (*: what the engine takes); rows: for each multiprocessor");
     println!("{:<18} {:>6} {:>5} {:>6} | {:>8} {:>8} | {:>8} {:>8}", "list", "width", "rows", "rows", "one", "eight", "one", "eight");
-    for (name, list) in [("norm", lists::NORM), ("add, norm", lists::ADD_NORM), ("sandwich", lists::SANDWICH)] {
+    // A line of the table: a call's kernels by the bytes of its slots and the call at their places.
+    let both = |name: &str, (k, rows): (usize, usize), bytes: [usize; 8], call: &dyn Fn([u64; 8]) -> Rows| -> Result<()> {
+        let mut line = format!("{name:<18} {k:>6} {rows:>5} {:>6.1}", rows as f64 / dev.sms as f64);
+        for cold in [0, u32::MAX] {
+            let at = ring.places(bytes, cold);
+            let takes = rows_of.takes_eights(&call(at()))?;
+            // SAFETY: each slot's place holds the call's rows.
+            let of = |eights| us(&dev, &t, &hold, || unsafe { rows_of.run_as(s, &call(at()), eights).map(|_| ()) });
+            let (a, b) = (of(false)?, of(true)?);
+            line += &format!(" | {a:>7.2}{} {b:>7.2}{}", if takes { ' ' } else { '*' }, if takes { '*' } else { ' ' });
+        }
+        println!("{line}");
+        Ok(())
+    };
+    for (name, list) in [("norm", lists::NORM), ("add, norm", lists::ADD_NORM), ("sandwich", lists::SANDWICH), ("layer norm", lists::LAYER_NORM)] {
         for k in [2560usize, 3840, 6656] {
             let sms = dev.sms as usize;
             for rows in [16, 32, 64, 128, sms, 2 * sms, 3 * sms, 512, 1024, 2048] {
@@ -557,19 +571,20 @@ pub fn speed() -> Result<()> {
                 let bytes: [usize; 8] = std::array::from_fn(|i| if used >> i & 1 == 0 { 0 } else { 2 * k * if weight(i) { 1 } else { rows } });
                 let call = |at: [u64; 8]| {
                     let r = Rows::new(list, rows as u32, k as i32).eps(1e-6);
+                    // (its layers sum it by so many, `Rows::layer_norm`)
+                    let r = if list == lists::LAYER_NORM { r.threads(256) } else { r };
                     (0..8).filter(|i| used >> i & 1 == 1).fold(r, |r, i| r.slot(i, at[i], if weight(i) { 0 } else { k as i32 }))
                 };
-                let mut line = format!("{name:<18} {k:>6} {rows:>5} {:>6.1}", rows as f64 / sms as f64);
-                for cold in [0, u32::MAX] {
-                    let at = ring.places(bytes, cold);
-                    let takes = rows_of.takes_eights(&call(at()))?;
-                    // SAFETY: each slot's place holds the call's rows.
-                    let of = |eights| us(&dev, &t, &hold, || unsafe { rows_of.run_as(s, &call(at()), eights).map(|_| ()) });
-                    let (a, b) = (of(false)?, of(true)?);
-                    line += &format!(" | {a:>7.2}{} {b:>7.2}{}", if takes { ' ' } else { '*' }, if takes { '*' } else { ' ' });
-                }
-                println!("{line}");
+                both(name, (k, rows), bytes, &call)?;
             }
+        }
+    }
+    // (the gated residual streams, four a row: a stream is a row of its own to the kernels)
+    for d in [2048usize, 2560] {
+        for rows in [16, 32, 64, 128, 256, 512, 1024, 2048] {
+            let (x, nu, di) = (2 * 4 * rows * d, rows as u32, d as i32);
+            both("four streams, norm", (d, rows), [x, 2 * 4 * d, 0, 0, 0, 0, 0, x], &|a| Rows::stream_norm(a[0], a[1], a[7], nu, di, 4, 1e-6))?;
+            both("their update", (d, rows), [2 * rows * d, x, 0, 4 * 4 * rows, 0, 0, 0, 0], &|a| Rows::stream_update(a[1], a[0], a[3], nu, di, 4))?;
         }
     }
 
