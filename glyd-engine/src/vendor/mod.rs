@@ -44,7 +44,9 @@ pub struct Side {
     /// `Device::tensor_map`, `max_clusters` and `launch_clusters`.
     pub tensor_map: fn(u64, (u64, u64, u64), (u32, u32)) -> Result<TensorMap>,
     pub max_clusters: unsafe fn(CuFunction, u32, u32, u32, u32) -> Result<i32>,
-    pub launch_clusters: unsafe fn(CuFunction, u32, u32, u32, u32, Stream, &mut [*mut c_void]) -> Result<()>,
+    pub launch_clusters: unsafe fn(CuFunction, u32, u32, u32, u32, bool, Stream, &mut [*mut c_void]) -> Result<()>,
+    /// `Device::launch_early`, after a kernel's launch.
+    pub launch_early: unsafe fn(CuFunction, [u32; 3], [u32; 3], u32, Stream, &mut [*mut c_void]) -> Result<()>,
     /// An allocation's handle for another process, and another process's allocation by its handle.
     pub ipc_handle: fn(u64) -> Result<String>,
     pub ipc_open: fn(&str) -> Result<u64>,
@@ -71,6 +73,7 @@ macro_rules! side {
             tensor_map: $m::tensor_map,
             max_clusters: $m::max_clusters,
             launch_clusters: $m::launch_clusters,
+            launch_early: $m::launch_early,
             ipc_handle: $m::ipc_handle,
             ipc_open: $m::ipc_open,
         }

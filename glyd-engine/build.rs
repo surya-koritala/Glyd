@@ -180,7 +180,11 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/calibrate.cu");
     println!("cargo:rerun-if-changed=kernels/skinny.cu");
     println!("cargo:rerun-if-changed=kernels/mix_parts.cu");
+    println!("cargo:rerun-if-changed=kernels/mix_many.cu");
+    println!("cargo:rerun-if-changed=kernels/mix_plain.cu");
     println!("cargo:rerun-if-changed=kernels/tile.cu");
+    println!("cargo:rerun-if-changed=kernels/few_rows.cu");
+    println!("cargo:rerun-if-changed=kernels/whole_rows.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4x.cu");
     println!("cargo:rerun-if-changed=kernels/vision.cu");
     println!("cargo:rerun-if-changed=kernels/tower.cu");
@@ -199,6 +203,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../gpu/glyd_gpu_kernels.h");
     println!("cargo:rerun-if-changed=kernels/fold.cu");
     println!("cargo:rerun-if-changed=kernels/dense_hopper.cu");
+    println!("cargo:rerun-if-changed=kernels/step_hopper.cu");
     println!("cargo:rerun-if-env-changed=GLYD_HIP");
     println!("cargo:rerun-if-env-changed=GLYD_HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIPCC");

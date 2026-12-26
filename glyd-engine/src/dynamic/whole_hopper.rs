@@ -21,11 +21,12 @@ fn code((cc, _, name): Gpu) -> i64 {
 /// A layer of experts such as that launch takes.
 const ROUND: crate::experts_tile::Layer = crate::experts_tile::Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: true };
 
-const PARTS: [Part; 20] = [
+const PARTS: [Part; 23] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
+    Part { name: "the products of 1 to 16 rows by the smaller matrices", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part {
-        name: "the products of 17 to 64 rows by the shared tile, its sums begun anew",
-        takes: |(cc, sms, _)| crate::skinny::begun_anew(cc, sms, crate::dense_hopper::Steps::of(None)),
+        name: "the products of 17 to 64 rows by a tile of as many rows",
+        takes: |(cc, sms, _)| crate::dense_hopper::tiled_steps(cc, sms, crate::dense_hopper::Steps::of(None)),
         also: &[],
     },
     Part { name: "the products of a prompt's many rows", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
@@ -42,6 +43,8 @@ const PARTS: [Part; 20] = [
     },
     Part { name: "a draft head's passes behind the step", takes: |g| super::follow::behind_on(code(g), g.1.into()), also: &[] },
     Part { name: "the mix by parts", takes: |g| crate::mix_parts::rows_of(code(g), g.1.into()) > 0, also: &["NVIDIA GeForce RTX 4080 SUPER"] },
+    Part { name: "the mix of a pass of many rows", takes: |g| crate::mix_parts::many::many_on(code(g), g.1.into()), also: &[] },
+    Part { name: "the mix by matrices in plain bf16", takes: |g| crate::mix_parts::plain::plain_on(code(g), g.1.into()), also: &[] },
     Part { name: "a prompt's scan by chunks", takes: |(cc, sms, _)| mamba2::beside_on(cc, sms), also: &[] },
     Part {
         name: "a prompt's delta rule in two passes",

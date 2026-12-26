@@ -1181,15 +1181,15 @@ impl KernAttn {
         self.decode(s, a)
     }
 
-    /// Whether the tiles of a step's rows go before the library's decode where both take the attention `a`: only where a development build asks for it (GLYD_ENGINE_STEP_ATTN=first), to time one against the other. That decode
-    /// reads a sequence's rows together too (`fold::Joined`), so the tiles have the shapes it leaves (`AttnOp::lib_decode`).
-    fn steps_first(&self, a: &AttnArgs) -> bool {
-        crate::tune!("GLYD_ENGINE_STEP_ATTN").as_deref() == Some("first") && self.steps.as_ref().is_some_and(|k| k.takes(a))
+    /// Whether a step's rows of an attention that the GPU library's decode has a kernel for take the tiles (`StepTiles::before_the_library`): never those that are to be `exact`, which keep that kernel's bits. That decode
+    /// reads a sequence's rows together too (`fold::Joined`), so the tiles have the shapes it leaves (`AttnOp::lib_decode`), and of its own those they were asked for. of: the rows' sequences, as `step` has them.
+    fn steps_first(&self, a: &AttnArgs, of: Option<crate::kern::step_attn::Slots>, exact: bool) -> bool {
+        !exact && self.steps.as_ref().is_some_and(|k| k.before_the_library(a, of))
     }
 
     /// The tiles of a step's rows (`steps`) for those rows of the attention `a` over an indexer's picks that read every key. None where the GPU or the shape does not take them.
     pub(super) fn picked_steps(&self, a: &AttnArgs) -> Option<&crate::kern::step_attn::StepTiles> {
-        self.steps.as_ref().filter(|k| k.picked && k.takes(a))
+        self.steps.as_ref().filter(|k| k.picked && k.takes(a, None))
     }
 
     /// Whether a prompt chunk of heads of `d` takes the kind's own prompt kernel (attn_pf_t), else the GPU library's.
@@ -1461,20 +1461,20 @@ impl Dyn {
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
         (x.kc, x.vc, x.cap) = (kc, vc, self.ring_cap[a.ring] as i32);
-        if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x) {
+        // (rows whose tables are not this pass's first ones have no list of slots: the kernels before the tiles, through the tables)
+        let of = self.row_slots(a.ring, k);
+        let exact = super::rows::exact() || self.exact_rows() || of.is_none();
+        if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x, of, exact) {
             self.lib_decode_at(a, k, &x, (tab, dup / a.dparts() * t), 0, true)?;
             self.ka.gate(s, &x)?;
         } else {
             // (a sequence's rows together in tiles, through its slot's table; or the parts kernel, a block a row, each row's keys through its own table. Either one's merge gates)
             (x.tab, x.tstride, x.part) = (tab, (dup * t) as i64, self.part.ptr);
             self.dcalls.set(self.dcalls.get() + 1);
-            // (rows whose tables are not this pass's first ones have no list of slots: the parts kernel, through the tables)
-            let of = self.row_slots(a.ring, k);
-            let exact = super::rows::exact() || self.exact_rows() || of.is_none();
             self.attn_named(a, k, || self.ka.step(s, &x, of, exact))?;
             #[cfg(feature = "dev")]
             if !exact {
-                self.read_beside(&x)?;
+                self.read_beside(&x, of)?;
             }
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
@@ -1486,8 +1486,8 @@ impl Dyn {
     /// # Safety
     /// As `KernAttn::decode`.
     #[cfg(feature = "dev")]
-    unsafe fn read_beside(&self, x: &AttnArgs) -> Result<()> {
-        if self.beside.borrow().is_none() || !self.ka.steps.as_ref().is_some_and(|k| k.takes(x)) {
+    unsafe fn read_beside(&self, x: &AttnArgs, of: Option<crate::kern::step_attn::Slots>) -> Result<()> {
+        if self.beside.borrow().is_none() || !self.ka.steps.as_ref().is_some_and(|k| k.takes(x, of)) {
             return Ok(());
         }
         let (rows, heads, d, os) = (x.n as usize, x.nq as usize, if x.dv == 0 { x.d } else { x.dv } as usize, x.os as usize);
@@ -1814,7 +1814,8 @@ impl Dyn {
         };
         if decode {
             // (a verify pass's rows by the decode step's kernel, each row at its own position: a step's sums)
-            if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x) {
+            let exact = super::rows::exact() || self.exact_rows();
+            if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x, None, exact) {
                 // (the library's decode, the 12-bit pages' too: the same bits over either cache)
                 self.lib_decode(a, n, &x)?;
                 self.ka.gate(s, &x)?;
@@ -1825,7 +1826,7 @@ impl Dyn {
                 _ => self.part.ptr,
             };
             self.dcalls.set(self.dcalls.get() + 1);
-            self.attn_named(a, n, || self.ka.step(s, &x, None, super::rows::exact() || self.exact_rows()))?;
+            self.attn_named(a, n, || self.ka.step(s, &x, None, exact))?;
         } else if both {
             self.ka.rows(s, &x)?;
         } else {
@@ -2157,9 +2158,27 @@ pub fn check() -> Result<bool> {
     }
     ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
     ok &= crate::kern::step_attn::check(&dev, &mut rnd)?;
+    ok &= crate::kern::picks::check_prepare(&dev, &k, &mut rnd)?;
     ok &= crate::kern::mla_tiles::check(&dev, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)
+}
+
+/// The splits of a call's grid in a decode step's attention over a window of `window` keys (0: every key), as `LibDecode::new` plans them for a context of `ctx` tokens and a model whose layers have at most `heads`
+/// key heads; with the plan's floor set as there.
+#[cfg(feature = "dev")]
+pub(crate) fn decode_plan(lib: &crate::ffi::Lib, heads: usize, window: usize, ctx: usize) -> Result<i64> {
+    if std::env::var_os("GLYD_KV_FLOOR").is_none() {
+        lib.kv_floor_set(super::kvpages::DECODE_FLOOR)?;
+    }
+    let of = |pages: usize| lib.kv_decode_splits(1, heads as i64, pages as i64);
+    Ok(of(ctx.div_ceil(16))?.min(of(pages_read(window, ctx))?))
+}
+
+/// `glyd-engine stepattnbench` (src/kern/step_attn/bench.rs): a step's attention by the decode attention and by the tiles, each alone.
+#[cfg(feature = "dev")]
+pub fn time_steps(a: &crate::args::Args) -> Result<()> {
+    crate::kern::step_attn::bench::run(a)
 }
 
 /// `glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--rows 1,4,16] [--ctx 32768] [--reps 200] [--mb 256] [--whole]`: the attention of a decode step's rows over bf16 pages,

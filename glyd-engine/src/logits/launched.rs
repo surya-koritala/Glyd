@@ -53,15 +53,15 @@ fn stays(name: &str, part: Option<&Launched>) -> Option<&'static str> {
         Some((Of::Product { rows, cols, lossless }, 17..=64)) if product && (lossless || !crate::skinny::first_shape(rows, cols)) => {
             Some("the tile of 17 to 64 rows takes neither the lossless layout nor a matrix so small")
         }
-        Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !(crate::skinny::first_shape(rows, cols) && crate::skinny::first_rows(rows, cols)) => {
-            Some("a matrix too small for the tile of 1 to 16 rows")
+        Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !crate::skinny::first_rows(rows, cols) && !crate::skinny::whole::shape(rows, cols) => {
+            Some("a matrix too small for the products of 1 to 16 rows")
         }
         Some((Of::Product { rows, cols, lossless }, m @ 65..)) if product && !crate::dense_hopper::enough(rows, cols, m, lossless) => {
             Some("a product too small for the tiles of many rows")
         }
         // (`experts_tile::rows_of`)
-        Some((Of::Experts, 1)) if name.starts_with("fold_moe_") => {
-            Some("one row's experts, whose few units are done before a second block a processor has any")
+        Some((Of::Experts, 1..=16)) if name.starts_with("fold_moe_") => {
+            Some("the experts of a step's first 16 rows, which have one set of bits and were as fast by the step products")
         }
         // (`AttnOp::lib_decode`, `KernAttn::steps_first`)
         None if name.starts_with("fold_kv_attn_bf16") || name.starts_with("fold_kv_merge") => {
@@ -264,6 +264,7 @@ mod tests {
             "fold_moe_route_block",
             "attn_tile_64",
             "rowtile1wl4",
+            "fewrows2l4h",
             "manyrows4l4h",
             "experts_tile_int4",
         ] {
@@ -280,10 +281,10 @@ mod tests {
         assert!(![1, 16, 17, 64, 128, 700].into_iter().any(|m| gemm(&large(m))));
         assert!([1, 16, 17, 64, 700].into_iter().all(|m| gemm(&small(m))) && !gemm(&small(2_000)));
         assert!(gemm(&head) && stays("fold_big_int6_v2", Some(&small(700))).is_some() && stays("fold_big_int6_v2", Some(&large(700))).is_none());
-        // (the same kernel launched by no product at all; the smallest lossless layout's, which has no newer product; the experts of one row and of two)
+        // (the same kernel launched by no product at all; the smallest lossless layout's, which has no newer product; the experts of a step's first 16 rows, which keep the step products, and of more, which do not)
         assert!(stays("fold_gemm_int4h_4", None).is_none() && stays("fold_sk_tiered_v1", Some(&large(1))).is_none());
-        assert!(stays("fold_moe_int4_1_0_10", Some(&part(Of::Experts, 1))).is_some() && stays("fold_moe_int4_1_0_10", Some(&part(Of::Experts, 2))).is_none());
-        // (the lossless 12-bit layout: a whole matrix's at every number of rows, its experts' up to `TWELVE_FROM`, their sums with them; experts in blocks beside so many rows do not)
+        assert!([1, 2, 16, 17, 64].into_iter().all(|m| stays("fold_moe_int4_1_0_10", Some(&part(Of::Experts, m))).is_some() == (m <= 16)));
+        // (the lossless 12-bit layout: a whole matrix's at every number of rows, its experts' up to `TWELVE_FROM`, their sums with them; experts in blocks by the rule above)
         let exact = product(8_192, 2_048, true);
         for m in [1, 16, 17, 64, 65, 128, 700] {
             for k in ["fold_gemm_twelve_4", "fold_tma12_64", "fold_wgp12_256"] {
@@ -294,7 +295,7 @@ mod tests {
         for (m, held) in [(2, true), (64, true), (255, true), (511, true), (512, false), (1_200, false)] {
             let (p, blocks) = (experts(m, "fold_moe_twelve_4_1_2"), experts(m, "fold_moe_int6_4_1_2"));
             assert!(
-                p.kernels.iter().all(|k| stays(k, Some(&p)).is_some() == held) && blocks.kernels.iter().all(|k| stays(k, Some(&blocks)).is_none()),
+                p.kernels.iter().all(|k| stays(k, Some(&p)).is_some() == held) && blocks.kernels.iter().all(|k| stays(k, Some(&blocks)).is_some() == (m <= 16)),
                 "{m} rows"
             );
         }

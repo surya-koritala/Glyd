@@ -10,6 +10,9 @@
 //! `--values` tells what single values are beside their sums too (`values`), and makes each product twice more, with its rows in other places and beside other rows. `--before N`: the tokens a sequence has read before the
 //! rows held (24). `--layers all`: every layer.
 //!
+//! `--draft DIR|own [--k N] [--users 2,4]` in the place of `--layers`, `--rows` and `--prompt`: the products of the draft model in DIR beside the model, or of the release's own draft head (with no `--dir`, the case's
+//! random one), in the passes that follow steps of so many sequences (`drafts`).
+//!
 //! The LM head's product is held in every such run too, whatever the layers (`--layers none`: it alone). Its kernels write their sums as floats, which are what the best token is read from, and so its error is held to a small
 //! part of a rounding to 16 bits (`HEAD`), and what it adds in one direction to the bound of every other product.
 //!
@@ -17,6 +20,8 @@
 //! A shared expert's two are held as the model's own matrices' are. The weights are the pack's as it stands for them, code times scale rounded once to bf16, which is what every product's kernel multiplies by. Against code times scale not rounded every kernel looks too large, by a
 //! thousandth, where the pack takes the lowest scale whose products round to the release's weights (`glyd_gpu::pack`'s exact four-bit runs).
 
+/// `--draft`: a draft model's passes.
+mod drafts;
 /// `--values`: single values beside their sums.
 mod values;
 
@@ -154,10 +159,27 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
         return Some(cols / 8); // (kernels/skinny.cu: eight warps, whatever the form)
     }
     // (kernels/tile.cu: two warps along a stage's columns; the tile of the first 16 rows begins its sums anew, as those below do)
-    if kernel.starts_with("rowtile1w") {
+    // (`firstrows`: the same tile by 384 outputs)
+    let first = if kernel.starts_with("firstrows") { Some(384) } else { kernel.starts_with("rowtile1w").then_some(256) };
+    if let Some(outputs) = first {
         // (16 rows a launch at most: a head's rows past them may be several)
-        let stages = (rows.div_ceil(256) * (cols / 64)).div_ceil(blocks).min(cols / 64);
+        let stages = (rows.div_ceil(outputs) * (cols / 64)).div_ceil(blocks).min(cols / 64);
         return Some((32 * stages).min(ANEW));
+    }
+    // (`pairrows`: the first of those over two matrices, whose blocks share out the stages of both. A tile's own run may be whole, whatever its matrix's rows)
+    if kernel.starts_with("pairrows") {
+        return Some((cols / 2).min(ANEW));
+    }
+    // (kernels/few_rows.cu: four warps along a stage of 128 columns, tiles of 128 outputs; `fewpair` as `pairrows`. src/skinny.rs `few_grid` leaves it no matrix by which a run would be longer than the others')
+    if kernel.starts_with("fewrows") {
+        return Some(32 * (rows.div_ceil(128) * (cols / 128)).div_ceil(blocks).min(cols / 128));
+    }
+    if kernel.starts_with("fewpair") {
+        return Some(cols / 4);
+    }
+    // (kernels/whole_rows.cu: a block's warps share the columns, 32 at a time, and begin their sums anew every 16 such shares; the fewest warps of a block are four)
+    if kernel.starts_with("wholerows") {
+        return Some(32 * (cols / 32).div_ceil(4).min(16));
     }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
         // (`rowtile4al4`: the same tile, its sums begun anew every 16 stages)
@@ -168,9 +190,15 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     if kernel.starts_with("steprows") {
         return Some((64 * run(256, 64, blocks)).min(ANEW));
     }
+    // (kernels/step_hopper.cu: the same runs, whatever the tile's rows; two blocks a run up to 64 rows)
+    if let Some(by) = kernel.strip_prefix("steptile").and_then(number) {
+        return Some((64 * run(256, 128, if by <= 64 { blocks / 2 } else { blocks }.max(1))).min(64 * crate::dense_hopper::HEAD_RUN as usize));
+    }
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
         let cluster = if by == 176 { 2 } else { 1 };
-        return Some((64 * run(256 * cluster, by, blocks / cluster)).min(ANEW));
+        // (a head's, `manyrows128wl6`: begun anew more often)
+        let head = kernel["manyrows".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('w');
+        return Some((64 * run(256 * cluster, by, blocks / cluster)).min(if head { 64 * crate::dense_hopper::HEAD_RUN as usize } else { ANEW }));
     }
     // (the library's product of a step, gpu/glyd_gpu_kernels.h: steps of 16 columns shared out alike, a block's within a row block by its eight warps)
     if kernel.starts_with("fold_gemm") {
@@ -330,7 +358,7 @@ fn read_mass(f: &Path) -> Result<Vec<f64>> {
 }
 
 /// The numbers of a list flag (`1,4,16`).
-fn numbers(a: &crate::args::Args, name: &str) -> Result<Option<Vec<usize>>> {
+pub(crate) fn numbers(a: &crate::args::Args, name: &str) -> Result<Option<Vec<usize>>> {
     a.flag(name).map(|l| l.split(',').map(|v| v.trim().parse().map_err(|_| Error(format!("--{name} {l}: numbers, by commas")))).collect()).transpose()
 }
 
@@ -476,6 +504,9 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     use crate::sched::Row;
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
+    if let Some(named) = a.flag("draft") {
+        return drafts::pass(a, case, level, named, out);
+    }
     let prompts = numbers(a, "prompt")?.unwrap_or_default();
     let counts = numbers(a, "rows")?.unwrap_or_else(|| if prompts.is_empty() { vec![1, 4, 16, 48] } else { Vec::new() });
     if counts.iter().chain(&prompts).any(|&m| m == 0) {
@@ -733,14 +764,24 @@ mod tests {
         assert_eq!((in_a_row("skinnyx4h", 480, up), in_a_row("skinnyt6o4", 60, down)), (Some(480), Some(1920)));
         assert_eq!((in_a_row("rowtile1wl4h", 114, up), in_a_row("rowtile3l4", 114, down)), (Some(1920), Some(32 * 64)));
         assert_eq!(in_a_row("rowtile1wl4h", 114, (30_720, 3840, 48)), Some(1920));
+        assert_eq!((in_a_row("pairrows1l6", 132, (640, 2048, 4)), in_a_row("pairrows1l4", 132, (9216, 8192, 4))), (Some(1024), Some(2048)));
+        assert_eq!((in_a_row("firstrows2l4h", 114, up), in_a_row("firstrows1l4", 132, (3840, 15_360, 16))), (Some(32 * 43), Some(32 * 19)));
+        assert_eq!(
+            (in_a_row("fewrows2l4h", 228, up), in_a_row("fewrows1l4", 264, (3840, 15_360, 4)), in_a_row("fewpair1l6", 132, (9216, 2560, 4))),
+            (Some(960), Some(32 * 14), Some(640))
+        );
         let full = (3840, 15_360, 64);
         assert_eq!(
             (in_a_row("rowtile4l4h", 132, full), in_a_row("rowtile4al4h", 132, full), in_a_row("fold_gemm_int4h_4", 132, full)),
             (Some(1760), Some(512), Some(880))
         );
+        // (blocks of whole outputs: a quarter of 512 columns to each of four warps, and never more than 512 before their sums are begun anew)
+        assert_eq!((in_a_row("wholerows16l6", 128, (2048, 4096, 4)), in_a_row("wholerows8c", 256, (2048, 512, 16))), (Some(512), Some(128)));
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
+        assert_eq!((in_a_row("steptile64l4h", 228, up), in_a_row("steptile128l4", 114, down)), (Some(512), Some(512)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
+        assert_eq!(["manyrows128wl6", "manyrows128l6"].map(|k| in_a_row(k, 114, (30_720, 3840, 128))), [Some(512), Some(2048)]);
         let of = |v: &[Option<usize>]| longest(&v.iter().copied().collect());
         assert_eq!((of(&[Some(480)]), of(&[Some(1920), Some(480)]), of(&[None, Some(480)])), ("480".into(), "480 to 1920".into(), "an unknown number".into()));
     }

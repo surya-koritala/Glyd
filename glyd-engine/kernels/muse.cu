@@ -4,6 +4,7 @@
 
 // The router's logits [T, E] (fp32) = x [T, H] (bf16) W^T (fp32 [E, H]) times `mult`. A warp an expert of a token: block (token, 8 experts), 256 threads.
 extern "C" __global__ void muse_router(const bf16* x, const float* W, float* logits, int E, int H, float mult) {
+    waits_first();
     const int t = blockIdx.x, e = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (e >= E) return;
     const bf16* xr = x + (size_t)t * H;
@@ -17,6 +18,7 @@ extern "C" __global__ void muse_router(const bf16* x, const float* W, float* log
 // Each token's weighted sum of its experts' outputs, as transformers adds them: rows [P, L] (each pair's second product, unweighted, in the plan's order), each normed (input-scaled with w, eps), times
 // its weight wts[t k + j] rounded to bf16, added in the order of the experts' ids with each sum rounded, into out [T, L]. Block a token, 256 threads (L up to 256 x 16).
 extern "C" __global__ void __launch_bounds__(256) muse_moe_sum(const bf16* rows, const int* inv, const long long* ids, const float* wts, const bf16* w, bf16* out, int k, int L, float eps) {
+    waits_first();
     const int t = blockIdx.x;
     float acc[16];
 #pragma unroll

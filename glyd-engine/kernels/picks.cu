@@ -158,8 +158,60 @@ __device__ __forceinline__ void attn_picks_t(const bf16* __restrict__ q, int qs,
 #define ATTN_PICKS(NAME, NT) \
     extern "C" __global__ void __launch_bounds__(128) NAME(const bf16* __restrict__ q, int qs, const bf16* __restrict__ gate, int gs, const bf16* __restrict__ kc, const bf16* __restrict__ vc, const int* tab, \
                                                            long long ts, const int* __restrict__ sel, const int* __restrict__ cnt, int tmax, bf16* __restrict__ out, int os, int n, int nq, int nk, float sl2, \
-                                                           float* __restrict__ part, int S, int room, const int* __restrict__ pos, int from_pos) { \
+                                                           float* __restrict__ part, int S, int room, const int* __restrict__ pos, int from_pos) { waits_first(); \
         attn_picks_t<NT>(q, qs, gate, gs, kc, vc, tab, ts, sel, cnt, tmax, out, os, n, nq, nk, sl2, part, S, room, pos, from_pos); \
     }
 ATTN_PICKS(attn_picks, 2)
 ATTN_PICKS(attn_picks_8, 1)
+
+// The lists of picks that the rows of a pass read which picks none itself (src/dynamic/picked.rs `KeptPicks`): list pairs[i].x of `to` [., room], and its count in `many`, is the list that row pairs[i].y was given
+// (sel [., room], cnt). A block a row.
+extern "C" __global__ void __launch_bounds__(256) keep_picks(const int* __restrict__ sel, const int* __restrict__ cnt, int room, const int2* __restrict__ pairs, int* __restrict__ to, int* __restrict__ many) {
+    const int2 p = pairs[blockIdx.x];
+    const int n = min(cnt[p.y], room);
+    if (threadIdx.x == 0) many[p.x] = n;
+    for (int i = threadIdx.x; i < n; i += 256) to[(size_t)p.x * room + i] = sel[(size_t)p.y * room + i];
+}
+
+// What a step's rows need before that attention, in one launch where there were three: the attention's queries, keys and values (`attn_prep_t`, kernels/attn.cu), the indexer's queries and its token's raw key
+// (`qx_ix_prep`, kernels/qwen4x.cu), and the key of the pool that the token completes (`qx_ix_cmp`), each the same bits. That the three go into one launch, the pool's mean taking the keys of the step's own rows
+// from their product and not from the cache, is after vLLM's _qsa_prepare_kernel (vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py; Apache License 2.0; Copyright contributors to the vLLM project); the blocks,
+// the arithmetic and the rows' tables are this engine's.
+//
+// qk [n, (IH + 1) ID]: row t's IH index queries, then its token's key; iq [n, IH ID] the queries out. ik the raw keys, pk the pools' keys (a pool of B tokens a row), each through row t's own table
+// (ml_row_tab). slots: each row's sequence; the rows of one stand side by side at rising positions, and a pool's tokens that are rows of this launch are read from qk, since another block writes them to ik only
+// now. Null: no two rows are one sequence's. A row at a negative position (a graph's padding) writes no key, and its queries are not turned. rpos: each row's M-RoPE positions, its token's, then its pool's.
+//
+// Grid (rows, nq + nk + IH + 1) of 4 warps: the attention's heads, the index queries, then the token's key with its pool. ID at most 128.
+extern "C" __global__ void __launch_bounds__(128) attn_picks_prep(const __grid_constant__ AttnArgs a, const bf16* qk, const bf16* wq, const bf16* wk, const bf16* cs, const bf16* sn, int half, const int* rpos,
+                                                                  unsigned long long rax, bf16* iq, bf16* ik, const int* ktab, long long kts, bf16* pk, const int* ptab, long long pts, const int* slots, int IH,
+                                                                  int ID, int B) {
+    waits_first();
+    const int t = blockIdx.x, h = (int)blockIdx.y - a.nq - a.nk, i = threadIdx.x, p = a.qpos[t];
+    if (h < 0) return attn_prep_t<256>(a);
+    const auto value = [&](int r, int head) { return b2f(qk[((size_t)r * (IH + 1) + head) * ID + i]); };
+    if (h < IH) {
+        const auto at = [&](int k) { return rpos ? rpos[6 * t + mrope_ax(rax, k)] : p; };
+        const float o = qx_ix_turned<128>(i < ID ? value(t, h) : 0.f, wq, i, ID, a.eps, cs, sn, half, p >= 0, at);
+        if (i < ID) iq[((size_t)t * IH + h) * ID + i] = f2b(o);
+        return;
+    }
+    if (p < 0) return;
+    ktab = ml_row_tab(ktab, kts, t);
+    if (i < ID) ik[ml_place(ktab, p) * ID + i] = qk[((size_t)t * (IH + 1) + IH) * ID + i];
+    if (p % B != B - 1) return;
+    const int b = p / B;
+    const auto key = [&](int q) {
+        for (int r = t; r >= 0 && r >= t - (p - q) && (r == t || (slots && slots[r] == slots[t])); r--)
+            if (a.qpos[r] == q) return value(r, IH);
+        return b2f(ik[ml_place(ktab, q) * ID + i]);
+    };
+    float sum = 0.f;
+    if (i < ID) {
+        sum = key(B * b);
+        for (int j = 1; j < B; j++) sum += key(B * b + j);
+    }
+    const auto at = [&](int k) { return rpos ? rpos[6 * t + 3 + mrope_ax(rax, k)] : B * b; };
+    const float o = qx_ix_turned<128>(qx_r(sum / (float)B), wk, i, ID, a.eps, cs, sn, half, true, at);
+    if (i < ID) pk[ml_place(ml_row_tab(ptab, pts, t), b) * ID + i] = f2b(o);
+}

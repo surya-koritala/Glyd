@@ -2,6 +2,7 @@
 //! packs itself, so they are not among the matrices that `Dyn::lin` multiplies by; on every other GPU class they stay the library's (`moe::linear_tp`), whose bits those keep.
 
 use super::Dyn;
+use crate::aside::{Aside, Place};
 use crate::dev::Buf;
 use crate::ffi::{Lib, Result, Stream};
 use crate::moe::DenseBy;
@@ -18,11 +19,16 @@ impl DenseBy for Dyn {
         &self.lib
     }
 
+    fn aside_for(&self, packs: &[&PackBuf], t: usize) -> Option<&Aside> {
+        self.aside_of(Place::SharedExpert, packs, t)
+    }
+
     unsafe fn dense(&self, p: &PackBuf, x: u64, t: usize, y: u64, room: (&Buf, &Buf), s: Stream) -> Result<()> {
         let run = || {
-            // (its kernels run on the engine's own stream, one launch after another: a product beside it on another stream is the library's)
-            if s == self.dev.stream && ours(self.many.is_some(), self.even_sums(), p.tp_rows > 0, crate::tune!("GLYD_ENGINE_SHARED_OWN").as_deref()) {
-                self.lin_by(p, x, t, y, Some(room))
+            // (its kernels run on the engine's own stream, and on the second one with room of its own for them (src/dynamic/aside.rs): a product on any other is the library's)
+            let has_room = s == self.dev.stream || self.aside.as_ref().is_some_and(|a| a.stream() == s);
+            if has_room && ours(self.many.is_some(), self.even_sums(), p.tp_rows > 0, crate::tune!("GLYD_ENGINE_SHARED_OWN").as_deref()) {
+                self.lin_by(s, p, x, t, y, Some(room))
             } else {
                 self.lib.dense(p, x, t, y, room, s)
             }

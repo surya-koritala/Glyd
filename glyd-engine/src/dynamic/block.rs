@@ -5,13 +5,17 @@
 //! model's and its rotary tables after that model's tables (`head::shift_rings`, `shift_ropes`). `taps` has the model leave the residual its context reads.
 //! `Dyn::flash_drafts` is one pass of the block and the choice of its tokens: each row's largest logit, or the best pair of a candidate and the token chosen
 //! before it (`kinds::PairPick`, kernels/block_draft.cu), which a DSpark drafter's Markov head is too.
+//!
+//! Beside a server's steps the blocks of several sequences are one pass (`Dyn::follow_blocks`), queued behind the step before the host has read it where a head's passes are (`Dyn::queue_blocks`,
+//! src/dynamic/behind.rs).
 
 use super::attn::AttnOp;
-use super::drawn::Guess;
+use super::behind::{Asked, Lists};
+use super::drawn::{Guess, Laid};
 use super::follow::Said;
 use super::lower::{item, role, Shape};
 use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, EXACT_ROWS, SLOTS, VERIFY_ROWS};
-use crate::dev::{Buf, Dev};
+use crate::dev::{Buf, Dev, Pinned};
 use crate::ffi::{err, Error, Result};
 use crate::kern::block_draft::{conv_refused, pairs_refused, KernBlockDraft};
 use crate::kern::TOPK;
@@ -378,9 +382,14 @@ pub(crate) fn guesses_beside(d: &ModelDesc, h: &ModelDesc) -> usize {
     }
 }
 
-/// The bytes a guessing row of the drafter `h` takes beside its logits: its choice among pairs (`BlockRun::room`).
+/// The bytes a guessing row of the drafter `h` takes beside its logits: its choice among pairs (`BlockRun::room`), and what the lists of the passes after a step have for it (`BlockRun::listed`).
 pub(super) fn row_bytes(h: &ModelDesc) -> usize {
-    front(h).and_then(|f| f.3).map_or(0, |p| 4 * (2 * TOPK + p.pick.top))
+    front(h).map_or(0, |f| listed_row(h) + f.3.map_or(0, |p| 4 * (2 * TOPK + p.pick.top)))
+}
+
+/// Of those bytes the lists' (`BlockRun::listed`).
+fn listed_row(h: &ModelDesc) -> usize {
+    4 * (6 + 2 * guesses(h))
 }
 
 /// What drafts beside a model that its family's loader loads whole on one GPU, and the tokens it guesses a round: the model's own draft head, or the block draft model in a directory of its own.
@@ -470,13 +479,23 @@ pub(super) struct BlockRun {
     /// Whether a block has the rows of the guesses asked of it and no more (`rows_for`), and the rows of each block of the pass that runs.
     cut: bool,
     each: std::cell::Cell<usize>,
+    /// The guessing rows it has that room for; and the lists of the passes (`lay`), as the host writes them and on the GPU, with how many of their values are taken since the GPU was waited for last. Some
+    /// values a guess: of the small things that `planned` counts (`SMALL`).
+    rows: usize,
+    host: Pinned,
+    lists: Buf,
+    laid: std::cell::Cell<usize>,
+    /// Where the list is of the guessing rows of the pass that runs, each its place among them and its row (`Dyn::move_listed`); 0: they are moved each by itself, or stand where they are read.
+    moves: std::cell::Cell<u64>,
+    how: Launched,
     /// A check's planted fault in the choice among pairs, or in those rows (`Astray`).
     pub astray: std::cell::Cell<Option<Astray>>,
 }
 
-/// The rows of a drafter's embedding that the model's table does not hold: their tokens in order, the rows, and room for where a pass's go.
+/// The rows of a drafter's embedding that the model's table does not hold: their tokens in order, for the host and on the GPU, the rows, and room for where a pass's go.
 struct OwnRows {
     tokens: Vec<u32>,
+    named: Buf,
     rows: Buf,
     pairs: Buf,
 }
@@ -501,16 +520,112 @@ pub(super) enum Astray {
     Cut,
 }
 
+/// How what a pass of a drafter's blocks does for each of its sequences is launched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Launched {
+    /// Once for all of them.
+    Once,
+    /// Once for each.
+    Each,
+    /// Once, each sequence with the guessing rows of the one after it: a planted fault, for a whole check to be run with it.
+    Beside,
+}
+
+/// A development build's GLYD_ENGINE_BLOCK_ONE: `0` a launch for each sequence, `beside` the planted fault; without it one for all.
+fn launched() -> Launched {
+    match crate::tune!("GLYD_ENGINE_BLOCK_ONE").as_deref() {
+        Some("0") => Launched::Each,
+        Some("beside") => Launched::Beside,
+        _ => Launched::Once,
+    }
+}
+
+/// The guessing rows of a pass of blocks of `each` rows, of which the first `first` guess nothing, one block for each sequence that asks for so many guesses (`asks`): their rows in the pass, a
+/// sequence's after those of the one before it; and of each sequence the first of its own among them, with how many they are.
+fn guessing(each: usize, first: usize, asks: impl Iterator<Item = usize>) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let (mut rows, mut spans) = (Vec::new(), Vec::new());
+    for (j, k) in asks.enumerate() {
+        spans.push((rows.len(), k));
+        rows.extend((0..k).map(|g| j * each + first + g));
+    }
+    (rows, spans)
+}
+
+/// The list by which a pass's guessing `rows` are moved to its last ones (`Dyn::move_listed`): the place of each among them, and its row; `spans` those of each sequence, in turn.
+fn moved_by(rows: &[usize], spans: &[(usize, usize)], how: Launched) -> Vec<i32> {
+    let by = if how == Launched::Beside && spans.len() > 1 { spans[0].1 } else { 0 };
+    (0..rows.len()).flat_map(|i| [i as i32, rows[(i + by) % rows.len()] as i32]).collect()
+}
+
+/// Where the lists are on the GPU that the choice among pairs reads of a pass's sequences (`KernBlockDraft::pairs`): two values a sequence of its guessing rows, and one of the token before them, by itself or by its
+/// row among the tokens at `tok`; and where the replies draw, the asks, and the places of the sequences' last tokens (0: each ask's numbers are from its first guess's on).
+#[derive(Clone, Copy, Default)]
+struct Chosen {
+    spans: u64,
+    last: u64,
+    tok: u64,
+    drawn: Option<Laid>,
+    pos: u64,
+}
+
 impl BlockRun {
     /// For the drafter `h`; None for a head of another form.
     pub(super) fn new(dev: &Dev, h: &ModelDesc) -> Result<Option<BlockRun>> {
         let Some((block, _, first, _)) = front(h) else { return Ok(None) };
         let [cand, val, scores] = Self::room(h, block - first)?;
+        let (rows, listed) = (block - first, Self::listed(h, block - first));
         let cut = match cut_asked() {
             Some(way) => way > 0 && (way > 1 || cuts(h)),
             None => cuts(h),
         };
-        Ok(Some(BlockRun { kern: KernBlockDraft::load(dev)?, cand, val, scores, own: None, cut, each: block.into(), astray: Default::default() }))
+        Ok(Some(BlockRun {
+            kern: KernBlockDraft::load(dev)?,
+            cand,
+            val,
+            scores,
+            own: None,
+            cut,
+            each: block.into(),
+            rows,
+            host: Pinned::new(listed)?,
+            lists: Buf::zeroed(listed)?,
+            laid: Default::default(),
+            moves: Default::default(),
+            how: launched(),
+            astray: Default::default(),
+        }))
+    }
+
+    /// The bytes of the lists of all passes after a step whose rows and whose guesses of a sequence are `rows` at most: the context's rows, and of each pass its guessing rows' places, the sequences' rows among them
+    /// and their last tokens, each pass's from a multiple of 8 bytes on.
+    fn listed(h: &ModelDesc, rows: usize) -> usize {
+        rows.max(1) * listed_row(h)
+    }
+
+    /// The passes that read the lists have run: their room is free.
+    fn lists_read(&self) {
+        self.laid.set(0);
+    }
+
+    /// `values` copied to the GPU behind what is queued: where they are there, at a multiple of 8 bytes.
+    ///
+    /// # Safety
+    /// The passes that read what was laid before `lists_read` was called last have run.
+    unsafe fn lay(&self, values: &[i32], s: crate::ffi::Stream) -> Result<u64> {
+        let at = self.laid.get().next_multiple_of(2);
+        if 4 * (at + values.len()) > self.host.bytes {
+            return err(format!("{WHAT}: lists of {} values of its passes, where there is room for {}", at + values.len(), self.host.bytes / 4));
+        }
+        let host = (self.host.ptr as *mut i32).add(at);
+        std::ptr::copy_nonoverlapping(values.as_ptr(), host, values.len());
+        super::copy_h2d_async(self.lists.ptr + 4 * at as u64, host as *const _, 4 * values.len(), s)?;
+        self.laid.set(at + values.len());
+        Ok(self.lists.ptr + 4 * at as u64)
+    }
+
+    /// Where the list is of the guessing rows of the pass that runs (`Dyn::move_listed`); 0: there is none.
+    pub(super) fn moves(&self) -> u64 {
+        self.moves.get()
     }
 
     /// The rows of a block of the drafter `h` of which `k` guesses are asked: those up to the last of them where the rows after it change nothing before them (`cuts`), else all of it.
@@ -548,12 +663,15 @@ impl BlockRun {
     /// The bytes of that room.
     #[cfg(feature = "dev")]
     pub(super) fn bytes(&self) -> usize {
-        self.cand.bytes + self.val.bytes + self.scores.bytes
+        self.cand.bytes + self.val.bytes + self.scores.bytes + self.lists.bytes
     }
 
     /// The same, for a pass's blocks of several sequences, `rows` guessing rows in all.
     pub(super) fn grow(&mut self, h: &ModelDesc, rows: usize) -> Result<()> {
         [self.cand, self.val, self.scores] = Self::room(h, rows)?;
+        let listed = Self::listed(h, rows);
+        (self.rows, self.host, self.lists) = (rows, Pinned::new(listed)?, Buf::zeroed(listed)?);
+        self.lists_read();
         Ok(())
     }
 }
@@ -581,6 +699,12 @@ pub(super) fn rides(h: &ModelDesc) -> bool {
 /// guesses checks the first of them.
 pub(super) fn cuts(h: &ModelDesc) -> bool {
     front(h).is_some() && h.layers.iter().flatten().all(|op| !matches!(op, Op::Attn(a) if !a.in_order))
+}
+
+/// The place after the last row that a step gives a sequence, `rows` of them from its place `n` on: where its block begins at the furthest when it is queued behind the step, for the host does not know yet
+/// which of the rows are kept. The room for the block (`Dyn::block_fits`) and its end (`Dyn::block_within`) are counted from there.
+pub(super) fn queued_from(n: usize, rows: usize) -> usize {
+    n + rows
 }
 
 /// The rows of a block of `block` whose first `first` guess nothing that make its first `k` guesses: two at least, for the block's convolutions and its tables are made for more than a row.
@@ -673,8 +797,9 @@ impl Dyn {
                 _ => return Err(what(format!("no row of its own of token {tok}"))),
             }
         }
-        let kept = OwnRows { rows: Buf::zeroed(rows.len() * 2)?, pairs: Buf::zeroed(8 * self.chunk)?, tokens };
+        let kept = OwnRows { named: Buf::zeroed(4 * tokens.len())?, rows: Buf::zeroed(rows.len() * 2)?, pairs: Buf::zeroed(8 * self.chunk)?, tokens };
         kept.rows.write(0, &rows)?;
+        kept.named.write(0, &kept.tokens.iter().map(|&t| t as i32).collect::<Vec<i32>>())?;
         let kb = self.kblock.as_mut().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
         kb.own = Some(kept);
         Ok(())
@@ -779,6 +904,20 @@ impl Dyn {
         self.kern.copy_rows(self.dev.stream, own.rows.ptr, own.pairs.ptr, (pairs.len() / 2) as i32, self.big.d.hidden as i32, self.big.slot(Slot::X))
     }
 
+    /// `embed_block` of the `n` tokens whose ids are at `ids` on the GPU alone.
+    ///
+    /// # Safety
+    /// `ids` holds n tokens of the vocabulary (int64), written on the engine's stream; X holds n rows.
+    unsafe fn embed_listed(&self, ids: u64, n: usize) -> Result<()> {
+        let (x, s) = (self.big.slot(Slot::X), self.dev.stream);
+        let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| &p.pack) else { return err("the embedding is not packed") };
+        self.lib.rows(e, ids, n as i64, x, s)?;
+        match self.kblock.as_ref().filter(|b| b.astray.get() != Some(Astray::Mask)).and_then(|b| Some((b, b.own.as_ref()?))) {
+            Some((b, own)) => b.kern.own_rows(s, (ids, n), (own.named.ptr, own.tokens.len()), own.rows.ptr, self.big.d.hidden, x),
+            None => Ok(()),
+        }
+    }
+
     /// The end of the places a block's rows may stand at: the context's, which the windows and the sequences' tables of blocks are made for, or before it the longest context the model takes, where
     /// the rotary tables end.
     fn blocks_end(&self) -> usize {
@@ -852,40 +991,189 @@ impl Dyn {
         front(&self.draft.as_ref()?.p.d).map(|f| self.blocks_of_pass(f.0))
     }
 
-    /// The tokens of the `rows` guessing rows of a pass of the drafter `dr` from its row `at` on, whose logits are its rows' from `out` on: each its candidate of the best score
-    /// after the token chosen before it, `last` before the first (`Pairs`), into `Part::tok`; or drawn by those scores, where `drawn` has the ask of the sequence and the numbers (`Dyn::lay_draws`).
+    /// The tokens of a pass's guessing rows of the drafter `dr`, which stand from its row `at` on and whose logits are its rows' from 0 on, `spans` those of each sequence (its first and how many, one
+    /// sequence's after the other's): each its candidate of the best score after the token chosen before it, the sequence's last token before its first (`Pairs`), into `Part::tok`; or drawn by those
+    /// scores, where its reply draws (`Dyn::lay_draws`). One launch of each kernel for all of them.
     ///
     /// # Safety
-    /// The pass's rows are in the drafter's slots, their logits in its room, and their work is queued on the engine's stream.
-    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, last: u32, (at, out, rows): (usize, usize, usize), drawn: (u64, u64, u64)) -> Result<()> {
+    /// The pass's rows are in the drafter's slots, their logits in its room, and their work is queued on the engine's stream; the lists `of` hold the same sequences.
+    unsafe fn block_pairs(&self, dr: &Draft, p: &Pairs, at: usize, spans: &[(usize, usize)], of: Chosen) -> Result<()> {
         let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
         let (Some(super::Mat::Dense(before, ..)), Some(super::Mat::Dense(after, ..))) = (dr.p.mats.get(p.before), dr.p.mats.get(p.after)) else {
             return err(format!("{WHAT}: its tables of pairs are not held as they are"));
         };
-        let s = self.dev.stream;
-        let (cand, val) = (kb.cand.ptr + (4 * out * TOPK) as u64, kb.val.ptr + (4 * out * TOPK) as u64);
-        self.kern.topk_rows(s, dr.p.logits.at(out, rows)?, dr.p.d.vocab as i32, rows as u32, cand, val)?;
-        let h = match p.hidden {
-            None => 0,
-            Some(w) => {
-                let h = dr.p.slot(Slot::In) + (out * p.pick.rank * 2) as u64;
-                self.lin(&dr.p.mats[w], dr.p.slot(Slot::H) + (at * dr.p.d.hidden * 2) as u64, rows, h)?;
-                h
-            }
-        };
+        let (s, all) = (self.dev.stream, spans.iter().map(|x| x.1).sum::<usize>());
+        if all > kb.rows {
+            return err(format!("{WHAT}: {all} guesses chosen among pairs, where there is room for {}", kb.rows));
+        }
         let (skip, wrong) = (4 * left_out(kb) as u64, kb.astray.get() == Some(Astray::Scores));
         let tables = if wrong { (after.ptr, before.ptr, p.vocab) } else { (before.ptr, after.ptr, p.vocab) };
-        kb.kern.pairs(
-            s,
-            &p.pick,
-            (cand + skip, val + skip),
-            h,
-            tables,
-            last,
-            rows,
-            (dr.p.tok.ptr + 4 * out as u64, kb.scores.ptr + (4 * out * p.pick.top) as u64, self.sums_at(out, rows)),
-            drawn,
-        )
+        let given = (dr.p.tok.ptr, kb.scores.ptr, self.sums_at(0, all));
+        // (the sequences of a launch, the first and how many: all of them, or each by itself)
+        let n = if kb.how == Launched::Each { 1 } else { spans.len().max(1) };
+        for (j, some) in spans.chunks(n).enumerate().map(|(i, some)| (i * n, some)) {
+            let (out, rows) = (some[0].0, some.iter().map(|x| x.1).sum::<usize>());
+            let of_row = |b: &Buf| b.ptr + (4 * out * TOPK) as u64;
+            self.kern.topk_rows(s, dr.p.logits.at(out, rows)?, dr.p.d.vocab as i32, rows as u32, of_row(&kb.cand), of_row(&kb.val))?;
+            let states = p.hidden.map(|w| (w, dr.p.slot(Slot::In)));
+            if let Some((w, h)) = states {
+                let from = dr.p.slot(Slot::H) + ((at + out) * dr.p.d.hidden * 2) as u64;
+                self.lin(&dr.p.mats[w], from, rows, h + (out * p.pick.rank * 2) as u64)?;
+            }
+            let cand = (kb.cand.ptr + skip, kb.val.ptr + skip);
+            let last = (of.spans + 8 * j as u64, of.last + 4 * j as u64, of.tok);
+            let (drawn, pos) = of.drawn.map_or(((0, 0, 0), 0), |l| (l.of(j), if of.pos > 0 { of.pos + 4 * j as u64 } else { 0 }));
+            kb.kern.pairs(s, &p.pick, cand, states.map_or(0, |x| x.1), tables, last, some.len(), given, drawn, pos)?;
+        }
+        Ok(())
+    }
+
+    /// The `k` guessing rows of a pass of `n` rows of the drafter `p` to the pass's last rows, where its head reads them, by the list at `pairs` (each its place among them and its row): one launch and one copy
+    /// a slot for the rows of all sequences, by way of the model's X, which holds nothing once the drafter's first operation has read it.
+    ///
+    /// # Safety
+    /// The pass's rows are in the drafter's slots (its layers are queued on the engine's stream), and the list has k places below k and rows below n.
+    pub(super) unsafe fn move_listed(&self, p: &super::Part, pairs: u64, n: usize, k: usize) -> Result<()> {
+        let (s, x, w) = (self.dev.stream, &self.big.slots[Slot::X as usize], p.d.hidden * 2);
+        if k * w > x.bytes || k > n {
+            return err(format!("{WHAT}: {k} guessing rows of a pass of {n} moved by way of a slot of {} bytes", x.bytes));
+        }
+        // (what the head reads: the rows normed, or the residual and the output that the final norm adds to it)
+        let read = p.d.final_norm.map_or(vec![Slot::H], |f| vec![Slot::X, f.1]);
+        for slot in read {
+            let to = p.slot(slot) + ((n - k) * w) as u64;
+            self.kern.copy_rows(s, p.slot(slot), pairs, k as i32, p.d.hidden as i32, x.ptr)?;
+            super::copy_d2d_async(to, x.ptr, k * w, s)?;
+        }
+        Ok(())
+    }
+
+    /// A pass of the drafter `dr` over blocks of `each` rows, each row a part of its own (`parts`), whose slots, places and last keys' places are at `at` on the GPU, queued: the logits of its rows `guessing` are
+    /// its room's, in order, and their rows its last (moved there by the list at `moves`, or each by itself where that is 0). `toks`: the rows' tokens; None: their embeddings are in the model's X.
+    ///
+    /// # Safety
+    /// As `forward`; the pass before that wrote the lists at `at` by the host has run.
+    unsafe fn block_pass(
+        &mut self,
+        dr: &Draft,
+        (parts, each): (Vec<super::rows::Part>, usize),
+        (guessing, moves): (Vec<usize>, u64),
+        toks: Option<&[u32]>,
+        at: (u64, u64, u64),
+    ) -> Result<()> {
+        let (n, asked) = (parts.len(), guessing.len());
+        (self.parts, self.guess_rows) = (parts, guessing);
+        self.lead.set(n);
+        if let Some(b) = &self.kblock {
+            b.each.set(each);
+            b.moves.set(moves);
+        }
+        self.both.set(true);
+        let r = toks.map_or(Ok(()), |t| self.embed_block(t));
+        // (a row in order reads keys from a window before its own position on, up to a block before the last key's)
+        let r = r.and_then(|()| self.row_tables_of(at.0, at.2, n, each)).and_then(|()| self.forward(&dr.p, n, (at.1, at.2), asked));
+        self.both.set(false);
+        self.lead.set(0);
+        self.parts.clear();
+        self.guess_rows.clear();
+        self.kblock.iter().for_each(|b| b.moves.set(0));
+        r
+    }
+
+    /// A block drafter's work behind a step that the host has not read (`Dyn::queue_behind`), whose lists are `at`: the context of every row of the step (`ran`), kept or not, and behind it a block for
+    /// each sequence of `asked`, those that want the most guesses first, as many in a pass as it holds. Their guesses go to `Lists::guesses` with their chances, a sequence's after those of the one before it.
+    ///
+    /// The step's own lists name the context's rows. A block begins after the last row that was kept, which the GPU has found (`kept_rows`): its rows' places and its first token are made there too. The keys
+    /// that a row not kept leaves are never read: they stand behind the last one kept, where the block's rows write their own before any of them reads, and none reads past its block's end; and the next step's
+    /// rows of the sequence, which begin there as well, write over those.
+    ///
+    /// # Safety
+    /// As `queue_behind`; every one of `asked` has blocks for its block's places after all of its rows (`Dyn::behind_room`), and the passes that the lists of the drafter were laid for last have run.
+    pub(super) unsafe fn queue_blocks(&mut self, dr: &Draft, at: &Lists, ran: &[super::follow::Run], asked: &[Asked]) -> Result<()> {
+        let (block, noise, first, pairs) = front(&dr.p.d).ok_or_else(|| Error("a block's guesses of a head of another form".into()))?;
+        let (n, s, w) = (ran.len(), self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
+        let rt = self
+            .paged
+            .as_ref()
+            .and_then(|pg| pg.rows.as_ref())
+            .ok_or_else(|| Error(format!("{WHAT} that follows several sequences, whose keys are not in pools")))?;
+        let own = (rt.slot_at(), rt.pos_at());
+        super::copy_d2d_async(dr.p.slot(Slot::Hid), self.big.slot(super::head::state(&dr.p.d)), n * w, s)?;
+        self.parts = ran.iter().map(|&(slot, row0, start, rows)| self.part_of(slot, row0, rows, start)).collect::<Result<Vec<_>>>()?;
+        let r = self.context_pass(dr, n, (n, n), own);
+        self.parts.clear();
+        r?;
+        let Some(most) = asked.first() else { return Ok(()) };
+        // (blocks of as many rows as the most guesses asked of one need, where the drafter's rows read none after them)
+        let each = self.kblock.as_ref().map_or(block, |b| b.rows_for(&dr.p.d, most.want));
+        let per = self.blocks_of_pass(each);
+        if per == 0 {
+            return err(format!("{WHAT}: a pass without room for a block of {each} rows"));
+        }
+        for a in asked {
+            if a.want == 0 || first + a.want > each {
+                return err(format!("{WHAT}: {} guesses asked of a block of {each} rows", a.want));
+            }
+            self.block_within(queued_from(a.pos, a.rows), each)?;
+        }
+        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        kb.lists_read();
+        // (for the replies that draw, one copy for the passes of all: where a sequence's first guess is made in its pass, and the place of it were none of its rows kept but the first, from which each pass
+        // counts on to the one it guesses at)
+        let mut firsts = Vec::with_capacity(asked.len());
+        for some in asked.chunks(per) {
+            let spans = guessing(each, first, some.iter().map(|a| a.want)).1;
+            firsts.extend(some.iter().zip(spans).map(|(a, x)| Guess { slot: a.slot, token: a.pos + 2, row: x.0, nth: Some(0), many: a.want }));
+        }
+        let drawn = self.lay_draws(&firsts)?;
+        // (the planted faults: a block's first token that of the sequence of the block after it, whose row the list has behind its own; and the blocks laid behind every row of the step, so that the keys of
+        // those not kept are not written over, and are read)
+        let (token_beside, unkept) = at.faults;
+        let from = at.from + if token_beside && asked.len() < at.rows { 4 } else { 0 };
+        let behind = match unkept {
+            true => kb.lay(&asked.iter().map(|a| (queued_from(a.pos, a.rows) - 1) as i32).collect::<Vec<i32>>(), s)?,
+            false => at.pos_of(0),
+        };
+        let out = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?.asked.ptr;
+        let ids32 = self.tok.as_ref().map_or(0, |b| b.ptr);
+        let mut done = 0;
+        for (lo, some) in asked.chunks(per).enumerate().map(|(i, some)| (i * per, some)) {
+            let (nb, of) = (some.len() * each, |list: u64| list + 4 * lo as u64);
+            let (rows, spans) = guessing(each, first, some.iter().map(|a| a.want));
+            let made = rows.len();
+            if 4 * made > dr.p.tok.bytes {
+                return err(format!("{WHAT}: {made} guesses of a pass, where there is room for {}", dr.p.tok.bytes / 4));
+            }
+            let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+            // (the pass's own lists: its guessing rows' places, and the sequences' rows among them)
+            let mut lists = moved_by(&rows, &spans, kb.how);
+            lists.extend(spans.iter().flat_map(|x| [x.0 as i32, x.1 as i32]));
+            let laid = kb.lay(&lists, s)?;
+            let moves = if kb.how == Launched::Each || !super::moves(&rows, nb) { 0 } else { laid };
+            kb.kern.rows(s, (of(at.slots), of(behind), of(from)), (self.big.tok.ptr, noise), (some.len(), each), out, (at.ids, ids32))?;
+            self.embed_listed(at.ids, nb)?;
+            // (each row's part says whose it is; the places on the GPU are the ones that are read)
+            let parts = some.iter().enumerate().flat_map(|(j, a)| (0..each).map(move |r| (a.slot, j * each + r, a.pos + 1 + r)));
+            let parts = parts.map(|(slot, row0, start)| self.part_of(slot, row0, 1, start)).collect::<Result<Vec<_>>>()?;
+            self.block_pass(dr, (parts, each), (rows, moves), None, (out, out + 4 * nb as u64, out + 8 * nb as u64))?;
+            let drawn = drawn.map(|l| l.after(lo));
+            match (pairs, drawn) {
+                (Some(p), _) => {
+                    let of = Chosen { spans: laid + 8 * made as u64, last: of(from), tok: self.big.tok.ptr, drawn, pos: of(at.pos_of(0)) };
+                    self.block_pairs(dr, &p, nb - made, &spans, of)?
+                }
+                (None, Some(l)) => self.draw_spans(dr, l, of(at.pos_of(0)), &spans)?,
+                (None, None) => {}
+            }
+            super::copy_d2d_async(at.guesses + 4 * done as u64, dr.p.tok.ptr, 4 * made, s)?;
+            // (the guesses whose chances nobody makes: the list keeps the zeros it was made with)
+            match self.sums_at(0, dr.p.tok.bytes / 4) {
+                0 => {}
+                sums => self.kern.row_chances(s, at.own, sums, made, at.sure + 4 * done as u64)?,
+            }
+            done += made;
+        }
+        self.mark("draft head: the blocks' tokens")
     }
 
     /// A block drafter's work after a step (`Dyn::follow_rows`): the context of the rows the model kept, `rows` (each its row at `from`, its slot and its position, a sequence's in
@@ -939,20 +1227,22 @@ impl Dyn {
             return err(format!("{WHAT}: a pass without room for a block of {each} rows"));
         }
         f.waited(0);
-        // (the rows not kept leave gaps: the runs between them copied one after another)
-        let mut i = 0;
-        while i < n {
-            let k = (i..n).take_while(|&j| rows[j].0 == rows[i].0 + j - i).count();
-            super::copy_d2d_async(dr.p.slot(Slot::Hid) + (i * w) as u64, from + (rows[i].0 * w) as u64, k * w, s)?;
-            i += k;
+        // (the rows not kept leave gaps: a step's few rows in one launch, else the runs between the gaps copied one after another)
+        let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+        kb.lists_read();
+        if n <= kb.rows && w.is_multiple_of(16) && kb.how != Launched::Each && rows.windows(2).any(|r| r[1].0 != r[0].0 + 1) {
+            let pairs: Vec<i32> = rows.iter().enumerate().flat_map(|(i, r)| [i as i32, r.0 as i32]).collect();
+            self.kern.copy_rows(s, from, kb.lay(&pairs, s)?, n as i32, (w / 2) as i32, dr.p.slot(Slot::Hid))?;
+        } else {
+            let mut i = 0;
+            while i < n {
+                let k = (i..n).take_while(|&j| rows[j].0 == rows[i].0 + j - i).count();
+                super::copy_d2d_async(dr.p.slot(Slot::Hid) + (i * w) as u64, from + (rows[i].0 * w) as u64, k * w, s)?;
+                i += k;
+            }
         }
         self.parts = context;
-        // (a check that holds the blocks' passes to rows with their own bits: so are the context's, all in this one pass)
-        #[cfg(feature = "dev")]
-        let own = self.exact_pass.replace(self.exact_pass.get() || self.blocks_held.is_some());
         let r = self.context_pass(dr, n, tabled, (ps, pp));
-        #[cfg(feature = "dev")]
-        self.exact_pass.set(own);
         self.parts.clear();
         r?;
         let mut out = vec![Vec::new(); seqs.len()];
@@ -965,8 +1255,9 @@ impl Dyn {
         }
         for (pass, some) in asks.chunks(per).enumerate() {
             // the blocks: each row's slot, its position, and its last key, the block's end
-            let (mut toks, mut meta, mut guessing) = (Vec::new(), vec![Vec::new(); 3], Vec::new());
+            let (mut toks, mut meta) = (Vec::new(), vec![Vec::new(); 3]);
             let mut blocks: Vec<super::follow::Run> = Vec::new();
+            let (guessing, spans) = guessing(each, first, some.iter().map(|x| x.1));
             for (j, &(i, k)) in some.iter().enumerate() {
                 let q = &seqs[i];
                 // (a check's planted fault: behind the context of the sequence of the block after it, where that one's own block lies, so that no key of a context is written over)
@@ -982,7 +1273,6 @@ impl Dyn {
                     blocks.push((slot, j * each + r, at + r, 1));
                     [slot, at + r, at + each - 1].iter().zip(&mut meta).for_each(|(&x, m)| m.push(x as i32));
                 }
-                guessing.extend((0..k).map(|g| j * each + first + g));
             }
             let (nb, asked) = (toks.len(), guessing.len());
             if 4 * asked > dr.p.tok.bytes {
@@ -995,28 +1285,23 @@ impl Dyn {
             let f = self.follows.as_ref().ok_or_else(|| Error("a step followed by a head with no room for it".into()))?;
             f.asked.write(0, &meta.concat())?;
             let (bs, bp, bl) = (f.asked.ptr, f.asked.ptr + 4 * nb as u64, f.asked.ptr + 8 * nb as u64);
-            (self.parts, self.guess_rows) = (parts_of(self, &blocks)?, guessing);
-            self.lead.set(nb);
-            self.kblock.iter().for_each(|b| b.each.set(each));
-            self.both.set(true);
-            // (a row in order reads keys from a window before its own position on, up to a block before the last key's)
-            let r = self.embed_block(&toks).and_then(|()| self.row_tables_of(bs, bl, nb, each)).and_then(|()| self.forward(&dr.p, nb, (bp, bl), asked));
-            self.both.set(false);
-            self.lead.set(0);
-            self.parts.clear();
-            self.guess_rows.clear();
-            r?;
+            // (the pass's lists in one copy: its guessing rows' places, the sequences' rows among them, and their last tokens)
+            let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+            let mut lists = moved_by(&guessing, &spans, kb.how);
+            lists.extend(spans.iter().flat_map(|x| [x.0 as i32, x.1 as i32]));
+            lists.extend(some.iter().map(|&(i, _)| seqs[i].next[seqs[i].next.len() - 1] as i32));
+            let laid = kb.lay(&lists, s)?;
+            let of = Chosen { spans: laid + 8 * asked as u64, last: laid + 8 * (asked + some.len()) as u64, ..Default::default() };
+            let moves = if kb.how == Launched::Each || !super::moves(&guessing, nb) { 0 } else { laid };
+            let parts = parts_of(self, &blocks)?;
+            self.block_pass(dr, (parts, each), (guessing, moves), Some(&toks), (bs, bp, bl))?;
             if let Some(p) = pairs {
                 // (the guessing rows are the pass's last now, each sequence's after those of the one before it: `logits_pass`)
                 let first =
                     |(row, &(i, many)): (usize, &(usize, usize))| Guess { slot: seqs[i].slot as usize, token: token_of(&seqs[i], 0), row, nth: Some(0), many };
                 let firsts: Vec<Guess> = some.iter().enumerate().map(first).collect();
-                let laid = self.lay_draws(&firsts)?;
-                let mut at = 0;
-                for (j, &(i, k)) in some.iter().enumerate() {
-                    self.block_pairs(dr, &p, seqs[i].next[seqs[i].next.len() - 1], (nb - asked + at, at, k), laid.map_or((0, 0, 0), |l| l.of(j)))?;
-                    at += k;
-                }
+                let drawn = self.lay_draws(&firsts)?;
+                self.block_pairs(dr, &p, nb - asked, &spans, Chosen { drawn, ..of })?;
             } else {
                 let of = |&(i, k): &(usize, usize)| {
                     (0..k).map(move |g| Guess { slot: seqs[i].slot as usize, token: token_of(&seqs[i], g), row: 0, nth: Some(g), many: 1 })
@@ -1045,15 +1330,25 @@ impl Dyn {
     /// # Safety
     /// As `follow_blocks`; `slots` and `pos` are the rows' on the GPU.
     unsafe fn context_pass(&self, dr: &Draft, n: usize, tabled: (usize, usize), (slots, pos): (u64, u64)) -> Result<()> {
-        if tabled.0 > 0 {
-            self.row_tables_of(slots, pos, tabled.0, 0)?;
-        }
-        for (i, op) in dr.p.d.context.iter().enumerate() {
-            match op {
-                Op::Attn(a) => self.attn_keys(&dr.p, a, tabled, pos)?,
-                _ => self.op(&dr.p, 0, i, op, n, (pos, pos))?,
+        // (a check that holds the blocks' passes to rows with their own bits: so are the context's, all in this one pass)
+        #[cfg(feature = "dev")]
+        let own = self.exact_pass.replace(self.exact_pass.get() || self.blocks_held.is_some());
+        let run = || -> Result<()> {
+            if tabled.0 > 0 {
+                self.row_tables_of(slots, pos, tabled.0, 0)?;
             }
-        }
+            for (i, op) in dr.p.d.context.iter().enumerate() {
+                match op {
+                    Op::Attn(a) => self.attn_keys(&dr.p, a, tabled, pos)?,
+                    _ => self.op(&dr.p, 0, i, op, n, (pos, pos))?,
+                }
+            }
+            Ok(())
+        };
+        let r = run();
+        #[cfg(feature = "dev")]
+        self.exact_pass.set(own);
+        r?;
         self.mark("draft head: the context's keys")
     }
 
@@ -1111,8 +1406,11 @@ impl Dyn {
             let guess = |g: usize, many: usize| Guess { slot: self.seq, token: n0 + 1 + g, row: g, nth: Some(g), many };
             match pairs {
                 Some(p) => {
-                    let laid = self.lay_draws(&[guess(0, rows)])?;
-                    self.block_pairs(dr, &p, last, (first, 0, rows), laid.map_or((0, 0, 0), |l| l.of(0)))?;
+                    let drawn = self.lay_draws(&[guess(0, rows)])?;
+                    let kb = self.kblock.as_ref().ok_or_else(|| Error(format!("{WHAT}: its kernels are not loaded")))?;
+                    kb.lists_read();
+                    let laid = kb.lay(&[0, rows as i32, last as i32], s)?;
+                    self.block_pairs(dr, &p, first, &[(0, rows)], Chosen { spans: laid, last: laid + 8, drawn, ..Default::default() })?;
                 }
                 None => self.draw_guesses(dr, &(0..rows).map(|g| guess(g, 1)).collect::<Vec<_>>(), 0)?,
             }
@@ -1154,6 +1452,37 @@ mod tests {
         (kinds, d)
     }
 
+    /// The guessing rows of a pass's blocks, one sequence's after the other's whatever each asks for, and the list they are moved by: each to its own place, and with the fault planted those of the sequences to
+    /// each other's.
+    #[test]
+    fn the_guessing_rows_of_a_pass_are_named_a_sequence_after_the_other() {
+        use super::{guessing, moved_by, Launched};
+        // (blocks of eight whose first row guesses nothing: seven, two and one guess)
+        let (rows, spans) = guessing(8, 1, [7, 2, 1].into_iter());
+        assert_eq!(rows, [1, 2, 3, 4, 5, 6, 7, 9, 10, 17]);
+        assert_eq!(spans, [(0, 7), (7, 2), (9, 1)]);
+        let pairs = |rows: &[usize], how| moved_by(rows, &spans, how).chunks(2).map(|x| (x[0] as usize, x[1] as usize)).collect::<Vec<_>>();
+        assert_eq!(pairs(&rows, Launched::Once), rows.iter().copied().enumerate().collect::<Vec<_>>());
+        assert_eq!(pairs(&rows, Launched::Beside)[..4], [(0, 9), (1, 10), (2, 17), (3, 1)]);
+        // (one sequence alone has no other's; blocks whose first row guesses too)
+        assert_eq!(moved_by(&[1, 2], &[(0, 2)], Launched::Beside), [0, 1, 1, 2]);
+        assert_eq!(guessing(16, 0, [2, 1].into_iter()), (vec![0, 1, 16], vec![(0, 2), (2, 1)]));
+    }
+
+    /// A block that is queued behind a step ends at the place it was given room up to or before it, whichever of the step's rows are kept, and at that place where all of them are. Room for the block of a step
+    /// that keeps its first row alone would be passed by every guess that is kept.
+    #[test]
+    fn a_block_behind_a_step_has_room_whichever_rows_are_kept() {
+        let (n, each) = (40, 8);
+        for rows in 1..=16 {
+            // (as the kernel lays it, whose first row stands at the place after the last row kept: the step's first one and `kept` guesses)
+            let end = |kept: usize| (n + kept) + 1 + each;
+            let room = super::queued_from(n, rows) + each;
+            assert!((0..rows).all(|kept| end(kept) <= room), "{rows} rows");
+            assert_eq!((end(rows - 1), end(rows - 1) - end(0)), (room, rows - 1));
+        }
+    }
+
     /// A drafter's block of 16 is checked in one pass of 16 rows beside attentions and plain feed-forwards; beside experts, whose kernels for few rows take
     /// eight, in passes of 8. What a plan keeps for it holds its matrices at the level, and more for longer passes.
     #[test]
@@ -1163,6 +1492,7 @@ mod tests {
         let target = crate::runtime::drafter::Target { hidden: big.hidden, vocab: kinds.desc.vocab, layers: big.layers.len() };
         let h = super::lower(&crate::runtime::drafter::describe_drafter(&c, target, None).unwrap(), &big).unwrap();
         assert_eq!((super::checked_rows(&big, &h), EXACT_ROWS), (16, 16));
+        assert!(super::rides(&h) && super::super::behind::unqueued_by(&h).is_none(), "its blocks are queued behind a server's steps");
         let experts = lowered("Mellum2.1-12B-A2.5B-Instruct").1;
         assert!(experts.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_))));
         assert_eq!((super::checked_rows(&experts, &h), VERIFY_ROWS), (8, 8));
@@ -1189,6 +1519,9 @@ mod tests {
             let d = crate::runtime::drafter::describe_drafter(&c, crate::runtime::drafter::Target { hidden, vocab, layers }, None).unwrap();
             let h = super::lower(&d, &big).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
             let (block, _, first, _) = super::front(&h).unwrap();
+            // (what follows a server's sequences has its passes queued behind the steps too: `behind::unqueued_by`)
+            assert!(super::rides(&h), "{name}");
+            assert_eq!(super::super::behind::unqueued_by(&h), None, "{name}");
             (super::cuts(&h), (1..=block - first).map(|k| super::rows_asked(block, first, k)).collect::<Vec<_>>())
         };
         assert_eq!(of("a DSpark release", 2688, 131_072, 52), (true, vec![2, 3, 4, 5, 6, 7, 8]));

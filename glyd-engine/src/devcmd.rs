@@ -49,8 +49,14 @@
 //!                                                             run that drafts against plain steps (CASE+block, +block-mean, +spark, +wide, +own: a block draft model beside the case's model, in five forms)
 //!   glyd-engine passrowscheck [--plant slots]   the attention of a draft head's rows of several sequences, some of them asked for a guess, and of a block draft model's: each row read through its own
 //!                                                             sequence's slot, held to the kernel that reads it through its own table (src/logits/pass_rows.rs)
+//!   glyd-engine earlycheck CASE [--dir MODEL] [--level L] [--k 3] [--rows 1,2,3] [--plant all|NAME,NAME] [--of early|choice|beside|prepare] [--steps N]   every step of 1 to 64 rows with launches that begin before the one before them has ended,
+//!                                                             bit for bit against launches that wait for it, without graphs and with; --plant: each such kernel's launches begun without their wait; --of: the same of a router's choice by the warp's
+//!                                                             reductions, of launches on a second stream beside others, or of an indexer's rows and their attention's prepared in one launch (src/logits/early.rs)
 //!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every
 //!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
+//!   glyd-engine promptscheck [CASE[:LEVEL] ...]   the scores of prompts that share a launch of the gated delta rule's kernels and of the convolution before it, held to the bit to the same pass with a launch
+//!                                                             each, and those with an n-gram table's rows gathered while the GPU works to those gathered first, on small random models
+//!                                                             (src/logits/at_once.rs)
 //!   glyd-engine launchcheck CASE[:LEVEL] ... | CASE --dir DIR [--level L] [--rows 100,700] [--users 1,8,16,17,32,64]   the kernels a prompt's pass and a step launch, and which of them are the older
 //!                                                             ones: with a release's own widths on a whole Hopper GPU one that should not be there fails (src/logits/launched.rs)
 //!   glyd-engine turnscheck MODEL [--plant word|space]   conversations of the tokenizer in MODEL, a turn longer each time, made into ids with the pieces of the turns before and whole: the same ids (src/tok/turns.rs)
@@ -95,7 +101,7 @@
 //!   glyd-engine kvprefill [--chunk 256] [--prefixes 0,1024,4096,8192] [--reps 20]   the prompt attention over 12-bit pages at gemma-4-12B's shapes against the pages unpacked to a bf16 ring and the bf16 kernel on it
 //!   glyd-engine kvdecode [--lens 40,1024,4096] [--ctx 32768] [--reps 100]   a decode row's attention over 12-bit pages against a bf16 cache of the same values, and its token's 12-bit write, us a call (8 kv heads of 128 with 32 query heads, gemma-4-12B's and the Qwen3.5 layout's shapes)
 //!   glyd-engine topkcheck [--no-weights]                      the sampling kernels' 64 largest logits of a row and sum of its exponentials against the host's; the rows the draws see (penalties, a bias, masks put on them) made on the GPU against the host's; a draw's totals, bins and tokens and the weights of every float (but with --no-weights) to the bit
-//!   glyd-engine blockdraftcheck [--plant conv|walk|sure|draws] a block draft model's kernels (its convolutions, its choice among pairs) against the CPU reference's definitions on made-up values (src/kcheck_block.rs)
+//!   glyd-engine blockdraftcheck [--plant conv|walk|sure|beside|draws]   a block draft model's kernels (its convolutions, its choice among pairs) against the CPU reference's definitions on made-up values (src/kcheck_block.rs)
 //!   glyd-engine samplecheck CASE [--users N] [--tokens T] [--vocab V] [--split C --devices A,B | --tp A,B]   a random model's requests of every sampling (a grammar, penalties, a bias, an allowed list, flat top-p, min-p, top-k 200, plain) at once through the scheduler, the rows their draws see made on the GPU: each against its run alone (log-probabilities to the bit) and the host's draws, no row read on the host; on stages or across GPUs, each against one GPU's; the host's time a step both ways
 //!   glyd-engine promptlpcheck CASE [--tokens N] [--top K]     #576: a random model's prompt read for its log-probabilities through the scheduler (`prompt_logprobs`): one for each token after the first, each the engine's own row's, the rows within the kind's bound of the CPU f32 reference's, a second run of the text the same bits, and the figures of the prompt's own passes within a bound of a token a step's
 //!   glyd-engine sampletime DIR PROMPT [--new N] [--ctx N]     a Qwen3.5 or Nemotron-H model's decode speed by greedy steps, by sampled ones from the GPU's candidates and from the row on the host (the same tokens)
@@ -129,7 +135,8 @@
 //!   glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48 | --scan 64x8] [--layers 48] [--mb 604] [--no-check]   the gated delta rule, or a Mamba-2 scan, with states written now and then and rows run again from their notes, against a state written after every row: bits, then a step's time (src/kcheck35.rs)
 //!   glyd-engine attncheck                                     the attention kind's kernels against an fp64 CPU attention, each family's head and arithmetic (src/dynamic/attn.rs)
 //!   glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--ctx 32768] [--reps 200]   a decode row's attention over bf16 pages at gemma-4-12B's and the Qwen3.5 layout's shapes, us a call in a graph: the parts kernel against the library's (src/dynamic/attn.rs)
-//!   glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR]   the mixture-of-experts layer (src/moe.rs) against the CPU reference on random routers and Int5, Int6 and Int4 experts, and its speed (src/kcheck_moe.rs)
+//!   glyd-engine stepattnbench [--shapes 0,1,2] [--rows 1,4,16] [--lens 256,1024] [--together 1,4] [--units 0,128] [--ctx 32768] [--reps 200] [--mb 256]   a step's attention by the decode attention and by the tiles of keys, each alone, us a call in a graph, with their grids (src/kern/step_attn/bench.rs)
+//!   glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR | --choice all|plant]   the mixture-of-experts layer (src/moe.rs) against the CPU reference on random routers and Int5, Int6 and Int4 experts, and its speed (src/kcheck_moe.rs)
 //!   glyd-engine cpuexperts [--bits 4|5|6] [--threads N] [--kernel auto|scalar|neon|avx2|avx512] [--experts N] [--pairs N] [--reps N] [--tokens N] [--misses M,M,...]   the CPU half of the sparse experts (src/cpu_experts.rs) timed on this computer: Nemotron 3 Super's experts made at random, pairs a second and GB/s read, a decode token's time for M missed experts
 //!   glyd-engine nhkernels IN_DIR OUT_DIR                      Nemotron's kernels on the inputs tools/nemotron_ref.py wrote (src/kcheck_nh.rs); nhlayers DIR IO_DIR: layers of the real model or of a random tiny one with mixture-of-experts layers; nhtoy DIR IO_DIR [--expert-cache GIB|auto|auto:GIB] [--offload-mode MODE] [--cpu-threads N]: a few of its layers as a model (or the whole model through the expert cache, one eager run); nhdecode DIR OUT_DIR --layers L,L [--tokens N]: some layers of a glyd-v7 directory decoded to bf16; nhrandom OUT [--latent N]: a random model at Nemotron 3.5 Lightning's widths
 //!   glyd-engine scancheck                                     a Mamba-2 prompt's scan on random inputs, token by token, in five launches and in one, against the recurrence in 64 bits on the host, and with a planted mistake; and a reply's rows with states written now and then (src/kcheck_nh.rs)
@@ -260,6 +267,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
             Ok(())
         }
         "attndecode" => glyd_engine::dynamic::attn::time_decode(a),
+        "stepattnbench" => glyd_engine::dynamic::attn::time_steps(a),
         "rowcheck" if a.has("speed") => glyd_engine::kcheck_rows::speed(),
         "rowcheck" => {
             if !glyd_engine::kcheck_rows::run()? {
@@ -319,7 +327,9 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "packcheck" => glyd_engine::packcheck::check(a),
         "usercheck" => glyd_engine::logits::users_check(a),
         "passrowscheck" => glyd_engine::logits::pass_rows::check(a),
+        "earlycheck" => glyd_engine::logits::early::check(a),
         "readrowscheck" => glyd_engine::logits::read_rows::check(a),
+        "promptscheck" => glyd_engine::logits::at_once::check(a),
         "launchcheck" => glyd_engine::logits::launched::check(a),
         "turnscheck" => glyd_engine::tok::turns::check(a),
         "samplecheck" => glyd_engine::logits::sample_check(a),

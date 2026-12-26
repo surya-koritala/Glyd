@@ -97,6 +97,11 @@ impl Laid {
     pub(super) fn of(&self, j: usize) -> (u64, u64, u64) {
         (self.asks + (ASK * j) as u64, self.points, self.lists)
     }
+
+    /// The same without its first `n` asks: those of a pass whose sequences stand behind so many others.
+    pub(super) fn after(&self, n: usize) -> Laid {
+        Laid { asks: self.asks + (ASK * n) as u64, rows: self.rows + 4 * n as u64, ..*self }
+    }
 }
 
 /// Where the rows are that guesses are drawn at: a list of them and, where they are of other places than the asks', the places of the rows the first guesses are made at, with how many guesses were made
@@ -404,6 +409,30 @@ impl Dyn {
         self.kern.topk_rows(s, dr.p.logits.at(first, rows)?, dr.p.d.vocab as i32, rows as u32, cand.ptr, val.ptr)?;
         let tok = dr.p.tok.ptr + 4 * first as u64;
         self.kern.guess_rows(s, (cand.ptr, val.ptr), at.rows, (laid.asks, laid.points), (at.pos, at.guess), n, (tok, self.sums_at(first, rows)), laid.lists)
+    }
+
+    /// The guesses of the drafter `dr`'s pass of blocks drawn by the asks `laid`, one for all of a sequence's: `spans` the first row of each sequence among the pass's logits, which the ask names too, and how
+    /// many it has, those with the most first; `pos` the places of the rows they go on from (`Places::pos`). A launch for every first guess, one for every second, and so on, each a row further on.
+    ///
+    /// # Safety
+    /// As `draw_laid`.
+    pub(super) unsafe fn draw_spans(&self, dr: &Draft, laid: Laid, pos: u64, spans: &[(usize, usize)]) -> Result<()> {
+        let Some((cand, val)) = self.drawn.as_ref().and_then(|x| x.top.as_ref()) else { return err("guesses drawn with no room for their candidates") };
+        let (s, rows) = (self.dev.stream, spans.iter().map(|x| x.1).sum::<usize>());
+        if 4 * TOPK * rows > cand.bytes {
+            return err(format!("guesses drawn among the candidates of {rows} rows, where there is room for {}", cand.bytes / (4 * TOPK)));
+        }
+        self.kern.topk_rows(s, dr.p.logits.at(0, rows)?, dr.p.d.vocab as i32, rows as u32, cand.ptr, val.ptr)?;
+        for d in 0..spans.first().map_or(0, |x| x.1) {
+            let (n, by) = (spans.iter().take_while(|x| x.1 > d).count(), (4 * TOPK * d) as u64);
+            let sums = match self.sums_at(0, rows) {
+                0 => 0,
+                at => at + 8 * d as u64,
+            };
+            let of = (dr.p.tok.ptr + 4 * d as u64, sums);
+            self.kern.guess_rows(s, (cand.ptr + by, val.ptr + by), laid.rows, (laid.asks, laid.points), (pos, d), n, of, laid.lists)?;
+        }
+        Ok(())
     }
 
     /// The guesses `at` of the drafter `dr`'s pass, their rows counted from row `first` of its logits, drawn for the sequences whose replies draw, behind the pass.

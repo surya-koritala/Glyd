@@ -1,5 +1,6 @@
 //! A pass's products by the model's own matrices, held for `sumcheck` (src/logits/sums.rs): the rows each one read, what it gave, and the kernels that ran it. The same rows can be laid in the place of
-//! a later run's, so that two ways of making a product are held to the same sums, whatever the layers before it gave.
+//! a later run's, so that two ways of making a product are held to the same sums, whatever the layers before it gave. Or those of its draft model's passes (`Dyn::hold_drafts`): by the draft model's own
+//! matrices, and by the LM head it shares with the model.
 
 use super::{Dyn, Mat};
 use crate::ffi::{err, Error, Result};
@@ -15,10 +16,13 @@ fn laid_to_zero(i: usize, of: usize) -> bool {
     ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) % 100 < of as u64
 }
 
+/// Where the numbers of a draft model's matrices begin, past every one of the model's (`Held::mat`).
+const DRAFTS: usize = 1 << 32;
+
 /// A product held.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(crate) struct Held {
-    /// The matrix's place in the model's description, and its first tensor's name.
+    /// The matrix's place in the model's description (a draft model's: in its own, from `DRAFTS` on), and its first tensor's name.
     pub mat: usize,
     pub name: String,
     pub rows: usize,
@@ -49,6 +53,10 @@ struct Asked {
     layers: Vec<usize>,
     /// The model's own LM head too.
     head: bool,
+    /// A draft model's matrices, each by where it lies, its number and its name: every product by one of them is held.
+    drafts: Vec<(usize, usize, String)>,
+    /// Whether nothing is held for now (`Products::rest`).
+    rests: bool,
     /// The inputs to lay in, in the order the products come (none: each product reads its own).
     given: Vec<Held>,
     /// Whether the products are held on all of `ZEROS`, and not on the rows as they came alone.
@@ -153,7 +161,23 @@ impl Products {
     }
 
     pub fn on(&self) -> bool {
-        self.with(|a| a.is_some())
+        self.with(|a| a.as_ref().is_some_and(|a| !a.rests))
+    }
+
+    /// Whether the passes from here on are run as if no product were held, until this is taken back.
+    pub fn rest(&self, on: bool) {
+        self.with(|a| a.iter_mut().for_each(|a| a.rests = on));
+    }
+
+    /// How many products were held so far.
+    pub fn count(&self) -> usize {
+        self.with(|a| a.as_ref().map_or(0, |a| a.held.len()))
+    }
+
+    /// The number and the name of `w` where it is a draft model's own.
+    fn draft_of(&self, w: &Mat) -> Option<(usize, String)> {
+        let at = w as *const Mat as usize;
+        self.with(|a| a.as_ref().and_then(|a| a.drafts.iter().find(|d| d.0 == at)).map(|d| (d.1, d.2.clone())))
     }
 
     /// The products of `layers`, and with `head` those of the LM head, in the passes from here on, on the inputs `given` where there are any.
@@ -184,33 +208,41 @@ fn layer_of(name: &str) -> Option<usize> {
 }
 
 impl Dyn {
-    /// `lin_as`, held where `products` asks for the matrix's layer.
+    /// `run`, which makes the product y [m, rows] = x [m, cols] by `w` (`lin_as`, or a launch that makes another one with it), held where `products` asks for the matrix's layer.
     ///
     /// # Safety
     /// As `lin`.
-    pub(super) unsafe fn lin_held(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+    pub(super) unsafe fn lin_held(&self, w: &Mat, (x, m, y): (u64, usize, u64), run: &dyn Fn() -> Result<()>) -> Result<()> {
+        if let Some(at) = self.products.draft_of(w) {
+            // SAFETY: as the caller's.
+            return self.hold_own(w, at, (x, m, y), false, run);
+        }
         let mat = self.big.mats.iter().position(|v| std::ptr::eq(v, w));
         let name = mat.and_then(|k| self.big.d.mats[k].members.iter().find(|n| layer_of(n).is_some()).cloned());
-        let (Some(mat), Some(name)) = (mat, name) else { return self.lin_as(w, x, m, y) };
+        let (Some(mat), Some(name)) = (mat, name) else { return run() };
         let layer = layer_of(&name);
         if !layer.is_some_and(|l| self.products.asks(l)) {
-            return self.lin_as(w, x, m, y);
+            return run();
         }
         // SAFETY: as the caller's.
-        self.hold_own(w, (mat, name), (x, m, y), false, &|| unsafe { self.lin_as(w, x, m, y) })
+        self.hold_own(w, (mat, name), (x, m, y), false, run)
     }
 
-    /// `lin_wide_as`, held where `products` asks for the LM head and `w` is the model's own.
+    /// `lin_wide_as`, held where `products` asks for the LM head and `w` is the model's own, or where it is a draft model's.
     ///
     /// # Safety
     /// As `lin_wide`.
-    pub(super) unsafe fn head_held(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+    pub(super) unsafe fn head_held(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<()> {
+        if let Some(at) = self.products.draft_of(w) {
+            // SAFETY: as the caller's.
+            return self.hold_own(w, at, (x, m, y), true, &|| unsafe { self.lin_wide_as(w, x, m, y, guess) });
+        }
         let lm = self.big.d.lm;
         if !std::ptr::eq(&self.big.mats[lm], w) || !self.products.with(|a| a.as_ref().is_some_and(|a| a.head)) {
-            return self.lin_wide_as(w, x, m, y);
+            return self.lin_wide_as(w, x, m, y, guess);
         }
         // SAFETY: as the caller's.
-        self.hold_own(w, (lm, self.head_name()), (x, m, y), true, &|| unsafe { self.lin_wide_as(w, x, m, y) })
+        self.hold_own(w, (lm, self.head_name()), (x, m, y), true, &|| unsafe { self.lin_wide_as(w, x, m, y, guess) })
     }
 
     /// The name of the LM head's matrix, its first tensor's.
@@ -218,7 +250,7 @@ impl Dyn {
         self.big.d.mats[self.big.d.lm].members.first().cloned().unwrap_or_default()
     }
 
-    /// `hold` of one of the model's own matrices, where it is whole on this GPU and its rows can be read back; else its name is kept among those not looked at.
+    /// `hold` of one of the model's or its draft model's own matrices, where it is whole on this GPU and its rows can be read back; else its name is kept among those not looked at.
     ///
     /// # Safety
     /// As `lin`.
@@ -362,9 +394,10 @@ impl Dyn {
         ran
     }
 
-    /// Rows `at` to `at + n` of matrix `mat` of the model (past its own, a shared expert's: `Dyn::shared_mat`) as they stand for its weights (bf16), read back by way of `room` (n rows of it).
+    /// Rows `at` to `at + n` of matrix `mat` of the model (past its own, a shared expert's: `Dyn::shared_mat`; from `DRAFTS` on its draft model's) as they stand for its weights (bf16), read back by way of `room` (n rows of it).
     pub(crate) fn weights_of(&self, mat: usize, at: usize, n: usize, room: &crate::dev::Buf) -> Result<Vec<u16>> {
-        let w = match self.big.mats.get(mat) {
+        let of = mat.checked_sub(DRAFTS).map_or_else(|| self.big.mats.get(mat), |k| self.draft.as_ref().and_then(|d| d.p.mats.get(k)));
+        let w = match of {
             Some(Mat::Packed(p)) => Ok(p),
             Some(w) => Err(w),
             None => Ok(self.shared_mat(mat).ok_or_else(|| Error(format!("no matrix {mat}")))?),
@@ -386,6 +419,20 @@ impl Dyn {
         Ok(out)
     }
 
+    /// The holding of the products of this engine's draft model or draft head begun: every one by its own matrices, and those of the LM head, on the inputs `given` where there are any; of the passes that `Products::rest`
+    /// leaves in, which are to be the draft model's own (the model's steps read its LM head too). The names of the matrices.
+    pub(crate) fn hold_drafts(&self, given: Vec<Held>) -> Result<Vec<String>> {
+        let p = &self.draft.as_ref().ok_or_else(|| Error("the products of no draft model".into()))?.p;
+        let named = |k: usize| p.d.mats[k].members.first().cloned().unwrap_or_else(|| format!("matrix {k}"));
+        // (the tables it reads by row are no products, nor has it a head of its own where it reads the model's)
+        let shared = matches!(p.d.first, super::Op::MtpIn { .. });
+        let own = |&k: &usize| if k == p.d.lm { !shared } else { k != p.d.embed };
+        let drafts: Vec<_> = (0..p.mats.len()).filter(own).map(|k| (&p.mats[k] as *const Mat as usize, DRAFTS + k, named(k))).collect();
+        let names = drafts.iter().map(|d| d.2.clone()).collect();
+        self.products.with(|a| *a = Some(Asked { head: true, given, drafts, rests: true, ..Asked::default() }));
+        Ok(names)
+    }
+
     /// The holding of this model's products (`Products::begin`, `Products::end`).
     pub(crate) fn products(&self) -> std::sync::Arc<Products> {
         self.products.clone()
@@ -402,6 +449,20 @@ mod tests {
             let n = (0..100_000).filter(|&i| laid_to_zero(i, of)).count();
             assert!(n.abs_diff(1000 * of) < 300, "{n} of 100,000 for {of} in a hundred");
         }
+    }
+
+    #[test]
+    fn no_product_is_held_while_they_rest() {
+        let p = Products::default();
+        assert!(!p.on());
+        p.begin(&[0], true, Vec::new());
+        assert!(p.on() && p.asks(0));
+        p.rest(true);
+        assert!(!p.on());
+        p.rest(false);
+        assert!(p.on() && p.count() == 0);
+        p.end();
+        assert!(!p.on());
     }
 
     #[test]

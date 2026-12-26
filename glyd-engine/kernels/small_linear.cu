@@ -35,6 +35,7 @@ __device__ __forceinline__ void small_put(bf16* y, size_t i, float s, int floats
 // Row blockIdx.x of x times W's rows: a warp a row of W, the rows spread over gridDim.y blocks (a decode step's one row of x would
 // otherwise leave the product to one block); 16-byte loads where K and the rows allow them.
 extern "C" __global__ void small_linear(const bf16* x, int xs, const bf16* W, bf16* y, int ys, int N, int K, int floats) {
+    waits_first();
     const bf16* xr = x + (size_t)blockIdx.x * xs;
     const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const bool wide = small_wide(xr, W, K);
@@ -48,6 +49,7 @@ extern "C" __global__ void small_linear(const bf16* x, int xs, const bf16* W, bf
 // small_linear's: lane l adds the products of the 16-byte words l, l + 32, ... in their order, then warp_sum and one rounding. Grid [ceil(M / 8), ceil(N / 32)], 256 threads. K and xs multiples of 8, x and W on
 // 16 bytes. A place of the last block past M or N repeats the last row and is not written.
 extern "C" __global__ void __launch_bounds__(256) small_linear_rows(const bf16* x, int xs, const bf16* W, bf16* y, int ys, int M, int N, int K, int floats) {
+    waits_first();
     constexpr int TR = 8, TO = 4;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = blockIdx.x * TR, o0 = (blockIdx.y * 8 + w) * TO;

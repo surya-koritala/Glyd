@@ -78,8 +78,17 @@ pub unsafe fn max_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32) -> Res
 ///
 /// # Safety
 /// As there.
-pub unsafe fn launch_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32, _: Stream, _: &mut [*mut c_void]) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32, _: bool, _: Stream, _: &mut [*mut c_void]) -> Result<()> {
     err("clusters are Hopper's: not on AMD's GPUs")
+}
+
+/// `Device::launch_early`.
+///
+/// # Safety
+/// As there.
+pub unsafe fn launch_early(_: CuFunction, _: [u32; 3], _: [u32; 3], _: u32, _: Stream, _: &mut [*mut c_void]) -> Result<()> {
+    err("a launch before the one before it has ended is Hopper's: not on AMD's GPUs")
 }
 
 /// The handle of an allocation, for another process: not asked of HIP yet (`SHARES`).
@@ -183,6 +192,13 @@ unsafe extern "C" fn set_func_attribute(_f: *mut c_void, _attr: c_int, _v: c_int
     0
 }
 
+/// (What is asked of a kernel is the class of NVIDIA's GPUs its code was made for: none.)
+unsafe extern "C" fn get_func_attribute(v: *mut c_int, _attr: c_int, _f: *mut c_void) -> c_int {
+    // SAFETY: the caller's out-pointer.
+    unsafe { *v = 0 };
+    0
+}
+
 /// The table by `sym` (HIP's name to its address; the adapters' where HIP's differ).
 ///
 /// # Safety
@@ -191,6 +207,7 @@ unsafe fn table(sym: &dyn Fn(&str) -> *mut c_void) -> std::result::Result<Driver
     Driver::resolve_with(&|n| match n {
         "cuDeviceGetAttribute" if !sym("hipDeviceGetAttribute").is_null() => get_attribute as *mut c_void,
         "cuFuncSetAttribute" => set_func_attribute as *mut c_void,
+        "cuFuncGetAttribute" => get_func_attribute as *mut c_void,
         _ => NAMES.iter().find(|p| p.0 == n).map_or(std::ptr::null_mut(), |p| sym(p.1)),
     })
 }

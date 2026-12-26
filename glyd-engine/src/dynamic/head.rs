@@ -433,7 +433,7 @@ impl Dyn {
             // SAFETY: the table's row `prev` (prev below the vocabulary: a token), the head's slots and its logits' rows (block + 1 of them); synchronized below.
             unsafe {
                 copy_d2d_async(dr.p.slot(Slot::Proj), table.ptr + (prev as usize * rank * 2) as u64, rank * 2, s)?;
-                self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias)?;
+                self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias, true)?;
                 self.kern.logits_add(s, row, bias, vocab)?;
                 self.kern.argmax_rows(s, row, vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
                 self.draw_guesses(dr, &[Guess { slot: self.seq, token: n0 + 1 + j, row: 0, nth: Some(j), many: 1 }], j)?;

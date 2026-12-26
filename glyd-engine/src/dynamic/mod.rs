@@ -6,6 +6,8 @@ pub mod adapters;
 pub mod alice;
 #[cfg(feature = "dev")]
 mod apart;
+mod aside;
+mod at_once;
 pub mod attn;
 mod behind;
 #[cfg(feature = "dev")]
@@ -16,6 +18,8 @@ mod comp;
 pub mod deepseek_v4;
 mod draft_model;
 mod drawn;
+#[cfg(feature = "dev")]
+pub(crate) mod early;
 pub use draft_model::DraftModel;
 pub(crate) use drawn::asked as guesses_drawn;
 #[cfg(feature = "dev")]
@@ -116,15 +120,18 @@ mod swap;
 pub mod tables;
 pub mod tp;
 pub mod tp_cache;
+mod two;
 #[cfg(test)]
 mod whole_hopper;
 
 use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;
+use self::tables::Gather;
+use crate::aside::{Aside, Place};
 use crate::dense_hopper::Steps;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
-use crate::ffi::{err, Error, Lib, Result};
+use crate::ffi::{err, Error, Lib, Result, Stream};
 use crate::gemma4::rotary;
 use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::KernG4;
@@ -1275,6 +1282,15 @@ impl Stage {
 }
 
 impl Op {
+    /// The matrices of a gated mix of the residual's streams: the down product's, the up product's and, before a layer's half, the inject product's.
+    pub(crate) fn gated_mix(&self) -> Option<(usize, usize, Option<usize>)> {
+        match *self {
+            Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => Some((down, up, Some(inject))),
+            Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => Some((down, up, None)),
+            _ => None,
+        }
+    }
+
     /// The matrix the operation multiplies by, the ring it reads or writes, the state it carries.
     pub(crate) fn mats(&self) -> Vec<usize> {
         match *self {
@@ -1458,6 +1474,8 @@ struct Part {
     ram: Option<crate::dense_ram::DenseRam>,
     /// The tables read by rows held on the host (`ModelDesc::host`, src/dynamic/tables.rs), by matrix.
     host: Vec<(usize, tables::HostTable)>,
+    /// The bf16 values the checkpoint holds of the gated mixes' matrices, by matrix, from the load to `Dyn::hold_mixes`, which takes them (`mix_values`).
+    mixes: std::collections::BTreeMap<usize, Vec<u16>>,
     slots: Vec<Buf>,
     logits: LogitRows,
     tok: Buf,
@@ -1479,6 +1497,20 @@ impl Part {
         }
     }
 
+    /// The matrices `down`, `up` and `inject` of a gated mix, where each is whole: packs, and an inject matrix in bf16.
+    fn mix_mats(&self, down: usize, up: usize, inject: Option<usize>) -> Option<crate::mix_parts::Mats<'_>> {
+        let whole = |w: usize| match &self.mats[w] {
+            Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
+            _ => None,
+        };
+        let inject = match inject.map(|w| &self.mats[w]) {
+            None => 0,
+            Some(Mat::Dense(b, ..)) => b.ptr,
+            Some(_) => return None,
+        };
+        Some(crate::mix_parts::Mats { down: whole(down)?, up: whole(up)?, inject, d: self.d.hidden, streams: self.d.streams() })
+    }
+
     /// Small tensor `i`'s fp32 block scales where it is released in FP8, else 0 (a kernel's null: the values as they are).
     fn scales(&self, i: usize) -> u64 {
         self.small_sc.get(i).and_then(Option::as_ref).map_or(0, |b| b.ptr)
@@ -1491,6 +1523,13 @@ impl Part {
             + self.small_sc.iter().flatten().map(|b| b.bytes).sum::<usize>()
             + self.moe.iter().map(|b| b.bytes()).sum::<usize>()
             + self.ram.as_ref().map_or(0, |r| r.bytes().0)
+            + self.of_layers().filter_map(|p| p.unpacked.get()).map(|b| b.bytes).sum::<usize>()
+    }
+
+    /// The packed matrices of the layers: the model's own but for its embedding and its LM head, and the two of each shared expert, which its block holds. Not the routed experts'.
+    fn of_layers(&self) -> impl Iterator<Item = &PackBuf> {
+        let own = self.mats.iter().enumerate().filter(|(k, _)| *k != self.d.embed && *k != self.d.lm).filter_map(|(_, w)| w.packed_opt());
+        own.chain(self.moe.iter().filter_map(|b| b.shared()).flat_map(|sx| [&sx.up, &sx.down]))
     }
 
     /// The part's weights as loaded by the family's own loader, with its activations and outputs.
@@ -1502,7 +1541,7 @@ impl Part {
         let mut small_sc = l.small_sc;
         small_sc.resize_with(l.small.len(), || None);
         let plans = fuse::Plans::new(l.mats.iter().map(Mat::fused).collect());
-        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, slots, logits, tok, val, plans })
+        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, mixes: l.mixes, slots, logits, tok, val, plans })
     }
 }
 
@@ -2334,7 +2373,16 @@ fn load_part(
         })
         .collect::<Result<_>>()?;
     let moe = experts(&ck, layout)?;
-    Part::from_loaded(d, Loaded { mats, small, small_sc, moe, ram, host, ..Loaded::default() }, rows, out)
+    let mixes = if crate::mix_parts::plain::own_values(dev) && !rows::exact() { mix_values(&ck, &d, v7.is_some(), want)? } else { Default::default() };
+    Part::from_loaded(d, Loaded { mats, small, small_sc, moe, ram, host, mixes, ..Loaded::default() }, rows, out)
+}
+
+/// The down and up matrices of the gated mixes of `d` in bf16 as the checkpoint has them, those `want` names: for the kernels that multiply by them so (`mix_parts::plain`), which the codes of the same matrices, made at the load at
+/// the nearest, would give a rounding that a release does not have. Not one that a save (`saved`) holds packed: its codes are all there is of it.
+fn mix_values(ck: &Checkpoint, d: &ModelDesc, saved: bool, want: Option<&[bool]>) -> Result<std::collections::BTreeMap<usize, Vec<u16>>> {
+    let packed = |k: usize| saved && d.mats[k].members.iter().any(|m| ck.get(&format!("{}.glyd_data", m.trim_end_matches(".weight"))).is_some());
+    let mixes = d.layers.iter().flatten().filter_map(Op::gated_mix).flat_map(|(down, up, _)| [down, up]);
+    mixes.filter(|&k| want.is_none_or(|w| w[k]) && !packed(k)).map(|k| Ok((k, crate::weights::item_words_as(ck, &d.mats[k], &d.stored)?))).collect()
 }
 
 /// What a family's loader puts on the GPU for its description: the matrices, the FP8 ones, the small tensors, the blocks of experts.
@@ -2350,6 +2398,8 @@ pub struct Loaded {
     pub moe: Vec<Box<dyn MoeBlock>>,
     /// The tables read by rows held on the host, by matrix (src/dynamic/tables.rs).
     pub host: Vec<(usize, tables::HostTable)>,
+    /// `Part::mixes`; empty: none, and the mixes are of what their packs hold.
+    pub mixes: std::collections::BTreeMap<usize, Vec<u16>>,
 }
 
 /// A draft model on the executor: its part, its tokens a round, and the positions [the queries', the last key's] its attention reads at; a draft head's
@@ -2408,6 +2458,8 @@ pub struct Dyn {
     skinny: crate::skinny::SkinnyKern,
     /// The products of a pass of more than 64 rows on a whole Hopper GPU (src/dense_hopper.rs); None on every other.
     many: Option<crate::dense_hopper::DenseHopper>,
+    /// The second stream, for launches beside others of the pass (src/aside.rs, src/dynamic/aside.rs), where the model has some that go there.
+    aside: Option<Aside>,
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
@@ -2448,6 +2500,8 @@ pub struct Dyn {
     start: std::cell::Cell<usize>,
     /// In a pass over several sequences: the attention's preparation made for every row at once (its keys and values to 12-bit pages), its attention by sequence.
     prepped: std::cell::Cell<bool>,
+    /// The attention over an indexer's picks whose rows that indexer's launch has prepared with its own (`idx_mean_lead`): its ring, and how many rows.
+    picks_prepared: std::cell::Cell<Option<(usize, usize)>>,
     ws: Buf,
     done: Buf,
     /// The decoded-then-dense way for long chunks (ModelDesc::decoded): the library's or our own dense product, the decoded matrix's room, the GPU's code, and
@@ -2589,7 +2643,7 @@ pub struct Dyn {
     at: std::cell::Cell<Option<usize>>,
     head_rows: Vec<usize>,
     /// In such a pass: its first rows that decode, a token of a sequence each, whose operations on their caches and states run as one for all of them (`Dyn::op_lead`,
-    /// `attn::Dyn::attn_lead`, `Dyn::mla`, through `rows::RowTabs`); 0: none.
+    /// `attn::Dyn::attn_lead`, `Dyn::mla`, through `rows::RowTabs`); 0: none. A graph's padding rows are among them, which have no part: it may be more than `parts` (`rows::behind_lead`).
     lead: std::cell::Cell<usize>,
     /// The pass's leading rows that decode (a token of a sequence each, as a decode step computes it); the rows after them are a
     /// prompt's. `usize::MAX`: every row decodes (a step, a draft's passes); 0: a prompt's chunk. Read by the products (`lin_whole`: a pass of 17 rows and more that all decode), and with exact
@@ -2597,6 +2651,8 @@ pub struct Dyn {
     pub(super) dec: std::cell::Cell<usize>,
     /// The end of a pass for the rows that are read alone (src/dynamic/read_rows.rs).
     pub(crate) few: read_rows::Few,
+    /// Prompts that share a launch of a recurrent layer's kernels (src/dynamic/at_once.rs).
+    pub(crate) at_once: at_once::AtOnce,
     /// Exact replies: `exact_self_check` has passed on this engine.
     exact_checked: bool,
     /// Exact replies held one a pass on this engine (`rows::ExactWay::OneAPass`, said by `Dyn::take_exact_way`): its passes take the kernels they take without the
@@ -2628,6 +2684,9 @@ pub struct Dyn {
     /// The products of packed matrices are made in another order of their sums (`Dyn::round_otherwise`), by its number, and how many have been: a check's.
     #[cfg(feature = "dev")]
     other_order: std::cell::Cell<Option<(u32, u32)>>,
+    /// The most rows of a launch of `Dyn::lin_streams` in the passes of each number of tokens up to `EXACT_ROWS`: a check's (`Dyn::stream_launches`).
+    #[cfg(feature = "dev")]
+    stream_most: std::cell::Cell<[u16; rows::EXACT_ROWS + 1]>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
     /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
@@ -2692,6 +2751,9 @@ pub struct Dyn {
     row_procs: Vec<Option<crate::sampler::Proc>>,
     /// The draws the next launched step makes itself, one for each of its sampled rows (`ModelStep::draw_rows`).
     row_draws: Vec<Option<crate::sampler::Draw>>,
+    /// What is put on those rows themselves before (`ModelStep::lay`), and the lists that go to the GPU for it.
+    row_laid: Vec<Option<crate::sampler::Proc>>,
+    laid: Option<crate::kern::LaidRows>,
     procg: Option<crate::kern::ProcGpu>,
     sums: Option<Buf>,
     /// The room a prompt's log-probabilities are made in, by its own passes (src/dynamic/score.rs).
@@ -3559,7 +3621,7 @@ impl Dyn {
         let beside = draft.as_ref().filter(|_| flash.is_some()).map(|x| x.dir);
         // (a draft model is packed lossy here: the big model checks every draft token, so its precision moves only how many are kept; a draft head of the model
         // at the model's layout, a chunk's rows (it reads each prompt row's streams), its rings after the model's, its LM head and embedding the model's)
-        let draft = match draft {
+        let mut draft = match draft {
             None => None,
             Some(x) if matches!(x.desc.first, Op::MtpIn { .. }) => {
                 let mut hd = x.desc;
@@ -3590,6 +3652,12 @@ impl Dyn {
                 head: None,
             }),
         };
+        // (what a draft model's or a release's own draft head's matrices give is guesses, or read by later ones, and nothing of the model reads it)
+        for m in draft.iter_mut().flat_map(|x| x.p.mats.iter_mut()) {
+            if let Mat::Packed(p) = m {
+                p.guesses = true;
+            }
+        }
         let mut e = Dyn::build(dev, big, draft, ropes, layout, st, o)?;
         if let Some(at) = beside {
             e.own_rows(at, &ck)?;
@@ -3743,7 +3811,15 @@ impl Dyn {
         st: Stage,
         o: &Opts,
     ) -> Result<Dyn> {
-        Dyn::from_parts(dev, d, Loaded { mats, f8, small, small_sc: Vec::new(), moe, ram: None, host: Vec::new() }, ropes, layout, st, o)
+        Dyn::from_parts(
+            dev,
+            d,
+            Loaded { mats, f8, small, small_sc: Vec::new(), moe, ram: None, host: Vec::new(), mixes: Default::default() },
+            ropes,
+            layout,
+            st,
+            o,
+        )
     }
 
     /// A model its family's loader put on the GPU, whatever it holds (`Loaded`).
@@ -3953,6 +4029,7 @@ impl Dyn {
         }
         let ws = Buf::zeroed(need)?;
         let done = Buf::zeroed(4 << 18)?;
+        let aside = aside::made(&lib, &skinny, &[Some(&big), draft.as_ref().map(|x| &x.p)], many.is_some(), ch)?;
         let host = Pinned::new(4096)?;
         let (kglm, kmoe, hcp) = (crate::kern::KernGlm::load(&dev)?, crate::moe::MoeKern::load(&dev)?, Buf::zeroed(ch * 24 * 4)?);
         // (the split mixing projection's sums: as the model's streams round, one buffer for every block's)
@@ -4069,6 +4146,7 @@ impl Dyn {
             km,
             skinny,
             many,
+            aside,
             big,
             draft,
             lookup: None,
@@ -4094,6 +4172,7 @@ impl Dyn {
             moe_sc,
             start: std::cell::Cell::new(0),
             prepped: std::cell::Cell::new(false),
+            picks_prepared: std::cell::Cell::new(None),
             ws,
             done,
             blas,
@@ -4185,6 +4264,7 @@ impl Dyn {
             lead: std::cell::Cell::new(0),
             dec: std::cell::Cell::new(usize::MAX),
             few: read_rows::Few::default(),
+            at_once: at_once::AtOnce::default(),
             exact_checked: false,
             exact_one: false,
             rgraphs: Vec::new(),
@@ -4199,6 +4279,8 @@ impl Dyn {
             exact_pass: std::cell::Cell::new(false),
             #[cfg(feature = "dev")]
             other_order: Default::default(),
+            #[cfg(feature = "dev")]
+            stream_most: Default::default(),
             exact_ws: std::cell::OnceCell::new(),
             exact_most: std::cell::OnceCell::new(),
             #[cfg(feature = "dev")]
@@ -4236,6 +4318,8 @@ impl Dyn {
             status_from: None,
             row_procs: Vec::new(),
             row_draws: Vec::new(),
+            row_laid: Vec::new(),
+            laid: None,
             procg: None,
             sums: None,
             score: None,
@@ -4244,6 +4328,7 @@ impl Dyn {
             vis: None,
             lora: None,
         };
+        e.hold_mixes()?;
         // (a group of GPUs: every one's engine made before any one's first pass, src/dynamic/tp.rs)
         if let Some(c) = tp::comm() {
             c.barrier()?;
@@ -4443,6 +4528,31 @@ impl Dyn {
         self.first_takes(p, m) && self.skinny.first_rows_take(&p.pack, p.whole_rows())
     }
 
+    /// Whether the products of `m` rows by `p`, up to 16, whatever the rows are, are those of whole rows (src/skinny/whole.rs): of a smaller matrix than that tile has. Exact replies keep theirs.
+    fn whole_takes(&self, p: &PackBuf, m: usize) -> bool {
+        m <= crate::skinny::FIRST_ROWS && !self.even_sums() && self.skinny.whole_takes(&p.pack, p.whole_rows())
+    }
+
+    /// The copies in bf16 of the model's smaller matrices that those products then read (`PackBuf::unpacked`), `most` bytes of them at the most (`LoadPlan::copies`): a layer's and its shared expert's, in the order they
+    /// are loaded, and no matrix whose bytes come from the computer's memory for each pass. Their bytes, 0 where nothing here reads a copy.
+    pub fn unpack_small(&self, most: u64) -> Result<u64> {
+        use crate::skinny::whole;
+        if whole::here().is_none_or(|w| w.reads != whole::Reads::Copy) || self.big.ram.is_some() {
+            return Ok(0);
+        }
+        let mut made = 0;
+        for p in self.big.of_layers() {
+            let bytes = whole::copy_bytes(p.pack.rows as usize, p.pack.cols as usize);
+            let small = whole::shape(p.whole_rows(), p.pack.cols as usize);
+            if small && self.whole_takes(p, 1) && p.unpacked.get().is_none() && made + bytes <= most {
+                let copy = self.skinny.unpacked(self.dev.stream, &p.pack)?;
+                made += p.unpacked.set(copy).map_or(0, |()| bytes);
+            }
+        }
+        self.dev.sync()?;
+        Ok(made)
+    }
+
     /// Whether a pass of `m` rows, over 16, has the kernels of a step's rows: one whose rows all decode; and on a whole Hopper GPU (`dense_hopper::Steps`) any pass of so many rows, a short prompt's or the
     /// end of a long one too.
     fn as_a_step(&self, m: usize) -> bool {
@@ -4452,6 +4562,22 @@ impl Dyn {
     /// Whether the products of `m` rows by `p`, a step's, are by the tile that all processors share (src/skinny.rs `tile`): of the matrices whose few-row products are the engine's.
     fn tile_takes(&self, p: &PackBuf, m: usize) -> bool {
         self.as_a_step(m) && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && (self.skinny_takes(p, 1) || self.first_takes(p, 1))
+    }
+
+    /// Whether a product of `m` rows by `p` is by that tile because it only makes guesses, on a GPU where the model's have the library's (`SkinnyKern::guesses_take`), or a head's: 17 to 64 rows, a step's or a prompt's; by a
+    /// draft model's own matrix (`PackBuf::guesses`), or for one (`guess`) by the LM head it shares with the model. A greedy reply is the model's own tokens whatever is guessed, and so is one that draws by a seed; one
+    /// that names none is right by the chance each guess was drawn with, which is read from the sums the guess itself was drawn from (src/dynamic/drawn.rs). So no reading of replies stands between a guess and the
+    /// faster kernel, as one does for the model's own products (`dense_hopper::Steps`). Exact replies keep their products here too.
+    fn guess_tile_takes(&self, p: &PackBuf, m: usize, guess: bool) -> bool {
+        (p.guesses || guess) && !self.even_sums() && self.skinny.guesses_take(&p.pack, p.whole_rows(), m)
+    }
+
+    /// Whether the products of `m` rows by `p`, a shared expert's, are the shared tile's where the model's own are by the tiles of a step's rows (`dense_hopper::Steps::Tiles`): on an engine that launches a shared expert beside the
+    /// other experts, on a second stream, where the tiles of a step's rows may not go because their blocks wait for one another (`aside::stands_aside`). In a pass that keeps to one stream too, so that a row's bits are the same in both.
+    fn keeps_the_tile(&self, p: &PackBuf, m: usize) -> bool {
+        self.aside.as_ref().is_some_and(|a| a.made_for(crate::aside::Place::SharedExpert))
+            && self.step_takes(p, m).is_some()
+            && self.skinny.head_takes(&p.pack, p.whole_rows(), m)
     }
 
     /// Whether the products of `m` rows by `p`, over 16, are by the tile of 1 to 16 rows in launches of so many (`dense_hopper::Steps::First`).
@@ -4486,7 +4612,8 @@ impl Dyn {
         }
         #[cfg(feature = "dev")]
         if self.products_held() {
-            return self.lin_held(w, x, m, y);
+            // SAFETY: as the caller's.
+            return self.lin_held(w, (x, m, y), &|| unsafe { self.lin_as(w, x, m, y) });
         } else if self.products.named() {
             return self.lin_named(w, m, || self.lin_as(w, x, m, y));
         }
@@ -4527,25 +4654,50 @@ impl Dyn {
         own(y)
     }
 
+    /// `lin` of `n` tokens of `streams` rows each, x and y of rows `d` wide (a draft head's input of the model's streams). A pass whose tokens each have the bits they have alone has this product in launches of
+    /// no more rows than have theirs (`choice::stream_rows`): it has several rows a token, so that a few tokens beside each other would be past that number, and a guess would turn on how many there are.
+    /// GLYD_ENGINE_HEAD_STREAMS=0 in a development build: all of a pass's rows at once, as before (`usercheck` of a model with streams has to find such launches; where more rows have other bits it finds other chances of the head's guesses too).
+    unsafe fn lin_streams(&self, w: &Mat, x: u64, (n, streams): (usize, usize), y: u64, d: usize) -> Result<()> {
+        let rows = n * streams;
+        let own = self.exact_rows_most();
+        let most = match crate::tune!("GLYD_ENGINE_HEAD_STREAMS").as_deref() {
+            Some("0") => rows,
+            _ => choice::stream_rows(n, streams, self.dec.get() >= n, own),
+        };
+        #[cfg(feature = "dev")]
+        if n <= rows::EXACT_ROWS {
+            let mut seen = self.stream_most.get();
+            seen[n] = seen[n].max(most.min(rows) as u16);
+            self.stream_most.set(seen);
+        }
+        (0..rows).step_by(most.max(1)).try_for_each(|at| {
+            let by = (at * d * 2) as u64;
+            self.lin(w, x + by, most.min(rows - at), y + by)
+        })
+    }
+
     /// `lin` of a head, y [m, rows] of floats: the same products with their sums as they are, not rounded to 16 bits, at which one or two in fifty rows' best token is not the exact
-    /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most: their kernels alone write floats, and a head has no more rows but in a check.
-    unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+    /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most, and on Hopper past those of `dense_hopper::HEAD_ROWS` (`choice::head_launch`).
+    /// `guess`: its rows are a draft model's or a draft head's, whatever matrix it is by (`guess_tile_takes`).
+    unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<()> {
         if crate::calibrate::reading() {
             self.record_input(w, x, m)?;
         }
         #[cfg(feature = "dev")]
         if self.products.on() {
-            return self.head_held(w, x, m, y);
+            return self.head_held(w, x, m, y, guess);
         }
-        self.lin_wide_as(w, x, m, y)
+        self.lin_wide_as(w, x, m, y, guess)
     }
 
-    unsafe fn lin_wide_as(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
-        const MOST: usize = crate::fold::WIDE_ROWS as usize;
+    unsafe fn lin_wide_as(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<()> {
         let (rows, cols) = w.whole_shape();
-        for at in (0..m).step_by(MOST) {
-            let (n, xa, ya) = (MOST.min(m - at), x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
-            let wide = || self.wide_rows(w, xa, n, ya);
+        let mut next = 0;
+        while next < m {
+            let (at, n) = (next, choice::head_launch(m - next, |n| self.head_many(w, n).is_some()));
+            next += n;
+            let (xa, ya) = (x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
+            let wide = || self.wide_rows(w, xa, n, ya, guess);
             #[cfg(feature = "dev")]
             let wide = || match self.products.named() {
                 true => self.launches_named(&format!("the head's products by {rows} x {cols}"), products::Of::Head { rows, cols }, n, wide),
@@ -4568,9 +4720,19 @@ impl Dyn {
         Ok(())
     }
 
+    /// Hopper's product of many rows, where a head's launch of `m` rows by `w` is by it (`DenseHopper::run_wide`). Exact replies keep the products whose bits hold at any number of rows.
+    fn head_many<'a>(&'a self, w: &'a Mat, m: usize) -> Option<(&'a crate::dense_hopper::DenseHopper, &'a PackBuf)> {
+        let Mat::Packed(p) = w else { return None };
+        let k = self.many.as_ref().filter(|k| !self.even_sums() && p.tp_rows == 0 && k.takes_head(&p.pack, m))?;
+        Some((k, p))
+    }
+
     /// A launch of `lin_wide`; false where the matrix's product only rounds.
-    unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<bool> {
+    unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<bool> {
         let (s, ws) = (self.dev.stream, (self.ws.ptr, self.ws.bytes, self.done.ptr));
+        if let Some((k, p)) = self.head_many(w, m) {
+            return k.run_wide(s, &p.pack, x, y, m, &self.ws, &self.done).map(|_| true);
+        }
         let p = match w {
             Mat::Packed(p) => p,
             Mat::Dense(b, rows, cols) => return self.k35.small.run_wide(s, x, *cols as i32, b.ptr, y, m as u32, *rows as i32, *cols as i32).map(|_| true),
@@ -4585,14 +4747,14 @@ impl Dyn {
             let sl = p.pack.rows as usize;
             let t = c.temp(s, LogitRows::bytes_of(sl, m))?;
             // (a float is two of the 16-bit values a gather moves)
-            return Ok(self.wide_packed(p, x, m, t)? && c.gather(s, t, m, 2 * sl, y, 2 * p.tp_rows).map(|_| true)?);
+            return Ok(self.wide_packed(p, x, m, t, guess)? && c.gather(s, t, m, 2 * sl, y, 2 * p.tp_rows).map(|_| true)?);
         }
-        self.wide_packed(p, x, m, y)
+        self.wide_packed(p, x, m, y, guess)
     }
 
     /// `wide_rows` of a packed matrix as it is (a slice of one: its rows alone), by the kernels `lin_whole` takes for a step's rows; where replies are exact by those `lin_exact`
     /// gives the rows that decode, a prompt's last row too: a head's row is one token's, whatever pass it ends.
-    unsafe fn wide_packed(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<bool> {
+    unsafe fn wide_packed(&self, p: &PackBuf, x: u64, m: usize, y: u64, guess: bool) -> Result<bool> {
         let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, LogitRows::bytes_of(p.pack.rows as usize, 1) as u64);
         if self.even_sums() {
             let ((ws, bytes), few) = (self.exact_ws()?, self.skinny_takes(p, 1));
@@ -4610,15 +4772,19 @@ impl Dyn {
         // (no prompt's kernel writes floats: the tile's or its own)
         #[cfg(feature = "dev")]
         self.as_a_prompts(p, m);
-        // (the tile of 1 to 16 rows is the layers': by `sumcheck` the longest head's sums lean by it more than they may, so a head's keep the few-row product. A development build's
-        // GLYD_ENGINE_HEAD_SLICES=1 makes every launch of a head's up to 64 rows by the tile, to compare)
+        // (the tile of 1 to 16 rows is a head's where it is the one that adds a quarter of the columns in a row (`SkinnyKern::heads_take`), be they the model's own rows or a draft's. By the older ones, which add half of them, the
+        // longest head's sums lean by more than they may (`sumcheck`): there a head's keep the library's product. A development build's GLYD_ENGINE_HEAD_SLICES=1 makes every launch of a head's up to 64 rows by the tile, to compare)
         let sliced = crate::tune!("GLYD_ENGINE_HEAD_SLICES").as_deref() == Some("1");
-        let first = |n: usize| choice::head_by_tile(self.first_takes(p, n), sliced);
+        let first = |n: usize| choice::head_by_tile(self.first_takes(p, n), sliced || self.skinny.heads_take(&p.pack, p.whole_rows()));
         if first(m) {
             return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
         }
-        // (on Hopper a head's rows past 16 are the library's, whatever its layers' are: below)
-        if !self.hopper_steps() && self.tile_takes(p, m) {
+        // (on Hopper the rows from 17 to 64 of the model's own head are that tile's whose sums are begun anew, and so are those that make guesses, by a draft model's own head or by the model's; where it does not take the
+        // head, the library's: below)
+        let guessed = self.guess_tile_takes(p, m, guess);
+        if guessed || self.skinny.head_takes(&p.pack, p.whole_rows(), m) || !self.hopper_steps() && self.tile_takes(p, m) {
+            #[cfg(feature = "dev")]
+            crate::skinny::count_guesses(guessed);
             return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
         }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
@@ -4728,37 +4894,57 @@ impl Dyn {
 
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
-        self.lin_by(p, x, m, y, None)
+        self.lin_by(self.dev.stream, p, x, m, y, None)
     }
 
-    /// `lin_whole`, and of a matrix that a block of the model holds beside the model's own (a shared expert's: src/dynamic/shared.rs), where the block gives the library's workspace and counters for it
-    /// (`room`). Such a one is never decoded into memory first: the room for that is made for the model's own matrices.
-    unsafe fn lin_by(&self, p: &PackBuf, x: u64, m: usize, y: u64, room: Option<(&Buf, &Buf)>) -> Result<()> {
-        let s = self.dev.stream;
-        // (src/dynamic/choice.rs: the order the kernels are asked in, and why; a prompt's rows by launches of 16 are asked for as a step's)
+    /// The kernel that makes the products of `m` rows by `p` in this pass (src/dynamic/choice.rs: the order the kernels are asked in, and why; a prompt's rows by launches of 16 are asked for as a step's).
+    /// `apart`: a matrix that a block of the model holds (`lin_by`'s `room`).
+    fn way_of(&self, p: &PackBuf, m: usize, apart: bool) -> Result<Way> {
         let dec = if self.first_slices(p, m) { m } else { self.dec.get() };
-        let way = choice::way(m, dec, |ask| {
+        choice::way(m, dec, |ask| {
             Ok(match ask {
                 Ask::First => self.first_rows_take(p, m),
-                Ask::Tile => self.tile_takes(p, m),
+                Ask::Whole => self.whole_takes(p, m),
+                Ask::Tile => {
+                    self.tile_takes(p, m) || apart && self.keeps_the_tile(p, m) || self.guess_tile_takes(p, m, false) && self.step_takes(p, m).is_none()
+                }
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
                 Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
-                Ask::Decoded => room.is_none() && self.decoded_way(p, m)?,
+                Ask::Decoded => !apart && self.decoded_way(p, m)?,
             })
-        })?;
+        })
+    }
+
+    /// `lin_whole`, and of a matrix that a block of the model holds beside the model's own (a shared expert's: src/dynamic/shared.rs), where the block gives the library's workspace and counters for it
+    /// (`room`). Such a one is never decoded into memory first: the room for that is made for the model's own matrices. On `s`: the engine's own stream, or the second one, where only the kernels that
+    /// `aside::stands_aside` names may be launched.
+    unsafe fn lin_by(&self, s: Stream, p: &PackBuf, x: u64, m: usize, y: u64, room: Option<(&Buf, &Buf)>) -> Result<()> {
+        let way = self.way_of(p, m, room.is_some())?;
+        if s != self.dev.stream && !aside::stands_aside(way) {
+            return err(format!("a product of {m} rows by {} x {} on a second stream by a kernel that has no room there ({way:?})", p.pack.rows, p.pack.cols));
+        }
         match (way, &self.many) {
             (Way::First, _) => return self.skinny.first(s, &p.pack, x, (y, false), m),
-            (Way::Tile, _) => return self.skinny.tile(s, &p.pack, x, (y, false), m),
-            (Way::Step, Some(k)) => return k.run_step(s, &p.pack, x, y, m, &self.ws, &self.done),
+            (Way::Whole, _) => return self.skinny.whole(s, &p.pack, p.unpacked.get().map(|b| b.ptr), x, (y, false), m),
+            (Way::Tile, _) => {
+                #[cfg(feature = "dev")]
+                crate::skinny::count_guesses(self.guess_tile_takes(p, m, false));
+                return self.skinny.tile(s, &p.pack, x, (y, false), m);
+            }
+            (Way::Step, Some(k)) => {
+                #[cfg(feature = "dev")]
+                crate::skinny::count_guesses(p.guesses);
+                return k.run_step(s, &p.pack, x, y, m, &self.ws, &self.done);
+            }
             (Way::Few, _) => return self.skinny.gemv(s, &p.pack, x, y, m),
             (Way::Sixteens, _) => {
                 let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
                 return (0..m)
                     .step_by(rows::EXACT_ROWS)
-                    .try_for_each(|at| self.lin_by(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys, room));
+                    .try_for_each(|at| self.lin_by(s, p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys, room));
             }
             (Way::Many, Some(k)) => return k.run(s, &p.pack, x, y, m, &self.ws, &self.done),
             (Way::Decoded, _) => {
@@ -4811,17 +4997,25 @@ impl Dyn {
 
     /// The tokens' raw embedding rows into the big model's X.
     unsafe fn embed(&self, tokens: &[u32]) -> Result<()> {
-        self.embed_for(tokens, true)
+        self.embed_for(tokens, Gather::First)
+    }
+
+    /// `embed` for a pass that `forward` launches next, an operation after another or in pieces: the rows of its n-gram blocks' tables on the host are gathered while the GPU runs the operations
+    /// before the blocks.
+    unsafe fn embed_ahead(&self, tokens: &[u32]) -> Result<()> {
+        self.embed_for(tokens, Gather::AtItsOperation)
     }
 
     /// `embed` for a pass of a draft head (`h`) that follows a server's sequences: without the rows the host stages from the tokens for the model's own operations, where none of the head's reads them
     /// (`head::reads_staged`) and all of its passes are queued behind the steps (`follow::queues_behind`).
     unsafe fn embed_head(&self, h: &ModelDesc, tokens: &[u32]) -> Result<()> {
-        self.embed_for(tokens, head::reads_staged(h) || !self.follows.as_ref().is_some_and(|f| f.bare))
+        let bare = !head::reads_staged(h) && self.follows.as_ref().is_some_and(|f| f.bare);
+        self.embed_for(tokens, if bare { Gather::Never } else { Gather::First })
     }
 
-    /// `embed`, with what the host stages for the pass from its tokens where `staged`. Without it nothing here waits for the stream: the pass before was waited for (`Dyn::launch_pass`).
-    unsafe fn embed_for(&self, tokens: &[u32], staged: bool) -> Result<()> {
+    /// `embed`, with what the host stages for the pass from its tokens gathered as `rows` says. Where they are not, nothing here waits for the stream: the pass before was waited for
+    /// (`Dyn::launch_pass`).
+    unsafe fn embed_for(&self, tokens: &[u32], rows: Gather) -> Result<()> {
         tp::pass_begun();
         // (the pass's rows' adapters, where the engine serves adapters: every adapted product of the pass reads them)
         self.lora_rows(tokens.len())?;
@@ -4837,14 +5031,17 @@ impl Dyn {
             v.write(0, &tokens.iter().map(|&t| t as i32).collect::<Vec<i32>>())?;
         }
         // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs. The copies of blocks to the host's
-        // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered)
-        if staged {
+        // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered, as the pass's first operations do where the rows are left to the blocks')
+        if rows != Gather::Never {
             self.ngram_last(tokens)?;
             self.host_beside()?;
-            self.ngram_gather(tokens)?;
+            match rows {
+                Gather::AtItsOperation => self.ngram_leave(tokens)?,
+                _ => self.ngram_gather(tokens)?,
+            }
         }
         #[cfg(feature = "dev")]
-        if let Some(f) = self.follows.as_ref().filter(|_| !staged) {
+        if let Some(f) = self.follows.as_ref().filter(|_| rows == Gather::Never) {
             f.spoil(self);
         }
         if self.embed_host(tokens)? {
@@ -4925,8 +5122,23 @@ impl Dyn {
         self.kqx.as_ref().ok_or_else(|| Error("a gated residual, n-gram embedding or mean-pooled indexer in a model loaded without its kernels".into()))
     }
 
-    /// The kernels and matrices of a mix of `n` rows by parts, where it runs so: whole matrices of the block layouts, an inject matrix in bf16, no pass whose sums are to be the other launches' (`even_sums`) and
-    /// none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own.
+    /// The matrices of the gated mixes made in plain bf16 beside their packs, where this engine runs them by those (`mix_parts::plain`): the model's, and those of its own draft head. The checkpoint's own values where the load kept them
+    /// (`Part::mixes`), whose room on the host is given back here.
+    fn hold_mixes(&mut self) -> Result<()> {
+        let Some(mut k) = self.mix.take() else { return Ok(()) };
+        for p in std::iter::once(&mut self.big).chain(self.draft.as_mut().map(|x| &mut x.p)) {
+            let own = std::mem::take(&mut p.mixes);
+            for (down, up, inject) in p.d.layers.iter().flatten().filter_map(Op::gated_mix) {
+                let Some(m) = p.mix_mats(down, up, inject) else { continue };
+                k.hold(self.dev.stream, &m, own.get(&down).zip(own.get(&up)).map(|(a, b)| [&a[..], &b[..]]))?;
+            }
+        }
+        self.mix = Some(k);
+        Ok(())
+    }
+
+    /// The kernels and matrices of a mix of `n` rows by parts, where it runs so: whole matrices of the block layouts (or any held in plain bf16), an inject matrix in bf16, no pass whose sums are to be the other
+    /// launches' (`even_sums`) and none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own. (More rows than that: `MixParts::run_many`.)
     fn mix_in_parts<'a>(
         &'a self,
         p: &'a Part,
@@ -4935,34 +5147,32 @@ impl Dyn {
         up: usize,
         inject: Option<usize>,
     ) -> Option<(&'a crate::mix_parts::MixParts, crate::mix_parts::Mats<'a>)> {
-        let k = self.mix.as_ref().filter(|k| n <= k.most && !self.even_sums() && !crate::calibrate::reading())?;
-        let whole = |w: usize| match &p.mats[w] {
-            Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
-            _ => None,
-        };
-        let inject = match inject.map(|w| &p.mats[w]) {
-            None => 0,
-            Some(Mat::Dense(b, ..)) => b.ptr,
-            Some(_) => return None,
-        };
-        let m = crate::mix_parts::Mats { down: whole(down)?, up: whole(up)?, inject, d: p.d.hidden, streams: p.d.streams() };
-        crate::mix_parts::MixParts::takes(&m).then_some((k, m))
+        let k = self.mix.as_ref().filter(|_| !self.even_sums() && !crate::calibrate::reading())?;
+        let m = p.mix_mats(down, up, inject)?;
+        (k.plain(&m).is_some() || (k.has(n) && crate::mix_parts::MixParts::takes(&m))).then_some((k, m))
     }
 
     /// The gated residuals' mix of the streams S into H on n rows (`StreamsMix::Gated`, `HeadMix::Gated`): each stream normed by `norm` into Hq (None: the update of the
     /// streams before has done it), `down`'s product into Mid and its activation, `up`'s into Cp, the gated mean into H; with `inject`, its product into Kv and the streams'
     /// weights into hcp.
     unsafe fn gated_mix(&self, p: &Part, n: usize, norm: Option<usize>, down: usize, up: usize, inject: Option<usize>) -> Result<()> {
-        let (k, s, d, hc) = (self.kqx()?, self.dev.stream, p.d.hidden, p.d.streams());
+        let (s, d, hc) = (self.dev.stream, p.d.hidden, p.d.streams());
         let (sn, mid, gw) = (p.slot(Slot::Hq), p.slot(Slot::Mid), p.slot(Slot::Cp));
         if let Some(w) = norm {
             self.kern.rows.run(s, &Rows::stream_norm(p.slot(Slot::S), p.small[w].ptr, sn, n as u32, d as i32, hc as u32, p.d.eps))?;
         }
         if let Some((k, m)) = self.mix_in_parts(p, n, down, up, inject) {
-            return k.run(s, &m, crate::mix_parts::Rows { x: sn, mid, h: p.slot(Slot::H), inj: self.hcp.ptr }, n);
+            let rows = crate::mix_parts::Rows { x: sn, mid, h: p.slot(Slot::H), inj: self.hcp.ptr };
+            if let Some(k) = k.plain(&m) {
+                return k.run(s, &m, rows, n);
+            }
+            if n <= k.most {
+                return k.run(s, &m, rows, n);
+            }
+            let room = crate::mix_parts::many::Room { gates: gw, ws: &self.ws, done: &self.done };
+            return k.run_many(s, &m, rows, n, room, || self.gated_down(p, down, sn, n, mid));
         }
-        self.lin(&p.mats[down], sn, n, mid)?;
-        k.silu4(s, mid, n * p.d.width(Slot::Mid), hc)?;
+        self.gated_down(p, down, sn, n, mid)?;
         self.lin(&p.mats[up], mid, n, gw)?;
         // (a bf16 matrix's product is made in the mix's own launch: both read the normed streams, and its sums are those of its own launch)
         let inject = match inject.map(|w| &p.mats[w]) {
@@ -4979,6 +5189,12 @@ impl Dyn {
             }
         };
         self.kres.gated(s, gw, sn, inject, p.slot(Slot::H), self.hcp.ptr, n as u32, d as i32, hc)
+    }
+
+    /// The gated mix's down product of the normed streams at `x` with its activation, by launches of their own.
+    unsafe fn gated_down(&self, p: &Part, down: usize, x: u64, n: usize, mid: u64) -> Result<()> {
+        self.lin(&p.mats[down], x, n, mid)?;
+        self.kqx()?.silu4(self.dev.stream, mid, n * p.d.width(Slot::Mid), p.d.streams())
     }
 
     /// The gated residual streams S after a block on n rows: each += the block's output O times its weight in hcp, and then the steps joined to the update (`fuse::finish`),
@@ -5052,7 +5268,7 @@ impl Dyn {
                 self.k35.rmsnorm(s, self.big.slot(Slot::X), p.small[norm_embed].ptr, p.slot(Slot::H), nu, hid, eps)?;
                 self.lin(&p.mats[embed], p.slot(Slot::H), n, p.slot(Slot::O))?;
                 k.hc_norm(s, p.slot(Slot::Hid), p.small[norm_hidden].ptr, p.slot(Slot::Hq), n, d, eps, hc)?;
-                self.lin(&p.mats[hidden], p.slot(Slot::Hq), hc * n, p.slot(Slot::S))?;
+                self.lin_streams(&p.mats[hidden], p.slot(Slot::Hq), (n, hc), p.slot(Slot::S), d)?;
                 self.kern.rows.run(s, &Rows::stream_update(p.slot(Slot::S), p.slot(Slot::O), ones.ptr, nu, hid, hc as u32))?;
                 self.mark("draft head: input")
             }
@@ -5631,7 +5847,7 @@ impl Dyn {
         match op {
             op if rows::rows_state(op) => self.state_lead(p, op, rows),
             Op::IdxMean { heads, dim, block, q_norm, k_norm, rope, keys, pools } => {
-                self.idx_mean_lead(p, (*heads, *dim, *block), (*q_norm, *k_norm, *rope), (*keys, *pools), rows.0, pos)
+                self.idx_mean_lead(p, l, (*heads, *dim, *block), (*q_norm, *k_norm, *rope), (*keys, *pools), rows.0, pos)
             }
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::Pools(_)) => self.pick_pools_lead(p, l, x, rows.0, pos),
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::BlockMax { .. }) => self.pick_max_lead(p, l, x, rows.0, pos),
@@ -5706,13 +5922,12 @@ impl Dyn {
         } else {
             match fc {
                 None => layer.forward(self, sc, s, h, n, y)?,
-                Some((fc1, fc2)) => {
+                Some((fc1, fc2)) => layer.with_shared(self, sc, s, h, n, y, &mut || {
                     layer.route(sc, s, h, layer.cfg.router_hidden, n)?;
                     self.lin(fc1, h, n, p.slot(Slot::Mix))?;
                     layer.experts(&self.lib, sc, s, p.slot(Slot::Mix), n, p.slot(Slot::Xc))?;
-                    self.lin(fc2, p.slot(Slot::Xc), n, y)?;
-                    layer.add_shared(self, sc, s, h, n, y)?;
-                }
+                    self.lin(fc2, p.slot(Slot::Xc), n, y)
+                })?,
             }
         }
         self.mark("mixture of experts")
@@ -5758,9 +5973,18 @@ impl Dyn {
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
         sc.may_tile(!self.even_sums());
         let (x, y) = (p.slot(m.x), p.slot(m.y));
-        layer.route(sc, s, x, c.hidden, n)?;
-        layer.experts(&self.lib, sc, s, x, n, y)?;
-        crate::moe::add_shared_with(c, Some(sx), self, sc, s, x, n, y)?;
+        let a = if layer.cache.is_some() { None } else { self.aside_of(Place::SharedExpert, &[&sx.up, &sx.down], n) };
+        Aside::beside(
+            a,
+            Place::SharedExpert,
+            (s, sc.room()),
+            &mut |s, room| crate::moe::shared_mlp_with(c, Some(sx), self, sc, (s, room), x, n),
+            &mut || {
+                layer.route(sc, s, x, c.hidden, n)?;
+                layer.experts(&self.lib, sc, s, x, n, y)
+            },
+            &mut || crate::moe::shared_add_with(Some(sx), sc, s, n, y),
+        )?;
         self.mark("mixture of experts")
     }
 
@@ -5830,6 +6054,8 @@ impl Dyn {
         // for all of them at once, each through its own table or state, which is what each row's own pass computes, bit for bit (the decode's plan is a sequence's
         // own; the recurrent kernels the one-sequence ones' on a token))
         let lead = if rows::takes_lead(op) { self.lead.get() } else { 0 };
+        // (the prompts that one launch takes together, of an operation nothing is joined to)
+        let together = if stage.is_alone() { self.prompts_at_once(p, op, lead)? } else { usize::MAX };
         let mut r = Ok(());
         if let Op::Attn(a) = op {
             if a.writes && self.pages12(p, a.ring).is_some() {
@@ -5849,6 +6075,9 @@ impl Dyn {
         for (k, part) in self.parts.iter().enumerate().skip(lead) {
             if r.is_err() {
                 break;
+            }
+            if part.rows >= together {
+                continue;
             }
             self.at.set(Some(k));
             self.start.set(part.start);
@@ -5871,6 +6100,7 @@ impl Dyn {
     /// soft-cap and the argmax (its logits, tok, val a row each).
     unsafe fn forward(&self, p: &Part, n: usize, pos: (u64, u64), head: usize) -> Result<()> {
         let (s, queue) = (self.dev.stream, std::time::Instant::now());
+        let _pass = crate::device::pass_of(n);
         // (a pass of pieces (src/dynamic/pieces.rs): a capture queues nothing but its pieces' operations, captured; a replay launches each piece's graph in its place)
         let mode = if std::ptr::eq(p, &self.big) { self.pmode.get() } else { pieces::Mode::Eager };
         // (a capture or a warm-up of the pieces queues nothing but their operations: no preparation, no operation between them, no head)
@@ -5880,6 +6110,10 @@ impl Dyn {
         self.layer.set(None);
         if std::ptr::eq(p, &self.big) {
             self.few.ended.set(false);
+        }
+        #[cfg(feature = "dev")]
+        if let Some(a) = &self.aside {
+            a.begin();
         }
         if !capture {
             self.dcalls.set(0);
@@ -5920,8 +6154,17 @@ impl Dyn {
             if let Some(r) = &p.ram {
                 r.fetch(l, s)?;
             }
-            for stage in &plan[l] {
+            // (the operation whose product went beside the one's before it, or in its launch)
+            let mut beside = None;
+            for (k, stage) in plan[l].iter().enumerate() {
                 let (i, op) = (stage.core, &ops[stage.core]);
+                if beside.take() == Some(i) {
+                    continue;
+                }
+                #[cfg(feature = "dev")]
+                if let Some(a) = &self.aside {
+                    a.late(s)?;
+                }
                 if let Some(end) = end.as_ref().filter(|e| e.at == (l, i)) {
                     // (the operations after it for other rows than a set of pieces holds: none of its graphs from here on)
                     if self.in_piece(&mut pc, op, || Ok(()))? {
@@ -5954,6 +6197,23 @@ impl Dyn {
                     continue;
                 }
                 if self.in_piece(&mut pc, op, || self.run_stage(p, l, stage, op, n, pos))? {
+                    continue;
+                }
+                // (not the operation where the pass's rows end: that is a stage of its own above)
+                let ends = |i: usize| end.as_ref().is_some_and(|e| e.at == (l, i));
+                if let Some(two) = self.two_products(p, ops, &plan[l][k..], n).filter(|x| !ends(x.op)) {
+                    self.both_at_once(p, &two, n)?;
+                    self.mark(two.name)?;
+                    beside = Some(two.op);
+                    continue;
+                }
+                if let Some(small) = self.small_product(p, ops, &plan[l][k..], n).filter(|x| !ends(x.op)) {
+                    small.a.fork(s, Place::Product)?;
+                    self.lin_by(small.a.stream(), small.w, p.slot(small.x), n, p.slot(small.y), Some(small.a.room()))?;
+                    small.a.end()?;
+                    self.run_stage(p, l, stage, op, n, pos)?;
+                    small.a.join(s, Place::Product)?;
+                    beside = Some(small.op);
                     continue;
                 }
                 if let (Op::Attn(a), Some(b)) = (op, brief.filter(|b| b.at == (l, i))) {
@@ -6025,6 +6285,10 @@ impl Dyn {
                 }
             }
         }
+        #[cfg(feature = "dev")]
+        if let Some(a) = &self.aside {
+            a.settle(s)?;
+        }
         self.piece_close(&mut pc)?;
         self.layer.set(None);
         if capture {
@@ -6066,6 +6330,14 @@ impl Dyn {
         if let Some(f) = self.follows.as_ref().filter(|f| f.reads_moved() && std::ptr::eq(p, &self.big) && moves(rows_moved, n)) {
             f.keep_states(self, n)?;
         }
+        // (a block drafter's, some rows of each sequence's block, are listed: in one launch for all of them)
+        let listed = if std::ptr::eq(p, &self.big) { 0 } else { self.kblock.as_ref().map_or(0, block::BlockRun::moves) };
+        let rows_moved: &[usize] = if listed == 0 {
+            rows_moved
+        } else {
+            self.move_listed(p, listed, n, rows_moved.len())?;
+            &[]
+        };
         for (j, &src) in rows_moved.iter().enumerate().rev() {
             let dst = n - rows_moved.len() + j;
             if dst != src {
@@ -6089,7 +6361,7 @@ impl Dyn {
         let hl = self.head_rows_in(p, from, head)?;
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
-        self.lin_wide(lm, hl, head, logits)?;
+        self.lin_wide(lm, hl, head, logits, !std::ptr::eq(p, &self.big))?;
         let steps = self.head_steps(p);
         if !steps.none() {
             self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;
@@ -6805,7 +7077,7 @@ impl Dyn {
             let pp = self.pos.ptr;
             self.start.set(self.n);
             // SAFETY: live buffers of the engine, sized for a chunk.
-            unsafe { self.embed(&tokens[at..at + n])? };
+            unsafe { self.embed_ahead(&tokens[at..at + n])? };
             self.stage_images(&[(self.seq, 0, self.n, n)])?;
             // SAFETY: as above.
             self.dec.set(0);
@@ -7444,7 +7716,9 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
         let run = |m: &PackBuf| -> Result<()> {
             // SAFETY: live buffers of the sizes the product reads and writes.
             unsafe {
-                if skinny.first_rows_take(&m.pack, m.pack.rows as usize) {
+                if skinny.whole_takes(&m.pack, m.pack.rows as usize) {
+                    skinny.whole(dev.stream, &m.pack, None, x.ptr, (y.ptr, false), 1)
+                } else if skinny.first_rows_take(&m.pack, m.pack.rows as usize) {
                     skinny.first(dev.stream, &m.pack, x.ptr, (y.ptr, false), 1)
                 } else if skinny.chosen(&m.pack, m.pack.rows as usize, d.few_rows_as_before && !skinny.hopper()) {
                     skinny.gemv(dev.stream, &m.pack, x.ptr, y.ptr, 1)

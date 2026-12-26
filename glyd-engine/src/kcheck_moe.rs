@@ -1,4 +1,4 @@
-//! `glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR]`: the mixture-of-experts layer on the GPU (src/moe.rs: kernels/moe.cu, and the library's grouped products over Int5, Int6 and Int4 packs) against the CPU
+//! `glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR]` (`--choice all|plant`: a router's choice alone, src/kcheck_moe/choice.rs): the mixture-of-experts layer on the GPU (src/moe.rs: kernels/moe.cu, and the library's grouped products over Int5, Int6 and Int4 packs) against the CPU
 //! reference (src/moe_ref.rs, on the weights as the packs decode them), on random routers and experts at the shapes of the four models' experts (8 of 128, 8 of 288, 22 of 512 choices; widths cut down so that the
 //! host packs and multiplies them in a minute) and token counts from 1 (a decode step) to a prompt chunk. Each line is a case, a layout and a count of tokens, with how far the GPU is from the CPU at each stage
 //! and the bound it keeps: the router's logits (fp32), its experts and weights (equal; a tie the CPU breaks otherwise is allowed where the two scores are equal to 1e-6), the plan of the pairs sorted by expert (exact), the
@@ -23,6 +23,7 @@ use glyd_gpu::pack::{
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod choice;
 mod odd;
 mod reading;
 
@@ -1337,6 +1338,13 @@ pub fn run(a: &Args) -> Result<bool> {
     println!("{} (sm_{}{}), {}: the mixture-of-experts layer on the GPU against the CPU", dev.name, dev.cc.0, dev.cc.1, lib.path);
     let dump = a.flag("dump").map(Path::new);
     let mut tally = Tally { failed: Vec::new() };
+    if let Some(what) = a.flag("choice") {
+        if !["all", "plant"].contains(&what) {
+            return err(format!("--choice {what}: all or plant"));
+        }
+        choice::check(&dev, what == "plant", &mut tally)?;
+        return Ok(tally.failed.is_empty());
+    }
     if !a.has("no-check") {
         // (the tensor cores' sums against the rules the expert cache's host replays them by for its FP4 experts, `cpu_fp4::mma_probe`: every sum to the bit on sm86,
         // sm89 and sm120, where they were measured; another class's result is said, not judged: the host keeps its own order there)

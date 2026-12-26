@@ -83,6 +83,7 @@ __device__ __forceinline__ void keep_list(GuessList* l, const int* ids, const un
 // the token, keeps the row's largest. What each was drawn from goes to lists[list + g] of its ask's `list`, where it has one.
 extern "C" __global__ void __launch_bounds__(GUESS_TOP) guess_rows(const int* cand, const float* val, const int* src, const GuessAsk* asks, const unsigned long long* points, const int* pos, int g,
                                                                   int* tok, double* sums, GuessList* lists) {
+    waits_first();
     __shared__ unsigned long long w[GUESS_TOP];
     __shared__ float x[GUESS_TOP];
     __shared__ int kept;
@@ -147,6 +148,7 @@ __device__ __forceinline__ unsigned long long sum_upto(unsigned long long w, uns
 // not drawn, or nothing weighs. V up to 2^20.
 extern "C" __global__ void __launch_bounds__(1024) check_guesses(const float* logits, int V, const RowDraw* draws, const DrawCut* cuts, GuessCheck* checks, const GuessList* lists,
                                                                  const float* maxv, int* tok) {
+    waits_first();
     __shared__ unsigned long long room[32], whole[GUESS_TOP], covered[GUESS_TOP], rest;
     __shared__ int ids[GUESS_TOP], owner;
     __shared__ bool keep;

@@ -323,8 +323,9 @@ struct Lane {
     rgraph: Option<usize>,
     /// The head rows' tokens (int32) and largest logits (f32).
     outs: crate::dev::Pinned,
-    /// The draws the step makes itself, from which `Lanes::draws` is written.
+    /// The draws the step makes itself, from which `Lanes::draws` is written, and how many of them it was launched with: those of rows chosen later (`Dyn::choose_behind`) are behind them.
     draws: crate::dev::Pinned,
+    drew: usize,
     /// The block tables as this step's inputs have them ([slot][group][entry], int32), from which the entries a step changed are copied.
     tabs: crate::dev::Pinned,
     done: crate::dev::Ev,
@@ -362,6 +363,7 @@ impl Lanes {
                     rgraph: None,
                     outs: crate::dev::Pinned::new(8 * head)?,
                     draws: crate::dev::Pinned::new(DRAW_BYTES * head)?,
+                    drew: 0,
                     tabs: crate::dev::Pinned::new(4 * tab_words)?,
                     done: crate::dev::Ev::untimed()?,
                     rows: 0,
@@ -538,6 +540,12 @@ pub(super) struct Part {
     /// what the step does with them (src/dynamic/held_rows.rs).
     pub to: Option<Vec<u64>>,
     pub word: u64,
+}
+
+/// The sequences of a pass behind its first `lead` rows, the rows that decode: the prompts. A graph's step counts its padding rows in the lead (`Dyn::lead`), which are no sequence's and have no part, so that its lead may be
+/// more than the pass has parts (a step of three rows in the graph of four; the graphs' own first passes, of padding alone, before a server's first request): such a pass holds no prompt.
+pub(super) fn behind_lead<T>(parts: &[T], lead: usize) -> &[T] {
+    parts.get(lead..).unwrap_or_default()
 }
 
 /// Whether every operation of `ops` is capturable (`capturable`).
@@ -1287,8 +1295,10 @@ pub(crate) struct StepRoom {
     /// The memory a server's blocks are gathered in on their way to the computer's (`kvhost::GATHER`, the most it takes); 0 of an engine alone, which has no such tier.
     tier: u64,
     /// The states before a prompt's chunks that a Mamba-2 scan keeps between its launches where it scans the chunks beside one another (`kern::ScanParts`), of a chunk's rows, and whether the GPU does so
-    /// (`scan_on`).
+    /// (`on_gpus`).
     scan: (u64, bool),
+    /// The gated mixes' matrices in plain bf16 beside their packs (`mix_parts::plain`), and whether the GPU's engine makes them.
+    mixes: (u64, bool),
     guesses: Guesses,
 }
 
@@ -1339,6 +1349,7 @@ impl StepRoom {
             score: super::score::most_bytes(d.vocab, d.hidden, chunk) as u64,
             tier: 0,
             scan: (scans.map_or(0, |heads| super::ScanParts::room(heads, chunk).iter().sum::<usize>()) as u64, false),
+            mixes: (StepRoom::mixes(d), false),
             guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
         }
     }
@@ -1355,6 +1366,7 @@ impl StepRoom {
             score: super::score::most_bytes(c.vocab, c.hidden, crate::plan::LOSSY_CHUNK) as u64,
             tier: 0,
             scan: (0, false),
+            mixes: (0, false),
             guesses: Guesses::InSteps { most: crate::skinny::MOST_ROWS, beside: usize::MAX },
         }
     }
@@ -1366,18 +1378,29 @@ impl StepRoom {
 
     /// The same on GPUs of the compute capabilities `ccs`, one of which may scan a long prompt's chunks beside one another (`mamba2::beside_on`; `exact`: not where replies are exact). A plan has a GPU's compute
     /// capability and not its processors: a slice of such a GPU keeps room that it does not use.
-    pub(crate) fn scan_on(self, mut ccs: impl Iterator<Item = (i32, i32)>, exact: bool) -> StepRoom {
-        StepRoom { scan: (self.scan.0, !exact && ccs.any(|cc| crate::kern::mamba2::beside_on(cc, i32::MAX))), ..self }
+    pub(crate) fn on_gpus(self, ccs: impl Iterator<Item = (i32, i32)>, exact: bool) -> StepRoom {
+        let (mut scan, mut mixes) = (false, false);
+        for cc in ccs.filter(|_| !exact) {
+            scan |= crate::kern::mamba2::beside_on(cc, i32::MAX);
+            mixes |= crate::mix_parts::plain::wanted() && crate::mix_parts::plain::plain_on(crate::fold::gpu_code(cc, ""), i64::MAX);
+        }
+        StepRoom { scan: (self.scan.0, scan), mixes: (self.mixes.0, mixes), ..self }
     }
 
-    /// What such a scan keeps between its launches; 0 on another GPU, or of a model without one. None of the figures a plan holds at the least has any of it (`plan::work_with`): the engines they were measured
-    /// on had no such buffers.
-    pub(crate) fn scan_bytes(&self) -> u64 {
-        if self.scan.1 {
-            self.scan.0
-        } else {
-            0
-        }
+    /// The bytes of the mixes of `d` in plain bf16, and of as many as a block of its own draft head has: one before each half of the block and the last (a model without such a head has them counted too).
+    pub(crate) fn mixes(d: &super::ModelDesc) -> u64 {
+        let one = |(down, _, inject): (usize, usize, Option<usize>)| {
+            let rank = d.mats[down].rows;
+            crate::mix_parts::plain::takes(d.hidden, d.streams(), rank).then(|| crate::mix_parts::plain::bytes(d.hidden, rank, inject.is_some()) as u64)
+        };
+        let each = || d.layers.iter().flatten().filter_map(super::Op::gated_mix).filter_map(one);
+        each().sum::<u64>() + 3 * each().max().unwrap_or(0)
+    }
+
+    /// What such a scan keeps between its launches, and the mixes in plain bf16; 0 on another GPU, or of a model without either. None of the figures a plan holds at the least has any of it (`plan::work_with`):
+    /// the engines they were measured on had no such buffers.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        [self.scan, self.mixes].iter().filter(|x| x.1).map(|x| x.0).sum()
     }
 
     /// The logits of `rows` rows, floats.
@@ -1385,9 +1408,9 @@ impl StepRoom {
         super::LogitRows::bytes_of(vocab, rows)
     }
 
-    /// The parts kernel's partial sums of `rows` rows of (heads, head width).
+    /// The partial sums of `rows` rows of (heads, head width), each of whose keys are read in parts.
     pub(crate) fn parts(heads: (usize, usize), rows: usize) -> usize {
-        rows * heads.0.max(1) * super::attn::SPLITS * (heads.1 + 2) * 4
+        crate::kern::step_attn::places_of(rows) * heads.0.max(1) * (heads.1 + 2) * 4
     }
 
     /// All of it for a server of `users` sequences of `ctx` tokens, whose replies' tokens are guessed by prompt lookup or not (`lookup`), the keys and values in 12-bit pages, which have a
@@ -1524,8 +1547,8 @@ impl HeadRoom {
             block: super::block::pass_rows(head, 0),
             most: guess_rows(model, blocks).min(chunk),
             heads: head_rows(blocks),
-            // (the slot and the position: `follow::Follows`; and what a guess for a reply that draws is drawn with)
-            row: (if blocks { super::block::row_bytes(head) } else { 8 }) + super::drawn::row_bytes(head, each),
+            // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
+            row: super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each),
             each,
             tokens: chunk,
         }
@@ -1751,7 +1774,9 @@ impl Dyn {
         let (slots, rows) = rt.made.get();
         #[cfg(feature = "dev")]
         let slots = if self.beside.borrow().as_ref().is_some_and(|b| b.first_slots) { rt.slot_at() } else { slots };
-        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen })
+        // (a draft head that follows the steps' sequences has guesses beside each one's token)
+        let several = self.follows.is_some();
+        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several })
     }
 
     /// The tables of the pass's first `self.lead` rows, each its sequence's (`RowTabs`), from the slots written to `RowTabs::slot` and the rows' positions `pos`: a launch a
@@ -2459,7 +2484,7 @@ impl Dyn {
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
                 let gains = match self.step_way() {
-                    Steps::Own if hopper => self.many.as_ref().is_some_and(|k| k.takes_step(&p.pack, most)),
+                    Steps::Own | Steps::Tiles if hopper => self.many.as_ref().is_some_and(|k| k.takes_step(&p.pack, most)),
                     Steps::Shared | Steps::Anew if hopper => self.skinny.tiled(&p.pack, p.whole_rows(), most) && self.first_takes(p, 1),
                     Steps::First if hopper => self.first_takes(p, 1),
                     _ => self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most),
@@ -3109,7 +3134,7 @@ impl Dyn {
         let pp = self.pos.ptr;
         self.start.set(self.n);
         // SAFETY: live buffers of the engine, sized for a chunk.
-        unsafe { self.embed(tokens)? };
+        unsafe { self.embed_ahead(tokens)? };
         self.stage_images(&[(slot, 0, self.n, n)])?;
         // SAFETY: as above.
         self.dec.set(0);
@@ -3316,7 +3341,15 @@ impl Dyn {
         if let Some(f) = &self.follows {
             f.waited(1);
         }
-        let r = unsafe { self.embed(&tokens) }.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
+        // (a graph copies the rows of tables on the host up by a node of its own: they are gathered before it is launched)
+        let embedded = unsafe {
+            if graph.is_some() {
+                self.embed(&tokens)
+            } else {
+                self.embed_ahead(&tokens)
+            }
+        };
+        let r = embedded.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
             match graph {
                 Some(k) => self.rows_replay(k, false),
                 None if pieces => self.pieces_pass(n, (pp, pp), asked),
@@ -3428,7 +3461,7 @@ impl Dyn {
 
     /// The graphs of steps of rows that decode, every size of `rows_bucket`'s ladder, captured before the first request (as vLLM captures its at start), so that no
     /// step waits on a capture: each after a warm-up pass of padding rows alone (position -1: no key read or written, no sequence's state touched).
-    fn capture_rows(&mut self) -> Result<()> {
+    pub(super) fn capture_rows(&mut self) -> Result<()> {
         let Some(most) = self.rows_top() else { return Ok(()) };
         let mut sizes: Vec<usize> = (2..=most).filter_map(|n| self.rows_bucket(n)).collect();
         sizes.dedup();
@@ -4103,13 +4136,14 @@ impl Dyn {
     /// which `step_ids` makes the embedding's ids of, a row's token the step before chose read from that step's head), its samples copied back into the lane, and the lane's
     /// event recorded after them. One decode row alone is its sequence's graph's step where it has one (the decode step a reply alone takes); else one pass of every row and
     /// chunk, as `pass` makes it. The sequences' places move on now, as `pass` moves them.
-    /// `asks` and `draws`: what its sampled rows ask of it (`ModelStep::draws`) and the draws it makes itself (`ModelStep::draw_rows`).
+    /// `asks`, `draws` and `laid`: what its sampled rows ask of it (`ModelStep::draws`), the draws it makes itself (`ModelStep::draw_rows`) and what it puts on their rows before (`ModelStep::lay`).
     fn queue_step(
         &mut self,
         rows: &[Row],
         jobs: &[PrefillJob],
         asks: Vec<Option<crate::sched::Sum>>,
         draws: Vec<Option<crate::sampler::Draw>>,
+        laid: Vec<Option<crate::sampler::Proc>>,
     ) -> Result<crate::sched::Launched> {
         let called = std::time::Instant::now();
         for (slot, at) in rows.iter().map(|r| (r.pages[0] as usize, r.pos)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start))) {
@@ -4290,11 +4324,16 @@ impl Dyn {
         let evs = self.prof.as_ref().map(|p| std::mem::take(&mut *p.borrow_mut())).unwrap_or_default();
         let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
         let rgraph = self.rplayed.replace(None);
+        // (what the step puts on its rows itself, before it chooses their tokens)
+        let laid: Vec<_> = laid.into_iter().take(asked).enumerate().filter_map(|(r, p)| Some((r, p?))).collect();
+        // SAFETY: the step's head is queued and holds `asked` rows; the scheduler has rows laid in a step with none out before it, or behind the landing of that one (`choose_behind`).
+        unsafe { self.lay_on(&laid, asked)? };
         // (the draws the step makes itself: each drawn row's token in the place of its largest logit's, where the next step's rows and this one's samples read it)
         let draws: Vec<crate::sampler::Draw> =
             draws.into_iter().take(asked).enumerate().filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d })).collect();
         let lanes = self.lanes.as_mut().expect("lanes");
         let lane = &mut lanes.lane[k];
+        lane.drew = draws.len();
         if !draws.is_empty() {
             lane.draws.as_slice_mut::<crate::sampler::Draw>()[..draws.len()].copy_from_slice(&draws);
             // SAFETY: the lane's pinned room, last read by a copy three steps ago, and the lanes' own, a head's draws each (`asked` rows at most, one draw a row); the
@@ -4364,6 +4403,59 @@ impl Dyn {
         lanes.out += 1;
         lanes.stale = true;
         Ok(crate::sched::Launched { done: None, tag: k })
+    }
+
+    /// What is put on head rows of the last pass itself (`procs`: a head row, and what), queued after its head: the rows' largest logits and their tokens are then those of the changed rows. A grammar's
+    /// mask is waited for, which a worker makes beside the step.
+    ///
+    /// # Safety
+    /// The pass's head is queued on the engine's stream and holds `rows` rows; the stream has run what this queued last.
+    pub(super) unsafe fn lay_on(&mut self, procs: &[(usize, crate::sampler::Proc)], rows: usize) -> Result<()> {
+        if procs.is_empty() {
+            return Ok(());
+        }
+        let v = self.big.d.vocab;
+        let resolved: Vec<(usize, crate::sampler::Resolved)> = procs.iter().map(|(r, p)| (*r, p.resolve(v))).collect();
+        let of: Vec<(usize, &crate::sampler::Resolved)> = resolved.iter().map(|(r, x)| (*r, x)).collect();
+        let (logits, best) = (self.big.logits.at(0, rows)?, (self.big.val.ptr, self.big.tok.ptr));
+        self.laid.get_or_insert_with(|| crate::kern::LaidRows::new(v)).queue(&self.kern, &self.dev, &of, logits, best)
+    }
+
+    /// `ModelStep::choose`: the tokens of `rows` of the step in lane `k`, the last one launched, chosen behind its work. The step after it is not launched yet, so its head's rows are still this one's; what
+    /// it copied to the host is copied again with those tokens, and its event is behind that.
+    fn choose_behind(&mut self, k: usize, rows: Vec<crate::sched::Choice>) -> Result<()> {
+        let (s, v, head) = (self.dev.stream, self.big.d.vocab, self.head_room());
+        let last = |l: &Lanes| l.out > 0 && k < LANES && (k + 1) % LANES == l.next;
+        let Some(lane) = self.lanes.as_ref().filter(|l| last(l)).map(|l| &l.lane[k]) else {
+            return err("tokens to choose in a step that is not the last one launched");
+        };
+        let (asked, drew) = (lane.rows + lane.lasts.iter().filter(|&&l| l).count(), lane.drew);
+        if drew + rows.len() > head || rows.iter().any(|c| c.row >= asked) {
+            return err(format!("{} more tokens to choose in a step of {asked} samples, {drew} of them drawn", rows.len()));
+        }
+        let (mut laid, mut draws) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+        for c in rows {
+            laid.extend(c.proc.map(|p| (c.row, p)));
+            draws.extend(c.draw.map(|d| crate::sampler::Draw { row: c.row as i32, ..d }));
+        }
+        // SAFETY: the step's work is queued, its head's `asked` rows, val and tok its own until the next step is; the step before it was waited for, and with it what that one laid. The lane's draws hold a
+        // head's rows, those from `drew` on read by no copy of this step's yet, and so do the lanes' own; the lane's other room is written by copies in the stream's order and read behind its event.
+        unsafe {
+            self.lay_on(&laid, asked)?;
+            let logits = self.big.logits.at(0, asked)?;
+            let lanes = self.lanes.as_mut().expect("lanes");
+            let lane = &mut lanes.lane[k];
+            if !draws.is_empty() {
+                lane.draws.as_slice_mut::<crate::sampler::Draw>()[drew..drew + draws.len()].copy_from_slice(&draws);
+                let (host, at) = ((lane.draws.ptr as *const u8).add(DRAW_BYTES * drew), lanes.draws.ptr + (DRAW_BYTES * drew) as u64);
+                crate::dev::copy_h2d_async(at, host as *const _, DRAW_BYTES * draws.len(), s)?;
+                self.kern.draw_rows(s, logits, v, at, draws.len(), (self.big.val.ptr, self.big.tok.ptr), 0)?;
+            }
+            lane.drew = drew + draws.len();
+            crate::dev::copy_d2h_async(lane.outs.ptr, self.big.tok.ptr, 4 * asked, s)?;
+            crate::dev::copy_d2h_async((lane.outs.ptr as *mut u8).add(4 * head) as *mut _, self.big.val.ptr, 4 * asked, s)?;
+            lane.done.record(s)
+        }
     }
 
     /// `ModelStep::finish` of a step `queue_step` launched in lane `k`: its event waited for (the step's own work, not what was queued after it), its samples read from the
@@ -4559,6 +4651,10 @@ impl Dyn {
             if self.sums.as_ref().is_none_or(|b| b.bytes < 8 * head) {
                 self.sums = Some(Buf::zeroed(8 * head)?);
             }
+            // (a row a sequence, and beside a draft head the rows of the guesses, which a grammar's masks are put on too)
+            let users = self.seqs.len().min(head);
+            let rows = if self.follows.is_some() { ModelStep::draft_rows(self, users, false).clamp(users, head) } else { users };
+            self.laid.get_or_insert_with(|| crate::kern::LaidRows::new(v)).reserve(rows)?;
         }
         self.query_room()?;
         self.score_room()
@@ -5100,7 +5196,7 @@ impl ModelStep for Dyn {
     /// step's head left it. A step that does not overlap runs `round` to its end.
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<crate::sched::Launched> {
         // (this step's own, taken before anything can fail: a step that finds no memory is followed by others, which must not read what was meant for its rows)
-        let (asks, draws) = (std::mem::take(&mut self.draws), std::mem::take(&mut self.row_draws));
+        let (asks, draws, laid) = (std::mem::take(&mut self.draws), std::mem::take(&mut self.row_draws), std::mem::take(&mut self.row_laid));
         // (rows that carry drafts are run to their end: the scheduler has no step in flight then, and plans the next when it knows which were kept)
         // (so is a step whose rows a draft head reads as it lands)
         if self.lanes.is_none() || self.follows_landed() || rows.iter().any(|r| !r.drafts.is_empty()) {
@@ -5108,7 +5204,7 @@ impl ModelStep for Dyn {
                 return err("a row whose token the step before chose, on a step that is not launched before it is read");
             }
             // (the draws are the pass's own to make, `queue_draws`; none is left for a later step where it fails)
-            self.row_draws = draws;
+            (self.row_draws, self.row_laid) = (draws, laid);
             let done = ModelStep::round(self, rows, jobs);
             let left = !self.row_draws.is_empty();
             let mut done = match done {
@@ -5122,6 +5218,7 @@ impl ModelStep for Dyn {
                 done => done.map(|d| (d, Vec::new())),
             };
             self.row_draws.clear();
+            self.row_laid.clear();
             if let Ok((d, drawn)) = &mut done {
                 d.0.iter_mut().chain(d.1.iter_mut().flatten()).zip(drawn.iter()).for_each(|(s, h)| s.token = h.0);
             }
@@ -5130,7 +5227,7 @@ impl ModelStep for Dyn {
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
         self.host_before(&writes.collect::<Vec<_>>())?;
         self.host_beside()?;
-        let l = self.queue_step(rows, jobs, asks, draws)?;
+        let l = self.queue_step(rows, jobs, asks, draws, laid)?;
         self.host_window()?;
         Ok(l)
     }
@@ -5160,6 +5257,16 @@ impl ModelStep for Dyn {
     }
     fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
         self.row_draws = draws;
+    }
+    /// Wherever it draws them.
+    fn lays_rows(&self) -> bool {
+        self.draws_rows()
+    }
+    fn lay(&mut self, laid: Vec<Option<crate::sampler::Proc>>) {
+        self.row_laid = laid;
+    }
+    fn choose(&mut self, l: &crate::sched::Launched, rows: Vec<crate::sched::Choice>) -> Result<()> {
+        self.choose_behind(l.tag, rows)
     }
     fn guess_draws(&mut self, of: Vec<(i32, crate::sampler::GuessDraws)>) {
         self.tell_draws(of)
@@ -5330,8 +5437,10 @@ impl ModelStep for Dyn {
         self.kv12_lost().unwrap_or(crate::kv::Lost { overflow: true, ..Default::default() })
     }
     fn release(&mut self, pages: &[i32]) -> Result<()> {
-        self.head_settle()?;
+        self.head_let_go()?;
         for &p in pages {
+            #[cfg(feature = "dev")]
+            self.given_on()?;
             // (a slot being copied back from the host: the copy done first)
             self.swap_settle(p as usize)?;
             self.empty(p as usize)?;
@@ -5789,6 +5898,18 @@ mod tests {
         assert!(holds_more_rows(area(&[(3840, 4096)]), 0) && holds_more_rows(5, 1));
         assert!(!holds_more_rows(area(&[(2688, 4096), (4608, 2688)]), area(&[(10304, 2688)])));
         assert!(!holds_more_rows(4, 1) && !holds_more_rows(0, 0) && !holds_more_rows(0, 7));
+    }
+
+    /// The prompts of a pass are the sequences behind its rows that decode, and a graph's step has none, however many of its rows are padding: the first pass of every graph, before a server's first request, is of padding
+    /// rows alone and has one part.
+    #[test]
+    fn a_graphs_padding_rows_have_no_part() {
+        // (two rows that decode, then two prompts; a prompt alone)
+        assert_eq!((behind_lead(&['a', 'b', 'c', 'd'], 2), behind_lead(&['a'], 0)), (&['c', 'd'][..], &['a'][..]));
+        let without: [(&[char], usize); 5] = [(&['a', 'b', 'c'], 3), (&['a', 'b', 'c'], 4), (&['a'], 2), (&['a'], 64), (&[], 0)];
+        for (parts, lead) in without {
+            assert!(behind_lead(parts, lead).is_empty(), "{parts:?} {lead}");
+        }
     }
 
     /// A step of rows that decode alone is one graph where every operation is capturable: it acts row by row, or takes the step's rows at once, each through its own

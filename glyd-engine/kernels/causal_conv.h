@@ -48,6 +48,22 @@ struct RowStates {
     }
 };
 
+// The prompts of a pass whose rows one launch takes together (src/kern/prompts.rs `Prompts`), one kind of state: prompt i has the rows [i] rows of the pass from its row [i] on, its state is at state [i],
+// and of the places along the grid's axis over the rows (a convolution's runs, the delta rule's chunks) those from first [i] up to first [i + 1] are its own. A launch's argument, read where it is.
+#define PASS_PROMPTS 16
+struct Prompts {
+    int k;
+    int row[PASS_PROMPTS], rows[PASS_PROMPTS], first[PASS_PROMPTS + 1];
+    unsigned long long state[PASS_PROMPTS];
+    // the prompt whose place p is
+    __device__ __forceinline__ int of(int p) const {
+        int i = 0;
+        while (i + 1 < k && p >= first[i + 1]) i++;
+        return i;
+    }
+};
+static_assert(sizeof(Prompts) == 328, "the loader has the same");
+
 // Where the walk over a sequence's rows leaves its state after row t: in the sequence's one place (`KeepLast`, asked after the pass's last row alone), or in each row's own (`KeepEach`: the
 // rows from r on of the table).
 template <typename T>
