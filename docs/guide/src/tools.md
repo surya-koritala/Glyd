@@ -114,6 +114,13 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   closed. A window opened with `--context N` has a server of its own.
 - **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
   Where a `glyd serve` of yours answers, its one model is the list.
+- **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
+  the size of its download. Choosing one says its licence, where it runs, where it is kept and about how long it takes, and asks. The screen then shows how far
+  the download is, and the model is loaded when it is here. A download that you stop is kept as far as it came, and goes on from there the next time.
+- **No room for it.** Where another model of yours holds the memory, `glyd code` says which one, how much it holds and what lets go of it, and offers to work on that
+  one instead.
+- **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it
+  again.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. The history is shortened before the window is full.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,

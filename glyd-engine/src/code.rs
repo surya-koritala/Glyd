@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+mod more;
 mod named;
 mod which;
 
@@ -491,11 +492,13 @@ fn takes_settings(agent: &Agent, folder: &Path, env: &[(&'static str, String)], 
 
 // ---- signals and programs ----------------------------------------------------------------------------------------------------------------------------------
 
-/// Why the command stops before OpenCode has run: words to say (exit code 1), a server that ended with its own (its exit code), or Ctrl-C.
+/// Why the command stops before OpenCode has run: words to say (exit code 1), a server that ended with its own (its exit code), a model that found no room in the
+/// memory (the same), or Ctrl-C.
 #[derive(Debug, PartialEq)]
 enum Stop {
     Why(String),
     Code(String, i32),
+    Room(String, i32),
     CtrlC,
 }
 
@@ -597,6 +600,8 @@ struct Up {
     images: bool,
     tools: bool,
     thinks: Option<Thinks>,
+    /// The bytes of memory its engine holds.
+    held: u64,
 }
 
 /// What `v` (`GET /v1/glyd/info`) says of the model's thinking. None: a server that says nothing of it (an older Glyd's), or a model with no template.
@@ -621,6 +626,7 @@ fn up_of(port: u16, name: &str, v: &Value) -> Option<Up> {
         images: has(&v["modalities"]["input"], "image"),
         tools: has(&v["capabilities"], "tools"),
         thinks: thinks_of(v),
+        held: v["memory"]["engine_bytes"].as_u64().unwrap_or(0),
     })
 }
 
@@ -776,6 +782,53 @@ fn service_here(asker: &Asker, port: u16, whose: &str, model: Option<&Model>, no
     loaded_by(asker, port, &name).map(Some)
 }
 
+/// `service_here` for the first of `services` (each a port and whose it is, in words) that has the model.
+fn through(asker: &Asker, services: &[(u16, String)], model: Option<&Model>, note: &mut dyn FnMut(String)) -> Result<Option<Up>, Stop> {
+    for (port, whose) in services {
+        if let Some(up) = service_here(asker, *port, whose, model, note)? {
+            return Ok(Some(up));
+        }
+    }
+    Ok(None)
+}
+
+/// The models of this account in memory now, each with whose server it is: of the servers on `ports`, and of the services on `services`.
+fn in_memory(asker: &Asker, ports: &[u16], services: &[(u16, String)]) -> Vec<(Role, Up)> {
+    let ours = servers_at(&asker.secret, ports).into_iter().filter(|(_, there)| matches!(there, There::Ours));
+    let mut all: Vec<(Role, Up)> = ours.filter_map(|(port, _)| Some((Role::Serve, asker.server(port).ok()?))).collect();
+    for (port, _) in services {
+        let list = asker.ask(Role::Service, *port, "/v1/models", None, ANSWER).unwrap_or(Value::Null);
+        for name in list["data"].as_array().into_iter().flatten().filter(|m| m["status"] == "loaded").filter_map(|m| m["id"].as_str()) {
+            let info = asker.ask(Role::Service, *port, &format!("/v1/glyd/info?model={}", in_a_query(name)), None, ANSWER);
+            all.extend(info.ok().and_then(|v| up_of(*port, name, &v)).map(|up| (Role::Service, up)));
+        }
+    }
+    all
+}
+
+/// Where a load found no room in the memory (`why`, and the exit code `code`) and other models of this account's hold some (`held`): the one that holds most, which is
+/// worked on instead where the person `says` so (None: nobody is there to ask). Err: it is not, and what makes room.
+fn instead(why: &str, code: i32, held: Vec<(Role, Up)>, says: Option<&mut Says>) -> Result<(Role, Up), Stop> {
+    let stop = |w: String| Err(Stop::Room(w, code));
+    let Some((role, up)) = held.into_iter().filter(|(_, u)| u.held > 0).max_by_key(|(_, u)| u.held) else { return stop(why.to_string()) };
+    let (whose, end) = match role {
+        Role::Serve => (format!("the glyd serve on port {}", up.port), "end that server".to_string()),
+        Role::Service => (format!("the service on port {}", up.port), format!("glyd stop {} --port {}", up.name, up.port)),
+    };
+    let holds = format!("{} holds {} of memory, in {whose}", up.name, crate::ui::gb(up.held));
+    match says {
+        Some(says) if up.tools => match says(&format!("{why}\n{holds}. Work on {} instead? [Y/n] ", up.name))? {
+            true => Ok((role, up)),
+            false => stop(format!("no model was loaded. What makes room: {end}")),
+        },
+        None if up.tools => stop(format!("{why}\n{holds}: glyd code {} works on it. What makes room: {end}", up.name)),
+        _ => stop(format!("{why}\n{holds}. What makes room: {end}")),
+    }
+}
+
+/// A question to the person, and whether the answer is yes.
+type Says<'a> = dyn FnMut(&str) -> Result<bool, Stop> + 'a;
+
 /// The name the service lists the model `spec` under (its `/v1/models`): a request may name one in more than one way.
 fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest, here: &[crate::models::Local]) -> Option<String> {
     here.iter().map(service::local_id).find(|id| service::spec_of(id, manifest, here).is_ok_and(|s| s.arg == spec.arg))
@@ -784,7 +837,8 @@ fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest, here: &[c
 /// The model `name` loaded by the service on `port`, and what it says of itself then.
 fn loaded_by(asker: &Asker, port: u16, name: &str) -> Result<Up, Stop> {
     let (a, body) = (asker.clone(), json!({"model": name}).to_string());
-    unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))??;
+    let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
+    got.map_err(|why| if service::for_memory(&why) { Stop::Room(why, 1) } else { Stop::Why(why) })?;
     let info = asker.ask(Role::Service, port, &format!("/v1/glyd/info?model={}", in_a_query(name)), None, ANSWER)?;
     match up_of(port, name, &info) {
         Some(up) if up.tools => Ok(up),
@@ -847,7 +901,9 @@ impl Own {
                 return Err(Stop::CtrlC);
             }
             if let Some(status) = ended {
-                return Err(Stop::Code(format!("the model did not load; its server's log: {}", crate::os::tilde(&own.log)), code_of(status)));
+                let why = format!("the model did not load; its server's log: {}", crate::os::tilde(&own.log));
+                let last = text.lines().rev().filter(|l| !l.trim().is_empty()).take(3).any(service::for_memory);
+                return Err(if last { Stop::Room(why, code_of(status)) } else { Stop::Code(why, code_of(status)) });
             }
             let port = if matches!(role, Role::Service) { listens_on(&text[..whole]) } else { service::served_port(&text[..whole]) };
             if let Some(port) = port {
@@ -1041,10 +1097,11 @@ fn context_of(plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>
     Ok(None)
 }
 
-/// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `here`: with nothing read from the network.
-fn fit_says(spec: &service::Spec, here: bool) -> Result<Option<Value>, Stop> {
+/// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `here`: with nothing read from the network; `room`: as `agents_plan`'s.
+fn fit_says(spec: &service::Spec, here: bool, room: Option<u64>) -> Result<Option<Value>, Stop> {
     let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     c.args(service::Processes::fit_words(spec)).env("GLYD_NO_PROBE", "1").env("GLYD_SERVICE", "0");
+    c.envs(room.map(|r| (service::PLAN_ROOM, r.to_string())));
     if here {
         c.env("HF_HUB_OFFLINE", "1");
     }
@@ -1052,11 +1109,11 @@ fn fit_says(spec: &service::Spec, here: bool) -> Result<Option<Value>, Stop> {
     Ok(said.lines().rev().find(|l| l.trim_start().starts_with('{')).and_then(|l| serde_json::from_str(l).ok()))
 }
 
-/// The plan of `model` as an agent's server would load it.
-fn agents_plan(model: &str, context: Option<usize>, here: bool) -> Result<Option<Value>, Stop> {
+/// The plan of `model` as an agent's server would load it, with `room` bytes of the graphics card's memory (None: what is free).
+fn agents_plan(model: &str, context: Option<usize>, here: bool, room: Option<u64>) -> Result<Option<Value>, Stop> {
     let mut flags = vec![("users".to_string(), Some(USERS.to_string()))];
     flags.extend(context.map(|n| ("context".to_string(), Some(n.to_string()))));
-    fit_says(&service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, here)
+    fit_says(&service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, here, room)
 }
 
 /// The server started for `model`, and what it says of itself.
@@ -1079,7 +1136,7 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
             context = context_of(&mut |n| {
                 let mut flags = set.args.flags.clone();
                 flags.extend(n.map(|n| ("context".to_string(), Some(n.to_string()))));
-                fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, false)
+                fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, false, None)
             })?;
         }
     }
@@ -1178,39 +1235,41 @@ fn log_for(model: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("code-{}-{}-{}.log", short.trim_matches('-'), service::now_secs(), std::process::id())))
 }
 
-/// The service started for Glyd Code with `model` loaded, downloaded first where it is not here, and what it says of itself. None: a model that a service does
-/// not take by its name (a folder, a file, a variant made with `glyd create`), which gets a server of its own.
-fn own_service(model: &Model, context: Option<usize>, asker: &Asker, note: &mut dyn FnMut(String)) -> Result<Option<(Own, Up)>, Stop> {
-    let Model::Name(model) = model else { return Ok(None) };
+/// The name a service has for the model that the person names `model`, which is downloaded first where it is not here. None: a service does not take it by its name
+/// (a variant made with `glyd create`).
+fn fetched(model: &str) -> Result<Option<String>, Stop> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let manifest = crate::models::Manifest::load();
     if crate::variant::load_in(&crate::variant::dir(), model, &manifest).is_some() {
         return Ok(None);
     }
     // (a name with no size is the size this computer takes)
-    let mut named = Args::from(vec!["serve".to_string(), model.clone()]);
+    let mut named = Args::from(vec!["serve".to_string(), model.to_string()]);
     crate::models::resolve_args(&mut named)?;
     let model = named.pos[1].clone();
     let listed = || {
         let here = crate::models::scan(&crate::hub::hub_cache(), &manifest);
         service::spec_of(&model, &manifest, &here).ok().map(|s| listed_as(&s, &manifest, &here).unwrap_or_else(|| model.clone()))
     };
-    let name = match listed() {
-        Some(name) => name,
-        None => {
-            let got = Command::new(&exe).args(["pull", &model]).stdout(std::io::stderr()).status().map_err(|e| e.to_string())?;
-            if sig::asked() {
-                return Err(Stop::CtrlC);
-            }
-            if !got.success() {
-                return Err(Stop::Code(format!("{model} was not downloaded"), code_of(got)));
-            }
-            match listed() {
-                Some(name) => name,
-                None => return Ok(None),
-            }
-        }
-    };
+    if let Some(name) = listed() {
+        return Ok(Some(name));
+    }
+    let got = Command::new(&exe).args(["pull", &model]).stdout(std::io::stderr()).status().map_err(|e| e.to_string())?;
+    if sig::asked() {
+        return Err(Stop::CtrlC);
+    }
+    if !got.success() {
+        return Err(Stop::Code(format!("{model} was not downloaded"), code_of(got)));
+    }
+    Ok(listed())
+}
+
+/// The service started for Glyd Code with `model` loaded, downloaded first where it is not here, and what it says of itself. None: a model that a service does
+/// not take by its name (a folder, a file, a variant), which gets a server of its own.
+fn own_service(model: &Model, context: Option<usize>, asker: &Asker, note: &mut dyn FnMut(String)) -> Result<Option<(Own, Up)>, Stop> {
+    let Model::Name(model) = model else { return Ok(None) };
+    let Some(name) = fetched(model)? else { return Ok(None) };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = log_for(&name)?;
     let mut c = Command::new(&exe);
     c.args(service_words(context)).env("GLYD_SERVICE", "0");
@@ -1710,6 +1769,52 @@ fn on_a_page(name: &'static str, c: Command, words: &[String], held: &std::net::
 
 // ---- the command -------------------------------------------------------------------------------------------------------------------------------------------
 
+/// A model that answers: the server started for it where this command did, whether a service has it, and what it says of itself.
+struct Ready {
+    own: Option<Own>,
+    role: Role,
+    up: Up,
+}
+
+/// The model to work on, loaded by one of `services` that run or by a server of this command's own. `model`: the one the person named; where they named none, the one
+/// that is chosen now, if no service has one in memory. `ours`: it is for Glyd Code.
+fn ready(
+    model: &mut Option<Model>,
+    context: Option<usize>,
+    ours: bool,
+    asker: &Asker,
+    services: &[(u16, String)],
+    note: &mut dyn FnMut(String),
+) -> Result<Ready, Stop> {
+    let service = |up: Up| Ok(Ready { own: None, role: Role::Service, up });
+    if let Some(up) = through(asker, services, model.as_ref(), note)? {
+        return service(up);
+    }
+    if model.is_none() {
+        // (one of this computer's, or one that the person says yes to)
+        let m = model.insert(which::one(&crate::hub::hub_cache(), context, note)?);
+        if let Some(up) = through(asker, services, Some(m), note)? {
+            return service(up);
+        }
+    }
+    let m = model.as_ref().expect("one was named or chosen");
+    // (a service that runs has a model once it is downloaded: another service beside it would find the memory taken)
+    if let (false, Model::Name(name)) = (services.is_empty(), m) {
+        if fetched(name)?.is_some() {
+            if let Some(up) = through(asker, services, Some(m), note)? {
+                return service(up);
+            }
+        }
+    }
+    if ours {
+        if let Some((own, up)) = own_service(m, context, asker, note)? {
+            return Ok(Ready { own: Some(own), role: Role::Service, up });
+        }
+    }
+    let (own, up) = own_server(m, context, asker, note)?;
+    Ok(Ready { own: Some(own), role: Role::Serve, up })
+}
+
 /// The line that says which model answers `agent`: `NAME at the LEVEL level, on this computer, with a context of N tokens`.
 fn start_line(agent: &str, up: &Up) -> String {
     let name = up.level.as_deref().and_then(|l| up.name.strip_suffix(&format!(":{l}"))).unwrap_or(&up.name);
@@ -1745,7 +1850,7 @@ pub fn code(a: &Args) -> i32 {
             eprintln!("glyd code: {why}");
             1
         }
-        Err(Stop::Code(why, code)) => {
+        Err(Stop::Code(why, code) | Stop::Room(why, code)) => {
             eprintln!("glyd code: {why}");
             code.max(1)
         }
@@ -1807,14 +1912,13 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         Ok(environment(text_over(theirs.as_deref(), settings)?, own, agent.ours.then(|| again(a, &[]))))
     };
     // (asked of the agent with a name in the model's place: the model is not read yet)
-    let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None };
+    let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0 };
     takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
 
     let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
     let ports: Vec<u16> = (crate::connect::DEFAULT_PORT..=crate::connect::DEFAULT_PORT + 20).chain([crate::connect::OLLAMA_PORT]).collect();
     // (a server has one model, a service every one of this computer)
-    let mut one = server_here(&asker, &ports, model.as_ref().map(Model::word).as_deref(), context, &mut note);
-    let mut many = None;
+    let one = server_here(&asker, &ports, model.as_ref().map(Model::word).as_deref(), context, &mut note);
     // (a context of one's own is a server of one's own, as for `glyd run`)
     let shares = one.is_none() && context.is_none();
     // (held from here on, so that it does not end while this window loads a model there)
@@ -1824,48 +1928,38 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         let port = service::port_of(a)?;
         services.extend(service::running(port).then(|| (port, format!("the background service on port {port}"))));
     }
-    for (port, whose) in &services {
-        if many.is_none() {
-            many = service_here(&asker, *port, whose, model.as_ref(), &mut note)?;
+    let mut model = model;
+    let got = match one {
+        Some(up) => Ok(Ready { own: None, role: Role::Serve, up }),
+        None => ready(&mut model, context, agent.ours, &asker, &services, &mut note),
+    };
+    let Ready { mut own, role, up } = match got {
+        Err(Stop::Room(why, code)) => {
+            let mut says = |q: &str| {
+                eprint!("glyd: {q}");
+                Ok(says_yes(answered()?.as_deref()))
+            };
+            let asks = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let (role, up) = instead(&why, code, in_memory(&asker, &ports, &services), if asks { Some(&mut says) } else { None })?;
+            model = Some(Model::Name(up.name.clone()));
+            Ready { own: None, role, up }
         }
-    }
-    let mut own = None;
-    let mut chosen = None;
-    if one.is_none() && many.is_none() && model.is_none() {
-        // (none was named, and none runs: one of this computer's, or one that the person says yes to)
-        let m = chosen.insert(which::one(&crate::hub::hub_cache(), context, &mut note)?);
-        for (port, whose) in &services {
-            if many.is_none() {
-                many = service_here(&asker, *port, whose, Some(m), &mut note)?;
-            }
-        }
-    }
-    if one.is_none() && many.is_none() {
-        let m = model.as_ref().or(chosen.as_ref()).expect("one was named or chosen");
-        if agent.ours {
-            if let Some((o, up)) = own_service(m, context, &asker, &mut note)? {
-                (own, many) = (Some(o), Some(up));
-            }
-        }
-        if many.is_none() {
-            let (o, up) = own_server(m, context, &asker, &mut note)?;
-            (own, one) = (Some(o), Some(up));
-        }
-    }
-    let role = if many.is_some() { Role::Service } else { Role::Serve };
-    let others = match (&many, agent.ours) {
-        (Some(up), true) => to_choose_from(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
+        got => got?,
+    };
+    let others = match (role, agent.ours) {
+        (Role::Service, true) => to_choose_from(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
         _ => Vec::new(),
     };
-    let up = one.or(many).expect("one of the two is there");
     note(start_line(agent.name(), &up));
-    let model = model.or(chosen);
     let keep = model.as_ref().unwrap_or(&Model::Name(up.name.clone())).to_keep(own.is_some(), &up.name);
     if let Some(m) = keep {
         which::remember(&m);
     }
-    let way =
-        service::Way::open(up.port, role, &asker.secret, asker.key.as_deref()).map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
+    // (a service has a model once it is downloaded, a server of one model never has another)
+    let more = (role == Role::Service && agent.ours)
+        .then(|| std::sync::Arc::new(more::Downloads::new(asker.clone(), up.port, crate::hub::hub_cache())) as std::sync::Arc<dyn service::More>);
+    let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more)
+        .map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
     // (a model that was chosen here is named in the way back to the conversation, as one that the person named; a path is a whole one there)
     let mut named = a.clone();
     named.pos.truncate(1);
@@ -2228,7 +2322,7 @@ mod tests {
 
     #[test]
     fn the_first_line_says_which_model_answers_where_and_with_what_window() {
-        let mut up = Up { port: 1, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: false, tools: true, thinks: None };
+        let mut up = Up { port: 1, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: false, tools: true, thinks: None, held: 0 };
         assert_eq!(start_line("OpenCode", &up), "OpenCode works on org/model at the wren level, which runs on this computer, with a context of 65536 tokens");
         up.window = 16_384;
         assert!(start_line("OpenCode", &up).contains("16384 tokens. That is tight"), "{}", start_line("OpenCode", &up));
@@ -2343,6 +2437,57 @@ mod tests {
         assert_eq!(in_a_query("org/model:wren"), "org%2Fmodel%3Awren");
     }
 
+    #[test]
+    fn a_load_that_finds_no_room_says_who_holds_the_memory_and_offers_that_model() {
+        let up = |name: &str, held: u64, tools: bool| Up {
+            port: 8000,
+            name: name.into(),
+            level: Some("wren".into()),
+            window: 65_536,
+            images: false,
+            tools,
+            thinks: None,
+            held,
+        };
+        let why = "org/new does not fit this GPU: it needs about 14.2 GiB";
+        let held = || vec![(Role::Service, up("org/small", 2_000_000_000, true)), (Role::Serve, up(NAME, 13_400_000_000, true))];
+        let said = |s: Result<(Role, Up), Stop>| match s {
+            Err(Stop::Room(w, 3)) => w,
+            other => panic!("{other:?}"),
+        };
+        // the one that holds most is offered, with what it holds and whose it is; Enter is a yes
+        let mut asked = String::new();
+        let mut yes = |q: &str| {
+            asked = q.to_string();
+            Ok(true)
+        };
+        assert_eq!(instead(why, 3, held(), Some(&mut yes)).map(|(r, u)| (r, u.name)), Ok((Role::Serve, NAME.to_string())));
+        assert_eq!(asked, format!("{why}\n{NAME} holds 13.4 GB of memory, in the glyd serve on port 8000. Work on {NAME} instead? [Y/n] "));
+        assert_eq!(said(instead(why, 3, held(), Some(&mut |_| Ok(false)))), "no model was loaded. What makes room: end that server");
+        assert_eq!(instead(why, 3, held(), Some(&mut |_| Err(Stop::CtrlC))), Err(Stop::CtrlC));
+        // nobody to ask: the command that works, and what makes room
+        let words = said(instead(why, 3, held()[..1].to_vec(), None));
+        assert_eq!(
+            words,
+            format!(
+                "{why}\norg/small holds 2.0 GB of memory, in the service on port 8000: glyd code org/small works on it. What makes room: \
+                 glyd stop org/small --port 8000"
+            )
+        );
+        // one that calls no tools is named and not offered; with none that holds any the reason stands alone
+        let none = &mut |q: &str| panic!("asked: {q}");
+        let words = said(instead(why, 3, vec![(Role::Serve, up("org/plain", 1, false))], Some(none)));
+        assert!(words.contains("org/plain holds") && !words.contains("works on it") && words.ends_with("What makes room: end that server"), "{words}");
+        for held in [vec![], vec![(Role::Serve, up(NAME, 0, true))]] {
+            assert_eq!(said(instead(why, 3, held, Some(none))), why);
+        }
+        // what a server that runs says it holds
+        let (port, _) = server("mine", NAME, 65_536, true);
+        let asker = Asker { secret: "mine".into(), key: None };
+        let all = in_memory(&asker, &[port], &[]);
+        assert_eq!(all.iter().map(|(r, u)| (*r, u.name.as_str(), u.held)).collect::<Vec<_>>(), [(Role::Serve, NAME, 13_400_000_000)]);
+    }
+
     /// A stand-in for a `glyd serve` of the account that has `secret`: it proves the secret, and says what it serves; with no `name`, it asks for a key that is
     /// not the one here. Its port, and what it was asked.
     fn server(secret: &'static str, name: &'static str, window: usize, tools: bool) -> (u16, std::sync::Arc<std::sync::Mutex<String>>) {
@@ -2359,6 +2504,7 @@ mod tests {
                 "/v1/models" => json!({"object": "list", "data": [{"id": name, "owned_by": "glyd", "max_model_len": window}]}),
                 _ => json!({
                     "level": {"effective": "wren"}, "limits": {"context_tokens": window}, "modalities": {"input": ["text", "image"]},
+                    "memory": {"engine_bytes": 13_400_000_000u64},
                     "capabilities": if tools { vec!["completion", "tools"] } else { vec!["completion"] },
                 }),
             }
@@ -2396,7 +2542,19 @@ mod tests {
         };
         // the other account's comes first and is passed over, in words that say why; it has seen no key
         let (up, notes) = here(&[theirs, mine], None, None);
-        assert_eq!(up, Some(Up { port: mine, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: true, tools: true, thinks: None }));
+        assert_eq!(
+            up,
+            Some(Up {
+                port: mine,
+                name: NAME.into(),
+                level: Some("wren".into()),
+                window: 65_536,
+                images: true,
+                tools: true,
+                thinks: None,
+                held: 13_400_000_000
+            })
+        );
         assert!(notes.contains(&format!("port {theirs}")) && notes.contains("run its own as you") && notes.contains("glyd connect opencode"), "{notes}");
         let seen = seen.lock().unwrap().clone();
         assert!(seen.contains("/health?challenge=") && !seen.contains("sk-key") && !seen.contains("/v1/glyd/info"), "{seen}");
@@ -2608,6 +2766,12 @@ mod tests {
                 r => panic!("{:?}", r.err()),
             }
             assert_eq!(shown, ["glyd: not a model"]);
+            // (one that found no room in the memory says so by its last words: another model may hold it)
+            let full = f.program("full", "echo 'glyd: m does not fit this GPU: it needs about 14.2 GiB'; exit 3");
+            match Own::start(Command::new(full), Role::Serve, f.0.join("log4"), "mine", &mut |_| {}) {
+                Err(Stop::Room(said, 3)) => assert!(said.contains("log4"), "{said}"),
+                r => panic!("{:?}", r.err()),
+            }
             // (a log that is there already is another's, and a link is not followed)
             assert!(why(Own::start(Command::new(&p), Role::Serve, f.0.join("log3"), "mine", &mut |_| {}).err().unwrap()).contains("log3"));
         }

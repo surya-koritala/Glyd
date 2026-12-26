@@ -1,0 +1,4 @@
+- The list of models in Glyd Code ends with those that this computer runs and that are not here yet, each with the size of its download. One that you choose is downloaded after a yes, with how far it is on the screen, and then loaded; a download that you stop goes on from there the next time.
+- Where another model of yours holds the memory that a model for `glyd code` needs, it says which one, how much it holds and what lets go of it, and offers to work on that one.
+- The panel in Glyd Code says when the model's engine has stopped, and that the next message loads it again.
+- `GET /v1/models` of the background service lists a model that is loaded at a level packed on this computer by its name with the level, as in `qwen3.8:27b:linnet`.

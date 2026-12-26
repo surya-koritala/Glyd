@@ -30,9 +30,9 @@ fn last(said: Option<String>, here: &[String], other: &dyn Fn(&str) -> bool) -> 
 
 /// What `glyd fit` says of a model that loads here.
 #[derive(Clone, Debug, PartialEq)]
-struct Fits {
+pub(super) struct Fits {
     /// Its name with the level that loads.
-    name: String,
+    pub(super) name: String,
     parameters: f64,
     context: usize,
     /// Every weight is on the graphics card, or in the memory that a Mac's shares with it.
@@ -43,7 +43,7 @@ struct Fits {
 
 impl Fits {
     /// `v`: `glyd fit NAME --json`. None: it does not load, or only with a yes to more than was asked for.
-    fn of(name: &str, v: &Value) -> Option<Fits> {
+    pub(super) fn of(name: &str, v: &Value) -> Option<Fits> {
         let level = v["level"].as_str()?;
         let ladder = &v["degrade"];
         // (a lower level is no step where it is asked for by its name, which is what the name given here does)
@@ -63,7 +63,7 @@ impl Fits {
     }
 
     /// How well an agent works on it: 2 on the graphics card with room for its history, 1 at a pace and with a context that a person can work with, 0 below that.
-    fn grade(&self) -> u8 {
+    pub(super) fn grade(&self) -> u8 {
         let paced = self.pace.is_none_or(|p| p >= crate::choose::MIN_TOK_S);
         match () {
             _ if self.on_gpu && paced && self.context >= TIGHT => 2,
@@ -72,7 +72,12 @@ impl Fits {
         }
     }
 
-    fn where_it_runs(&self) -> String {
+    /// The level it loads at.
+    pub(super) fn level(&self) -> String {
+        crate::levels::split_tag(&self.name).1.unwrap_or_else(|| "penguin".into())
+    }
+
+    pub(super) fn where_it_runs(&self) -> String {
         let place = if self.on_gpu { "on the graphics card" } else { "in the computer's memory, in part or whole, which is slower" };
         format!("{place}, with a context of {} tokens", self.context)
     }
@@ -106,17 +111,22 @@ fn may_be_offered<'m>(m: &'m Manifest, today: &str) -> Vec<(String, &'m Entry)> 
 }
 
 /// A model that is not here, for the person to say yes or no to.
-struct Offer {
-    fits: Fits,
-    repo: String,
-    released: String,
-    license: Option<String>,
+pub(super) struct Offer {
+    pub(super) fits: Fits,
+    pub(super) repo: String,
+    pub(super) released: String,
+    pub(super) license: Option<String>,
     /// What is still to be downloaded, and where to.
-    bytes: u64,
-    into: String,
+    pub(super) bytes: u64,
+    pub(super) into: String,
 }
 
 impl Offer {
+    pub(super) fn of(fits: Fits, e: &Entry, bytes: u64, cache: &Path) -> Offer {
+        let released = e.released.clone().unwrap_or_default();
+        Offer { fits, repo: e.repo.clone(), released, license: e.license.clone(), bytes, into: crate::os::tilde(cache) }
+    }
+
     fn words(&self) -> String {
         let license = self.license.as_deref().map_or(String::new(), |l| format!(", license {l}"));
         let best = if self.fits.grade() == 2 { "fits this computer" } else { "this computer can run" };
@@ -134,13 +144,18 @@ impl Offer {
 }
 
 /// The time `bytes` take over a line of `mbit` a second, in words.
-fn how_long(bytes: u64, mbit: f64) -> String {
+pub(super) fn how_long(bytes: u64, mbit: f64) -> String {
     let minutes = (bytes as f64 * 8.0 / (mbit * 1e6) / 60.0).ceil().max(1.0) as u64;
     match minutes {
         1 => "a minute".into(),
         2..=90 => format!("{minutes} minutes"),
         _ => format!("{:.1} hours", minutes as f64 / 60.0),
     }
+}
+
+/// Whether a download of `bytes` goes on a disk with `room`: a tenth more than it, so that the disk is not filled to its last byte.
+pub(super) fn goes_on(room: Option<u64>, bytes: u64) -> bool {
+    room.is_none_or(|r| r > bytes + bytes / 10)
 }
 
 /// The first of `ranked` that calls tools and for which the disk has room, with what is left of its download. (`looks`: what the Hub says of one; `room`: the
@@ -152,8 +167,7 @@ fn first_that_goes<'m>(
 ) -> Result<Option<(Fits, &'m Entry, u64)>, Stop> {
     for (fits, e) in ranked {
         let Some(bytes) = looks(&fits, e)? else { continue };
-        // (a tenth more than the download: the disk is not to be filled to its last byte)
-        if room.is_none_or(|r| r > bytes + bytes / 10) {
+        if goes_on(room, bytes) {
             return Ok(Some((fits, e, bytes)));
         }
     }
@@ -161,7 +175,7 @@ fn first_that_goes<'m>(
 }
 
 /// Whether the model `repo` calls tools, and the bytes of it at `level` that are not here yet, as the Hub has it. None: it calls none.
-fn on_the_hub(repo: &str, level: &str) -> Result<Option<u64>, String> {
+pub(super) fn on_the_hub(repo: &str, level: &str) -> Result<Option<u64>, String> {
     let hub = crate::hub::Hub::from_env();
     let dir = std::env::temp_dir().join(format!("glyd-code-{}", crate::service::random_hex(8)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -179,32 +193,32 @@ fn on_the_hub(repo: &str, level: &str) -> Result<Option<u64>, String> {
     Ok(Some(hub.missing(&remote, &wanted)))
 }
 
+/// The catalog's models that may be offered and load here, the best for an agent first. (`room`: the bytes of the graphics card's memory they may have; None: what
+/// is free.)
+pub(super) fn ranked(manifest: &Manifest, context: Option<usize>, room: Option<u64>) -> Result<Vec<(Fits, &Entry)>, Stop> {
+    let mut fits = Vec::new();
+    for (name, e) in may_be_offered(manifest, &crate::models::today()) {
+        if let Some(f) = agents_plan(&name, context, false, room)?.and_then(|v| Fits::of(&name, &v)) {
+            fits.push((f, e));
+        }
+    }
+    let best = best_first(fits.iter().map(|(f, _)| f.clone()).collect());
+    Ok(best.into_iter().filter_map(|f| fits.iter().find(|(g, _)| *g == f).map(|(_, e)| (f, *e))).collect())
+}
+
+/// The bytes the disk of the models' folder `cache` has free, where they can be told. (The folder may not be there yet: the nearest above it that is.)
+pub(super) fn room_on_the_disk(cache: &Path) -> Option<u64> {
+    cache.ancestors().find(|p| p.is_dir()).and_then(crate::hub::disk_free)
+}
+
 /// The model of the catalog for this computer.
 fn offer(context: Option<usize>, cache: &Path) -> Result<Option<Offer>, Stop> {
     let manifest = Manifest::load();
-    let mut fits = Vec::new();
-    let entries = may_be_offered(&manifest, &crate::models::today());
-    for (name, e) in &entries {
-        if let Some(f) = agents_plan(name, context, false)?.and_then(|v| Fits::of(name, &v)) {
-            fits.push((f, *e));
-        }
-    }
-    let ranked = best_first(fits.iter().map(|(f, _)| f.clone()).collect());
-    let ranked = ranked.into_iter().filter_map(|f| fits.iter().find(|(g, _)| *g == f).map(|(_, e)| (f, *e))).collect();
-    // (the cache's own folder may not be there yet: the nearest above it that is)
-    let room = cache.ancestors().find(|p| p.is_dir()).and_then(crate::hub::disk_free);
-    let found = first_that_goes(ranked, room, &mut |f, e| {
-        let (repo, level) = (e.repo.clone(), crate::levels::split_tag(&f.name).1.unwrap_or_else(|| "penguin".into()));
+    let found = first_that_goes(ranked(&manifest, context, None)?, room_on_the_disk(cache), &mut |f, e| {
+        let (repo, level) = (e.repo.clone(), f.level());
         Ok(unless_stopped(move || on_the_hub(&repo, &level))??)
     })?;
-    Ok(found.map(|(fits, e, bytes)| Offer {
-        fits,
-        repo: e.repo.clone(),
-        released: e.released.clone().unwrap_or_default(),
-        license: e.license.clone(),
-        bytes,
-        into: crate::os::tilde(cache),
-    }))
+    Ok(found.map(|(fits, e, bytes)| Offer::of(fits, e, bytes, cache)))
 }
 
 /// The number the person typed, of `of` lines: Enter is the first. None: no such line.
@@ -251,7 +265,7 @@ pub(super) fn one(cache: &Path, context: Option<usize>, note: &mut dyn FnMut(Str
         note("looking at what this computer runs of the models that are here".into());
     }
     for name in &here {
-        fits.extend(agents_plan(name, context, true)?.and_then(|v| Fits::of(name, &v)));
+        fits.extend(agents_plan(name, context, true, None)?.and_then(|v| Fits::of(name, &v)));
     }
     let fits = best_first(fits);
     match fits.first() {
