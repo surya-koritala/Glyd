@@ -49,6 +49,8 @@
 //!                                                             run that drafts against plain steps (CASE+block, +block-mean, +spark, +wide, +own: a block draft model beside the case's model, in five forms)
 //!   glyd-engine passrowscheck [--plant slots]   the attention of a draft head's rows of several sequences, some of them asked for a guess, and of a block draft model's: each row read through its own
 //!                                                             sequence's slot, held to the kernel that reads it through its own table (src/logits/pass_rows.rs)
+//!   glyd-engine earlycheck CASE [--dir MODEL] [--level L] [--k 3] [--rows 1,2,3] [--plant all|NAME,NAME] [--steps N]   every step of 1 to 64 rows with launches that begin before the one before them has ended,
+//!                                                             bit for bit against launches that wait for it, without graphs and with; --plant: each such kernel's launches begun without their wait (src/logits/early.rs)
 //!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every
 //!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
 //!   glyd-engine launchcheck CASE[:LEVEL] ... | CASE --dir DIR [--level L] [--rows 100,700] [--users 1,8,16,17,32,64]   the kernels a prompt's pass and a step launch, and which of them are the older
@@ -319,6 +321,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "packcheck" => glyd_engine::packcheck::check(a),
         "usercheck" => glyd_engine::logits::users_check(a),
         "passrowscheck" => glyd_engine::logits::pass_rows::check(a),
+        "earlycheck" => glyd_engine::logits::early::check(a),
         "readrowscheck" => glyd_engine::logits::read_rows::check(a),
         "launchcheck" => glyd_engine::logits::launched::check(a),
         "turnscheck" => glyd_engine::tok::turns::check(a),

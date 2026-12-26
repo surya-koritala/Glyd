@@ -18,6 +18,7 @@ __device__ __forceinline__ size_t qg_kat(int c, int kh, int nk) { return ((size_
 // (bf16 products, fp32 sums).
 extern "C" __global__ void __launch_bounds__(256, 1) gdn_prep(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, int n, int nk, int nv, bf16* Thg, bf16* Tlg, bf16* Mg,
                                                                 float* Gg, bf16* Kng, bf16* Qng) {
+    waits_first();
     extern __shared__ __align__(128) float sgp[];
     bf16* Kh = reinterpret_cast<bf16*>(sgp);  // the normed keys and queries [64][128] (swz)
     bf16* Qh = Kh + QG_C * 128;
@@ -187,6 +188,7 @@ __device__ __forceinline__ void split_bf16(float a, float b, uint32_t& hi, uint3
 }
 extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, const bf16* Tlg, const bf16* Mg, const float* Gg, const bf16* Kng, const bf16* Qng, const bf16* xc, int C, float* state,
                                                                 bf16* core, int n, int nk, int nv) {
+    waits_first();
     extern __shared__ __align__(128) bf16 sgs2[];
     bf16* X = sgs2;                  // two buffers of [64][128] (swz): a chunk's queries in X[c & 1], its keys in the other
     bf16* Th = X + 2 * QG_C * 128;   // T''s parts [64][64] each (sw64)

@@ -93,6 +93,8 @@ pub mod draft;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;
+#[cfg(feature = "dev")]
+pub(crate) mod early;
 pub mod embed;
 pub mod engine_api;
 pub mod entry;

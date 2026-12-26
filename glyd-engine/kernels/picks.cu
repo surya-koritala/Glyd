@@ -158,7 +158,7 @@ __device__ __forceinline__ void attn_picks_t(const bf16* __restrict__ q, int qs,
 #define ATTN_PICKS(NAME, NT) \
     extern "C" __global__ void __launch_bounds__(128) NAME(const bf16* __restrict__ q, int qs, const bf16* __restrict__ gate, int gs, const bf16* __restrict__ kc, const bf16* __restrict__ vc, const int* tab, \
                                                            long long ts, const int* __restrict__ sel, const int* __restrict__ cnt, int tmax, bf16* __restrict__ out, int os, int n, int nq, int nk, float sl2, \
-                                                           float* __restrict__ part, int S, int room, const int* __restrict__ pos, int from_pos) { \
+                                                           float* __restrict__ part, int S, int room, const int* __restrict__ pos, int from_pos) { waits_first(); \
         attn_picks_t<NT>(q, qs, gate, gs, kc, vc, tab, ts, sel, cnt, tmax, out, os, n, nq, nk, sl2, part, S, room, pos, from_pos); \
     }
 ATTN_PICKS(attn_picks, 2)

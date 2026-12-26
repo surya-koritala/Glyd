@@ -25,6 +25,7 @@ __device__ __forceinline__ float qx_quarter_sum(float v, float* sh) {
 // xn [n, hc D] = x [n, hc, D] normed over the row's hc D values (the MTP head's pre_fc_norm_hidden) times (1 + w [hc D]), one rounding; a block of 256 hc threads a row, 256 of them a stream
 // (D at most 256 * 16, hc 1 to 4). A block's streams, each normed by itself, are a list of the row kernels (row_steps.cu, NORM_PLUS_ONE_IN_TURN), and so is their update.
 extern "C" __global__ void __launch_bounds__(1024) qx_hc_norm(const bf16* x, const bf16* w, bf16* xn, int D, float eps, int hc) {
+    waits_first();
     __shared__ float sh[32];
     __shared__ float tot[4];
     const int q = threadIdx.x >> 8, j = threadIdx.x & 255;
@@ -54,6 +55,7 @@ extern "C" __global__ void __launch_bounds__(1024) qx_hc_norm(const bf16* x, con
 // In place: core [n, nv 128] = bf16(bf16(w * bf16(rmsnorm(o))) * sigmoid(z)) (transformers' RMSNormGated with the sigmoid gate: the normed values and their product with the bf16 weight w rounded, then the gate in
 // fp32), z at z[t * zs + h * 128 ..]. Block (row, value head), 128 threads.
 extern "C" __global__ void qx_gnorm_sig(bf16* core, const bf16* z, int zs, const bf16* w, int nv, float eps) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
     bf16* o = core + ((size_t)t * nv + h) * 128;
     const float x = b2f(o[j]);
@@ -66,6 +68,7 @@ extern "C" __global__ void qx_gnorm_sig(bf16* core, const bf16* z, int zs, const
 // conv_silu and small_linear in one launch: blocks 0 .. cb - 1 the causal convolution and SiLU of the first C channels of x [n, xs] (conv_silu's: w [C, 4], st [3, C], y [n, C]); the next n x nby blocks
 // yb [n, N] (rows ybs apart) = xb [n, K] (rows xbs apart) Wb^T (small_linear's: a warp an output, 8 a block; Wb bf16 [N, K]). The same sums as the two kernels'. 256 threads.
 extern "C" __global__ void __launch_bounds__(256) qx_gdn_conv_ba(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C, int cb, const bf16* xb, int xbs, const bf16* Wb, bf16* yb, int ybs, int N, int K, int nby) {
+    waits_first();
     if ((int)blockIdx.x < cb) {
         const int c = blockIdx.x * blockDim.x + threadIdx.x;
         if (c >= C) return;
@@ -120,6 +123,7 @@ extern "C" __global__ void __launch_bounds__(256) qx_gdn_conv_ba(const bf16* x, 
 // z[t * zs + h * 128 ..], weight gw [128]. The same sums as the two kernels'. `st1` (where given, n > 1): the state after the first row too (a verification's of two rows: the state to go back to if the guess is
 // wrong, in place of a copy of the state before the pass and the first row run again). A block a value head, 128 threads.
 extern "C" __global__ void __launch_bounds__(128, 1) qx_gdn_rec_gn(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, float* state, bf16* core, int n, int nk, int nv, const bf16* z, int zs, const bf16* gw, float eps, float* st1) {
+    waits_first();
     const int h = blockIdx.x, j = threadIdx.x, lane = j & 31, w = j >> 5;
     const int kh = h / (nv / nk), kd = nk * 128, vd = nv * 128;
     __shared__ __align__(16) float qk[2][128];
@@ -200,6 +204,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) qx_gdn_rec_gn(const bf16* x
 #define QX_PLE_COLS 32
 extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, bf16* x, const bf16* wk, const bf16* wq, const bf16* wc, bf16* gv, bf16* gvn, int D, float eps, int engram,
                                                                 const float* bias, const float* vg, const float* ss, const int* tok, int pad) {
+    waits_first();
     __shared__ float sh[32];
     const int q = threadIdx.x >> 8, j = threadIdx.x & 255;
     const size_t t = blockIdx.x, krow = t * 5 * D + (size_t)q * D, vrow = t * 5 * D + 4 * (size_t)D, xrow = t * QX_HC * D + (size_t)q * D;
@@ -285,6 +290,7 @@ extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, b
 // read where it is and none is carried from row to row: the sums are the same whatever the cut. (K - 1) dil at most QX_CONV_HIST.
 #define QX_CONV_HIST 32
 extern "C" __global__ void qx_ple_conv(const bf16* gvn, const bf16* gv, const bf16* w, bf16* st, bf16* x, int n, int C, int K, int dil, int cut) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * cut, t1 = min(n, t0 + cut);
     if (c >= C) return;
     const int H = (K - 1) * dil;
@@ -307,6 +313,7 @@ extern "C" __global__ void qx_ple_conv(const bf16* gvn, const bf16* gv, const bf
 // qx_ple_conv of a step's rows that decode, a token of a sequence each (grid ceil(C / 256) by rows): row r's state at sts[r ss] (a table of addresses: src/dynamic/rows.rs `RowTabs`; 0: a padding row,
 // which reads and writes no state and leaves its row of x), its rows of gvn, gv and x at r C. Each row's arithmetic is qx_ple_conv's on that sequence's one token.
 extern "C" __global__ void qx_ple_conv_rows(const bf16* gvn, const bf16* gv, const bf16* w, const unsigned long long* sts, int ss, bf16* x, int C, int K, int dil) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     bf16* st = reinterpret_cast<bf16*>(sts[(size_t)r * ss]);
     if (c >= C || !st) return;
@@ -365,6 +372,7 @@ __device__ __forceinline__ void qx_ngram_row(bf16* e, const bf16* table, const u
 // sizes [H], offsets [H]: int64 words. Block a row.
 extern "C" __global__ void qx_ngram_rows(const int* tok, const int* hist, const unsigned long long* mult, const unsigned long long* sizes, const unsigned long long* offsets, const bf16* table, bf16* e, int H,
                                          int per, int row, int eos, int order, const int* map, int segments) {
+    waits_first();
     const int t = blockIdx.x;
     const int pad = map ? map[eos] : eos;
     unsigned long long mixed[4];
@@ -382,6 +390,7 @@ extern "C" __global__ void qx_ngram_rows(const int* tok, const int* hist, const 
 
 // The sequence's state after a call's n rows: its last `order` - 1 ids (each mapped where `map`, + 1), oldest first. One thread.
 extern "C" __global__ void qx_ngram_hist(const int* tok, int* hist, int n, int order, const int* map) {
+    waits_first();
     int nh[QX_HIST];
     const int k = order - 1;
     for (int i = 0; i < k; i++) {
@@ -397,6 +406,7 @@ extern "C" __global__ void qx_ngram_hist(const int* tok, int* hist, int n, int o
 // src/dynamic/tables.rs); each row's state alone is moved on (a padding row's rows zeroed).
 extern "C" __global__ void qx_ngram_rows_lead(const int* tok, const unsigned long long* sts, int ss, const unsigned long long* mult, const unsigned long long* sizes, const unsigned long long* offsets,
                                               const bf16* table, bf16* e, int H, int per, int row, int eos, int order, const int* map, int segments) {
+    waits_first();
     const int t = blockIdx.x;
     int* hist = reinterpret_cast<int*>(sts[(size_t)t * ss]);
     if (!hist) {
@@ -424,6 +434,7 @@ extern "C" __global__ void qx_ngram_rows_lead(const int* tok, const unsigned lon
 // Hunyuan's n-gram memory's rows normed in place (`NgramRows::norm`, `kinds::NgramForm::EngramNormed`): each of row t's H tables' rows of `row` values r = bf16(r / sqrt(mean r^2 + f32's epsilon) w),
 // w the table's weights (fp32 [H row], a table's in turn), as the reference's fp32 norm rounded once. Block a row of e [n, H row], a warp a table's row at a time.
 extern "C" __global__ void qx_ngram_norm(bf16* e, const float* w, int H, int row) {
+    waits_first();
     const int lane = threadIdx.x & 31, warps = blockDim.x >> 5;
     for (int h = threadIdx.x >> 5; h < H; h += warps) {
         bf16* r = e + ((size_t)blockIdx.x * H + h) * row;
@@ -758,6 +769,7 @@ extern "C" __global__ void __launch_bounds__(256) qx_rg_pick(const float* iq, co
 // turns nothing and writes no key. Block (row, part; part 1 the key), ID threads.
 extern "C" __global__ void qx_ds_prep(const bf16* x, int xs, const bf16* wq, const bf16* wk, double theta, int FD, int F, const int* pos, float* iq, float* tk, const int* ttab, long long tts,
                                       int ID, float eps, double PT, const int* rpos) {
+    waits_first();
     const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, p = pos[t];
     __shared__ float nrm[1024];
     const float a = b2f(x[(size_t)t * xs + (size_t)hh * ID + i]);
@@ -786,6 +798,7 @@ extern "C" __global__ void qx_ds_prep(const bf16* x, int xs, const bf16* wq, con
 // the rows of the block's last S positions of sm. A block of threads a block of positions from pos[0] / B on (grid ceil(n / B) + 1); one whose last token is
 // past the call's last row is left to the call that closes it. ID threads. Grid y: a step's rows that decode, a sequence's each (n 1), as qx_rg_sum's.
 extern "C" __global__ void qx_ds_sum(const float* tk, const int* ttab, long long tts, const bf16* cls, float* sm, const int* stab, long long sts, const int* pos, int n, int ID, int B, int S) {
+    waits_first();
     pos += blockIdx.y;
     ttab = ml_row_tab(ttab, tts, blockIdx.y);
     stab = ml_row_tab(stab, sts, blockIdx.y);
@@ -825,6 +838,7 @@ extern "C" __global__ void qx_ds_sum(const float* tk, const int* ttab, long long
 extern "C" __global__ void __launch_bounds__(256) qx_ds_pick(const float* iq, const float* tk, const int* ttab, long long tts, const float* sm, const int* stab, long long sts, const bf16* cls,
                                                              const int* pos, float* sc, unsigned* m, int t0, int nk, int ID, int B, int S, int K, int M, int local, int prompt, float by,
                                                              float floor, float sigma, int NB, int W, const int* rpos) {
+    waits_first();
     __shared__ float s_v[256];
     __shared__ int s_b[256];
     __shared__ float s_x[QX_DS_M];
@@ -968,6 +982,7 @@ extern "C" __global__ void __launch_bounds__(256) qx_ds_pick(const float* iq, co
 // sequence's); a row of no picks (a graph's padding row) gives zeros.
 extern "C" __global__ void __launch_bounds__(512) qx_attn_sel(const bf16* q, int qs, const bf16* gate, int gs, const bf16* kc, const bf16* vc, const int* tab, long long ts, const int* sel, const int* cnt, int tmax,
                                                              bf16* out, int os, int nq, int nk, float sl2, float* part, int S) {
+    waits_first();
     tab = ml_row_tab(tab, ts, blockIdx.x);
     extern __shared__ uint32_t qx_sm[];
     uint32_t* Ks = qx_sm;
@@ -2019,6 +2034,7 @@ __device__ __forceinline__ void qx_gr1s_t(const bf16* x, const bf16* w, const si
 }
 
 extern "C" __global__ void __launch_bounds__(256) qx_gr1s_8(const bf16* x, const bf16* w, const signed char* dq, const float* ds, const bf16* injw, float* rs, bf16* lo, float* inj, int n, int D, int R, float eps, const bf16* po, const float* pinj, float* part, float* sqp, unsigned* cnt) {
+    waits_first();
     qx_gr1s_t<8>(x, w, dq, ds, injw, rs, lo, inj, n, D, R, eps, po, pinj, part, sqp, cnt);
 }
 
@@ -2268,16 +2284,16 @@ __device__ __forceinline__ void qx_sh2_t(const bf16* act, const signed char* q, 
 }
 
 #define QX_SMALL(NT)                                                                                                                                                                              \
-    extern "C" __global__ void __launch_bounds__(256) qx_gr1_##NT(const bf16* x, const bf16* w, const signed char* dq, const float* ds, const bf16* injw, float* rs, bf16* lo, float* inj, int n, int D, int R, float eps, const bf16* po, const float* pinj) { \
+    extern "C" __global__ void __launch_bounds__(256) qx_gr1_##NT(const bf16* x, const bf16* w, const signed char* dq, const float* ds, const bf16* injw, float* rs, bf16* lo, float* inj, int n, int D, int R, float eps, const bf16* po, const float* pinj) { waits_first(); \
         qx_gr1_t<NT, QG_RB>(x, w, dq, ds, injw, rs, lo, inj, n, D, R, eps, po, pinj);                                                                                                                              \
     }                                                                                                                                                                                             \
-    extern "C" __global__ void __launch_bounds__(256) qx_gr2_##NT(bf16* x, const bf16* w, const float* rs, const bf16* lo, const signed char* uq, const float* us, bf16* h, int n, int D, int R, const bf16* po, const float* pinj) { \
+    extern "C" __global__ void __launch_bounds__(256) qx_gr2_##NT(bf16* x, const bf16* w, const float* rs, const bf16* lo, const signed char* uq, const float* us, bf16* h, int n, int D, int R, const bf16* po, const float* pinj) { waits_first(); \
         qx_gr2_t<NT>(x, w, rs, lo, uq, us, h, n, D, R, po, pinj);                                                                                                                                           \
     }                                                                                                                                                                                             \
-    extern "C" __global__ void __launch_bounds__(256) qx_sh1_##NT(const bf16* x, const signed char* q, const float* sc, const bf16* gw, bf16* act, float* sg, int n, int H, int I) {               \
+    extern "C" __global__ void __launch_bounds__(256) qx_sh1_##NT(const bf16* x, const signed char* q, const float* sc, const bf16* gw, bf16* act, float* sg, int n, int H, int I) { waits_first();               \
         qx_sh1_t<NT>(x, q, sc, gw, act, sg, n, H, I);                                                                                                                                             \
     }                                                                                                                                                                                             \
-    extern "C" __global__ void __launch_bounds__(256) qx_sh2_##NT(const bf16* act, const signed char* q, const float* sc, const float* sg, bf16* sh, int n, int H, int I) {                        \
+    extern "C" __global__ void __launch_bounds__(256) qx_sh2_##NT(const bf16* act, const signed char* q, const float* sc, const float* sg, bf16* sh, int n, int H, int I) { waits_first();                        \
         qx_sh2_t<NT>(act, q, sc, sg, sh, n, H, I);                                                                                                                                                \
     }
 QX_SMALL(1)
@@ -2286,7 +2302,7 @@ QX_SMALL(4)
 QX_SMALL(8)
 // (qx_gr1q for 1, 2 and 4 rows of x, D / 8 at most 320 threads: 8 rows' sums do not fit two blocks an SM)
 #define QX_GR1Q(NT)                                                                                                                                                                               \
-    extern "C" __global__ void __launch_bounds__(320, 2) qx_gr1q_##NT(const bf16* x, const bf16* w, const signed char* dq, const float* ds, const bf16* injw, float* rs, bf16* lo, float* inj, int n, int D, int R, float eps, const bf16* po, const float* pinj, float* part, float* sqp, unsigned* cnt) { \
+    extern "C" __global__ void __launch_bounds__(320, 2) qx_gr1q_##NT(const bf16* x, const bf16* w, const signed char* dq, const float* ds, const bf16* injw, float* rs, bf16* lo, float* inj, int n, int D, int R, float eps, const bf16* po, const float* pinj, float* part, float* sqp, unsigned* cnt) { waits_first(); \
         qx_gr1q_t<NT, QG_RQ>(x, w, dq, ds, injw, rs, lo, inj, n, D, R, eps, po, pinj, part, sqp, cnt);                                                                                                          \
     }
 QX_GR1Q(1)
@@ -2312,6 +2328,7 @@ extern "C" __global__ void qx_i8_bf16(const signed char* q, const float* scale, 
 
 // sh [n, H] = bf16(bf16(sigmoid(logit[t])) sh) in place (logit bf16 [n]): the shared expert's gate for a prompt chunk. A thread a value.
 extern "C" __global__ void qx_gate_rows(bf16* sh, const bf16* logit, int n, int H) {
+    waits_first();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * H) return;
     sh[i] = f2b(qx_r(qx_sig(b2f(logit[i / H]))) * b2f(sh[i]));

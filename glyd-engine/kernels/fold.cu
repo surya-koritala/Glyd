@@ -37,45 +37,55 @@ namespace glib {
 // them (glyd_gpu.cu's *_words, fp4r_fmt and nib12) are read in Rust and passed here.
 extern "C" __global__ void fold_unpack_tiered(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t K,
                                               int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Tiered>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_compact(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t K,
                                                int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Compact>(glib::Compact{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_int6(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Int6>(glib::Int6{data, scales}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_int5(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Int5>(glib::Int5{data, scales}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_int4(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Int4>(glib::Int4{data, scales}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_int4h(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t K, int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Int4H>(glib::Int4H{{data, scales}, base}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_fp4(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Fp4>(glib::Fp4{data, scales}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_fp4r(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t K, int64_t row0, int64_t rows,
                                             uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Fp4R>(glib::Fp4R{data, scales, ks, mg, sh}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_int3(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t row0, int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Int3>(glib::Int3{data, scales}, K, row0, rows, out, nullptr);
 }
 
 extern "C" __global__ void fold_unpack_twelve(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t K, int64_t row0,
                                               int64_t rows, uint16_t* out) {
+    waits_first();
     glib::mma_unpack_body<glib::Nib>(glib::Nib{data, exc, exc_base, hb4, xmax}, K, row0, rows, out, nullptr);
 }
 
@@ -83,61 +93,73 @@ extern "C" __global__ void fold_unpack_twelve(const uint8_t* data, const uint32_
 // warp a (row, step), blocks of 256 threads (mma_rows_body). A layout's kernel each, its words read as the unpackers' are.
 extern "C" __global__ void fold_rows_tiered(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t K, int64_t rows, const int64_t* ids,
                                             int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Tiered>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_compact(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t K, int64_t rows, const int64_t* ids,
                                              int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Compact>(glib::Compact{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_int6(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t rows, const int64_t* ids,
                                           int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Int6>(glib::Int6{data, scales}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_int5(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t rows, const int64_t* ids,
                                           int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Int5>(glib::Int5{data, scales}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_int4(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t rows, const int64_t* ids,
                                           int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Int4>(glib::Int4{data, scales}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_int4h(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t K, int64_t rows, const int64_t* ids,
                                            int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Int4H>(glib::Int4H{{data, scales}, base}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_fp4(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t rows, const int64_t* ids,
                                          int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Fp4>(glib::Fp4{data, scales}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_fp4r(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t K, int64_t rows, const int64_t* ids,
                                           int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Fp4R>(glib::Fp4R{data, scales, ks, mg, sh}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_int3(const uint8_t* data, const uint8_t* scales, int64_t K, int64_t rows, const int64_t* ids,
                                           int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Int3>(glib::Int3{data, scales}, K, rows, ids, n, out);
 }
 
 extern "C" __global__ void fold_rows_twelve(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t K, int64_t rows, const int64_t* ids,
                                             int64_t n, uint16_t* out) {
+    waits_first();
     glib::mma_rows_body<glib::Nib>(glib::Nib{data, exc, exc_base, hb4, xmax}, K, rows, ids, n, out);
 }
 
 // glyd_gpu_moe_way: the plan of a mixture of experts' pairs sorted by expert (moe_route_body: one warp; moe_route_block_body: one block of up to 32
 // warps for a prompt's thousands of pairs, the same plan bit for bit). Which one, and its shared memory, as the library chooses (src/fold.rs).
 extern "C" __global__ void fold_moe_route(const int64_t* ids, int64_t P, int E, int* plan) {
+    waits_first();
     glib::moe_route_body(ids, P, E, plan);
 }
 
 extern "C" __global__ void __launch_bounds__(1024) fold_moe_route_block(const int64_t* ids, int64_t P, int E, int* plan) {
+    waits_first();
     glib::moe_route_block_body(ids, P, E, plan);
 }
 
@@ -147,27 +169,27 @@ extern "C" __global__ void __launch_bounds__(1024) fold_moe_route_block(const in
 // not rounded (a head's logits). The default plans alone (no GLYD_GPU_PATCH_B or GLYD_GPU_PFD variant). Their grids and workspace as the library's (src/fold.rs).
 #define FOLD_GEMM_T(NAME, FMT, MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_##NAME##_##MT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, \
-        uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_gemm_body<glib::FMT, MT>(glib::FMT{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_B(NAME, FMT, MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_##NAME##_##MT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, int64_t M, \
-        const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_gemm_body<glib::FMT, MT>(glib::FMT{data, scales}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_4H(MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_int4h_##MT(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, int64_t M, \
-        const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_gemm_body<glib::Int4H, MT>(glib::Int4H{{data, scales}, base}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_4R(MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_fp4r_##MT(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, \
-        int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_gemm_body<glib::Fp4R, MT>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 #define FOLD_GEMM_12(MT, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_gemm_twelve_##MT(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, \
-        int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
+        int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_gemm_body<glib::Nib, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, nullptr, Y, parts, done, pf, wide != 0); \
     }
 // (64 tokens a group take 73 KiB of shared memory with the warps' tables: a GPU whose blocks have 64 KiB runs 32 at a time, src/fold.rs)
@@ -351,7 +373,7 @@ extern "C" __global__ void __launch_bounds__(128) fold_kv_load(const uint8_t* im
 // GLYD_GPU_MOE_BIG and GLYD_GPU_MOE_ROWS ask for, are the library's, as is Hopper's wgmma route (mma12_moe_wg, GLYD_GPU_MOE_WG) and the other
 // variants a tuning variable asks for.
 #define FOLD_MOE_TIERED(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_tiered_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_tiered_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Tiered, MT, ACT, V>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_TIERED(1, 0, 0, 2)
@@ -381,7 +403,7 @@ FOLD_MOE_TIERED(4, 2, 0, 1)
 FOLD_MOE_TIERED(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_PLACED(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_placed_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t per, int64_t stride, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_placed_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t per, int64_t stride, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::TieredPlaced, MT, ACT, V>(glib::TieredPlaced{data, blocks, block_base, glib::Tiers{s1, s2, s3}, per, stride}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_PLACED(1, 0, 0, 2)
@@ -411,7 +433,7 @@ FOLD_MOE_PLACED(4, 2, 0, 1)
 FOLD_MOE_PLACED(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_INT6(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int6_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int6_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Int6, MT, ACT, V>(glib::Int6{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_INT6(1, 0, 0, 2)
@@ -441,7 +463,7 @@ FOLD_MOE_INT6(4, 2, 0, 1)
 FOLD_MOE_INT6(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_INT5(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int5_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int5_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Int5, MT, ACT, V>(glib::Int5{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_INT5(1, 0, 0, 2)
@@ -471,7 +493,7 @@ FOLD_MOE_INT5(4, 2, 0, 1)
 FOLD_MOE_INT5(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_INT4(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int4_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int4_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Int4, MT, ACT, V>(glib::Int4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_INT4(1, 0, 0, 2)
@@ -501,7 +523,7 @@ FOLD_MOE_INT4(4, 2, 0, 1)
 FOLD_MOE_INT4(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_INT4H(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int4h_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int4h_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Int4H, MT, ACT, V>(glib::Int4H{{data, scales}, base}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_INT4H(1, 0, 0, 2)
@@ -544,7 +566,7 @@ extern "C" __global__ void fold_mma_probe(const uint32_t* a, const uint32_t* b, 
     for (int q = 0; q < 4; q++) c[4 * at + q] = cf[q];
 }
 #define FOLD_MOE_FP4(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_fp4_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_fp4_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Fp4, MT, ACT, V>(glib::Fp4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_FP4(1, 0, 0, 2)
@@ -574,7 +596,7 @@ FOLD_MOE_FP4(4, 2, 0, 1)
 FOLD_MOE_FP4(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_FP4R(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_fp4r_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_fp4r_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Fp4R, MT, ACT, V>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_FP4R(1, 0, 0, 2)
@@ -604,7 +626,7 @@ FOLD_MOE_FP4R(4, 2, 0, 1)
 FOLD_MOE_FP4R(4, 2, 2, 1)
 #endif
 #define FOLD_MOE_TWELVE(MT, ACT, V, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_twelve_##MT##_##ACT##_##V(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_twelve_##MT##_##ACT##_##V(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { waits_first(); \
         glib::mma_moe_body<glib::Nib, MT, ACT, V>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
     }
 FOLD_MOE_TWELVE(1, 0, 0, 2)
@@ -692,6 +714,7 @@ FOLD_MOEP_TWELVE(2)
 #endif
 
 extern "C" __global__ void fold_moe_sum(const float* y32, const int64_t* ids, int E, int64_t T, int64_t k, int64_t O, __nv_bfloat16* y) {
+    waits_first();
     glib::moe_sum_body(y32, ids, E, T, k, O, y);
 }
 
@@ -779,10 +802,11 @@ FOLD_F8H_ONE(plain, f8b_lin1_body, 1)
 // four tiles on an A100; route MID's 16-token tile (which a GPU's own route takes only under a development build's GLYD_MID_MIN) and its four
 // warpgroups (a block of 153 KB of shared memory: an H100) with the route given.
 extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __nv_bfloat16* bias, int64_t M, int64_t O, __nv_bfloat16* y) {
+    waits_first();
     glib::finish_body(y32, split, bias, M, O, y);
 }
 #define FOLD_BIG_T(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
-    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { \
+    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { waits_first(); \
         glib::mma_gemm_big_body<glib::FMT, CW, PW, NB, RBB, MOE>(glib::FMT{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, stages_per_split, X, bias, Y, Y32, moe); \
     }
 #define FOLD_SK_T(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
@@ -790,7 +814,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_B(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
-    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { \
+    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { waits_first(); \
         glib::mma_gemm_big_body<glib::FMT, CW, PW, NB, RBB, MOE>(glib::FMT{data, scales}, O, K, M, stages_per_split, X, bias, Y, Y32, moe); \
     }
 #define FOLD_SK_B(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
@@ -798,7 +822,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, scales}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_4H(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
-    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { \
+    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { waits_first(); \
         glib::mma_gemm_big_body<glib::FMT, CW, PW, NB, RBB, MOE>(glib::FMT{{data, scales}, base}, O, K, M, stages_per_split, X, bias, Y, Y32, moe); \
     }
 #define FOLD_SK_4H(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
@@ -806,7 +830,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{{data, scales}, base}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_4R(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
-    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { \
+    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { waits_first(); \
         glib::mma_gemm_big_body<glib::FMT, CW, PW, NB, RBB, MOE>(glib::FMT{data, scales, ks, mg, sh}, O, K, M, stages_per_split, X, bias, Y, Y32, moe); \
     }
 #define FOLD_SK_4R(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
@@ -814,7 +838,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, scales, ks, mg, sh}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_12(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
-    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { \
+    extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_big_##NAME##_##TAG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, int64_t stages_per_split, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* Y32, const glib::MoePairs moe) { waits_first(); \
         glib::mma_gemm_big_body<glib::FMT, CW, PW, NB, RBB, MOE>(glib::FMT{data, exc, exc_base, hb4, xmax}, O, K, M, stages_per_split, X, bias, Y, Y32, moe); \
     }
 #define FOLD_SK_12(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \

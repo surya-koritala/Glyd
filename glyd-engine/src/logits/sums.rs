@@ -332,7 +332,7 @@ fn read_mass(f: &Path) -> Result<Vec<f64>> {
 }
 
 /// The numbers of a list flag (`1,4,16`).
-fn numbers(a: &crate::args::Args, name: &str) -> Result<Option<Vec<usize>>> {
+pub(super) fn numbers(a: &crate::args::Args, name: &str) -> Result<Option<Vec<usize>>> {
     a.flag(name).map(|l| l.split(',').map(|v| v.trim().parse().map_err(|_| Error(format!("--{name} {l}: numbers, by commas")))).collect()).transpose()
 }
 

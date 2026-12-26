@@ -16,6 +16,8 @@ mod comp;
 pub mod deepseek_v4;
 mod draft_model;
 mod drawn;
+#[cfg(feature = "dev")]
+pub(crate) mod early;
 pub use draft_model::DraftModel;
 pub(crate) use drawn::asked as guesses_drawn;
 #[cfg(feature = "dev")]

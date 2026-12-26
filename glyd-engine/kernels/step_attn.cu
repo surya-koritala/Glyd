@@ -42,7 +42,7 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
 
 // (each launched as its form in src/kern/step_attn.rs says)
 #define ATTN_STEP(NAME, D, HV, RG, KT, QS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below); }
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { waits_first(); attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below); }
 ATTN_STEP(64, 64, 1, 4, 64, false)
 ATTN_STEP(128, 128, 1, 4, 32, false)
 ATTN_STEP(192, 192, 1, 4, 32, false)
@@ -50,7 +50,7 @@ ATTN_STEP(256, 256, 2, 2, 32, false)
 ATTN_STEP(512, 512, 4, 2, 32, false)
 // (the same with a mask of the keys a row reads, and with a bias by distance: `attn_tile_t`)
 #define ATTN_STEP_MORE(NAME, D, HV, RG, KT, MASK, BIAS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { waits_first(); \
         attn_step_t<D, HV, RG, KT, false, MASK, BIAS>(a, slots, unit, below); \
     }
 ATTN_STEP_MORE(mask_64, 64, 1, 4, 64, true, false)
@@ -62,6 +62,7 @@ ATTN_STEP_MORE(bias_128, 128, 1, 4, 32, false, true)
 // where there is one. Block (row, query head), a thread a channel; values narrower than the head (`dv`; the cache holds zeros past them) are its first ones, which no gate follows. A row of no keys (a graph's
 // padding) is zeros, as attn_merge gives it. A row at `below` or past it has `others` parts from first to last, whatever its position (the launch that left them: `attn_step_t`).
 extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
+    waits_first();
     constexpr int MOST = 16;  // (src/kern/step_attn.rs `PLACES`)
     const int D = a.d, DV = at_dv(a), t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, p = a.kpos[t], u = sa_unit(p, unit);
     if (d >= DV) return;

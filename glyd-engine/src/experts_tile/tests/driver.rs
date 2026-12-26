@@ -71,6 +71,7 @@ fn table() -> Driver {
         cuModuleLoadData: module,
         cuModuleGetFunction: function,
         cuFuncSetAttribute: allow,
+        cuFuncGetAttribute: made_for,
         cuOccupancyMaxActiveBlocksPerMultiprocessor: blocks,
         cuLaunchKernel: launch,
         cuGetErrorString: words,
@@ -133,6 +134,12 @@ unsafe extern "C" fn module(out: *mut CuModule, _image: *const c_void) -> c_int 
     let mut g = gpu();
     g.modules += 1;
     *out = g.modules as CuModule;
+    0
+}
+
+/// (No class of GPU: such a kernel begins when everything before it has ended, by the launch played here.)
+unsafe extern "C" fn made_for(out: *mut c_int, _what: c_int, _kernel: CuFunction) -> c_int {
+    *out = 0;
     0
 }
 

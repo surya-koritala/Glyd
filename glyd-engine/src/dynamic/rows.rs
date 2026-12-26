@@ -3428,7 +3428,7 @@ impl Dyn {
 
     /// The graphs of steps of rows that decode, every size of `rows_bucket`'s ladder, captured before the first request (as vLLM captures its at start), so that no
     /// step waits on a capture: each after a warm-up pass of padding rows alone (position -1: no key read or written, no sequence's state touched).
-    fn capture_rows(&mut self) -> Result<()> {
+    pub(super) fn capture_rows(&mut self) -> Result<()> {
         let Some(most) = self.rows_top() else { return Ok(()) };
         let mut sizes: Vec<usize> = (2..=most).filter_map(|n| self.rows_bucket(n)).collect();
         sizes.dedup();

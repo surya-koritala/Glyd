@@ -40,6 +40,27 @@ fn the_kernels_a_macro_makes_are_read_with_their_pasted_names() {
     assert!(out.contains("pub const COUNT: usize = 2;"), "{out}");
 }
 
+/// A kernel whose first statement is its wait for the launch before it is among those that may begin early, one a macro makes too; and the wait anywhere else stops the build: behind another statement, in a helper
+/// that a kernel calls, or in a macro that makes no kernel, a kernel would read or write before it.
+#[test]
+fn a_kernel_waits_first_of_all_or_the_build_stops() {
+    let made = |src: &str| kernel_types::generate(&[("w.cu".to_string(), src.to_string())]);
+    let src = "__device__ void waits_first() {\n    earlier_done();\n}\n#define UP(B) \\\n    extern \"C\" __global__ void up##B(int n) { waits_first(); \\\n        body<B>(n); }\nUP(4)\nUP(2)\n\
+               extern \"C\" __global__ void __launch_bounds__(256) one(int n) {\n    // (a comment before it)\n    waits_first();\n    if (n) return;\n}\nextern \"C\" __global__ void as_ever(int n) {}\n";
+    let out = made(src).unwrap();
+    let waits: Vec<&str> = out.split("pub const WAITS: &[&str] = &[").nth(1).and_then(|s| s.split("];").next()).unwrap().split_whitespace().collect();
+    assert_eq!(waits, ["\"one\",", "\"up2\",", "\"up4\","], "{out}");
+    for stray in [
+        "extern \"C\" __global__ void k(int* p) { p[0] = 1; waits_first(); }",
+        "extern \"C\" __global__ void k(int n) { waits_first(); if (n) waits_first(); }",
+        "__device__ void body(int n) { waits_first(); }\nextern \"C\" __global__ void k(int n) { body(n); }",
+        "#define BODY(N) waits_first(); body(N);\nextern \"C\" __global__ void k(int n) { BODY(n) }",
+    ] {
+        let e = made(stray).unwrap_err();
+        assert!(e.contains("waits_first") && e.contains("w.cu"), "{stray}: {e}");
+    }
+}
+
 #[test]
 fn a_type_with_no_rust_type_or_a_name_twice_stops_the_build() {
     let e = kernel_types::generate(&[("a.cu".to_string(), "extern \"C\" __global__ void k(half2 h) {}".to_string())]).unwrap_err();

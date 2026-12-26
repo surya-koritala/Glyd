@@ -182,6 +182,8 @@ template <class Fmt> constexpr bool LOSSLESS = false;
 template <> constexpr bool LOSSLESS<Lossless> = true;
 template <class Fmt> __device__ __forceinline__ const unsigned char* scales_of(const Fmt& f) { return f.scales; }
 __device__ __forceinline__ const unsigned char* scales_of(const Lossless&) { return nullptr; }
+template <class Fmt> __device__ __forceinline__ const uint32_t* exceptions_of(const Fmt&) { return nullptr; }
+__device__ __forceinline__ const uint32_t* exceptions_of(const Lossless& f) { return f.exc; }
 
 // The sizes of a tile of MT times 16 rows by RBB row blocks, KW warps along the columns and NB turns of TURN stages in shared memory; in pieces of 16 bytes. ANEW: its sums are begun anew, and each 16 rows' have a place for the part set
 // aside (one is where the warps meet, which nobody uses until a tile is done).
@@ -198,10 +200,15 @@ template <class Fmt, int MT, int RBB, int KW, int NB, bool ANEW = false, int TUR
     static_assert(S <= THREADS && KW == 2 && (!LOSSLESS<Fmt> || (TURN == 1 && 16 * 32 == Lossless::EXC)));
 };
 
+template <int WHICH> struct Part { static constexpr int OF = WHICH; };  // (what of a stage is copied, `copies` below: 1 its columns of x, 2 its weights, 3 both)
+
 // K a multiple of 32 KW, N of 64, M at most the tile's rows. parts: two of the tile's sums a block of the grid; done: two counts for each group of RBB row blocks, 0 before and after. wide: y of floats, the sums as they are.
 // RUN: the stages after which a tile of 16 rows begins its sums anew (32 inputs of a sum each, one after another), or 0 for sums in one run however long.
+// early: the launch may have begun before the one just before it on the stream ended (`earlier_done`, engine.cu). The weights of the first stages are asked for at once; x, y, parts and done are touched only behind the wait. The
+// weights are the pack's own bytes, which no kernel of a step writes. That order, the weights, then the wait, then x, is humming's (humming-kernels 0.1.20, https://github.com/vllm-project/humming:
+// include/humming/kernel/humming.cuh; Copyright Humming contributors; Apache License 2.0).
 template <class Fmt, int MT, int RBB, int KW, int NB, int RUN = 0, int TURN = 1>
-__device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, bool wide, float4* __restrict__ parts, int* __restrict__ done) {
+__device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, bool wide, float4* __restrict__ parts, int* __restrict__ done, bool early = false) {
     using C = Tile<Fmt, MT, RBB, KW, NB, (RUN > 0), TURN>;
     extern __shared__ int4 sh[];
     __shared__ int came;
@@ -209,7 +216,10 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     const uint32_t nb = gridDim.x, me = blockIdx.x, all = (uint32_t)(G * S);
     const auto cut = [&](uint32_t b) { return (int)(b * all / nb); };
     const int u0 = cut(me), u1 = cut(me + 1);
-    if (u0 == u1) return;
+    if (u0 == u1) {
+        if (early) earlier_done();  // (every block of a launch waits: the next launch's wait covers this launch, and by it the ones before)
+        return;
+    }
     int g = u0 / S, s = u0 - g * S;
 
     // The copies: this thread's pieces of a stage, from places stepped on by a stage at a time (a group's stages are its row blocks' whole rows, so that the next group's begin RBB - 1 row blocks on).
@@ -243,27 +253,35 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
             }
         }
     };
-    const auto fetch = [&](uint32_t to, int stage) {
-        if constexpr (LL) {
+    // The copies of the next stage to its place `to`: its columns of x (ROWS), its weights and their scales (WEIGHTS), or both.
+    const auto copies = [&](uint32_t to, int stage, auto part) {
+        constexpr bool ROWS = decltype(part)::OF & 1, WEIGHTS = decltype(part)::OF & 2;
+        if constexpr (LL && WEIGHTS) {
 #pragma unroll
             for (int i = 0; i < 3; i++) runs[stage][i] = soon[i];
             int at, some;
             glib::exc_copy(soon[0], soon[2], Lossless::EXC, at, some);
-            if (4 * lane < some) glib::cp_async16(s_to + to, f.exc + at + 4 * lane, 16);
+            // (by a function every layout has: the compiler reads this line for the others too, since the condition above waits for what `part` is)
+            if (4 * lane < some) glib::cp_async16(s_to + to, exceptions_of(f) + at + 4 * lane, 16);
         }
         if (fu < u1) {
+            if constexpr (ROWS) {
 #pragma unroll
-            for (int i = 0; i < C::XN; i++)
-                if (x_has[i]) glib::cp_async16(x_to + to + 16 * i * C::THREADS, x4 + (x_at + x_d[i]), 16);
+                for (int i = 0; i < C::XN; i++)
+                    if (x_has[i]) glib::cp_async16(x_to + to + 16 * i * C::THREADS, x4 + (x_at + x_d[i]), 16);
+            }
+            if constexpr (WEIGHTS) {
 #pragma unroll
-            for (int i = 0; i < C::WN; i++)
-                if (w_has[i]) glib::cp_async16(w_to + to + 16 * i * C::THREADS, w4 + (w_at + w_d[i]), 16);
-            if (s_has) glib::cp_async16(s_to + to, s4 + s_at, 16);
+                for (int i = 0; i < C::WN; i++)
+                    if (w_has[i]) glib::cp_async16(w_to + to + 16 * i * C::THREADS, w4 + (w_at + w_d[i]), 16);
+                if (s_has) glib::cp_async16(s_to + to, s4 + s_at, 16);
+            }
             fu++, x_at += C::XR, w_at += C::WR, s_at += C::SR;
             if (++fs == S) fs = 0, fg++, x_at -= x_way, w_at += (RBB - 1) * w_way, s_at += (RBB - 1) * s_way, group();
         }
-        ask();
+        if constexpr (WEIGHTS) ask();
     };
+    const auto fetch = [&](uint32_t to, int stage) { copies(to, stage, Part<3>()); };
     const auto wait = [&]() {
         glib::cp_wait<NB - 2>();
         __syncthreads();
@@ -319,10 +337,27 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
 
     zero();
     ask();
+    if (early) {
+        const int x_0 = x_at, w_0 = w_at, s_0 = s_at;
 #pragma unroll
-    for (int i = 0; i < C::AHEAD; i++) {
-        fetch(16 * C::STAGE * i, i);
-        if (i % TURN == 0) glib::cp_commit();  // (the first turn is one stage, whatever a turn is: the first products wait for no more)
+        for (int i = 0; i < C::AHEAD; i++) copies(16 * C::STAGE * i, i, Part<2>());
+        glib::cp_commit();
+        earlier_done();
+        next_may_begin();
+        // (back to the block's first stage, for the same stages' columns of x)
+        fu = u0, fs = s, fg = g, x_at = x_0, w_at = w_0, s_at = s_0;
+        group();
+#pragma unroll
+        for (int i = 0; i < C::AHEAD; i++) {
+            copies(16 * C::STAGE * i, i, Part<1>());
+            if (i % TURN == 0) glib::cp_commit();  // (as below; the weights' copies were asked for before these, so that a wait for these is one for those too)
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < C::AHEAD; i++) {
+            fetch(16 * C::STAGE * i, i);
+            if (i % TURN == 0) glib::cp_commit();  // (the first turn is one stage, whatever a turn is: the first products wait for no more)
+        }
     }
     wait();
     load(0, 0, 0);
@@ -562,12 +597,12 @@ __device__ __forceinline__ Int4H2 of(const Int4H2*, const unsigned char* data, c
 }  // namespace rowtile
 #define FIRST_BODY(FMT, SHARED_) \
     static_assert(rowtile::Tile<rowtile::FMT, 1, 4, 2, 4>::SHARED == SHARED_, "first_shared"); \
-    rowtile::tile_body<rowtile::FMT, 1, 4, 2, 4, 64>(rowtile::of((const rowtile::FMT*)nullptr, data, scales, base), x, y, N, K, M, wide != 0, (float4*)parts, done);
+    rowtile::tile_body<rowtile::FMT, 1, 4, 2, 4, 64>(rowtile::of((const rowtile::FMT*)nullptr, data, scales, base), x, y, N, K, M, wide != 0, (float4*)parts, done, early != 0);
 #else
 #define FIRST_BODY(FMT, SHARED_)
 #endif
 #define FIRST_ROWS(NAME, FMT, SHARED_) \
-    extern "C" __global__ void __launch_bounds__(256, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done) { \
+    extern "C" __global__ void __launch_bounds__(256, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done, int early) { \
         FIRST_BODY(FMT, SHARED_) \
     }
 FIRST_ROWS(rowtile1wl4, Int4, 61440)
@@ -582,12 +617,12 @@ FIRST_ROWS(rowtile1wl4h, Int4H2, 61440)
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define WIDE_BODY(FMT, TURN, SHARED_) \
     static_assert(rowtile::Tile<rowtile::FMT, 1, 6, 2, 4, true, TURN>::SHARED == SHARED_, "first_shared"); \
-    rowtile::tile_body<rowtile::FMT, 1, 6, 2, 4, 64, TURN>(rowtile::of((const rowtile::FMT*)nullptr, data, scales, base), x, y, N, K, M, wide != 0, (float4*)parts, done);
+    rowtile::tile_body<rowtile::FMT, 1, 6, 2, 4, 64, TURN>(rowtile::of((const rowtile::FMT*)nullptr, data, scales, base), x, y, N, K, M, wide != 0, (float4*)parts, done, early != 0);
 #else
 #define WIDE_BODY(FMT, TURN, SHARED_)
 #endif
 #define FIRST_WIDE(NAME, FMT, TURN, SHARED_) \
-    extern "C" __global__ void __launch_bounds__(384, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done) { \
+    extern "C" __global__ void __launch_bounds__(384, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done, int early) { \
         WIDE_BODY(FMT, TURN, SHARED_) \
     }
 FIRST_WIDE(firstrows1l4, Int4, 1, 88064)

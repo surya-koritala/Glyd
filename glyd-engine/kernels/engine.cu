@@ -28,6 +28,27 @@ typedef __nv_bfloat16 bf16;
 __device__ __forceinline__ float b2f(bf16 x) { return __bfloat162float(x); }
 __device__ __forceinline__ bf16 f2b(float x) { return __float2bfloat16_rn(x); }
 
+// On Hopper a launch may begin before the one just before it on the stream has ended (src/dev.rs `Kernel::launch_early`): its blocks stand on the processors that are free and copy what they can before `earlier_done`,
+// which comes back when that launch has ended and all it wrote is there to be read. `next_may_begin`, in the earlier kernel: once each of its blocks has come here or has ended, the next launch may begin, if it was
+// launched so; any other waits for the end as ever. ONE RULE makes a single wait enough: a kernel says `next_may_begin` only right behind its own
+// `earlier_done`, where everything queued before it has ended (in a launch that begins as ever, everything has by then, and the wait is none). So when a launch begins, only the one just before it can still be running.
+// Nothing on other GPUs.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ void next_may_begin() { asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory"); }
+__device__ __forceinline__ void earlier_done() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
+#else
+__device__ __forceinline__ void next_may_begin() {}
+__device__ __forceinline__ void earlier_done() {}
+#endif
+
+// The first statement of a kernel, and never anything else: the launch waits before anything it reads or writes, and then lets the next one begin. The build finds it in the kernel's text
+// (build/kernel_types.rs, which stops at one that stands anywhere else), and src/dev.rs launches such a kernel early wherever a kernel comes just before it on the stream. So a kernel begins early because it waits,
+// and no list of names can say so of one that does not.
+__device__ __forceinline__ void waits_first() {
+    earlier_done();
+    next_may_begin();
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -52,11 +73,13 @@ __device__ float block_sum(float v) {
 
 // dst [K] = row `row` of src [., K].
 extern "C" __global__ void copy_row(const bf16* src, int row, int K, bf16* dst) {
+    waits_first();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < K; i += gridDim.x * blockDim.x) dst[i] = src[(size_t)row * K + i];
 }
 
 // dst rows <- src rows named by `pairs` ((dst row, src row) a pair; K a multiple of 8): block i copies pair i's row.
 extern "C" __global__ void copy_rows(const bf16* src, const int2* pairs, int K, bf16* dst) {
+    waits_first();
     const int2 p = pairs[blockIdx.x];
     const uint4* s = reinterpret_cast<const uint4*>(src + (size_t)p.y * K);
     uint4* d = reinterpret_cast<uint4*>(dst + (size_t)p.x * K);
@@ -113,6 +136,7 @@ __device__ __forceinline__ unsigned long long draw_key(float x, int t) {
 // Grid [rows, parts], 1024 threads: a row is read by `parts` blocks, 16 KiB each in turn, since one multiprocessor alone takes as long for a long row as the whole GPU for many. Each
 // leaves its largest in most[r], and the last of them writes the row's and leaves most[r] and ended[r] zero, as the next launch needs them (one part: neither is touched).
 extern "C" __global__ void argmax_f32(const float* logits, int V, int* token, float* value, unsigned long long* most, int* ended) {
+    waits_first();
     const int row = blockIdx.x, parts = gridDim.y;
     logits += (size_t)row * V;
     float best = -INFINITY;
@@ -179,6 +203,7 @@ extern "C" __global__ void argmax_f32(const float* logits, int V, int* token, fl
 // The product y [n] (bf16) of a head whose kernels only round it (an old layout's), widened into the logits' floats x [n]. Grid-stride, 256 threads, eight values a thread
 // at a time (n a multiple of 8, both on 16 bytes).
 extern "C" __global__ void __launch_bounds__(256) widen_bf16(const bf16* y, long long n, float* x) {
+    waits_first();
     for (long long c = blockIdx.x * 256ll + threadIdx.x; c * 8 < n; c += gridDim.x * 256ll) {
         const uint4 q = *reinterpret_cast<const uint4*>(y + c * 8);
         const bf16* p = reinterpret_cast<const bf16*>(&q);
@@ -191,6 +216,7 @@ extern "C" __global__ void __launch_bounds__(256) widen_bf16(const bf16* y, long
 // A row's logits at n tokens: out[i] = row[idx[i]], each idx below the row's length (the host checks). A log-probability's token
 // where it is not among the row's largest (src/sched.rs `pick`): that token's own logit, not the row.
 extern "C" __global__ void __launch_bounds__(256) gather_f32(const float* row, const int* idx, int n, float* out) {
+    waits_first();
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) out[i] = row[idx[i]];
 }
@@ -221,6 +247,7 @@ extern "C" __global__ void __launch_bounds__(256) kv12_rows(const int* pos, int 
 // the entries the row's position reads and writes (its window's first block, or the first, to its own). A padding row (slot or position negative) none: it reads and writes
 // no key. Grid (x, n): x blocks of 256 entries at a time a row.
 extern "C" __global__ void __launch_bounds__(256) row_tables(const int* tabs, long long T, const int* slot, const int* pos, int n, int window, int dup, int* out) {
+    waits_first();
     const int r = blockIdx.y, s = r < n ? slot[r] : -1, p = r < n ? pos[r] : -1;
     if (s < 0 || p < 0) return;
     const int lo = window > 0 ? max(0, p + 1 - window) >> 4 : 0, hi = p >> 4;
@@ -246,6 +273,7 @@ extern "C" __global__ void __launch_bounds__(256) swap_copy(const unsigned long 
 // (0 or more), else the token the step before chose in its head row -1 - src[i] (tok: the head's argmax, an int a row); and, where ids32 is not null, the same as ints for
 // the operations that read the tokens (an n-gram embedding, routing by token).
 extern "C" __global__ void __launch_bounds__(256) step_ids(const int* src, const int* tok, long long* ids, int* ids32, int n) {
+    waits_first();
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     const int s = src[i];
@@ -256,6 +284,7 @@ extern "C" __global__ void __launch_bounds__(256) step_ids(const int* src, const
 
 // The chance a draft head gives the token it chose, for n rows of a list as `step_ids` reads it (src[i] = -1 - row): 1 over the row's sum of exp(x - max) (`expsum_f32`), as fp32.
 extern "C" __global__ void __launch_bounds__(256) row_chances(const int* src, const double* sums, int n, float* out) {
+    waits_first();
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) out[i] = src[i] < 0 ? (float)(1.0 / sums[-1 - src[i]]) : 0.f;
 }
@@ -264,6 +293,7 @@ extern "C" __global__ void __launch_bounds__(256) row_chances(const int* src, co
 // `seqs[3 i + 2]`; row r was run with the token given[r], and tok[r] was chosen after it. A guess stays where it is the token chosen after the row before it and every guess before it stayed. Into `out`,
 // in lists of `cap` values: two of the pairs (i, its row) that `copy_rows` reads, one of -1 - its row as `step_ids` reads it, and `places` of the positions from its row's on.
 extern "C" __global__ void __launch_bounds__(256) kept_rows(const int* seqs, const int* given, const int* tok, int n, int cap, int places, int* out) {
+    waits_first();
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     const int first = seqs[3 * i], rows = seqs[3 * i + 1], pos = seqs[3 * i + 2];
@@ -324,6 +354,7 @@ extern "C" __global__ void __launch_bounds__(256) logits_steps_f32(float* x, int
 
 // x [n] += y [n], floats: a drafting head's second matrix's output on its first's logits.
 extern "C" __global__ void __launch_bounds__(256) logits_add_f32(float* x, const float* y, int n) {
+    waits_first();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) x[i] += y[i];
 }
 

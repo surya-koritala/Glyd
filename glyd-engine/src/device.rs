@@ -230,6 +230,12 @@ pub trait Device {
     /// # Safety
     /// `m` is a module `module_load` made, unloaded once, and no kernel of it is launched or looked up after.
     unsafe fn module_unload(m: Self::Module) -> Result<()>;
+    /// Whether `f` is machine code made for Hopper (sm_90a): there alone a kernel whose first statement is its wait does wait (kernels/engine.cu `waits_first`: nothing in the code of other GPUs, and nothing in
+    /// PTX of an older GPU that the driver compiled for this one).
+    ///
+    /// # Safety
+    /// As `allow_smem`.
+    unsafe fn waits(f: Self::Function) -> Result<bool>;
     /// The most dynamic shared memory a launch of `f` may ask for (past 48 KiB: an opt-in).
     ///
     /// # Safety
@@ -256,11 +262,78 @@ pub trait Device {
     /// # Safety
     /// As `occupancy`.
     unsafe fn max_clusters(f: Self::Function, grid: u32, threads: u32, smem: u32, cluster: u32) -> Result<i32>;
-    /// `launch` of a grid in clusters of `cluster` blocks along x (cuLaunchKernelEx with the cluster's dimension).
+    /// `launch` of a grid in clusters of `cluster` blocks along x (cuLaunchKernelEx with the cluster's dimension); with `early`, of a kernel that waits by itself, as `launch_early`.
     ///
     /// # Safety
-    /// As `launch`.
-    unsafe fn launch_clusters(f: Self::Function, grid: u32, threads: u32, smem: u32, cluster: u32, s: Self::Stream, args: &mut [*mut c_void]) -> Result<()>;
+    /// As `launch`; with `early` as `launch_early`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_clusters(
+        f: Self::Function,
+        grid: u32,
+        threads: u32,
+        smem: u32,
+        cluster: u32,
+        early: bool,
+        s: Self::Stream,
+        args: &mut [*mut c_void],
+    ) -> Result<()>;
+    /// `launch` of a kernel that waits by itself for the launch just before it on the stream (kernels/engine.cu `earlier_done`): it may begin before that one has ended, once that one's
+    /// kernel says so (`next_may_begin`). Where this thread queued anything but a kernel on the stream last (a copy, a fill, an event, a graph), it is `launch`: the kernel's wait is for kernels alone. So it is
+    /// with a driver older than CUDA 12.3.
+    ///
+    /// # Safety
+    /// As `launch`; and what `f` reads before its wait, the launch just before it on the stream does not write.
+    unsafe fn launch_early(f: Self::Function, grid: [u32; 3], block: [u32; 3], smem: u32, s: Self::Stream, args: &mut [*mut c_void]) -> Result<()>;
+}
+
+// What stands at the border of a launch that begins early. The driver lets a launch begin before the one before it has ended only where that LATER launch asks for it, by its own attribute (src/vendor/cuda.rs
+// `early_attribute`). What an earlier kernel says (`next_may_begin`) is no more than a leave, and nothing that does not ask makes use of it. So these wait for the whole end of every kernel queued before them on
+// their stream, one that began early like any other:
+// - a copy and a fill (`h2d_async`, `d2h_async`, `d2d_async`, `memset_async`): calls that have no such attribute;
+// - an event (`record`), and so the processor that waits for it (`event_sync`), and so another stream that does (`wait_event`): the event has happened once everything queued before it has ended;
+// - the processor that waits for the stream (`stream_sync`); there are no calls of the processor's on a stream (`ffi::Driver` has no cuLaunchHostFunc);
+// - a kernel launched by `launch`, or by `launch_clusters` without `early`, another library's kernels (cuBLAS, NCCL, the GPU library): launched without the attribute;
+// - a graph's first launch, and whatever comes behind a graph.
+// And a launch of the engine's asks for it only right behind a kernel that this thread queued on the same stream (`LAST`): behind any of the others, and behind a kernel on another stream, it is `launch`.
+thread_local! {
+    /// The stream this thread queued a kernel on last; none where it queued anything else since, on whichever stream (`Device::launch_early`).
+    static LAST: std::cell::Cell<Option<Stream>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread queued work on a stream: a kernel on `on`, or something else (none).
+fn queued(on: Option<Stream>) {
+    LAST.set(on);
+}
+
+/// Whether launches begin early at all: where the driver's graphs hold one that does (CUDA 12.3's are the first, by its release notes: graph edges with data, for programmatic dependent launch), since a step is captured
+/// into one. GLYD_ENGINE_EARLY=0 (a development build's): none does.
+fn begins_early() -> bool {
+    static DOES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "dev")]
+    if HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    *DOES.get_or_init(|| crate::tune!("GLYD_ENGINE_EARLY").as_deref() != Some("0") && CudaDevice::version().is_ok_and(|v| v >= 12030))
+}
+
+/// Whether every launch waits for the end of the one before it, as with GLYD_ENGINE_EARLY=0 (`hold_early`).
+#[cfg(feature = "dev")]
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on no launch begins early, or again those that may: what a check compares in one process. A graph keeps the launches it was captured with.
+#[cfg(feature = "dev")]
+pub(crate) fn hold_early(on: bool) {
+    HELD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a launch on `s` that waits for the one before it by itself may begin before that one has ended: what this thread queued last is a kernel on `s`, and launches begin early at all.
+pub(crate) fn begins_early_on(s: Stream) -> bool {
+    LAST.get() == Some(s) && begins_early()
+}
+
+/// A library queued work of its own on a stream of the engine's: whatever comes next on it waits for all of it.
+pub(crate) fn queued_by_a_library() {
+    queued(None);
 }
 
 /// NVIDIA's device layer over libcuda's driver API, and AMD's over HIP's runtime in an AMD build (the same table, HIP's functions by CUDA's names:
@@ -380,6 +453,8 @@ impl Device for CudaDevice {
     }
 
     unsafe fn set_current(ctx: *mut c_void) -> Result<()> {
+        // (a thread that takes an engine over knows nothing of what another one queued on its stream last)
+        queued(None);
         // SAFETY: a context the process holds (the caller's contract).
         unsafe { cu("cuCtxSetCurrent", (driver()?.cuCtxSetCurrent)(ctx)) }
     }
@@ -449,21 +524,25 @@ impl Device for CudaDevice {
     }
 
     unsafe fn h2d_async(dst: u64, src: *const c_void, bytes: usize, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: the caller's ranges (its contract).
         unsafe { cu("cuMemcpyHtoDAsync", (driver()?.cuMemcpyHtoDAsync_v2)(dst, src, bytes, s)) }
     }
 
     unsafe fn d2h_async(dst: *mut c_void, src: u64, bytes: usize, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: the caller's ranges (its contract).
         unsafe { cu("cuMemcpyDtoHAsync", (driver()?.cuMemcpyDtoHAsync_v2)(dst, src, bytes, s)) }
     }
 
     unsafe fn d2d_async(dst: u64, src: u64, bytes: usize, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: the caller's ranges (its contract).
         unsafe { cu("cuMemcpyDtoDAsync", (driver()?.cuMemcpyDtoDAsync_v2)(dst, src, bytes, s)) }
     }
 
     unsafe fn memset_async(dst: u64, v: u8, bytes: usize, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: the caller's range (its contract).
         unsafe { cu("cuMemsetD8Async", (driver()?.cuMemsetD8Async)(dst, v, bytes, s)) }
     }
@@ -508,11 +587,13 @@ impl Device for CudaDevice {
     }
 
     fn begin_capture(s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: as `stream_sync`; 2: CU_STREAM_CAPTURE_MODE_RELAXED.
         unsafe { cu("cuStreamBeginCapture", (driver()?.cuStreamBeginCapture_v2)(s, 2)) }
     }
 
     fn end_capture(s: Stream) -> Result<CuGraph> {
+        queued(None);
         let mut g: CuGraph = std::ptr::null_mut();
         // SAFETY: as `stream_sync`; a host out-pointer.
         unsafe { cu("cuStreamEndCapture", (driver()?.cuStreamEndCapture)(s, &mut g))? };
@@ -527,6 +608,7 @@ impl Device for CudaDevice {
     }
 
     unsafe fn graph_launch(x: CuGraphExec, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: an instantiated graph whose buffers are alive (the caller's contract).
         unsafe { cu("cuGraphLaunch", (driver()?.cuGraphLaunch)(x, s)) }
     }
@@ -551,16 +633,19 @@ impl Device for CudaDevice {
     }
 
     unsafe fn record(e: CuEvent, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: an event the caller holds (its contract).
         unsafe { cu("cuEventRecord", (driver()?.cuEventRecord)(e, s)) }
     }
 
     unsafe fn record_in_graph(e: CuEvent, s: Stream) -> Result<()> {
+        queued(None);
         // SAFETY: as `record`; 1 is CU_EVENT_RECORD_EXTERNAL.
         unsafe { cu("cuEventRecordWithFlags", (driver()?.cuEventRecordWithFlags)(e, s, 1)) }
     }
 
     unsafe fn wait_event(s: Stream, e: CuEvent) -> Result<()> {
+        queued(None);
         // SAFETY: as `record`.
         unsafe { cu("cuStreamWaitEvent", (driver()?.cuStreamWaitEvent)(s, e, 0)) }
     }
@@ -611,6 +696,19 @@ impl Device for CudaDevice {
         Ok(f)
     }
 
+    unsafe fn waits(f: CuFunction) -> Result<bool> {
+        // (5 and 6: CU_FUNC_ATTRIBUTE_PTX_VERSION and CU_FUNC_ATTRIBUTE_BINARY_VERSION, the class the source was compiled for and the machine code's; build.rs makes no code for plain 90)
+        for what in [5, 6] {
+            let mut class = 0;
+            // SAFETY: a host out-pointer; a function of a loaded module (the caller's contract).
+            unsafe { cu("cuFuncGetAttribute", (driver()?.cuFuncGetAttribute)(&mut class, what, f))? };
+            if class != 90 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     unsafe fn allow_smem(f: CuFunction, bytes: u32) -> Result<()> {
         // SAFETY: a function of a loaded module (the caller's contract) and a plain integer; 8: CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES.
         cu("cuFuncSetAttribute", unsafe { (driver()?.cuFuncSetAttribute)(f, 8, bytes as c_int) }).map_err(|e| {
@@ -639,6 +737,7 @@ impl Device for CudaDevice {
     }
 
     unsafe fn launch(f: CuFunction, grid: [u32; 3], block: [u32; 3], smem: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
+        queued(Some(s));
         // SAFETY: the caller's arguments (its contract).
         unsafe {
             cu(
@@ -657,9 +756,20 @@ impl Device for CudaDevice {
         unsafe { (crate::vendor::here().max_clusters)(f, grid, threads, smem, cluster) }
     }
 
-    unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
+    unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32, early: bool, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
+        let early = early && begins_early_on(s);
+        queued(Some(s));
         // SAFETY: the caller's arguments (its contract).
-        unsafe { (crate::vendor::here().launch_clusters)(f, grid, threads, smem, cluster, s, args) }
+        unsafe { (crate::vendor::here().launch_clusters)(f, grid, threads, smem, cluster, early, s, args) }
+    }
+
+    unsafe fn launch_early(f: CuFunction, grid: [u32; 3], block: [u32; 3], smem: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
+        if !begins_early_on(s) {
+            // SAFETY: the caller's arguments (its contract).
+            return unsafe { Self::launch(f, grid, block, smem, s, args) };
+        }
+        // SAFETY: the caller's arguments (its contract). (`LAST` stays: a kernel on `s`)
+        unsafe { (crate::vendor::here().launch_early)(f, grid, block, smem, s, args) }
     }
 }
 

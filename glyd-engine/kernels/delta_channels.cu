@@ -26,6 +26,7 @@ static_assert(KD_ROOM == 131584 && KD_PREP_SMEM == 100608 && KD_SCAN_SMEM == 164
 // The first pass: a block a chunk and head (grid chunks x H), 256 threads. The arguments are glm_kda_chunk's, their rows from the first chunk's on; ws the room above.
 extern "C" __global__ void __launch_bounds__(256, 1) kda_prep(const bf16* __restrict__ xc, const bf16* __restrict__ fg, const float* __restrict__ dtb, const float* __restrict__ alog, const bf16* __restrict__ bb, bf16* __restrict__ ws,
                                                               int n, int H, float bound) {
+    waits_first();
     extern __shared__ __align__(128) float kd_pm[];
     __shared__ float nq[KD_C], nk[KD_C], Bt[KD_C];  // the reciprocals of the queries' and keys' norms, the betas
     bf16* const Rq = reinterpret_cast<bf16*>(kd_pm);  // the raw queries and keys [64][128]
@@ -220,6 +221,7 @@ __device__ __forceinline__ void mma_pairs(float (&c)[4], const uint32_t (&ah)[4]
 // columns). The state stays in the warps' accumulators, fp32, from the first chunk to the last, with its pair in shared memory. A part's matrices for the next chunk are asked for as soon as every warp is done
 // with this chunk's, two parts before they are read: at any time one group of copies is being waited for and one is on its way.
 extern "C" __global__ void __launch_bounds__(256, 1) kda_scan(const bf16* __restrict__ ws, const bf16* __restrict__ xc, float* __restrict__ state, bf16* __restrict__ core, int n, int H) {
+    waits_first();
     extern __shared__ __align__(128) bf16 kd_sm[];
     bf16* const K1 = kd_sm;            // [2][64][128] (swz): the high parts, then the low
     bf16* const Q1 = K1 + 2 * KD_WIDE;

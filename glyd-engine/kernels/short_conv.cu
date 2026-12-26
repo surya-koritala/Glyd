@@ -30,6 +30,7 @@ __device__ __forceinline__ void sc_conv_of(const bf16* x, int xs, const bf16* w,
 
 // (blocks of 256 threads, which the bound says: a thread's taps and history may be held in registers; grid ch / 256 by the pass's runs)
 extern "C" __global__ void __launch_bounds__(256) sc_conv(const bf16* x, int xs, const bf16* w, float* st, bf16* y, int n, int ch, int K, int cut) {
+    waits_first();
     sc_conv_of(x, xs, w, st, KeepLast<float>{st}, y, blockIdx.y, cut, n, ch, K);
 }
 
@@ -62,12 +63,14 @@ __device__ __forceinline__ void sc_res_of(bf16* x, int xs, const bf16* w, const 
 
 // (blocks of 256 threads, as sc_conv's)
 extern "C" __global__ void __launch_bounds__(256) sc_res(bf16* x, int xs, const bf16* w, float* st, int n, int ch, int K, float div) {
+    waits_first();
     sc_res_of(x, xs, w, st, KeepLast<float>{st}, n, ch, K, div);
 }
 
 // sc_res of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid ch / 256 by rows): the rows' states by the table sts (`RowStates`; a
 // padding row is left as it is), row r of x in place. A sequence's rows run in its first one's blocks, as sc_res runs them.
 extern "C" __global__ void __launch_bounds__(256) sc_res_rows(bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, int ch, int K, float div) {
+    waits_first();
     const int r = blockIdx.y;
     const RowStates s{sts, ss};
     if (!s.from(r) || s.follows(r)) return;
@@ -104,6 +107,7 @@ __device__ __forceinline__ void sc_dyn_of(bf16* x, int xs, const bf16* w, const 
 
 // (blocks of 256 threads, as sc_res's)
 extern "C" __global__ void __launch_bounds__(256) sc_dyn(bf16* x, int xs, const bf16* w, const bf16* dyn, int ds, float* st, int n, int ch, int heads, int K, float div) {
+    waits_first();
     sc_dyn_of(x, xs, w, dyn, ds, st, KeepLast<float>{st}, n, ch, heads, K, div);
 }
 
@@ -111,6 +115,7 @@ extern "C" __global__ void __launch_bounds__(256) sc_dyn(bf16* x, int xs, const 
 // row is left as it is), row r of x in place and of the taps' product at dyn + r ds. A sequence's rows run in its first one's blocks, as sc_dyn runs them.
 extern "C" __global__ void __launch_bounds__(256) sc_dyn_rows(bf16* x, int xs, const bf16* w, const bf16* dyn, int ds, const unsigned long long* sts, int ss, int ch,
                                                                int heads, int K, float div) {
+    waits_first();
     const int r = blockIdx.y;
     const RowStates s{sts, ss};
     if (!s.from(r) || s.follows(r)) return;
@@ -139,6 +144,7 @@ extern "C" __global__ void __launch_bounds__(512) head_clip(bf16* x, int xs, con
 // sc_conv of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid ch / 256 by rows): the rows' states by the table sts (causal_conv.h
 // `RowStates`; a padding row's output is zeroed), row r's input row r of x, its output row r of y. A sequence's rows run in its first one's blocks, as sc_conv runs them.
 extern "C" __global__ void __launch_bounds__(256) sc_conv_rows(const bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, bf16* y, int ch, int K) {
+    waits_first();
     const int r = blockIdx.y;
     const RowStates s{sts, ss};
     if (!s.from(r)) {

@@ -98,6 +98,8 @@ inline unsigned __float_as_uint(float f) {
 struct bf16 {
     uint16_t x;
 };
+// (kernels/engine.cu's wait for the launch before: here every launch has ended before the next begins)
+inline void waits_first() {}
 inline float b2f(bf16 v) { return __uint_as_float((unsigned)v.x << 16); }
 inline bf16 f2b(float f) {
     unsigned b = __float_as_uint(f);

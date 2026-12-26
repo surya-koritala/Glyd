@@ -4,7 +4,7 @@
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]` (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
 //! card's L2: a card of 96 MB of it gives rates that are too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
@@ -92,6 +92,30 @@ impl Tiles {
     }
 }
 
+/// When a product by the tile of 1 to 16 rows begins (`SkinnyKern::first`; kernels/tile.cu, `early`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begins {
+    /// When everything queued before it has ended.
+    After,
+    /// While the launch just before it still runs, where that one's kernel lets it: it brings its weights, waits, and reads its rows then.
+    Early,
+    /// A check's fault: so early, and with no wait (`skinnybench --chain --plant`).
+    #[cfg(feature = "dev")]
+    Unwaited,
+}
+
+impl Begins {
+    /// Whether it is launched early (`Kernel::launch_early`), and what its kernel is told of it.
+    fn as_launched(self) -> (bool, i32) {
+        match self {
+            Begins::After => (false, 0),
+            Begins::Early => (true, 1),
+            #[cfg(feature = "dev")]
+            Begins::Unwaited => (true, 0),
+        }
+    }
+}
+
 /// The tile of 1 to 16 rows by twelve warps (kernels/tile.cu, `FIRST_WIDE`).
 struct Wide {
     /// [Int4, Int5, Int6, Int4H].
@@ -118,6 +142,8 @@ pub struct SkinnyKern {
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
     /// The same by twelve warps, for the large matrices there (`Wide`).
     wide: Option<Wide>,
+    /// When those two begin. GLYD_ENGINE_EARLY=0 (a development build's): after everything before them, as other products do.
+    begins: Begins,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
     /// Whether the products of 1 to 16 rows by the smaller matrices (`first_rows`) are the tile's too: only where a development build asks for it (GLYD_ENGINE_SMALL_TILE=1), to time the one beside the other.
@@ -393,6 +419,7 @@ impl SkinnyKern {
                 Some("1") => Some(Wide { kernels: tiles!(dev, firstrows1l4, firstrows1l5, firstrows1l6, firstrows1l4h), turn: 1, all: false }),
                 asked => Some(Wide { kernels: tiles!(dev, firstrows2l4, firstrows2l5, firstrows2l6, firstrows2l4h), turn: 2, all: asked == Some("all") }),
             },
+            begins: if crate::tune!("GLYD_ENGINE_EARLY").as_deref() == Some("0") { Begins::After } else { Begins::Early },
             first_lossless: if first && few_lossless() {
                 Some((dev.by_args::<crate::kt::rowtile1wl12>()?, tiles!(dev, rowtile2l12, rowtile3l12, rowtile4l12)))
             } else {
@@ -499,7 +526,7 @@ impl SkinnyKern {
     /// `gemv` of 1 to `FIRST_ROWS` rows by the tile that all processors share (`wide`: y of floats, the sums as they are), of a matrix it takes (`first_takes`). A row's bits are its own at any number of rows.
     ///
     /// # Safety
-    /// As `gemv` (`gemv_wide`), x aligned to 16 bytes.
+    /// As `gemv` (`gemv_wide`), x aligned to 16 bytes; and the matrix's own bytes are not what the launch just before it on the stream writes (`Begins::Early` reads them before that one has ended).
     pub unsafe fn first(&self, s: Stream, w: &Pack, x: u64, (y, wide): (u64, bool), m: usize) -> Result<()> {
         if !self.first_takes(w, w.rows as usize) || !(1..=FIRST_ROWS).contains(&m) || x % 16 != 0 {
             return err(format!("a tile of {m} rows by {} x {}: a matrix it takes, 1 to {FIRST_ROWS} rows aligned to 16 bytes", w.rows, w.cols));
@@ -520,7 +547,8 @@ impl SkinnyKern {
             _ => (&kernels[b], FIRST_BLOCKS, 1),
         };
         let shared = first_shared(layout, blocks_of_tile, turn);
-        launch!(k, [grid(blocks_of_tile), 1, 1], [64 * blocks_of_tile as u32, 1, 1], smem shared, s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
+        let (early, told) = self.begins.as_launched();
+        launch!(k, [grid(blocks_of_tile), 1, 1], [64 * blocks_of_tile as u32, 1, 1], smem shared, early early, s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr, told)
     }
 
     /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
@@ -807,6 +835,31 @@ mod tests {
         }
         // (no more groups than their counts have places for, where the tile of eight warps has them)
         assert!((1..=64 * FIRST_BLOCKS * TILE_GROUPS).step_by(4093).all(|rows| rows.div_ceil(64 * WIDE_BLOCKS) <= TILE_GROUPS));
+    }
+
+    /// The rule of kernels/engine.cu by which one wait is enough for a launch that begins early: a kernel lets the next launch begin right behind its own wait and nowhere else, in every file of kernels/. (That
+    /// `waits_first`, which is both, stands first of all in a kernel the build holds: build/kernel_types.rs.) The names it finds are in the order src/dev.rs looks them up by.
+    #[test]
+    fn a_kernel_lets_the_next_begin_when_all_before_it_has_ended() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+        let mut places = 0;
+        for file in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "cu" || e == "h")) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for (n, _) in lines.iter().enumerate().filter(|(_, l)| l.contains("next_may_begin();")) {
+                let before = lines[n - 1];
+                assert!(before.starts_with("earlier_done();") && lines[n].starts_with("next_may_begin();"), "{}:{}: behind {before:?}", file.display(), n + 1);
+                places += 1;
+            }
+        }
+        // (kernels/engine.cu `waits_first`, and the tile of 1 to 16 rows, which brings its weights before it waits)
+        assert_eq!(places, 2, "the places where a kernel lets the next begin");
+        assert!(crate::kt::WAITS.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            ["row_steps", "attn_step_merge", "mix_upl4", "moe_select8"].iter().all(|k| crate::kt::WAITS.binary_search(k).is_ok()),
+            "{:?}",
+            crate::kt::WAITS
+        );
     }
 
     /// An exact four-bit scale in the two bf16s that kernels/tile.cu multiplies a code by (`weights` of `Int4H2`, whose steps these are): together they are the scale, to the bit, for every word of a scale and both halves of a word.
@@ -1231,6 +1284,163 @@ mod bench {
         Ok(())
     }
 
+    /// A chain of layers' matrices and values, launched as a step launches them: `Chain::queue`.
+    struct Chain<'a> {
+        dev: &'a Dev,
+        rows: crate::kern::steps::RowKern,
+        /// Of each layer: the two halves of its gated block, that block's way back, the attention's inputs and its output.
+        layers: Vec<[Dev1; 4]>,
+        /// The hidden size, the block's inner one, the width of the attention's inputs and of its output's input.
+        dims: [usize; 4],
+        from: Buf,
+        ones: Buf,
+        /// What the launches of a layer write, in their order, each with its values a row; and last of all the copy of the last one's, which a copy queued right behind that launch makes.
+        out: Vec<(Buf, usize)>,
+    }
+
+    impl Chain<'_> {
+        /// The launches of all layers for `m` rows, their products begun as `begins` says. Every launch reads what the one before it wrote, but for the second of the two products that stand side by side: it reads
+        /// what the launch two before it wrote. `Unwaited`: the first product of each layer alone, whose rows a norm is still writing (the others keep their wait: no two products may count in the same places at once).
+        fn queue(&self, kern: &mut SkinnyKern, begins: Begins, m: usize) -> Result<()> {
+            use crate::kern::steps::{lists, Rows};
+            let s = self.dev.stream;
+            let [d, f, q, o] = self.dims;
+            let at = |i: usize| self.out[i].0.ptr;
+            let norm = |x: u64, xs: usize, y: u64, k: usize| {
+                let of = Rows::norm(lists::NORM, (x, xs as i32), self.ones.ptr, (y, k as i32), m as u32, k as i32, 1e-6);
+                // SAFETY: live device buffers of the sizes the call reads and writes.
+                unsafe { self.rows.run(s, &of) }
+            };
+            let mut product = |w: &Dev1, x: u64, y: u64, begins: Begins| {
+                kern.begins = begins;
+                // SAFETY: as above; no launch here writes a matrix.
+                unsafe { kern.first(s, &w.pack, x, (y, false), m) }
+            };
+            let waited = if begins == Begins::Unwaited { Begins::Early } else { begins };
+            let mut from = self.from.ptr;
+            for [up, down, qkv, back] in &self.layers {
+                norm(from, d, at(0), d)?;
+                product(up, at(0), at(1), begins)?;
+                // SAFETY: as above.
+                unsafe { self.rows.run(s, &Rows::gate(lists::GELU_GATE_ROUNDED, at(1), at(2), m as u32, f as i32))? };
+                product(down, at(2), at(3), waited)?;
+                norm(at(3), d, at(4), d)?;
+                product(qkv, at(4), at(5), waited)?;
+                product(qkv, at(4), at(6), waited)?;
+                norm(at(6), q, at(7), o)?;
+                product(back, at(7), at(8), waited)?;
+                from = at(8);
+            }
+            // (a copy, which has to wait for the whole end of a launch that began early: src/device.rs, above `LAST`)
+            // SAFETY: two buffers of this size, alive until the stream is waited for.
+            unsafe { crate::dev::copy_d2d_async(at(9), at(8), m * d * 2, s) }
+        }
+
+        /// Everything the last layer's launches wrote, once they are done.
+        fn wrote(&self, m: usize) -> Result<Vec<Vec<u16>>> {
+            self.out.iter().map(|(b, k)| vals(self.dev, b, m * k)).collect()
+        }
+
+        /// No numbers in all of it, so that a value read before it was written shows.
+        fn spoil(&self) -> Result<()> {
+            self.dev.sync()?;
+            self.out.iter().try_for_each(|(b, _)| b.write(0, &vec![0xFFFFu16; b.bytes / 2]))
+        }
+    }
+
+    /// `--chain [--dims HIDDEN,INNER,QKV,OUT (3840,15360,8192,4096)] [--layers N (8)] [--bits 13] [--m 1,4,16] [--tries N (20)] [--plant]`: the launches of a few layers' matrices and of the norms and the
+    /// activation between them, one behind another as a step has them, with products that begin after the launch before them has ended and with products that begin before (`Begins`), in a stream and in a
+    /// graph that is launched again and again: the same bits of all they write in every try, and the time of a layer each way. `--plant`: products that begin early and do not wait, whose bits have to be others.
+    fn chain(dev: &Dev, kern: &mut SkinnyKern, a: &Args) -> Result<()> {
+        let list = |name: &str, default: &str| -> Result<Vec<usize>> {
+            a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
+        };
+        let Ok(dims) = <[usize; 4]>::try_from(list("dims", "3840,15360,8192,4096")?) else {
+            return err("--dims: four sizes, the hidden one, the inner one, QKV's and the output's input");
+        };
+        let [d, f, q, o] = dims;
+        let (n, bits, tries, plant) = (a.num("layers", 8usize)?.max(1), a.num("bits", 13u32)?, a.num("tries", 20usize)?.max(1), a.has("plant"));
+        if o > q {
+            return err("--dims: the output's input is a part of QKV's rows here, so no wider than they are");
+        }
+        let mut r = Rng(0xFEED_0000_0000_0005);
+        let packs = [(2 * f, d), (d, f), (q, d), (d, o)].map(|(rows, cols)| random_pack(bits, rows, cols, &mut r));
+        let layers = (0..n).map(|_| Ok([upload(&packs[0])?, upload(&packs[1])?, upload(&packs[2])?, upload(&packs[3])?])).collect::<Result<Vec<_>>>()?;
+        if let Some(w) = layers[0].iter().find(|w| !kern.first_takes(&w.pack, w.pack.rows as usize)) {
+            return err(format!("the tile of 1 to {FIRST_ROWS} rows does not take {} x {} here", w.pack.rows, w.pack.cols));
+        }
+        let from = Buf::new(FIRST_ROWS * d * 2)?;
+        from.write(0, &(0..FIRST_ROWS * d).map(|_| bf16(r.f(-1.0, 1.0))).collect::<Vec<u16>>())?;
+        let ones = Buf::new(d.max(o) * 2)?;
+        ones.write(0, &vec![bf16(1.0); d.max(o)])?;
+        let out = [d, 2 * f, f, d, d, q, q, o, d, d].iter().map(|&k| Ok((Buf::zeroed(FIRST_ROWS * k * 2)?, k))).collect::<Result<Vec<_>>>()?;
+        let c = Chain { dev, rows: crate::kern::steps::RowKern::load(dev)?, layers, dims, from, ones, out };
+        let early = if plant { Begins::Unwaited } else { Begins::Early };
+        let t = Timer::new()?;
+        let (mut compared, mut bad) = (0, 0);
+        println!(
+            "{n} layers of {} launches, hidden {d}, inner {f}, {q} and {o}, {bits} bits{}",
+            c.out.len() - 1,
+            if plant { ", the first product of each with no wait (a planted fault)" } else { "" }
+        );
+        for m in list("m", "1,4,16")?.into_iter().filter(|m| (1..=FIRST_ROWS).contains(m)) {
+            c.spoil()?;
+            c.queue(kern, Begins::After, m)?;
+            let want = c.wrote(m)?;
+            if want.iter().flatten().any(|&v| v & 0x7F80 == 0x7F80) {
+                return err(format!("{m} rows: a chain with values that are no numbers"));
+            }
+            for in_graph in [false, true] {
+                let place = if in_graph { "in a graph" } else { "in a stream" };
+                let graphs = match in_graph {
+                    true => Some([dev.capture(|| c.queue(kern, Begins::After, m))?, dev.capture(|| c.queue(kern, early, m))?]),
+                    false => None,
+                };
+                let mut go = |way: usize| match &graphs {
+                    // SAFETY: the chain's buffers, matrices and kernels are alive, and its graphs are launched on the stream they were captured on.
+                    Some(g) => unsafe { g[way].launch(dev.stream) },
+                    None => c.queue(kern, [Begins::After, early][way], m),
+                };
+                let mut others = [0; 2];
+                for _ in 0..tries {
+                    for (way, others) in others.iter_mut().enumerate() {
+                        c.spoil()?;
+                        go(way)?;
+                        *others += usize::from(c.wrote(m)? != want);
+                        compared += 1;
+                    }
+                }
+                let mut us = [f64::MAX; 2];
+                for _ in 0..5 {
+                    for (way, us) in us.iter_mut().enumerate() {
+                        const REPS: usize = 10;
+                        go(way)?;
+                        dev.sync()?;
+                        t.start(dev.stream)?;
+                        (0..REPS).try_for_each(|_| go(way))?;
+                        *us = us.min(t.stop(dev.stream)? as f64 * 1e3 / (REPS * n) as f64);
+                    }
+                }
+                dev.sync()?;
+                let wrong: usize = others.iter().sum();
+                bad += wrong;
+                println!(
+                    "{} {m:>2} rows, {place}: a layer {:.1} us with products after the launch before them, {:.1} with products that begin early; of {tries} tries each {} and {} have other bits",
+                    if wrong == 0 { "ok  " } else { "FAIL" },
+                    us[0],
+                    us[1],
+                    others[0],
+                    others[1]
+                );
+            }
+        }
+        println!("{} the chain: {compared} compared, {bad} of other bits", if bad == 0 && compared > 0 { "ok  " } else { "FAIL" });
+        if bad > 0 || compared == 0 {
+            return err("a product that begins early has other bits, or none was tried");
+        }
+        Ok(())
+    }
+
     fn forms_agree(dev: &Dev, kern: &mut SkinnyKern) -> Result<()> {
         let mut r = Rng(0x0DDB_1A5E_5BAD_5EED);
         let (pick, mut n, mut bad) = (kern.pick, 0, 0);
@@ -1367,6 +1577,9 @@ mod bench {
         let lib = Lib::find()?;
         let mut kern = SkinnyKern::load(&dev)?;
         println!("{} (sm_{}{}), {}: the skinny products of the Int4 and Int5 layouts", dev.name, dev.cc.0, dev.cc.1, lib.path);
+        if a.has("chain") {
+            return chain(&dev, &mut kern, a);
+        }
         check(&dev, &lib, &kern)?;
         forms_agree(&dev, &mut kern)?;
         if a.has("shared-tile") {

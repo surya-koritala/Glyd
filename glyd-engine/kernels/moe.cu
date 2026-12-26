@@ -39,6 +39,7 @@ __device__ __forceinline__ float moe_warp_max(float v) {
 // 8 tokens), 256 threads: 4 warps an expert, each a quarter of its row of W read once for the 8 tokens, the lanes' sums added, then the quarters' in order (more blocks, a shorter chain a warp: a decode
 // step's router on a datacenter GPU waited on its row's loads one after another). H a multiple of 8; x, W and xs * 2 bytes 16-byte aligned. (Also the shared expert's gate: E = 1, W the gate's [1, H].)
 extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int xs, const bf16* W, float* logits, int T, int E, int H) {
+    waits_first();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, e = blockIdx.x * 2 + (w >> 2), q = w & 3, t0 = blockIdx.y * 8;
     __shared__ float red[2][8][4];
     const int H8 = H >> 3, c0 = q * H8 / 4, c1 = (q + 1) * H8 / 4;
@@ -77,6 +78,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int 
 // moe_logits for many tokens, bit for bit: the same quarters of a row, the same chain a lane, the same order of the sums. Block (4 experts, 8 tokens), 128 threads, a warp a quarter for all 4 experts: the tokens'
 // rows are read once for 4 experts where moe_logits reads them for each. An expert or a token past the last reads the last one's row, and its sum is not kept.
 extern "C" __global__ void __launch_bounds__(128) moe_logits_many(const bf16* x, int xs, const bf16* W, float* logits, int T, int E, int H) {
+    waits_first();
     const int q = threadIdx.x >> 5, lane = threadIdx.x & 31, e0 = blockIdx.x * 4, t0 = blockIdx.y * 8;
     __shared__ float red[4][8][4];
     const int H8 = H >> 3, c0 = q * H8 / 4, c1 = (q + 1) * H8 / 4;
@@ -122,6 +124,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_logits_many(const bf16* x,
 // The router's logits of a pass of many tokens on the tensor cores: moe_logits' sums (bf16 by bf16, exact in fp32) in another order, so other last bits, and a token's own whatever tokens are beside it.
 // Block (32 experts, 64 tokens), a warp a quarter of the rows' columns, 16 at a time, the quarters added in order. H a multiple of 16; what is past the last expert or token reads the last one's row and is not kept.
 extern "C" __global__ void __launch_bounds__(128) moe_logits_tiles(const bf16* x, int xs, const bf16* W, float* logits, int T, int E, int H) {
+    waits_first();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int MT = 4, NT = 4;
     extern __shared__ __align__(16) float red[];  // [4 quarters][16 MT tokens][8 NT experts]
@@ -343,17 +346,21 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
 
 // (E up to 256, 512 and 1024 experts: 8, 16 and 32 registers a lane for each of the scores and the ranks; 4 tokens a block of 128 threads.)
 extern "C" __global__ void __launch_bounds__(128) moe_select8(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
     moe_select_t<8>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
 extern "C" __global__ void __launch_bounds__(128) moe_select16(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
     moe_select_t<16>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
 extern "C" __global__ void __launch_bounds__(128) moe_select32(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
     moe_select_t<32>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
 // (E up to 2,560 experts, Intern-S2-Mobius's banks: 80 registers a lane for each of the scores and the ranks, the same work as moe_select32's on more of them; what
 // a lane holds past the registers a thread is given is in its local memory. 4 tokens a block of 128 threads.)
 extern "C" __global__ void __launch_bounds__(128) moe_select80(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
     moe_select_t<80>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
 
@@ -448,6 +455,7 @@ extern "C" __global__ void moe_f8_rebase(unsigned* heads, long long n, long long
 // rounding. f is 1, or 1/2 where the two are averaged (the routed weights halved by the router's scale: (routed + shared) / 2, exact as a power of two). H a multiple of 8; block (row, chunk
 // of 256 threads' columns).
 extern "C" __global__ void moe_add(bf16* y, const bf16* sh, const float* gate, float f, int H) {
+    waits_first();
     const int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (i >= H) return;
     const size_t at = (size_t)blockIdx.x * H + i;
@@ -466,10 +474,12 @@ extern "C" __global__ void moe_add(bf16* y, const bf16* sh, const float* gate, f
 // y [T, H] = each token's rows [P, H] times its choices' weights wts [T k], summed in fp32 in the order of its choices, rounded once. A pair whose id (ids [T k]: what the plan was made of) is outside
 // 0 to E - 1 has no row and adds nothing. A thread a pair; a thread 8 columns of a token.
 extern "C" __global__ void moe_inv(const int* plan, int* inv, int P, int E) {
+    waits_first();
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < P && r < plan[1 + E + plan[0]]) inv[plan[2 + 2 * E + r]] = r;  // (a row past the routed pairs is none)
 }
 extern "C" __global__ void moe_wsum(const bf16* rows, const int* inv, const long long* ids, const float* wts, bf16* y, int k, int H, int E) {
+    waits_first();
     const int t = blockIdx.x, c = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (c >= H) return;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -494,6 +504,7 @@ extern "C" __global__ void moe_wsum(const bf16* rows, const int* inv, const long
 // bf16, then times its weight wts[t k + j]; the pairs added in fp32 in the order of the token's choices and rounded once into out [T, L]. A pair whose expert is past E adds nothing.
 // Block a token, 256 threads (L up to 256 x 32).
 extern "C" __global__ void __launch_bounds__(256) moe_out_norm_sum(const bf16* rows, const int* inv, const long long* ids, const float* wts, const float* w, bf16* out, int k, int L, int E, float eps) {
+    waits_first();
     const int t = blockIdx.x;
     float acc[32];
 #pragma unroll

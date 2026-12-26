@@ -463,7 +463,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 
 #define MANY_ROWS(NAME, EXACT, BITS, ROWS, CL, MOST, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__((dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS), 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
         static_assert(dh::Form<EXACT, BITS, ROWS, CL, MOST>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, ROWS, CL, MOST>::THREADS == 384, "src/dense_hopper.rs `SHARED`"); \
         dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
@@ -483,7 +483,7 @@ MANY_ROWS(176l4h, true, 4, 176, 2, 4, 218368)
 // The lossless layout's: tiles of 128 and of 160 rows, of three stages. (Of 176 no more than two would have room, and one alone would be read while the other is filled.)
 #define MANY_ROWS_LOSSLESS(NAME, ROWS, MOST, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned int* exc, const int* exc_base, unsigned hb4, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
         static_assert(dh::Form<false, 12, ROWS, 1, MOST>::SHARED == SHARED_BYTES && dh::Form<false, 12, ROWS, 1, MOST>::THREADS == 384 && dh::Form<false, 12, ROWS, 1, MOST>::NS == 3, "src/dense_hopper.rs `LOSSLESS_SHARED`"); \
         dh::many<dh::Form<false, 12, ROWS, 1, MOST>>(xmap, data, nullptr, hb4, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, dh::Exceptions{exc, exc_base}); \
     }
@@ -494,7 +494,7 @@ MANY_ROWS_LOSSLESS(160l12, 160, 4, 229632)
 // processor, and of twice the stages. (One thread that orders copies of one kilobyte does not keep that GPU's memory busy; of two kilobytes and more, as here, it does.)
 #define STEP_ROWS(NAME, EXACT, BITS, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) steprows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
         static_assert(dh::Form<EXACT, BITS, 64, 1, 6, true>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, 64, 1, 6, true>::THREADS == 384, "src/dense_hopper.rs `STEP_SHARED`"); \
         dh::many<dh::Form<EXACT, BITS, 64, 1, 6, true>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
@@ -506,7 +506,7 @@ STEP_ROWS(l4h, true, 4, 138496)
 // The lossless layout's, of five stages.
 #define STEP_ROWS_LOSSLESS(NAME, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) steprows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned int* exc, const int* exc_base, unsigned hb4, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
         static_assert(dh::Form<false, 12, 64, 1, 6, true>::SHARED == SHARED_BYTES && dh::Form<false, 12, 64, 1, 6, true>::THREADS == 384, "src/dense_hopper.rs `LOSSLESS_STEP_SHARED`"); \
         dh::many<dh::Form<false, 12, 64, 1, 6, true>>(xmap, data, nullptr, hb4, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, dh::Exceptions{exc, exc_base}); \
     }
