@@ -55,6 +55,14 @@ const FIRST_BLOCKS: usize = 4;
 const WIDE_BLOCKS: usize = 6;
 const WIDE_STAGES: usize = 8;
 
+/// The other tile of 1 to 16 rows, whose stages are 128 columns (kernels/few_rows.cu): the row blocks of a group of it, its columns, the rows of the smaller of its two forms, the stages of the matrix for each processor from which
+/// every processor runs two blocks of it (`few_grid`), and the most stages of a tile that a block may add up in a row (2,048 inputs of a warp's).
+const FEW_BLOCKS: usize = 2;
+const FEW_COLS: usize = 128;
+const FEW_ROWS: usize = 8;
+const FEW_TWO: usize = 10;
+const FEW_RUN: usize = 64;
+
 /// The rows of a matrix from which every processor takes a share of its products by the shared tiles. A smaller one, down to `SMALL_FROM` rows, is shared out over fewer blocks (`grid`).
 pub(crate) const LARGE: usize = 1536;
 const SMALL_FROM: usize = 256;
@@ -142,7 +150,17 @@ struct Wide {
     all: bool,
 }
 
-type Pairs = [By<crate::kt::pairrows1l4>; 4];
+/// The tile of 1 to 16 rows by 128 columns a stage (kernels/few_rows.cu): [up to `FEW_ROWS` rows, up to `FIRST_ROWS`][Int4, Int5, Int6, Int4H]. A row's bits are the same in both.
+type Few = [[By<crate::kt::fewrows1l4>; 4]; 2];
+
+/// The tiles over two matrices of one input: [Int4, Int5, Int6, Int4H], and `Few`'s where they are the ones.
+struct Pairs {
+    tile: [By<crate::kt::pairrows1l4>; 4],
+    few: Option<[[By<crate::kt::fewpair1l4>; 4]; 2]>,
+}
+
+/// A matrix as `SkinnyKern::few` launches it: its data, its scales and their base, its rows and columns.
+type FewOf = (u64, u64, u32, i32, i32);
 
 pub struct SkinnyKern {
     // [Loads, Asks][Int4, Int5, Int6]
@@ -160,7 +178,11 @@ pub struct SkinnyKern {
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
     /// The same by twelve warps, for the large matrices there (`Wide`).
     wide: Option<Wide>,
-    /// When those two begin. GLYD_ENGINE_EARLY=0 (a development build's): after everything before them, as other products do.
+    /// The tile by 128 columns a stage in place of both, for every matrix it takes (`few_grid`). GLYD_ENGINE_FEW_TILE=0 (a development build's): those two, as before it.
+    few: Option<Few>,
+    /// Whether it makes a head's rows too (`heads_take`). GLYD_ENGINE_HEAD_FEW=0 (a development build's): the library's product does, as before it.
+    heads_few: bool,
+    /// When these three begin. GLYD_ENGINE_EARLY=0 (a development build's): after everything before them, as other products do.
     begins: Begins,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
@@ -219,6 +241,28 @@ fn tile_shared(layout: u32, m: usize, anew: bool) -> u32 {
 /// Its bytes for the tile of the first 16 rows by `blocks` row blocks, four turns of `turn` stages.
 fn first_shared(layout: u32, blocks: usize, turn: usize) -> u32 {
     (4 * turn * (FIRST_ROWS * 128 + blocks * (4 * step_bytes(layout) + 256)) + 16 * 256 * blocks) as u32
+}
+
+/// The same of the tile by 128 columns a stage, of `forms` times 8 rows (kernels/few_rows.cu, whose assertions hold each kernel to it): six stages, or five of the six-bit layout at 16 rows, and where its warps meet.
+fn few_shared(layout: u32, forms: usize) -> u32 {
+    let stages = if forms > 1 && layout == INT6 { 5 } else { 6 };
+    (stages * (forms * FEW_ROWS * 2 * FEW_COLS + FEW_BLOCKS * (8 * step_bytes(layout) + 512)) + 4 * 256 * 16) as u32
+}
+
+/// The bytes in which the blocks of such a product hand each other the parts of an output on a GPU of `sms` processors: two blocks a processor, two places each of 16 rows by the tile's outputs, floats.
+fn few_sums(sms: i32) -> usize {
+    sms.max(1) as usize * 2 * 2 * FIRST_ROWS * 64 * FEW_BLOCKS * 4
+}
+
+/// The blocks of a product by that tile of `groups` times its outputs by `cols` columns on a GPU of `sms` processors, or None where the tile does not take such a matrix: columns that are no whole stages, or so many of them
+/// that a block would add up more than `FEW_RUN` in a row. One block a processor, or two where each has `FEW_TWO` stages at least (humming's border lies between 7 and 14 of them: kernels/few_rows.cu says what is
+/// humming's), and no more than there are stages; of a small matrix no more than leave each as many weights as `blocks_of` leaves it. A matter of the matrix and the GPU alone, never of the rows multiplied.
+fn few_grid(groups: usize, cols: usize, sms: i32) -> Option<u32> {
+    let (stages, sms) = (groups * (cols / FEW_COLS), sms.max(1) as usize);
+    let small = groups * 64 * FEW_BLOCKS < LARGE;
+    let most = if small { stages.div_ceil(SMALL_STAGES * 64 / FEW_COLS) } else { stages };
+    let grid = most.min(if stages >= FEW_TWO * sms { 2 * sms } else { sms });
+    (cols % FEW_COLS == 0 && grid > 0 && stages.div_ceil(grid).min(cols / FEW_COLS) <= FEW_RUN).then_some(grid as u32)
 }
 
 /// The same of the lossless layout's kernels: for `tiles` tiles of 16 rows by `blocks` row blocks, with the exceptions of a stage, 512 bytes a warp, in the scales' place, and a warp's kilobyte by which its lanes hand them out.
@@ -396,16 +440,19 @@ macro_rules! tiles {
     ($dev:ident, $($k:ident),+) => { [$($dev.by_args::<crate::kt::$k>()?),+] };
 }
 
-/// The split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0.
+/// The split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0. `few`: the sums of the tile that counts nothing, all of
+/// its bits set where there is none (kernels/few_rows.cu, `NONE`), before each product and after it.
 struct Sums {
     parts: crate::dev::Buf,
     done: crate::dev::Buf,
+    few: Option<crate::dev::Buf>,
 }
 
 impl Sums {
-    /// On a GPU of `sms` processors, with room for the tile's where it is `tiled`.
-    fn new(sms: i32, tiled: bool) -> Result<Sums> {
+    /// On a GPU of `sms` processors, with room for the tile's where it is `tiled`, and for those of the tile that counts nothing where it is there (`few`).
+    fn new(sms: i32, tiled: bool, few: bool) -> Result<Sums> {
         Ok(Sums {
+            few: if few { Some(crate::dev::Buf::filled(few_sums(sms), 0xFF)?) } else { None },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
             parts: crate::dev::Buf::new((split_blocks(sms) * 8 * 16 * 64 * 4).max(if tiled { tile_sums(sms) } else { 0 }))?,
             done: crate::dev::Buf::zeroed(split_blocks(sms).max(if tiled { 2 * TILE_GROUPS } else { 0 }) * 4)?,
@@ -416,14 +463,18 @@ impl Sums {
 impl SkinnyKern {
     /// Room for the sums of products on `s`, a second stream beside the engine's own (src/aside.rs): what two launches at a time add up must not be in one place.
     pub(crate) fn room_beside(&self, s: Stream) -> Result<()> {
-        let sums = Sums::new(self.sms, self.known || self.first.is_some())?;
+        let sums = Sums::new(self.sms, self.known || self.first.is_some(), self.few.is_some())?;
         self.beside.set((s, sums)).map_err(|_| crate::ffi::Error("a second room for the sums of products beside others".into()))
     }
 
     /// The sums and the counts of a product on `s`.
     fn sums(&self, s: Stream) -> (u64, u64) {
-        let of = self.beside.get().filter(|b| b.0 == s).map_or(&self.sums, |b| &b.1);
+        let of = self.sums_of(s);
         (of.parts.ptr, of.done.ptr)
+    }
+
+    fn sums_of(&self, s: Stream) -> &Sums {
+        self.beside.get().filter(|b| b.0 == s).map_or(&self.sums, |b| &b.1)
     }
 
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
@@ -434,6 +485,7 @@ impl SkinnyKern {
         let first = first_measured(dev.cc, dev.sms) && !kept && tiles.as_deref() != Some("0") && engine.is_none();
         // (GLYD_ENGINE_FIRST_WIDE=0, a development build's: that tile by eight warps for every matrix, as before the one by twelve)
         let wide = crate::tune!("GLYD_ENGINE_FIRST_WIDE");
+        let few = first && crate::tune!("GLYD_ENGINE_FEW_TILE").as_deref() != Some("0");
         // (a whole Hopper GPU's steps of 17 rows and more by the shared tile, its sums begun anew: `dense_hopper::Steps`)
         let steps = crate::dense_hopper::Steps::asked();
         let model = first && begun_anew(dev.cc, dev.sms, steps);
@@ -481,17 +533,23 @@ impl SkinnyKern {
                 Some("1") => Some(Wide { kernels: tiles!(dev, firstrows1l4, firstrows1l5, firstrows1l6, firstrows1l4h), turn: 1, all: false }),
                 asked => Some(Wide { kernels: tiles!(dev, firstrows2l4, firstrows2l5, firstrows2l6, firstrows2l4h), turn: 2, all: asked == Some("all") }),
             },
+            few: if few {
+                Some([tiles!(dev, fewrows1l4, fewrows1l5, fewrows1l6, fewrows1l4h), tiles!(dev, fewrows2l4, fewrows2l5, fewrows2l6, fewrows2l4h)])
+            } else {
+                None
+            },
+            heads_few: crate::tune!("GLYD_ENGINE_HEAD_FEW").as_deref() != Some("0"),
             begins: if crate::tune!("GLYD_ENGINE_EARLY").as_deref() == Some("0") { Begins::After } else { Begins::Early },
             first_lossless: if first && few_lossless() {
                 Some((dev.by_args::<crate::kt::rowtile1wl12>()?, tiles!(dev, rowtile2l12, rowtile3l12, rowtile4l12)))
             } else {
                 None
             },
-            two: if first && crate::tune!("GLYD_ENGINE_PAIR_TILE").as_deref() != Some("0") { Some(SkinnyKern::pairs(dev)?) } else { None },
+            two: if first && crate::tune!("GLYD_ENGINE_PAIR_TILE").as_deref() != Some("0") { Some(SkinnyKern::pairs(dev, few)?) } else { None },
             small: crate::tune!("GLYD_ENGINE_SMALL_TILE").is_some_and(|v| v != "0"),
             first_all: tiles.as_deref() == Some("all"),
             tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
-            sums: Sums::new(dev.sms, known || first)?,
+            sums: Sums::new(dev.sms, known || first, few)?,
             beside: Default::default(),
             sms: dev.sms,
             known,
@@ -522,6 +580,11 @@ impl SkinnyKern {
                 k.allow_smem(first_shared(layout, WIDE_BLOCKS, w.turn))?;
             }
         }
+        for (of, forms) in kern.few.iter().flatten().zip(1..) {
+            for (k, layout) in of.iter().zip([INT4, INT5, INT6, INT4H]) {
+                k.allow_smem(few_shared(layout, forms))?;
+            }
+        }
         if let Some((one, more)) = &kern.first_lossless {
             one.allow_smem(lossless_shared(1, FIRST_BLOCKS))?;
             for (k, tiles) in more.iter().zip(2..) {
@@ -531,13 +594,41 @@ impl SkinnyKern {
         Ok(kern)
     }
 
-    /// The kernels of `first_two`.
-    fn pairs(dev: &Dev) -> Result<Pairs> {
-        let k = tiles!(dev, pairrows1l4, pairrows1l5, pairrows1l6, pairrows1l4h);
-        for (k, layout) in k.iter().zip([INT4, INT5, INT6, INT4H]) {
+    /// The kernels of `first_two`, those of the tile by 128 columns a stage among them where that is the one (`few`).
+    fn pairs(dev: &Dev, few: bool) -> Result<Pairs> {
+        let tile = tiles!(dev, pairrows1l4, pairrows1l5, pairrows1l6, pairrows1l4h);
+        for (k, layout) in tile.iter().zip([INT4, INT5, INT6, INT4H]) {
             k.allow_smem(first_shared(layout, FIRST_BLOCKS, 1))?;
         }
-        Ok(k)
+        if !few {
+            return Ok(Pairs { tile, few: None });
+        }
+        let few = [tiles!(dev, fewpair1l4, fewpair1l5, fewpair1l6, fewpair1l4h), tiles!(dev, fewpair2l4, fewpair2l5, fewpair2l6, fewpair2l4h)];
+        for (of, forms) in few.iter().zip(1..) {
+            for (k, layout) in of.iter().zip([INT4, INT5, INT6, INT4H]) {
+                k.allow_smem(few_shared(layout, forms))?;
+            }
+        }
+        Ok(Pairs { tile, few: Some(few) })
+    }
+
+    /// `m` rows by the matrix `w` of a `layout` that these take, by `grid` blocks of the tile by 128 columns a stage (`few_grid`), begun as `begins` says.
+    ///
+    /// # Safety
+    /// As `first`.
+    unsafe fn few(
+        &self,
+        (few, begins): (&Few, Begins),
+        s: Stream,
+        (layout, w): (u32, FewOf),
+        x: u64,
+        (y, wide): (u64, bool),
+        (m, grid): (usize, u32),
+    ) -> Result<()> {
+        let Some(parts) = &self.sums_of(s).few else { return err("the tile by 128 columns a stage has no room for its sums here") };
+        let l = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
+        let ((early, told), forms, (data, scales, base, rows, cols)) = (begins.as_launched(), m.div_ceil(FEW_ROWS), w);
+        launch!(few[forms - 1][l], [grid, 1, 1], [256, 1, 1], smem few_shared(layout, forms), early early, s; data, scales, x, y, rows, cols, m as i32, base, wide as i32, parts.ptr, told)
     }
 
     /// Whether the tiles of the lossless layout read `w`: one of that layout, its arrays where copies of 16 bytes may start, its rows in whole blocks.
@@ -617,6 +708,16 @@ impl SkinnyKern {
         self.first_takes(w, whole) && (self.first_all || self.small || first_rows(whole, w.cols as usize))
     }
 
+    /// Whether the products of 1 to 16 rows by an LM head `w`, a matrix of `whole` rows that `first_rows_take`, are the tile's too: where the tile is the one by 128 columns a stage, which adds at most a quarter of a head's columns up in
+    /// a row. A head's sums go out as they are, not rounded, so what they lean by stays in the scores, and it grows with the inputs added in a row.
+    pub fn heads_take(&self, w: &Pack, whole: usize) -> bool {
+        self.heads_few
+            && self.few.is_some()
+            && self.first_rows_take(w, whole)
+            && SkinnyKern::takes(w)
+            && few_grid(whole.div_ceil(64 * FEW_BLOCKS), w.cols as usize, self.sms).is_some()
+    }
+
     /// The blocks of a product by a tile of `outputs` rows of a matrix of `rows` by `cols`: one a processor, no more than there are stages, and of a small matrix no more than leave each `SMALL_STAGES`.
     fn grid(&self, outputs: usize, rows: usize, cols: usize) -> u32 {
         blocks_of(outputs, rows, cols, self.sms)
@@ -642,6 +743,11 @@ impl SkinnyKern {
         let layout = tiers[0] >> 24;
         let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = if layout == INT4H { tiers[1] } else { 0 };
+        if let (Some(few), Some(grid)) = (&self.few, few_grid(rows.div_ceil(64 * FEW_BLOCKS), cols, self.sms)) {
+            let of = (w.data, blocks, base, w.rows as i32, w.cols as i32);
+            // SAFETY: as the caller's.
+            return unsafe { self.few((few, self.begins), s, (layout, of), x, (y, wide), (m, grid)) };
+        }
         let (k, blocks_of_tile, turn) = match &self.wide {
             Some(k) if k.all || wide_shape(rows, cols, self.sms) => (&k.kernels[b], WIDE_BLOCKS, k.turn),
             _ => (&kernels[b], FIRST_BLOCKS, 1),
@@ -675,7 +781,7 @@ impl SkinnyKern {
     }
 
     /// The products of 1 to `FIRST_ROWS` rows by two matrices of the same input in one launch, where `two_take`s them: ya [m, a's rows] and yb [m, b's rows], both bf16. A row's bits are its own at any number of rows; they
-    /// are those of `first` by one matrix that has b's rows behind a's, with a's filled up to a whole group.
+    /// are those of `first`'s tile by one matrix that has b's rows behind a's, with a's filled up to a whole group.
     ///
     /// # Safety
     /// As `first`, for both matrices and both outputs.
@@ -701,10 +807,15 @@ impl SkinnyKern {
         let layout = tiers[0] >> 24;
         let l = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = |tiers: [u32; 3]| if layout == INT4H { tiers[1] } else { 0 };
+        let ((early, told), (parts, done)) = (self.begins.as_launched(), self.sums(s));
+        let groups = [a, b].map(|w| (w.rows as usize).div_ceil(64 * FEW_BLOCKS)).iter().sum();
+        if let (Some(few), Some(grid), Some(parts)) = (&kernels.few, few_grid(groups, a.cols as usize, self.sms), &self.sums_of(s).few) {
+            let forms = m.div_ceil(FEW_ROWS);
+            return launch!(few[forms - 1][l], [grid, 1, 1], [256, 1, 1], smem few_shared(layout, forms), early early, s; a.data, sa, b.data, sb, x, ya, yb, a.rows as i32, b.rows as i32, a.cols as i32, m as i32, base(tiers), base(tb), parts.ptr, told);
+        }
         let group = 64 * FIRST_BLOCKS;
         let grid = self.grid(group, (a.rows as usize).next_multiple_of(group) + b.rows as usize, a.cols as usize);
-        let ((early, told), (parts, done)) = (self.begins.as_launched(), self.sums(s));
-        launch!(kernels[l], [grid, 1, 1], [group as u32, 1, 1], smem first_shared(layout, FIRST_BLOCKS, 1), early early, s; a.data, sa, b.data, sb, x, ya, yb, a.rows as i32, b.rows as i32, a.cols as i32, m as i32, base(tiers), base(tb), parts, done, told)
+        launch!(kernels.tile[l], [grid, 1, 1], [group as u32, 1, 1], smem first_shared(layout, FIRST_BLOCKS, 1), early early, s; a.data, sa, b.data, sb, x, ya, yb, a.rows as i32, b.rows as i32, a.cols as i32, m as i32, base(tiers), base(tb), parts, done, told)
     }
 
     /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
@@ -995,6 +1106,39 @@ mod tests {
         assert!((1..=64 * FIRST_BLOCKS * TILE_GROUPS).step_by(4093).all(|rows| rows.div_ceil(64 * WIDE_BLOCKS) <= TILE_GROUPS));
     }
 
+    /// The tile by 128 columns a stage: the shared memory its kernels say they have, of which two blocks fit a processor; its blocks by the shape of a matrix and the GPU's processors; and the matrices it leaves to the others.
+    #[test]
+    fn the_tile_by_128_columns_has_two_blocks_a_processor_where_each_has_enough() {
+        assert_eq!(
+            [1, 2].map(|forms| [INT4, INT5, INT6, INT4H].map(|l| few_shared(l, forms))),
+            [[83_968, 96_256, 108_544, 83_968], [96_256, 108_544, 103_424, 96_256]]
+        );
+        assert!([INT4, INT5, INT6, INT4H].iter().all(|&l| [1, 2].iter().all(|&forms| 2 * few_shared(l, forms) <= 227 * 1024)));
+        assert_eq!([1, 8, 9, 16].map(|m: usize| m.div_ceil(FEW_ROWS)), [1, 1, 2, 2]);
+        let grid = |rows: usize, cols, sms| few_grid(rows.div_ceil(64 * FEW_BLOCKS), cols, sms);
+        // (as humming has them on 132 processors: two for an up product, a down product and queries, keys and values together, one for the attention's output)
+        assert_eq!([(30_720, 3840), (3840, 15_360), (8192, 3840), (3840, 4096)].map(|(r, c)| grid(r, c, 132)), [Some(264), Some(264), Some(264), Some(132)]);
+        assert_eq!([(262_144, 1024), (2688, 4096), (2048, 6144), (39_936, 6656)].map(|(r, c)| grid(r, c, 114)), [Some(228), Some(114), Some(114), Some(228)]);
+        // (no more blocks than stages, a small matrix's with 1,024 weights an output; columns that are no whole stages, or more in a row than a sum may have, are the others')
+        assert_eq!([(2048, 512), (512, 4096), (256, 512)].map(|(r, c)| grid(r, c, 132)), [Some(64), Some(32), Some(2)]);
+        assert_eq!([(8192, 2624), (4096, 64), (39_936, 16_384), (2048, 16_384)].map(|(r, c)| grid(r, c, 132)), [None, None, None, Some(264)]);
+        for sms in [114, 132] {
+            for rows in (64..40_000).step_by(1216) {
+                for cols in (128..20_000).step_by(384) {
+                    let Some(blocks) = grid(rows, cols, sms) else { continue };
+                    let stages = rows.div_ceil(128) * (cols / 128);
+                    assert!(
+                        (1..=2 * sms as usize).contains(&(blocks as usize))
+                            && blocks as usize <= stages
+                            && stages.div_ceil(blocks as usize).min(cols / 128) * 32 <= 2048
+                    );
+                }
+            }
+        }
+        // (two places a block, each of 16 rows of floats)
+        assert_eq!(few_sums(132), 264 * 2 * 16 * 128 * 4);
+    }
+
     /// The rule of kernels/engine.cu by which one wait is enough for a launch that begins early: a kernel lets the next launch begin right behind its own wait and nowhere else, in every file of kernels/. (That
     /// `waits_first`, which is both, stands first of all in a kernel the build holds: build/kernel_types.rs.) The names it finds are in the order src/dev.rs looks them up by.
     #[test]
@@ -1010,8 +1154,8 @@ mod tests {
                 places += 1;
             }
         }
-        // (kernels/engine.cu `waits_first`, and the tile of 1 to 16 rows, which brings its weights before it waits)
-        assert_eq!(places, 2, "the places where a kernel lets the next begin");
+        // (kernels/engine.cu `waits_first`, and the two tiles of 1 to 16 rows, which bring their weights before they wait)
+        assert_eq!(places, 3, "the places where a kernel lets the next begin");
         assert!(crate::kt::WAITS.windows(2).all(|w| w[0] < w[1]));
         assert!(
             ["row_steps", "attn_step_merge", "mix_upl4", "moe_select8"].iter().all(|k| crate::kt::WAITS.binary_search(k).is_ok()),
@@ -1685,16 +1829,17 @@ mod bench {
     }
 
     /// The tile over two matrices in one launch (`SkinnyKern::first_two`): to the bit what the same tile gives by one matrix that has the second's rows behind the first's, with the first's filled up to a whole group, at
-    /// numbers of rows that fill a tile and that do not. In the exact four-bit layout the second matrix's scales have an exponent of their own as well: one more, and its products are twice as large. A second matrix whose
+    /// numbers of rows that fill a tile and that do not, by the tile by 128 columns a stage where it is the one and by the older one. In the exact four-bit layout the second matrix's scales have an exponent of their own as well: one more, and its products are twice as large. A second matrix whose
     /// scales are the first one's has to be seen.
     fn pairs_agree(dev: &Dev, kern: &SkinnyKern) -> Result<()> {
         if kern.first.is_none() {
             return Ok(());
         }
-        let own = SkinnyKern::pairs(dev)?;
-        let (mut r, group) = (Rng(0x7A1B_0F2C_33D4_5E69), 64 * FIRST_BLOCKS);
+        let mut r = Rng(0x7A1B_0F2C_33D4_5E69);
         let (mut n, mut bad, mut seen) = (0, 0, 0);
-        for bits in [4, 5, 6, INT4H] {
+        for (few, bits) in [None, kern.few.as_ref()].into_iter().take(1 + kern.few.is_some() as usize).flat_map(|few| [4, 5, 6, INT4H].map(|bits| (few, bits)))
+        {
+            let (own, group) = (SkinnyKern::pairs(dev, few.is_some())?, 64 * if few.is_some() { FEW_BLOCKS } else { FIRST_BLOCKS });
             for (first, second, cols) in [(9216usize, 640usize, 2048usize), (4160, 256, 2560), (2048, 64, 4096), (1088, 1088, 1024)] {
                 let from = first.next_multiple_of(group);
                 let t = random_pack(bits, from + second, cols, &mut r);
@@ -1721,14 +1866,23 @@ mod bench {
                     let (parts, done) = kern.sums(dev.stream);
                     let base = if bits == INT4H { tiers[1] } else { 0 };
                     let grid = kern.grid(group, from + second, cols);
-                    // SAFETY: live device buffers of the sizes the products read and write.
-                    unsafe {
-                        launch!(one, [grid, 1, 1], [group as u32, 1, 1], smem shared, dev.stream; d.pack.data, blocks, x.ptr, whole.ptr, (from + second) as i32, cols as i32, m as i32, base, 0i32, parts, done, 0i32)?
-                    };
+                    match few {
+                        Some(few) => {
+                            let of = (d.pack.data, blocks, base, (from + second) as i32, cols as i32);
+                            let grid =
+                                few_grid((from + second).div_ceil(group), cols, dev.sms).ok_or_else(|| Error("a matrix that the tile does not take".into()))?;
+                            // SAFETY: live device buffers of the sizes the products read and write.
+                            unsafe { kern.few((few, Begins::After), dev.stream, (tiers[0] >> 24, of), x.ptr, (whole.ptr, false), (m, grid))? }
+                        }
+                        // SAFETY: as above.
+                        None => unsafe {
+                            launch!(one, [grid, 1, 1], [group as u32, 1, 1], smem shared, dev.stream; d.pack.data, blocks, x.ptr, whole.ptr, (from + second) as i32, cols as i32, m as i32, base, 0i32, parts, done, 0i32)?
+                        },
+                    }
                     let whole = vals(dev, &whole, m * (from + second))?;
                     let want = |at: usize, rows: usize| whole.chunks(from + second).flat_map(|y| &y[at..at + rows]).copied().collect::<Vec<u16>>();
                     let (wa, wb) = (want(0, first), want(from, second));
-                    let mut run = |b: &Pack| -> Result<(Vec<u16>, Vec<u16>)> {
+                    let run = |b: &Pack| -> Result<(Vec<u16>, Vec<u16>)> {
                         // SAFETY: as above.
                         unsafe { kern.launch_two(&own, dev.stream, (&a, ya.ptr), (b, yb.ptr), x.ptr, m)? };
                         Ok((vals(dev, &ya, m * first)?, vals(dev, &yb, m * second)?))
@@ -1742,7 +1896,7 @@ mod bench {
                     if !same {
                         bad += 1;
                         println!(
-                            "FAIL layout {bits}, {first} and {second} x {cols}, {m} rows: one launch of two matrices has other bits than one of both in one"
+                            "FAIL layout {bits}, {first} and {second} x {cols}, {m} rows, by {group} outputs: one launch of two matrices has other bits than one of both in one"
                         );
                     }
                     seen += usize::from(run(&fault)?.1 != wb);

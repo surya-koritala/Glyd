@@ -70,9 +70,9 @@ pub(super) fn way(m: usize, dec: usize, takes: impl Fn(Ask) -> Result<bool>) -> 
     })
 }
 
-/// Whether a head's rows of a launch are by the tile of 1 to 16 rows where it takes the matrix (`first`): only where a development build asks for it (`sliced`, `head_at_once`).
-pub(super) fn head_by_tile(first: bool, sliced: bool) -> bool {
-    first && sliced
+/// Whether a head's rows of a launch are by the tile of 1 to 16 rows where it takes the matrix (`first`): by the one that a head's sums may have (`SkinnyKern::heads_take`), or where a development build asks for it (`head_at_once`).
+pub(super) fn head_by_tile(first: bool, heads: bool) -> bool {
+    first && heads
 }
 
 /// Whether a head's `m` rows are the library's product all at once, by one of its kernels at every number of them (`fold::linear_wide_alike`): where Hopper's own product makes the rows of a step past 16
@@ -307,7 +307,7 @@ mod tests {
         }
     }
 
-    /// A head's rows past 16 are the library's at once on a GPU whose step has Hopper's own product, and nowhere else; none are by the tile that the layers' 1 to 16 rows have, unless it is asked for.
+    /// A head's rows past 16 are the library's at once on a GPU whose step has Hopper's own product, and nowhere else; those up to 16 are by the layers' tile only where that one is a head's too.
     #[test]
     fn a_heads_rows_past_sixteen_are_at_once_where_a_steps_are_hoppers() {
         for m in 1..=80 {

@@ -1022,8 +1022,13 @@ impl Buf {
     }
 
     pub fn zeroed(bytes: usize) -> Result<Buf> {
+        Buf::filled(bytes, 0)
+    }
+
+    /// `bytes` bytes, each `v`, complete when this returns.
+    pub fn filled(bytes: usize, v: u8) -> Result<Buf> {
         let b = Buf::new(bytes)?;
-        b.zero()?;
+        b.fill(v)?;
         Ok(b)
     }
 
@@ -1113,12 +1118,17 @@ impl Buf {
 
     /// The buffer's bytes set to zero, complete when this returns.
     pub fn zero(&self) -> Result<()> {
+        self.fill(0)
+    }
+
+    /// The buffer's bytes set to `v`, complete when this returns.
+    fn fill(&self, v: u8) -> Result<()> {
         if self.at == 0 {
             return Ok(());
         }
         in_ctx(self.ctx, || {
             // SAFETY: the buffer's own bytes (at least the one byte allocated), in its context.
-            unsafe { D::memset(self.at, 0, self.len.max(1))? };
+            unsafe { D::memset(self.at, v, self.len.max(1))? };
             settle()
         })
     }

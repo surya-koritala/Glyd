@@ -170,6 +170,13 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     if kernel.starts_with("pairrows") {
         return Some((cols / 2).min(ANEW));
     }
+    // (kernels/few_rows.cu: four warps along a stage of 128 columns, tiles of 128 outputs; `fewpair` as `pairrows`. src/skinny.rs `few_grid` leaves it no matrix by which a run would be longer than the others')
+    if kernel.starts_with("fewrows") {
+        return Some(32 * (rows.div_ceil(128) * (cols / 128)).div_ceil(blocks).min(cols / 128));
+    }
+    if kernel.starts_with("fewpair") {
+        return Some(cols / 4);
+    }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
         // (`rowtile4al4`: the same tile, its sums begun anew every 16 stages)
         let anew = kernel["rowtile".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('a');
@@ -751,6 +758,10 @@ mod tests {
         assert_eq!(in_a_row("rowtile1wl4h", 114, (30_720, 3840, 48)), Some(1920));
         assert_eq!((in_a_row("pairrows1l6", 132, (640, 2048, 4)), in_a_row("pairrows1l4", 132, (9216, 8192, 4))), (Some(1024), Some(2048)));
         assert_eq!((in_a_row("firstrows2l4h", 114, up), in_a_row("firstrows1l4", 132, (3840, 15_360, 16))), (Some(32 * 43), Some(32 * 19)));
+        assert_eq!(
+            (in_a_row("fewrows2l4h", 228, up), in_a_row("fewrows1l4", 264, (3840, 15_360, 4)), in_a_row("fewpair1l6", 132, (9216, 2560, 4))),
+            (Some(960), Some(32 * 14), Some(640))
+        );
         let full = (3840, 15_360, 64);
         assert_eq!(
             (in_a_row("rowtile4l4h", 132, full), in_a_row("rowtile4al4h", 132, full), in_a_row("fold_gemm_int4h_4", 132, full)),

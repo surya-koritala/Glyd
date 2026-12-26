@@ -4655,10 +4655,10 @@ impl Dyn {
         // (no prompt's kernel writes floats: the tile's or its own)
         #[cfg(feature = "dev")]
         self.as_a_prompts(p, m);
-        // (the tile of 1 to 16 rows is the layers': by `sumcheck` the longest head's sums lean by it more than they may, so a head's keep the few-row product. A development build's
-        // GLYD_ENGINE_HEAD_SLICES=1 makes every launch of a head's up to 64 rows by the tile, to compare)
+        // (the tile of 1 to 16 rows is a head's where it is the one that adds a quarter of the columns in a row (`SkinnyKern::heads_take`), be they the model's own rows or a draft's. By the older ones, which add half of them, the
+        // longest head's sums lean by more than they may (`sumcheck`): there a head's keep the library's product. A development build's GLYD_ENGINE_HEAD_SLICES=1 makes every launch of a head's up to 64 rows by the tile, to compare)
         let sliced = crate::tune!("GLYD_ENGINE_HEAD_SLICES").as_deref() == Some("1");
-        let first = |n: usize| choice::head_by_tile(self.first_takes(p, n), sliced);
+        let first = |n: usize| choice::head_by_tile(self.first_takes(p, n), sliced || self.skinny.heads_take(&p.pack, p.whole_rows()));
         if first(m) {
             return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
         }

@@ -53,6 +53,10 @@ products, the activation between them and the sum over a token's experts. The he
 takes from the same file of version 0.1.20 that a processor runs more warps than one such tile has; both tiles of 1 to 16 rows there take from its include/humming/kernel/humming.cuh the order of a launch
 that begins before the one before it has ended: the weights, the wait, then the rows.
 
+The products of 1 to 16 rows by the large matrices on Hopper GPUs, glyd-engine/kernels/few_rows.cu, are written after humming-kernels (0.1.20, https://github.com/vllm-project/humming: src/humming/tune/sm90_policies.py,
+include/humming/mma/wmma.cuh and include/humming/kernel/humming.cuh; Copyright Humming contributors; Apache License 2.0), changed to our packs' own layouts, to the weights as the wide operand of the tensor-core
+instruction, and to parts of a sum that are added in one order without a lock. The head of the file says what was taken and what was changed.
+
 The attention of a step's rows in glyd-engine/kernels/step_attn.cu is written after vLLM's kernel_unified_attention and reduce_segments (vllm/v1/attention/ops/triton_unified_attention.py; Apache License 2.0;
 Copyright contributors to the vLLM project; by Burkhard Ringlein, Jan van Lunteren, Chih-Chieh Yang and Thomas Parnell), changed to parts of the keys whose places follow from a row's position, so that a row's
 sums do not depend on the other rows of its step. The head of the file says what was taken and what was changed.

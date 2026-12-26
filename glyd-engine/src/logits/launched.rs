@@ -264,6 +264,7 @@ mod tests {
             "fold_moe_route_block",
             "attn_tile_64",
             "rowtile1wl4",
+            "fewrows2l4h",
             "manyrows4l4h",
             "experts_tile_int4",
         ] {
