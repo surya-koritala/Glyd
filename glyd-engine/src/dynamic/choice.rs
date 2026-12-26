@@ -320,7 +320,8 @@ mod tests {
         let plain = Layer { tile: experts_tile::Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: false }, k: 6 };
         let row = |l, may, exact| T.map(|t| experts(H100, l, t, may, exact));
         assert_eq!(row(gated, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
-        assert_eq!(row(few, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        // (few experts: from 12 pairs an expert the older launch of many rows)
+        assert_eq!(row(few, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Many, Hopper, Hopper, Hopper]);
         assert_eq!(row(six, true, false), [Steps, Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
         assert_eq!(row(plain, true, false), [Steps, Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
         for l in [gated, few, six, plain] {

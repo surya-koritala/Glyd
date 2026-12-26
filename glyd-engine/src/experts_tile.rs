@@ -113,7 +113,11 @@ pub(crate) fn rows_of(code: i64, sms: i64, l: &Layer, k: usize) -> Option<std::o
         _ => 2,
     };
     let from = from.max(WORTH.div_ceil((k * weights).max(1)));
-    (crate::fold::generation(code) == crate::fold::HOPPER && sms >= WHOLE && fits(l)).then_some(from..=MOST)
+    // (experts with a gate at four bits have an older launch for many rows, whose bits are the step products': from the pairs an expert at which that one begins it was as fast or faster, by `tilebench` on an H100 NVL and a PCIe one with
+    // 48 experts of 1280 by 512, 4 to a row, at 192 and 255 rows; at 128 rows, and with 256 experts at every number of them, this one was)
+    let older = if l.gated && l.layout == 0 && l.second { crate::experts_core::pairs_an_expert(code, sms) } else { None };
+    let to = older.map_or(MOST, |pairs| MOST.min((pairs.start * l.experts).saturating_sub(1) / k.max(1)));
+    (crate::fold::generation(code) == crate::fold::HOPPER && sms >= WHOLE && fits(l)).then_some(from..=to)
 }
 
 /// The shared memory a block of the plan's launch takes (kernels/experts.cu: experts_plan): the experts' counts, the pairs' ids and the plan.
@@ -765,6 +769,10 @@ mod tests {
         assert_eq!(rows_of(H100.0, H100.1, &gated, 8), Some(65..=255));
         // (at five bits and at six the older launch is not there: from 4 rows of large experts, from 16 of small ones)
         let small = Layer { experts: 48, hidden: 1280, ..gated };
+        // (four bits: up to where the older launch of many rows begins, at 12 pairs an expert)
+        assert_eq!(rows_of(H100.0, H100.1, &small, 4), Some(65..=143));
+        assert_eq!(rows_of(H100.0, H100.1, &Layer { second: false, ..small }, 4).map(|r| *r.end()), Some(255));
+        assert_eq!(rows_of(H100.0, H100.1, &Layer { layout: 1, ..small }, 4).map(|r| *r.end()), Some(255));
         assert_eq!([1, 2].map(|layout| [from(Layer { layout, ..gated }, 8), from(Layer { layout, ..small }, 4)]), [[4, 13]; 2]);
         assert_eq!([0, 1, 2, LOSSLESS].map(|layout| from(Layer { layout, ..plain }, 6)), [4, 4, 33, 33]);
         // (one row never, however much it reads)
