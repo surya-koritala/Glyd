@@ -440,6 +440,53 @@ pub struct Lack {
     pub key: usize,
 }
 
+/// What is known of a sequence's entries in a group: those before `none` and those from `end` on hold no block, and those from `from` up to `to` each hold one. `Pages::mark`, which
+/// every change of an entry goes through, keeps it true.
+#[derive(Clone, Copy, Debug, Default)]
+struct Known {
+    none: usize,
+    end: usize,
+    from: usize,
+    to: usize,
+}
+
+impl Known {
+    /// Whether it is true of the entries `tab`.
+    fn holds(&self, tab: &[u32]) -> bool {
+        tab[..self.none].iter().chain(&tab[self.end..]).all(|&b| b == 0) && tab[self.from..self.to].iter().all(|&b| b != 0)
+    }
+
+    /// Entry `b` holds a block from now on, or none.
+    fn change(&mut self, b: usize, holds: bool) {
+        if holds {
+            (self.none, self.end) = (self.none.min(b), self.end.max(b + 1));
+        } else if b == self.from {
+            // (a window that moves on gives its first entry back)
+            self.from = (b + 1).min(self.to);
+        } else if (self.from..self.to).contains(&b) {
+            self.to = b;
+        }
+    }
+
+    /// The first of the entries from `from` up to `hi` that may hold no block.
+    fn past(&self, from: usize, hi: usize) -> usize {
+        if (self.from..=self.to).contains(&from) {
+            self.to.clamp(from, hi.max(from))
+        } else {
+            from
+        }
+    }
+
+    /// The entries from `from` up to `hi` each hold a block, and those before `lo` none.
+    fn grown(&mut self, lo: usize, from: usize, hi: usize) {
+        self.none = self.none.max(lo);
+        match (self.from..=self.to).contains(&from) {
+            true => self.to = self.to.max(hi),
+            false => (self.from, self.to) = (from, hi),
+        }
+    }
+}
+
 /// The blocks every sequence holds in every group.
 pub struct Pages {
     pools: Vec<Pool>,
@@ -447,6 +494,8 @@ pub struct Pages {
     tabs: Vec<Vec<Vec<u32>>>,
     /// [slot][group]: the entries changed since `take_dirty`, as a range.
     dirty: Vec<Vec<Option<(usize, usize)>>>,
+    /// [slot][group]: what is known of the sequence's entries without a look at them (`Known`), so that growing by a token does not walk its whole text.
+    known: Vec<Vec<Known>>,
     /// [slot][group]: the first entry the sequence ever held. 0 for one that began at its first token; a sequence that shared a start holds a sliding group's blocks from
     /// the window before that start on, and the entries before were never its own: `grow` gives it no block there (an empty block is not the tokens' keys and values, and a
     /// later cut back to before the start's end would read it as if it were).
@@ -483,10 +532,12 @@ impl Pages {
         let tabs = (0..slots).map(|_| pools.iter().map(|p| vec![0u32; ctx.div_ceil(p.covers)]).collect()).collect();
         let dirty = (0..slots).map(|_| vec![None; pools.len()]).collect();
         let floor = vec![vec![0; pools.len()]; slots];
+        let known = vec![vec![Known::default(); pools.len()]; slots];
         Pages {
             pools,
             tabs,
             dirty,
+            known,
             floor,
             ends: vec![Default::default(); slots],
             places: vec![None; slots],
@@ -597,16 +648,18 @@ impl Pages {
         }
         for g in 0..self.pools.len() {
             let (lo, from, hi) = self.span_from(slot, g, n, upto, slack);
-            let need = (from..hi).filter(|&b| self.tabs[slot][g][b] == 0).count();
+            let known = self.known[slot][g];
+            debug_assert!(known.holds(&self.tabs[slot][g]), "{known:?}");
+            let need = (known.past(from, hi)..hi).filter(|&b| self.tabs[slot][g][b] == 0).count();
             // (blocks this call gives back come first: those it alone holds)
-            let back = (0..lo).filter(|&b| self.tabs[slot][g][b] != 0 && self.pools[g].refs[self.tabs[slot][g][b] as usize] == 1).count();
+            let back = (known.none.min(lo)..lo).filter(|&b| self.tabs[slot][g][b] != 0 && self.pools[g].refs[self.tabs[slot][g][b] as usize] == 1).count();
             if need > self.pools[g].available() + back {
                 return false;
             }
         }
         for g in 0..self.pools.len() {
             let (lo, from, hi) = self.span_from(slot, g, n, upto, slack);
-            for b in 0..lo {
+            for b in self.known[slot][g].none.min(lo)..lo {
                 let blk = std::mem::take(&mut self.tabs[slot][g][b]);
                 if blk != 0 {
                     self.pools[g].kept[blk as usize] |= self.goes_on_from(slot, g, b, slack);
@@ -617,7 +670,7 @@ impl Pages {
             #[cfg(feature = "dev")]
             LEFT_OUT
                 .fetch_add((lo.max(self.floor[slot][g])..from).filter(|&b| self.tabs[slot][g][b] == 0).count() as u64, std::sync::atomic::Ordering::Relaxed);
-            for b in from..hi {
+            for b in self.known[slot][g].past(from, hi)..hi {
                 if self.tabs[slot][g][b] == 0 {
                     // (the token the block is taken for: the passes write a prompt's blocks in that order, and the host tier's copies go in it)
                     self.pools[g].at = b * self.pools[g].covers;
@@ -628,6 +681,7 @@ impl Pages {
                 }
             }
             self.pools[g].at = 0;
+            self.known[slot][g].grown(lo, from, hi);
         }
         true
     }
@@ -799,7 +853,7 @@ impl Pages {
     fn reads_held(&self, slot: usize, upto: usize, slack: usize) -> bool {
         (0..self.pools.len()).all(|g| {
             let hi = upto.div_ceil(self.pools[g].covers);
-            (self.reach(g, upto, slack).min(hi)..hi).all(|b| self.tabs[slot][g][b] != 0)
+            (self.known[slot][g].past(self.reach(g, upto, slack).min(hi), hi)..hi).all(|b| self.tabs[slot][g][b] != 0)
         })
     }
 
@@ -844,13 +898,14 @@ impl Pages {
         // (the last first, as `release` gives them: of the named ones the end of what was cut off is the first to go)
         for g in 0..self.pools.len() {
             let hi = upto.div_ceil(self.pools[g].covers);
-            for b in (hi..self.tabs[slot][g].len()).rev() {
+            for b in (hi..self.known[slot][g].end).rev() {
                 let blk = std::mem::take(&mut self.tabs[slot][g][b]);
                 if blk != 0 {
                     self.pools[g].give(blk, false);
                     self.mark(slot, g, b);
                 }
             }
+            self.known[slot][g].end = self.known[slot][g].end.min(hi);
         }
         upto
     }
@@ -1308,6 +1363,7 @@ impl Pages {
     }
 
     fn mark(&mut self, slot: usize, g: usize, b: usize) {
+        self.known[slot][g].change(b, self.tabs[slot][g][b] != 0);
         let d = &mut self.dirty[slot][g];
         *d = Some(d.map_or((b, b + 1), |(lo, hi)| (lo.min(b), hi.max(b + 1))));
     }
@@ -2666,6 +2722,7 @@ mod tests {
                     }
                 }
                 assert_eq!(named, p.pools[g].refs, "a block's count is not its holders");
+                assert!((0..slots).all(|x| p.known[x][g].holds(p.table(x, g))), "what is known of the entries is not so");
                 let q = &p.pools[g];
                 let mut free: Vec<u32> = q.free.iter().chain(q.idle.values()).copied().collect();
                 free.sort_unstable();
@@ -2691,6 +2748,25 @@ mod tests {
             shares * 20000 > 100 * steps && cuts * 20000 > 200 * steps && (cfg!(miri) || (found > 40 && kept * 2 > steps)),
             "{shares} shares, {cuts} cuts, {found} starts found by name, windows kept after {kept} of {steps} steps"
         );
+    }
+
+    /// A long sequence that grows by a few tokens has its last entries looked at and no others: those before them are known to hold their blocks, or in a sliding group to
+    /// hold none any more; also after a cut back, and none of it is taken over by the next sequence of the slot.
+    #[test]
+    fn a_long_text_is_not_walked_to_grow_by_a_token() {
+        let mut p = Pages::new(&[200, 200], &[None, Some(64 + 32)], 1, 2048);
+        assert!((1..=1000).all(|n| p.grow(0, n)));
+        let looked = |p: &Pages, g: usize, upto: usize| {
+            let (lo, hi) = p.span(g, upto);
+            let k = p.known[0][g];
+            (lo - k.none.min(lo), hi - k.past(lo, hi), k.end)
+        };
+        assert_eq!((looked(&p, 0, 1009), looked(&p, 1, 1009)), ((0, 1, 63), (1, 1, 63)));
+        assert_eq!(p.shrink(0, 990, 32), 990);
+        assert_eq!((looked(&p, 0, 1009), looked(&p, 1, 1009)), ((0, 2, 62), (1, 2, 62)));
+        p.release(0);
+        assert_eq!((looked(&p, 0, 1009).1, looked(&p, 1, 1009).1), (64, 7));
+        assert!(p.grow(0, 100) && p.table(0, 0)[..7].iter().all(|&b| b != 0));
     }
 
     /// A sequence that shared a start holds a sliding group's blocks from the window before that start on. As it grows it is given no block for the entries before (they
