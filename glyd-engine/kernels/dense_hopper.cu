@@ -163,12 +163,16 @@ template <class C> __device__ __forceinline__ void set_aside_back(float (&d)[2][
 #endif
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-// Lane 0 of a block waits until *p is `want`, and sees what the blocks that counted there wrote before.
-__device__ __forceinline__ void arrived(const int* p, int want) {
+// Lane 0 of a block waits until *p is `want`, and sees what the blocks that counted there wrote before. A block that waits for ever ends the launch with an error: by a trap or, TRAP false, by a write to address 0. (With a trap in
+// it the assembler holds a kernel of two blocks a processor to fewer registers than its warps take for the sums: it then waits after every product and keeps sums in memory.)
+template <bool TRAP = true> __device__ __forceinline__ void arrived(const int* p, int want) {
     const long long from = clock64();
     for (int v = 0, spin = 1; v < want; spin++) {
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
-        if ((spin & 4095) == 0 && clock64() - from > 1ll << 34) __trap();  // (some ten seconds: a block that shares the tile has not run)
+        if ((spin & 4095) == 0 && clock64() - from > 1ll << 34) {  // (some ten seconds: a block that shares the tile has not run)
+            if constexpr (TRAP) __trap();
+            else asm volatile("st.global.u32 [%0], 0;\n" ::"l"(0ll) : "memory");
+        }
     }
 }
 

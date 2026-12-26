@@ -53,6 +53,19 @@ const LOSSLESS_STEP_SHARED: u32 = 215_296;
 pub const STEP_TILES: [usize; 3] = [32, 64, 128];
 const STEP_TILES_SHARED: [[u32; 3]; 4] = [[61_504, 94_272, 159_808], [67_648, 100_416, 165_952], [73_792, 106_560, 172_096], [61_504, 94_272, 159_808]];
 
+/// The products of the rows past those, from `FROM` to the last of these, by tiles of 128 outputs and two blocks a processor, each with a thread that feeds it (kernels/fed_hopper.cu): the tiles' rows, a block's shared memory as
+/// `SHARED`'s layouts, and a tile's outputs.
+pub const FED_TILES: [usize; 2] = [96, 128];
+const FED_SHARED: [[u32; 2]; 4] = [[98_048, 101_632], [103_168, 105_728], [108_288, 109_824], [98_048, 101_632]];
+const FED_OUTPUTS: usize = 128;
+
+/// The matrices whose products are those tiles': of so many weights at least, and of at most so much work, in weights by a tile's rows. Of nine shapes of 4 to 266 million weights at 65 to 128 rows, some by each layout, those
+/// below the upper border had their products sooner by these tiles than by the library's or the product of many rows, and the two largest had their 128 rows sooner by the latter; near that border both take about as long, and one
+/// shape there, 6,656 outputs of 19,968 inputs, was not timed at 65 to 96 rows (H100 PCIe, 2026-12-26). The lower border leaves the library's product to the matrices of a shared expert, of 10 million weights at most: they may be
+/// multiplied beside the other experts' on a second stream, where no kernel goes whose blocks wait for one another (`aside::stands_aside`).
+const FED_LEAST: usize = 11_000_000;
+const FED_MOST: usize = 14_000_000_000;
+
 /// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few: `Tiles`, the faster ones for every shape timed (eight of 512 to 30,720 rows, four bits with
 /// exact scales and with bf16 ones, 17 to 64 rows; H100 PCIe, 2026-12-26). The others are a development build's, to read them. (A head's rows, and the products that only make guesses where the model's are the library's, have `Anew`'s
 /// tile: `SkinnyKern::head_takes`, `SkinnyKern::guesses_take`. So has a shared expert whose products go beside the experts': `Dyn::keeps_the_tile`.)
@@ -78,10 +91,11 @@ impl Steps {
         Steps::of(crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref())
     }
 
-    /// `tiles`, `own`, `shared`, `anew` or `first`; `wide`: `tiles`, up to the last of `STEP_TILES`; `uneven`: `tiles` with a fault put in by hand (`StepTiles`); any other word, 0 for one, the library's (`null`: `Steps::null`).
+    /// `tiles`, `own`, `shared`, `anew` or `first`; `wide`: `tiles`, up to the last of `STEP_TILES`; `narrow`: `tiles`, without the ones past 64 rows (`FedTiles`), and `fed`: with those for every matrix; `uneven` and
+    /// `fed-uneven`: `tiles` with a fault put in by hand (`StepTiles`, `FedTiles`); any other word, 0 for one, the library's (`null`: `Steps::null`).
     pub fn of(word: Option<&str>) -> Steps {
         match word {
-            None | Some("tiles" | "wide" | "uneven") => Steps::Tiles,
+            None | Some("tiles" | "wide" | "narrow" | "fed" | "uneven" | "fed-uneven") => Steps::Tiles,
             Some("anew") => Steps::Anew,
             Some("own") => Steps::Own,
             Some("shared") => Steps::Shared,
@@ -181,6 +195,70 @@ impl StepTiles {
     }
 }
 
+/// The products of 65 rows and more by the matrices that `fed_take` names (kernels/fed_hopper.cu). A row has the same bits in every tile and beside any number of rows, as by `StepTiles`; they are not the bits it has there.
+struct FedTiles {
+    // [as `SHARED`][`FED_TILES`]
+    kernels: [[ByArgs<ArgsOf<crate::kt::fedtile96l4>>; 2]; 4],
+    /// Every matrix has them, not only the ones they were the faster for (GLYD_ENGINE_STEP_ROWS=fed, a development build's).
+    all: bool,
+    /// As `StepTiles::early`.
+    early: bool,
+    /// A fault put in by hand, which a check of a row's bits must see (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's): the smaller tile begins its sums anew half as often as the other.
+    uneven: bool,
+}
+
+impl FedTiles {
+    /// The kernels, or None where a development build's GLYD_ENGINE_STEP_ROWS leaves these rows to the products before them (`narrow`) or to the largest of `STEP_TILES` (`wide`).
+    fn load(dev: &Dev) -> Result<Option<FedTiles>> {
+        let word = crate::tune!("GLYD_ENGINE_STEP_ROWS");
+        let is = |w: &str| word.as_deref() == Some(w);
+        if is("narrow") || is("wide") {
+            return Ok(None);
+        }
+        let kernels = [
+            kernels!(dev, fedtile96l4, fedtile128l4),
+            kernels!(dev, fedtile96l5, fedtile128l5),
+            kernels!(dev, fedtile96l6, fedtile128l6),
+            kernels!(dev, fedtile96l4h, fedtile128l4h),
+        ];
+        kernels.iter().flatten().zip(FED_SHARED.iter().flatten()).try_for_each(|(k, &shared)| k.allow_smem(shared))?;
+        let early = crate::tune!("GLYD_ENGINE_STEP_EARLY").as_deref() != Some("0");
+        Ok(Some(FedTiles { kernels, all: is("fed") || is("fed-uneven"), early, uneven: is("fed-uneven") }))
+    }
+
+    /// The bytes of the blocks' parts of the tiles that several share: two of each block's.
+    fn room(t: usize, blocks: u32) -> usize {
+        blocks as usize * 2 * FED_TILES[t] * FED_OUTPUTS * 4
+    }
+
+    /// `DenseHopper::run_step` in so many blocks.
+    ///
+    /// # Safety
+    /// As there.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, grid: u32, ws: &Buf, done: &Buf) -> Result<()> {
+        let (rows, cols) = (w.rows as usize, w.cols as usize);
+        let (Words::Tiered { blocks, .. }, Some((l, base)), Some(t)) = (&w.words, layout(w), FED_TILES.iter().position(|&rows| m <= rows)) else {
+            return err("a product of 65 rows and more by a tile: a layout it does not read, or too many rows");
+        };
+        // (the kernel's shares of a matrix, all its stages by the blocks, are reckoned in 32 bits)
+        let shares = rows.div_ceil(FED_OUTPUTS) * (cols / 64) * grid as usize;
+        if rows.div_ceil(FED_OUTPUTS) > COUNTS || shares > u32::MAX as usize || ws.bytes < FedTiles::room(t, grid) || done.bytes < COUNTS * 4 {
+            return err("a product of 65 rows and more by a tile in a workspace too small for it");
+        }
+        let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, FED_TILES[t] as u32))?;
+        let run = if self.uneven && t == 0 { 2 * HEAD_RUN } else { HEAD_RUN };
+        // (early as `run_step`'s: two of its blocks fit a processor and no third)
+        let _early = self.early.then(crate::device::early_in_any_pass);
+        launch!(self.kernels[l][t], [grid, 1, 1], [256, 1, 1], smem FED_SHARED[l][t], early true, s; map, w.data, *blocks, base, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run)
+    }
+
+    /// The most rows of a product by `w` that is by these.
+    fn most(&self, w: &Pack) -> Option<usize> {
+        FED_TILES.into_iter().rev().find(|&m| fed_take(w.rows as usize, w.cols as usize, m, self.all))
+    }
+}
+
 /// The kernels.
 pub struct DenseHopper {
     // [as `SHARED`][`TILES`]
@@ -194,6 +272,8 @@ pub struct DenseHopper {
     steps: Option<[ByArgs<ArgsOf<crate::kt::steprowsl4>>; 4]>,
     /// The same by tiles of as many rows (`Steps::Tiles`).
     tiles: Option<StepTiles>,
+    /// And those of the rows past them, by the matrices that `fed_take` names.
+    fed: Option<FedTiles>,
     // (the lossless layout's step, where the others' are these)
     lossless_step: Option<ByArgs<ArgsOf<crate::kt::steprowsl12>>>,
     /// Whether the lossless layout's products of up to `LOSSLESS_BEFORE` rows are the engine's own (`skinny::few_lossless`).
@@ -278,6 +358,13 @@ pub(crate) fn tiles_take(rows: usize, cols: usize, m: usize, most: usize) -> boo
     (17..=most).contains(&m) && rows >= OUTPUTS && cols >= 512 && 2 * rows.div_ceil(OUTPUTS) <= COUNTS
 }
 
+/// Whether the products of `m` rows by such a matrix are by the tiles of 65 rows and more (`FedTiles`): the ones they were the faster for, or `all`. By a tile's rows and not by `m`, so that a matrix has them up to the end of one.
+pub(crate) fn fed_take(rows: usize, cols: usize, m: usize, all: bool) -> bool {
+    let Some(tile) = FED_TILES.into_iter().find(|&t| m <= t) else { return false };
+    let measured = rows * cols >= FED_LEAST && rows * cols * tile <= FED_MOST;
+    m >= FROM && rows >= FED_OUTPUTS && cols >= 512 && rows.div_ceil(FED_OUTPUTS) <= COUNTS && (all || measured)
+}
+
 /// Whether a step's rows are by those tiles on a GPU, where `steps` are to be so.
 #[cfg(test)]
 pub(crate) fn tiled_steps(cc: (i32, i32), sms: i32, steps: Steps) -> bool {
@@ -288,6 +375,11 @@ pub(crate) fn tiled_steps(cc: (i32, i32), sms: i32, steps: Steps) -> bool {
 /// without a share would be waited for.)
 fn step_blocks(sms: u32, rows: usize, cols: usize) -> u32 {
     sms.min((rows.div_ceil(OUTPUTS) * (cols / 64) / 8).max(1) as u32)
+}
+
+/// The same by `FED_TILES`: two each.
+fn fed_blocks(sms: u32, rows: usize, cols: usize) -> u32 {
+    (2 * sms).min((rows.div_ceil(FED_OUTPUTS) * (cols / 64) / 8).max(1) as u32)
 }
 
 /// The number of the kernels' layout and the exponent its scales count from, of a pack they read.
@@ -360,7 +452,7 @@ impl DenseHopper {
             }
             Some(steps)
         };
-        let tiles = if step_way == Steps::Tiles { Some(StepTiles::load(dev)?) } else { None };
+        let (tiles, fed) = if step_way == Steps::Tiles { (Some(StepTiles::load(dev)?), FedTiles::load(dev)?) } else { (None, None) };
         let few_lossless = crate::skinny::few_lossless();
         let lossless_step = if steps.is_some() && few_lossless {
             let k = dev.by_args::<crate::kt::steprowsl12>()?;
@@ -369,7 +461,7 @@ impl DenseHopper {
         } else {
             None
         };
-        Ok(Some(DenseHopper { kernels, wide, lossless_wide, heads, steps, tiles, lossless_step, few_lossless, step_way, lossless, on, sms, blocks }))
+        Ok(Some(DenseHopper { kernels, wide, lossless_wide, heads, steps, tiles, fed, lossless_step, few_lossless, step_way, lossless, on, sms, blocks }))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -397,8 +489,9 @@ impl DenseHopper {
     /// The rows of the tile a product of `m` rows by `w` is made of (a step's rows are of one tile): a row's bits are the same at every place of one tile, and may be others in the next.
     pub fn tile_rows(&self, w: &Pack, m: usize) -> usize {
         if self.takes_step(w, m) {
-            // (the tiles of a step's rows are as one: a row has the same bits in each)
-            return self.tiles.as_ref().map_or(STEP_ROWS, |t| t.most);
+            // (the tiles of up to 64 rows are as one, and so are those past them: a row has the same bits in each)
+            let fed = self.fed.as_ref().filter(|_| m > STEP_ROWS).and_then(|t| t.most(w));
+            return fed.or(self.tiles.as_ref().map(|t| t.most)).unwrap_or(STEP_ROWS);
         }
         TILES[tile(w.rows as usize, w.cols as usize, m, kinds(w.is_twelve()))].rows
     }
@@ -421,7 +514,8 @@ impl DenseHopper {
     /// Whether a product of `m` rows by `w` is `run_step`.
     pub fn takes_step(&self, w: &Pack, m: usize) -> bool {
         if let Some(tiles) = &self.tiles {
-            return DenseHopper::fits(w) && tiles_take(w.rows as usize, w.cols as usize, m, tiles.most);
+            let (rows, cols) = (w.rows as usize, w.cols as usize);
+            return DenseHopper::fits(w) && (tiles_take(rows, cols, m, tiles.most) || self.fed.as_ref().is_some_and(|t| fed_take(rows, cols, m, t.all)));
         }
         let fits = DenseHopper::fits(w) || self.lossless_step.is_some() && exceptions(w).is_some() && w.rows % 64 == 0 && w.cols % 64 == 0;
         self.steps.is_some() && (17..=STEP_ROWS).contains(&m) && fits && step_shape(w.rows as usize, w.cols as usize)
@@ -435,6 +529,9 @@ impl DenseHopper {
     /// As `run`.
     pub unsafe fn run_step(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
         let (rows, cols) = (w.rows as usize, w.cols as usize);
+        if let Some(fed) = self.fed.as_ref().filter(|_| m > STEP_ROWS) {
+            return fed.run(s, w, x, y, m, fed_blocks(self.sms, rows, cols), ws, done);
+        }
         let grid = step_blocks(self.sms, rows, cols);
         if let Some(tiles) = &self.tiles {
             let (Words::Tiered { blocks, .. }, Some((l, base)), Some(t)) = (&w.words, layout(w), StepTiles::tile(m)) else {
@@ -664,6 +761,51 @@ mod tests {
                 && !tiles_take(30720, 3840, 129, 128)
                 && !tiles_take(192, 8192, 32, 64)
         );
+    }
+
+    /// The tiles that a thread feeds: the kernels' shared memory is what their source says, two blocks fit a processor and a third does not, the engine's workspace has room for their parts, and every block has eight stages.
+    #[test]
+    fn the_fed_tiles_are_their_sources() {
+        for (l, (shared, bits)) in FED_SHARED.iter().zip([4, 5, 6, 4]).enumerate() {
+            for (&rows, &shared) in FED_TILES.iter().zip(shared) {
+                // (stages of the rows, and one more of the weights; a tile in 16 bits, and the barriers)
+                let (x, words, out) = (rows * 128, 2 * (512 * bits + 256), rows * FED_OUTPUTS * 2);
+                let stages = if rows > 96 { 3 } else { 4 };
+                assert_eq!(shared as usize, 1024 + stages * x + (stages + 1) * words + out + 256, "{rows} rows, layout {l}");
+                assert!(2 * shared <= 227 * 1024 && 3 * shared > 227 * 1024);
+                // (`DenseHopper::room` is that of the products of many rows)
+                assert!(FedTiles::room(FED_TILES.iter().position(|&r| r == rows).unwrap(), 2 * 132) <= 132 * 2 * TILES[0].rows * OUTPUTS * 4);
+            }
+        }
+        for (rows, cols) in [(64usize, 64usize), (512, 1024), (3840, 4096), (30720, 3840), (3840, 15360), (248_320, 2560)] {
+            for sms in [114, 132] {
+                let (stages, n) = (rows.div_ceil(FED_OUTPUTS) * (cols / 64), fed_blocks(sms, rows, cols) as usize);
+                assert!(n >= 1 && n <= stages && n <= 2 * sms as usize && (n == 1 || stages / n >= 8), "{rows} x {cols}: {n} blocks for {stages} stages");
+            }
+        }
+    }
+
+    /// The matrices and rows of those tiles: none of 64 rows or of more than 128; a small matrix not at all, a large one up to the end of a tile or not at all either.
+    #[test]
+    fn the_fed_tiles_have_the_matrices_between_their_borders() {
+        let rows_of =
+            |rows, cols, all| (1..=300).filter(|&m| fed_take(rows, cols, m, all)).fold(None, |r: Option<(usize, usize)>, m| Some((r.map_or(m, |r| r.0), m)));
+        for ((rows, cols), most) in [
+            ((2048, 2048), None),
+            ((3712, 2688), None),
+            ((2688, 4096), Some(128)),
+            ((3840, 4096), Some(128)),
+            ((3840, 15360), Some(128)),
+            ((8704, 6656), Some(128)),
+            ((30720, 3840), Some(96)),
+            ((6656, 19968), Some(96)),
+            ((39936, 6656), None),
+        ] {
+            assert_eq!(rows_of(rows, cols, false), most.map(|m| (65, m)), "{rows} x {cols}");
+            assert_eq!(rows_of(rows, cols, true), Some((65, 128)), "{rows} x {cols}");
+        }
+        // (too few columns for a block's stages, and too few outputs for a tile)
+        assert_eq!((rows_of(65536, 448, true), rows_of(64, 65536, true)), (None, None));
     }
 
     /// The class measured is a whole Hopper GPU; its slices and every other class keep the products they had.

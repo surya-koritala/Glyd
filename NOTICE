@@ -48,6 +48,11 @@ include/humming/kernel/humming.cuh, include/humming/mma/wgmma.cuh and src/hummin
 the threads that multiply fetch as well. Changed to our packs' own layouts, to a launch that begins before the one before it has ended, and to a sum that is the same whatever the tile's rows are. The head of the file says what
 was taken and what was changed.
 
+The products of a step's rows by tiles of 128 outputs on Hopper GPUs, glyd-engine/kernels/fed_hopper.cu, are written after humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
+include/humming/kernel/humming_ws.cuh, src/humming/tune/sm90_policies.py and src/humming/config/mma.py; Copyright Humming contributors; Apache License 2.0): the tile, two blocks a processor of one warpgroup that multiplies and
+one that feeds it, and the registers shared out between the two. Changed to our packs' own layouts, to a ring in shared memory for the rows and one for the weights, to a launch that begins before the one before it has
+ended, to a tile's shares added in one order, and to sums begun anew every 512 inputs. The head of the file says what was taken and what was changed.
+
 The products of 1 to 16 rows by the smaller matrices on Hopper GPUs, glyd-engine/kernels/whole_rows.cu, are written after vLLM's CuteSkinnyGemm (vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py of
 https://github.com/vllm-project/vllm; Apache License 2.0; Copyright contributors to the vLLM project), changed to our packs' own layouts beside a copy of the weights in bf16, to the tensor cores' products and to sums begun
 anew every 512 inputs. The head of the file says what was taken and what was changed.

@@ -15,7 +15,7 @@ pub(super) enum Way {
     Whole,
     /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`); on Hopper, of any so many: those that only make guesses, by a draft model's own matrices, and the model's where it is asked for (`dense_hopper::Steps`).
     Tile,
-    /// Hopper's of 17 to 64 rows, or to 128 (`DenseHopper::run_step`), where it is asked for.
+    /// Hopper's of 17 to 64 rows, and of some matrices to 96 or 128 (`DenseHopper::run_step`).
     Step,
     /// The few-row products (`SkinnyKern::gemv`).
     Few,
@@ -174,7 +174,7 @@ mod tests {
         let past = (pass.step || steps != Steps::Library) && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m);
         let step = blocks
             && (past && steps == Steps::Own && dense_hopper::step_shape(rows, cols)
-                || steps == Steps::Tiles && dense_hopper::tiles_take(rows, cols, m, dense_hopper::STEP_ROWS));
+                || steps == Steps::Tiles && (dense_hopper::tiles_take(rows, cols, m, dense_hopper::STEP_ROWS) || dense_hopper::fed_take(rows, cols, m, false)));
         let slices = past && shaped && blocks && rows >= skinny::LARGE && steps == Steps::First;
         way(m, if pass.step || slices { m } else { 0 }, |ask| {
             Ok(match ask {
@@ -231,8 +231,18 @@ mod tests {
                 [(Steps::Library, Library), (Steps::Own, Step), (Steps::Tiles, Step), (Steps::Shared, Tile), (Steps::Anew, Tile), (Steps::First, Sixteens)]
             {
                 for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
-                    assert_eq!(row(*layout, (30720, 3840), pass), [First, First, by, by, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
-                    assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
+                    // (the tiles of 65 rows and more take the larger one to 96 rows and the other to 128)
+                    let past = |else_by| if steps == Steps::Tiles { Step } else { else_by };
+                    assert_eq!(
+                        row(*layout, (30720, 3840), pass),
+                        [First, First, by, by, past(Many), Many, Many, Many, Many, Many, Many, Many, Many],
+                        "{pass:?}"
+                    );
+                    assert_eq!(
+                        row(*layout, (3840, 4096), pass),
+                        [First, First, by, by, past(Library), past(Many), Many, Many, Many, Many, Many, Many, Many],
+                        "{pass:?}"
+                    );
                 }
             }
             // (1 to 16 rows by a small matrix have a block for a few outputs, whatever 17 to 64 are to have)
