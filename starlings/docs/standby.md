@@ -49,8 +49,11 @@ after 10 seconds without the coordinator it gives its word to one of them. A sta
 more than half of the cluster's machines goes on as the coordinator. So:
 
 - a standby that cannot reach most machines never goes on, whatever it sees itself;
-- a machine's word is with one standby at a time. Another gets it only once the first can no longer
-  count it, and one that has it and does not go on in 30 seconds is passed over for the next;
+- a machine goes to the standby that has the most words, and to the first of those that have as many.
+  Machines that chose differently, because one of them had not reached a standby yet, meet there;
+- a machine's word is with one standby at a time. Another gets it only once the first has said that it
+  no longer counts it, or can no longer do so. One that does not go on in 30 to 45 seconds, another time
+  on each machine, is passed over for the next;
 - a coordinator that has a standby places work only while most machines ask it. One that lost them
   says `HOLDING` and answers new requests 503 until they are back;
 - two parts of a split network cannot each hold more than half of the machines, so at most one of them

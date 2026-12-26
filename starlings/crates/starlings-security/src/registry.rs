@@ -37,6 +37,11 @@ pub fn heartbeat_delay() -> Duration {
     HEARTBEAT_INTERVAL + Duration::from_millis(u64::from(Uuid::new_v4().as_bytes()[0]) * 1000 / 255)
 }
 
+/// Another number on each machine, and each time (`Choice::new`).
+fn lot() -> u8 {
+    Uuid::new_v4().as_bytes()[0]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
@@ -1492,7 +1497,7 @@ impl RegistryClient {
             release: None,
             silence: Duration::ZERO,
             asked: Instant::now(),
-            choice: Choice::default(),
+            choice: Choice::new(lot()),
             stream: None,
             invitation,
             saved,
@@ -1563,7 +1568,7 @@ impl RegistryClient {
         self.routes = routes;
         self.source = source;
         self.next_route = 0;
-        self.choice = Choice::default();
+        self.choice = Choice::new(lot());
         Ok(())
     }
     /// Tells the coordinator with each heartbeat where this machine is for the others.
@@ -1638,9 +1643,9 @@ impl RegistryClient {
             at: self.at,
             release: self.release.clone(),
         };
-        // (until it answers as one, nobody does there)
         let route = self.next_route;
-        self.choice.offered(route, None, started.monotonic);
+        let given = vote.is_some_and(|v| v.given);
+        self.choice.asks(route);
         self.sent_sample = request
             .sample
             .as_ref()
@@ -1686,7 +1691,7 @@ impl RegistryClient {
             if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
                 return Err(Error::Replay);
             }
-            self.choice.offered(route, Some(offer), started.monotonic);
+            self.choice.offered(route, offer, given);
             return Err(Error::Denied);
         }
         let mut copy = None;
@@ -1706,7 +1711,7 @@ impl RegistryClient {
         }
         self.accept(reply, started)?;
         self.silence = Duration::ZERO;
-        self.choice.heard(started.monotonic);
+        self.choice.heard();
         if let Some((sha256, bytes)) = copy {
             (self.holds, self.copy) = (Some(sha256), Some(bytes));
         }
@@ -1719,10 +1724,8 @@ impl RegistryClient {
             return Ok(None);
         }
         let promised = self.saved.promised.map(|p| p.number);
-        let given = self
-            .choice
-            .word(self.next_route, self.routes.len(), self.silence, now)
-            .filter(|offered| Some(offered.number) >= promised);
+        let route = (self.next_route, self.routes.len());
+        let given = self.choice.word(route, self.silence, promised, now);
         if given.is_some() && given != self.saved.promised {
             let mut saved = self.saved.clone();
             saved.promised = given;

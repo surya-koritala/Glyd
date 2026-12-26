@@ -8,8 +8,9 @@
 //!   gives its word to, which has to name a higher one. Two standbys that each had most of the
 //!   machines had one machine in common, so the later one always stands above the earlier, and
 //!   the machines take work from the highest they have heard only.
-//! - A machine's word is with one standby at a time: another gets it once the first can no longer
-//!   count it. So at one moment at most one of them has most of the words.
+//! - A machine's word is with one standby at a time: another gets it once the first said that it
+//!   no longer counts it, or can no longer do so. So at one moment at most one of them has most of
+//!   the words.
 //!
 //! No machine makes a number up. Each that a standby offers or a coordinator runs at has a proof
 //! under a key that only those have who hold the coordinator's keys. The machines keep it and show
@@ -37,7 +38,7 @@ use std::{
 /// How long a machine must not have heard the coordinator for its word to count: longer than the
 /// coordinator can count on that machine (`REGISTRY_TTL`), with an exchange's time beside it.
 pub const SILENT: Duration = Duration::from_secs(10);
-/// How long a standby that has a machine's word may take to go on before that machine turns to the
+/// How long a standby may take to go on that a machine is for, before that machine turns to the
 /// next: it may be one that most of the others do not reach.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The most that a heartbeat is on its way.
@@ -138,8 +139,10 @@ pub(crate) struct Vote {
 pub(crate) struct Offer {
     /// The epoch it would go on at.
     pub next: Offered,
-    /// Whether its copy is as new as the machine asked for.
+    /// Whether its copy is as new as the machine asked for, and it takes that machine's word now.
     pub fit: bool,
+    /// How many machines gave it their word, for whatever number.
+    pub words: u32,
 }
 
 /// A standby's side: the machines' words for it.
@@ -222,34 +225,44 @@ impl Waiting {
         {
             return Err(Error::Denied);
         }
+        let mut fit = own.1 >= word.newest;
         if raises(epoch.max(promised)) {
             let last = self.raised.get(&node);
             if last.is_some_and(|at| now.saturating_duration_since(*at) < RAISES) {
-                return Err(Error::Capacity);
+                // (it is told so: a connection that ends without a word looks like another fault)
+                fit = false;
+            } else {
+                self.raised.insert(node, now);
+                self.number(epoch)?;
+                self.number(promised)?;
             }
-            self.raised.insert(node, now);
         }
-        self.number(epoch)?;
-        let next = self.number(promised)?;
-        let fit = own.1 >= word.newest;
-        if silent >= SILENT && fit && word.given && promised == next {
-            self.words.insert(node, (now, next));
+        // (a word for a number that was raised meanwhile no longer counts, and shows the others
+        // where its machine is)
+        if silent >= SILENT && fit && word.given {
+            self.words.insert(node, (now, promised));
         } else {
             self.words.remove(&node);
         }
+        let next = self.next;
         Ok(Offer {
             next: Offered {
                 number: Decimal(next),
                 proof: self.key.proof(As::Offer, next),
             },
             fit,
+            words: self.fresh(now).count() as u32,
         })
+    }
+    /// The numbers that machines gave this one their word for, and that count for a while yet.
+    fn fresh(&self, now: Instant) -> impl Iterator<Item = u64> + '_ {
+        let fresh = move |at: Instant| now.saturating_duration_since(at) < self.counts;
+        let words = self.words.values();
+        words.filter(move |(at, _)| fresh(*at)).map(|(_, n)| *n)
     }
     /// The number it goes on at now, where most of `machines` gave it their word for it.
     pub(crate) fn goes_on(&self, machines: usize, now: Instant) -> Option<u64> {
-        let fresh = |at: Instant| now.saturating_duration_since(at) < self.counts;
-        let words = self.words.values();
-        let some = words.filter(|(at, n)| fresh(*at) && *n == self.next);
+        let some = self.fresh(now).filter(|n| *n == self.next);
         most(some.count(), machines).then_some(self.next)
     }
 }
@@ -259,94 +272,145 @@ pub(crate) fn most(some: usize, all: usize) -> bool {
 }
 
 /// A machine's side: what the standbys offered, and which has its word.
+///
+/// All go where the most words are, and to the first of those where several have as many: machines
+/// that chose apart, since one of them did not know of a standby yet, meet there. A standby that
+/// answered it no longer counts this machine's word gives it back at once; one that does not
+/// answer keeps it for as long as it could count it.
 #[derive(Debug, Default)]
 pub(crate) struct Choice {
-    /// By the place of its address among those asked, and when it was.
-    offers: BTreeMap<usize, (Instant, Offer)>,
-    given: Option<Given>,
-    /// Those that had the word for `PATIENCE` and did not go on.
+    /// By the place of its address among those asked.
+    offers: BTreeMap<usize, Offer>,
+    /// The standby this machine is for, and since when.
+    to: Option<(usize, Instant)>,
+    /// The word that a standby may count, whomever this machine is for by now.
+    out: Option<Out>,
+    /// Those that this machine was for as long as `PATIENCE` and that did not go on.
     passed: BTreeSet<usize>,
+    /// What this machine's patience is longer than `PATIENCE`: those that wait at two standbys for
+    /// nothing do not all turn to another at once, and miss one another again.
+    longer: Duration,
 }
 #[derive(Clone, Copy, Debug)]
-struct Given {
+struct Out {
     to: usize,
-    since: Instant,
-    /// When it was last said, and whether it was at all.
+    number: Decimal,
+    /// When it was last said, and whether the standby has answered since.
     last: Instant,
-    said: bool,
+    answered: bool,
+    /// One of the times it was said was never answered, and may reach the standby yet: only time
+    /// ends such a word.
+    lost: bool,
 }
 impl Choice {
-    /// The coordinator was heard at `now`. A standby that was given this machine's word may count
-    /// it for a while yet, so no other gets it before that is over.
-    pub(crate) fn heard(&mut self, now: Instant) {
-        let given = self.given.filter(|g| g.said);
+    /// `lot`: any number, another one on each machine.
+    pub(crate) fn new(lot: u8) -> Self {
+        Self {
+            longer: PATIENCE / 2 * u32::from(lot) / 255,
+            ..Self::default()
+        }
+    }
+    /// The coordinator was heard. Whom this machine was for says nothing about the next time: it
+    /// may have been the only one that was up. A standby that was given its word may count it for
+    /// a while yet.
+    pub(crate) fn heard(&mut self) {
         *self = Self {
-            given: given.map(|g| Given { since: now, ..g }),
+            out: self.out,
+            longer: self.longer,
             ..Self::default()
         };
     }
-    /// What the standby at `route` offered at `now`; None: nobody answered there as one.
-    pub(crate) fn offered(&mut self, route: usize, offer: Option<Offer>, now: Instant) {
-        match offer {
-            Some(offer) => self.offers.insert(route, (now, offer)),
-            None => self.offers.remove(&route),
-        };
+    /// The standby at `route` is asked now: until it answers as one, nobody does there.
+    pub(crate) fn asks(&mut self, route: usize) {
+        self.offers.remove(&route);
+    }
+    /// What it answered. `given`: whether it was given this machine's word with the question.
+    pub(crate) fn offered(&mut self, route: usize, offer: Offer, given: bool) {
+        self.offers.insert(route, offer);
+        if let Some(out) = self.out.as_mut().filter(|out| out.to == route) {
+            if given && offer.fit {
+                out.answered = true;
+            } else if (given || out.answered) && !out.lost {
+                // (it counts none of a machine that says it gives none, and none it cannot use)
+                self.out = None;
+            }
+        }
     }
     fn offer(&self, route: usize) -> Option<Offer> {
-        let (_, offer) = self.offers.get(&route)?;
-        Some(*offer).filter(|offer| offer.fit)
+        self.offers.get(&route).copied().filter(|offer| offer.fit)
+    }
+    /// Where the most words are, of those that it did not pass over.
+    fn where_most_are(&self) -> Option<usize> {
+        let left = self.offers.keys().filter(|r| !self.passed.contains(r));
+        let words = left.filter_map(|r| Some((self.offer(*r)?.words, std::cmp::Reverse(*r))));
+        words.max().map(|(_, r)| r.0)
+    }
+    /// Whom this machine is for at `now`.
+    fn choose(&mut self, now: Instant) -> Option<usize> {
+        let patience = PATIENCE + self.longer;
+        if let Some((to, since)) = self.to
+            && now.saturating_duration_since(since) >= patience
+        {
+            self.passed.insert(to);
+        }
+        let (mut stays, mut to) = (self.to, self.where_most_are());
+        if to.is_none() {
+            // (each had its time: they are asked again, as at the start)
+            self.passed.clear();
+            (stays, to) = (None, self.where_most_are());
+        }
+        self.to = to.map(|to| stays.filter(|s| s.0 == to).unwrap_or((to, now)));
+        to
     }
     /// The number to give this machine's word to with the next heartbeat to `route`, one of
-    /// `routes`, where that is due. It is said only once it is kept on disk, and only where it is
-    /// the highest given.
+    /// `routes`, where that is due; `least`: the highest it ever gave it to. It is said only once
+    /// it is kept on disk.
     pub(crate) fn word(
         &mut self,
-        route: usize,
-        routes: usize,
+        (route, routes): (usize, usize),
         silent: Duration,
+        least: Option<Decimal>,
         now: Instant,
     ) -> Option<Offered> {
         if silent < SILENT {
             return None;
         }
+        let to = self.choose(now);
         // (a word counts from when it arrives, an exchange's time after it was said at most)
         let counts = counts(routes) + EXCHANGE;
-        let since = |at: Instant| now.saturating_duration_since(at);
-        if let Some(given) = self.given {
-            if since(given.since) >= PATIENCE {
-                self.passed.insert(given.to);
-            }
-            let says = !self.passed.contains(&given.to) && self.offer(given.to).is_some();
-            if !says && (!given.said || since(given.last) >= counts) {
-                self.given = None;
-            }
+        let over = |out: &Out| now.saturating_duration_since(out.last) >= counts;
+        if self.out.as_ref().is_some_and(over) {
+            self.out = None;
         }
-        if self.given.is_none() {
-            let fit: Vec<usize> = (0..routes).filter(|r| self.offer(*r).is_some()).collect();
-            if fit.iter().all(|r| self.passed.contains(r)) {
-                self.passed.clear();
-            }
-            let to = fit.into_iter().find(|r| !self.passed.contains(r))?;
-            self.given = Some(Given {
-                to,
-                since: now,
-                last: now,
-                said: false,
-            });
-        }
-        let to = self.given?.to;
-        if to != route || self.passed.contains(&to) {
+        let to = to.filter(|to| *to == route)?;
+        if self.out.is_some_and(|out| out.to != to) {
             return None;
         }
-        let offer = self.offer(to)?;
-        let given = self.given.as_mut()?;
-        (given.last, given.said) = (now, true);
-        Some(offer.next)
+        // (one below what it gave its word to is raised by hearing of that: the next is said)
+        let offered = self.offer(to)?.next;
+        if Some(offered.number) < least {
+            return None;
+        }
+        self.out = Some(Out {
+            to,
+            number: offered.number,
+            last: now,
+            answered: false,
+            lost: self.out.is_some_and(|out| out.lost || !out.answered),
+        });
+        Some(offered)
     }
-    /// The address to ask next in place of the one whose turn it is: where this machine's word is
-    /// for a standby that has not been told.
+    /// The address to ask next in place of the one whose turn it is: where a standby has this
+    /// machine's word that it is to give back, or is to be told that it has it, or for another
+    /// number.
     pub(crate) fn wants(&self) -> Option<usize> {
-        self.given.filter(|g| !g.said).map(|g| g.to)
+        let (to, _) = self.to?;
+        let offer = self.offer(to)?;
+        match self.out {
+            None => Some(to),
+            Some(out) if out.to != to => Some(out.to).filter(|_| out.answered && !out.lost),
+            Some(out) => Some(to).filter(|_| out.number != offer.next.number),
+        }
     }
 }
 
@@ -547,48 +611,202 @@ mod tests {
         assert_eq!(w.goes_on(1, at(14)), None);
     }
 
+    fn offer(number: u64, fit: bool, words: u32) -> Offer {
+        Offer {
+            next: offered(number),
+            fit,
+            words,
+        }
+    }
     /// One standby at a time has a machine's word: the first of those that answer, until it had
-    /// its time; the next only once the first can no longer count it.
+    /// its time; the next only once the first gave it back, or can no longer count it.
     #[test]
     fn a_machine_gives_its_word_to_one_standby_at_a_time() {
         let from = Instant::now();
         let at = |s: u64| from + Duration::from_secs(s);
-        let offer = |next, fit| {
-            Some(Offer {
-                next: offered(next),
-                fit,
-            })
-        };
         let long = Duration::from_secs(60);
-        let mut c = Choice::default();
-        c.offered(1, offer(11, true), at(0));
-        c.offered(2, offer(12, true), at(0));
-        assert_eq!(c.word(1, 3, SILENT / 2, at(0)), None, "it was just heard");
-        assert_eq!(c.word(2, 3, long, at(0)), None);
+        let over = (counts(3) + EXCHANGE).as_secs();
+        let start = || {
+            let mut c = Choice::new(0);
+            c.offered(1, offer(11, true, 0), false);
+            c.offered(2, offer(12, true, 0), false);
+            c
+        };
+        let mut c = start();
+        assert_eq!(c.word((1, 3), SILENT / 2, None, at(0)), None, "just heard");
+        assert_eq!(c.word((2, 3), long, None, at(0)), None);
         assert_eq!(c.wants(), Some(1), "the first of them is asked next");
-        assert_eq!(c.word(1, 3, long, at(1)), Some(offered(11)));
+        assert_eq!(c.word((1, 3), long, None, at(1)), Some(offered(11)));
+        c.offered(1, offer(11, true, 1), true);
         assert_eq!(c.wants(), None);
         for s in [5, 10, 15, 20, 25] {
-            assert_eq!(c.word(2, 3, long, at(s)), None);
-            assert_eq!(c.word(1, 3, long, at(s + 1)), Some(offered(11)));
+            assert_eq!(c.word((2, 3), long, None, at(s)), None);
+            assert_eq!(c.word((1, 3), long, None, at(s + 1)), Some(offered(11)));
+            c.offered(1, offer(11, true, 1), true);
         }
-        // it did not go on in 30 s: it is told no more, and the next waits until its word is over
-        assert_eq!(c.word(1, 3, long, at(30)), None);
-        let over = 26 + (counts(3) + EXCHANGE).as_secs();
-        assert_eq!(c.word(2, 3, long, at(over - 1)), None);
-        assert_eq!(c.word(2, 3, long, at(over)), Some(offered(12)));
-        // one whose copy is too old, or that is gone, gets none; the coordinator heard, nobody
-        c.offered(2, offer(12, false), at(over + 1));
-        assert_eq!(c.word(2, 3, long, at(over + 1)), None);
-        c.offered(2, None, at(over + 2));
-        assert_eq!(c.word(2, 3, long, at(over + 2)), None);
-        // the coordinator is heard and lost again: the word is still out for as long as it counts
-        let again = over + 3;
-        c.heard(at(again));
-        c.offered(1, offer(21, true), at(again));
-        let over = over + (counts(3) + EXCHANGE).as_secs();
-        assert_eq!(c.word(1, 3, long, at(over - 1)), None);
-        assert_eq!(c.word(1, 3, long, at(over)), Some(offered(21)));
+        // it did not go on in 30 s: it is asked for the word back, and the next has it at once
+        assert_eq!(c.word((2, 3), long, None, at(30)), None);
+        assert_eq!(c.wants(), Some(1));
+        assert_eq!(c.word((1, 3), long, None, at(30)), None);
+        c.offered(1, offer(11, true, 0), false);
+        assert_eq!(c.wants(), Some(2));
+        assert_eq!(c.word((2, 3), long, None, at(31)), Some(offered(12)));
+        // where one of the times it was said was never answered, only time ends it, also if the
+        // standby answers again
+        c.asks(2);
+        assert_eq!(c.word((1, 3), long, None, at(32)), None);
+        assert_eq!(c.wants(), None);
+        c.offered(2, offer(12, false, 0), false);
+        assert_eq!(c.word((1, 3), long, None, at(31 + over - 1)), None);
+        assert_eq!(c.word((1, 3), long, None, at(31 + over)), Some(offered(11)));
+        // one whose copy is too old gets none, and gave back what it cannot use
+        let mut c = start();
+        assert_eq!(c.word((1, 3), long, None, at(0)), Some(offered(11)));
+        c.offered(1, offer(11, false, 0), true);
+        assert_eq!(c.word((2, 3), long, None, at(0)), Some(offered(12)));
+        // a number below one it gave its word to is not said: it is raised first
+        assert_eq!(start().word((1, 3), long, Some(Decimal(12)), at(0)), None);
+    }
+
+    /// The coordinator was heard again: whom a machine was for before is no reason to be for it
+    /// the next time, and the word that is still out holds back the next as before.
+    #[test]
+    fn whom_a_machine_was_for_is_forgotten_with_the_coordinator_heard() {
+        let from = Instant::now();
+        let at = |s: u64| from + Duration::from_secs(s);
+        let long = Duration::from_secs(60);
+        let over = (counts(5) + EXCHANGE).as_secs();
+        for answered in [true, false] {
+            let mut c = Choice::new(0);
+            // (the only one that is up while the cluster starts)
+            c.offered(4, offer(14, true, 0), false);
+            assert_eq!(c.word((4, 5), long, None, at(0)), Some(offered(14)));
+            if answered {
+                c.offered(4, offer(14, true, 1), true);
+            }
+            c.heard();
+            for route in 1..5 {
+                c.offered(route, offer(20 + route as u64, true, 0), false);
+            }
+            // (the one that answered since gave the word back; else time does)
+            let early = c.word((1, 5), long, None, at(over - 1));
+            assert_eq!(early, answered.then(|| offered(21)));
+            if !answered {
+                assert_eq!(c.word((1, 5), long, None, at(over)), Some(offered(21)));
+            }
+        }
+    }
+
+    /// Machines that chose apart meet where the most words are, and at the first of those where
+    /// several have as many.
+    #[test]
+    fn a_machine_goes_where_the_most_words_are() {
+        let from = Instant::now();
+        let long = Duration::from_secs(60);
+        for (words, to) in [
+            ([1, 1, 0], 1),
+            ([1, 2, 0], 2),
+            ([0, 1, 3], 3),
+            ([0, 0, 0], 1),
+        ] {
+            let mut c = Choice::new(0);
+            for (route, words) in (1..).zip(words) {
+                c.offered(route, offer(10 + route as u64, true, words), false);
+            }
+            c.word((0, 4), long, None, from);
+            assert_eq!(c.wants(), Some(to), "{words:?}");
+        }
+    }
+
+    /// The time from the loss of the coordinator to another's going on, in steps of a tenth of a
+    /// second: five machines that each hold a copy, asked as the daemon asks them, whatever each
+    /// was for before, whichever standbys were up first, and with a machine lost beside the first.
+    #[test]
+    fn the_words_meet_within_seconds_of_the_silence() {
+        struct Machine {
+            choice: Choice,
+            promised: Option<Offered>,
+            heard_at: u64,
+            route: usize,
+            next: u64,
+        }
+        const HOLDERS: usize = 5;
+        let mut longest = 0;
+        for seed in 1..=400u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let from = Instant::now();
+            let mut waiting: Vec<Waiting> = (0..HOLDERS)
+                .map(|s| Waiting::new(s, HOLDERS, key()).unwrap())
+                .collect();
+            let mut machines: Vec<Machine> = (0..HOLDERS)
+                .map(|_| Machine {
+                    choice: Choice::new(dice.below(256) as u8),
+                    promised: None,
+                    heard_at: 0,
+                    route: dice.below(HOLDERS),
+                    next: dice.below(20) as u64,
+                })
+                .collect();
+            // The first is away at the start for 13 s, where only one standby is up yet, which one
+            // machine or two reach; then it is heard for a while, and lost for good.
+            let (early, starts, lost) = (1 + dice.below(4), 130, 130 + dice.below(400) as u64);
+            let mut also = 1 + dice.below(4);
+            if dice.below(2) == 0 {
+                also = 0;
+            }
+            let mut went_on = None;
+            'time: for t in 0..lost + 1200 {
+                let now = from + Duration::from_millis(t * 100);
+                for k in 1..HOLDERS {
+                    let m = &mut machines[k];
+                    if t < m.next || (t >= lost && k == also) {
+                        continue;
+                    }
+                    let r = m.route;
+                    let quick = 3 + dice.below(3) as u64;
+                    let up = match r {
+                        0 => (starts..lost).contains(&t),
+                        _ if t < starts => r == early && k <= 2,
+                        _ => t < lost || r != also,
+                    };
+                    let silent = Duration::from_millis((t - m.heard_at) * 100);
+                    let promised = m.promised.map(|p| p.number);
+                    let given = m.choice.word((r, HOLDERS), silent, promised, now);
+                    m.promised = given.or(m.promised);
+                    m.choice.asks(r);
+                    if r == 0 && up {
+                        m.choice.heard();
+                        (m.heard_at, m.next) = (t, t + 20 + dice.below(10) as u64);
+                        continue;
+                    }
+                    // (a machine that is gone takes an exchange's time, a program that is not up
+                    // answers at once that it is not)
+                    let gone = t >= lost && (r == 0 || r == also);
+                    m.next = t + quick + if gone { 30 } else { 0 };
+                    if up {
+                        let word = Vote {
+                            promised: m.promised,
+                            given: given.is_some(),
+                            newest: Edition::default(),
+                        };
+                        let said = ((5, None), silent, word);
+                        let own = (5, Edition::default());
+                        let offer = waiting[r].heard(node(k), said, own, now).unwrap();
+                        m.choice.offered(r, offer, given.is_some());
+                        if waiting[r].goes_on(HOLDERS, now).is_some() {
+                            assert!(t >= lost, "seed {seed}: the first is heard");
+                            went_on = Some(t - lost);
+                            break 'time;
+                        }
+                    }
+                    m.route = m.choice.wants().unwrap_or((r + 1) % HOLDERS);
+                }
+            }
+            let took = went_on.unwrap_or(u64::MAX);
+            assert!(took <= 250, "seed {seed}: nobody goes on for {took} tenths");
+            longest = longest.max(took);
+        }
+        eprintln!("the longest: {longest} tenths of a second");
     }
 
     /// Machines, standbys and links that come and go, in random orders. No number is ever gone on
@@ -635,7 +853,7 @@ mod tests {
             let from = Instant::now();
             let mut m: Vec<Machine> = (0..machines)
                 .map(|k| Machine {
-                    choice: Choice::default(),
+                    choice: Choice::new(dice.below(256) as u8),
                     promised: None,
                     heard: 1,
                     newest: Edition::default(),
@@ -697,17 +915,23 @@ mod tests {
                         continue;
                     }
                     let r = m[k].route;
-                    m[k].next = t + 2;
+                    let silent = Duration::from_secs(m[k].silent);
+                    let promised = m[k].promised.map(|p| p.number);
+                    let given = m[k].choice.word((r, holders), silent, promised, now);
+                    m[k].promised = given.or(m[k].promised);
+                    m[k].choice.asks(r);
+                    (m[k].next, m[k].route) = (t + 2, (r + 1) % holders);
                     if cut[k][r] {
-                        (m[k].next, m[k].route) = (t + 5, (r + 1) % holders);
-                        m[k].choice.offered(r, None, now);
-                        continue;
+                        m[k].next = t + 5;
+                        // (what it says may arrive all the same, and only the answer not)
+                        if h[r].waiting.is_none() || dice.below(3) > 0 {
+                            continue;
+                        }
                     }
                     if let Some(acts) = h[r].acts {
                         // (it answers those that did not hear a later one, while most ask it)
                         h[r].asked.insert(k, t);
                         let asks = h[r].asked.values().filter(|a| t - **a < 20).count();
-                        m[k].choice.offered(r, None, now);
                         if m[k].heard > acts || (!most(asks, machines) && t > 20) {
                             match h[r].alone {
                                 _ if m[k].heard <= acts => (),
@@ -717,11 +941,10 @@ mod tests {
                                 }
                                 None => h[r].acts = None,
                             }
-                            m[k].route = (r + 1) % holders;
                             continue;
                         }
-                        (m[k].heard, m[k].silent) = (acts, 0);
-                        m[k].choice.heard(now);
+                        (m[k].heard, m[k].silent, m[k].route) = (acts, 0, r);
+                        m[k].choice.heard();
                         // (the machine of one that coordinated hears that another is above it)
                         let below = |own: u64| own < acts;
                         if k < holders && k != r && h[k].acts.map_or(h[k].waiting.is_none(), below)
@@ -737,16 +960,9 @@ mod tests {
                         continue;
                     }
                     if h[r].waiting.is_none() {
-                        m[k].choice.offered(r, None, now);
-                        m[k].route = (r + 1) % holders;
                         continue;
                     }
-                    let silent = Duration::from_secs(m[k].silent);
-                    let number = m[k].choice.word(r, holders, silent, now);
-                    let promised = m[k].promised.map(|p| p.number);
-                    let given = number.filter(|n| Some(n.number) >= promised);
                     if let Some(given) = given {
-                        m[k].promised = Some(given);
                         m[k].gave = (given.number.0, m[k].heard, m[k].newest);
                     }
                     let given = given.is_some();
@@ -760,12 +976,21 @@ mod tests {
                     let said = ((m[k].heard, Some(proof)), silent, word);
                     let held = h[r].edition;
                     let waiting = h[r].waiting.as_mut().unwrap();
-                    let offer = waiting.heard(node(k), said, own, now);
-                    let waits = offer.is_err_and(|e| e == Error::Capacity);
-                    assert!(waits || offer.is_ok(), "seed {seed}: {offer:?}");
-                    m[k].choice.offered(r, offer.ok(), now);
-                    m[k].route = m[k].choice.wants().unwrap_or((r + 1) % holders);
-                    if let Some(number) = waiting.goes_on(machines, now) {
+                    let offer = waiting.heard(node(k), said, own, now).unwrap();
+                    if !cut[k][r] {
+                        m[k].choice.offered(r, offer, given);
+                        m[k].route = m[k].choice.wants().unwrap_or(m[k].route);
+                    }
+                    let goes_on = waiting.goes_on(machines, now);
+                    let counts = |w: &Waiting| {
+                        let at = w.words.get(&node(k)).map(|w| w.0);
+                        at.is_some_and(|at| now.saturating_duration_since(at) < w.counts)
+                    };
+                    let count = h.iter().filter_map(|h| h.waiting.as_ref());
+                    let count = count.filter(|w| counts(w)).count();
+                    assert!(count < 2, "seed {seed}: {count} standbys count its word");
+                    let waiting = h[r].waiting.as_ref().unwrap();
+                    if let Some(number) = goes_on {
                         assert!(used.insert(number), "seed {seed}: {number} twice");
                         for (k, m) in m.iter().enumerate() {
                             let word = waiting.words.get(&node(k));
