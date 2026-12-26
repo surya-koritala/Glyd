@@ -200,10 +200,11 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize),
         return Some((64 * run(128, 128, blocks)).min(if anew == 0 { usize::MAX } else { 64 * anew as usize }));
     }
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
-        let cluster = if by == 176 { 2 } else { 1 };
-        // (a head's, `manyrows128wl6`: begun anew more often)
-        let head = kernel["manyrows".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('w');
-        return Some((64 * run(256 * cluster, by, blocks / cluster)).min(if head { 64 * crate::dense_hopper::HEAD_RUN as usize } else { ANEW }));
+        // (the tall ones have 128 outputs a block: `manyrows256p`, two blocks side by side. A head's, `manyrows128wl6`: begun anew more often)
+        let form = kernel["manyrows".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+        let (cluster, outputs) = (if by == 176 || form.starts_with('p') { 2 } else { 1 }, if by == 256 { 128 } else { 256 });
+        let head = form.starts_with('w');
+        return Some((64 * run(outputs * cluster, by, blocks / cluster)).min(if head { 64 * crate::dense_hopper::HEAD_RUN as usize } else { ANEW }));
     }
     // (the library's product of a step, gpu/glyd_gpu_kernels.h: steps of 16 columns shared out alike, a block's within a row block by its eight warps)
     if kernel.starts_with("fold_gemm") {
@@ -796,6 +797,7 @@ mod tests {
         assert_eq!((in_a_row("fedtile96l4h", 228, up), in_a_row("fedtile128l4", 32, (2048, 1024, 128))), (Some(2048), Some(512)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
+        assert_eq!(["manyrows256l4h", "manyrows256pl4h"].map(|k| in_a_row(k, 114, (3840, 4096, 256))), [Some(64 * 17); 2]);
         assert_eq!(["manyrows128wl6", "manyrows128l6"].map(|k| in_a_row(k, 114, (30_720, 3840, 128))), [Some(512), Some(2048)]);
         let of = |v: &[Option<usize>]| longest(&v.iter().copied().collect());
         assert_eq!((of(&[Some(480)]), of(&[Some(1920), Some(480)]), of(&[None, Some(480)])), ("480".into(), "480 to 1920".into(), "an unknown number".into()));
