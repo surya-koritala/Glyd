@@ -1803,7 +1803,8 @@ impl Dyn {
         let slots = if self.beside.borrow().as_ref().is_some_and(|b| b.first_slots) { rt.slot_at() } else { slots };
         // (a draft head that follows the steps' sequences has guesses beside each one's token)
         let several = self.follows.is_some();
-        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several })
+        let apart = self.kblock.as_ref().map_or(1, |b| b.apart());
+        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several, apart })
     }
 
     /// The tables of the pass's first `self.lead` rows, each its sequence's (`RowTabs`), from the slots written to `RowTabs::slot` and the rows' positions `pos`: a launch a
