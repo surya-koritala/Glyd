@@ -2786,6 +2786,11 @@ impl<B: ModelStep> Sched<B> {
     pub fn heads_priced(&mut self, step: impl Fn(usize) -> f32, beside: fn(usize) -> f32) {
         (self.pace, self.heads_pace) = (crate::draft::Pace::still(step), crate::draft::HeadPace::still(0.0));
         self.heads_price = Some(beside);
+        // (nor a prompt's pass by the machine's clock: beside a slow one more guesses pay)
+        #[cfg(test)]
+        {
+            self.ahead.still = true;
+        }
         self.worth.given();
     }
 
