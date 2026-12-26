@@ -749,8 +749,9 @@ mod tests {
                     next: dice.below(20) as u64,
                 })
                 .collect();
-            // The first is away at the start for 13 s, where only one standby is up yet, which one
-            // machine or two reach; then it is heard for a while, and lost for good.
+            // Two machines do not reach the first at the start for 13 s, and only one standby is up
+            // yet, to which they give their words: two of five, so nobody goes on. Then all hear
+            // the first for a while, and it is lost for good.
             let (early, starts, lost) = (1 + dice.below(4), 130, 130 + dice.below(400) as u64);
             let mut also = 1 + dice.below(4);
             if dice.below(2) == 0 {
@@ -766,7 +767,7 @@ mod tests {
                     let r = m.route;
                     let quick = 3 + dice.below(3) as u64;
                     let up = match r {
-                        0 => (starts..lost).contains(&t),
+                        0 => (if k <= 2 { starts } else { 0 }..lost).contains(&t),
                         _ if t < starts => r == early && k <= 2,
                         _ => t < lost || r != also,
                     };
