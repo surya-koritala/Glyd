@@ -38,6 +38,12 @@ const FIRST_BLOCKS: usize = 4;
 /// The rows of a matrix from which every processor takes a share of its products by the shared tiles. A smaller one, down to `SMALL_FROM` rows, is shared out over fewer blocks (`grid`).
 pub(crate) const LARGE: usize = 1536;
 const SMALL_FROM: usize = 256;
+/// The rows, and the weights, from which a matrix has that tile for its products of 1 to 16 rows (`first_rows`). `skinnybench` at 1, 4, 8 and 16 rows on 37 shapes (four to six bits and exact four, an H100 NVL): the nine of up to
+/// 4,096 by 2,048 weights had the library's product as the faster one at 1 and 4 rows, the 28 from 2,688 by 4,096 on the tile at every number of rows, in every layout. On an H100 PCIe
+/// the same but for 2,048 by 4,096 and 4,096 by 2,048, which were faster by the tile there. None of the 28 has fewer than 2,048 rows, and a matrix between what was measured keeps the library's. At 17 rows and more the tile is the faster
+/// one for all 37 on both.
+const FIRST_LARGE: usize = 2048;
+const FIRST_WEIGHTS: usize = 2688 * 4096;
 /// The stages of 64 columns that a block has of such a matrix at least. With a stage or two each, over a hundred blocks would write a tile's parts and one of them read them all back, which takes longer than the product.
 const SMALL_STAGES: usize = 8;
 
@@ -98,7 +104,7 @@ pub struct SkinnyKern {
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
-    /// Whether matrices under `LARGE` rows have these tiles too, over fewer blocks: always, but where a development build leaves them to the library's products (GLYD_ENGINE_SMALL_TILE=0).
+    /// Whether the products of 1 to 16 rows by the smaller matrices (`first_rows`) are the tile's too: only where a development build asks for it (GLYD_ENGINE_SMALL_TILE=1), to time the one beside the other.
     small: bool,
     /// GLYD_ENGINE_TILES=all (a development build's, for checks on small models): that tile takes every matrix it can, whatever its size (`first_shape`).
     first_all: bool,
@@ -244,16 +250,21 @@ pub(crate) fn first_measured(cc: (i32, i32), sms: i32) -> bool {
 }
 
 /// `SkinnyKern::grid` on a GPU of `sms` processors.
-fn blocks_of(outputs: usize, rows: usize, cols: usize, small: bool, sms: i32) -> u32 {
+fn blocks_of(outputs: usize, rows: usize, cols: usize, sms: i32) -> u32 {
     let stages = rows.div_ceil(outputs) * (cols / 64);
-    (if small && rows < LARGE { stages.div_ceil(SMALL_STAGES) } else { stages }).min(sms.max(1) as usize) as u32
+    (if rows < LARGE { stages.div_ceil(SMALL_STAGES) } else { stages }).min(sms.max(1) as usize) as u32
 }
 
-/// Whether a matrix of `rows` rows and `cols` columns takes that tile. Measured with `skinnybench --shared-tile` at 1 and 16 rows on 17 shapes of 2,048 to 30,720 rows in the four-bit layout, five of them in the other layouts too: it
-/// was faster than the library's product on every one, and than `Form`'s at 16 rows on every one. At one row `Form`'s were faster on some matrices much taller than they are wide, but a row's bits are its own at any number of rows, so
-/// that one product takes them all. A matrix of 512 rows was slower than the library's at a few rows while all processors shared it: those under `LARGE` rows have fewer blocks.
+/// Whether a matrix of `rows` rows and `cols` columns takes the tiles that all processors share: at 17 to 64 rows all such, at 1 to 16 the larger ones (`first_rows`). A matrix of 512 rows was slower by them than by the library's product
+/// while all processors shared it: those under `LARGE` rows have fewer blocks. (Beside `Form`'s, on 17 shapes in the four-bit layout, the tile of 1 to 16 rows was the faster at 16 rows on every one; at one row `Form`'s were on some matrices
+/// much taller than they are wide, but a row's bits are its own at any number of rows, so one product takes them all.)
 pub(crate) fn first_shape(rows: usize, cols: usize) -> bool {
     rows >= SMALL_FROM && cols >= 512
+}
+
+/// Whether a matrix of such a shape has the tile for its products of 1 to 16 rows as well.
+pub(crate) fn first_rows(rows: usize, cols: usize) -> bool {
+    rows >= FIRST_LARGE && rows * cols >= FIRST_WEIGHTS
 }
 
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
@@ -352,7 +363,7 @@ impl SkinnyKern {
             } else {
                 None
             },
-            small: crate::tune!("GLYD_ENGINE_SMALL_TILE").as_deref() != Some("0"),
+            small: crate::tune!("GLYD_ENGINE_SMALL_TILE").is_some_and(|v| v != "0"),
             first_all: tiles.as_deref() == Some("all"),
             tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
             // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
@@ -425,20 +436,24 @@ impl SkinnyKern {
         self.tiles_all.set(on);
     }
 
-    /// Whether the products of 1 to 16 rows by `w`, a matrix of `whole` rows, are the tile's of so many (`first`): the whole matrix here, as `tile_fits` has it, of a shape measured. Never a matter of how many rows there are, nor of
-    /// what they are: a row's bits are its own in every pass of up to 16.
+    /// Whether the tiles that all processors share take `w`, a matrix of `whole` rows: the whole matrix here, as `tile_fits` has it, of a shape measured. Never a matter of how many rows there are, nor of what they are.
     pub fn first_takes(&self, w: &Pack, whole: usize) -> bool {
         self.first.is_some()
             && (SkinnyKern::takes(w) || self.reads_lossless(w))
             && w.rows as usize == whole
             && w.cols % 64 == 0
             && whole.div_ceil(64 * FIRST_BLOCKS) <= TILE_GROUPS
-            && (self.first_all || first_shape(whole, w.cols as usize) && (self.small || whole >= LARGE))
+            && (self.first_all || first_shape(whole, w.cols as usize))
+    }
+
+    /// Whether the products of 1 to 16 rows by such a matrix are the tile's of so many (`first`): never a matter of how many rows there are, so a row's bits are its own in every pass of up to 16.
+    pub fn first_rows_take(&self, w: &Pack, whole: usize) -> bool {
+        self.first_takes(w, whole) && (self.first_all || self.small || first_rows(whole, w.cols as usize))
     }
 
     /// The blocks of a product by a tile of `outputs` rows of a matrix of `rows` by `cols`: one a processor, no more than there are stages, and of a small matrix no more than leave each `SMALL_STAGES`.
     fn grid(&self, outputs: usize, rows: usize, cols: usize) -> u32 {
-        blocks_of(outputs, rows, cols, self.small, self.sms)
+        blocks_of(outputs, rows, cols, self.sms)
     }
 
     /// `gemv` of 1 to `FIRST_ROWS` rows by the tile that all processors share (`wide`: y of floats, the sums as they are), of a matrix it takes (`first_takes`). A row's bits are its own at any number of rows.
@@ -718,9 +733,13 @@ mod tests {
                 && !first_shape(192, 4096)
                 && !first_shape(4096, 256)
         );
-        // (a small matrix's blocks have eight stages each at least; one from 1,536 rows, and with the switch off any, is shared by every processor)
-        assert_eq!([(512, 4096), (1024, 2048), (256, 512), (1536, 4096)].map(|(r, c)| blocks_of(256, r, c, true, 114)), [16, 16, 1, 114]);
-        assert_eq!([(512, 4096), (256, 512)].map(|(r, c)| blocks_of(256, r, c, false, 114)), [114, 8]);
+        // (a small matrix's blocks have eight stages each at least; one from 1,536 rows is shared by every processor)
+        assert_eq!([(512, 4096), (1024, 2048), (256, 512), (1536, 4096)].map(|(r, c)| blocks_of(256, r, c, 114)), [16, 16, 1, 114]);
+        // (and at 1 to 16 rows it has the library's product, up to a larger size than that: the shapes measured on either side of the border, and none that lies between them or has fewer rows)
+        let slower = [(256, 2048), (512, 4096), (1024, 2048), (2048, 2048), (1536, 4096), (2560, 2560), (2048, 4096), (4096, 2048)];
+        let faster = [(2688, 4096), (4608, 2688), (2048, 6144), (32768, 512), (2048, 10240), (30720, 3840), (248_320, 2560)];
+        assert!(slower.iter().all(|&(r, c)| first_shape(r, c) && !first_rows(r, c)) && faster.iter().all(|&(r, c)| first_shape(r, c) && first_rows(r, c)));
+        assert!([(3712, 2688), (2560, 4096), (1536, 15360)].iter().all(|&(r, c)| !first_rows(r, c)));
         assert_eq!([INT4, INT5, INT6, INT4H].map(first_shared), [61440, 69632, 77824, 61440]);
     }
 }

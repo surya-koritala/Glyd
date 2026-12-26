@@ -139,7 +139,7 @@ mod tests {
             Some(INT6_TAG) => fold::Unpacker::Int6,
             Some(_) => fold::Unpacker::Int4H(16),
         };
-        // (`Dyn::first_takes` at a row, and a step's rows past 16)
+        // (`SkinnyKern::first_takes`, and a step's rows past 16)
         let shaped = first && skinny::first_shape(rows, cols);
         let steps = if many { pass.steps } else { Steps::Library };
         // (`Dyn::as_a_step`: where Hopper's are asked for, a prompt's pass of so few rows too)
@@ -148,7 +148,7 @@ mod tests {
         way(m, if pass.step || slices { m } else { 0 }, |ask| {
             Ok(match ask {
                 // (Hopper's own are the block layouts': the lossless one has them where a development build asks for them, `dense_hopper::lossless_asked`)
-                Ask::First => m <= skinny::FIRST_ROWS && shaped && blocks,
+                Ask::First => m <= skinny::FIRST_ROWS && shaped && skinny::first_rows(rows, cols) && blocks,
                 Ask::Tile => past && (known && few(1) || matches!(steps, Steps::Shared | Steps::Anew) && shaped && blocks),
                 Ask::Step => past && steps == Steps::Own && blocks && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
@@ -193,7 +193,8 @@ mod tests {
                     assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
                 }
             }
-            let small = |first, few| [first, first, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
+            // (1 to 16 rows by a small matrix are the library's, whatever 17 to 64 are to have)
+            let small = |few| [Library, Library, few, few, Library, Library, Library, Library, Library, Many, Many, Many, Many];
             for (steps, of_replies, of_a_prompt) in [
                 (Steps::Library, Library, Library),
                 (Steps::Own, Sixteens, Library),
@@ -201,11 +202,11 @@ mod tests {
                 (Steps::Anew, anew, anew),
                 (Steps::First, Sixteens, Library),
             ] {
-                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..STEP }), small(First, of_replies), "{steps:?}");
+                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..STEP }), small(of_replies), "{steps:?}");
                 // (a prompt's rows by a matrix that the form asked for does not take: the library's, all at once)
-                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(First, of_a_prompt), "{steps:?}");
+                assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(of_a_prompt), "{steps:?}");
             }
-            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(First, Library));
+            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
             assert_eq!(row(*layout, (192, 8192), STEP)[..4], [Library; 4]);
         }
     }
@@ -219,12 +220,12 @@ mod tests {
         let row = |shape, pass| M.map(|m| of(H100, Some(INT6_TAG), shape, m, pass));
         let own = Pass { steps: Steps::Own, ..EXPERTS };
         for shape in [(3712, 2688), (2688, 3712)] {
-            assert_eq!(row(shape, own), [First, First, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
-            assert_eq!(row(shape, EXPERTS), [First, First, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
-            assert_eq!(row(shape, PROMPT), [First, First, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, own), [Library, Library, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, EXPERTS), [Library, Library, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, PROMPT), [Library, Library, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
         }
-        assert_eq!(row((2048, 512), own), [First, First, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
-        assert_eq!(row((1024, 2048), own), [First, First, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+        assert_eq!(row((2048, 512), own), [Library, Library, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
+        assert_eq!(row((1024, 2048), own), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
     }
 
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.

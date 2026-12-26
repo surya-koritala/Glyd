@@ -4438,6 +4438,11 @@ impl Dyn {
         m <= crate::skinny::FIRST_ROWS && !self.even_sums() && self.skinny.first_takes(&p.pack, p.whole_rows())
     }
 
+    /// Whether the products of `m` rows by `p`, up to 16, are by that tile without being asked for: of a matrix it was the faster one for (`SkinnyKern::first_rows_take`). The products of 17 rows and more ask `first_takes`.
+    fn first_rows_take(&self, p: &PackBuf, m: usize) -> bool {
+        self.first_takes(p, m) && self.skinny.first_rows_take(&p.pack, p.whole_rows())
+    }
+
     /// Whether a pass of `m` rows, over 16, has the kernels of a step's rows: one whose rows all decode; and on Hopper, where those are asked for (`dense_hopper::Steps`), any pass of so many rows, a short
     /// prompt's or the end of a long one too.
     fn as_a_step(&self, m: usize) -> bool {
@@ -4734,7 +4739,7 @@ impl Dyn {
         let dec = if self.first_slices(p, m) { m } else { self.dec.get() };
         let way = choice::way(m, dec, |ask| {
             Ok(match ask {
-                Ask::First => self.first_takes(p, m),
+                Ask::First => self.first_rows_take(p, m),
                 Ask::Tile => self.tile_takes(p, m),
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
@@ -7439,7 +7444,7 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
         let run = |m: &PackBuf| -> Result<()> {
             // SAFETY: live buffers of the sizes the product reads and writes.
             unsafe {
-                if skinny.first_takes(&m.pack, m.pack.rows as usize) {
+                if skinny.first_rows_take(&m.pack, m.pack.rows as usize) {
                     skinny.first(dev.stream, &m.pack, x.ptr, (y.ptr, false), 1)
                 } else if skinny.chosen(&m.pack, m.pack.rows as usize, d.few_rows_as_before && !skinny.hopper()) {
                     skinny.gemv(dev.stream, &m.pack, x.ptr, y.ptr, 1)

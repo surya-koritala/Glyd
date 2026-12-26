@@ -52,7 +52,7 @@ fn stays(name: &str, part: Option<&Launched>) -> Option<&'static str> {
         Some((Of::Product { .. }, 17..=64)) if product => {
             Some("products of 17 to 64 rows are the library's unless a form is asked for (GLYD_ENGINE_STEP_ROWS)")
         }
-        Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !crate::skinny::first_shape(rows, cols) => {
+        Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !(crate::skinny::first_shape(rows, cols) && crate::skinny::first_rows(rows, cols)) => {
             Some("a matrix too small for the tile of 1 to 16 rows")
         }
         Some((Of::Product { rows, cols, lossless }, m @ 65..)) if product && !crate::dense_hopper::enough(rows, cols, m, lossless) => {
