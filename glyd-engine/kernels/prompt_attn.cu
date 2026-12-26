@@ -513,10 +513,19 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a, const TileRows& a
     }
 }
 
+// The rows of a launch's block: some of one prompt's of the pass, whose state in `Prompts` (causal_conv.h) is its block table. One launch takes every prompt of a pass, so that the blocks of a short piece leave no
+// processor idle until the next prompt's launch. That a block finds its sequence among those of the launch, and reads that one's row of the block tables, is the plan of vLLM's kernel_unified_attention
+// (resolve_seq_and_query_len and find_seq_idx, vllm/v1/attention/ops/triton_attention_helpers.py; Apache License 2.0; Copyright contributors to the vLLM project); ours has the prompts in the launch's own
+// arguments, the longest first and of each the blocks with the most keys first, and as a tile begins where its keys' positions say, a row has the bits it has where its prompt is launched alone.
+__device__ __forceinline__ TileRows pt_rows(const Prompts& ps, int most) {
+    const int i = ps.of(blockIdx.x);
+    return {ps.rows[i], ps.row[i], (ps.first[i + 1] - 1 - (int)blockIdx.x) * most, reinterpret_cast<const int*>(ps.state[i]), 0, 0x7fffffff, 0};
+}
+
 // (each launched as its form in src/kern/prompt_attn.rs says)
 #define ATTN_TILE(NAME, D, HV, RG, KT, QS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_tile_##NAME(const __grid_constant__ AttnArgs a) { \
-        attn_tile_t<D, HV, RG, KT, QS>(a, {a.n, 0, (int)(gridDim.x - 1 - blockIdx.x) * 16 * RG, a.tab, 0, 0x7fffffff, 0}); /* (the blocks with the most keys first) */ \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_tile_##NAME(const __grid_constant__ AttnArgs a, const __grid_constant__ Prompts ps) { \
+        attn_tile_t<D, HV, RG, KT, QS>(a, pt_rows(ps, 16 * RG)); \
     }
 ATTN_TILE(64, 64, 1, 4, 64, false)
 ATTN_TILE(128, 128, 1, 4, 32, false)
@@ -527,8 +536,8 @@ ATTN_TILE(512, 512, 2, 2, 16, true)
 ATTN_TILE(512_wide, 512, 4, 2, 32, false)
 // (the same with a mask of the keys a row reads, and with a bias by distance)
 #define ATTN_TILE_MORE(NAME, D, HV, RG, KT, MASK, BIAS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_tile_##NAME(const __grid_constant__ AttnArgs a) { \
-        attn_tile_t<D, HV, RG, KT, false, false, MASK, BIAS>(a, {a.n, 0, (int)(gridDim.x - 1 - blockIdx.x) * 16 * RG, a.tab, 0, 0x7fffffff, 0}); \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_tile_##NAME(const __grid_constant__ AttnArgs a, const __grid_constant__ Prompts ps) { \
+        attn_tile_t<D, HV, RG, KT, false, false, MASK, BIAS>(a, pt_rows(ps, 16 * RG)); \
     }
 ATTN_TILE_MORE(mask_64, 64, 1, 4, 64, true, false)
 ATTN_TILE_MORE(mask_128, 128, 1, 4, 32, true, false)

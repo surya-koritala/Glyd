@@ -6082,7 +6082,7 @@ impl Dyn {
         // own; the recurrent kernels the one-sequence ones' on a token))
         let lead = if rows::takes_lead(op) { self.lead.get() } else { 0 };
         // (the prompts that one launch takes together, of an operation nothing is joined to)
-        let together = if stage.is_alone() { self.prompts_at_once(p, op, lead)? } else { usize::MAX };
+        let together = if stage.is_alone() { self.prompts_at_once(p, op, lead, pos, read)? } else { usize::MAX };
         let mut r = Ok(());
         if let Op::Attn(a) = op {
             if a.writes && self.pages12(p, a.ring).is_some() {
