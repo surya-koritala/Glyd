@@ -331,8 +331,8 @@ pub fn segments(messages: &Json, o: &Options) -> Option<Vec<Segment>> {
 
 /// The token ids of the chat prompt `text`, rendered by the template from `messages` and `o`, as Qwen4's tokenizer makes them: each segment of the
 /// release's code (`segments`) tokenized on its own, where they are `text` (or its beginning: what the engine writes after the template, a forced call's
-/// opening, is tokenized whole after them). None where the tokenizer is not one that tokenizes so (`Tok::segmented`), or the segments are not the text.
-pub fn ids(tok: &Tok, text: &str, messages: &Json, o: &Options) -> Option<Vec<u32>> {
+/// opening, is tokenized whole after them), the data's looked up where they were read before in the cache scope `scope` (`Tok::encode_text_kept`). None where the tokenizer is not one that tokenizes so (`Tok::segmented`), or the segments are not the text.
+pub fn ids(tok: &Tok, text: &str, messages: &Json, o: &Options, scope: u64) -> Option<Vec<u32>> {
     if !tok.segmented() {
         return None;
     }
@@ -341,7 +341,7 @@ pub fn ids(tok: &Tok, text: &str, messages: &Json, o: &Options) -> Option<Vec<u3
     let rest = text.strip_prefix(&whole)?;
     let mut ids = Vec::new();
     for s in &segs {
-        ids.extend(if s.special { tok.encode_with(&s.text, false).ok()? } else { tok.encode_text(&s.text).ok()? });
+        ids.extend(if s.special { tok.encode_with(&s.text, false).ok()? } else { tok.encode_text_kept(&s.text, scope).ok()? });
     }
     if !rest.is_empty() {
         ids.extend(tok.encode_with(rest, false).ok()?);
@@ -435,7 +435,8 @@ mod tests {
         let m = parse(r#"[{"role": "user", "content": "Write a Python function to merge two sorted linked lists. <think>"}]"#);
         let o = Options { kwargs: vec![("reasoning_effort".into(), Json::from("high"))], ..Options::new(true) };
         let text = chat().render_json(&m, &o).unwrap();
-        let got = ids(&tok, &text, &m, &o).unwrap();
+        let got = ids(&tok, &text, &m, &o, 0).unwrap();
+        assert_eq!(ids(&tok, &text, &m, &o, 0).unwrap(), got, "read again from what was kept");
         let want = [
             248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278,
             11140, 13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068,

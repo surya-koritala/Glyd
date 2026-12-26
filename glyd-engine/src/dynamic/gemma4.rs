@@ -88,11 +88,17 @@ pub fn load_of(
         return super::Dyn::new(dir, m, d, None, o);
     }
     let c = ConfigG4::load_for_of(dir, m, false)?;
+    let mut low = lowered_of(dir, m, &c)?;
     let spec = match draft {
+        // (a block draft model of a checkpoint of its own, or the draft model that reads this model's keys)
+        Some((d, k)) if crate::cli::block_draft_kind(d) => {
+            let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+            Some(super::block::beside(d, k, &kinds, &mut low, o.chunk).map_err(|e| e.context(&label))?)
+        }
         Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&draft_config(d, &c)?, &c), k, experts: None }),
         None => None,
     };
-    super::Dyn::new(dir, m, lowered_of(dir, m, &c)?, spec, o)
+    super::Dyn::new(dir, m, low, spec, o)
 }
 
 /// The draft model in `dir` ("-assistant") beside the model whose config is `m`, described without loading either: what a plan counts of it.

@@ -1,0 +1,1 @@
+- On an H100 with a lossless 12-bit cache (`GLYD_KV=lossless`), a prompt's attention with heads of 256 or 512 runs on the kernel that a prompt over a 16-bit cache has there, so both caches give the same replies again. `--exact-replies` computes them as before.

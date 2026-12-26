@@ -1,0 +1,1 @@
+- `glyd run`, `glyd serve` and `glyd fit` say in words what a level holds at other bits than its own: Nemotron models at wren keep their routed experts and feed-forwards in four bits and everything else in six bits, as they did, and now the line of the load and a note of `fit` (`parts` in its JSON) say so.

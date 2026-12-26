@@ -1,0 +1,1 @@
+- The convolution of Qwen models with an n-gram embedding runs side by side over a prompt's tokens on GeForce RTX 40 cards, the L4, the L40S and an H100, where it went through them one after another. The replies are the same.

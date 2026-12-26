@@ -1,8 +1,8 @@
 //! The executor's keys and values in 12-bit lossless pages (R4f #332, R4b #141). A ring whose layer has tables (src/dynamic/kv12.rs) holds its
 //! group's blocks as pages of the GPU library (glyd_gpu_kv_*), every bf16 value in 12 bits and read back bit for bit. A step's new keys and values
 //! go from a staging buffer of its rows into their pages; a decode row's attention reads the pages (`kv_decode_from`: a sliding layer's window
-//! from its first token); a prompt chunk's reads them where they are (`kv_prefill`, the kernel the bf16 cache's prompt attention is too). A verify pass's rows and
-//! the warp kernels read them unpacked into a bf16 ring (`kv12_stage`).
+//! from its first token); a prompt chunk's reads them where they are (`kv_prefill`, the kernel the bf16 cache's prompt attention is too). A verify pass's rows,
+//! the warp kernels and the tiles of a prompt's rows (`KernAttn::prompt_tiles`) read them unpacked into a bf16 ring (`kv12_stage`).
 //!
 //! A latent attention's latents (`Op::Mla`) are one stream: a row a token that is its key and, through kv_b_proj, its value, held in the keys'
 //! layout alone (`KV_ONE_STREAM`; Kimi-K3's 512 + 64 as 5 heads of 128, the last 64 channels zero; GLM-5.3's 512 as 4). Its attention reads the pages unpacked to bf16
@@ -407,9 +407,9 @@ impl Dyn {
         Ok(())
     }
 
-    /// The first row of the part an operation runs on now (0 outside a pass over several sequences).
+    /// The first row of the part an operation runs on now (0 outside a pass over several sequences); of its last one alone that row (`Dyn::attn_last`).
     pub(super) fn row0(&self) -> usize {
-        self.at.get().map_or(0, |k| self.parts[k].row0)
+        self.at.get().map_or(0, |k| self.parts[k].row0) + self.few.past.get()
     }
 
     /// The step's n rows of ring `ring` (its staging rows, the preparation's output) into their pages, at the slots the pass made (`kv12_prepare`).
@@ -720,7 +720,7 @@ impl Dyn {
     /// pass: `pages_more`), and a slot that gives its blocks up before the step runs takes its promise with it (`kv12_unpromise`). The scheduler's step runs on what
     /// its growths took (`Dyn::step_with`); a pass outside the scheduler asks here before it runs (`Dyn::hold_blocks`).
     pub(super) fn kv12_room(&mut self, slot: usize, n: usize, upto: usize) -> Result<bool> {
-        let upto = upto.min(n + self.chunk);
+        let upto = upto.min(n + self.one);
         let Some(lx) = self.lossless.as_mut() else { return Ok(true) };
         let mut ledger = std::mem::take(&mut lx.ledger);
         let r = ledger.grow(&mut Gpu(self, None), slot, n, upto);
@@ -865,7 +865,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let (mut e, dir, mut seqs) = match a.flag("dir") {
         Some(d) => {
             let dir = Path::new(d);
-            let o = super::Opts { ctx: positions.max(plen + new) + 64, chunk: 256, graph: true, device: 0, layout: crate::logits::level_layout(level)? };
+            let o =
+                super::Opts { ctx: positions.max(plen + new) + 64, chunk: 256, part: 0, graph: true, device: 0, layout: crate::logits::level_layout(level)? };
             let e = crate::logits::load_dyn(case, dir, &o, level)?;
             let docs = crate::calib::corpus_docs(&crate::tok::Tok::load(dir)?, None)?;
             let seqs: Vec<Vec<u32>> = crate::kvcal::sequences(&docs, positions.max(plen)).into_iter().map(|(s, _)| s).filter(|s| s.len() >= plen).collect();
@@ -1081,7 +1082,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         "once at {} tokens of context: {:.1} MiB (one sequence's raw slabs, the unpacked ring, the escape pool's least); escape chunks a page, every ring: {room:.2} given, {counted:.2} \
          counted on the tables' prompts",
         e.ctx,
-        super::kv12::once_bytes(&taken, e.ctx, e.chunk) as f64 / (1u64 << 20) as f64
+        super::kv12::once_bytes(&taken, e.ctx, e.one) as f64 / (1u64 << 20) as f64
     );
     if differ != 0 || want.first() != got.first() || lx.status()?.iter().any(|w| w[11] != 0) {
         return err("the 12-bit pages do not hold what the bf16 ones do");

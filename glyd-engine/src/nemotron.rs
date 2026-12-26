@@ -112,13 +112,10 @@ pub fn pack_layout(level: Layout, key: &str) -> Layout {
 }
 
 /// `pack_layout` of every matrix but the routed experts' (the layers', the latent projections', the shared experts', the embedding and the head): the level's,
-/// six-bit codes at wren and hummingbird. What the executor's loader packs them in (src/dynamic/nemotron.rs).
+/// six-bit codes at wren and hummingbird. By the one table of the parts (src/parts.rs), which the packer, the planner and the loader read.
 pub fn dense_layout(level: Layout) -> Layout {
-    if matches!(level, Layout::Int4 | Layout::Hummingbird) {
-        Layout::Int6
-    } else {
-        level
-    }
+    use crate::parts::{Part, Parts};
+    Parts::of(crate::support::Family::NemotronH, true, level).at(Part::Other)
 }
 
 /// Whether a config.json is a NemotronH model's (what the dispatcher asks first).

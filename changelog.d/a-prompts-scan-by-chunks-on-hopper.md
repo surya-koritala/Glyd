@@ -1,0 +1,1 @@
+- Models with Mamba-2 layers (Nemotron) read a prompt of more than 128 tokens on an H100 with all of its chunks at once in their recurrent layers, where they went through them in turn. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

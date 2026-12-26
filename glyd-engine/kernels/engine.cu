@@ -55,6 +55,14 @@ extern "C" __global__ void copy_row(const bf16* src, int row, int K, bf16* dst) 
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < K; i += gridDim.x * blockDim.x) dst[i] = src[(size_t)row * K + i];
 }
 
+// dst rows <- src rows named by `pairs` ((dst row, src row) a pair; K a multiple of 8): block i copies pair i's row.
+extern "C" __global__ void copy_rows(const bf16* src, const int2* pairs, int K, bf16* dst) {
+    const int2 p = pairs[blockIdx.x];
+    const uint4* s = reinterpret_cast<const uint4*>(src + (size_t)p.y * K);
+    uint4* d = reinterpret_cast<uint4*>(dst + (size_t)p.x * K);
+    for (int i = threadIdx.x; i < K / 8; i += blockDim.x) d[i] = s[i];
+}
+
 // dst [n, w] (rows ds apart) = n rows of w values of src (rows ss apart), a value a thread: a prompt's part of a fused product's rows copied out (Op::Parts; one token's are read in place).
 extern "C" __global__ void parts_rows(const bf16* src, long long ss, bf16* dst, long long ds, int w, int n) {
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -244,6 +252,27 @@ extern "C" __global__ void __launch_bounds__(256) step_ids(const int* src, const
     const int t = s >= 0 ? s : tok[-1 - s];
     ids[i] = (long long)t;
     if (ids32) ids32[i] = t;
+}
+
+// The chance a draft head gives the token it chose, for n rows of a list as `step_ids` reads it (src[i] = -1 - row): 1 over the row's sum of exp(x - max) (`expsum_f32`), as fp32.
+extern "C" __global__ void __launch_bounds__(256) row_chances(const int* src, const double* sums, int n, float* out) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) out[i] = src[i] < 0 ? (float)(1.0 / sums[-1 - src[i]]) : 0.f;
+}
+
+// The row each of n sequences keeps last of a step whose rows carry guesses (src/dynamic/behind.rs `last_kept`): sequence i's rows are the `seqs[3 i + 1]` from row `seqs[3 i]` on, the first at position
+// `seqs[3 i + 2]`; row r was run with the token given[r], and tok[r] was chosen after it. A guess stays where it is the token chosen after the row before it and every guess before it stayed. Into `out`,
+// in lists of `cap` values: two of the pairs (i, its row) that `copy_rows` reads, one of -1 - its row as `step_ids` reads it, and `places` of the positions from its row's on.
+extern "C" __global__ void __launch_bounds__(256) kept_rows(const int* seqs, const int* given, const int* tok, int n, int cap, int places, int* out) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int first = seqs[3 * i], rows = seqs[3 * i + 1], pos = seqs[3 * i + 2];
+    int k = 0;
+    while (k + 1 < rows && given[first + k + 1] == tok[first + k]) k++;
+    out[2 * i] = i;
+    out[2 * i + 1] = first + k;
+    out[2 * cap + i] = -1 - (first + k);
+    for (int d = 0; d < places; d++) out[(3 + d) * cap + i] = pos + k + d;
 }
 
 // The sum over each row of V logits [rows, V] of exp((x - max) / temp): the normalizer of the host's top-p cut over a row's largest logits (src/sampler.rs). The difference and the quotient in fp32 as the host forms them (the same
@@ -737,11 +766,16 @@ __device__ __forceinline__ DrawList draw_list(unsigned long long* sh, int n, flo
     return l;
 }
 
-// One block of 1024 threads a draw. maxv: each head row's largest, tok: its token, the largest logit's (the head's own), which the draw's takes the place of.
-extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits, int V, const RowDraw* draws, const float* maxv, int* tok) {
+// What a draw cut its row to, for the check of a guess at its place (guesses.cu): the tokens left weigh `kept` together, and are those at the floor or above whose keys are `low` or more.
+struct DrawCut {
+    unsigned long long kept, low;
+};
+
+// One block of 1024 threads a draw. maxv: each head row's largest, tok: its token, the largest logit's (the head's own), which the draw's takes the place of. cuts: each draw's cut, or 0.
+extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits, int V, const RowDraw* draws, const float* maxv, int* tok, DrawCut* cuts) {
     __shared__ unsigned long long room[256 * 16];  // the first count, a lane's counters apart from the other lanes' (as topk64_f32's); then a list's keys, or a narrowing's bins
     __shared__ unsigned long long part[32][2];     // a warp's sums: the weight of the whole row, and of the tokens at the floor or above
-    __shared__ unsigned long long want, kept, list, lo, hi, before, upto, hit;
+    __shared__ unsigned long long want, kept, list, lo, hi, before, upto, hit, low;
     __shared__ unsigned n, held, tokens;           // tokens: of the order before lo's range
     __shared__ int task;                           // what is looked for next (0: nothing left, 1: the top-k's last token, 2: the top-p's, 3: the draw's)
     __shared__ float edge;
@@ -798,6 +832,8 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
         n = in;
         held = 0;
         list = a;
+        low = 0;
+        if (cuts) cuts[blockIdx.x].kept = 0ull;
         kept = min(a, f);
         // (a top-k that takes every token that weighs takes no weight away)
         if (d.k > 0 && (unsigned)d.k < weigh) {
@@ -841,6 +877,10 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
                 } else {
                     want = ((__umul64hi(d.point, kept) << 11) | ((d.point * kept) >> 53)) + 1;
                 }
+            }
+            if (cuts && (task == 3 || task == 0)) {
+                cuts[blockIdx.x].kept = task ? kept : 0ull;
+                cuts[blockIdx.x].low = low;
             }
             hit = 0;
         }
@@ -970,6 +1010,7 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
         if (tid == 0) {
             if (doing == 1) list = upto;
             kept = min(kept, upto);
+            low = max(low, hit);
             task = doing == 1 && d.ps >= 0 ? 2 : 3;
         }
         __syncthreads();
@@ -1584,7 +1625,8 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "moe_hb.cu"    // the Hummingbird experts' (codebook rows: the rotation, the two products, the weighted sum and the rotation back)
 #include "moe_hbg.cu"   // the Hummingbird experts' for every mixture of experts (any width, gated or not, a block of 32 to 1,024; after moe_hb.cu: its helpers)
 #include "dense_hb.cu"   // Hummingbird for dense models: a matrix of codebook rows of any width, its input rotated (after moe_hbg.cu: its helpers)
-#include "block_draft.cu"  // a block draft model's own: its convolutions and its choice among pairs (after moe.cu: its loads)
+#include "guesses.cu"  // the guesses of a draft head for the replies that draw (after the draws above: their weights)
+#include "block_draft.cu"  // a block draft model's own: its convolutions and its choice among pairs (after moe.cu and guesses.cu: their loads and draws)
 #include "nemotron.cu"  // Nemotron 3 Super's kernels (after qwen35.cu: they use its helpers)
 #include "scan.cu"  // the Mamba-2 scan of a prompt in one launch, every family's (after delta.cu and nemotron.cu: their helpers and sizes)
 #include "short_conv.cu"  // the gated short convolution's (LFM's conv layers)
@@ -1592,12 +1634,15 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "gemma4.cu"   // Gemma 4's kernels (after qwen35.cu: they use its helpers)
 #include "attn.cu"     // the attention layer kind's, every family's (after gemma4.cu and qwen35.cu: they use their helpers)
 #include "prompt_attn.cu"  // the attention of a prompt's rows in tiles of keys copied ahead, every family's (after attn.cu: its arguments, scores and sinks)
+#include "step_attn.cu"    // the attention of a step's rows, a sequence's together and its keys cut into parts, every family's (after prompt_attn.cu: its tiles)
 #include "glm.cu"  // GLM-5.3-Flash's kernels (after qwen35.cu and moe.cu: they use their helpers)
+#include "delta_channels.cu"  // the delta rule with a decay a key channel of a prompt in two passes, every family's with the kind (after delta.cu and glm.cu: their helpers)
 #include "mla.cu"  // the latent attention layer kind's and the indexer's (after glm.cu and qwen35.cu: they use their helpers)
 #include "row_steps.cu"  // the small steps of a row and the kernels that run a list of them, every family's (after moe.cu and mla.cu: they use their helpers)
 #include "glm_cb.cu"  // GLM-5.3-Flash's routed experts as codebook rows (after glm.cu)
 #include "kimi.cu"  // Kimi-K3's kernels (after glm.cu and moe.cu)
 #include "dsv4.cu"  // DeepSeek-V4's kernels (after glm.cu and moe.cu: they use their helpers)
+#include "mla_tiles.cu"  // the attention over latents in tiles, many query heads a block (after mla.cu, dsv4.cu and prompt_attn.cu: it uses their helpers)
 #include "muse.cu"  // Muse Spark's kernels
 #include "cb2_prefill.cu"  // GLM-5.3-Flash's experts as codebook rows for the tokens of a prompt chunk (after moe_hb.cu: its tile helpers)
 #include "qwen4x.cu"  // Qwen3.8-Flash-Next's kernels (after qwen35.cu and glm.cu: they use their helpers)
@@ -1606,7 +1651,13 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "vision.cu"  // its vision tower's (after the prompt attention's helpers)
 #include "tower.cu"  // a vision tower of described stages (after vision.cu, whose LayerNorm, bias and attention it runs too)
 #include "skinny.cu"  // the four-, five- and six-bit block layouts' products for a few rows (a decode step's and a verification's)
+#include "mix_parts.cu"  // the gated residuals' mix with its low-rank products cut over all processors (after skinny.cu and residual.cu: their steps, products and gates)
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows
 #include "fold.cu"  // R17: the GPU library's kernels the engine runs from its own fatbin (gpu/glyd_gpu_kernels.h, the library's own source)
 #include "tile.cu"  // the same layouts' products for 17 to 64 rows, cut over all processors (after fold.cu: the library's layouts and its tensor-core instructions)
+#include "dense_hopper.cu"  // the product of a step's 17 to 64 rows on Hopper (after fold.cu: the library's wgmma, barriers and copies)
+#include "scan_hopper.cu"  // a prompt's Mamba-2 scan on Hopper, its chunks beside one another (after dense_hopper.cu, whose lists of registers it takes, and nemotron.cu)
 #include "experts.cu"  // a layer's experts in one launch (after fold.cu: the library's steps, tensor-core instruction and activations)
+#include "experts_tile.cu"  // the same for a round of many users on Hopper, by a wider tile (after experts.cu: its board and waits)
+#include "experts_hopper.cu"  // the experts of a pass of many rows on Hopper (after fold.cu: the library's wgmma and barriers)
+#include "calibrate.cu"  // the calibrated rounding of a block layout's matrices (`pack --calibrate`)

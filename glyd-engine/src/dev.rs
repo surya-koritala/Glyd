@@ -240,6 +240,12 @@ impl Dev {
         Dev::open(ordinal, true, Some(m))
     }
 
+    /// (Tests) GPU `ordinal` as `new` opens it, in the context every `new` shares, with the kernels of package `m` whatever this program was built with.
+    #[cfg(test)]
+    pub(crate) fn new_of(ordinal: i32, m: &'static crate::backend::Made) -> Result<Dev> {
+        Dev::open(ordinal, false, Some(m))
+    }
+
     /// GPU `ordinal` as its package of kernels is chosen for it: what the driver says of it, with no context made on it.
     pub fn seen(ordinal: i32) -> Result<crate::backend::On> {
         let dev = D::device(ordinal)?;
@@ -434,7 +440,7 @@ unsafe fn function_in(module: CuModule, name: &str) -> Result<Kernel> {
         .lock()
         .map_err(|_| crate::ffi::Error("the kernel census is poisoned".into()))?
         .entry(f as usize)
-        .or_insert_with(|| (name.to_string(), 0, 0.0));
+        .or_insert_with(|| (name.to_string(), 0, 0.0, 0));
     Ok(Kernel(f))
 }
 
@@ -498,6 +504,8 @@ impl Kernel {
         if watch == 0 {
             return go();
         }
+        #[cfg(feature = "dev")]
+        self.note(watch);
         if watch & W_COUNTED != 0 {
             crate::launches::launched();
         }
@@ -516,9 +524,18 @@ impl Kernel {
             if let Some(x) = kprof_table().lock().ok().as_mut().and_then(|m| m.get_mut(&(self.0 as usize))) {
                 x.1 += 1;
                 x.2 += ms as f64 * 1e3;
+                x.3 = grid.iter().product();
             }
             Ok(())
         })
+    }
+
+    /// This launch kept for `launched_in`, where this thread asks for it.
+    #[cfg(feature = "dev")]
+    fn note(&self, watch: u8) {
+        if watch & W_NAMED != 0 {
+            NOTED.with(|n| n.borrow_mut().iter_mut().for_each(|n| n.push(self.0 as usize)));
+        }
     }
 
     /// The blocks of `threads` threads with `smem` bytes of dynamic shared memory an SM holds at once of this kernel, its shared memory allowed first (at
@@ -543,6 +560,8 @@ impl Kernel {
         // SAFETY: the caller's arguments (its contract).
         unsafe { D::launch_clusters(self.0, grid, threads, smem, cluster, stream, args)? };
         let watch = WATCH.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "dev")]
+        self.note(watch);
         if watch & W_COUNTED != 0 {
             crate::launches::launched();
         }
@@ -550,6 +569,7 @@ impl Kernel {
         if watch & W_TIMED != 0 {
             if let Some(x) = kprof_table().lock().ok().as_mut().and_then(|m| m.get_mut(&(self.0 as usize))) {
                 x.1 += 1;
+                x.3 = grid;
             }
         }
         Ok(())
@@ -1190,9 +1210,12 @@ pub unsafe fn memset_async(dst: u64, v: u8, bytes: usize, s: Stream) -> Result<(
 static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const W_TIMED: u8 = 1;
 const W_COUNTED: u8 = 2;
+#[cfg(feature = "dev")]
+const W_NAMED: u8 = 4;
 thread_local!(static KTIMER: std::cell::OnceCell<Timer> = const { std::cell::OnceCell::new() });
 
-type KTable = std::sync::Mutex<std::collections::HashMap<usize, (String, u64, f64)>>;
+/// By kernel: its name, its launches, their microseconds in all, and the blocks of the last one.
+type KTable = std::sync::Mutex<std::collections::HashMap<usize, (String, u64, f64, u32)>>;
 
 fn kprof_table() -> &'static KTable {
     static T: std::sync::OnceLock<KTable> = std::sync::OnceLock::new();
@@ -1219,9 +1242,49 @@ pub fn count_launches() {
 /// The census ended: (kernel, launches, microseconds in all), the most time first.
 pub fn kprof_stop() -> Vec<(String, u64, f64)> {
     WATCH.fetch_and(!W_TIMED, std::sync::atomic::Ordering::Relaxed);
-    let mut v: Vec<(String, u64, f64)> = kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).cloned().collect()).unwrap_or_default();
+    let mut v: Vec<(String, u64, f64)> =
+        kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).map(|x| (x.0.clone(), x.1, x.2)).collect()).unwrap_or_default();
     v.sort_by(|a, b| b.2.total_cmp(&a.2));
     v
+}
+
+/// The kernels of the census that ended last, and the blocks of each one's last launch (`sumcheck`).
+#[cfg(feature = "dev")]
+pub fn kprof_blocks() -> Vec<(String, u32)> {
+    kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).map(|x| (x.0.clone(), x.3)).collect()).unwrap_or_default()
+}
+
+#[cfg(feature = "dev")]
+thread_local! {
+    /// The kernels this thread has launched since `launched_in` began (None: nobody asks).
+    static NOTED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What `f` gave, and the names of the kernels it launched from this thread, those captured into a graph too, each once, by name. A call within another's `f`: the outer one's are its launches too.
+#[cfg(feature = "dev")]
+pub fn launched_in<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    launched_by(f, true)
+}
+
+/// `launched_in` of a part of another's `f` whose launches are to be this one's alone.
+#[cfg(feature = "dev")]
+pub fn launched_apart<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    launched_by(f, false)
+}
+
+#[cfg(feature = "dev")]
+fn launched_by<R>(f: impl FnOnce() -> R, outer_too: bool) -> (R, Vec<String>) {
+    WATCH.fetch_or(W_NAMED, std::sync::atomic::Ordering::Relaxed);
+    let outer = NOTED.with(|n| n.borrow_mut().replace(Vec::new()));
+    let r = f();
+    let noted = NOTED.with(|n| std::mem::replace(&mut *n.borrow_mut(), outer)).unwrap_or_default();
+    if outer_too {
+        NOTED.with(|n| n.borrow_mut().iter_mut().for_each(|o| o.extend(&noted)));
+    }
+    let mut names: Vec<String> = kprof_table().lock().map(|t| noted.iter().filter_map(|k| t.get(k).map(|v| v.0.clone())).collect()).unwrap_or_default();
+    names.sort();
+    names.dedup();
+    (r, names)
 }
 
 /// An instantiated CUDA graph.

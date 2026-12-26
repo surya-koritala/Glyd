@@ -273,7 +273,7 @@ pub struct AttnOp {
     pub shards: usize,
     /// The attention over the blocks a block-max indexer's pick before it kept (`Op::IdxPick` with `IdxKeys::BlockMax`: `IndexForm::Max`, MiniMax's; or the
     /// regions a regions indexer's pick kept, `IdxKeys::Regions`: `IndexForm::Regions`, Step5's), blocks of this many positions: each key-value head's query heads score the keys of the blocks its index head's mask holds, and no other (`picked::KeptRun`; kernels/attn.cu
-    /// `at_kept`). The warp kernels alone read the mask (`warp_only`).
+    /// `at_kept`). The warp kernels read the mask (`warp_only`), and the tiles where the GPU has them for it (`PromptTiles::takes_wider`, `StepTiles`).
     pub kept: Option<usize>,
     /// The queries scaled a channel after the preparation (`kinds::Attn::q_chan`, Dory's): the small tensor, fp32 [2 nq d] as `Op::Blend` reads its
     /// factors (each channel's scale, then zeros: `SmallForm::Chan`), by which the prepared queries are multiplied in place, the product in fp32 rounded
@@ -283,7 +283,7 @@ pub struct AttnOp {
     /// Relative-position logits (`kinds::Attn::rel`, Inkling's): each query row's `dim` values a head at column `off` + h dim of the projection's row (its product
     /// stacked after q, k and v), and the bank of biases by distance, the small tensor `table` (bf16 [dim, extent]): the bias of a key at distance r below
     /// `extent` is sum_j s[h][j] table[j][r], in fp32, added to the scaled score (times the temperature where `log_scale` is set; kernels/attn.cu `at_rel`).
-    /// The warp kernels alone add it (`warp_only`). None: none.
+    /// The warp kernels add it (`warp_only`), and the tiles as they read a mask. None: none.
     pub rel: Option<RelAt>,
     /// The log-scaled temperature (`kinds::Attn::log_scale`: alpha and the floor): the preparation multiplies each query value by tau = 1 + alpha ln(max(1, (pos +
     /// 1) / floor)) after its norm, in fp32, rounded as the prepared queries are, and the relative bias of the row's scores is times tau. None: none.
@@ -296,7 +296,7 @@ pub struct AttnOp {
     /// over a ring that holds every key (`window` 0), each row scores the keys its mask holds, the positions of its sequence's prompt and its own last
     /// ones, the query's among them. The masks are a bit a position, the same for every key-value head, written before the attention's kernels by one of
     /// their own from each row's position and its sequence's prompt length (kernels/attn.cu `attn_prompt_mask`, `Dyn::prompt_masks`), in the room the
-    /// block-max indexer's masks have (`picked::KeptRun`), and read as those are (`at_kept`). The warp kernels alone read a mask (`warp_only`), and the
+    /// block-max indexer's masks have (`picked::KeptRun`), and read as those are (`at_kept`), by the kernels that read a mask (`warp_only`), and the
     /// host says each row's prompt length when it launches them, so a model with one captures no graph (`keeps_prompt`). None: none.
     pub prompt_kept: Option<usize>,
     /// The attention over DASH's pick before it (`Op::IdxPick` with `IdxKeys::Dash`: `kinds::IndexForm::Dash`, Unlimited OCR's second release's), blocks
@@ -853,7 +853,7 @@ impl AttnOp {
         decode_call(self.nq, self.nk, self.kv_heads(), self.d).is_some() && self.softcap == 0.0 && !self.warp_only()
     }
 
-    /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which
+    /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row), or on the tiles where the GPU has them for it: one with sinks, which
     /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart;
     /// relative logits, whose bias those add to a score (`rel`); masks of the keys a row attends to, which those read (`kept`, `prompt_kept`). Not the prompt
     /// kernel on the tensor cores (but for sinks on heads of 64 and 128, which that kernel adds: `KernAttn::prompt`), not the GPU library's decode, and its ring
@@ -1030,6 +1030,8 @@ pub(crate) struct KernAttn {
     prompt_mask: crate::kt::attn_prompt_mask,
     /// The kernel of a prompt's rows on the GPUs that take it (src/kern/prompt_attn.rs), in place of `pf64`, `pf128` and the library's.
     pub(crate) tiles: Option<crate::kern::prompt_attn::PromptTiles>,
+    /// The kernel of a step's rows on the GPUs that take it (src/kern/step_attn.rs), in place of the parts kernel for the shapes it has.
+    steps: Option<crate::kern::step_attn::StepTiles>,
     block64: bool,
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
@@ -1042,6 +1044,30 @@ pub(crate) struct KernAttn {
 /// The keys a tile of the GPU library's prompt kernel, which begins its tiles at the first row it is given (glyd_gpu_kv_prefill_bf16: 32, or 16 for heads of 512 on a GPU
 /// whose blocks have 64 KiB: a multiple of 32 begins a tile of either).
 const PROMPT_KEYS: usize = 32;
+
+/// What a prompt's rows ask of the kernel that attends for them (`KernAttn::prompt`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PromptSums {
+    /// The kernel of the GPU's class, wherever it begins its tiles of keys.
+    Any,
+    /// Each row's sums are those of its position alone, wherever its prompt was cut and whatever rows stand beside it: the tiles copied ahead where the class takes them for such rows
+    /// (`prompt_attn::by_position_on`), whose places go by position.
+    ByPosition,
+    /// The same, by the kernels that were there before the tiles copied ahead: an exact reply keeps the bits it had.
+    Exact,
+    /// The library's kernel from the first row it is given on: sums that change with the place of a cut, for a check to see (`under_budget`).
+    Given,
+}
+
+/// What a prompt's rows under an indexer's budget ask, which read every token before them (src/dynamic/picked.rs `Dyn::whole_rows`): which rows those are goes by a row's position, and its sums go with it. A
+/// development build's GLYD_ENGINE_PICKED_TILES=0 keeps the kernel before the tiles for them, and =given is the mistake that `attncheck` and `kindcheck` have to see.
+pub(crate) fn under_budget() -> PromptSums {
+    match crate::tune!("GLYD_ENGINE_PICKED_TILES").as_deref() {
+        Some("0") => PromptSums::Exact,
+        Some("given") => PromptSums::Given,
+        _ => PromptSums::ByPosition,
+    }
+}
 
 impl KernAttn {
     pub fn load(dev: &Dev) -> Result<KernAttn> {
@@ -1067,6 +1093,7 @@ impl KernAttn {
             pf128: dev.typed()?,
             prompt_mask: dev.typed()?,
             tiles: crate::kern::prompt_attn::PromptTiles::load(dev)?,
+            steps: crate::kern::step_attn::StepTiles::load(dev)?,
             block64: dev.block64(),
             // (on. The figures that chose it are the kernels' before these, research/gemma4-kld/results-fa-2026-10-15: against transformers bf16 on gemma-4-31B QAT,
             // wikitext 32 x 512, KLD 0.0192 for g4_fa256 + g4_fa512b where g4_attn_t's was 0.0225. The kernel that runs now is not measured this way)
@@ -1140,35 +1167,78 @@ impl KernAttn {
         launch!(self.merge, [n, nq, 1], [d as u32, 1, 1], s; *a)
     }
 
+    /// The attention of a step's rows that the library's decode does not take: the rows of a sequence together in tiles (`steps`) where the GPU and the shape have that, else `decode`, as for rows that are to be
+    /// `exact`, which keep its bits. of: the rows' sequences; None: one sequence's rows.
+    ///
+    /// # Safety
+    /// As `decode` and `StepTiles::launch`.
+    unsafe fn step(&self, s: Stream, a: &AttnArgs, of: Option<crate::kern::step_attn::Slots>, exact: bool) -> Result<()> {
+        if let Some(k) = self.steps.as_ref().filter(|_| !exact) {
+            if k.launch(s, a, of, None)? {
+                return Ok(());
+            }
+        }
+        self.decode(s, a)
+    }
+
+    /// Whether the tiles of a step's rows go before the library's decode where both take the attention `a`: only where a development build asks for it (GLYD_ENGINE_STEP_ATTN=first), to time one against the other. That decode
+    /// reads a sequence's rows together too (`fold::Joined`), so the tiles have the shapes it leaves (`AttnOp::lib_decode`).
+    fn steps_first(&self, a: &AttnArgs) -> bool {
+        crate::tune!("GLYD_ENGINE_STEP_ATTN").as_deref() == Some("first") && self.steps.as_ref().is_some_and(|k| k.takes(a))
+    }
+
+    /// The tiles of a step's rows (`steps`) for those rows of the attention `a` over an indexer's picks that read every key. None where the GPU or the shape does not take them.
+    pub(super) fn picked_steps(&self, a: &AttnArgs) -> Option<&crate::kern::step_attn::StepTiles> {
+        self.steps.as_ref().filter(|k| k.picked && k.takes(a))
+    }
+
     /// Whether a prompt chunk of heads of `d` takes the kind's own prompt kernel (attn_pf_t), else the GPU library's.
     pub(crate) fn own_prompt(d: usize) -> bool {
         d <= 128
+    }
+
+    /// Whether no kernel of a prompt's rows but the warp kernels and the tiles made for it (`PromptTiles::takes_wider`) takes the attention `a`: sinks on heads that the GPU library's prompt attention reads, heads
+    /// of 192, values narrower than the head, a mask of the rows' keys, a bias by distance.
+    fn warps_alone(a: &AttnArgs) -> bool {
+        (a.sink != 0 && !KernAttn::own_prompt(a.d as usize)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0
+    }
+
+    /// The tiles copied ahead that a prompt's rows of the attention `a` take (`prompt`, which says what `sums` is); None: they keep the kernels before. Rows over 12-bit pages ask before the pages are unpacked.
+    fn prompt_tiles(&self, a: &AttnArgs, sums: PromptSums) -> Option<&crate::kern::prompt_attn::PromptTiles> {
+        self.tiles.as_ref().filter(|t| {
+            let asked = match sums {
+                PromptSums::Any => true,
+                PromptSums::ByPosition => t.by_position,
+                PromptSums::Exact | PromptSums::Given => false,
+            };
+            self.fa && asked && t.takes(super::rows::exact()) && a.sbf16 == 0 && (t.takes_wider(a) || !KernAttn::warps_alone(a))
+        })
     }
 
     /// A prompt chunk's attention of `a.n` rows into `a.out` over a bf16 cache, then the gate: the kind's own kernel for heads of 64 and 128 (a block of PF_ROWS
     /// rows of a key-value head's query heads), the GPU library's for heads of 256 and 512 (`lib`'s glyd_gpu_kv_prefill_bf16, the one its 12-bit pages' prompt
     /// attention is: `start` the rows' first position, as it takes them), the warp kernels where the tensor-core ones are off.
     ///
-    /// `alone`: each row's sums are to be those of its position alone, wherever its prompt was cut (exact replies, and a prompt's rows under an indexer's budget). The kind's
-    /// own kernel has its tiles of keys at multiples of their size whatever the piece, so it does that always. The library's begins them at the first row it is given, so it is given
+    /// `sums`: whether each row's sums are to be those of its position alone, wherever its prompt was cut (`PromptSums`). The tiles that are copied ahead and the kind's
+    /// own kernel have their tiles of keys at multiples of their size whatever the piece, so they do that always. The library's begins them at the first row it is given, so it is given
     /// one at a multiple of PROMPT_KEYS: the piece's rows up to the next such position in room of their own (`first`), behind rows no one reads, then the others where
     /// they are. For an attention that reads every key: a window's first key lies where its row is.
     ///
-    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for rows that are to be `alone` and for
-    /// scores that are rounded to bf16: those keep the kernels above, and an exact reply the bits it had.
+    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for scores that are rounded to bf16,
+    /// for rows under an indexer's budget on another class than a whole Hopper GPU (`PromptTiles::by_position`) and where replies are exact, however they are held so (`PromptSums::Exact`; on Hopper
+    /// `PromptTiles::takes` too): those keep the kernels above, and an exact reply the bits it had.
     ///
     /// # Safety
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
-    pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, alone: bool) -> Result<()> {
+    pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, sums: PromptSums) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
-        // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the warp kernels alone, `AttnOp::warp_only`; an
+        // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the tiles where the GPU has them for it, else the warp kernels alone, `AttnOp::warp_only`; an
         // attention with sinks too where the heads are the GPU library's, which adds none: the kind's own prompt kernel adds the sink to each row's sum as
         // the warp kernels do, kernels/attn.cu `at_sink`)
-        if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
-            return self.rows(s, a);
-        }
-        if let Some(tiles) = self.tiles.as_ref().filter(|_| !alone && a.sbf16 == 0) {
+        if let Some(tiles) = self.prompt_tiles(a, sums) {
             tiles.launch(s, a)?;
+        } else if !self.fa || KernAttn::warps_alone(a) {
+            return self.rows(s, a);
         } else if KernAttn::own_prompt(d) {
             let grid = [(n * g).div_ceil(PF_ROWS) as u32, nk as u32, 1];
             let pf = if d == 64 { self.pf64.sig() } else { self.pf128.sig() };
@@ -1188,7 +1258,7 @@ impl KernAttn {
                     s,
                 )
             };
-            let (lead, row, os) = (if alone { start % PROMPT_KEYS } else { 0 }, 2 * w as usize, a.os as i64);
+            let (lead, row, os) = (if matches!(sums, PromptSums::Any | PromptSums::Given) { 0 } else { start % PROMPT_KEYS }, 2 * w as usize, a.os as i64);
             let first = if lead == 0 { 0 } else { n.min(PROMPT_KEYS - lead) };
             if first > 0 {
                 let Some((room, most)) = self.first.as_ref().filter(|f| row <= f.1 && os == w) else {
@@ -1250,6 +1320,15 @@ impl KernAttn {
         }
         launch!(self.gate, [a.n as u32, a.nq as u32, 1], [a.d as u32, 1, 1], s; *a)
     }
+}
+
+/// What a check reads of the passes whose leading rows a sequence's rows read together (`Dyn::read_beside`): whether the rows' slots are taken from the pass's own list whatever their tables were made from
+/// (its planted fault), and of each such attention its rows, whether their list is another than the pass's own, and how far the furthest head of a row is from the parts kernel's, a share of its size.
+#[cfg(feature = "dev")]
+#[derive(Default)]
+pub(crate) struct Beside {
+    pub first_slots: bool,
+    pub read: Vec<(usize, bool, f64)>,
 }
 
 impl Dyn {
@@ -1382,16 +1461,82 @@ impl Dyn {
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
         (x.kc, x.vc, x.cap) = (kc, vc, self.ring_cap[a.ring] as i32);
-        if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() {
+        if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x) {
             self.lib_decode_at(a, k, &x, (tab, dup / a.dparts() * t), 0, true)?;
             self.ka.gate(s, &x)?;
         } else {
-            // (the parts kernel, a block a row, each row's keys through its own table; its merge gates)
+            // (a sequence's rows together in tiles, through its slot's table; or the parts kernel, a block a row, each row's keys through its own table. Either one's merge gates)
             (x.tab, x.tstride, x.part) = (tab, (dup * t) as i64, self.part.ptr);
             self.dcalls.set(self.dcalls.get() + 1);
-            self.ka.decode(s, &x)?;
+            // (rows whose tables are not this pass's first ones have no list of slots: the parts kernel, through the tables)
+            let of = self.row_slots(a.ring, k);
+            let exact = super::rows::exact() || self.exact_rows() || of.is_none();
+            self.attn_named(a, k, || self.ka.step(s, &x, of, exact))?;
+            #[cfg(feature = "dev")]
+            if !exact {
+                self.read_beside(&x)?;
+            }
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
+    }
+
+    /// The leading rows `x`, which a sequence's rows read together (`KernAttn::step`), read again by the parts kernel, each through its own table, where a check asks for it (`Beside`): how far the furthest
+    /// head of a row is from it.
+    ///
+    /// # Safety
+    /// As `KernAttn::decode`.
+    #[cfg(feature = "dev")]
+    unsafe fn read_beside(&self, x: &AttnArgs) -> Result<()> {
+        if self.beside.borrow().is_none() || !self.ka.steps.as_ref().is_some_and(|k| k.takes(x)) {
+            return Ok(());
+        }
+        let (rows, heads, d, os) = (x.n as usize, x.nq as usize, if x.dv == 0 { x.d } else { x.dv } as usize, x.os as usize);
+        let room = Buf::zeroed(2 * rows * os)?;
+        self.ka.decode(self.dev.stream, &AttnArgs { out: room.ptr, ..*x })?;
+        self.dev.sync()?;
+        let (mut got, mut want) = (vec![0u16; (rows - 1) * os + heads * d], vec![0u16; (rows - 1) * os + heads * d]);
+        crate::dev::read_dev(x.out, &mut got)?;
+        crate::dev::read_dev(room.ptr, &mut want)?;
+        let of = |v: u16| f32::from_bits((v as u32) << 16) as f64;
+        let off = |at: usize| -> f64 {
+            let (e, w) = got[at..at + d].iter().zip(&want[at..at + d]).fold((0f64, 0f64), |(e, w), (&g, &x)| (e + (of(g) - of(x)).powi(2), w + of(x).powi(2)));
+            match e == 0.0 {
+                true => 0.0,
+                false if (e / w).is_finite() => (e / w).sqrt(),
+                false => f64::INFINITY,
+            }
+        };
+        let furthest = (0..rows * heads).map(|i| off(i / heads * os + i % heads * d)).fold(0f64, f64::max);
+        let rt = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).expect("a pass's decode rows have their tables");
+        let own = rt.made.get().0 != rt.slot_at();
+        if let Some(b) = self.beside.borrow_mut().as_mut() {
+            b.read.push((rows, own, furthest));
+        }
+        Ok(())
+    }
+
+    /// What a prompt's rows ask of their attention (`PromptSums`).
+    pub(super) fn prompt_sums(&self) -> PromptSums {
+        if self.exact_rows() {
+            PromptSums::Exact
+        } else {
+            PromptSums::Any
+        }
+    }
+
+    /// `run`, the launch of attention `a` for `n` rows; a development build says the kernels it launched where it says the products' (GLYD_ENGINE_NAME_PRODUCTS).
+    fn attn_named(&self, a: &AttnOp, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.read_named(|| format!("attention of {} heads of {} over {}", a.nq, a.d, a.nk), n, run)
+    }
+
+    /// `attn_named` of any attention, by its name.
+    #[cfg_attr(not(feature = "dev"), allow(unused_variables))]
+    pub(super) fn read_named(&self, what: impl FnOnce() -> String, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        #[cfg(feature = "dev")]
+        if self.products.named() {
+            return self.launches_named(&what(), super::products::Of::Attention, n, run);
+        }
+        run()
     }
 
     /// The preparation of the pass's first `k` rows in one launch, each through its own block table (`attn_lead`): their queries, their keys and values, or both.
@@ -1430,6 +1575,10 @@ impl Dyn {
         let left = |k: &usize| ![Slot::Hid as usize, Slot::In as usize].contains(k);
         for k in super::follow::every_rows_slots(&p.d, brief.at).iter().enumerate().filter(|x| *x.1).map(|x| x.0).filter(left) {
             let (at, w) = (p.slots[k].ptr, p.d.widths[k] * 2);
+            if let Some(pairs) = brief.pairs {
+                self.gather_rows(at, at, pairs, n, w)?;
+                continue;
+            }
             // (in order, each to a place no later one is read from)
             for (to, &from) in self.guess_rows.iter().enumerate().filter(|(to, from)| to != *from) {
                 super::copy_d2d_async(at + (to * w) as u64, at + (from * w) as u64, w, self.dev.stream)?;
@@ -1465,7 +1614,7 @@ impl Dyn {
     }
 
     /// `attn_prep` of the queries, of the keys and values, or of both.
-    unsafe fn attn_prep_of(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64), (queries, keys): (bool, bool)) -> Result<()> {
+    pub(super) unsafe fn attn_prep_of(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64), (queries, keys): (bool, bool)) -> Result<()> {
         let mut x = a.args(n, p.d.eps);
         // (the kernel's heads are the query heads, then the key heads)
         x.nq = if queries { x.nq } else { 0 };
@@ -1591,7 +1740,7 @@ impl Dyn {
     }
 
     /// The attention of the prepared queries over the ring into Att: a decode row's (n up to the step's rows, or a verify pass's) in parts, a prompt chunk's whole.
-    unsafe fn attn_read(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
+    pub(super) unsafe fn attn_read(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
         let s = self.dev.stream;
         let mut x = a.args(n, p.d.eps);
         x.qo = p.slot(Slot::Qo) + self.rows_before(a.nq * a.d);
@@ -1642,10 +1791,13 @@ impl Dyn {
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
-        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) {
+        // (on whole Hopper GPUs alone: another class whose bf16 caches take the tiles keeps the library's prompt attention over the pages. A development build's GLYD_ENGINE_PAGES_IN_TILES=0: that for every class)
+        let whole = crate::kern::step_attn::class_takes(self.dev.cc, self.dev.sms) && crate::tune!("GLYD_ENGINE_PAGES_IN_TILES").is_none_or(|v| v != "0");
+        let tiles = twelve && whole && self.ka.prompt_tiles(&x, self.prompt_sums()).is_some();
+        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) && !tiles {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
-            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits, but where a bf16 cache's takes `KernAttn::tiles`: those
-            // differ from it in their last bits)
+            // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits. Where a bf16 cache's rows take the tiles (`KernAttn::prompt_tiles`) on a whole Hopper GPU, these do
+            // too, below, from the pages unpacked: the unpacking is a small part of the attention's own time)
             self.kv12_prefill(a, n, x.qo, x.out)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
@@ -1662,7 +1814,7 @@ impl Dyn {
         };
         if decode {
             // (a verify pass's rows by the decode step's kernel, each row at its own position: a step's sums)
-            if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() {
+            if self.ldec.is_some() && std::ptr::eq(p, &self.big) && a.lib_decode() && !self.ka.steps_first(&x) {
                 // (the library's decode, the 12-bit pages' too: the same bits over either cache)
                 self.lib_decode(a, n, &x)?;
                 self.ka.gate(s, &x)?;
@@ -1673,17 +1825,17 @@ impl Dyn {
                 _ => self.part.ptr,
             };
             self.dcalls.set(self.dcalls.get() + 1);
-            self.ka.decode(s, &x)?;
+            self.attn_named(a, n, || self.ka.step(s, &x, None, super::rows::exact() || self.exact_rows()))?;
         } else if both {
             self.ka.rows(s, &x)?;
         } else {
-            self.ka.prompt(&self.lib, s, &x, self.start.get(), self.exact_rows())?;
+            self.attn_named(a, n, || self.ka.prompt(&self.lib, s, &x, self.start.get(), self.prompt_sums()))?;
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
     }
 }
 
-/// attncheck's prompt rows whose sums are to be those of their positions alone (`KernAttn::prompt`'s `alone`): in one call, and cut into several.
+/// attncheck's prompt rows whose sums are to be those of their positions alone (`PromptSums`): in one call, and cut into several.
 #[cfg(feature = "dev")]
 const ALONE: &str = "a prompt's rows, each by its position alone";
 #[cfg(feature = "dev")]
@@ -1889,8 +2041,8 @@ pub fn check() -> Result<bool> {
                 // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
                 unsafe {
                     match how {
-                        "a prompt's rows on the tensor cores" => k.prompt(&lib, dev.stream, &x, p0, false)?,
-                        ALONE => k.prompt(&lib, dev.stream, &x, p0, true)?,
+                        "a prompt's rows on the tensor cores" => k.prompt(&lib, dev.stream, &x, p0, PromptSums::Any)?,
+                        ALONE => k.prompt(&lib, dev.stream, &x, p0, PromptSums::Exact)?,
                         SPLIT => {
                             for (i, &from) in [0].iter().chain(&cuts).enumerate() {
                                 let to = cuts.get(i).copied().unwrap_or(n);
@@ -1903,7 +2055,7 @@ pub fn check() -> Result<bool> {
                                     gate: if x.gate == 0 { 0 } else { x.gate + row },
                                     ..x
                                 };
-                                k.prompt(&lib, dev.stream, &piece, p0 + from, true)?;
+                                k.prompt(&lib, dev.stream, &piece, p0 + from, PromptSums::Exact)?;
                             }
                         }
                         "a prompt's rows, a warp a head" => k.rows(dev.stream, &x)?,
@@ -2004,6 +2156,8 @@ pub fn check() -> Result<bool> {
         }
     }
     ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
+    ok &= crate::kern::step_attn::check(&dev, &mut rnd)?;
+    ok &= crate::kern::mla_tiles::check(&dev, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)
 }

@@ -72,6 +72,8 @@ A model with tables read by rows (Qwen 4's n-gram tables and its embedding: 42 G
 start says so: "Its tables read by rows (39.1 GiB) are read into the computer's memory behind the start". `top` then shows them as the server's memory (RES, and
 SHR beside it). They are file pages: `free` still counts them as `available`, and the system hands them to any program that asks for memory; the server then
 reads its rows from the disk again. To keep more memory out of their reach, raise the margin: `glyd serve MODEL --host-margin 32` (GiB).
+Where the GPU has room left once the context, the users and the guesses have theirs, the embedding is on the GPU and not among those tables: `glyd fit MODEL` says so,
+with the bytes it takes there. Nothing is given up for it.
 
 ## The first minutes of a server on a cloud volume are slower
 

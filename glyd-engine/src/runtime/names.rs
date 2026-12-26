@@ -487,6 +487,10 @@ pub mod part {
         ("pair_before", "candidate_selector.predecessor_codebook"),
         ("pair_after", "candidate_selector.successor_codebook"),
     ];
+    /// A DSpark drafter's Markov head, the same choice without the row's state (`kinds::PairPick::state`).
+    pub const DSPARK_MARKOV: Roles = &[("pair_before", "markov_head.markov_w1.weight"), ("pair_after", "markov_head.markov_w2.weight")];
+    /// The logit a head that joins each row's softmax, of a drafter that has one (`attention_sink_bias`).
+    pub const DFLASH_SINKS: Roles = &[("sinks", "self_attn.attention_sink_bias")];
     /// DFlash2's convolutions (`kinds::BlockConv`), a layer's attention's and its MLP's.
     pub const DFLASH_ATTN_CONV: Roles = &[("conv_base", "attention_conv.base_kernel"), ("conv_proj", "attention_conv.kernel_projection.weight")];
     pub const DFLASH_MLP_CONV: Roles = &[("conv_base", "mlp_conv.base_kernel"), ("conv_proj", "mlp_conv.kernel_projection.weight")];
