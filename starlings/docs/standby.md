@@ -136,6 +136,9 @@ command it was started with first.
 - More than half of the machines must be left, however many of them stand by. Where they are not, or
   where every machine that holds a copy is lost, the cluster waits for one to come back.
 - A cluster of two machines has no standby: with one lost, neither side is more than half.
+- Where a standby is lost together with the coordinator, a word that a machine had given it just before
+  cannot be asked back, and that machine is for another only once the word has ended with its time: a
+  takeover may then take 40 seconds in a cluster of five.
 - What the operator changes in the last seconds before the coordinator is lost may not have reached a
   standby yet. `cluster nodes` on the new one says what holds.
 - Whoever has root access to the first machine or to a standby can act as the cluster's authority.
