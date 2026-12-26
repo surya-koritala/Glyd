@@ -835,9 +835,14 @@ impl Lengths {
         of
     }
 
-    fn hold(self, guesses: usize) -> Lengths {
+    pub(crate) fn hold(self, guesses: usize) -> Lengths {
         let held = self.guesses.iter().position(|&g| g == guesses).filter(|_| self.guesses.len() > 1);
         Lengths { held, ..self }
+    }
+
+    /// The guesses of the blocks whose length is held.
+    pub(crate) fn held(&self) -> Option<usize> {
+        self.held.map(|at| self.guesses[at])
     }
 
     /// Whether there is a length to choose.

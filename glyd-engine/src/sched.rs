@@ -2620,7 +2620,8 @@ impl<B: ModelStep> Sched<B> {
             lookup,
             copies,
             heads,
-            heads_all: false,
+            // (a development build's GLYD_ENGINE_EVERY_GUESS=all: every guess of the head at any number of users, whatever the steps' times say, to hold the choice by them against it)
+            heads_all: crate::tune!("GLYD_ENGINE_EVERY_GUESS").as_deref() == Some("all"),
             heads_kept: Default::default(),
             heads_sure: Default::default(),
             heads_say: false,
@@ -7051,7 +7052,10 @@ impl<B: ModelStep> Sched<B> {
             false => 0,
         };
         if self.heads_all {
-            return next.iter().map(|s| (s.id, most(s))).collect();
+            // (of a block whose length is held, all that it has)
+            let long = self.lengths.held().unwrap_or(usize::MAX);
+            self.be.head_length(long);
+            return next.iter().map(|s| (s.id, most(s).min(long))).collect();
         }
         // (plain steps timed first, or again: no guess rides in them, and the head reads their rows after the last)
         if !next.is_empty() && !self.active.iter().any(|s| s.prefilling) && self.worth.trial(next.len()) {
@@ -9438,6 +9442,31 @@ pub(crate) mod tests {
                     None => assert!(!s.worth.on(4), "{what}: a head that costs six steps a round is followed on, after {all} passes"),
                 }
             }
+        }
+    }
+
+    /// With every guess asked for and the length of the blocks held, each round has all the guesses of a block of that length for every reply, however little they are worth by the times: the bases that two forms
+    /// of a kernel are compared on. The replies are the ones with none.
+    #[test]
+    fn a_block_of_a_held_length_runs_whole_where_every_guess_is_asked_for() {
+        for (held, want) in [(3, 3), (7, 7), (5, 15)] {
+            let mut f = riding(4, 1024, 128, 64);
+            (f.head, f.head_blocks, f.wrong_every, f.sure) = (15, vec![3, 7, 15], 3, Some([0.9, 0.1]));
+            let mut s = Sched::new(f, 4).keeping(false);
+            // (a row that costs ten steps: by the times no guess would run)
+            s.heads_priced(|rows| if rows > 4 { 1e7 } else { 1e6 }, |_| 0.2);
+            (s.heads_all, s.lengths) = (true, s.lengths.clone().hold(held));
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 200).0).collect();
+            run(&mut s);
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 200), Finish::Length), "request {k}, held at {held}");
+            }
+            let whole = s.be.block_passes.iter().filter(|&&g| g == want).count();
+            assert!(whole > 20 && whole == s.be.block_passes.len(), "held at {held}: {whole} of {} blocks have {want} guesses", s.be.block_passes.len());
+            // (all but the last of a reply, which has no room for them)
+            let (rows, guesses) = (s.stats.drafts[0] as usize, s.stats.drafts[1] as usize);
+            assert!(rows > 80 && guesses * 10 >= 9 * rows * want, "held at {held}: {guesses} guesses in {rows} rows");
         }
     }
 
