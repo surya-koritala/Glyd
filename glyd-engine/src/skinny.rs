@@ -162,7 +162,8 @@ pub struct SkinnyKern {
     begins: Begins,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
-    /// Whether the products of 1 to 16 rows by the smaller matrices (`first_rows`) are the tile's too: only where a development build asks for it (GLYD_ENGINE_SMALL_TILE=1), to time the one beside the other.
+    /// Whether the products of 1 to 16 rows by the smaller matrices (`first_rows`) are the tile's too: only where a development build asks for it (GLYD_ENGINE_SMALL_TILE=1), to time the one beside the other, each product alone
+    /// and a step's launches one behind another: the tile begins before the launch before it has ended, which the library's product does not.
     small: bool,
     /// GLYD_ENGINE_TILES=all (a development build's, for checks on small models): that tile takes every matrix it can, whatever its size (`first_shape`).
     first_all: bool,
@@ -1351,12 +1352,14 @@ mod bench {
         ones: Buf,
         /// What the launches of a layer write, in their order, each with its values a row; and last of all the copy of the last one's, which a copy queued right behind that launch makes.
         out: Vec<(Buf, usize)>,
+        /// The library's workspace and counts, for the products it has.
+        lib: (Buf, Buf),
     }
 
     impl Chain<'_> {
         /// The launches of all layers for `m` rows, their products begun as `begins` says. Every launch reads what the one before it wrote, but for the second of the two products that stand side by side: it reads
-        /// what the launch two before it wrote. `Unwaited`: the first product of each layer alone, whose rows a norm is still writing (the others keep their wait: no two products may count in the same places at once).
-        fn queue(&self, kern: &mut SkinnyKern, begins: Begins, m: usize) -> Result<()> {
+        /// what the launch two before it wrote. `by_size`: the products of the smaller matrices (`first_rows`) are the library's, as a step has them; else all are the tile's. `Unwaited`: the first product of each layer alone, whose rows a norm is still writing (the others keep their wait: no two products may count in the same places at once).
+        fn queue(&self, kern: &mut SkinnyKern, (begins, by_size): (Begins, bool), m: usize) -> Result<()> {
             use crate::kern::steps::{lists, Rows};
             let s = self.dev.stream;
             let [d, f, q, o] = self.dims;
@@ -1368,6 +1371,14 @@ mod bench {
             };
             let mut product = |w: &Dev1, x: u64, y: u64, begins: Begins| {
                 kern.begins = begins;
+                if by_size && !first_rows(w.pack.rows as usize, w.pack.cols as usize) {
+                    let (ws, done) = &self.lib;
+                    // SAFETY: as above; `chain` made the workspace for every matrix and number of rows here.
+                    return match unsafe { crate::fold::linear(&w.pack, x, m as i64, y, ws.ptr, ws.bytes, done.ptr, s)? } {
+                        true => Ok(()),
+                        false => err("the library has no product of these rows"),
+                    };
+                }
                 // SAFETY: as above; no launch here writes a matrix.
                 unsafe { kern.first(s, &w.pack, x, (y, false), m) }
             };
@@ -1405,7 +1416,8 @@ mod bench {
 
     /// `--chain [--dims HIDDEN,INNER,QKV,OUT (3840,15360,8192,4096)] [--layers N (8)] [--bits 13] [--m 1,4,16] [--tries N (20)] [--plant]`: the launches of a few layers' matrices and of the norms and the
     /// activation between them, one behind another as a step has them, with products that begin after the launch before them has ended and with products that begin before (`Begins`), in a stream and in a
-    /// graph that is launched again and again: the same bits of all they write in every try, and the time of a layer each way. `--plant`: products that begin early and do not wait, whose bits have to be others.
+    /// graph that is launched again and again: the same bits of all they write in every try, and the time of a layer each way. Where one of the matrices is a smaller one (`first_rows`), a third way too: such matrices' products by
+    /// the library, which begin after the launch before them, between the others that begin early; its bits are its own, the same in every try. `--plant`: products that begin early and do not wait, whose bits have to be others.
     fn chain(dev: &Dev, kern: &mut SkinnyKern, a: &Args) -> Result<()> {
         let list = |name: &str, default: &str| -> Result<Vec<usize>> {
             a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
@@ -1429,8 +1441,21 @@ mod bench {
         let ones = Buf::new(d.max(o) * 2)?;
         ones.write(0, &vec![bf16(1.0); d.max(o)])?;
         let out = [d, 2 * f, f, d, d, q, q, o, d, d].iter().map(|&k| Ok((Buf::zeroed(FIRST_ROWS * k * 2)?, k))).collect::<Result<Vec<_>>>()?;
-        let c = Chain { dev, rows: crate::kern::steps::RowKern::load(dev)?, layers, dims, from, ones, out };
+        let small = packs.iter().any(|p| !first_rows(p.rows, p.cols));
+        let mut need = 16;
+        for p in &packs {
+            for m in 1..=FIRST_ROWS {
+                need = need.max(crate::fold::linear_workspace(false, p.rows as i64, p.cols as i64, m as i64)?.unwrap_or(0));
+            }
+        }
+        let lib = (Buf::zeroed(need)?, Buf::zeroed(4 << 18)?);
+        let c = Chain { dev, rows: crate::kern::steps::RowKern::load(dev)?, layers, dims, from, ones, out, lib };
         let early = if plant { Begins::Unwaited } else { Begins::Early };
+        // (each way, and which of the serial ones it is held to)
+        let ways: &[((Begins, bool), bool)] = match small && !plant {
+            true => &[((Begins::After, false), false), ((Begins::Early, false), false), ((Begins::Early, true), true)],
+            false => &[((Begins::After, false), false), ((early, false), false)],
+        };
         let t = Timer::new()?;
         let (mut compared, mut bad) = (0, 0);
         println!(
@@ -1440,32 +1465,37 @@ mod bench {
         );
         for m in list("m", "1,4,16")?.into_iter().filter(|m| (1..=FIRST_ROWS).contains(m)) {
             c.spoil()?;
-            c.queue(kern, Begins::After, m)?;
-            let want = c.wrote(m)?;
-            if want.iter().flatten().any(|&v| v & 0x7F80 == 0x7F80) {
+            c.queue(kern, (Begins::After, false), m)?;
+            let mut wants = vec![c.wrote(m)?];
+            if ways.len() == 3 {
+                c.spoil()?;
+                c.queue(kern, (Begins::After, true), m)?;
+                wants.push(c.wrote(m)?);
+            }
+            if wants.iter().flatten().flatten().any(|&v| v & 0x7F80 == 0x7F80) {
                 return err(format!("{m} rows: a chain with values that are no numbers"));
             }
             for in_graph in [false, true] {
                 let place = if in_graph { "in a graph" } else { "in a stream" };
                 let graphs = match in_graph {
-                    true => Some([dev.capture(|| c.queue(kern, Begins::After, m))?, dev.capture(|| c.queue(kern, early, m))?]),
+                    true => Some(ways.iter().map(|(way, _)| dev.capture(|| c.queue(kern, *way, m))).collect::<Result<Vec<_>>>()?),
                     false => None,
                 };
                 let mut go = |way: usize| match &graphs {
                     // SAFETY: the chain's buffers, matrices and kernels are alive, and its graphs are launched on the stream they were captured on.
                     Some(g) => unsafe { g[way].launch(dev.stream) },
-                    None => c.queue(kern, [Begins::After, early][way], m),
+                    None => c.queue(kern, ways[way].0, m),
                 };
-                let mut others = [0; 2];
+                let mut others = vec![0; ways.len()];
                 for _ in 0..tries {
                     for (way, others) in others.iter_mut().enumerate() {
                         c.spoil()?;
                         go(way)?;
-                        *others += usize::from(c.wrote(m)? != want);
+                        *others += usize::from(c.wrote(m)? != wants[usize::from(ways[way].1)]);
                         compared += 1;
                     }
                 }
-                let mut us = [f64::MAX; 2];
+                let mut us = vec![f64::MAX; ways.len()];
                 for _ in 0..5 {
                     for (way, us) in us.iter_mut().enumerate() {
                         const REPS: usize = 10;
@@ -1480,12 +1510,11 @@ mod bench {
                 let wrong: usize = others.iter().sum();
                 bad += wrong;
                 println!(
-                    "{} {m:>2} rows, {place}: a layer {:.1} us with products after the launch before them, {:.1} with products that begin early; of {tries} tries each {} and {} have other bits",
+                    "{} {m:>2} rows, {place}: a layer {:.1} us with products after the launch before them, {:.1} with products that begin early{}; of {tries} tries each {others:?} have other bits",
                     if wrong == 0 { "ok  " } else { "FAIL" },
                     us[0],
                     us[1],
-                    others[0],
-                    others[1]
+                    us.get(2).map(|us| format!(", {us:.1} with the library's products of the smaller matrices between them")).unwrap_or_default()
                 );
             }
         }
