@@ -31,6 +31,9 @@ pub struct Ahead {
     passes: [f32; 20],
     /// The straight line of the passes' times by their prompt tokens.
     line: Line,
+    /// For checks that give the steps their times: a pass's own is not taken.
+    #[cfg(test)]
+    pub still: bool,
 }
 
 /// The straight line through the last some 32 passes that hold prompts, by the least squares: their number, prompt tokens, time and products, each pass counting less than the one after it.
@@ -81,6 +84,10 @@ impl Ahead {
 
     /// A pass of `tokens` prompt tokens (and its rows) took `ns`.
     pub fn pass_took(&mut self, tokens: usize, ns: u64) {
+        #[cfg(test)]
+        if self.still {
+            return;
+        }
         let seen = &mut self.passes[Self::size(tokens)];
         // (one far off the others counts here too as four times what a pass of its size takes)
         let most = if *seen > 0.0 { 4.0 * *seen as f64 * tokens as f64 } else { f64::MAX };

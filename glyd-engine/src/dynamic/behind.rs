@@ -434,7 +434,8 @@ impl Dyn {
         let Some(q) = self.follows.as_ref().filter(|f| f.is_behind()).and_then(|f| f.queue.as_ref()) else { return Ok(()) };
         let asks: Vec<usize> = slots.iter().map(|&(slot, _)| q.asks.of(slot, q.deep)).collect();
         let writes = self.draft.as_ref().is_some_and(|x| !head::reads_rings(&x.p.d));
-        let block = self.draft.as_ref().and_then(|x| block::front(&x.p.d)).map(|f| (f.0, f.0 - f.2));
+        // (no more than a block has whose length was chosen since they were asked for: `ModelStep::head_length`)
+        let block = self.draft.as_ref().and_then(|x| block::front(&x.p.d)).map(|f| (f.0, self.block_guesses(f.0, f.2)));
         let mut wants = Vec::with_capacity(slots.len());
         for (&(slot, rows), asked) in slots.iter().zip(asks) {
             if let Some((each, most)) = block {

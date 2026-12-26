@@ -479,6 +479,8 @@ pub(super) struct BlockRun {
     /// Whether a block has the rows of the guesses asked of it and no more (`rows_for`), and the rows of each block of the pass that runs.
     cut: bool,
     each: std::cell::Cell<usize>,
+    /// The rows of the blocks to come where a shorter length than the whole one's was chosen (`Dyn::set_block_length`); 0: whole ones.
+    short: std::cell::Cell<usize>,
     /// The guessing rows it has that room for; and the lists of the passes (`lay`), as the host writes them and on the GPU, with how many of their values are taken since the GPU was waited for last. Some
     /// values a guess: of the small things that `planned` counts (`SMALL`).
     rows: usize,
@@ -585,6 +587,7 @@ impl BlockRun {
             scores,
             own: None,
             cut,
+            short: Default::default(),
             each: block.into(),
             rows,
             host: Pinned::new(listed)?,
@@ -628,9 +631,11 @@ impl BlockRun {
         self.moves.get()
     }
 
-    /// The rows of a block of the drafter `h` of which `k` guesses are asked: those up to the last of them where the rows after it change nothing before them (`cuts`), else all of it.
+    /// The rows of a block of the drafter `h` of which `k` guesses are asked: those up to the last of them where the rows after it change nothing before them (`cuts`), else all of it, or all of the shorter
+    /// one that was chosen (`Dyn::set_block_length`).
     fn rows_for(&self, h: &ModelDesc, k: usize) -> usize {
         let Some((block, _, first, _)) = front(h) else { return 0 };
+        let block = Some(self.short.get()).filter(|&s| s > 0 && first + k <= s).unwrap_or(block);
         match self.cut || self.astray.get() == Some(Astray::Cut) {
             true => rows_asked(block, first, k),
             false => block,
@@ -674,6 +679,18 @@ impl BlockRun {
         self.lists_read();
         Ok(())
     }
+}
+
+/// The fewest rows of a block that is chosen: with fewer it has a guess or two, for a pass that takes nearly as long.
+const SHORTEST: usize = 4;
+
+/// The guesses of the blocks among which the scheduler chooses by what each length makes, of a drafter whose whole block is of `block` rows, the first `first` of which guess nothing: a whole one, one of half as
+/// many rows, and on, the shortest first.
+fn lengths_of(block: usize, first: usize) -> Vec<usize> {
+    let rows = std::iter::successors(Some(block), |b| Some(b / 2)).take_while(|&b| b >= SHORTEST.max(first + 1));
+    let mut all: Vec<usize> = rows.take(crate::draft::LENGTHS).map(|b| b - first).collect();
+    all.reverse();
+    all
 }
 
 /// How many of a row's best tokens are left out of its candidates: none, but by the planted fault.
@@ -960,6 +977,30 @@ impl Dyn {
     #[cfg(feature = "dev")]
     pub(crate) fn guesses_by_blocks(&self) -> bool {
         self.draft.as_ref().is_some_and(|dr| super::head::by_blocks(&dr.p.d))
+    }
+
+    /// `ModelStep::head_lengths`: of a drafter that guesses in blocks behind the scheduler's steps. (A development build that says how blocks are cut has them as it says: `cut_asked`.)
+    pub(super) fn block_lengths(&self) -> Vec<usize> {
+        let front = self.draft.as_ref().and_then(|dr| front(&dr.p.d)).filter(|_| self.kblock.is_some() && cut_asked().is_none());
+        front.map_or(Vec::new(), |(block, _, first, _)| lengths_of(block, first))
+    }
+
+    /// `ModelStep::head_length`.
+    pub(super) fn set_block_length(&self, guesses: usize) {
+        if let (Some((block, _, first, _)), Some(kb)) = (self.draft.as_ref().and_then(|dr| front(&dr.p.d)), &self.kblock) {
+            kb.short.set(if guesses < block - first { first + guesses } else { 0 });
+        }
+    }
+
+    /// The guesses a block has room for: of those the scheduler chose, or a whole one's.
+    pub(super) fn block_guesses(&self, block: usize, first: usize) -> usize {
+        self.kblock.as_ref().map(|b| b.short.get()).filter(|&s| s > first).unwrap_or(block) - first
+    }
+
+    /// `ModelStep::head_ran`: the guesses of a block of the pass that ran last.
+    pub(super) fn block_ran(&self) -> usize {
+        let first = self.draft.as_ref().and_then(|dr| front(&dr.p.d)).map_or(0, |f| f.2);
+        self.kblock.as_ref().map_or(0, |b| b.rows_now().saturating_sub(first))
     }
 
     /// The rows of a whole block of a block draft model and those of one of which `k` guesses are asked in a pass that follows a step (`BlockRun::rows_for`); None for a head of another form.
@@ -1529,6 +1570,11 @@ mod tests {
         assert!(!of("a DFlash release", 2688, 131_072, 52).0);
         // (a block whose first row guesses too: one guess has two rows)
         assert_eq!((super::rows_asked(16, 0, 1), super::rows_asked(16, 0, 16)), (2, 16));
+        // (the lengths a block is chosen among, by their guesses)
+        assert_eq!(
+            [(16, 1), (16, 0), (8, 1), (10, 2), (7, 1), (4, 1), (64, 1)].map(|(b, f)| super::lengths_of(b, f)),
+            [vec![3, 7, 15], vec![4, 8, 16], vec![3, 7], vec![3, 8], vec![6], vec![3], vec![7, 15, 31, 63]]
+        );
     }
 
     /// The taps of a model of several residual streams: the mean at the end of each target layer, before the head's mix after the last; the one row of them after the next layer's first mix, which is
