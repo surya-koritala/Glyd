@@ -208,24 +208,24 @@ fn layer_of(name: &str) -> Option<usize> {
 }
 
 impl Dyn {
-    /// `lin_as`, held where `products` asks for the matrix's layer.
+    /// `run`, which makes the product y [m, rows] = x [m, cols] by `w` (`lin_as`, or a launch that makes another one with it), held where `products` asks for the matrix's layer.
     ///
     /// # Safety
     /// As `lin`.
-    pub(super) unsafe fn lin_held(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+    pub(super) unsafe fn lin_held(&self, w: &Mat, (x, m, y): (u64, usize, u64), run: &dyn Fn() -> Result<()>) -> Result<()> {
         if let Some(at) = self.products.draft_of(w) {
             // SAFETY: as the caller's.
-            return self.hold_own(w, at, (x, m, y), false, &|| unsafe { self.lin_as(w, x, m, y) });
+            return self.hold_own(w, at, (x, m, y), false, run);
         }
         let mat = self.big.mats.iter().position(|v| std::ptr::eq(v, w));
         let name = mat.and_then(|k| self.big.d.mats[k].members.iter().find(|n| layer_of(n).is_some()).cloned());
-        let (Some(mat), Some(name)) = (mat, name) else { return self.lin_as(w, x, m, y) };
+        let (Some(mat), Some(name)) = (mat, name) else { return run() };
         let layer = layer_of(&name);
         if !layer.is_some_and(|l| self.products.asks(l)) {
-            return self.lin_as(w, x, m, y);
+            return run();
         }
         // SAFETY: as the caller's.
-        self.hold_own(w, (mat, name), (x, m, y), false, &|| unsafe { self.lin_as(w, x, m, y) })
+        self.hold_own(w, (mat, name), (x, m, y), false, run)
     }
 
     /// `lin_wide_as`, held where `products` asks for the LM head and `w` is the model's own, or where it is a draft model's.

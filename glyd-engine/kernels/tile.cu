@@ -200,6 +200,18 @@ template <class Fmt, int MT, int RBB, int KW, int NB, bool ANEW = false, int TUR
     static_assert(S <= THREADS && KW == 2 && (!LOSSLESS<Fmt> || (TURN == 1 && 16 * 32 == Lossless::EXC)));
 };
 
+// A second matrix of a launch (`tile_body`'s TWO): of the same layout and columns, multiplied by the same rows of x. Its row blocks' groups are counted behind the first one's, so that the blocks of the launch share out the
+// stages of both as they share out one matrix's, and its products go to a place of their own.
+struct Second {
+    const unsigned char *data, *scales;
+    unsigned base;
+    unsigned short* y;
+    int N;
+};
+// (a matrix of the exact four-bit layout has the exponent of its scales for itself)
+template <class Fmt> __device__ __forceinline__ void turn_to(Fmt&, unsigned) {}
+__device__ __forceinline__ void turn_to(Int4H2& f, unsigned base) { f.base = base; }
+
 template <int WHICH> struct Part { static constexpr int OF = WHICH; };  // (what of a stage is copied, `copies` below: 1 its columns of x, 2 its weights, 3 both)
 
 // K a multiple of 32 KW, N of 64, M at most the tile's rows. parts: two of the tile's sums a block of the grid; done: two counts for each group of RBB row blocks, 0 before and after. wide: y of floats, the sums as they are.
@@ -207,12 +219,20 @@ template <int WHICH> struct Part { static constexpr int OF = WHICH; };  // (what
 // early: the launch may have begun before the one just before it on the stream ended (`earlier_done`, engine.cu). The weights of the first stages are asked for at once; x, y, parts and done are touched only behind the wait. The
 // weights are the pack's own bytes, which no kernel of a step writes. That order, the weights, then the wait, then x, is humming's (humming-kernels 0.1.20, https://github.com/vllm-project/humming:
 // include/humming/kernel/humming.cuh; Copyright Humming contributors; Apache License 2.0).
-template <class Fmt, int MT, int RBB, int KW, int NB, int RUN = 0, int TURN = 1>
-__device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, bool wide, float4* __restrict__ parts, int* __restrict__ done, bool early = false) {
+// TWO: the products by `second` too, in the same launch.
+template <class Fmt, int MT, int RBB, int KW, int NB, int RUN = 0, int TURN = 1, bool TWO = false>
+__device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restrict__ x, unsigned short* __restrict__ y, int N, int K, int M, bool wide, float4* __restrict__ parts, int* __restrict__ done, bool early = false,
+                                          const Second& second = Second{}) {
+    static_assert(!TWO || !LOSSLESS<Fmt>);
     using C = Tile<Fmt, MT, RBB, KW, NB, (RUN > 0), TURN>;
     extern __shared__ int4 sh[];
     __shared__ int came;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, rb = warp % RBB, kw = warp / RBB, RB = N / 64, G = (RB + RBB - 1) / RBB, S = K / (32 * KW);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, rb = warp % RBB, kw = warp / RBB, RB = N / 64, S = K / (32 * KW);
+    const int G1 = (RB + RBB - 1) / RBB, G = G1 + (TWO ? (second.N / 64 + RBB - 1) / RBB : 0);
+    // Whether a group is the second matrix's; its first row block there, and the row blocks of its matrix.
+    const auto other = [&](int group) { return TWO && group >= G1; };
+    const auto first_of = [&](int group) { return (other(group) ? group - G1 : group) * RBB; };
+    const auto blocks_of = [&](int group) { return other(group) ? second.N / 64 : RB; };
     const uint32_t nb = gridDim.x, me = blockIdx.x, all = (uint32_t)(G * S);
     const auto cut = [&](uint32_t b) { return (int)(b * all / nb); };
     const int u0 = cut(me), u1 = cut(me + 1);
@@ -221,13 +241,14 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
         return;
     }
     int g = u0 / S, s = u0 - g * S;
+    if (other(g)) turn_to(f, second.base);
 
     // The copies: this thread's pieces of a stage, from places stepped on by a stage at a time (a group's stages are its row blocks' whole rows, so that the next group's begin RBB - 1 row blocks on).
     const uint32_t base = (uint32_t)__cvta_generic_to_shared(sh);
     const int xr = tid / C::XR, xc = tid % C::XR, x_way = K / 8, w_way = K / 16 * C::SB, s_way = K / 32 * 8;
     const uint32_t x_to = base + 16 * (xr * C::XR + (xc ^ (xr & 7 & (C::XR - 1)))), w_to = base + 16 * (C::X + tid), s_to = base + 16 * (C::X + C::W + tid);
     const int4 *const x4 = (const int4*)x, *const w4 = (const int4*)f.data, *const s4 = (const int4*)scales_of(f);
-    int fu = u0, fs = s, fg = g, x_at = xr * x_way + xc + s * C::XR, w_at = g * RBB * w_way + s * C::WR, s_at = (g * RBB + tid / C::SR) * s_way + s * C::SR + tid % C::SR, x_d[C::XN], w_d[C::WN];
+    int fu = u0, fs = s, fg = g, x_at = xr * x_way + xc + s * C::XR, w_at = first_of(g) * w_way + s * C::WR, s_at = (first_of(g) + tid / C::SR) * s_way + s * C::SR + tid % C::SR, x_d[C::XN], w_d[C::WN];
     bool x_has[C::XN], w_has[C::WN], s_has;
 #pragma unroll
     for (int i = 0; i < C::XN; i++) x_d[i] = i * (C::THREADS / C::XR) * x_way, x_has[i] = xr + i * (C::THREADS / C::XR) < (M < C::TM ? M : C::TM);
@@ -235,8 +256,8 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
     for (int i = 0; i < C::WN; i++) w_d[i] = (tid + C::THREADS * i) / C::WR * w_way + (tid + C::THREADS * i) % C::WR;
     const auto group = [&]() {
 #pragma unroll
-        for (int i = 0; i < C::WN; i++) w_has[i] = tid + C::THREADS * i < C::W && fg * RBB + (tid + C::THREADS * i) / C::WR < RB;
-        s_has = !LOSSLESS<Fmt> && tid < C::S && fg * RBB + tid / C::SR < RB;
+        for (int i = 0; i < C::WN; i++) w_has[i] = tid + C::THREADS * i < C::W && first_of(fg) + (tid + C::THREADS * i) / C::WR < blocks_of(fg);
+        s_has = !LOSSLESS<Fmt> && tid < C::S && first_of(fg) + tid / C::SR < blocks_of(fg);
     };
     group();
     // The lossless layout: where the runs of exceptions of this warp's two steps begin and end, for the stages in shared memory, the one that is read first (`runs`), and for the next one to be fetched (`soon`): asked for a stage
@@ -271,13 +292,18 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
                     if (x_has[i]) glib::cp_async16(x_to + to + 16 * i * C::THREADS, x4 + (x_at + x_d[i]), 16);
             }
             if constexpr (WEIGHTS) {
+                const int4 *const w = other(fg) ? (const int4*)second.data : w4, *const sc = other(fg) ? (const int4*)second.scales : s4;
 #pragma unroll
                 for (int i = 0; i < C::WN; i++)
-                    if (w_has[i]) glib::cp_async16(w_to + to + 16 * i * C::THREADS, w4 + (w_at + w_d[i]), 16);
-                if (s_has) glib::cp_async16(s_to + to, s4 + s_at, 16);
+                    if (w_has[i]) glib::cp_async16(w_to + to + 16 * i * C::THREADS, w + (w_at + w_d[i]), 16);
+                if (s_has) glib::cp_async16(s_to + to, sc + s_at, 16);
             }
             fu++, x_at += C::XR, w_at += C::WR, s_at += C::SR;
-            if (++fs == S) fs = 0, fg++, x_at -= x_way, w_at += (RBB - 1) * w_way, s_at += (RBB - 1) * s_way, group();
+            if (++fs == S) {
+                fs = 0, fg++, x_at -= x_way, w_at += (RBB - 1) * w_way, s_at += (RBB - 1) * s_way;
+                if (TWO && fg == G1) w_at = 0, s_at = tid / C::SR * s_way + tid % C::SR;  // (the second matrix's first stage)
+                group();
+            }
         }
         if constexpr (WEIGHTS) ask();
     };
@@ -420,17 +446,18 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
         }
         // Four of a lane's sums of 16 rows and one row block to y: tile j, row block r of the group, the first (h 0) or the last 32 of its outputs.
         const auto put = [&](int j, int r, int h, const float (*v)[4]) {
-            if (g * RBB + r >= RB) return;
-            const int o0 = (g * RBB + r) * 64 + 32 * h + (lane & 3) * 2;
+            if (first_of(g) + r >= blocks_of(g)) return;
+            const int o0 = (first_of(g) + r) * 64 + 32 * h + (lane & 3) * 2, n = other(g) ? second.N : N;
+            unsigned short* const to = other(g) ? second.y : y;
 #pragma unroll
             for (int two = 0; two < 2; two++) {
                 const int m = j * 16 + (lane >> 2) + two * 8;
                 if (m >= M) continue;
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    const size_t at = (size_t)m * N + o0 + i * 8;
-                    if (wide) *(float2*)((float*)y + at) = make_float2(v[i][2 * two], v[i][2 * two + 1]);
-                    else *(__nv_bfloat162*)(y + at) = __floats2bfloat162_rn(v[i][2 * two], v[i][2 * two + 1]);
+                    const size_t at = (size_t)m * n + o0 + i * 8;
+                    if (wide) *(float2*)((float*)to + at) = make_float2(v[i][2 * two], v[i][2 * two + 1]);
+                    else *(__nv_bfloat162*)(to + at) = __floats2bfloat162_rn(v[i][2 * two], v[i][2 * two + 1]);
                 }
             }
         };
@@ -495,7 +522,10 @@ __device__ __forceinline__ void tile_body(Fmt f, const unsigned short* __restric
             }
         }
         zero();
-        if (s == S) s = 0, g++;
+        if (s == S) {
+            s = 0, g++;
+            if (TWO && g == G1) turn_to(f, second.base);
+        }
     }
 }
 
@@ -613,6 +643,25 @@ FIRST_ROWS(rowtile1wl6, Int6, 77824)
 FIRST_ROWS(rowtile1wl4h, Int4H2, 61440)
 #undef FIRST_ROWS
 #undef FIRST_BODY
+// The same tile over two matrices that multiply the same rows (`Second`): an attention's queries, keys and values and its indexer's queries and keys, where the second product alone is too small for the processors and still costs a
+// launch. One product of both is vLLM's way with them (vllm/models/qwen4_exp/nvidia/qsa.py, which joins the two matrices when it loads them; Copyright contributors to the vLLM project; Apache License 2.0). Here each matrix stays the pack's own, and a launch reads both.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define PAIR_BODY(FMT) \
+    rowtile::tile_body<rowtile::FMT, 1, 4, 2, 4, 64, 1, true>(rowtile::of((const rowtile::FMT*)nullptr, data, scales, base), x, y, N, K, M, false, (float4*)parts, done, early != 0, rowtile::Second{data2, scales2, base2, y2, N2});
+#else
+#define PAIR_BODY(FMT)
+#endif
+#define PAIR_ROWS(NAME, FMT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned char* data2, const unsigned char* scales2, const unsigned short* x, unsigned short* y, unsigned short* y2, int N, \
+                                                              int N2, int K, int M, unsigned base, unsigned base2, float* parts, int* done, int early) { \
+        PAIR_BODY(FMT) \
+    }
+PAIR_ROWS(pairrows1l4, Int4)
+PAIR_ROWS(pairrows1l5, Int5)
+PAIR_ROWS(pairrows1l6, Int6)
+PAIR_ROWS(pairrows1l4h, Int4H2)
+#undef PAIR_ROWS
+#undef PAIR_BODY
 // The same by 384 outputs, twelve warps, for the matrices whose blocks have many stages (src/skinny.rs `wide_shape`): there a launch lasts as long as a processor takes to unpack its weights, not as long as the memory takes to bring
 // them, and eight warps leave it waiting between their instructions. Twelve are as many as the registers of the tile above allow. The number follows humming (humming-kernels 0.1.20, https://github.com/vllm-project/humming:
 // src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0), which runs up to sixteen a processor for such products, as two blocks. In turns of one stage (firstrows1) and of two (firstrows2): the same bits.

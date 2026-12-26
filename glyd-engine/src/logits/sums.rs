@@ -166,6 +166,10 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
         let stages = (rows.div_ceil(outputs) * (cols / 64)).div_ceil(blocks).min(cols / 64);
         return Some((32 * stages).min(ANEW));
     }
+    // (`pairrows`: the first of those over two matrices, whose blocks share out the stages of both. A tile's own run may be whole, whatever its matrix's rows)
+    if kernel.starts_with("pairrows") {
+        return Some((cols / 2).min(ANEW));
+    }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
         // (`rowtile4al4`: the same tile, its sums begun anew every 16 stages)
         let anew = kernel["rowtile".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('a');
@@ -745,6 +749,7 @@ mod tests {
         assert_eq!((in_a_row("skinnyx4h", 480, up), in_a_row("skinnyt6o4", 60, down)), (Some(480), Some(1920)));
         assert_eq!((in_a_row("rowtile1wl4h", 114, up), in_a_row("rowtile3l4", 114, down)), (Some(1920), Some(32 * 64)));
         assert_eq!(in_a_row("rowtile1wl4h", 114, (30_720, 3840, 48)), Some(1920));
+        assert_eq!((in_a_row("pairrows1l6", 132, (640, 2048, 4)), in_a_row("pairrows1l4", 132, (9216, 8192, 4))), (Some(1024), Some(2048)));
         assert_eq!((in_a_row("firstrows2l4h", 114, up), in_a_row("firstrows1l4", 132, (3840, 15_360, 16))), (Some(32 * 43), Some(32 * 19)));
         let full = (3840, 15_360, 64);
         assert_eq!(

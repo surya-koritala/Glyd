@@ -20,7 +20,7 @@ pub(super) fn stands_aside(way: Way) -> bool {
 }
 
 /// The products `a` and `b`, one operation behind the other, where they read the same rows and neither writes what the other reads or writes: their matrices, `b`'s input and its output.
-fn pair(a: &Op, b: &Op) -> Option<(usize, usize, Slot, Slot)> {
+pub(super) fn pair(a: &Op, b: &Op) -> Option<(usize, usize, Slot, Slot)> {
     let (&Op::Linear { w, x, y, .. }, &Op::Linear { w: small, x: from, y: to, .. }) = (a, b) else { return None };
     (x == from && y != to && y != x && to != x).then_some((w, small, from, to))
 }

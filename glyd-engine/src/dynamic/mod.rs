@@ -120,6 +120,7 @@ mod swap;
 pub mod tables;
 pub mod tp;
 pub mod tp_cache;
+mod two;
 #[cfg(test)]
 mod whole_hopper;
 
@@ -4516,7 +4517,8 @@ impl Dyn {
         }
         #[cfg(feature = "dev")]
         if self.products_held() {
-            return self.lin_held(w, x, m, y);
+            // SAFETY: as the caller's.
+            return self.lin_held(w, (x, m, y), &|| unsafe { self.lin_as(w, x, m, y) });
         } else if self.products.named() {
             return self.lin_named(w, m, || self.lin_as(w, x, m, y));
         }
@@ -6018,7 +6020,7 @@ impl Dyn {
             if let Some(r) = &p.ram {
                 r.fetch(l, s)?;
             }
-            // (the operation whose product went beside the one's before it)
+            // (the operation whose product went beside the one's before it, or in its launch)
             let mut beside = None;
             for (k, stage) in plan[l].iter().enumerate() {
                 let (i, op) = (stage.core, &ops[stage.core]);
@@ -6065,6 +6067,12 @@ impl Dyn {
                 }
                 // (not the operation where the pass's rows end: that is a stage of its own above)
                 let ends = |i: usize| end.as_ref().is_some_and(|e| e.at == (l, i));
+                if let Some(two) = self.two_products(p, ops, &plan[l][k..], n).filter(|x| !ends(x.op)) {
+                    self.both_at_once(p, &two, n)?;
+                    self.mark(two.name)?;
+                    beside = Some(two.op);
+                    continue;
+                }
                 if let Some(small) = self.small_product(p, ops, &plan[l][k..], n).filter(|x| !ends(x.op)) {
                     small.a.fork(s, Place::Product)?;
                     self.lin_by(small.a.stream(), small.w, p.slot(small.x), n, p.slot(small.y), Some(small.a.room()))?;

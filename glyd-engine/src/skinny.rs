@@ -142,6 +142,8 @@ struct Wide {
     all: bool,
 }
 
+type Pairs = [By<crate::kt::pairrows1l4>; 4];
+
 pub struct SkinnyKern {
     // [Loads, Asks][Int4, Int5, Int6]
     x: [[By<crate::kt::skinnyx4>; 3]; 2],
@@ -162,6 +164,9 @@ pub struct SkinnyKern {
     begins: Begins,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
+    /// [Int4, Int5, Int6, Int4H]: that tile over two matrices of one input in one launch (`first_two`; kernels/few_rows.cu `fewpair`, kernels/tile.cu `PAIR_ROWS`). The blocks share out both matrices' stages, so a sum is cut in other places
+    /// than by a launch for each. GLYD_ENGINE_PAIR_TILE=0 (a development build's): a launch for each.
+    two: Option<Pairs>,
     /// Whether the products of 1 to 16 rows by the smaller matrices (`first_rows`) are the tile's too: only where a development build asks for it (GLYD_ENGINE_SMALL_TILE=1), to time the one beside the other, each product alone
     /// and a step's launches one behind another: the tile begins before the launch before it has ended, which the library's product does not.
     small: bool,
@@ -482,6 +487,7 @@ impl SkinnyKern {
             } else {
                 None
             },
+            two: if first && crate::tune!("GLYD_ENGINE_PAIR_TILE").as_deref() != Some("0") { Some(SkinnyKern::pairs(dev)?) } else { None },
             small: crate::tune!("GLYD_ENGINE_SMALL_TILE").is_some_and(|v| v != "0"),
             first_all: tiles.as_deref() == Some("all"),
             tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
@@ -523,6 +529,15 @@ impl SkinnyKern {
             }
         }
         Ok(kern)
+    }
+
+    /// The kernels of `first_two`.
+    fn pairs(dev: &Dev) -> Result<Pairs> {
+        let k = tiles!(dev, pairrows1l4, pairrows1l5, pairrows1l6, pairrows1l4h);
+        for (k, layout) in k.iter().zip([INT4, INT5, INT6, INT4H]) {
+            k.allow_smem(first_shared(layout, FIRST_BLOCKS, 1))?;
+        }
+        Ok(k)
     }
 
     /// Whether the tiles of the lossless layout read `w`: one of that layout, its arrays where copies of 16 bytes may start, its rows in whole blocks.
@@ -634,6 +649,62 @@ impl SkinnyKern {
         let shared = first_shared(layout, blocks_of_tile, turn);
         let ((early, told), (parts, done)) = (self.begins.as_launched(), self.sums(s));
         launch!(k, [grid(blocks_of_tile), 1, 1], [64 * blocks_of_tile as u32, 1, 1], smem shared, early early, s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, parts, done, told)
+    }
+
+    /// Whether one launch ever makes two products here (`first_two`).
+    pub fn makes_two(&self) -> bool {
+        self.two.is_some()
+    }
+
+    /// Whether the products of 1 to `FIRST_ROWS` rows by `a` and by `b`, two whole matrices that multiply the same rows, are one launch of that tile here (`first_two`): of one layout and as many columns, the first one the
+    /// tile's anyway, by eight warps (one that the wider tile takes gives every processor enough to do, beside which a second launch is little), and no more groups than there are counts for. Never a matter of the rows.
+    pub fn two_take(&self, a: &Pack, b: &Pack) -> bool {
+        let (whole, cols) = (|w: &Pack| w.rows as usize, a.cols as usize);
+        let layout = |w: &Pack| match w.words {
+            Words::Tiered { tiers, .. } => Some(tiers[0] >> 24),
+            _ => None,
+        };
+        self.two.is_some()
+            && [a, b].iter().all(|w| SkinnyKern::takes(w))
+            && a.cols == b.cols
+            && layout(a) == layout(b)
+            && b.rows <= a.rows
+            && self.first_rows_take(a, whole(a))
+            && !self.wide.as_ref().is_some_and(|k| k.all || wide_shape(whole(a), cols, self.sms))
+            && [a, b].map(|w| whole(w).div_ceil(64 * FIRST_BLOCKS)).iter().sum::<usize>() <= TILE_GROUPS
+    }
+
+    /// The products of 1 to `FIRST_ROWS` rows by two matrices of the same input in one launch, where `two_take`s them: ya [m, a's rows] and yb [m, b's rows], both bf16. A row's bits are its own at any number of rows; they
+    /// are those of `first` by one matrix that has b's rows behind a's, with a's filled up to a whole group.
+    ///
+    /// # Safety
+    /// As `first`, for both matrices and both outputs.
+    pub unsafe fn first_two(&self, s: Stream, (a, ya): (&Pack, u64), (b, yb): (&Pack, u64), x: u64, m: usize) -> Result<()> {
+        let Some(kernels) = self.two.as_ref().filter(|_| self.two_take(a, b) && (1..=FIRST_ROWS).contains(&m) && x % 16 == 0) else {
+            return err(format!(
+                "one tile of {m} rows by {} x {} and {} x {}: two matrices it takes, 1 to {FIRST_ROWS} rows aligned to 16 bytes",
+                a.rows, a.cols, b.rows, b.cols
+            ));
+        };
+        // SAFETY: as the caller's.
+        unsafe { self.launch_two(kernels, s, (a, ya), (b, yb), x, m) }
+    }
+
+    /// `first_two`'s launch by `kernels`, of two matrices that these take.
+    ///
+    /// # Safety
+    /// As `first_two`.
+    unsafe fn launch_two(&self, kernels: &Pairs, s: Stream, (a, ya): (&Pack, u64), (b, yb): (&Pack, u64), x: u64, m: usize) -> Result<()> {
+        let (Words::Tiered { blocks: sa, tiers, .. }, Words::Tiered { blocks: sb, tiers: tb, .. }) = (a.words, b.words) else {
+            return err("the tile over two matrices reads the block words of the Int4, Int5 and Int6 layouts");
+        };
+        let layout = tiers[0] >> 24;
+        let l = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
+        let base = |tiers: [u32; 3]| if layout == INT4H { tiers[1] } else { 0 };
+        let group = 64 * FIRST_BLOCKS;
+        let grid = self.grid(group, (a.rows as usize).next_multiple_of(group) + b.rows as usize, a.cols as usize);
+        let ((early, told), (parts, done)) = (self.begins.as_launched(), self.sums(s));
+        launch!(kernels[l], [grid, 1, 1], [group as u32, 1, 1], smem first_shared(layout, FIRST_BLOCKS, 1), early early, s; a.data, sa, b.data, sb, x, ya, yb, a.rows as i32, b.rows as i32, a.cols as i32, m as i32, base(tiers), base(tb), parts, done, told)
     }
 
     /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
@@ -1613,6 +1684,79 @@ mod bench {
         Ok(())
     }
 
+    /// The tile over two matrices in one launch (`SkinnyKern::first_two`): to the bit what the same tile gives by one matrix that has the second's rows behind the first's, with the first's filled up to a whole group, at
+    /// numbers of rows that fill a tile and that do not. In the exact four-bit layout the second matrix's scales have an exponent of their own as well: one more, and its products are twice as large. A second matrix whose
+    /// scales are the first one's has to be seen.
+    fn pairs_agree(dev: &Dev, kern: &SkinnyKern) -> Result<()> {
+        if kern.first.is_none() {
+            return Ok(());
+        }
+        let own = SkinnyKern::pairs(dev)?;
+        let (mut r, group) = (Rng(0x7A1B_0F2C_33D4_5E69), 64 * FIRST_BLOCKS);
+        let (mut n, mut bad, mut seen) = (0, 0, 0);
+        for bits in [4, 5, 6, INT4H] {
+            for (first, second, cols) in [(9216usize, 640usize, 2048usize), (4160, 256, 2560), (2048, 64, 4096), (1088, 1088, 1024)] {
+                let from = first.next_multiple_of(group);
+                let t = random_pack(bits, from + second, cols, &mut r);
+                let d = upload(&t)?;
+                let Words::Tiered { blocks, block_base, tiers } = d.pack.words else { return err("a random pack of another layout") };
+                let step = step_bytes(tiers[0] >> 24);
+                // (rows `at` and on of the joined matrix, as a matrix of its own: a block of 64 rows is cols / 16 steps, and 64 bytes of scales a step)
+                let part = |at: usize, rows: usize, more: u32| Pack {
+                    data: d.pack.data + (at / 64 * (cols / 16) * step) as u64,
+                    words: Words::Tiered { blocks: blocks + (at / 64 * (cols / 16) * 64) as u64, block_base, tiers: [tiers[0], tiers[1] + more, tiers[2]] },
+                    rows: rows as i64,
+                    cols: cols as i64,
+                };
+                let (a, b) = (part(0, first, 0), part(from, second, 0));
+                let twice = part(from, second, 1);
+                let fault = Pack { words: a.words, ..b };
+                for m in [1usize, 3, 4, 8, 13, 16] {
+                    let x = Buf::new(m * cols * 2)?;
+                    x.write(0, &(0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect::<Vec<u16>>())?;
+                    let (whole, ya, yb) = (Buf::zeroed(m * (from + second) * 2)?, Buf::zeroed(m * first * 2)?, Buf::zeroed(m * second * 2)?);
+                    let shared = first_shared(tiers[0] >> 24, FIRST_BLOCKS, 1);
+                    let l = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == tiers[0] >> 24).expect("a layout these take");
+                    let one = &kern.first.as_ref().expect("asked above")[l];
+                    let (parts, done) = kern.sums(dev.stream);
+                    let base = if bits == INT4H { tiers[1] } else { 0 };
+                    let grid = kern.grid(group, from + second, cols);
+                    // SAFETY: live device buffers of the sizes the products read and write.
+                    unsafe {
+                        launch!(one, [grid, 1, 1], [group as u32, 1, 1], smem shared, dev.stream; d.pack.data, blocks, x.ptr, whole.ptr, (from + second) as i32, cols as i32, m as i32, base, 0i32, parts, done, 0i32)?
+                    };
+                    let whole = vals(dev, &whole, m * (from + second))?;
+                    let want = |at: usize, rows: usize| whole.chunks(from + second).flat_map(|y| &y[at..at + rows]).copied().collect::<Vec<u16>>();
+                    let (wa, wb) = (want(0, first), want(from, second));
+                    let mut run = |b: &Pack| -> Result<(Vec<u16>, Vec<u16>)> {
+                        // SAFETY: as above.
+                        unsafe { kern.launch_two(&own, dev.stream, (&a, ya.ptr), (b, yb.ptr), x.ptr, m)? };
+                        Ok((vals(dev, &ya, m * first)?, vals(dev, &yb, m * second)?))
+                    };
+                    let mut same = run(&b)? == (wa.clone(), wb.clone());
+                    if bits == INT4H {
+                        let (a, b) = run(&twice)?;
+                        same &= a == wa && b.iter().zip(&wb).all(|(&b, &w)| f32_of(b) == 2.0 * f32_of(w));
+                    }
+                    n += 1;
+                    if !same {
+                        bad += 1;
+                        println!(
+                            "FAIL layout {bits}, {first} and {second} x {cols}, {m} rows: one launch of two matrices has other bits than one of both in one"
+                        );
+                    }
+                    seen += usize::from(run(&fault)?.1 != wb);
+                }
+            }
+        }
+        let good = bad == 0 && seen == n;
+        println!("{} two matrices in one launch: {n} compared, {bad} of other bits; {seen} of {n} planted faults seen", if good { "ok  " } else { "FAIL" });
+        if !good {
+            return err("a product over two matrices has other bits, or a planted fault was not seen");
+        }
+        Ok(())
+    }
+
     /// `n` values of 16 bits, once what is queued is done.
     fn vals(dev: &Dev, b: &Buf, n: usize) -> Result<Vec<u16>> {
         dev.sync()?;
@@ -1741,6 +1885,7 @@ mod bench {
         }
         check(&dev, &lib, &kern)?;
         forms_agree(&dev, &mut kern)?;
+        pairs_agree(&dev, &kern)?;
         if a.has("shared-tile") {
             return tiles(&dev, &lib, &kern, a);
         }
