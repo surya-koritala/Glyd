@@ -4636,9 +4636,10 @@ impl Dyn {
             if self.sums.as_ref().is_none_or(|b| b.bytes < 8 * head) {
                 self.sums = Some(Buf::zeroed(8 * head)?);
             }
-            // (a row a sequence at the most: those with guesses are the model's own)
+            // (a row a sequence, and beside a draft head the rows of the guesses, which a grammar's masks are put on too)
             let users = self.seqs.len().min(head);
-            self.laid.get_or_insert_with(|| crate::kern::LaidRows::new(v)).reserve(users)?;
+            let rows = if self.follows.is_some() { ModelStep::draft_rows(self, users, false).clamp(users, head) } else { users };
+            self.laid.get_or_insert_with(|| crate::kern::LaidRows::new(v)).reserve(rows)?;
         }
         self.query_room()?;
         self.score_room()

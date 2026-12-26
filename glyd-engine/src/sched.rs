@@ -1013,8 +1013,9 @@ pub struct Stats {
     pub window_lost_tokens: u64,
     /// The rows that carried drafts (`Row::drafts`), the tokens drafted, and those kept.
     pub drafts: [u64; 3],
-    /// The tokens that a step chose on a row its request changes: what was put on it known as the step was launched (`ModelStep::lay`), and known once the step before had landed (`ModelStep::choose`).
-    pub laid: [u64; 2],
+    /// The tokens that a step chose on a row its request changes: what was put on it known as the step was launched (`ModelStep::lay`), and known once the step before had landed (`ModelStep::choose`);
+    /// and the rows behind guesses that had what the request changes there put on them (`Sampler::procs_ahead`).
+    pub laid: [u64; 3],
     /// Of the drafts, the ones looked up in the sequence's own text beside a draft head (`ModelStep::rides_beside`).
     pub copies: [u64; 3],
     /// The time of the draft head's passes between the steps (`ModelStep::follow`).
@@ -1716,9 +1717,10 @@ fn draftable(s: &Seq) -> bool {
 
 /// Whether a sequence's row may carry drafts in a step of several (`ModelStep::rides`): a drafted one whose draws all see the model's own rows. What a request puts
 /// on its rows (penalties, a grammar) turns on the tokens before each, so the rows of its drafts would each wait for the draw before; and a sequence that reads
-/// again what it wrote (`Seq::replay`) reads it a step each.
-fn rides(s: &Seq) -> bool {
-    draftable(s) && s.replay.is_empty() && !s.sampler.changes()
+/// again what it wrote (`Seq::replay`) reads it a step each. `masked`: the step puts masks on its rows (`Sched::masks_rides`), and the masks behind a grammar's guesses are the grammar's to make
+/// before any of them is chosen.
+fn rides(s: &Seq, masked: bool) -> bool {
+    draftable(s) && s.replay.is_empty() && (!s.sampler.changes() || masked && s.sampler.guided())
 }
 
 /// Whether the draft head's guesses for `s` are checked by what they were drawn from (`Sampler::by_ratio`). Which of them ride is then chosen by nothing that turns on the tokens guessed, not even by how
@@ -1961,6 +1963,9 @@ struct Riding {
     run: usize,
     /// The guess that was worth less, of a draft head and a lookup that both had one: what it was worth is learnt from the step's tokens as well.
     other: Option<crate::draft::Guess>,
+    /// Of a sequence in a grammar (`Sampler::guided`), whether a grammar's mask is on the row behind each of its guesses (`Sampler::procs_ahead`), as many as were to be had: none where the host chooses.
+    /// None: a sequence whose rows are the model's own.
+    laid: Option<Vec<bool>>,
 }
 
 impl Riding {
@@ -2297,6 +2302,9 @@ pub struct Sched<B: ModelStep> {
     /// A check's planted fault: nothing is put on such a row, and its token is chosen from the model's own.
     #[cfg(any(feature = "dev", test))]
     lays_nothing: bool,
+    /// Another: the rows behind a grammar's guesses have the mask of the row before them.
+    #[cfg(any(feature = "dev", test))]
+    lays_late: bool,
     /// Whether steps are launched ahead whatever that saves (`overlapping`, GLYD_ENGINE_OVERLAP=1), and not only where it pays (`Sched::ahead_pays`).
     always: bool,
     relanded: bool,
@@ -2559,6 +2567,8 @@ impl<B: ModelStep> Sched<B> {
             lays: crate::tune!("GLYD_ENGINE_LAY_ROWS").as_deref() != Some("0"),
             #[cfg(any(feature = "dev", test))]
             lays_nothing: false,
+            #[cfg(any(feature = "dev", test))]
+            lays_late: false,
             always: overlap_forced(),
             relanded: false,
             lookup,
@@ -2856,6 +2866,12 @@ impl<B: ModelStep> Sched<B> {
     #[cfg(any(feature = "dev", test))]
     pub(crate) fn lay_nothing(&mut self, on: bool) {
         self.lays_nothing = on;
+    }
+
+    /// The same: the rows behind a grammar's guesses have the mask of the row before them, or no more.
+    #[cfg(feature = "dev")]
+    pub(crate) fn lay_late(&mut self, on: bool) {
+        self.lays_late = on;
     }
 
     /// Whether a step is launched and not landed (a check's count of them).
@@ -6086,7 +6102,7 @@ impl<B: ModelStep> Sched<B> {
                 && self.loading.is_empty()
                 && !s.prefilling
                 && !held(s, 0)
-                && !((self.riding().is_some() || self.heads > 0) && self.be.draft_rows(1, false) > 1 && rides(s)) =>
+                && !((self.riding().is_some() || self.heads > 0) && self.be.draft_rows(1, false) > 1 && rides(s, self.masks_rides())) =>
             {
                 Some((s.id, s.done + 1))
             }
@@ -6160,6 +6176,27 @@ impl<B: ModelStep> Sched<B> {
         // (a part of the host's work between two steps, as what the landing did)
         self.wrote = self.landed.map_or(self.wrote, |l| l.elapsed());
         Ok(())
+    }
+
+    /// Whether the rows of guesses may be those of a sequence in a grammar: beside a draft head, whose steps choose the tokens of rows with guesses, where they put on the rows what a request changes.
+    fn masks_rides(&self) -> bool {
+        self.heads > 0 && self.lays && self.be.lays_rows()
+    }
+
+    /// What a step puts on the rows behind the guesses `toks` of sequence `i`, which is in a grammar, and whether a grammar holds each (`Sampler::procs_ahead`). `first`: what is on the row before them.
+    #[cfg_attr(not(any(feature = "dev", test)), allow(unused_variables))]
+    fn laid_ahead(&mut self, i: usize, toks: &[u32], first: &Option<crate::sampler::Proc>) -> Vec<(Option<crate::sampler::Proc>, bool)> {
+        #[allow(unused_mut)]
+        let mut rows = self.active[i].sampler.procs_ahead(toks);
+        #[cfg(any(feature = "dev", test))]
+        if self.lays_nothing {
+            rows.iter_mut().for_each(|r| r.0 = None);
+        } else if self.lays_late {
+            for j in (0..rows.len()).rev() {
+                rows[j].0 = if j > 0 { rows[j - 1].0.clone() } else { first.clone() };
+            }
+        }
+        rows
     }
 
     /// What a step puts on the row of sequence `i`'s next token before it chooses that token: a token alone that is put in the reply in the place of a choice (`Think::puts`), else what the request changes.
@@ -6283,8 +6320,9 @@ impl<B: ModelStep> Sched<B> {
         if let Some(l) = self.lookup {
             let ids: Vec<u64> = self.flight.iter().flat_map(|f| f.rows.iter().map(|r| r.id)).collect();
             let mut rows: Vec<Riding> = ids.into_iter().map(|id| Riding { id, ..Default::default() }).collect();
+            let masked = self.masks_rides();
             for r in rows.iter_mut() {
-                if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
+                if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s, masked)) {
                     r.guess =
                         crate::draft::known(&self.known, &s.tokens, DRAFT_MOST, self.known_wrong).unwrap_or_else(|| s.index.guess(&s.tokens, l, DRAFT_MOST));
                 }
@@ -6314,9 +6352,10 @@ impl<B: ModelStep> Sched<B> {
         if l.is_none() && self.heads == 0 {
             return;
         }
+        let masked = self.masks_rides();
         for r in rows.iter_mut().filter(|r| r.after.is_none()) {
             let copy = self.copied(r.id);
-            if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s)) {
+            if let Some(s) = self.active.iter_mut().find(|s| s.id == r.id).filter(|s| rides(s, masked)) {
                 let known = crate::draft::known(&self.known, &s.tokens, if self.heads > 0 { self.heads } else { DRAFT_MOST }, self.known_wrong);
                 r.other = copy;
                 r.guess = match (known, l) {
@@ -6388,7 +6427,8 @@ impl<B: ModelStep> Sched<B> {
     /// guesses or a check's are to run, which are then what is looked at, and while plain steps are timed (`trial`): no guesses ride while a draft head's worth is timed.
     fn copied(&mut self, id: u64) -> Option<crate::draft::Guess> {
         let l = self.copies.filter(|_| !self.heads_all && self.known.is_empty() && !self.trial.on())?;
-        let s = self.active.iter_mut().find(|s| s.id == id).filter(|s| rides(s))?;
+        let masked = self.masks_rides();
+        let s = self.active.iter_mut().find(|s| s.id == id).filter(|s| rides(s, masked))?;
         #[cfg(feature = "dev")]
         if let Some(g) = crate::draft::known(&self.offered, &s.tokens, DRAFT_MOST, 0) {
             return Some(g);
@@ -6548,15 +6588,31 @@ impl<B: ModelStep> Sched<B> {
             true => sampled.iter().enumerate().map(|(r, &i)| (r, &self.active[i])).filter(|(_, s)| turns(s)).map(|(r, s)| (r, s.id)).collect(),
             false => Vec::new(),
         };
+        // (a sequence in a grammar whose guesses ride: `land` takes nothing behind its first token but what the masks below stand for)
+        for r in plan.rows.iter_mut().filter(|r| r.run > 0) {
+            r.laid = at(&self.active, r.id).filter(|&i| self.active[i].sampler.changes()).map(|_| Vec::new());
+        }
         if drawn && lays && !waits {
-            // (the first of a sequence's rows alone: guesses ride behind a row that is the model's own, and `land` takes nothing behind a token that changes the next one)
-            let mut before = usize::MAX;
             let mut put = Vec::with_capacity(sampled.len());
-            for &i in &sampled {
-                let first = std::mem::replace(&mut before, i) != i;
-                put.push(if first && turns(&self.active[i]) { self.laid(i) } else { None });
+            while put.len() < sampled.len() {
+                let i = sampled[put.len()];
+                let first = if turns(&self.active[i]) { self.laid(i) } else { None };
+                // (behind it the rows of its guesses, where any ride: of a request that a grammar holds the grammar's masks behind each, else the model's own rows, and `land` takes nothing behind a token
+                // that changes the next one)
+                let ridden = plan.rows.iter_mut().find(|r| r.id == self.active[i].id && r.run > 0);
+                let run = ridden.as_ref().map_or(0, |r| r.run);
+                let mut behind = Vec::new();
+                if let Some(r) = ridden.filter(|r| r.laid.is_some()) {
+                    let rows = self.laid_ahead(i, r.drafts(), &first);
+                    r.laid = Some(rows.iter().map(|x| x.1).collect());
+                    behind = rows.into_iter().map(|x| x.0).collect();
+                }
+                behind.resize(run, None);
+                self.stats.laid[0] += first.is_some() as u64;
+                self.stats.laid[2] += behind.iter().flatten().count() as u64;
+                put.push(first);
+                put.extend(behind);
             }
-            self.stats.laid[0] += put.iter().flatten().count() as u64;
             self.be.lay(put);
         }
         if drawn {
@@ -6769,7 +6825,12 @@ impl<B: ModelStep> Sched<B> {
                 // (nor do the step's own choices stand behind a token that changes the rows after it, as where it opens a call, nor beside one that is put in the reply, which takes no number of the
                 // request's as the draws of the rows behind it count on)
                 let s = &self.active[i];
-                if f.drawn && !s.greedy && (s.sampler.changes() || put || s.think.as_ref().is_some_and(|t| t.puts().is_some())) {
+                let stands = match &r.laid {
+                    // (the row behind a grammar's guess: with the mask that the grammar has there)
+                    Some(laid) => laid.get(j).is_some_and(|&held| held == s.sampler.in_a_grammar()),
+                    None => !(f.drawn && !s.greedy && s.sampler.changes()),
+                };
+                if !stands || f.drawn && !s.greedy && (put || s.think.as_ref().is_some_and(|t| t.puts().is_some())) {
                     asked = kept;
                     break;
                 }
@@ -6890,7 +6951,8 @@ impl<B: ModelStep> Sched<B> {
         if self.heads_wait && (!self.waiting.is_empty() || self.active.iter().any(|s| s.prefilling)) {
             return next.iter().map(|s| (s.id, 0)).collect();
         }
-        let most = |s: &Seq| match rides(s) && s.silent < SILENT {
+        let masked = self.masks_rides();
+        let most = |s: &Seq| match rides(s, masked) && s.silent < SILENT {
             true => self.heads.min(s.reply.max_new.saturating_sub(s.generated + 1)).min(window.saturating_sub(s.tokens.len() + 1)),
             false => 0,
         };
@@ -8832,6 +8894,65 @@ pub(crate) mod tests {
                 waits.be.behind
             );
             assert_ne!(host[3], served(p, By::Fault, 2).0[3], "{what}: its changes left off are not seen beside a draft head");
+        }
+    }
+
+    /// Beside a draft head a request in a grammar is guessed for as the others are: the grammar's mask behind each guess is on the guess's row, a guess it bars falls, and the reply is the one of the host's
+    /// choices with no guess. So is one in a call that opens and closes among the guesses, and one with a bias or an allowed list. A row with the mask of the row before it is seen, and one that has none.
+    #[test]
+    fn a_request_in_a_grammar_is_guessed_for_as_the_others_are() {
+        const V: usize = 2048;
+        let word = |t: usize| format!("w{t}{}", if t.is_multiple_of(3) { "q" } else { "" }).into_bytes();
+        let mut bytes: Vec<Vec<u8>> = (0..V).map(|t| if t < 256 { vec![t as u8] } else { word(t) }).collect();
+        bytes[V - 1] = [&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat();
+        let g = crate::constrain::Grammars::new(bytes, &[V as u32 - 1], V).unwrap();
+        // (behind a q, which every third word ends with, there is an x and nothing else: a row's mask is another one than that of the row before it)
+        let grammar = g.compile(&crate::constrain::Spec::Regex("([a-pr-z0-9 ]|qx){2000}".into())).unwrap();
+        // (a call begins behind a word that ends with a 9 and is over with one that ends with a 3, as this made-up model's reply has them)
+        let calls = Arc::new(g.calls("start: /([a-pr-z0-9 ]|qx){2000}/", "9", "3", &[]).unwrap());
+        let draws = |k: usize| Params { temperature: 1.0, top_p: 0.9, seed: 60 + k as u64, ..Params::default() };
+        let kinds = [
+            ("a grammar", true, Params { constraint: Some(grammar.clone()), ..draws(3) }),
+            ("a grammar, the likeliest tokens", true, Params { constraint: Some(grammar.clone()), temperature: 0.0, ..Params::default() }),
+            (
+                "a grammar and a bias",
+                true,
+                Params { constraint: Some(grammar.clone()), logit_bias: (256..1000).step_by(3).map(|t| (t, 1.5)).collect(), ..draws(3) },
+            ),
+            ("calls", true, Params { calls: Some(calls), ..draws(3) }),
+            ("allowed tokens", false, Params { allowed: (1..1000).filter(|t| t % 4 > 0).collect(), ..draws(3) }),
+        ];
+        #[derive(Clone, Copy, PartialEq)]
+        enum By {
+            Host,
+            Steps,
+            Late,
+            Nothing,
+        }
+        // (one request, or that one among three plain ones)
+        let served = |last: &Params, by: By, users: usize| {
+            let mut f = riding(users, 512, 64, 32);
+            (f.head, f.own_draws, f.overlap) = (if by == By::Host { 0 } else { 3 }, by != By::Host, by != By::Host);
+            (f.lays, f.head_knows) = (by != By::Host, true);
+            let mut s = Sched::new(f, users).overlapping(by != By::Host).laying(by != By::Host);
+            (s.lays_nothing, s.lays_late) = (by == By::Nothing, by == By::Late);
+            s.heads_most((by != By::Host).then_some(3));
+            let params = |k: usize| if k == 0 { last.clone() } else { draws(k) };
+            let rx: Vec<_> = (0..users).map(|k| add_reply(&mut s, prompt(k as u32 + 3, 30 + 5 * k), Reply { params: params(k), ..reply(120) })).collect();
+            run(&mut s);
+            (rx.iter().map(collect).collect::<Vec<_>>(), s.stats.drafts, s.stats.laid)
+        };
+        for (what, masks, p) in &kinds {
+            for users in [1, 4] {
+                let (host, got) = (served(p, By::Host, users), served(p, By::Steps, users));
+                assert_eq!(host.0, got.0, "{what}, {users} requests");
+                assert!(got.2[2] > 30, "{what}, {users} requests: {:?} rows changed", got.2);
+                // (alone, every guess is of this request: more than a token of each step is taken)
+                assert!(users > 1 || got.1[2] > 30, "{what}: drafts {:?}", got.1);
+                assert!(users > 1 || !masks || got.1[2] < got.1[1], "{what}: no guess fell, of {:?}", got.1);
+                assert_ne!(host.0[0], served(p, By::Nothing, users).0[0], "{what}, {users} requests: rows with nothing put on them are not seen");
+                assert!(!masks || host.0[0] != served(p, By::Late, users).0[0], "{what}, {users} requests: a mask a row late is not seen");
+            }
         }
     }
 
