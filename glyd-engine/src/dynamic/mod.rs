@@ -4907,6 +4907,11 @@ impl Dyn {
         even_sums(rows::exact(), self.exact_pass.get())
     }
 
+    /// Whether the experts of the pass being made may give a row other bits by how many rows come beside it (`MoeScratch::may_tile`).
+    pub(super) fn experts_beside(&self) -> bool {
+        experts_beside(self.even_sums(), self.prompts_together(), self.dec.get())
+    }
+
     /// `lin` where replies are exact (`rows::exact`), of a packed matrix as it is (a slice of one: its rows alone): each row by the kernel of what it is, in launches
     /// whose plan no row count changes. The pass's leading rows that decode (`dec`) in launches of the step product (the skinny product, `SkinnyKern::most` rows at most,
     /// or `fold::row_linear`, 16), which give a row the same bits at any number of rows (`roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel
@@ -5949,7 +5954,7 @@ impl Dyn {
         }
         // (before the scratch is made none of its calls ran, and it starts with every row's own bits)
         if let Some(sc) = self.moe_sc.get() {
-            sc.may_tile(!self.even_sums());
+            sc.may_tile(self.experts_beside());
         }
         let Some((layer, fc)) = b.resident() else {
             if !plain {
@@ -6024,7 +6029,7 @@ impl Dyn {
             ));
         }
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
-        sc.may_tile(!self.even_sums());
+        sc.may_tile(self.experts_beside());
         let (x, y) = (p.slot(m.x), p.slot(m.y));
         let a = if layer.cache.is_some() { None } else { self.aside_of(Place::SharedExpert, &[&sx.up, &sx.down], n) };
         Aside::beside(
@@ -7809,6 +7814,12 @@ pub(crate) fn even_sums(exact: bool, exact_pass: bool) -> bool {
     exact || exact_pass
 }
 
+/// Whether a pass's experts may take products whose bits turn on how many rows it has: not where every row is to have the bits it has alone (`even`), and where every reply is to be the reply alone with a
+/// prompt a pass (not `together`: GLYD_ENGINE_BATCH_PREFILL=0) not for rows that decode (`dec` of them lead the pass), whose company is another each time. A prompt's pass is then the same one beside others as alone.
+fn experts_beside(even: bool, together: bool, dec: usize) -> bool {
+    !even && (together || dec == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7859,6 +7870,16 @@ mod tests {
         assert!(small_saved(&ck, &format!("{}|{a_log}", conv[0]), true).unwrap_err().msg.contains("read as one"));
         assert_eq!(small_saved(&ck, &a_log, false).unwrap().1.len(), ck.read(&a_log).unwrap().len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where every reply is to be the reply alone, a row that decodes has its experts by the products it has alone; a prompt in a pass of its own may have those of many rows.
+    #[test]
+    fn a_rows_experts_do_not_turn_on_its_company_where_replies_may_not() {
+        for dec in [0, 1, 16, usize::MAX] {
+            assert!(experts_beside(false, true, dec), "{dec}: prompts together");
+            assert_eq!(experts_beside(false, false, dec), dec == 0, "{dec}: a prompt a pass");
+            assert!(!experts_beside(true, true, dec) && !experts_beside(true, false, dec), "{dec}: every row the bits it has alone");
+        }
     }
 
     /// A residual gate's factors as the loader makes them: fp32 (four bytes a value), transformers' (`runtime::reference::residual_gate`), from a gate stored
