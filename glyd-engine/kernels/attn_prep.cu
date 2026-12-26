@@ -1,7 +1,7 @@
 // The attention's preparation for many rows: attn.cu's `attn_prep` (the queries' and keys' norm, the rotary, the cache write, and all else it does; its arguments and its helpers) with an eighth of the
 // threads. There a block of d / 2 threads makes one head of one row, thread t its values t and t + d / 2, a value at a time. Here thread i makes the values 8 i to 8 i + 7 and those d / 2 past them, read
 // and written 16 bytes at a time, so a head takes 4 to 32 threads of a warp: a prompt's heads stand on the GPU at once where the other form's wait for each other's blocks.
-// A norm's sum is over the same d / 2 shares in the same order (`block_sum`: the halvings of 32 shares in a row, then those of their sums), so every value written is the other form's to the bit. Where
+// A norm's sum is over the same d / 2 shares in the same order (`block_sum`: the halvings of 32 shares in a row, then those of their sums), so every value written is the other form's to the bit. One launch takes every prompt of a pass. Where
 // a sum has a product in it, the instructions are named as the compiler chose them there: a norm's share is one fused step, a turned value two products and their sum.
 // Included by engine.cu after row_steps.cu, whose `eights_bf16` it takes.
 
@@ -83,11 +83,11 @@ __device__ __forceinline__ void prep_turn(const AttnArgs& a, int J, int p, int r
 }
 
 template <int D>
-__device__ __forceinline__ void attn_prep_eights_t(const AttnArgs& a, int heads) {
+__device__ __forceinline__ void attn_prep_eights_t(const AttnArgs& a, const Prompts& ps, int heads) {
     constexpr int H = D / 2, T = H / 8, G = T <= 4 ? 4 : T <= 8 ? 8 : T <= 16 ? 16 : 32;
     const long long at = (long long)blockIdx.x * (blockDim.x / G) + threadIdx.x / G;
-    if (at >= (long long)a.n * heads) return;
-    const int r = (int)(at / heads), hh = (int)(at % heads), i = threadIdx.x & (G - 1), p = a.qpos[r];
+    if (at >= (long long)ps.first[ps.k] * heads) return;
+    const int place = (int)(at / heads), hh = (int)(at % heads), i = threadIdx.x & (G - 1), of = ps.of(place), r = ps.row[of] + place - ps.first[of], p = a.qpos[r];
     if (p < 0) return;
     const unsigned mask = G == 32 ? 0xffffffffu : ((1u << (G & 31)) - 1u) << (threadIdx.x & 31 & ~(G - 1));
     const bool isq = hh < a.nq, has = i < T;
@@ -142,7 +142,7 @@ __device__ __forceinline__ void attn_prep_eights_t(const AttnArgs& a, int heads)
             for (int j = 0; j < 16; j++) v[j >> 3][j & 7] = b2f(f2b(v[j >> 3][j & 7])) * tau;
         }
     }
-    const size_t slot = a.cap < 0 ? (size_t)r : at_place(a.tab ? a.tab + (size_t)r * a.tstride : nullptr, p, a.cap);
+    const size_t slot = a.cap < 0 ? (size_t)r : at_place(ps.state[of] ? reinterpret_cast<const int*>(ps.state[of]) + (size_t)r * a.tstride : nullptr, p, a.cap);
     if (has) {
         uint4* o = reinterpret_cast<uint4*>(isq ? a.qo + (size_t)r * a.nq * D + hh * D : a.kc + (slot * a.nk + kh) * D);
         o[i] = eights_bf16(v[0]);
@@ -174,25 +174,15 @@ __device__ __forceinline__ void attn_prep_eights_t(const AttnArgs& a, int heads)
     }
 }
 
-// Heads of 64, 128, 192, 256 and 512 values, `heads` a row (the query heads, then the key heads with their values, as attn_prep's grid counts them); blocks of 32 to 128 threads, as many as the
-// rows' heads fill.
-extern "C" __global__ void __launch_bounds__(128) attn_prep_eights64(AttnArgs a, int heads) {
-    waits_first();
-    attn_prep_eights_t<64>(a, heads);
-}
-extern "C" __global__ void __launch_bounds__(128) attn_prep_eights128(AttnArgs a, int heads) {
-    waits_first();
-    attn_prep_eights_t<128>(a, heads);
-}
-extern "C" __global__ void __launch_bounds__(128) attn_prep_eights192(AttnArgs a, int heads) {
-    waits_first();
-    attn_prep_eights_t<192>(a, heads);
-}
-extern "C" __global__ void __launch_bounds__(128) attn_prep_eights256(AttnArgs a, int heads) {
-    waits_first();
-    attn_prep_eights_t<256>(a, heads);
-}
-extern "C" __global__ void __launch_bounds__(128) attn_prep_eights512(AttnArgs a, int heads) {
-    waits_first();
-    attn_prep_eights_t<512>(a, heads);
-}
+// Heads of D values, `heads` a row (the query heads, then the key heads with their values, as attn_prep's grid counts them), of the rows of one prompt or of every prompt of a pass (causal_conv.h `Prompts`: a
+// prompt's state is its block table, and its places are its rows); blocks of 32 to 128 threads, as many as the heads fill.
+#define ATTN_PREP_EIGHTS(D) \
+    extern "C" __global__ void __launch_bounds__(128) attn_prep_eights##D(const __grid_constant__ AttnArgs a, const __grid_constant__ Prompts ps, int heads) { \
+        waits_first(); \
+        attn_prep_eights_t<D>(a, ps, heads); \
+    }
+ATTN_PREP_EIGHTS(64)
+ATTN_PREP_EIGHTS(128)
+ATTN_PREP_EIGHTS(192)
+ATTN_PREP_EIGHTS(256)
+ATTN_PREP_EIGHTS(512)

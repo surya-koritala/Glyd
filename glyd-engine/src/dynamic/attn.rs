@@ -19,6 +19,7 @@ use super::{Dyn, Part, Slot};
 use crate::dev::{copy_d2d_async, Buf, Dev};
 use crate::ffi::{err, Error, Result, Stream};
 use crate::gpu_ops::GpuOps;
+use crate::kern::prompts::{adjoining, Prompts, Run};
 use crate::launch;
 use crate::runtime::kinds;
 
@@ -1020,6 +1021,9 @@ const PREP_MANY: u64 = 1024;
 /// Threads of a block of the kernel that writes the masks of a window that keeps the prompt (kernels/attn.cu `attn_prompt_mask`: a thread a row's word).
 const PROMPT_MASK_THREADS: usize = 256;
 
+/// The arguments of the preparation of many rows.
+type PrepEights = crate::dev::ArgsOf<crate::kt::attn_prep_eights64>;
+
 /// kernels/attn.cu's kernels, each by its type (`crate::kt`).
 pub(crate) struct KernAttn {
     prep64: crate::kt::attn_prep64,
@@ -1027,11 +1031,8 @@ pub(crate) struct KernAttn {
     prep192: crate::kt::attn_prep192,
     prep256: crate::kt::attn_prep256,
     prep512: crate::kt::attn_prep512,
-    many64: crate::kt::attn_prep_eights64,
-    many128: crate::kt::attn_prep_eights128,
-    many192: crate::kt::attn_prep_eights192,
-    many256: crate::kt::attn_prep_eights256,
-    many512: crate::kt::attn_prep_eights512,
+    /// The preparation of many rows, of one prompt or of several of a pass (`prep_eights`), of heads of 64, 128, 192, 256 and 512.
+    many: [crate::dev::ByArgs<PrepEights>; 5],
     /// The multiprocessors, and the threads for each of them past which a preparation goes by eight values a thread (`by_eights`). A development build's
     /// GLYD_ENGINE_PREP_EIGHTS=N: N of them (a large number: never).
     sms: u32,
@@ -1100,11 +1101,13 @@ impl KernAttn {
             prep192: dev.typed()?,
             prep256: dev.typed()?,
             prep512: dev.typed()?,
-            many64: dev.typed()?,
-            many128: dev.typed()?,
-            many192: dev.typed()?,
-            many256: dev.typed()?,
-            many512: dev.typed()?,
+            many: [
+                dev.by_args::<crate::kt::attn_prep_eights64>()?,
+                dev.by_args::<crate::kt::attn_prep_eights128>()?,
+                dev.by_args::<crate::kt::attn_prep_eights192>()?,
+                dev.by_args::<crate::kt::attn_prep_eights256>()?,
+                dev.by_args::<crate::kt::attn_prep_eights512>()?,
+            ],
             sms: dev.sms as u32,
             prep_many: crate::tune!("GLYD_ENGINE_PREP_EIGHTS").and_then(|v| v.parse().ok()).unwrap_or(PREP_MANY),
             rows64: dev.typed()?,
@@ -1180,20 +1183,8 @@ impl KernAttn {
     pub(crate) unsafe fn prep_as(&self, s: Stream, a: &AttnArgs, heads: usize, eights: bool) -> Result<()> {
         let (n, d) = (a.n as u32, a.d as usize);
         if eights {
-            // (a head's threads, a power of two: heads of 192 leave four of 16 idle)
-            let threads = |blocks: u32| 32 * blocks;
-            let warps = (n as u64 * heads as u64 * (d as u64).div_ceil(16).next_power_of_two()).div_ceil(32) as u32;
-            // (a warp a block while the processors have room for them all, else four)
-            let by = if warps <= 16 * self.sms { 1 } else { 4 };
-            let (grid, block) = ([warps.div_ceil(by), 1, 1], [threads(by), 1, 1]);
-            return match d {
-                64 => launch!(self.many64, grid, block, s; *a, heads as i32),
-                128 => launch!(self.many128, grid, block, s; *a, heads as i32),
-                192 => launch!(self.many192, grid, block, s; *a, heads as i32),
-                256 => launch!(self.many256, grid, block, s; *a, heads as i32),
-                512 => launch!(self.many512, grid, block, s; *a, heads as i32),
-                _ => err(format!("attention heads of {d}")),
-            };
+            // SAFETY: the caller's word.
+            return unsafe { self.prep_eights(s, a, heads, &[Run { row: 0, rows: a.n as usize, state: a.tab }]) };
         }
         let grid = [n, heads as u32, 1];
         let block = [(d / 2) as u32, 1, 1];
@@ -1205,6 +1196,68 @@ impl KernAttn {
             512 => launch!(self.prep512, grid, block, s; *a),
             _ => err(format!("attention heads of {d}")),
         }
+    }
+
+    /// The preparation of eight values a thread (kernels/attn_prep.cu) for the rows of `runs` in one launch: `a`'s addresses are those of the pass's first row, and a run's state is the block table of its first
+    /// row's sequence (row r's own `a.tstride` r entries after it; `a.n` and `a.tab` are not read).
+    ///
+    /// # Safety
+    /// As `prep`, of every run's rows; no two of `runs` have a row or a sequence in common; `AttnArgs::by_eights`.
+    unsafe fn prep_eights(&self, s: Stream, a: &AttnArgs, heads: usize, runs: &[Run]) -> Result<()> {
+        let of = [64, 128, 192, 256, 512].iter().position(|&d| d == a.d).ok_or_else(|| crate::ffi::Error(format!("attention heads of {}", a.d)))?;
+        for ps in Prompts::launches(runs, 1, usize::MAX) {
+            // (a head's threads are a power of two: heads of 192 leave four of 16 idle)
+            let warps = (ps.places() as u64 * heads as u64 * (a.d as u64).div_ceil(16).next_power_of_two()).div_ceil(32) as u32;
+            // (a warp a block while the processors have room for them all, else four)
+            let by = if warps <= 16 * self.sms { 1 } else { 4 };
+            launch!(self.many[of], [warps.div_ceil(by), 1, 1], [32 * by, 1, 1], s; *a, ps, heads as i32)?;
+        }
+        Ok(())
+    }
+
+    /// `prep` of the rows of the prompts `runs` of a pass, in one launch where their attention is one the kernel of many rows takes: `a`'s addresses are those of the pass's first row, and a run's state is
+    /// its sequence's block table (`a.n` and `a.tab` are not read). A row's values are `prep`'s, which are those of the row alone.
+    ///
+    /// # Safety
+    /// As `prep`, of every run's rows; no two of `runs` have a row or a sequence in common.
+    pub(crate) unsafe fn prep_runs(&self, s: Stream, a: &AttnArgs, heads: usize, runs: &[Run]) -> Result<()> {
+        if a.by_eights() {
+            // SAFETY: the caller's word.
+            return unsafe { self.prep_eights(s, &AttnArgs { tstride: 0, ..*a }, heads, runs) };
+        }
+        for r in runs {
+            let at = |to: u64, bytes: usize| if to == 0 { 0 } else { to + (r.row * bytes) as u64 };
+            let one = AttnArgs {
+                n: r.rows as i32,
+                tab: r.state,
+                tstride: 0,
+                src: at(a.src, 2 * a.stride as usize),
+                qo: at(a.qo, 2 * (a.nq * a.d) as usize),
+                qpos: at(a.qpos, 4),
+                rpos: at(a.rpos, 24),
+                ..*a
+            };
+            // SAFETY: the caller's word: the run's own rows.
+            unsafe { self.prep(s, &one, heads)? };
+        }
+        Ok(())
+    }
+
+    /// `prompt` for the prompts `runs` of a pass in one launch of the tiles copied ahead, then the gate of their rows: `a`'s addresses are those of the pass's first row, and a run's state is its sequence's
+    /// block table. For an attention whose prompts take those tiles (`prompt_tiles`): the kernels before them take one sequence's rows each. A row's bits are those `prompt` gives it.
+    ///
+    /// # Safety
+    /// As `prompt`, of every run's rows.
+    pub(crate) unsafe fn prompt_runs(&self, s: Stream, a: &AttnArgs, runs: &[Run]) -> Result<()> {
+        let tiles = self
+            .prompt_tiles(a, PromptSums::Any)
+            .ok_or_else(|| crate::ffi::Error("a pass's prompts in one launch of an attention that has no tiles for them".into()))?;
+        tiles.launch_runs(s, a, runs)?;
+        for (row, rows) in adjoining(runs) {
+            let at = |to: u64, stride: i32| if to == 0 { 0 } else { to + (2 * row * stride as usize) as u64 };
+            self.gate(s, &AttnArgs { n: rows as i32, out: at(a.out, a.os), gate: at(a.gate, a.gs), ..*a })?;
+        }
+        Ok(())
     }
 
     /// A decode row's attention for each of `a.n` rows (each at its own position): the keys in SPLITS parts into `a.part`, then combined (and gated) into `a.out`.
@@ -1264,7 +1317,7 @@ impl KernAttn {
     }
 
     /// The tiles copied ahead that a prompt's rows of the attention `a` take (`prompt`, which says what `sums` is); None: they keep the kernels before. Rows over 12-bit pages ask before the pages are unpacked.
-    fn prompt_tiles(&self, a: &AttnArgs, sums: PromptSums) -> Option<&crate::kern::prompt_attn::PromptTiles> {
+    pub(super) fn prompt_tiles(&self, a: &AttnArgs, sums: PromptSums) -> Option<&crate::kern::prompt_attn::PromptTiles> {
         self.tiles.as_ref().filter(|t| {
             let asked = match sums {
                 PromptSums::Any => true,
@@ -1585,7 +1638,7 @@ impl Dyn {
     }
 
     /// `run`, the launch of attention `a` for `n` rows; a development build says the kernels it launched where it says the products' (GLYD_ENGINE_NAME_PRODUCTS).
-    fn attn_named(&self, a: &AttnOp, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub(super) fn attn_named(&self, a: &AttnOp, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
         self.read_named(|| format!("attention of {} heads of {} over {}", a.nq, a.d, a.nk), n, run)
     }
 
@@ -1658,6 +1711,9 @@ impl Dyn {
         if rows > 0 {
             self.attn_prep_lead(p, a, rows, pos, (false, true))?;
         }
+        if self.keys_together(p, a, parts, pos)? {
+            return Ok(());
+        }
         for (k, part) in self.parts.iter().enumerate().skip(parts) {
             self.at.set(Some(k));
             let at = pos + 4 * part.row0 as u64;
@@ -1710,7 +1766,7 @@ impl Dyn {
 
     /// The prepared queries of `n` rows at `qo` (rows nq d wide) scaled a channel in place where the attention has the scale (`AttnOp::q_chan`): x =
     /// bf16(f x), f the small tensor's channel scales (`Op::Blend`'s kernel, its second factors zeros).
-    unsafe fn q_chan(&self, p: &Part, a: &AttnOp, qo: u64, n: usize) -> Result<()> {
+    pub(super) unsafe fn q_chan(&self, p: &Part, a: &AttnOp, qo: u64, n: usize) -> Result<()> {
         let Some(i) = a.q_chan else { return Ok(()) };
         let f = p.small.get(i).map(|b| b.ptr).ok_or_else(|| crate::ffi::Error(format!("the queries' scale at small tensor {i}")))?;
         let w = a.nq * a.d;
@@ -1720,7 +1776,7 @@ impl Dyn {
     /// The sinks of `a` for its kernels' arguments (0: none). The 12-bit pages' decode and prompt attention are the GPU library's, which has no sink: an
     /// attention with sinks over such a ring is refused, named.
     /// The gate's bias a head of `a` (`AttnOp::gate_bias`), where it has one: its small tensor, a value a query head; 0: none.
-    fn gate_bias_of(p: &Part, a: &AttnOp) -> Result<u64> {
+    pub(super) fn gate_bias_of(p: &Part, a: &AttnOp) -> Result<u64> {
         match a.gate_bias {
             None => Ok(0),
             Some(i) if a.gate.is_some_and(|g| !g.head) => {
@@ -1733,7 +1789,7 @@ impl Dyn {
     /// The relative logits of `a` for its kernels' arguments, where it has them (`AttnOp::rel`): the mix of the first row whose projection's row is at `row0`
     /// (its column `off`), and the bank's small tensor; (0, 0): none. A bank left unnamed is refused, as is a ring of 12-bit pages, whose attention adds no
     /// bias (`kv12::shapes` gives such a layer none, so this is not met).
-    fn rel_of(&self, p: &Part, a: &AttnOp, row0: u64) -> Result<(u64, u64)> {
+    pub(super) fn rel_of(&self, p: &Part, a: &AttnOp, row0: u64) -> Result<(u64, u64)> {
         let Some(r) = a.rel else { return Ok((0, 0)) };
         if self.pages12(p, a.ring).is_some() {
             return err("an attention's relative logits over 12-bit pages: the pages' attention adds no bias (serve it with bf16 pages)");
@@ -1744,7 +1800,7 @@ impl Dyn {
 
     /// The sinks of `a` for its kernels' arguments (0: none): a learned logit a head's small tensor, or a row's own at its column of the projection's row whose
     /// first row is at `row0` (`AttnOp::sink_col`, the rows `stride` apart: `AttnArgs::sink_rs`).
-    fn sink_of(&self, p: &Part, a: &AttnOp, row0: u64) -> Result<u64> {
+    pub(super) fn sink_of(&self, p: &Part, a: &AttnOp, row0: u64) -> Result<u64> {
         if (a.sinks.is_some() || a.sink_col.is_some()) && self.pages12(p, a.ring).is_some() {
             return err("attention with sinks over 12-bit pages: the pages' attention has no sink (serve it with bf16 pages)");
         }
@@ -1783,7 +1839,7 @@ impl Dyn {
     /// prompt length as the host holds it now (`Dyn::prompt_of`: what `prompt_is` was last told; every position where it was told none). Their address
     /// and a head's words, for the kernels' arguments (`AttnArgs::pick`, `pwords`). Queued on the pass's stream before the attention that reads them;
     /// the room is the block-max indexers' (`picked::KeptRun`), which no other operation of such a model writes.
-    unsafe fn prompt_masks(&self, a: &AttnOp, window: usize, row0: usize, kpos: u64, runs: &[(usize, usize)]) -> Result<(u64, usize)> {
+    pub(super) unsafe fn prompt_masks(&self, a: &AttnOp, window: usize, row0: usize, kpos: u64, runs: &[(usize, usize)]) -> Result<(u64, usize)> {
         if self.capturing.get() || self.graph.is_some() {
             return err("an attention whose window keeps the prompt in a captured graph: its masks are made of what the host knows when a pass is launched");
         }
