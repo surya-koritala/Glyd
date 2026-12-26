@@ -88,28 +88,45 @@ struct Scales {
 // leave it few instructions, so that one less in each pair of weights is felt. (A grid has one layer: `gridDim.z` is 1, which the compiler does not know.)
 __device__ __forceinline__ uint32_t exponents_of_128() { return 0x43004300u - 1u + gridDim.z; }
 
+// v's lower half twice, or its upper one: written so, an fma that reads them picks the half itself.
+template <int UPPER> __device__ __forceinline__ bf2 twice_the_half(uint32_t v) {
+    uint32_t r;
+    if constexpr (UPPER) asm("{\n.reg .b16 a, b;\nmov.b32 {a, b}, %1;\nmov.b32 %0, {b, b};\n}" : "=r"(r) : "r"(v));
+    else asm("{\n.reg .b16 a, b;\nmov.b32 {a, b}, %1;\nmov.b32 %0, {a, a};\n}" : "=r"(r) : "r"(v));
+    return as_bf2(r);
+}
+
+// How a layout's weights are made of their codes. With bf16 scales an exponent is laid over each code, so that it is a number, and one subtraction takes that and the middle of the layout's codes away. With exact ones a code
+// needs none: bf16's lowest eight bits, read as a whole number n, are n x 2^-133 throughout, below the normal numbers (n under 128) and in the first of them, and fma takes such numbers as they are. So a masked pair of codes
+// is a pair of bf16, and one fma makes it the codes less eight, of 2^-SMALLER of their size; the scales are made as much larger, in their exponents. (A bf16 scale would need a multiplication for that.)
+// Of every scale word with every base from 5 to 233, with every code in every place, the weights have the bits of the layout's own definition (read on a GPU of class 8.9, 2026-12-26: 5 is where a scale's last bits begin to be
+// lost, as they are with an exponent laid over, and past 233 a scale would have to be larger than bf16's numbers). src/dense_hopper.rs `layout` holds a pack to it.
+constexpr uint32_t SMALLER = 6;
+// What `weights` is given in a register: bf16's exponent of 128, or -1/8, twice.
+template <class C> __device__ __forceinline__ uint32_t number_held() { return C::EXACT ? 0xBE00BE00u - 1u + gridDim.z : exponents_of_128(); }
+
 // The eight weights of 16 columns that a lane holds of a row block: `lo` the low four bits of their codes (pair r at bits 4 r and 16 + 4 r), `hi` the bits above those (BITS - 4 of each, pair r at bits (BITS - 4) r and as
-// far above 16), `sc` their scales, `exponents` bf16's exponent of 128 twice (`exponents_of_128`). Into `a` in wgmma's order (pairs 0, 2, 1, 3), each weight the bits Fmt::decode gives it.
-template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t hi, const Scales& sc, uint32_t exponents, uint32_t (&a)[4]) {
-    constexpr int H = C::BITS - 4;
-    constexpr uint32_t MIDDLE = 0x43004300u | (0x00010001u << (C::BITS - 1)), MASK = ((1u << H) - 1) * 0x00010001u;
-    const bf2 middle = as_bf2(MIDDLE);  // (a code under bf16's exponent of 128, less 128 and the middle of the layout's codes)
-    const bf2 h0 = as_bf2(__byte_perm(sc.hi, 0, 0x1010)), h1 = as_bf2(__byte_perm(sc.hi, 0, 0x3232));
-    const auto code = [&](int r) {
-        uint32_t v = ((lo >> (4 * r)) & 0x000F000Fu) | exponents;
-        if (H > 0) v |= ((hi >> (H * r)) & MASK) << 4;
-        return __hsub2(as_bf2(v), middle);
-    };
+// far above 16), `sc` their scales (EXACT: of a base `SMALLER` above the pack's), `in_a_register` from `number_held`. Into `a` in wgmma's order (pairs 0, 2, 1, 3), each weight the bits Fmt::decode gives it.
+template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t hi, const Scales& sc, uint32_t in_a_register, uint32_t (&a)[4]) {
     if constexpr (!C::EXACT) {
+        constexpr int H = C::BITS - 4;
+        constexpr uint32_t MIDDLE = 0x43004300u | (0x00010001u << (C::BITS - 1)), MASK = ((1u << H) - 1) * 0x00010001u;
+        const bf2 middle = as_bf2(MIDDLE);  // (a code under bf16's exponent of 128, less 128 and the middle of the layout's codes)
+        const bf2 h0 = as_bf2(__byte_perm(sc.hi, 0, 0x1010)), h1 = as_bf2(__byte_perm(sc.hi, 0, 0x3232));
+        const auto code = [&](int r) {
+            uint32_t v = ((lo >> (4 * r)) & 0x000F000Fu) | in_a_register;
+            if (H > 0) v |= ((hi >> (H * r)) & MASK) << 4;
+            return __hsub2(as_bf2(v), middle);
+        };
         a[0] = bits(__hmul2(code(0), h0)), a[2] = bits(__hmul2(code(1), h0)), a[1] = bits(__hmul2(code(2), h1)), a[3] = bits(__hmul2(code(3), h1));
     } else {
-        // (a code by a scale's last four bits is exact, four bits by four: one rounding of the sum of both products is the rounded product of the code and the whole scale)
-        const bf2 l0 = as_bf2(__byte_perm(sc.rest, 0, 0x1010)), l1 = as_bf2(__byte_perm(sc.rest, 0, 0x3232));
-        const auto weight = [&](int r, bf2 h, bf2 l) {
-            const bf2 k = code(r);
-            return bits(__hfma2(k, h, __hmul2(k, l)));
+        const auto weight = [&](auto pair) {
+            constexpr int r = decltype(pair)::value, UPPER = r >> 1, UP = r & 1;  // (UP: the pair stands four bits up in its half of the word, sixteen times as large, and is taken there)
+            const bf2 k = __hfma2(as_bf2((UPPER ? lo >> 8 : lo) & (UP ? 0x00F000F0u : 0x000F000Fu)), as_bf2(UP ? 0x7D007D00u : 0x7F007F00u), as_bf2(in_a_register));
+            // (a code by a scale's last four bits is exact, four bits by four: one rounding of the sum of both products is the rounded product of the code and the whole scale)
+            return bits(__hfma2(k, twice_the_half<UPPER>(sc.hi), __hmul2(k, twice_the_half<UPPER>(sc.rest))));
         };
-        a[0] = weight(0, h0, l0), a[2] = weight(1, h0, l0), a[1] = weight(2, h1, l1), a[3] = weight(3, h1, l1);
+        a[0] = weight(std::integral_constant<int, 0>()), a[2] = weight(std::integral_constant<int, 1>()), a[1] = weight(std::integral_constant<int, 2>()), a[3] = weight(std::integral_constant<int, 3>());
     }
 }
 
@@ -251,7 +268,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     __shared__ int came;
     const uint32_t raw = (uint32_t)__cvta_generic_to_shared(smem_raw), base = (raw + 1023) & ~1023u, full = base + NS * C::SLOT + C::TURN, empty = full + 8 * NS;
     uint8_t* const sm = smem_raw + (base - raw);
-    const uint32_t twice = base_exponent * 0x00010001u;
+    const uint32_t twice = (base_exponent + (C::EXACT ? SMALLER : 0u)) * 0x00010001u;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int rank = 0;
     if constexpr (CL > 1) asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
@@ -328,7 +345,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     constexpr int R = C::PAIR, KS = 4 / R;  // (pieces of 16 columns a commit, commits a stage)
     uint32_t A[2][R][C::SETS][4];
     Scales held[C::SETS];
-    const uint32_t exponents = exponents_of_128();
+    const uint32_t in_a_register = number_held<C>();
     const auto keep_d = [&]() {
 #pragma unroll
         for (int i = 0; i < 2 * F; i++) asm volatile("" : "+f"(d[i / F][i % F])::"memory");
@@ -379,7 +396,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             sc[i] = held[b];
         }
 #pragma unroll
-        for (int i = 0; i < ALL; i++) weights<C>(lo[i], hi[i], sc[i], exponents, a[i / C::SETS][i % C::SETS]);
+        for (int i = 0; i < ALL; i++) weights<C>(lo[i], hi[i], sc[i], in_a_register, a[i / C::SETS][i % C::SETS]);
     };
     const auto let_go = [&](int j) {  // (warp 0's first lanes, one on each block of the cluster: the products of all four warps are done, so their reads are)
         const uint32_t go = w == 0 && lane < CL, bar = empty + 8 * (j % NS);

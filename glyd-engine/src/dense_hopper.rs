@@ -418,6 +418,11 @@ fn fed_blocks(sms: u32, rows: usize, cols: usize) -> u32 {
     (2 * sms).min((rows.div_ceil(FED_OUTPUTS) * (cols / 64) / 8).max(1) as u32)
 }
 
+/// The exponents an exact four-bit pack's scales may count from where the kernels here read it; the library's products read the others. A scale's last four bits are split off as a number of their own, four binary places down,
+/// which an exponent of at least 16 leaves room for. And the scales are made 2^6 times as large for a prompt's pass (kernels/dense_hopper.cu `SMALLER`), which bf16 holds while the largest of them, 15 above the base, is at
+/// most 248 there. No release's weights are near either end: 233 is a scale of 2^106.
+const EXACT_BASES: std::ops::RangeInclusive<u32> = 16..=254 - 15 - 6;
+
 /// The number of the kernels' layout and the exponent its scales count from, of a pack they read.
 fn layout(w: &Pack) -> Option<(usize, u32)> {
     let Words::Tiered { tiers, .. } = w.words else { return None };
@@ -425,8 +430,7 @@ fn layout(w: &Pack) -> Option<(usize, u32)> {
         INT4_TAG => Some((0, 0)),
         INT5_TAG => Some((1, 0)),
         INT6_TAG => Some((2, 0)),
-        // (the scales' last four bits are split off as a number of their own, four binary places down: an exponent of at least 16 leaves it room)
-        INT4H_TAG if tiers[1] >= 16 => Some((3, tiers[1])),
+        INT4H_TAG if EXACT_BASES.contains(&tiers[1]) => Some((3, tiers[1])),
         _ => None,
     }
 }
@@ -743,6 +747,25 @@ mod tests {
             }
         }
         assert_eq!(FROM, crate::fold::WIDE_ROWS as usize + 1);
+    }
+
+    /// An exact four-bit matrix is read here where its scales count from an exponent that every step of the kernels' arithmetic has room for, and is the library's just outside: at both ends.
+    #[test]
+    fn an_exact_packs_scales_have_room() {
+        let w = |tag: u32, base: u32| Pack {
+            data: 4096,
+            words: Words::Tiered { blocks: 8192, block_base: 0, tiers: [tag << 24, base, 0] },
+            rows: 30720,
+            cols: 3840,
+        };
+        for (base, read) in [(0, false), (15, false), (16, true), (117, true), (233, true), (234, false), (254, false)] {
+            assert_eq!(layout(&w(INT4H_TAG, base)), read.then_some((3, base)), "a base of {base}");
+            assert_eq!(DenseHopper::fits(&w(INT4H_TAG, base)), read, "a base of {base}");
+        }
+        // (the kernels' own number, which the upper end stands on)
+        assert!(include_str!("../kernels/dense_hopper.cu").contains(&format!("constexpr uint32_t SMALLER = {};", 254 - 15 - EXACT_BASES.end())));
+        // (the others have bf16 scales and no base: any of them is read)
+        assert_eq!([INT4_TAG, INT5_TAG, INT6_TAG].map(|tag| layout(&w(tag, 0))), [Some((0, 0)), Some((1, 0)), Some((2, 0))]);
     }
 
     /// A matrix in the lossless layout takes the product, where it is asked for, if its arrays may be copied from, and never the products of the other layouts.
