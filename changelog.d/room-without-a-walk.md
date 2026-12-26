@@ -1,0 +1,1 @@
+- Room for the next tokens of a reply is found in the same time however long its text is.
