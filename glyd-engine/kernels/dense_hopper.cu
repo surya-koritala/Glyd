@@ -80,15 +80,19 @@ struct Scales {
         }
     }
 };
+// 0x43004300 in a register. As a number the compiler knows, a code's mask and the exponents laid over it are two instructions, for one of them holds one such number; a multiplying warp makes its weights beside products that
+// leave it few instructions, so that one less in each pair of weights is felt. (A grid has one layer: `gridDim.z` is 1, which the compiler does not know.)
+__device__ __forceinline__ uint32_t exponents_of_128() { return 0x43004300u - 1u + gridDim.z; }
+
 // The eight weights of 16 columns that a lane holds of a row block: `lo` the low four bits of their codes (pair r at bits 4 r and 16 + 4 r), `hi` the bits above those (BITS - 4 of each, pair r at bits (BITS - 4) r and as
-// far above 16), `sc` their scales. Into `a` in wgmma's order (pairs 0, 2, 1, 3), each weight the bits Fmt::decode gives it.
-template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t hi, const Scales& sc, uint32_t (&a)[4]) {
+// far above 16), `sc` their scales, `exponents` bf16's exponent of 128 twice (`exponents_of_128`). Into `a` in wgmma's order (pairs 0, 2, 1, 3), each weight the bits Fmt::decode gives it.
+template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t hi, const Scales& sc, uint32_t exponents, uint32_t (&a)[4]) {
     constexpr int H = C::BITS - 4;
     constexpr uint32_t MIDDLE = 0x43004300u | (0x00010001u << (C::BITS - 1)), MASK = ((1u << H) - 1) * 0x00010001u;
     const bf2 middle = as_bf2(MIDDLE);  // (a code under bf16's exponent of 128, less 128 and the middle of the layout's codes)
     const bf2 h0 = as_bf2(__byte_perm(sc.hi, 0, 0x1010)), h1 = as_bf2(__byte_perm(sc.hi, 0, 0x3232));
     const auto code = [&](int r) {
-        uint32_t v = ((lo >> (4 * r)) & 0x000F000Fu) | 0x43004300u;
+        uint32_t v = ((lo >> (4 * r)) & 0x000F000Fu) | exponents;
         if (H > 0) v |= ((hi >> (H * r)) & MASK) << 4;
         return __hsub2(as_bf2(v), middle);
     };
@@ -318,6 +322,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     constexpr int R = C::PAIR, KS = 4 / R;  // (pieces of 16 columns a commit, commits a stage)
     uint32_t A[2][R][2][4];
     Scales sc[2];
+    const uint32_t exponents = exponents_of_128();
     const auto keep_d = [&]() {
 #pragma unroll
         for (int i = 0; i < 2 * F; i++) asm volatile("" : "+f"(d[i / F][i % F])::"memory");
@@ -366,7 +371,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             if (!(k & 1)) sc[b].template set<C::EXACT>(*reinterpret_cast<const uint32_t*>(p + 4 * C::STEP + (k >> 1) * 128 + (lane >> 2) * 16 + w * 4), twice);
         }
 #pragma unroll
-        for (int i = 0; i < 2 * R; i++) weights<C>(lo[i >> 1][i & 1], hi[i >> 1][i & 1], sc[i & 1], a[i >> 1][i & 1]);
+        for (int i = 0; i < 2 * R; i++) weights<C>(lo[i >> 1][i & 1], hi[i >> 1][i & 1], sc[i & 1], exponents, a[i >> 1][i & 1]);
     };
     const auto let_go = [&](int j) {  // (warp 0's first lanes, one on each block of the cluster: the products of all four warps are done, so their reads are)
         const uint32_t go = w == 0 && lane < CL, bar = empty + 8 * (j % NS);
@@ -378,6 +383,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     for (int j = 0, p = p0, s = s0; j < n; p++, s = 0) {
         const int len = min(S - s, n - j), end = j + len, begin = j;
         bool kept = false;  // (whether a part of the tile's sums is set aside)
+        int left = run - s % run;  // (stages until the sums are next set aside: counted, for a division a stage is felt)
         glib::mbar_wait(full + 8 * (j % NS), (j / NS) & 1);
         decode(j, 0, A[0]);
         for (; j < end; j++) {
@@ -403,7 +409,9 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                     if (kk == KS - 1) let_go(j);
                 }
             }
-            if (j + 1 < end && (s + j + 1 - begin) % run == 0) {
+            const bool full_run = --left == 0;
+            if (full_run) left = run;
+            if (j + 1 < end && full_run) {
                 if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d();
                 set_aside<C>(d, aside, kept), kept = true;
             }
