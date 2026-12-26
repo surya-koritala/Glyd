@@ -1757,7 +1757,9 @@ impl Dyn {
         let (slots, rows) = rt.made.get();
         #[cfg(feature = "dev")]
         let slots = if self.beside.borrow().as_ref().is_some_and(|b| b.first_slots) { rt.slot_at() } else { slots };
-        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen })
+        // (a draft head that follows the steps' sequences has guesses beside each one's token)
+        let several = self.follows.is_some();
+        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several })
     }
 
     /// The tables of the pass's first `self.lead` rows, each its sequence's (`RowTabs`), from the slots written to `RowTabs::slot` and the rows' positions `pos`: a launch a

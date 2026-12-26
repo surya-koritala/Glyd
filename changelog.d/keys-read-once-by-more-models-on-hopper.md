@@ -1,0 +1,1 @@
+- On an H100 the sliding layers of Gemma models and the attention of Granite, Dory and Cosmos models read a conversation's keys once for its next token and the guesses after it, in steps of 17 or of 32 tokens and more, by the layer. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

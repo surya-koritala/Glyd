@@ -344,7 +344,7 @@ fn picked(dev: &Dev, steps: &StepTiles, rnd: &mut dyn FnMut(usize, f32, f32) -> 
             gate,
             ..AttnArgs::default()
         };
-        let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks };
+        let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks, several: false };
         // SAFETY (each): live buffers of the sizes the kernels read and write; the stream orders the launches and is synchronized before they are let go.
         let tiled = median(dev, &|| unsafe { steps.launch(dev.stream, &a, Some(of), None).map(|took| assert!(took, "a step's rows of heads of 256")) })?;
         let before = median(dev, &|| unsafe { picks.run(dev.stream, &ask) })?;
@@ -417,7 +417,7 @@ fn times(dev: &Dev, k: &mut KernAttn, lib: &Lib, rnd: &mut dyn FnMut(usize, f32,
             // (the masks of the prompt's last rows, whose blocks are of the whole text)
             let pick = if words > 0 { mask.ptr + (4 * (ROWS - USERS) * nk * words) as u64 } else { 0 };
             let a = AttnArgs { n: USERS as i32, kpos: last.ptr, part: part.ptr, tab: tabs.ptr, tstride: blocks as i64, pick, ..a };
-            let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks };
+            let of = Slots { slots: slots.ptr, tab: tabs.ptr, stride: blocks, several: false };
             // SAFETY: as above.
             let tiled = median(dev, &|| unsafe { steps.launch(dev.stream, &a, Some(of), None).map(|took| assert!(took, "a step's rows of {what}")) })?;
             let before = median(dev, &|| unsafe { k.decode(dev.stream, &a) })?;
