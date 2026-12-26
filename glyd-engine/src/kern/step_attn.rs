@@ -7,6 +7,9 @@ use crate::launch;
 
 use super::prompt_attn::{more, more_forms, scores, smem, Scores};
 
+#[cfg(feature = "dev")]
+pub(crate) mod bench;
+
 /// The most parts of a row's keys, for each of which a step has room (`AttnArgs::part`).
 const PLACES: usize = SPLITS;
 
@@ -36,7 +39,7 @@ pub(crate) fn places_of(rows: usize) -> usize {
 }
 
 /// The fewest query heads to a key head that take it, but for the attentions of `AHEAD`. A block's 64 packed rows are a sequence's rows times these: with two, a step of a row a sequence leaves most of the block
-/// empty. Timed on an H100 at 16 query heads over 8 key heads, a row a sequence, over 256 to 16,000 keys: a row alone and 32 rows took the tiles longer than the GPU library's decode.
+/// empty. Timed on an H100 (`stepattnbench`) at 16 query heads over 8 key heads, a row a sequence, over 256 to 16,000 keys: a row alone and 32 rows took the tiles longer than the GPU library's decode.
 const FEWEST_HEADS: i32 = 4;
 
 /// The GPU classes whose steps take it: the class, and the fewest processors. Hopper's: there a step spent much of its time in the attention of layers of many query heads to several key heads.
@@ -66,7 +69,7 @@ struct Ahead {
 
 const HOPPER: ((i32, i32), i32) = ((9, 0), 114);
 
-/// The ones where the tiles were the faster of the two on an H100, each kernel alone, at 1 to 64 rows with one and four of them a sequence, over 256 to 16,000 keys; everywhere else the decode's kernel stays, and with it
+/// The ones where the tiles were the faster of the two on an H100, each kernel alone (`stepattnbench`), at 1 to 64 rows with one and four of them a sequence, over 256 to 16,000 keys; everywhere else the decode's kernel stays, and with it
 /// every step of up to 16 rows: the two have other bits, and a row's are the same in every step of so many (`FEW_ROWS`), whether guesses are beside it or not. A step is captured once for its number of rows and replayed whatever its sequences' lengths are, so a line cannot ask for the keys: these win from 1,024 keys on, and lose at 256 by little.
 /// Each with where the tiles were the faster ones at 1,024 keys and more.
 const AHEAD: &[Ahead] = &[
@@ -113,7 +116,7 @@ impl Cut {
     }
 
     /// The keys of a part of a row whose last key is at `p` (`sa_unit`, the same).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev"))]
     fn unit_at(self, p: usize) -> usize {
         let next = (p + 1).next_power_of_two();
         match self.unit {
@@ -286,8 +289,13 @@ impl StepTiles {
     /// # Safety
     /// As `KernAttn::decode`, with `places_of` places a query head at `a.part`; the slots' tables hold the places of every key the rows read.
     pub unsafe fn launch(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>) -> Result<bool> {
+        self.launch_cut(s, a, of, others, self.cut(a.window.max(0) as usize, a.n as usize, a.d))
+    }
+
+    /// `launch` with the keys cut as `cut` says.
+    unsafe fn launch_cut(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>, cut: Cut) -> Result<bool> {
         let Some(f) = self.form(a, several(a, of)) else { return Ok(false) };
-        let Cut { unit, places, room } = self.cut(a.window.max(0) as usize, a.n as usize, a.d);
+        let Cut { unit, places, room } = cut;
         let (below, parts) = others.map_or((i32::MAX, 0), |o| (o.from as i32, o.parts as i32));
         let (slots, a) = match of {
             Some(x) => (x.slots, AttnArgs { S: room as i32, tab: x.tab, tstride: x.stride as i64, ..*a }),

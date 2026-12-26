@@ -2164,6 +2164,23 @@ pub fn check() -> Result<bool> {
     Ok(ok)
 }
 
+/// The splits of a call's grid in a decode step's attention over a window of `window` keys (0: every key), as `LibDecode::new` plans them for a context of `ctx` tokens and a model whose layers have at most `heads`
+/// key heads; with the plan's floor set as there.
+#[cfg(feature = "dev")]
+pub(crate) fn decode_plan(lib: &crate::ffi::Lib, heads: usize, window: usize, ctx: usize) -> Result<i64> {
+    if std::env::var_os("GLYD_KV_FLOOR").is_none() {
+        lib.kv_floor_set(super::kvpages::DECODE_FLOOR)?;
+    }
+    let of = |pages: usize| lib.kv_decode_splits(1, heads as i64, pages as i64);
+    Ok(of(ctx.div_ceil(16))?.min(of(pages_read(window, ctx))?))
+}
+
+/// `glyd-engine stepattnbench` (src/kern/step_attn/bench.rs): a step's attention by the decode attention and by the tiles, each alone.
+#[cfg(feature = "dev")]
+pub fn time_steps(a: &crate::args::Args) -> Result<()> {
+    crate::kern::step_attn::bench::run(a)
+}
+
 /// `glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--rows 1,4,16] [--ctx 32768] [--reps 200] [--mb 256] [--whole]`: the attention of a decode step's rows over bf16 pages,
 /// microseconds a call, at gemma-4-12B's sliding layers (8 kv heads of 256, 16 query heads, a window of 1,024, the scores in bf16) and global ones (1 of 512, 16 query heads in two calls' 8) and the Qwen3.5 layout's (2 of 256,
 /// 8 query heads) and a dense model's (8 of 128, 32 query heads): the engine's parts kernel and its merge (the decode before the library's took these shapes) and the library's (glyd_gpu_kv_decode_bf16, with the plan the engine

@@ -135,6 +135,7 @@
 //!   glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48 | --scan 64x8] [--layers 48] [--mb 604] [--no-check]   the gated delta rule, or a Mamba-2 scan, with states written now and then and rows run again from their notes, against a state written after every row: bits, then a step's time (src/kcheck35.rs)
 //!   glyd-engine attncheck                                     the attention kind's kernels against an fp64 CPU attention, each family's head and arithmetic (src/dynamic/attn.rs)
 //!   glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--ctx 32768] [--reps 200]   a decode row's attention over bf16 pages at gemma-4-12B's and the Qwen3.5 layout's shapes, us a call in a graph: the parts kernel against the library's (src/dynamic/attn.rs)
+//!   glyd-engine stepattnbench [--shapes 0,1,2] [--rows 1,4,16] [--lens 256,1024] [--together 1,4] [--units 0,128] [--ctx 32768] [--reps 200] [--mb 256]   a step's attention by the decode attention and by the tiles of keys, each alone, us a call in a graph, with their grids (src/kern/step_attn/bench.rs)
 //!   glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR | --choice all|plant]   the mixture-of-experts layer (src/moe.rs) against the CPU reference on random routers and Int5, Int6 and Int4 experts, and its speed (src/kcheck_moe.rs)
 //!   glyd-engine cpuexperts [--bits 4|5|6] [--threads N] [--kernel auto|scalar|neon|avx2|avx512] [--experts N] [--pairs N] [--reps N] [--tokens N] [--misses M,M,...]   the CPU half of the sparse experts (src/cpu_experts.rs) timed on this computer: Nemotron 3 Super's experts made at random, pairs a second and GB/s read, a decode token's time for M missed experts
 //!   glyd-engine nhkernels IN_DIR OUT_DIR                      Nemotron's kernels on the inputs tools/nemotron_ref.py wrote (src/kcheck_nh.rs); nhlayers DIR IO_DIR: layers of the real model or of a random tiny one with mixture-of-experts layers; nhtoy DIR IO_DIR [--expert-cache GIB|auto|auto:GIB] [--offload-mode MODE] [--cpu-threads N]: a few of its layers as a model (or the whole model through the expert cache, one eager run); nhdecode DIR OUT_DIR --layers L,L [--tokens N]: some layers of a glyd-v7 directory decoded to bf16; nhrandom OUT [--latent N]: a random model at Nemotron 3.5 Lightning's widths
@@ -266,6 +267,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
             Ok(())
         }
         "attndecode" => glyd_engine::dynamic::attn::time_decode(a),
+        "stepattnbench" => glyd_engine::dynamic::attn::time_steps(a),
         "rowcheck" if a.has("speed") => glyd_engine::kcheck_rows::speed(),
         "rowcheck" => {
             if !glyd_engine::kcheck_rows::run()? {
