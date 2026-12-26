@@ -1,5 +1,5 @@
 //! The model `glyd code` works on where the person names none and none runs: the one it worked on last; else one of those on this computer, by what `glyd fit`
-//! says of each; and where none of them will do, the largest of the catalog's that this computer runs well, with the size of its download, which begins only
+//! says of each; and where none of them will do, a recent one of the catalog's that fits this computer, with the size of its download, which begins only
 //! when the person says yes.
 
 use super::{agents_plan, answered, calls_tools_in, says_yes, to_choose_from, unless_stopped, Model, Stop, TIGHT};
@@ -119,9 +119,9 @@ struct Offer {
 impl Offer {
     fn words(&self) -> String {
         let license = self.license.as_deref().map_or(String::new(), |l| format!(", license {l}"));
-        let best = if self.fits.grade() == 2 { "that this computer runs well as a coding agent" } else { "for a coding agent that this computer can run" };
+        let best = if self.fits.grade() == 2 { "fits this computer" } else { "this computer can run" };
         format!(
-            "The largest model of Glyd's catalog {best} is {} ({}, released {}{license}): {}.\nIt is a download of {} into {}, which takes about {} at 100 Mbit/s.",
+            "A recent model of Glyd's catalog that {best} is {} ({}, released {}{license}): {}.\nIt is a download of {} into {}, which takes about {} at 100 Mbit/s.",
             self.fits.name,
             self.repo,
             self.released,
@@ -393,11 +393,10 @@ mod tests {
         };
         assert_eq!(
             o(65_536).words(),
-            "The largest model of Glyd's catalog that this computer runs well as a coding agent is new:8b:linnet (org/8b, released 2026-08-07, license \
-             apache-2.0): on the graphics card, with a context of 65536 tokens.\nIt is a download of 6.4 GB into ~/.cache/huggingface/hub, which takes about 9 \
+            "A recent model of Glyd's catalog that fits this computer is new:8b:linnet (org/8b, released 2026-08-07, license apache-2.0): on the graphics card, with a context of 65536 tokens.\nIt is a download of 6.4 GB into ~/.cache/huggingface/hub, which takes about 9 \
              minutes at 100 Mbit/s."
         );
-        assert!(o(8_192).words().contains("for a coding agent that this computer can run is new:8b:linnet"));
+        assert!(o(8_192).words().contains("that this computer can run is new:8b:linnet"));
         assert_eq!([1, 700_000_000, 80_000_000_000].map(|b| how_long(b, 100.0)), ["a minute", "a minute", "1.8 hours"]);
     }
 

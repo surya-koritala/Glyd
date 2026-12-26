@@ -106,7 +106,7 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which level, and with how much context; the
   panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
 - **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
-  an agent best first, and asks which. Where there is none, it works out from Glyd's catalog the largest model that this computer runs well, and says its name,
+  an agent best first, and asks which. Where there is none, it finds a recent model of Glyd's catalog that fits this computer, and says its name,
   its licence, how large the download is and about how long it takes. Nothing is downloaded before you say yes.
 - **A model of your own folder.** A model is a path only where it is written as one: `glyd code ./NAME`, `../NAME`, `~/models/NAME` or a whole path. Any other
   word is a model's name, whatever folders are here.
