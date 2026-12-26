@@ -38,10 +38,11 @@ impl Form {
         }
     }
 
-    /// In how many parts a row that decodes has its picks read, of which it has `tmax` at most: by the shape again, so that a row's sums do not depend on the rows beside it.
-    pub(crate) fn parts(self, tmax: usize) -> usize {
+    /// In how many parts a row that decodes has its picks read, of which it has `tmax` at most, where there are `room` places for them: by the shape again, so that a row's sums do not depend on the rows beside it. More places
+    /// than `SPLITS` are a step's of a few rows, whose parts are of one round each (`StepTiles::room`).
+    pub(crate) fn parts(self, tmax: usize, room: usize) -> usize {
         match self {
-            Form::Tiles => tmax.div_ceil(64 * ROUNDS).clamp(1, SPLITS),
+            Form::Tiles => tmax.div_ceil(64 * if room > SPLITS { 1 } else { ROUNDS }).clamp(1, room),
             Form::Warps(_) => SPLITS,
         }
     }
@@ -100,12 +101,12 @@ impl Picks {
         self.run_as(s, a, self.form(a.nq, a.nk))
     }
 
-    /// The tensor cores' launch of `a`'s rows in `splits` parts each. left: the parts are for another launch's merge, `SPLITS` places a row and query head, of the rows at the position `left.1` and past it alone
+    /// The tensor cores' launch of `a`'s rows in `splits` parts each. left: the parts are for another launch's merge, `left.2` places a row and query head, of the rows at the position `left.1` and past it alone
     /// (`left.0`: each row's position); None: every row, one part each written as its outputs, or the parts side by side.
-    unsafe fn tiles(&self, s: Stream, a: &Ask, splits: usize, left: Option<(u64, usize)>) -> Result<()> {
+    unsafe fn tiles(&self, s: Stream, a: &Ask, splits: usize, left: Option<(u64, usize, usize)>) -> Result<()> {
         let per = a.nq / a.nk;
         let (part, room, (pos, from)) = match left {
-            Some(x) => (a.part, SPLITS, x),
+            Some((pos, from, room)) => (a.part, room, (pos, from)),
             None => (if splits > 1 { a.part } else { 0 }, splits, (0, 0)),
         };
         let kernel = match &self.few {
@@ -117,17 +118,17 @@ impl Picks {
     }
 
     /// The parts of those of `a`'s rows that are at the position `from` or past it (`pos`: each row's), for the merge of a step's rows to add (`StepTiles::launch`), which has the rows before that position from
-    /// a launch of its own. None, and nothing done, for a shape the tensor cores' form does not take.
+    /// a launch of its own. room: the places a row and query head that merge has (`StepTiles::room`). None, and nothing done, for a shape the tensor cores' form does not take.
     ///
     /// # Safety
-    /// As `run`; `a.part` has `SPLITS` places a row and query head.
-    pub(crate) unsafe fn leave(&self, s: Stream, a: &Ask, pos: u64, from: usize) -> Result<Option<Others>> {
+    /// As `run`; `a.part` has `room` places a row and query head.
+    pub(crate) unsafe fn leave(&self, s: Stream, a: &Ask, pos: u64, from: usize, room: usize) -> Result<Option<Others>> {
         let form = self.form(a.nq, a.nk);
         if form != Form::Tiles {
             return Ok(None);
         }
-        let parts = form.parts(a.tmax);
-        self.tiles(s, a, parts, Some((pos, from)))?;
+        let parts = form.parts(a.tmax, room);
+        self.tiles(s, a, parts, Some((pos, from, room)))?;
         Ok(Some(Others { from, parts }))
     }
 
@@ -139,7 +140,7 @@ impl Picks {
         if a.nk == 0 || a.nq == 0 || a.nq % a.nk != 0 {
             return err(format!("an attention over an indexer's picks of {} heads over {}", a.nq, a.nk));
         }
-        let (per, splits) = (a.nq / a.nk, if a.part == 0 { 1 } else { form.parts(a.tmax) });
+        let (per, splits) = (a.nq / a.nk, if a.part == 0 { 1 } else { form.parts(a.tmax, SPLITS) });
         match form {
             Form::Tiles => self.tiles(s, a, splits, None)?,
             Form::Warps(_) => {
@@ -195,8 +196,10 @@ mod tests {
     #[test]
     fn a_row_that_decodes_is_read_in_parts_by_the_picks_it_can_have() {
         for (tmax, parts) in [(1, 1), (64 * ROUNDS, 1), (64 * ROUNDS + 1, 2), (2051, 2051usize.div_ceil(64 * ROUNDS)), (1 << 20, SPLITS)] {
-            assert_eq!(Form::Tiles.parts(tmax), parts, "{tmax} picks");
+            assert_eq!(Form::Tiles.parts(tmax, SPLITS), parts, "{tmax} picks");
         }
-        assert_eq!(Form::Warps("").parts(1), SPLITS);
+        assert_eq!(Form::Warps("").parts(1, SPLITS), SPLITS);
+        // (a step of a few rows: a round a part, and a budget of 2,048 with the tokens after the last pool in as many places as there are)
+        assert_eq!([64, 65, 2_051, 1 << 20].map(|tmax| Form::Tiles.parts(tmax, 33)), [1, 2, 33, 33]);
     }
 }

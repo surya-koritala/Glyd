@@ -1391,9 +1391,9 @@ impl StepRoom {
         super::LogitRows::bytes_of(vocab, rows)
     }
 
-    /// The parts kernel's partial sums of `rows` rows of (heads, head width).
+    /// The partial sums of `rows` rows of (heads, head width), each of whose keys are read in parts.
     pub(crate) fn parts(heads: (usize, usize), rows: usize) -> usize {
-        rows * heads.0.max(1) * super::attn::SPLITS * (heads.1 + 2) * 4
+        crate::kern::step_attn::places_of(rows) * heads.0.max(1) * (heads.1 + 2) * 4
     }
 
     /// All of it for a server of `users` sequences of `ctx` tokens, whose replies' tokens are guessed by prompt lookup or not (`lookup`), the keys and values in 12-bit pages, which have a

@@ -984,7 +984,7 @@ impl Dyn {
             || format!("attention of {} heads of {} over {} and an indexer's picks", a.nq, a.d, a.nk),
             x.n as usize,
             || {
-                let others = if self.ctx > whole { k.picks.leave(s, ask, x.kpos, whole)? } else { None };
+                let others = if self.ctx > whole { k.picks.leave(s, ask, x.kpos, whole, steps.room(ask.rows, x.d))? } else { None };
                 took = (others.is_some() || self.ctx <= whole) && steps.launch(s, &x, of, others)?;
                 Ok(())
             },
