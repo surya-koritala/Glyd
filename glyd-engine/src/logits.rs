@@ -12986,7 +12986,7 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
     Ok((l, hist(s, slot, start + t.len() - 1)))
 }
 
-/// `roundcheck CASE [--level L] [--tokens T] [--users N] [--dir MODEL --ctx N --chunk N [--random-tokens]] [--kl BOUND]` (gemma4, qwen35, muse, kimi, glm; R4a's round that is one step): what a sequence's logits are by
+/// `roundcheck CASE [--level L] [--tokens T] [--users N] [--ctx N] [--chunk N] [--dir MODEL [--random-tokens]] [--kl BOUND]` (gemma4, qwen35, muse, kimi, glm; R4a's round that is one step): what a sequence's logits are by
 /// what its step holds beside it. The case's random model (or the model in MODEL, a real one) as a scheduler's step, and one sequence whose tokens are given, not sampled, so that every way
 /// runs the same tokens: its row alone in a step (the reference: a reply alone), with other sequences' rows (decode steps of 2 to 64 rows), and with another sequence's prompt chunk in the
 /// same step (`ModelStep::round`), the step 8, 16, 32, 64 rows and on to a chunk's. For each size:
@@ -12999,7 +12999,8 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 ///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: where a step's rows are held to the bit not one may differ.
 ///
 /// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`), every logit is the reference's, bit for bit; in steps of 17 rows that decode and more, to as many as the engine says
-/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit;
+/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit; with --users 128, where such steps are run in 80, 96, 112 or 128 rows (`Dyn::steps_between`), those of 65 to 128 rows are
+/// every one that of the step of 65, bit for bit (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's, plants a fault that they have to show);
 /// in a larger one every row within the kind's bound (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run
 /// again with their choices kept, and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their
 /// lines say OPEN); the other sequence's content changes nothing where a step's rows are held to the bit. With
@@ -13024,10 +13025,15 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
             let r = routers_of(Path::new(dir), &e)?;
             (e, r)
         }
-        None => random_dyn_routed(case, level, level_layout(level)?, "roundcheck", None)?,
+        None => random_dyn_with(
+            case,
+            level,
+            "roundcheck",
+            &DynOpts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 64usize)?, ..dyn_opts(level_layout(level)?) },
+        )?,
     };
     let (vocab, exact, experts, host, most) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e), e.exact_rows_most());
-    let same = e.same_rows_most();
+    let (same, between) = (e.same_rows_most(), e.steps_between());
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -13044,9 +13050,20 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         }
         None => None,
     };
-    let Some((k, s)) = e.as_step(a.num("users", 64usize)?)? else { return err(format!("{case}: no scheduler's step")) };
+    // (more sequences than a server holds, a row each: its own steps are of more than 64 rows only by the guesses beside them. Asked for, and not come to, is said, for a check that leaves such rows out says nothing of them)
+    let users: usize = a.num("users", 64usize)?;
+    if users > 64 && between {
+        e.seqs_to(users);
+    }
+    let Some((k, s)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < 2 {
         return err(format!("{case}: {k} sequences"));
+    }
+    if users > 64 && (!between || k <= 64) {
+        return err(format!(
+            "{case}: steps of more than 64 rows are not compared here: {k} sequences for {users}, and steps of 80, 96 and 112 rows are {} on this GPU and pack",
+            if between { "on" } else { "off" }
+        ));
     }
     // (GLYD_ENGINE_BATCH_PREFILL=0: the round is two passes and every reply is to be the reply alone, so only the steps of rows that decode are run, and at every size not a bit may differ)
     let strict = !s.one_step();
@@ -13208,6 +13225,19 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
             } else {
                 past = Some((n, got));
             }
+        }
+    }
+    // (past 64 rows, where a step is run in 80, 96, 112 or 128 of them: one set of bits again, whichever of the graphs runs it)
+    if between && k > 64 {
+        let (first, first_ch) = among(s, 65)?;
+        let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&first).map(|(w, g)| (&w[..], &g[..])).collect();
+        report(s, "65 rows a step, the row with 64 other sequences' rows, against alone", Hold::Bound, &pairs, &paired(&ref_ch, &first_ch), &|s| {
+            Ok(traced(alone(s)?, among(s, 65)?))
+        })?;
+        for n in [80usize, 81, 96, 97, 112, 113, 128].into_iter().filter(|&n| n <= k) {
+            let (got, _) = among(s, n)?;
+            let pairs: Vec<(&[f32], &[f32])> = first.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
+            report(s, &format!("{n} rows a step, the row with {} other sequences' rows, against the step of 65", n - 1), Hold::Bits, &pairs, &[], &never)?;
         }
     }
     if strict {

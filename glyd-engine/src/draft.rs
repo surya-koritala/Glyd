@@ -285,7 +285,9 @@ impl Trust {
 
 /// The rows of a step whose times are kept apart: a step of rows that decode is padded to the next of them, as the executor's graphs of such steps are (`rows::bucket`), so those between two take one
 /// time. Past the last, one time for all.
-pub(crate) const LADDER: [usize; 12] = [1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 192, 256];
+pub(crate) const LADDER: [usize; 15] = [1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 192, 256];
+/// Those of the sizes that not every GPU has steps of: elsewhere such a step is padded to the next one past them (`Pace::without_between`).
+pub(crate) const BETWEEN: [usize; 3] = [80, 96, 112];
 
 /// The time of a step by its rows that decode, as the last steps took: by the sizes of `LADDER`.
 #[derive(Clone, Debug)]
@@ -300,6 +302,8 @@ pub struct Pace {
     /// the better.
     now: f32,
     clocked: bool,
+    /// Whether a step has none of the sizes of `BETWEEN` (`without_between`).
+    padded: bool,
     /// A check's own times, which no step changes.
     #[cfg(any(test, feature = "dev"))]
     still: bool,
@@ -313,6 +317,7 @@ impl Default for Pace {
             down: Pace::ROW,
             now: 1.0,
             clocked: false,
+            padded: false,
             #[cfg(any(test, feature = "dev"))]
             still: false,
         }
@@ -330,30 +335,71 @@ impl Pace {
     /// What a row adds to a step's time where no step has shown it, as a share of a step of one row's. Low on purpose: a size is tried where it might pay, and its
     /// own time is known from then on. Measured on an RTX 4080 SUPER, Gemma 4 12B at four bits: 0.02 to 0.05.
     const ROW: f32 = 0.03;
+    /// The same of a size past 64 rows up to 128 where those between them are run (`BETWEEN`): less than any GPU that runs them takes. With `ROW` the next size up would be held for dearer than it is, and a server that runs 64 or 80
+    /// rows would never see that 96, 112 or 128 make more tokens in their time.
+    const ROW_BETWEEN: f32 = 0.005;
     /// What a step's weight keeps at each later step: a size not run for some hundred steps is known no better than by `ROW` from the others.
     const KEEP: f32 = 1.0 - 1.0 / 32.0;
     /// The steps the estimate from the other sizes stands for against a size's own.
     const WEIGHT: f32 = 0.5;
+    /// The steps a size's time must stand for to be known (`knows`).
+    const KNOWN: f32 = 0.5;
 
     /// Every step in the same time: each guess that may be kept pays. For a check, whose guesses are to run whatever this machine was doing beside it.
     pub fn even() -> Pace {
         Pace { seen: [(1e6, 1.0); LADDER.len()], ..Pace::default() }
     }
 
+    /// The size, of those that every GPU has, that holds so many rows, or so many sequences.
     fn size(rows: usize) -> usize {
-        LADDER.iter().position(|&n| rows <= n).unwrap_or(LADDER.len() - 1)
+        LADDER.iter().position(|n| rows <= *n && !BETWEEN.contains(n)).unwrap_or(LADDER.len() - 1)
+    }
+
+    /// The times of steps that are padded to 128 rows where they have more than 64 (`none`), as those of an engine without the graphs of `BETWEEN` are (`ModelStep::steps_between`). Told apart, sizes that are none of their own
+    /// would be tried again and again for cheaper ones.
+    pub fn without_between(self, none: bool) -> Pace {
+        Pace { padded: none, ..self }
+    }
+
+    /// The size whose time a step of `rows` rows has here.
+    fn run_in(&self, rows: usize) -> usize {
+        match self.padded {
+            true => Self::size(rows),
+            false => LADDER.iter().position(|&n| rows <= n).unwrap_or(LADDER.len() - 1),
+        }
     }
 
     /// The time of a step of `rows` rows, in the unit of those seen (1 a step of one row where none was).
     pub fn of(&self, rows: usize) -> f32 {
-        let i = Self::size(rows);
+        let i = self.run_in(rows);
+        let (w, t) = self.seen[i];
+        self.now * (w * t + Self::WEIGHT * self.guess(i)) / (w + Self::WEIGHT)
+    }
+
+    /// What a step of the size `i` is taken for by the times of the others.
+    fn guess(&self, i: usize) -> f32 {
+        // (one of `BETWEEN` whose neighbours' times are both known: on the line between them. The tiles that make those sizes run nearly along it, so that nothing has to be tried to learn it, and a cheap guess would have
+        // each of them tried again whenever its time is forgotten)
+        let ran = |s: &usize| self.seen[*s].0 > Self::KNOWN;
+        if BETWEEN.contains(&LADDER[i]) {
+            if let (Some(a), Some(b)) = ((0..i).rev().find(ran), (i + 1..LADDER.len()).find(ran)) {
+                let along = (LADDER[i] - LADDER[a]) as f32 / (LADDER[b] - LADDER[a]) as f32;
+                return self.seen[a].1 + along * (self.seen[b].1 - self.seen[a].1);
+            }
+        }
         // (from the size seen most lately and most often)
         let (from, &(w, t)) = self.seen.iter().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).expect("sizes");
-        let row = if i < from && w > 0.0 { self.down } else { Self::ROW };
+        let row = match i < from && w > 0.0 {
+            true => self.down,
+            false if !self.padded && (65..=128).contains(&LADDER[i]) => Self::ROW_BETWEEN,
+            false => Self::ROW,
+        };
         let near = |s: usize| 1.0 + row * LADDER[s] as f32;
-        let guess = if w > 0.0 { t * near(i) / near(from) } else { near(i) };
-        let (w, t) = self.seen[i];
-        self.now * (w * t + Self::WEIGHT * guess) / (w + Self::WEIGHT)
+        if w > 0.0 {
+            t * near(i) / near(from)
+        } else {
+            near(i)
+        }
     }
 
     /// A step took `ratio` times what its like take in the times kept: the present ones follow it in some four steps.
@@ -363,13 +409,13 @@ impl Pace {
 
     /// Whether steps of as many rows ran of late, so that `of` is their own time and no guess by the other sizes'.
     pub fn knows(&self, rows: usize) -> bool {
-        self.seen[Self::size(rows)].0 > 0.5
+        self.seen[self.run_in(rows)].0 > Self::KNOWN
     }
 
     /// The time of the steps of `rows` rows that ran of late; None: none did.
     #[cfg(feature = "dev")]
     pub fn seen(&self, rows: usize) -> Option<f32> {
-        self.knows(rows).then(|| self.now * self.seen[Self::size(rows)].1)
+        self.knows(rows).then(|| self.now * self.seen[self.run_in(rows)].1)
     }
 
     /// A step of `rows` rows and nothing else took `ns`.
@@ -379,14 +425,15 @@ impl Pace {
             return;
         }
         // (a step that met something else on the machine is not a size's time)
-        let known = self.seen[Self::size(rows)].0 > 4.0;
+        let i = self.run_in(rows);
+        let known = self.seen[i].0 > 4.0;
         let ns = if known { (ns as f32).min(2.0 * self.of(rows)) } else { ns as f32 };
         if self.clocked && known {
-            self.at(ns / self.seen[Self::size(rows)].1);
+            self.at(ns / self.seen[i].1);
         }
         let ns = ns / self.now;
         self.seen.iter_mut().for_each(|s| s.0 *= self.keep);
-        let (w, t) = &mut self.seen[Self::size(rows)];
+        let (w, t) = &mut self.seen[i];
         *t += (ns - *t) / (*w + 1.0);
         *w += 1.0;
     }
@@ -1583,6 +1630,69 @@ mod tests {
         assert!((p.of(4) - 500.0).abs() < 1.0 && p.of(8) < 600.0, "{p:?}");
     }
 
+    /// A step of 65 to 112 rows has a time of its own where there are graphs of such steps, and that of 128 where there are none: there no such size is ever taken for the cheaper one, whichever of them was seen.
+    #[test]
+    fn the_sizes_between_64_and_128_rows_have_their_own_times_only_where_they_are_run() {
+        let run = |none: bool| {
+            let mut p = Pace::of_heads().without_between(none);
+            for i in 0..100 {
+                p.saw(128, 1500);
+                let (rows, ns) = if i % 10 == 0 { (90, 1200) } else { (64, 1000) };
+                p.saw(rows, if rows == 90 && none { 1500 } else { ns });
+            }
+            [64, 81, 96, 128, 129].map(|rows| p.of(rows))
+        };
+        let (own, padded) = (run(false), run(true));
+        assert!(own[1] == own[2] && own[2] < 0.9 * own[3] && own[1] > 1.1 * own[0], "{own:?}");
+        assert!(padded[1] == padded[3] && padded[2] == padded[3] && padded[3] < padded[4], "{padded:?}");
+        // (a number of sequences has the sizes it had, whatever the steps have)
+        assert_eq!([64, 65, 80, 96, 112, 128, 129].map(|n| LADDER[Pace::size(n)]), [64, 128, 128, 128, 128, 128, 192]);
+    }
+
+    /// One of those sizes that has not run is taken for what the line between its neighbours says, where both of them ran; for cheap, as any size is, where one of them did not; and by its own time once it ran.
+    #[test]
+    fn a_size_between_two_that_ran_is_taken_for_the_line_between_them() {
+        let mut p = Pace::of_heads();
+        (0..50).for_each(|_| p.saw(128, 1600));
+        assert!(p.of(96) < 0.8 * 1600.0 && !p.knows(96), "{p:?}");
+        (0..50).for_each(|_| p.saw(64, 1000));
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.01;
+        assert!([(65, 1150.0), (80, 1150.0), (96, 1300.0), (112, 1450.0)].iter().all(|&(rows, ns)| near(p.of(rows), ns)), "{p:?}");
+        // (a nearer one that ran is the neighbour from then on)
+        (0..50).for_each(|_| p.saw(96, 1100));
+        assert!(near(p.of(96), 1100.0) && near(p.of(80), 1050.0) && near(p.of(112), 1350.0), "{p:?}");
+        // (no other size is: 48 rows are taken for what they were, by the size seen the most)
+        (0..50).for_each(|_| p.saw(32, 900));
+        assert!(!near(p.of(48), 950.0), "{p:?}");
+    }
+
+    /// Thirty-two sequences whose guesses are worth less and less settle on a size that makes as many tokens in its time as the best one, from a start that knows no time: all 128 rows where a step's time hardly goes with its
+    /// rows, one of the sizes between where it does, and none past 64 where a row is dear. The sizes that do not pay are run seldom.
+    #[test]
+    fn many_sequences_settle_on_the_size_that_makes_the_most_tokens() {
+        let gains: Vec<Vec<f32>> = (0..32).map(|r| [0.95, 0.75, 0.5].map(|g| g * (1.0 - 0.02 * (r % 16) as f32)).to_vec()).collect();
+        let mut sorted: Vec<f32> = gains.iter().flatten().copied().collect();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let made = |n: usize| 32.0 + sorted[..n - 32].iter().sum::<f32>();
+        let mut settled = Vec::new();
+        for row in [0.002, 0.008, 0.012, 0.016, 0.02, 0.03, 0.05] {
+            let time = |size: usize| 1.0 + row * size as f32;
+            let (mut pace, mut ran, mut tokens, mut spent) = (Pace::of_heads(), [0usize; LADDER.len()], 0.0, 0.0);
+            for i in 0..1500 {
+                let rows = 32 + ahead(&gains, 96, |rows, _| pace.of(rows)).iter().sum::<usize>();
+                let size = pace.run_in(rows);
+                if i >= 200 {
+                    (ran[size], tokens, spent) = (ran[size] + 1, tokens + made(rows), spent + time(LADDER[size]));
+                }
+                pace.saw(rows, (time(LADDER[size]) * 6e6) as u64);
+            }
+            let best = [32, 48, 64, 80, 96, 112, 128].map(|n| made(n) / time(n)).into_iter().fold(0.0, f32::max);
+            assert!(tokens / spent > 0.99 * best, "{row} a row: {} of {best}, {ran:?}", tokens / spent);
+            settled.push(LADDER[(0..LADDER.len()).max_by_key(|&s| ran[s]).expect("sizes")]);
+        }
+        assert!(settled[0] == 128 && settled[2..5].iter().all(|n| BETWEEN.contains(n)) && settled[6] <= 64, "{settled:?}");
+    }
+
     /// A draft head's guesses are made where the step and the head's passes make more tokens in their time: none where rows are dear or the head's time is more than they add; as deep as the later
     /// ones are still likely; and where the room is short, every sequence's first before a second, whatever the second is worth.
     #[test]
@@ -2401,7 +2511,7 @@ mod tests {
             let asks = if users > 8 { each_all(&gains, 96, |rows| pace.knows(rows), time).1 } else { ahead(&gains, 96, time) };
             let (rows, depth) = (users + asks.iter().sum::<usize>(), asks.iter().copied().max().unwrap_or(0));
             let noise = 0.98 + 0.04 * chance();
-            pace.saw(rows, ((5.6 + 0.085 * LADDER[Pace::size(rows)] as f32) * noise * 1e6) as u64);
+            pace.saw(rows, ((5.6 + 0.085 * LADDER[pace.run_in(rows)] as f32) * noise * 1e6) as u64);
             heads.saw(depth, users, (pass(depth, users) * noise * 1e6) as u64);
             heads.waited(400_000);
             for (u, &g) in of.iter_mut().zip(&asks) {

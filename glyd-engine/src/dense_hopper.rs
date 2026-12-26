@@ -778,6 +778,11 @@ impl DenseHopper {
         self.heads && (FROM..=HEAD_ROWS).contains(&m) && self.takes(w, m)
     }
 
+    /// Whether the tiles of a step's rows here are those that a thread feeds and have one of `by` rows for passes of more than 64.
+    pub(crate) fn has_step_tile(&self, by: usize) -> bool {
+        by > STEP_ROWS && FED_TILES.contains(&by) && self.fed.is_some()
+    }
+
     /// Which kernels a step's products of 17 rows and more have here, where they take the matrix.
     pub(crate) fn step_way(&self) -> Steps {
         self.step_way

@@ -798,6 +798,10 @@ pub trait ModelStep {
     fn drafted(&self) -> [u64; 3] {
         [0; 3]
     }
+    /// Whether a step of 65 to 112 rows that decode is run in 80, 96 or 112, each with a time of its own, or is padded to 128 (`draft::Pace::without_between`).
+    fn steps_between(&self) -> bool {
+        false
+    }
     /// The most tokens the step guesses for a sequence by a draft head that follows them all (`follow`), which ride in the next step's rows (`Row::drafts`); 0: it has none.
     fn head_most(&self) -> usize {
         0
@@ -1433,6 +1437,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn drafted(&self) -> [u64; 3] {
         (**self).drafted()
+    }
+    fn steps_between(&self) -> bool {
+        (**self).steps_between()
     }
     fn head_most(&self) -> usize {
         (**self).head_most()
@@ -2535,6 +2542,7 @@ impl<B: ModelStep> Sched<B> {
         let overlap = be.one_step() && be.overlaps() && overlap_asked() && !exact;
         let lookup = if be.one_step() { be.rides() } else { None };
         let copies = if be.one_step() && be.head_most() > 0 { be.rides_beside() } else { None };
+        let padded = !be.steps_between();
         let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_pass_fixed());
         let lengths = if heads > 0 { be.head_lengths() } else { Vec::new() };
         let (emit, batches) = std::sync::mpsc::channel::<Vec<(Sender<Ev>, Ev)>>();
@@ -2621,7 +2629,7 @@ impl<B: ModelStep> Sched<B> {
             passed: 0,
             heads_wait: false,
             heads_price: None,
-            pace: if heads > 0 { crate::draft::Pace::of_heads() } else { Default::default() },
+            pace: if heads > 0 { crate::draft::Pace::of_heads() } else { crate::draft::Pace::default() }.without_between(padded),
             ahead: Default::default(),
             landed: None,
             wrote: Default::default(),
