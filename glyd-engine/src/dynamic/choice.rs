@@ -233,7 +233,7 @@ mod tests {
                 [(Steps::Library, Library), (Steps::Own, Step), (Steps::Tiles, Step), (Steps::Shared, Tile), (Steps::Anew, Tile), (Steps::First, Sixteens)]
             {
                 for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
-                    // (the tiles of 65 rows and more take both up to 128)
+                    // (the tiles that a thread feeds take both up to 128)
                     let past = |else_by| if steps == Steps::Tiles { Step } else { else_by };
                     assert_eq!(
                         row(*layout, (30720, 3840), pass),

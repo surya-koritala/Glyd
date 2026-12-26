@@ -1,11 +1,12 @@
-// The product of 65 to 128 rows by a whole matrix on Hopper (sm_90a), by wgmma, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T. Included by engine.cu after dense_hopper.cu and
+// The product of 17 to 128 rows by a whole matrix on Hopper (sm_90a), by wgmma, on the four-, five- and six-bit block layouts (glyd-gpu/src/pack.rs): y [M, N] = x [M, K] W^T. Included by engine.cu after dense_hopper.cu and
 // step_hopper.cu, whose instruction, scales and weights it takes; src/dense_hopper.rs launches it (`FedTiles`).
 //
 // After humming (humming-kernels 0.1.21, https://github.com/vllm-project/humming; Copyright Humming contributors; Apache License 2.0: include/humming/kernel/humming_ws.cuh, src/humming/tune/sm90_policies.py `dense_small_wna16`
 // and src/humming/config/mma.py). Taken from it: tiles of the pass's rows by 128 outputs, two blocks a processor, each of one warpgroup that multiplies and one of which a thread feeds it; and the registers shared out between the
 // two. Changed here:
 // - the weights in our packs' own steps, no second order of them stored;
-// - two rings in shared memory, one of the rows' stages and one of the weights', which is a stage longer: the rows come from the L2 and the weights from memory, which is further away;
+// - two rings in shared memory, one of the rows' stages and one of the weights', which is a stage longer in the tiles of more than 64 rows: the rows come from the L2 and the weights from memory, which is further away;
+// - the loops over the stages written out once for each place of the rings, as there, in the tiles of up to 64 rows alone: past them it took more time than it saved;
 // - the first weights asked for before the launch before this one has ended (`earlier_done`, engine.cu), as few_rows.cu does;
 // - a tile that several blocks share is added up in fp32 and in the blocks' order, where humming adds each block's part to the outputs as they come. A block has the tiles of its share from the last to the first. So the tile it
 //   only begins is done before all others, and the one it ends comes last: where two blocks share a tile, as with most of a large matrix, the first one's part has long been written when the second one adds it to the sums in its
@@ -29,7 +30,9 @@ template <bool EXACT_, int BITS_, int ROWS_> struct Form {
     static constexpr int BITS = BITS_, ROWS = ROWS_, STEP = 128 * BITS, HIGH = 128 * (BITS - 4);              // (as there: a step's bytes, 16 columns of 64 outputs, and those of them above a code's low four bits)
     static constexpr int CODES = 4 * STEP, WEIGHTS = CODES + 2 * 128, X = ROWS * 128, OUT = ROWS * 128 * 2;  // a stage's bytes: a row block's codes, those and its scales, the rows' columns; and a tile's in bf16
     // The stages of the rows and of the weights that lie there. (Longer rings of weights, as many as there was room for, were the slower ones on an H100, whether the weights lay in the L2 or not.)
-    static constexpr int BARS = 256, NX = ROWS > 96 ? 3 : 4, NW = NX + 1;
+    // WRITTEN: the loops over the stages have one behind the other for each place of the rings, which are then as long as each other, so that a stage's places are known when it is compiled. Else they have one, its places reckoned.
+    static constexpr bool WRITTEN = ROWS <= 64;
+    static constexpr int BARS = 256, NX = ROWS > 96 ? 3 : 4, NW = WRITTEN ? NX : NX + 1;
     static constexpr int SHARED = 1024 + NX * X + NW * 2 * WEIGHTS + OUT + BARS;
     static constexpr int THREADS = 256, FEEDS = 40, USES = 216;  // (a thread of the 512 has 128 registers when the launch begins)
     static constexpr int F = ROWS / 2, PART = ROWS * 128;        // a thread's sums of a row block; a block's, floats
@@ -74,8 +77,8 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
             if (++a.place == places) a.place = 0;
             if (++a.s == a.end) a.p--, a.s = from(a.p), a.end = S;
         };
-        const auto weights = [&]() {
-            const uint32_t at = base + words_at + w.place * 2 * C::WEIGHTS, bar = words_in + 8 * w.place;
+        const auto weights = [&](const int a) {
+            const uint32_t at = base + words_at + a * 2 * C::WEIGHTS, bar = words_in + 8 * a;
             glib::mbar_expect_tx(bar, 2 * C::WEIGHTS);
 #pragma unroll
             for (int r = 0; r < 2; r++) {
@@ -85,27 +88,38 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
             }
             on(w, NW);
         };
-        const auto rows = [&]() {
-            const uint32_t bar = rows_in + 8 * x.place;
+        const auto rows = [&](const int a) {
+            const uint32_t bar = rows_in + 8 * a;
             glib::mbar_expect_tx(bar, C::X);
-            glib::tma_2d(base + x.place * C::X, &xmap, x.s * 64, 0, bar);
+            glib::tma_2d(base + a * C::X, &xmap, x.s * 64, 0, bar);
             on(x, NX);
         };
         // The weights, which no kernel of a step writes; then the wait for the launch before this one; then what that one may have written.
 #pragma unroll 1
-        for (int j = min(n, NW); j > 0; j--) weights();
+        for (int j = min(n, NW); j > 0; j--) weights(w.place);
         earlier_done();
         next_may_begin();
 #pragma unroll 1
-        for (int j = min(n, NX); j > 0; j--) rows();
+        for (int j = min(n, NX); j > 0; j--) rows(x.place);
         // (a stage's rows and its weights are let go together, so the place of stage j's weights and that of the rows of the stage NW - NX before it are free at once)
-        int place = 0, turn = 0;
+        int j = NW, turn = 0;
+        const auto feed = [&](const int a, const int r) {  // (into place `a` of the weights and `r` of the rows; whether there was another stage)
+            if (j >= n + NW - NX) return false;
+            glib::mbar_wait(freed + 8 * a, turn);
+            if (a + 1 == NW) turn ^= 1;
+            if (j < n) weights(a);
+            rows(r);
+            j++;
+            return true;
+        };
+        if constexpr (C::WRITTEN) {
 #pragma unroll 1
-        for (int j = NW; j < n + NW - NX; j++) {
-            glib::mbar_wait(freed + 8 * place, turn);
-            if (++place == NW) place = 0, turn ^= 1;
-            if (j < n) weights();
-            rows();
+            while (dh::in_turn([&](const auto a) { return feed(a, a); }, std::make_integer_sequence<int, NX>())) {}
+        } else {
+            int a = 0;
+#pragma unroll 1
+            while (feed(a, x.place))
+                if (++a == NW) a = 0;
         }
         return;
     }
@@ -122,9 +136,9 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
         for (int i = 0; i < 16; i++) asm volatile("" : "+r"(a[i >> 3][i >> 2 & 1][i & 3])::"memory");
     };
     int xp = 0, xt = 0, wp = 0, wt = 0;  // the present stage's places in the two rings, and the parity of the barriers there
-    const auto there = [&]() { glib::mbar_wait(words_in + 8 * wp, wt), glib::mbar_wait(rows_in + 8 * xp, xt); };
+    const auto there = [&](const int xp, const int wp) { glib::mbar_wait(words_in + 8 * wp, wt), glib::mbar_wait(rows_in + 8 * xp, xt); };
     // The weights of half a stage's columns (k: which) of this warp's outputs.
-    const auto decode = [&](int k, uint32_t (&a)[2][2][4]) {
+    const auto decode = [&](int k, uint32_t (&a)[2][2][4], const int wp) {
         uint32_t lo[2][2], hi[2][2], sc[2];
 #pragma unroll
         for (int b = 0; b < 2; b++) {
@@ -146,7 +160,7 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
             for (int i = 0; i < 2; i++) st::eight<C>(lo[b][i], hi[b][i], scale, a[i][b]);
         }
     };
-    const auto multiply = [&](uint32_t (&a)[2][2][4], int k, int more) {  // (more: added to the sums there are)
+    const auto multiply = [&](uint32_t (&a)[2][2][4], int k, int more, const int xp) {  // (more: added to the sums there are)
         const uint64_t desc = glib::sw128_desc(base + xp * C::X) + 4 * k;
         keep_d(), keep_a(a);
         glib::wg_fence();
@@ -163,31 +177,43 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
     for (int p = last; p >= p0; p--) {
         int s = from(p), left = to(p) - s, more = 0, read = -1;  // (read: the place of a stage whose products are all under way, or none)
         bool kept = false;                                       // whether a part of the tile's sums is set aside
-        there();
-        decode(0, A[0]);
-#pragma unroll 1
-        while (true) {
-            multiply(A[0], 0, more);
+        there(xp, wp);
+        decode(0, A[0], wp);
+        // The stage whose rows are at place xa and whose weights are at wa; whether the tile has another, whose weights are then made.
+        const auto stage = [&](const int xa, const int wa) {
+            multiply(A[0], 0, more, xa);
             glib::wg_wait<1>();
             keep_a(A[1]);
-            if (read >= 0) let_go(read);
-            decode(1, A[1]);
-            multiply(A[1], 1, 1);
-            read = wp, more = 1, s++;
-            if (++wp == NW) wp = 0, wt ^= 1;
-            if (++xp == NX) xp = 0, xt ^= 1;
-            if (--left == 0) break;
-            there();
+            if (read >= 0) let_go(C::WRITTEN ? (wa + NW - 1) % NW : read);
+            decode(1, A[1], wa);
+            multiply(A[1], 1, 1, xa);
+            read = wa, more = 1, s++;
+            wp = wa + 1 == NW ? 0 : wa + 1, xp = xa + 1 == NX ? 0 : xa + 1;
+            if (wp == 0) wt ^= 1;
+            if (xp == 0) xt ^= 1;
+            if (--left == 0) return false;
+            there(xp, wp);
             if ((s & run - 1) == 0) {  // (a division a stage is some twenty instructions: `run` is a power of two)
                 glib::wg_wait<0>();
                 keep_d();
-                let_go(read), read = -1;
+                let_go(wa), read = -1;
                 dh::set_aside<C>(d, aside, kept), kept = true;
             } else {
                 glib::wg_wait<1>();
             }
             keep_a(A[0]);
-            decode(0, A[0]);
+            decode(0, A[0], wp);
+            return true;
+        };
+        if constexpr (C::WRITTEN) {
+            bool goes = true;
+#pragma unroll 1
+            while (goes && xp != 0) goes = stage(xp, xp);  // (a tile begins where the one before it ended)
+#pragma unroll 1
+            while (goes) goes = dh::in_turn([&](const auto a) { return stage(a, a); }, std::make_integer_sequence<int, NX>());
+        } else {
+#pragma unroll 1
+            while (stage(xp, wp)) {}
         }
         glib::wg_wait<0>();
         keep_d();
@@ -286,11 +312,19 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
         static_assert(fed::Form<EXACT, BITS, ROWS>::SHARED == SHARED_BYTES && fed::Form<EXACT, BITS, ROWS>::THREADS == 256, "src/dense_hopper.rs `FedTiles`"); \
         fed::tile<fed::Form<EXACT, BITS, ROWS>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
+FED_TILE(32l4, false, 4, 32, 44288)
+FED_TILE(64l4, false, 4, 64, 68864)
 FED_TILE(96l4, false, 4, 96, 98048)
 FED_TILE(128l4, false, 4, 128, 101632)
+FED_TILE(32l5, false, 5, 32, 48384)
+FED_TILE(64l5, false, 5, 64, 72960)
 FED_TILE(96l5, false, 5, 96, 103168)
 FED_TILE(128l5, false, 5, 128, 105728)
+FED_TILE(32l6, false, 6, 32, 52480)
+FED_TILE(64l6, false, 6, 64, 77056)
 FED_TILE(96l6, false, 6, 96, 108288)
 FED_TILE(128l6, false, 6, 128, 109824)
+FED_TILE(32l4h, true, 4, 32, 44288)
+FED_TILE(64l4h, true, 4, 64, 68864)
 FED_TILE(96l4h, true, 4, 96, 98048)
 FED_TILE(128l4h, true, 4, 128, 101632)
