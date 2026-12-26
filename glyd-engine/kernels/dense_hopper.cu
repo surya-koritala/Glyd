@@ -110,41 +110,69 @@ template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t
 // the rest, exact and at most a 256th of it, which stays in the register. When the two are joined again they are added to nearest.
 // The part set aside is in bf16 because it lies in the shared memory the finished tile goes out by, which is empty until then and has two bytes a sum. A second set of registers would not fit: the sums take up to 176 of the
 // 232 a thread can have.
-template <class C> __device__ __forceinline__ void set_aside(float (&d)[2][C::ROWS / 2], int4* kept, bool some, bool more) {  // `some`: a part is there, to be joined first; `more`: columns follow, so set aside
+// While the tensor cores work, a processor gets through some 60 other instructions in the time of one product of 64 outputs by 128 rows (64 clocks), whether of bf16, logic or conversions; of fp32 more, which then slows the
+// products (measured on an H100 by a loop of products with one other thing beside them, 2026-12-26). What does not fit is done while they wait, so what counts here is the number of instructions.
+// `SOME`: a part is there, to be joined first; `MORE`: columns follow, so set aside. `odd`: nought before, and no number for good behind a part that is infinite or none.
+template <class C, bool SOME, bool MORE> __device__ __forceinline__ void sums_apart(float (&d)[2][C::ROWS / 2], int4* kept, uint32_t (&odd)[4]) {
     constexpr int E = C::ROWS / 16;  // (eight sums a piece)
+    int4 next = {};                  // (the next piece's parts, read a piece ahead)
+    if constexpr (SOME) next = kept[0];
 #pragma unroll
     for (int q = 0; q < 2 * E; q++) {
         float* const v = &d[q / E][8 * (q % E)];
-        if (some) {
-            const int4 h = kept[128 * q];
+        if constexpr (SOME) {
+            const int4 h = next;
+            if (q + 1 < 2 * E) next = kept[128 * (q + 1)];
 #pragma unroll
             for (int i = 0; i < 8; i++) {
                 const uint32_t two = reinterpret_cast<const uint32_t*>(&h)[i >> 1];
                 v[i] += __uint_as_float(i & 1 ? two & 0xFFFF0000u : two << 16);
             }
         }
-        if (more) {
+        if constexpr (MORE) {
             int4 h;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
                 const uint32_t two = bits(__floats2bfloat162_rn(v[2 * i], v[2 * i + 1]));
                 reinterpret_cast<uint32_t*>(&h)[i] = two;
-                // (a sum that is infinite stays so: what is no number gives way to the other of fminf's two)
-                v[2 * i] = fminf(v[2 * i] - __uint_as_float(two << 16), 0x1p126f), v[2 * i + 1] = fminf(v[2 * i + 1] - __uint_as_float(two & 0xFFFF0000u), 0x1p126f);
+                v[2 * i] -= __uint_as_float(two << 16), v[2 * i + 1] -= __uint_as_float(two & 0xFFFF0000u);
+                odd[i] = sk_fma2(two, 0u, odd[i]);
             }
             kept[128 * q] = h;
         }
     }
 }
+template <class C> __device__ __forceinline__ void set_aside(float (&d)[2][C::ROWS / 2], int4* kept, bool some) {
+    constexpr uint32_t ONE = 0x3F803F80u;
+    uint32_t odd[4] = {};
+    if (some) sums_apart<C, true, true>(d, kept, odd);  // (one question for all pieces)
+    else sums_apart<C, false, true>(d, kept, odd);
+    // A sum that is infinite stays so: its rest, infinite less infinite, is no number and gives way to the other of fminf's two. Where every part is finite, so is every rest, and far below that number.
+    if ((sk_fma2(odd[0], ONE, odd[1]) | sk_fma2(odd[2], ONE, odd[3])) & 0x7FFF7FFFu) {
+#pragma unroll
+        for (int i = 0; i < C::ROWS; i++) {
+            float& v = d[2 * i / C::ROWS][i % (C::ROWS / 2)];
+            v = fminf(v, 0x1p126f);
+        }
+    }
+}
+template <class C> __device__ __forceinline__ void set_aside_back(float (&d)[2][C::ROWS / 2], int4* kept) {
+    uint32_t odd[4];
+    sums_apart<C, true, false>(d, kept, odd);
+}
 #endif
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-// Lane 0 of a block waits until *p is `want`, and sees what the blocks that counted there wrote before.
-__device__ __forceinline__ void arrived(const int* p, int want) {
+// Lane 0 of a block waits until *p is `want`, and sees what the blocks that counted there wrote before. A block that waits for ever ends the launch with an error: by a trap or, TRAP false, by a write to address 0. (With a trap in
+// it the assembler holds a kernel of two blocks a processor to fewer registers than its warps take for the sums: it then waits after every product and keeps sums in memory.)
+template <bool TRAP = true> __device__ __forceinline__ void arrived(const int* p, int want) {
     const long long from = clock64();
     for (int v = 0, spin = 1; v < want; spin++) {
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
-        if ((spin & 4095) == 0 && clock64() - from > 1ll << 34) __trap();  // (some ten seconds: a block that shares the tile has not run)
+        if ((spin & 4095) == 0 && clock64() - from > 1ll << 34) {  // (some ten seconds: a block that shares the tile has not run)
+            if constexpr (TRAP) __trap();
+            else asm volatile("st.global.u32 [%0], 0;\n" ::"l"(0ll) : "memory");
+        }
     }
 }
 
@@ -377,12 +405,12 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             }
             if (j + 1 < end && (s + j + 1 - begin) % run == 0) {
                 if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d();
-                set_aside<C>(d, aside, kept, true), kept = true;
+                set_aside<C>(d, aside, kept), kept = true;
             }
         }
         if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d(), let_go(end - 1);
         if (kept) {
-            set_aside<C>(d, aside, true, false);
+            set_aside_back<C>(d, aside);
             glib::bar_sync<128>(2 + wg);  // (the tile goes out by the same memory: every thread has its own part back)
         }
         // the tile's sums. Several blocks' are added in the blocks' order, from the places each wrote its own to.

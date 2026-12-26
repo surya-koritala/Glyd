@@ -22,6 +22,13 @@ pub(super) fn stands_aside(way: Way) -> bool {
     }
 }
 
+/// Whether a pass of `n` rows may have launches on the second stream. More rows than these have the tiles of 65 and more (`dense_hopper::fed_take`), whose blocks wait for one another: a shared expert's too, which so never meets
+/// them there.
+pub(super) fn few_enough(n: usize) -> bool {
+    (1..=ROWS).contains(&n)
+}
+const _: () = assert!(ROWS < crate::dense_hopper::FROM, "the tiles of 65 rows and more would be asked for beside a second stream");
+
 /// Whether the kernels of `way` are launched to begin before the launch before them has ended (`skinny::Begins`), where the engine has them do so.
 fn begins_early(way: Way) -> bool {
     matches!(way, Way::First | Way::Whole)
@@ -90,7 +97,7 @@ impl Dyn {
     pub(super) fn aside_of(&self, place: Place, packs: &[&PackBuf], n: usize) -> Option<&Aside> {
         let a = self.aside.as_ref().filter(|a| a.has(place))?;
         // (a pass of pieces is one of many rows, and a calibration reads every product's input)
-        if !(1..=ROWS).contains(&n) || self.even_sums() || self.pmode.get() != Mode::Eager || crate::calibrate::reading() {
+        if !few_enough(n) || self.even_sums() || self.pmode.get() != Mode::Eager || crate::calibrate::reading() {
             return None;
         }
         #[cfg(feature = "dev")]
