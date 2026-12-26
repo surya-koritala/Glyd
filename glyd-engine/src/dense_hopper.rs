@@ -121,6 +121,15 @@ const RUN: i32 = 32;
 /// that a layer's rounding to 16 bits would drown.
 pub(crate) const HEAD_RUN: i32 = 8;
 
+/// The same for the tiles that a thread feeds (`FedTiles`): as a prompt's products of many rows have it, or after as many inputs as a development build's GLYD_ENGINE_STEP_ANEW names (a power of two from 64 on, or 0 for never),
+/// to read one beside the other. None for a word that is neither.
+pub(crate) fn fed_run(word: Option<&str>) -> Option<i32> {
+    let Some(word) = word else { return Some(RUN) };
+    let inputs: i32 = word.parse().ok()?;
+    // (the kernel takes no other number: it asks for a stage's remainder by a mask, and by 0 less 1 no stage but the first has none)
+    (inputs == 0 || inputs >= 64 && inputs.count_ones() == 1).then_some(inputs / 64)
+}
+
 /// Where a product's sums go: to `y`, as they are (`wide`: floats) or rounded to 16 bits, each begun anew every `run` stages.
 #[derive(Clone, Copy)]
 struct Out {
@@ -203,6 +212,8 @@ struct FedTiles {
     all: bool,
     /// As `StepTiles::early`.
     early: bool,
+    /// The stages after which a sum is begun anew (`fed_run`).
+    run: i32,
     /// A fault put in by hand, which a check of a row's bits must see (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's): the smaller tile begins its sums anew half as often as the other.
     uneven: bool,
 }
@@ -215,6 +226,10 @@ impl FedTiles {
         if is("narrow") || is("wide") {
             return Ok(None);
         }
+        let anew = crate::tune!("GLYD_ENGINE_STEP_ANEW");
+        let Some(run) = fed_run(anew.as_deref()) else {
+            return err(format!("GLYD_ENGINE_STEP_ANEW={}: the inputs of a sum, a power of two from 64 on, or 0", anew.unwrap_or_default()));
+        };
         let kernels = [
             kernels!(dev, fedtile96l4, fedtile128l4),
             kernels!(dev, fedtile96l5, fedtile128l5),
@@ -223,7 +238,7 @@ impl FedTiles {
         ];
         kernels.iter().flatten().zip(FED_SHARED.iter().flatten()).try_for_each(|(k, &shared)| k.allow_smem(shared))?;
         let early = crate::tune!("GLYD_ENGINE_STEP_EARLY").as_deref() != Some("0");
-        Ok(Some(FedTiles { kernels, all: is("fed") || is("fed-uneven"), early, uneven: is("fed-uneven") }))
+        Ok(Some(FedTiles { kernels, all: is("fed") || is("fed-uneven"), early, run, uneven: is("fed-uneven") }))
     }
 
     /// The bytes of the blocks' parts of the tiles that several share: two of each block's.
@@ -247,7 +262,7 @@ impl FedTiles {
             return err("a product of 65 rows and more by a tile in a workspace too small for it");
         }
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, FED_TILES[t] as u32))?;
-        let run = if self.uneven && t == 0 { 2 * HEAD_RUN } else { HEAD_RUN };
+        let run = if self.uneven && t == 0 { 2 * self.run } else { self.run };
         // (early as `run_step`'s: two of its blocks fit a processor and no third)
         let _early = self.early.then(crate::device::early_in_any_pass);
         launch!(self.kernels[l][t], [grid, 1, 1], [256, 1, 1], smem FED_SHARED[l][t], early true, s; map, w.data, *blocks, base, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run)
@@ -777,6 +792,9 @@ mod tests {
                 assert!(FedTiles::room(FED_TILES.iter().position(|&r| r == rows).unwrap(), 2 * 132) <= 132 * 2 * TILES[0].rows * OUTPUTS * 4);
             }
         }
+        // (a sum is begun anew after a power of two stages, or never)
+        assert_eq!([None, Some("512"), Some("2048"), Some("64"), Some("0")].map(fed_run), [Some(RUN), Some(8), Some(32), Some(1), Some(0)]);
+        assert_eq!(["768", "32", "-64", "own", ""].map(|w| fed_run(Some(w))), [None; 5]);
         for (rows, cols) in [(64usize, 64usize), (512, 1024), (3840, 4096), (30720, 3840), (3840, 15360), (248_320, 2560)] {
             for sms in [114, 132] {
                 let (stages, n) = (rows.div_ceil(FED_OUTPUTS) * (cols / 64), fed_blocks(sms, rows, cols) as usize);

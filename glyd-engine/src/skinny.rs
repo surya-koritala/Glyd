@@ -2193,22 +2193,76 @@ mod bench {
         (xs, want)
     }
 
-    /// How far two products of `m` rows (`ys`, the one held and the library's) are from the f64 product of the matrix as the library decodes it, at up to 64 rows by 64 outputs spread over all of them, as
-    /// shares of its size.
-    fn far_off(dev: &Dev, lib: &Lib, w: &Pack, xs: &[u16], ys: (&[u16], &[u16]), m: usize) -> Result<(f64, f64)> {
-        let (rows, cols) = (w.rows as usize, w.cols as usize);
-        let hat = unpacked(dev, lib, w)?;
-        let mut e = (0f64, 0f64, 0f64);
-        for j in 0..64 {
-            let o = (j * rows / 64 + j) % rows;
-            let row: Vec<f64> = hat[o * cols..(o + 1) * cols].iter().map(|&v| f32_of(v) as f64).collect();
-            for i in (0..m).step_by(m.div_ceil(64)) {
-                let want: f64 = row.iter().zip(&xs[i * cols..]).map(|(w, &x)| w * f32_of(x) as f64).sum();
-                let (p, q) = (f32_of(ys.0[i * rows + o]) as f64 - want, f32_of(ys.1[i * rows + o]) as f64 - want);
-                e = (e.0 + p * p, e.1 + q * q, e.2 + want * want);
+    /// A value that is no finite number, as all of its kind: infinite by its sign, or no number; 0 for any other.
+    fn strangely(v: f32) -> u16 {
+        if v.is_nan() {
+            0x7FC0
+        } else if v.is_infinite() {
+            bf16(v)
+        } else {
+            0
+        }
+    }
+
+    /// The rows `xs` made such that sums of each are infinite or no number, by turns, and what has to come of it: a row, an output, and which of the two (`strangely`; None: either). An infinite input, or one that is no number, in the
+    /// matrix's first stage and an infinite one in its last: 64 outputs of the row are what those two products and their sum are, however often the sum is cut between them. Or every input as large as can be, of the sign its
+    /// weight has for one output: that sum passes the end of fp32's range, and may come out as no number where a cut lies behind it, but never as a finite one.
+    fn endless(hat: &[u16], (rows, cols): (usize, usize), xs: &[u16]) -> (Vec<u16>, Vec<(usize, usize, Option<u16>)>) {
+        const MOST: u16 = 0x7F00; // 2^127
+        let [no, up, down] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let (mut xs, mut want) = (xs.to_vec(), Vec::new());
+        for (i, x) in xs.chunks_mut(cols).enumerate() {
+            let of = |o: usize| &hat[o * cols..][..cols];
+            let (a, b) = (i % 64, cols - 1 - i % 64);
+            let Some(&(p, q)) = [(up, up), (up, down), (down, down), (no, up)].get(i % 5) else {
+                let o = i * 7919 % rows;
+                x.iter_mut().zip(of(o)).for_each(|(x, w)| *x = MOST | w & 0x8000);
+                if of(o).iter().map(|&w| f32_of(w).abs() as f64).sum::<f64>() > 2.0 {
+                    want.push((i, o, None));
+                }
+                continue;
+            };
+            (x[a], x[b]) = (bf16(p), bf16(q));
+            for o in (0..64).map(|j| (i * 7919 + j * rows.div_ceil(64)) % rows) {
+                want.push((i, o, Some(strangely(f32_of(of(o)[a]) * p + f32_of(of(o)[b]) * q))));
             }
         }
-        Ok(((e.0 / e.2).sqrt(), (e.1 / e.2).sqrt()))
+        (xs, want)
+    }
+
+    /// How many of the sums that `endless` names did not come out as they have to, where `got` has that of a row and an output.
+    fn made_finite(want: &[(usize, usize, Option<u16>)], got: impl Fn(usize, usize) -> u16) -> usize {
+        want.iter().filter(|&&(i, o, want)| want.map_or(strangely(f32_of(got(i, o))) == 0, |w| strangely(f32_of(got(i, o))) != w)).count()
+    }
+
+    /// How far two products of `m` rows (`ys`, the one held and the library's) are from the f64 product of the matrix as the library decodes it (`hat`), at up to 64 rows by 512 outputs spread over all of them, as shares of its
+    /// size; and how far each leans, the part of that product that it has too much, beside the product rounded once (less than none: too little, as sums have that are rounded towards zero).
+    fn far_off(hat: &[u16], (rows, cols): (usize, usize), xs: &[u16], ys: [&[u16]; 2], m: usize) -> [(f64, f64); 2] {
+        use crate::logits::sums::{round, sums};
+        let (n, at) = (rows.min(512), (0..m).step_by(m.div_ceil(64)).collect::<Vec<_>>());
+        let outputs: Vec<usize> = (0..n).map(|j| (j * rows / n + j) % rows).collect();
+        let x: Vec<f64> = at.iter().flat_map(|&i| &xs[i * cols..][..cols]).map(|&v| f32_of(v) as f64).collect();
+        // (of each product its error's square and its lean by the sum, and the sums' own squares)
+        let part = |outputs: &[usize]| {
+            let w: Vec<u16> = outputs.iter().flat_map(|&o| &hat[o * cols..][..cols]).copied().collect();
+            let mut e = [[0f64; 2]; 3];
+            for (&o, of) in outputs.iter().zip(sums(&w, &x, cols).chunks_exact(at.len())) {
+                for (&i, &s) in at.iter().zip(of) {
+                    for (e, y) in e.iter_mut().zip(ys) {
+                        let v = f32_of(y[i * rows + o]) as f64;
+                        *e = [e[0] + (v - s) * (v - s), e[1] + (v - f32_of(round(s)) as f64) * s];
+                    }
+                    e[2][0] += s * s;
+                }
+            }
+            e
+        };
+        let (part, each) = (&part, n.div_ceil(std::thread::available_parallelism().map_or(1, |t| t.get())));
+        let e = std::thread::scope(|sc| {
+            let run: Vec<_> = outputs.chunks(each).map(|o| sc.spawn(move || part(o))).collect();
+            run.into_iter().map(|t| t.join().unwrap()).fold([[0f64; 2]; 3], |a, b| std::array::from_fn(|i| [a[i][0] + b[i][0], a[i][1] + b[i][1]]))
+        });
+        [0, 1].map(|k| ((e[k][0] / e[2][0]).sqrt(), e[k][1] / e[2][0]))
     }
 
     /// The most that two products of `rows` outputs are apart in any 16 rows by 64 outputs of them, as a share of that piece's own size: a piece that is wrong is not lost among all the others.
@@ -2392,7 +2446,8 @@ mod bench {
                         let once = || run(x.ptr, m);
                         once()?;
                         let mut mine = vals(&dev, &y, m * rows)?;
-                        let far = far_off(&dev, &lib, &d.pack, &xs, (&mine, &theirs), m)?;
+                        let hat = unpacked(&dev, &lib, &d.pack)?;
+                        let far = far_off(&hat, (rows, cols), &xs, [&mine, &theirs], m);
                         let off = apart(&mine, &theirs, rows);
                         t.start(dev.stream)?;
                         for i in 0..reps {
@@ -2461,17 +2516,8 @@ mod bench {
                                 unsafe { lib.linear(&d.pack, x.ptr, m as i64, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)? };
                                 let two = m.min(2) * rows;
                                 let theirs = vals(&dev, &y, two)?;
-                                let kind = |v: u16| {
-                                    if f32_of(v).is_nan() {
-                                        0x7FC0
-                                    } else if f32_of(v).is_infinite() {
-                                        v
-                                    } else {
-                                        0
-                                    }
-                                };
                                 let of = |i: usize| got[i * rows..][..rows].iter().zip(&mine[i * rows..][..rows]);
-                                strange += (0..two).filter(|&i| kind(got[i]) != kind(theirs[i])).count();
+                                strange += (0..two).filter(|&i| strangely(f32_of(got[i])) != strangely(f32_of(theirs[i]))).count();
                                 if m <= 4 {
                                     continue;
                                 }
@@ -2483,8 +2529,15 @@ mod bench {
                                 strange += usize::from(!(far.0 <= far.1 * APART * APART));
                             }
                         }
+                        // (nor is a sum that is infinite or no number made a finite one, wherever it is cut: `endless`)
+                        let (other, want) = endless(&hat, (rows, cols), &xs);
+                        x.write(0, &other)?;
+                        y.fill_async(0x7F, dev.stream)?;
+                        once()?;
+                        let got = vals(&dev, &y, m * rows)?;
+                        strange += made_finite(&want, |i, o| got[i * rows + o]);
                         // (nor is anything lost where a long sum is begun anew: `swings`)
-                        let (swung, want) = swings(&unpacked(&dev, &lib, &d.pack)?, rows, cols, m);
+                        let (swung, want) = swings(&hat, rows, cols, m);
                         x.write(0, &swung)?;
                         y.fill_async(0x7F, dev.stream)?;
                         once()?;
@@ -2495,17 +2548,19 @@ mod bench {
                         let (last, end) = (mine[(m - 1) * rows..][..8].to_vec(), mine.len() - 8);
                         mine[end..].copy_from_slice(&last);
                         let seen = apart(&mine, &theirs, rows) > APART;
-                        let ok = again && placed == 0 && beside == 0 && strange == 0 && lost == 0 && seen && far.0 <= far.1 * 1.02 && off <= APART;
+                        let ok = again && placed == 0 && beside == 0 && strange == 0 && lost == 0 && seen && far[0].0 <= far[1].0 * 1.02 && off <= APART;
                         bad += usize::from(!ok);
                         println!(
-                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {moved} rows of other bits past a tile's edge and {placed} elsewhere, {beside} beside other rows, {strange} strange values wrong, {lost} of {m} swinging sums changed, a planted fault {}",
+                            " | {own:>9.1} us, x {:.2} {} errors {:.4e} and the library's {:.4e}, apart by {:.1e} at most, {} again, {moved} rows of other bits past a tile's edge and {placed} elsewhere, {beside} beside other rows, {strange} strange values wrong, {lost} of {m} swinging sums changed, a planted fault {}, leaning by {:+.1e} and the library's by {:+.1e}",
                             us / own,
                             if ok { "ok  " } else { "FAIL" },
-                            far.0,
-                            far.1,
+                            far[0].0,
+                            far[1].0,
                             off,
                             if again { "the same" } else { "OTHER BITS" },
-                            if seen { "seen" } else { "NOT SEEN" }
+                            if seen { "seen" } else { "NOT SEEN" },
+                            far[0].1,
+                            far[1].1
                         );
                         if let Some((own, sixty_fours, other, seen)) = head {
                             bad += usize::from(other > 0 || !seen);
@@ -2625,5 +2680,63 @@ mod bench {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A row's sum by an output's weights as the kernels make it, begun anew every `run` stages (kernels/dense_hopper.cu `set_aside`; 0: never). `held`: a sum of finite products ends at fp32's largest number, as tensor cores
+        /// may have it, and is not infinite. `mended`: a rest that is no number gives way to a finite one, as there.
+        fn sum(w: &[u16], x: &[u16], run: usize, held: bool, mended: bool) -> u16 {
+            let (mut v, mut part) = (0f32, None);
+            for (s, (w, x)) in w.chunks(64).zip(x.chunks(64)).enumerate() {
+                if s > 0 && run > 0 && s % run == 0 {
+                    v += part.unwrap_or(0.0);
+                    let p = f32_of(bf16(v));
+                    (v, part) = (if mended { (v - p).min(2f32.powi(126)) } else { v - p }, Some(p));
+                }
+                for (w, x) in w.iter().zip(x) {
+                    let (was, by) = (v, f32_of(*w) * f32_of(*x));
+                    v += by;
+                    if held && was.is_finite() && by.is_finite() {
+                        v = v.clamp(f32::MIN, f32::MAX);
+                    }
+                }
+            }
+            bf16(v + part.unwrap_or(0.0))
+        }
+
+        /// The rows of `endless` have the sums it says whether these are begun anew every 512 inputs, every 2,048 or never, and a cut that leaves no number behind an infinite sum is found by them.
+        #[test]
+        fn a_sum_without_end_stays_so_wherever_it_is_cut() {
+            let (rows, cols, m, mut r) = (128, 3840, 20, Rng(0xFEED_0000_0000_0002));
+            let hat: Vec<u16> = (0..rows * cols).map(|_| bf16((r.next() % 16) as f32 * 0.0125 - 0.1)).collect();
+            let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+            let (xs, want) = endless(&hat, (rows, cols), &xs);
+            let wrong = |run, held, mended| made_finite(&want, |i, o| sum(&hat[o * cols..][..cols], &xs[i * cols..][..cols], run, held, mended));
+            for held in [false, true] {
+                assert_eq!([0, 8, 32].map(|run| wrong(run, held, true)), [0; 3], "{held}");
+                assert!(wrong(8, held, false) > 0 && wrong(32, held, false) > 0);
+            }
+            // (each kind is among them: infinite both ways, no number, and the sums past the range)
+            let of = |k: Option<u16>| want.iter().filter(|w| w.2 == k).count();
+            assert!([Some(0x7F80), Some(0xFF80), Some(0x7FC0)].into_iter().all(|k| of(k) > 64) && of(None) == m / 5 && of(Some(0)) == 0);
+        }
+
+        /// A lean of one part in a hundred thousand is seen beside the rounding of the products to 16 bits, and that rounding alone is none.
+        #[test]
+        fn a_lean_is_told_from_a_rounding() {
+            let (rows, cols, m, mut r) = (512, 256, 64, Rng(0xFEED_0000_0000_0002));
+            let hat: Vec<u16> = (0..rows * cols).map(|_| bf16(r.f(-0.1, 0.1))).collect();
+            let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+            let x: Vec<f64> = xs.iter().map(|&v| f32_of(v) as f64).collect();
+            let sums = crate::logits::sums::sums(&hat, &x, cols);
+            let of = |by: f64| -> Vec<u16> { (0..m * rows).map(|k| crate::logits::sums::round(sums[k % rows * m + k / rows] * by)).collect() };
+            let [once, less] = far_off(&hat, (rows, cols), &xs, [&of(1.0), &of(1.0 - 1e-5)], m);
+            assert_eq!(once.1, 0.0);
+            assert!((-1.5e-5..-0.5e-5).contains(&less.1), "{:e}", less.1);
+            assert!((1e-3..3e-3).contains(&once.0) && (less.0 / once.0 - 1.0).abs() < 0.01, "{:e} and {:e}", once.0, less.0);
+        }
     }
 }
