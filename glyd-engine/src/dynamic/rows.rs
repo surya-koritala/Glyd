@@ -1459,6 +1459,11 @@ pub(crate) struct HeadRoom {
     /// The bytes of a guessing row besides those, and the most guesses for a sequence that places are planned for.
     row: usize,
     each: usize,
+    /// The guesses a sequence has lists for: all that the head was loaded to make, also where those are more than places are planned for. And the bytes of `row` that each of them takes.
+    deep: usize,
+    guess: usize,
+    /// Those of `row` that are in the lists the passes are queued with, which a pass of a whole block has though the step has fewer rows.
+    queued: usize,
     /// The tokens of a pass, which a step with guesses has no more rows than.
     tokens: usize,
 }
@@ -1538,6 +1543,8 @@ impl HeadRoom {
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
         let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
         let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES };
+        // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
+        let row = |each: usize| super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each);
         HeadRoom {
             chunk: ((width(true) + states) * chunk * 2) as u64,
             few: width(false),
@@ -1547,9 +1554,11 @@ impl HeadRoom {
             block: super::block::pass_rows(head, 0),
             most: guess_rows(model, blocks).min(chunk),
             heads: head_rows(blocks),
-            // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
-            row: super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each),
+            row: row(each),
             each,
+            deep: each,
+            guess: row(each + 1) - row(each),
+            queued: super::behind::row_bytes(each),
             tokens: chunk,
         }
     }
@@ -1563,9 +1572,10 @@ impl HeadRoom {
         }
     }
 
-    /// The same, for no more than `each` guesses a sequence.
-    pub(crate) fn of_guesses(self, each: usize) -> HeadRoom {
-        HeadRoom { each: each.min(self.each), ..self }
+    /// The same, for a head that is loaded to make up to `most` guesses a sequence: places for no more than those, and lists for all of them. A block draft model makes no more than its block has, whatever is asked.
+    pub(crate) fn of_guesses(self, most: usize) -> HeadRoom {
+        let deep = if self.block > 0 { most.min(self.each) } else { most };
+        HeadRoom { each: most.min(self.each), row: self.row + self.guess * deep.saturating_sub(self.deep), deep, ..self }
     }
 
     /// The most guesses for a sequence that places are planned for.
@@ -1584,18 +1594,31 @@ impl HeadRoom {
         crate::plan::head_places(users, self.most, self.each)
     }
 
+    /// The rows of a pass of whole blocks behind a step of `rows`; 0 for a head of another form.
+    fn pass(&self, rows: usize) -> usize {
+        if self.block > 0 {
+            (rows / self.block).max(1) * self.block
+        } else {
+            0
+        }
+    }
+
+    /// The lists of its guesses, for steps of up to `rows` rows of `users` sequences (of a pass of whole blocks each row's slot, position and last key too).
+    pub(super) fn lists(&self, rows: usize, users: usize) -> usize {
+        let pass = self.pass(rows);
+        self.row * rows + 12 * pass + self.queued * pass.saturating_sub(rows) + super::drawn::list_bytes(rows, self.deep, users)
+    }
+
     /// For a server of `users` sequences of `ctx` tokens whose steps take up to `beside` guesses.
     pub(crate) fn bytes(&self, users: usize, ctx: usize, beside: usize) -> u64 {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
         let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
-        // (a pass of whole blocks: each row's slot, position and last key)
-        let pass = if self.block > 0 { (rows / self.block).max(1) * self.block } else { 0 };
+        let pass = self.pass(rows);
         let wider = StepRoom::parts(self.parts, rows.max(pass)).saturating_sub(StepRoom::parts(self.steps.heads, rows));
         self.chunk
-            + ((self.few * 2 + self.row) * rows + 12 * pass + wider) as u64
+            + (self.few * 2 * rows + wider + self.lists(rows, users)) as u64
             + StepRoom::logits(self.vocab, rows) as u64
-            + super::drawn::list_bytes(rows, self.each, users) as u64
             + of(rows).saturating_sub(of(counted))
     }
 }

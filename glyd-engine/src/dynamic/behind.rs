@@ -227,18 +227,25 @@ pub(super) const fn row_bytes(each: usize) -> usize {
     4 * (Queue::UP + 1 + Queue::back(each)) + 8
 }
 
+/// The bytes of all of them, for passes of up to `rows` rows and `deep` guesses a sequence.
+#[cfg(all(test, feature = "dev"))]
+pub(super) fn made(rows: usize, deep: usize) -> usize {
+    Queue::sizes(rows, deep).iter().sum()
+}
+
 impl Queue {
     /// Room for passes of up to `rows` rows and `deep` guesses a sequence, made in `blocks` or a pass each.
     fn new(rows: usize, deep: usize, blocks: bool) -> Result<Queue> {
+        let [up, at, ids] = Self::sizes(rows, deep);
         let q = Queue {
             rows,
             deep,
             blocks,
             behind: true,
             host: Pinned::new(4 * rows * (Self::UP + Self::back(deep) + 2))?,
-            up: Buf::zeroed(4 * rows * (Self::UP + 1))?,
-            at: Buf::zeroed(4 * rows * Self::back(deep))?,
-            ids: Buf::zeroed(8 * rows)?,
+            up: Buf::zeroed(up)?,
+            at: Buf::zeroed(at)?,
+            ids: Buf::zeroed(ids)?,
             landed: Ev::untimed()?,
             done: Ev::untimed()?,
             out: None,
@@ -257,7 +264,12 @@ impl Queue {
         Ok(q)
     }
 
-    /// The bytes of its lists on the GPU, which a plan counts (`row_bytes`).
+    /// The bytes of its lists on the GPU, as they are made: those the host writes with a row's own number, those that come back, and the tokens' ids.
+    fn sizes(rows: usize, deep: usize) -> [usize; 3] {
+        [4 * rows * (Self::UP + 1), 4 * rows * Self::back(deep), 8 * rows]
+    }
+
+    /// The same of the lists it holds, which a plan counts (`row_bytes`).
     #[cfg(feature = "dev")]
     pub(super) fn bytes(&self) -> usize {
         self.up.bytes + self.at.bytes + self.ids.bytes
@@ -850,6 +862,27 @@ impl Landed {
 mod tests {
     use super::*;
 
+    /// The draft heads of the releases' configs that have one, each by its release's name, behind its model.
+    #[cfg(feature = "dev")]
+    fn heads_of_releases() -> Vec<(String, ModelDesc, ModelDesc)> {
+        use super::super::split;
+        use crate::runtime::{config::ModelConfig, describe::describe_config};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        let mut configs: Vec<(String, String)> = ["nemotron_h_config.json", "qwen4x_config.json"].map(|f| (f.to_string(), read(f))).to_vec();
+        let many: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(&read("qwen35_configs.json")).unwrap();
+        configs.extend(many.into_iter().map(|(name, c)| (name, c.to_string())));
+        let of = |(name, text): (String, String)| {
+            let c = ModelConfig::parse(&text).unwrap();
+            let mut h = split::lowered_head(&describe_config(&c).unwrap(), 4096).unwrap()?;
+            head::norm_rows(&mut h);
+            Some((name, split::lowered_of(&c, 4096).unwrap(), h))
+        };
+        let all: Vec<_> = configs.into_iter().filter_map(of).collect();
+        assert_eq!(all.len(), 11, "the configs of releases whose head follows");
+        all
+    }
+
     /// Whatever follows a server's sequences by its description has its passes queued behind the steps by it too, so no model waits for guesses that others have queued: the heads of the releases'
     /// configs, and a draft model that reads the model's rings.
     #[cfg(feature = "dev")]
@@ -859,23 +892,12 @@ mod tests {
             follow::{follows_in, in_one_pass},
             gemma4, split,
         };
-        use crate::runtime::{config::ModelConfig, describe::describe_config};
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
-        let mut configs: Vec<(String, String)> = ["nemotron_h_config.json", "qwen4x_config.json"].map(|f| (f.to_string(), read(f))).to_vec();
-        let many: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(&read("qwen35_configs.json")).unwrap();
-        configs.extend(many.into_iter().map(|(name, c)| (name, c.to_string())));
-        let mut judged = 0;
-        for (name, text) in configs {
-            let c = ModelConfig::parse(&text).unwrap();
-            let Some(mut h) = split::lowered_head(&describe_config(&c).unwrap(), 4096).unwrap() else { continue };
-            head::norm_rows(&mut h);
-            let big = split::lowered_of(&c, 4096).unwrap();
+        use crate::runtime::config::ModelConfig;
+        for (name, big, h) in heads_of_releases() {
             assert!(follows_in(&big, &h), "{name}: its head follows no sequences");
             assert_eq!(unqueued_by(&h), None, "{name}");
-            judged += 1;
         }
-        assert_eq!(judged, 11, "the configs of releases whose head follows");
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4x_config.json")).unwrap();
         let c = crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
         let (big, mut h) = (gemma4::describe(&c), gemma4::describe_draft(&c, &c));
         assert!(head::reads_rings(&h) && in_one_pass(&big, &h));
@@ -886,13 +908,43 @@ mod tests {
             x.layers[0].push(op);
             x
         };
-        let table = split::lowered_of(&ModelConfig::parse(&read("qwen4x_config.json")).unwrap(), 4096).unwrap();
+        let table = split::lowered_of(&ModelConfig::parse(&text).unwrap(), 4096).unwrap();
         let table = table.layers.into_iter().flatten().find(|op| matches!(op, Op::NgramRows(_))).expect("rows the host stages");
         for (x, why) in [(with(table), "stages"), (with(Op::DraftIn { scale: 1.0 }), "position")] {
             assert!(unqueued_by(&x).is_some_and(|w| w.contains(why)) && !in_one_pass(&big, &x), "{why}");
         }
         h.widths[Slot::Hid as usize] = 12;
         assert!(unqueued_by(&h).is_some_and(|w| w.contains("width")));
+    }
+
+    /// A plan counts the lists of whatever guesses for a server's sequences as the engine makes them, for every number of guesses it can be loaded with, also where a server's steps have places for fewer: the releases' own
+    /// heads, a draft model that reads the model's rings, and the block drafters.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_plan_counts_the_lists_of_every_guess_a_drafter_is_loaded_with() {
+        use super::super::{follow, gemma4, rows::HeadRoom};
+        let mut all = heads_of_releases();
+        let c = crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap();
+        all.push(("a draft model that reads the model's rings".into(), gemma4::describe(&c), gemma4::describe_draft(&c, &c)));
+        all.extend(block::tests::drafters());
+        for (name, big, h) in &all {
+            // (a block drafter makes no more guesses than its block has)
+            let most = if block::front(h).is_some() { block::guesses_beside(big, h) } else { usize::MAX };
+            for guesses in [1, 3, 7, 15] {
+                let plain = HeadRoom::of(h, big, 2048);
+                let (room, deep) = (plain.clone().of_guesses(guesses), guesses.min(most));
+                for (users, rows) in [(1, 1 + deep), (1, 4), (4, 16), (16, 48), (64, 64), (64, 256)] {
+                    let (made, counted) = (follow::made(h, rows, deep, users), room.lists(rows, users));
+                    // (what is counted besides: the lists for as many guesses as places are planned for, a sum for a head that says no chances, and a block drafter's for a whole block)
+                    let least = follow::made(h, rows, deep.max(plain.each()), users) + 8 * rows;
+                    let over = if most == usize::MAX { least } else { 2 * least };
+                    assert!((made..=over).contains(&counted), "{name}, {guesses} guesses, {users} users, {rows} rows: {made} bytes made, {counted} counted");
+                    // (a count that goes by the places alone is short of them)
+                    assert_eq!(plain.lists(rows, users) < made, deep > plain.each(), "{name}, {guesses} guesses, {users} users, {rows} rows");
+                }
+                assert_eq!(room.each(), guesses.min(plain.each()), "{name}: places are planned as before");
+            }
+        }
     }
 
     /// The guesses that come back of a step: of a head a list for each place of a guess, of a drafter's blocks one sequence's after the other's, which nothing else says where one wants fewer than another.

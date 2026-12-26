@@ -148,6 +148,36 @@ pub(super) fn list_bytes(rows: usize, each: usize, users: usize) -> usize {
     LIST * (users * each + rows)
 }
 
+/// The bytes of that room on the GPU (`Drawn::new`), as it is made: a row's largest logits and as many tokens, where the drafter's own kernel does not choose them (`pairs`); the lists the host writes; what the guesses were drawn
+/// from; and of a step's rows the draws and their checks, and the cuts.
+struct Sizes {
+    top: usize,
+    lists: usize,
+    from: usize,
+    asked: usize,
+    cuts: usize,
+}
+
+impl Sizes {
+    fn of(pairs: bool, (rows, steps): (usize, usize), each: usize, users: usize) -> Sizes {
+        // (a sequence has a number for each of its rows in the step and each guess after them)
+        Sizes {
+            top: if pairs { 0 } else { 4 * TOPK * rows },
+            lists: (ASK + 4) * rows + 8 * rows * (each + 1),
+            from: list_bytes(rows, each, users),
+            asked: (CHECK + DRAW) * steps,
+            cuts: CUT * steps,
+        }
+    }
+}
+
+/// All of it for the drafter `h`, passes and steps of up to `rows` rows.
+#[cfg(all(test, feature = "dev"))]
+pub(super) fn made(h: &ModelDesc, rows: usize, each: usize, users: usize) -> usize {
+    let s = Sizes::of(among_pairs(h), (rows, rows), each, users);
+    2 * s.top + s.lists + s.from + s.asked + s.cuts
+}
+
 impl Drawn {
     /// The room for passes of up to `rows` guesses of the drafter `h` beside steps of up to `steps` rows, `each` at most a sequence of `users`. None where its row is of a width whose largest logits no
     /// kernel gives.
@@ -156,26 +186,25 @@ impl Drawn {
         if !pairs && !h.vocab.is_multiple_of(8) {
             return Ok(None);
         }
-        // (a sequence has a number for each of its rows in the step and each guess after them)
-        let (rows, numbers) = (rows.max(1), rows.max(1) * (each + 1));
-        let bytes = (ASK + 4) * rows + 8 * numbers;
-        let top = if pairs { None } else { Some((Buf::zeroed(4 * TOPK * rows)?, Buf::zeroed(4 * TOPK * rows)?)) };
+        let rows = rows.max(1);
+        let z = Sizes::of(pairs, (rows, steps), each, users);
+        let top = if pairs { None } else { Some((Buf::zeroed(z.top)?, Buf::zeroed(z.top)?)) };
         Ok(Some(Drawn {
             rows,
-            numbers,
+            numbers: rows * (each + 1),
             top,
-            host: Pinned::new(bytes)?,
-            lists: Buf::zeroed(bytes)?,
+            host: Pinned::new(z.lists)?,
+            lists: Buf::zeroed(z.lists)?,
             told: Vec::new(),
-            from: Buf::zeroed(list_bytes(rows, each, users))?,
+            from: Buf::zeroed(z.from)?,
             deep: each,
             users,
             made: Default::default(),
             checks: Vec::new(),
             steps,
-            asked: Pinned::new((CHECK + DRAW) * steps)?,
-            asked_at: Buf::zeroed((CHECK + DRAW) * steps)?,
-            cuts: Buf::zeroed(CUT * steps)?,
+            asked: Pinned::new(z.asked)?,
+            asked_at: Buf::zeroed(z.asked)?,
+            cuts: Buf::zeroed(z.cuts)?,
             #[cfg(feature = "dev")]
             counted: Default::default(),
         }))
