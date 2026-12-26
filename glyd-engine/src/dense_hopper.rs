@@ -456,6 +456,8 @@ pub struct DenseHopper {
     on: bool,
     /// Whether the tiles of several groups of rows are dealt out whole (`dealt`; false where a development build asks for the runs alone, GLYD_ENGINE_MANY_DEALT=0).
     deals: bool,
+    /// Whether the clusters that share a tile add it up together where there are enough of them (`adds_together`; false where a development build leaves it to the last to come, GLYD_ENGINE_MANY_ADDERS=last).
+    together: bool,
     /// The stages after which the sums of a prompt's rows are begun anew (`many_run`).
     anew: i32,
     sms: u32,
@@ -571,6 +573,13 @@ fn dealt(tiles: usize, bands: usize, blocks: usize, stages: usize) -> bool {
 fn rounds(tiles: usize, blocks: usize) -> usize {
     let rest = tiles % blocks;
     tiles / blocks - (rest > 0 && rest * 10 <= blocks && tiles > blocks) as usize
+}
+
+/// Whether the clusters that share a tile add its sums up together, each a share of it, and not the last of them to come alone (kernels/dense_hopper.cu `many`): `blocks` clusters by `left` tiles that are cut among them. It
+/// is worth it where a tile has many of them: one cluster alone reads the sums of all while the others have nothing left to do, and those of the pass's last tiles are what the whole launch waits for. With few to a tile each
+/// would wait for the others longer than one of them adds; so from two clusters a tile on.
+fn adds_together(left: usize, blocks: usize) -> bool {
+    left > 0 && 2 * left <= blocks
 }
 
 /// Whether a step's rows by a matrix of `rows` rows and `cols` columns take `run_step`: the shapes measured the faster, five of 3,840 to 30,720 rows in the four-bit layouts, each beside the older products at 17 to 64 rows. A matrix
@@ -712,6 +721,7 @@ impl DenseHopper {
         };
         let on = !off(many);
         let deals = !off(crate::tune!("GLYD_ENGINE_MANY_DEALT"));
+        let together = crate::tune!("GLYD_ENGINE_MANY_ADDERS").as_deref() != Some("last");
         let anew = crate::tune!("GLYD_ENGINE_MANY_ANEW");
         let Some(anew) = many_run(anew.as_deref()) else {
             return err(format!("GLYD_ENGINE_MANY_ANEW={}: the inputs of a sum, a power of two from 64 on, or 0", anew.unwrap_or_default()));
@@ -768,6 +778,7 @@ impl DenseHopper {
             lossless,
             on,
             deals,
+            together,
             anew,
             sms,
             blocks,
@@ -1012,12 +1023,13 @@ impl DenseHopper {
         // (0: in runs; else one more than each cluster's whole tiles)
         let (tiles, at_once) = (tiles_of(i, rows, m), blocks_run as usize);
         let deal = if self.deals && dealt(tiles, m.div_ceil(t.rows), at_once, cols / 64) { 1 + rounds(tiles, at_once) as i32 } else { 0 };
+        let together = (self.together && adds_together(tiles - (deal - 1).max(0) as usize * at_once, at_once)) as i32;
         let grid = blocks_run * t.cluster;
         let (n, c, m) = (rows as i32, cols as i32, m as i32);
         if t.cluster == 1 {
-            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal);
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together);
         }
-        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal);
+        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
 
@@ -1039,8 +1051,8 @@ impl DenseHopper {
         }
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, TILES[i].rows as u32))?;
         let grid = clusters(self.blocks[i], i, rows, cols, m);
-        // (in runs: whole tiles first were not read for this layout)
-        launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run, 0i32)
+        // (in runs, and a shared tile by the last to come: neither whole tiles first nor adding up together was read for this layout)
+        launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run, 0i32, 0i32)
     }
 }
 
@@ -1387,6 +1399,15 @@ mod tests {
         // (tiles, groups of rows, clusters) one group; fewer tiles than clusters; a rest of a tenth that joins the only round, so that all of them are cut; one a little larger
         assert_eq!([(240, 1, 114), (48, 6, 57), (62, 2, 57), (64, 2, 57), (960, 4, 114)].map(|(t, b, n)| dealt(t, b, n, 60)), [false, false, true, true, true]);
         assert_eq!([(114, 114), (120, 114), (240, 114), (960, 114)].map(|(t, n)| rounds(t, n)), [1, 0, 2, 8]);
+    }
+
+    /// Which launches' clusters add a shared tile up together: those with two or more of them to each tile that is cut among them.
+    #[test]
+    fn a_tile_that_many_share_is_added_up_by_all() {
+        assert_eq!(
+            [(0, 114), (15, 57), (28, 57), (29, 57), (57, 114), (58, 114), (120, 114)].map(|(left, n)| adds_together(left, n)),
+            [false, true, true, false, true, false, false]
+        );
     }
 
     /// The same of narrow matrices, whose tiles have one to nine stages, by the order `dealt` picks. Without its condition on what is left over they fail, in the first of them for one: whole tiles first would leave clusters
