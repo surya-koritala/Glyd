@@ -145,6 +145,13 @@ impl Asks {
         self.0[slot] = Some(guesses);
     }
 
+    /// The step of the sequences in the slots `ran` was read, and the scheduler goes on with those of `seqs`: each slot, and the guesses asked for there. None are made for the others from now on. One that is
+    /// drafted no more is not named again, and would have as many as it wanted last made for it behind every step, while another one beside it is drafted.
+    fn landed(&mut self, ran: impl Iterator<Item = usize>, seqs: impl Iterator<Item = (usize, usize)>) {
+        ran.for_each(|slot| self.told(slot, 0));
+        seqs.for_each(|(slot, guesses)| self.told(slot, guesses));
+    }
+
     /// The guesses to make for the sequence in `slot`: `deep` where none were asked for there yet.
     fn of(&self, slot: usize, deep: usize) -> usize {
         self.0.get(slot).copied().flatten().unwrap_or(deep).min(deep)
@@ -730,9 +737,10 @@ impl Dyn {
     pub(super) fn behind_answer(&mut self, seqs: &[Followed]) -> Result<Option<Vec<Vec<Said>>>> {
         self.head_settle()?;
         let Some(q) = self.follows.as_mut().and_then(|f| f.queue.as_mut()) else { return Ok(None) };
-        seqs.iter().for_each(|x| q.asks.told(x.slot as usize, x.guesses));
+        let out = q.out.take();
+        q.asks.landed(out.iter().flat_map(|b| &b.seqs).map(|a| a.slot), seqs.iter().map(|x| (x.slot as usize, x.guesses)));
         q.ran = None;
-        let Some(b) = q.out.take() else { return Ok(None) };
+        let Some(b) = out else { return Ok(None) };
         let l = q.landed(b);
         let out = l.answer(seqs);
         q.ran = out.is_some().then(|| l.seqs.iter().map(|a| a.want).max().unwrap_or(0));
@@ -938,6 +946,35 @@ mod tests {
         assert_eq!([a.of(0, 3), a.of(1, 3), a.of(2, 3), a.of(7, 3)], [0, 3, 1, 3]);
         a.told(2, 5);
         assert_eq!(a.of(2, 3), 3);
+    }
+
+    /// Of 32 sequences a server drafts one: guesses are made for that one alone, once a step has shown which it is, and for another as soon as it is drafted. (Blocks of a drafter have all their rows for whoever wants a single
+    /// guess, so that 31 sequences no longer drafted would cost a pass of some 500 rows behind every step.)
+    #[test]
+    fn no_guesses_are_made_for_sequences_that_are_drafted_no_more() {
+        for deep in [3, 15] {
+            let mut a = Asks::default();
+            let slots = || 0..32usize;
+            // (the rows of the passes behind a step of a token each: a head's later passes have a row for each guess after the first, a drafter's blocks one more than the most guesses)
+            let rows = |a: &Asks| {
+                let ran: Vec<Run> = slots().map(|slot| (slot, slot, 100, 1)).collect();
+                let seqs = asked_of(&ran, |slot, _| a.of(slot, deep));
+                let drafted = seqs.iter().filter(|x| x.want > 0).count();
+                (seqs.iter().map(|x| x.want.saturating_sub(1)).sum::<usize>(), drafted * (deep + 1))
+            };
+            // (all are drafted at first, and each asked for as many as there are)
+            a.landed(slots(), slots().map(|slot| (slot, deep)));
+            assert_eq!(rows(&a), (32 * (deep - 1), 32 * (deep + 1)));
+            // (the head is left for all but the request that came last)
+            a.landed(slots(), [(7, deep)].into_iter());
+            assert_eq!(rows(&a), (deep - 1, deep + 1), "one of 32 is drafted");
+            // (a new request in another one's slot, whose prompt was read: it asks, and has them)
+            a.landed(slots(), [(7, deep), (9, deep)].into_iter());
+            assert_eq!(rows(&a), (2 * (deep - 1), 2 * (deep + 1)));
+            // (a step of other sequences says nothing of those that sat it out)
+            a.landed(0..4, std::iter::empty());
+            assert_eq!([a.of(3, deep), a.of(7, deep), a.of(9, deep)], [0, deep, deep]);
+        }
     }
 
     fn landed() -> Landed {
