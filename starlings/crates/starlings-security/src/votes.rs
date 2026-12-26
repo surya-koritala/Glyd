@@ -768,7 +768,7 @@ mod tests {
     }
 
     /// An older count of the standby a machine is for is no reason to leave it: that one is asked
-    /// first, and has the machine's word until it answered.
+    /// first, and has the machine's word until it answered. It alone is told the machine's number.
     #[test]
     fn a_machine_leaves_a_standby_only_on_what_that_one_says_last() {
         let from = Instant::now();
@@ -784,10 +784,11 @@ mod tests {
             c.offered(1, offer(11, true, 1), false);
             assert_eq!(c.next(1, 4, at(1)), 2, "it is asked first");
             assert_eq!(c.word((2, 4), long, None, at(1)), Some(offered(12)));
+            assert!(c.is_for(2) && !c.is_for(1));
             c.asks(2);
             c.offered(2, offer(12, true, says), true);
             c.next(2, 4, at(2));
-            assert_eq!(c.to.map(|to| to.0), Some(goes), "{says} words");
+            assert!(c.is_for(goes) && !c.is_for(3 - goes), "{says} words");
         }
     }
 
