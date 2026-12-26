@@ -1,6 +1,6 @@
 //! `earlycheck`: a model's steps whose launches begin before the launch before them has ended, bit for bit against the same steps with every launch waiting for that end (src/device.rs `begins_early`).
 //!
-//! `earlycheck CASE [--dir MODEL] [--level L] [--ctx N] [--chunk N] [--k 3] [--rows 1,2,3] [--prompt N] [--plant all|border|NAME,NAME] [--of early|choice] [--steps N]`: the model in --dir, or without one a random one of the case. As many
+//! `earlycheck CASE [--dir MODEL] [--level L] [--ctx N] [--chunk N] [--k 3] [--rows 1,2,3] [--prompt N] [--plant all|border|NAME,NAME] [--of early|choice|beside] [--steps N]`: the model in --dir, or without one a random one of the case. As many
 //! sequences as the most rows asked for (64) read a prompt each, the first one a whole pass's; then a step of every number of rows from 1 to 64 that decode, and with a draft head that follows them (--k, its most
 //! guesses) steps of a token and its guesses each, every one kept, with the head's passes behind each step. All tokens are given, so that every way reads the same. A number is made of all the bits of every row's
 //! logits, the head's too, and those with launches that begin early have to be those with none: without graphs, and again with every graph captured and replayed, several times each, since a launch that reads what the
@@ -14,10 +14,15 @@
 //! `--of choice`: the same check of something else that must not move a bit: a router's choice by the warp's own reductions against the choice by exchanges (src/moe.rs `choose_by`), whose plant is every weight one
 //! bit too large. Everything else, launches that begin early among it, is the same on both sides.
 //!
+//! `--of beside`: the same check of launches on a second stream beside others (src/aside.rs): a layer's shared expert beside its routed ones, a small product beside a larger one. It has two events a place, and
+//! each has its plant (`shared-fork`, `shared-join`, `product-fork`, `product-join`): the second stream begun behind an earlier fork than its own, so that it reads an input that is not made yet, and the engine's
+//! own stream sent on before the second one has written what is read next.
+//!
 //! `--steps N`: the time of a step, and of the head's passes behind it, at 1, 4, 16 and 64 rows, both ways by turns.
 
 use super::{draft_model, level_layout, load_drafting_dyn, load_dyn, random_dyn_routed, room, DynOpts};
 use crate::args::Args;
+use crate::aside::check as beside;
 use crate::device::hold_early;
 use crate::dynamic::early::{told, TOLD};
 use crate::dynamic::Dyn;
@@ -51,13 +56,16 @@ enum Of {
     Early,
     /// A router's choice by the warp's own reductions.
     Choice,
+    /// Launches on a second stream beside others.
+    Beside,
 }
 
-/// A planted fault: in the launches (`early::Plant`), or in every router's choice.
+/// A planted fault: in the launches (`early::Plant`), in every router's choice, or in what goes beside something else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     Launches(Plant),
     Choice,
+    Beside(beside::Plant),
 }
 
 impl Of {
@@ -65,15 +73,17 @@ impl Of {
         match name {
             "early" => Ok(Of::Early),
             "choice" => Ok(Of::Choice),
-            _ => err(format!("--of {name}: early or choice")),
+            "beside" => Ok(Of::Beside),
+            _ => err(format!("--of {name}: early, choice or beside")),
         }
     }
 
     /// From here on without it, or again as this engine has it.
-    fn leave_out(self, out: bool) {
+    fn leave_out(self, e: &Dyn, out: bool) {
         match self {
             Of::Early => hold_early(out),
             Of::Choice => choose_by(if out { Choice::Exchanges } else { Choice::Taken }),
+            Of::Beside => e.beside().into_iter().for_each(|a| a.leave_out(out)),
         }
     }
 
@@ -81,6 +91,17 @@ impl Of {
         match self {
             Of::Early => "launches that begin early",
             Of::Choice => "the choice by reductions",
+            Of::Beside => "launches beside others",
+        }
+    }
+}
+
+impl Of {
+    /// What the kinds are that a run names.
+    fn counted(self) -> &'static str {
+        match self {
+            Of::Early | Of::Choice => "kernels",
+            Of::Beside => "kinds",
         }
     }
 }
@@ -271,9 +292,9 @@ fn apart<'a>(a: &'a Told, b: &Told) -> (usize, usize, Option<&'a str>) {
 
 /// The plan's passes without what is compared (`without`), or with it, and the kernels whose launches have it.
 fn ran(e: &mut Dyn, plan: &Plan, graphs: bool, without: bool) -> Result<(Told, Vec<Kind>)> {
-    plan.of.leave_out(without);
+    plan.of.leave_out(e, without);
     let r = told_with(e, plan, graphs, None);
-    plan.of.leave_out(false);
+    plan.of.leave_out(e, false);
     r
 }
 
@@ -286,12 +307,19 @@ fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Re
     if fault == Some(Fault::Choice) {
         choose_by(Choice::Planted);
     }
+    if let Some(a) = e.beside() {
+        a.plant(if let Some(Fault::Beside(p)) = fault { Some(p) } else { None })?;
+        a.ran();
+    }
     let mut passes = || e.watched(plant, |e| e.graphs_anew(graphs).and_then(|()| run(e, plan)));
     // (the names are asked for only where they are what is told: a launch that is noted is a little later)
     let (r, names) = match plan.of {
-        Of::Early => (passes(), Vec::new()),
+        Of::Early | Of::Beside => (passes(), Vec::new()),
         Of::Choice => crate::dev::launched_in(passes),
     };
+    if let Some(a) = e.beside() {
+        a.plant(None)?;
+    }
     if fault == Some(Fault::Choice) {
         choose_by(Choice::Taken);
     }
@@ -299,6 +327,10 @@ fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Re
     Ok(match plan.of {
         Of::Early => (told, early),
         Of::Choice => (told, names.into_iter().filter(|n| n.starts_with("moe_choose")).map(|name| Kind { kernel: 0, name, launches: 0 }).collect()),
+        Of::Beside => {
+            let ran = e.beside().into_iter().flat_map(|a| a.ran()).filter(|r| r.1 > 0);
+            (told, ran.map(|(place, launches)| Kind { kernel: place as usize, name: place.words().to_string(), launches }).collect())
+        }
     })
 }
 
@@ -330,7 +362,7 @@ fn both(case: &str, e: &mut Dyn, plan: &Plan, graphs: bool) -> Result<usize> {
         return Ok(fails + 1);
     }
     if fails == 0 {
-        println!("PASS {case} {}: {all} rows of {} passes, {TIMES} times, every bit; {of}: {} kernels", way(graphs), as_ever.len(), kinds.len());
+        println!("PASS {case} {}: {all} rows of {} passes, {TIMES} times, every bit; {of}: {} {}", way(graphs), as_ever.len(), kinds.len(), plan.of.counted());
     }
     kinds.iter().for_each(|k| println!("  {}", launches_of(k)));
     Ok(fails)
@@ -395,6 +427,11 @@ fn planted(a: &Args, case: &str, e: &mut Dyn, plan: &Plan) -> Result<()> {
                 kernels.chain([(BORDER, Fault::Launches(Plant::Forced))]).collect()
             }
             Of::Choice => vec![("choice", Fault::Choice)],
+            // (the plants of the places that these steps have)
+            Of::Beside => {
+                let had = |p: &beside::Plant| kinds.iter().any(|k| k.kernel == p.place as usize);
+                beside::Plant::ALL.into_iter().filter(|(_, p)| had(p)).map(|(name, p)| (name, Fault::Beside(p))).collect()
+            }
         };
         for (kernel, fault) in each {
             let name = format!("{kernel} {}", way(graphs));
@@ -462,7 +499,7 @@ fn times(e: &mut Dyn, plan: &Plan, n: usize) -> Result<()> {
         let mut ms = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
         for turn in 0..4 {
             let early = turn % 2;
-            plan.of.leave_out(early == 0);
+            plan.of.leave_out(e, early == 0);
             e.graphs_anew(true)?;
             let mut s = Seqs::new(plan, m);
             for q in 0..m {
@@ -483,7 +520,7 @@ fn times(e: &mut Dyn, plan: &Plan, n: usize) -> Result<()> {
             }
             s.end(e)?;
         }
-        plan.of.leave_out(false);
+        plan.of.leave_out(e, false);
         let middle = |v: &mut Vec<f64>| -> f64 {
             v.sort_by(f64::total_cmp);
             v.get(v.len() / 2).copied().unwrap_or(0.0)

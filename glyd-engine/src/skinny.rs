@@ -173,9 +173,9 @@ pub struct SkinnyKern {
     /// A check's: every product that the tile takes is the tile's, of however few rows (`SkinnyKern::all_tile`).
     #[cfg(feature = "dev")]
     tiles_all: std::cell::Cell<bool>,
-    // the split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0
-    parts: crate::dev::Buf,
-    done: crate::dev::Buf,
+    sums: Sums,
+    /// The same for products on a second stream beside the engine's own (`room_beside`).
+    beside: std::cell::OnceCell<(Stream, Sums)>,
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
@@ -391,7 +391,36 @@ macro_rules! tiles {
     ($dev:ident, $($k:ident),+) => { [$($dev.by_args::<crate::kt::$k>()?),+] };
 }
 
+/// The split products' sums and counts, and the tile's (`tile_sums`, two for each of `TILE_GROUPS`): never at once, one stream runs them in turn, and each leaves its counts at 0.
+struct Sums {
+    parts: crate::dev::Buf,
+    done: crate::dev::Buf,
+}
+
+impl Sums {
+    /// On a GPU of `sms` processors, with room for the tile's where it is `tiled`.
+    fn new(sms: i32, tiled: bool) -> Result<Sums> {
+        Ok(Sums {
+            // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
+            parts: crate::dev::Buf::new((split_blocks(sms) * 8 * 16 * 64 * 4).max(if tiled { tile_sums(sms) } else { 0 }))?,
+            done: crate::dev::Buf::zeroed(split_blocks(sms).max(if tiled { 2 * TILE_GROUPS } else { 0 }) * 4)?,
+        })
+    }
+}
+
 impl SkinnyKern {
+    /// Room for the sums of products on `s`, a second stream beside the engine's own (src/aside.rs): what two launches at a time add up must not be in one place.
+    pub(crate) fn room_beside(&self, s: Stream) -> Result<()> {
+        let sums = Sums::new(self.sms, self.known || self.first.is_some())?;
+        self.beside.set((s, sums)).map_err(|_| crate::ffi::Error("a second room for the sums of products beside others".into()))
+    }
+
+    /// The sums and the counts of a product on `s`.
+    fn sums(&self, s: Stream) -> (u64, u64) {
+        let of = self.beside.get().filter(|b| b.0 == s).map_or(&self.sums, |b| &b.1);
+        (of.parts.ptr, of.done.ptr)
+    }
+
     pub fn load(dev: &Dev) -> Result<SkinnyKern> {
         let known = measured(dev.cc, dev.sms);
         // (development builds: GLYD_ENGINE_FIRST_ROWS=0 keeps the products from before the tile of the first rows; GLYD_ENGINE_TILES=0 and any GLYD_SKINNY leave the first rows to the products they name)
@@ -456,9 +485,8 @@ impl SkinnyKern {
             small: crate::tune!("GLYD_ENGINE_SMALL_TILE").is_some_and(|v| v != "0"),
             first_all: tiles.as_deref() == Some("all"),
             tiles_from: if shared { tiles.and_then(|v| v.parse().ok()).map_or(17, |n: usize| if n == 0 { usize::MAX } else { n.max(17) }) } else { usize::MAX },
-            // (fp32 sums of 8 warps, 16 rows of x and 64 of W a row block)
-            parts: crate::dev::Buf::new((split_blocks(dev.sms) * 8 * 16 * 64 * 4).max(if known || first { tile_sums(dev.sms) } else { 0 }))?,
-            done: crate::dev::Buf::zeroed(split_blocks(dev.sms).max(if known || first { 2 * TILE_GROUPS } else { 0 }) * 4)?,
+            sums: Sums::new(dev.sms, known || first)?,
+            beside: Default::default(),
             sms: dev.sms,
             known,
             shared_here: shared,
@@ -590,7 +618,8 @@ impl SkinnyKern {
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         let grid = |blocks: usize| self.grid(64 * blocks, rows, cols);
         if let (Words::Twelve { exc, exc_base, sym }, Some((k, _))) = (w.words, &self.first_lossless) {
-            return launch!(k, [grid(FIRST_BLOCKS), 1, 1], [256, 1, 1], smem lossless_shared(1, FIRST_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
+            let (parts, done) = self.sums(s);
+            return launch!(k, [grid(FIRST_BLOCKS), 1, 1], [256, 1, 1], smem lossless_shared(1, FIRST_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, parts, done);
         }
         let (Words::Tiered { blocks, tiers, .. }, Some(kernels)) = (w.words, &self.first) else {
             return err("the tile of 1 to 16 rows has no kernel here, or not this layout's words");
@@ -603,8 +632,8 @@ impl SkinnyKern {
             _ => (&kernels[b], FIRST_BLOCKS, 1),
         };
         let shared = first_shared(layout, blocks_of_tile, turn);
-        let (early, told) = self.begins.as_launched();
-        launch!(k, [grid(blocks_of_tile), 1, 1], [64 * blocks_of_tile as u32, 1, 1], smem shared, early early, s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr, told)
+        let ((early, told), (parts, done)) = (self.begins.as_launched(), self.sums(s));
+        launch!(k, [grid(blocks_of_tile), 1, 1], [64 * blocks_of_tile as u32, 1, 1], smem shared, early early, s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, parts, done, told)
     }
 
     /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
@@ -629,14 +658,15 @@ impl SkinnyKern {
         let grid = self.grid(64 * TILE_BLOCKS, rows, cols);
         if let (Words::Twelve { exc, exc_base, sym }, Some((_, k))) = (w.words, &self.first_lossless) {
             // (no tile of 16 rows alone: fewer take the next one)
-            let tiles = tile_tiles(m).max(2);
-            return launch!(k[tiles - 2], [grid, 1, 1], [128, 1, 1], smem lossless_shared(tiles, TILE_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
+            let (tiles, (parts, done)) = (tile_tiles(m).max(2), self.sums(s));
+            return launch!(k[tiles - 2], [grid, 1, 1], [128, 1, 1], smem lossless_shared(tiles, TILE_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, parts, done);
         }
         let Words::Tiered { blocks, tiers, .. } = w.words else { return err("the shared tile takes the block words of the Int4, Int5 and Int6 layouts") };
         let layout = tiers[0] >> 24;
         let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = if layout == INT4H { tiers[1] } else { 0 };
-        launch!(self.shared[b][tile_tiles(m) - 1], [grid, 1, 1], [128, 1, 1], smem tile_shared(layout, m, self.anew), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
+        let (parts, done) = self.sums(s);
+        launch!(self.shared[b][tile_tiles(m) - 1], [grid, 1, 1], [128, 1, 1], smem tile_shared(layout, m, self.anew), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, parts, done)
     }
 
     /// Whether `w` is a matrix these products take: the Int4, Int5 or Int6 layout (tiered words), rows a multiple of 64, columns of 32.
@@ -720,7 +750,8 @@ impl SkinnyKern {
         let ask = match self.form(n, w.cols as usize, layout, m) {
             Form::Split => {
                 let b = [INT4, INT5, INT4H].iter().position(|&l| l == layout).expect("a layout that is split");
-                return launch!(self.split[b], [n as u32, 2, 1], [128, 1, 1], s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, self.parts.ptr, self.done.ptr, wide as i32);
+                let (parts, done) = self.sums(s);
+                return launch!(self.split[b], [n as u32, 2, 1], [128, 1, 1], s; data, scales, x, y, w.rows as i32, w.cols as i32, m as i32, base, parts, done, wide as i32);
             }
             Form::Asks => 1,
             Form::Loads => 0,

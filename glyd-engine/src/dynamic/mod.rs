@@ -6,6 +6,7 @@ pub mod adapters;
 pub mod alice;
 #[cfg(feature = "dev")]
 mod apart;
+mod aside;
 mod at_once;
 pub mod attn;
 mod behind;
@@ -125,10 +126,11 @@ mod whole_hopper;
 use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;
 use self::tables::Gather;
+use crate::aside::{Aside, Place};
 use crate::dense_hopper::Steps;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
-use crate::ffi::{err, Error, Lib, Result};
+use crate::ffi::{err, Error, Lib, Result, Stream};
 use crate::gemma4::rotary;
 use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::KernG4;
@@ -2412,6 +2414,8 @@ pub struct Dyn {
     skinny: crate::skinny::SkinnyKern,
     /// The products of a pass of more than 64 rows on a whole Hopper GPU (src/dense_hopper.rs); None on every other.
     many: Option<crate::dense_hopper::DenseHopper>,
+    /// The second stream, for launches beside others of the pass (src/aside.rs, src/dynamic/aside.rs), where the model has some that go there.
+    aside: Option<Aside>,
     big: Part,
     draft: Option<Draft>,
     /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
@@ -3965,6 +3969,7 @@ impl Dyn {
         }
         let ws = Buf::zeroed(need)?;
         let done = Buf::zeroed(4 << 18)?;
+        let aside = aside::made(&lib, &skinny, &[Some(&big), draft.as_ref().map(|x| &x.p)], many.is_some(), ch)?;
         let host = Pinned::new(4096)?;
         let (kglm, kmoe, hcp) = (crate::kern::KernGlm::load(&dev)?, crate::moe::MoeKern::load(&dev)?, Buf::zeroed(ch * 24 * 4)?);
         // (the split mixing projection's sums: as the model's streams round, one buffer for every block's)
@@ -4081,6 +4086,7 @@ impl Dyn {
             km,
             skinny,
             many,
+            aside,
             big,
             draft,
             lookup: None,
@@ -4766,16 +4772,14 @@ impl Dyn {
 
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
     unsafe fn lin_whole(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
-        self.lin_by(p, x, m, y, None)
+        self.lin_by(self.dev.stream, p, x, m, y, None)
     }
 
-    /// `lin_whole`, and of a matrix that a block of the model holds beside the model's own (a shared expert's: src/dynamic/shared.rs), where the block gives the library's workspace and counters for it
-    /// (`room`). Such a one is never decoded into memory first: the room for that is made for the model's own matrices.
-    unsafe fn lin_by(&self, p: &PackBuf, x: u64, m: usize, y: u64, room: Option<(&Buf, &Buf)>) -> Result<()> {
-        let s = self.dev.stream;
-        // (src/dynamic/choice.rs: the order the kernels are asked in, and why; a prompt's rows by launches of 16 are asked for as a step's)
+    /// The kernel that makes the products of `m` rows by `p` in this pass (src/dynamic/choice.rs: the order the kernels are asked in, and why; a prompt's rows by launches of 16 are asked for as a step's).
+    /// `apart`: a matrix that a block of the model holds (`lin_by`'s `room`).
+    fn way_of(&self, p: &PackBuf, m: usize, apart: bool) -> Result<Way> {
         let dec = if self.first_slices(p, m) { m } else { self.dec.get() };
-        let way = choice::way(m, dec, |ask| {
+        choice::way(m, dec, |ask| {
             Ok(match ask {
                 Ask::First => self.first_rows_take(p, m),
                 Ask::Tile => self.tile_takes(p, m) || self.guess_tile_takes(p, m, false),
@@ -4784,9 +4788,19 @@ impl Dyn {
                 Ask::Few => self.skinny_takes(p, m),
                 Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
-                Ask::Decoded => room.is_none() && self.decoded_way(p, m)?,
+                Ask::Decoded => !apart && self.decoded_way(p, m)?,
             })
-        })?;
+        })
+    }
+
+    /// `lin_whole`, and of a matrix that a block of the model holds beside the model's own (a shared expert's: src/dynamic/shared.rs), where the block gives the library's workspace and counters for it
+    /// (`room`). Such a one is never decoded into memory first: the room for that is made for the model's own matrices. On `s`: the engine's own stream, or the second one, where only the kernels that
+    /// `aside::stands_aside` names may be launched.
+    unsafe fn lin_by(&self, s: Stream, p: &PackBuf, x: u64, m: usize, y: u64, room: Option<(&Buf, &Buf)>) -> Result<()> {
+        let way = self.way_of(p, m, room.is_some())?;
+        if s != self.dev.stream && !aside::stands_aside(way) {
+            return err(format!("a product of {m} rows by {} x {} on a second stream by a kernel that has no room there ({way:?})", p.pack.rows, p.pack.cols));
+        }
         match (way, &self.many) {
             (Way::First, _) => return self.skinny.first(s, &p.pack, x, (y, false), m),
             (Way::Tile, _) => {
@@ -4800,7 +4814,7 @@ impl Dyn {
                 let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
                 return (0..m)
                     .step_by(rows::EXACT_ROWS)
-                    .try_for_each(|at| self.lin_by(p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys, room));
+                    .try_for_each(|at| self.lin_by(s, p, x + at as u64 * xs, rows::EXACT_ROWS.min(m - at), y + at as u64 * ys, room));
             }
             (Way::Many, Some(k)) => return k.run(s, &p.pack, x, y, m, &self.ws, &self.done),
             (Way::Decoded, _) => {
@@ -5769,13 +5783,12 @@ impl Dyn {
         } else {
             match fc {
                 None => layer.forward(self, sc, s, h, n, y)?,
-                Some((fc1, fc2)) => {
+                Some((fc1, fc2)) => layer.with_shared(self, sc, s, h, n, y, &mut || {
                     layer.route(sc, s, h, layer.cfg.router_hidden, n)?;
                     self.lin(fc1, h, n, p.slot(Slot::Mix))?;
                     layer.experts(&self.lib, sc, s, p.slot(Slot::Mix), n, p.slot(Slot::Xc))?;
-                    self.lin(fc2, p.slot(Slot::Xc), n, y)?;
-                    layer.add_shared(self, sc, s, h, n, y)?;
-                }
+                    self.lin(fc2, p.slot(Slot::Xc), n, y)
+                })?,
             }
         }
         self.mark("mixture of experts")
@@ -5821,9 +5834,18 @@ impl Dyn {
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
         sc.may_tile(!self.even_sums());
         let (x, y) = (p.slot(m.x), p.slot(m.y));
-        layer.route(sc, s, x, c.hidden, n)?;
-        layer.experts(&self.lib, sc, s, x, n, y)?;
-        crate::moe::add_shared_with(c, Some(sx), self, sc, s, x, n, y)?;
+        let a = if layer.cache.is_some() { None } else { self.aside_of(Place::SharedExpert, &[&sx.up, &sx.down], n) };
+        Aside::beside(
+            a,
+            Place::SharedExpert,
+            (s, sc.room()),
+            &mut |s, room| crate::moe::shared_mlp_with(c, Some(sx), self, sc, (s, room), x, n),
+            &mut || {
+                layer.route(sc, s, x, c.hidden, n)?;
+                layer.experts(&self.lib, sc, s, x, n, y)
+            },
+            &mut || crate::moe::shared_add_with(Some(sx), sc, s, n, y),
+        )?;
         self.mark("mixture of experts")
     }
 
@@ -5949,6 +5971,10 @@ impl Dyn {
         if std::ptr::eq(p, &self.big) {
             self.few.ended.set(false);
         }
+        #[cfg(feature = "dev")]
+        if let Some(a) = &self.aside {
+            a.begin();
+        }
         if !capture {
             self.dcalls.set(0);
             self.mark("embedding")?;
@@ -5988,8 +6014,17 @@ impl Dyn {
             if let Some(r) = &p.ram {
                 r.fetch(l, s)?;
             }
-            for stage in &plan[l] {
+            // (the operation whose product went beside the one's before it)
+            let mut beside = None;
+            for (k, stage) in plan[l].iter().enumerate() {
                 let (i, op) = (stage.core, &ops[stage.core]);
+                if beside.take() == Some(i) {
+                    continue;
+                }
+                #[cfg(feature = "dev")]
+                if let Some(a) = &self.aside {
+                    a.late(s)?;
+                }
                 if let Some(end) = end.as_ref().filter(|e| e.at == (l, i)) {
                     // (the operations after it for other rows than a set of pieces holds: none of its graphs from here on)
                     if self.in_piece(&mut pc, op, || Ok(()))? {
@@ -6022,6 +6057,17 @@ impl Dyn {
                     continue;
                 }
                 if self.in_piece(&mut pc, op, || self.run_stage(p, l, stage, op, n, pos))? {
+                    continue;
+                }
+                // (not the operation where the pass's rows end: that is a stage of its own above)
+                let ends = |i: usize| end.as_ref().is_some_and(|e| e.at == (l, i));
+                if let Some(small) = self.small_product(p, ops, &plan[l][k..], n).filter(|x| !ends(x.op)) {
+                    small.a.fork(s, Place::Product)?;
+                    self.lin_by(small.a.stream(), small.w, p.slot(small.x), n, p.slot(small.y), Some(small.a.room()))?;
+                    small.a.end()?;
+                    self.run_stage(p, l, stage, op, n, pos)?;
+                    small.a.join(s, Place::Product)?;
+                    beside = Some(small.op);
                     continue;
                 }
                 if let (Op::Attn(a), Some(b)) = (op, brief.filter(|b| b.at == (l, i))) {
@@ -6092,6 +6138,10 @@ impl Dyn {
                     t.push(v);
                 }
             }
+        }
+        #[cfg(feature = "dev")]
+        if let Some(a) = &self.aside {
+            a.settle(s)?;
         }
         self.piece_close(&mut pc)?;
         self.layer.set(None);

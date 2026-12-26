@@ -86,6 +86,7 @@ pub(crate) mod kt {
 #[cfg(any(test, feature = "dev"))]
 pub mod addfamily;
 pub mod ahead;
+pub mod aside;
 pub mod device;
 pub mod disk;
 pub mod doctor;

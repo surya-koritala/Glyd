@@ -49,8 +49,9 @@
 //!                                                             run that drafts against plain steps (CASE+block, +block-mean, +spark, +wide, +own: a block draft model beside the case's model, in five forms)
 //!   glyd-engine passrowscheck [--plant slots]   the attention of a draft head's rows of several sequences, some of them asked for a guess, and of a block draft model's: each row read through its own
 //!                                                             sequence's slot, held to the kernel that reads it through its own table (src/logits/pass_rows.rs)
-//!   glyd-engine earlycheck CASE [--dir MODEL] [--level L] [--k 3] [--rows 1,2,3] [--plant all|NAME,NAME] [--steps N]   every step of 1 to 64 rows with launches that begin before the one before them has ended,
-//!                                                             bit for bit against launches that wait for it, without graphs and with; --plant: each such kernel's launches begun without their wait (src/logits/early.rs)
+//!   glyd-engine earlycheck CASE [--dir MODEL] [--level L] [--k 3] [--rows 1,2,3] [--plant all|NAME,NAME] [--of early|choice|beside] [--steps N]   every step of 1 to 64 rows with launches that begin before the one before them has ended,
+//!                                                             bit for bit against launches that wait for it, without graphs and with; --plant: each such kernel's launches begun without their wait; --of: the same of a router's choice by the warp's
+//!                                                             reductions, or of launches on a second stream beside others (src/logits/early.rs)
 //!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every
 //!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
 //!   glyd-engine promptscheck [CASE[:LEVEL] ...]   the scores of prompts that share a launch of the gated delta rule's kernels and of the convolution before it, held to the bit to the same pass with a launch

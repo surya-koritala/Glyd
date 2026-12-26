@@ -35,6 +35,11 @@ impl Dyn {
         crate::early::watch(stream, plant, || f(self))
     }
 
+    /// The second stream for launches beside others, where this engine has one.
+    pub(crate) fn beside(&self) -> Option<&crate::aside::Aside> {
+        self.aside.as_ref()
+    }
+
     /// A number of all the bits of each of the first `n` rows of the last pass's logits.
     pub(crate) fn logits_told(&self, n: usize) -> Result<Vec<u64>> {
         rows_told(&self.big.logits, self.big.d.vocab, n)
