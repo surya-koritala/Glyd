@@ -10,7 +10,8 @@ export type Said =
   | { readonly state: "unloaded" }
   | { readonly state: "loading" }
   | {
-      readonly state: "ready" | "failed"
+      /** where its engine has stopped, the background service loads it again for the next message ("stopped"), and a server of one model ends ("failed") */
+      readonly state: "ready" | "stopped" | "failed"
       readonly level?: string
       /** the tokens of its context */
       readonly window?: number
@@ -49,19 +50,25 @@ export function here(at: Where) {
 const asked = (at: Where) => ({ headers: at.key ? { authorization: `Bearer ${at.key}` } : ({} as Record<string, string>) })
 const about = (at: Where) => `${at.base}/v1/glyd/info?model=${encodeURIComponent(at.model)}`
 
-/** The server's models by name, each with where it is: "loaded", "loading", "sleeping" or "unloaded". A server of one model has it loaded. */
-export async function models(at: Where, get: Ask = fetch): Promise<Map<string, string> | undefined> {
+/** The server's models, each with where it is; a server of one model does not say that. */
+async function listed(at: Where, get: Ask): Promise<{ id: string; status?: string }[] | undefined> {
   const answer = await get(`${at.base}/v1/models`, { ...asked(at), signal: AbortSignal.timeout(5_000) })
   const list = answer.ok ? ((await answer.json()) as any)?.data : undefined
-  if (!Array.isArray(list)) return
-  return new Map(list.flatMap((item) => (typeof item?.id === "string" ? [[item.id, item.status ?? "loaded"] as const] : [])))
+  return Array.isArray(list) ? list.filter((item) => typeof item?.id === "string") : undefined
+}
+
+/** The server's models by name, each with where it is: "loaded", "loading", "sleeping" or "unloaded". A server of one model has it loaded. */
+export async function models(at: Where, get: Ask = fetch): Promise<Map<string, string> | undefined> {
+  const list = await listed(at, get)
+  return list && new Map(list.map((item) => [item.id, item.status ?? "loaded"]))
 }
 
 /** Asks the server. A model that is not in memory is not asked about: the background service would load it for the question. */
 export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
   try {
-    const status = (await models(at, get))?.get(at.model)
-    if (status === undefined) return { state: "silent" }
+    const item = (await listed(at, get))?.find((one) => one.id === at.model)
+    if (!item) return { state: "silent" }
+    const status = item.status ?? "loaded"
     if (status === "loading") return { state: "loading" }
     if (status !== "loaded") return { state: "unloaded" }
     const answer = await get(about(at), { ...asked(at), signal: AbortSignal.timeout(5_000) })
@@ -73,7 +80,7 @@ export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
     for (const one of memory.devices ?? []) if (typeof one.gpu === "number" && one.engine_bytes !== 0) held.add(one.gpu)
     const cards = typeof memory.gpu === "number" ? Math.max(1, held.size) : 0
     return {
-      state: info.state === "failed" ? "failed" : "ready",
+      state: info.state !== "failed" ? "ready" : item.status ? "stopped" : "failed",
       level: typeof info.level?.effective === "string" ? info.level.effective : undefined,
       window: number(info.limits?.context_tokens) || undefined,
       held: number(memory.engine_bytes) || undefined,
@@ -113,7 +120,7 @@ const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
 
 /** "9.4 of 16.0 GiB on the graphics card, 15.2 GiB in the computer's memory"; nothing where the server does not say. */
 export function memory(said: Said): string | undefined {
-  if ((said.state !== "ready" && said.state !== "failed") || said.held === undefined) return
+  if (!("held" in said) || said.held === undefined) return
   if (said.cards === 0) return `${gib(said.held)} GiB of memory`
   const rest = said.ram ? `, ${gib(said.ram)} GiB in the computer's memory` : ""
   if (said.cards > 1) return `${gib(said.held)} GiB on ${said.cards} graphics cards${rest}`

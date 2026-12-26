@@ -77,6 +77,7 @@ test("two cards, no card, and a server that does not say", async () => {
 
 test("an engine that stopped, another program on the port, a model that is gone, and no server at all", async () => {
   expect((await ask(at, server(one, info({}, { state: "failed" })).get)).state).toBe("failed")
+  expect((await ask(at, server([{ ...one[0], status: "loaded" }], info({}, { state: "failed" })).get)).state).toBe("stopped")
   expect(await ask(at, server(one, { other: 1 }).get)).toEqual({ state: "silent" })
   expect(await ask(at, server([], info({})).get)).toEqual({ state: "silent" })
   expect(await ask(at, async () => { throw new Error("refused") })).toEqual({ state: "silent" })
