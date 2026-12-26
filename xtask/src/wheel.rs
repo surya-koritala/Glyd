@@ -4,15 +4,16 @@
 //!
 //! The wheel (the binary distribution format, PEP 427) holds the program as a script of its `.data` directory, `glyd-VERSION.data/scripts/glyd`, which pip and uv
 //! install into the environment's bin folder as it is, executable; and `glyd-VERSION.dist-info/` with METADATA (core metadata 2.4), WHEEL (not purelib, the tag
-//! `py3-none-PLATFORM`), licenses/LICENSE and RECORD (each file's sha256 as urlsafe base64 without padding, and its size; RECORD's own line empty). `--version` is
-//! taken in either spelling (0.36.0-rc.1 or 0.36.0rc1) and written in Python's; `--license FILE` is the license it holds (default: the repository's LICENSE).
+//! `py3-none-PLATFORM`), licenses/LICENSE, licenses/NOTICE and RECORD (each file's sha256 as urlsafe base64 without padding, and its size; RECORD's own line
+//! empty). `--version` is taken in either spelling (0.36.0-rc.1 or 0.36.0rc1) and written in Python's; `--license FILE` and `--notice FILE` are the license it
+//! holds and the credits of others' work (default: the repository's LICENSE and NOTICE).
 //! The zip's entries are stored (the standard library has no deflate), in a fixed order with a fixed time, so one program and version make the same bytes. The
 //! engine is not in it (PyPI takes at most 100 MB a file): `glyd run` of this program says how to get it.
 
 use crate::{bump_version, fail, sha256, usage, Res};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: cargo xtask wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]";
+const USAGE: &str = "usage: cargo xtask wheel --bin PATH --version V --platform TAG --out DIR [--license FILE] [--notice FILE]";
 
 /// The PyPI page's text (the wheel's description).
 const DESCRIPTION: &str = "# glyd
@@ -38,7 +39,7 @@ pub(crate) struct Entry {
 }
 
 pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
-    let (mut bin, mut version, mut platform, mut dir, mut license) = (None, None, None, None, None);
+    let (mut bin, mut version, mut platform, mut dir, mut license, mut notice) = (None, None, None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (name, inline) = match a.split_once('=') {
@@ -52,6 +53,7 @@ pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
             "--platform" => platform = Some(value()?),
             "--out" => dir = Some(PathBuf::from(value()?)),
             "--license" => license = Some(PathBuf::from(value()?)),
+            "--notice" => notice = Some(PathBuf::from(value()?)),
             "-h" | "--help" => {
                 *out += &format!("{USAGE}\n(xtask/src/wheel.rs says what it makes)\n");
                 return Ok(());
@@ -63,13 +65,14 @@ pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
         return Err(usage(format!("{USAGE}\nwheel: --bin, --version, --platform and --out are all needed")));
     };
     let license = license.unwrap_or_else(|| repo.join("LICENSE"));
-    let path = write(&bin, &version, &platform, &license, &dir)?;
+    let notice = notice.unwrap_or_else(|| repo.join("NOTICE"));
+    let path = write(&bin, &version, &platform, &license, &notice, &dir)?;
     *out += &format!("{}\n", path.display());
     Ok(())
 }
 
 /// The wheel of the program at `bin`, written into `dir` (made where it is not there); its path.
-pub fn write(bin: &Path, version: &str, platform: &str, license: &Path, dir: &Path) -> Res<PathBuf> {
+pub fn write(bin: &Path, version: &str, platform: &str, license: &Path, notice: &Path, dir: &Path) -> Res<PathBuf> {
     let version = bump_version::spell(&bump_version::parse(version).map_err(|e| usage(format!("wheel: --version: {}", e.msg)))?, true);
     if platform.is_empty() || !platform.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
         return Err(usage(format!("wheel: --platform {platform:?} is not a platform tag (manylinux_2_28_x86_64, macosx_11_0_arm64, win_amd64)")));
@@ -80,16 +83,16 @@ pub fn write(bin: &Path, version: &str, platform: &str, license: &Path, dir: &Pa
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && !n.contains(','))
         .ok_or_else(|| fail(format!("wheel: {}: no file name", bin.display())))?;
-    let license_text = std::fs::read(license).map_err(|e| fail(format!("wheel: {}: {e}", license.display())))?;
-    let bytes = wheel(&program, script, &version, platform, &license_text)?;
+    let text = |p: &Path| std::fs::read(p).map_err(|e| fail(format!("wheel: {}: {e}", p.display())));
+    let bytes = wheel(&program, script, &version, platform, &text(license)?, &text(notice)?)?;
     std::fs::create_dir_all(dir).map_err(|e| fail(format!("wheel: {}: {e}", dir.display())))?;
     let path = dir.join(format!("glyd-{version}-py3-none-{platform}.whl"));
     std::fs::write(&path, bytes).map_err(|e| fail(format!("wheel: {}: {e}", path.display())))?;
     Ok(path)
 }
 
-/// The wheel's bytes: `program` as the script named `script`, the metadata of `version` (Python's spelling) for `platform`, and the license.
-pub(crate) fn wheel(program: &[u8], script: &str, version: &str, platform: &str, license: &[u8]) -> Res<Vec<u8>> {
+/// The wheel's bytes: `program` as the script named `script`, the metadata of `version` (Python's spelling) for `platform`, the license and the credits.
+pub(crate) fn wheel(program: &[u8], script: &str, version: &str, platform: &str, license: &[u8], notice: &[u8]) -> Res<Vec<u8>> {
     let info = format!("glyd-{version}.dist-info");
     let mut entries = vec![
         Entry { name: format!("glyd-{version}.data/scripts/{script}"), data: program.to_vec(), exec: true },
@@ -100,6 +103,7 @@ pub(crate) fn wheel(program: &[u8], script: &str, version: &str, platform: &str,
             exec: false,
         },
         Entry { name: format!("{info}/licenses/LICENSE"), data: license.to_vec(), exec: false },
+        Entry { name: format!("{info}/licenses/NOTICE"), data: notice.to_vec(), exec: false },
     ];
     let mut record: String = entries.iter().map(|e| format!("{},sha256={},{}\n", e.name, base64url(&sha256::digest(&e.data)), e.data.len())).collect();
     record += &format!("{info}/RECORD,,\n");
@@ -134,7 +138,7 @@ fn metadata(version: &str) -> String {
     ] {
         m += &format!("Classifier: {c}\n");
     }
-    m += "License-Expression: Apache-2.0\nLicense-File: LICENSE\nDescription-Content-Type: text/markdown\n\n";
+    m += "License-Expression: Apache-2.0\nLicense-File: LICENSE\nLicense-File: NOTICE\nDescription-Content-Type: text/markdown\n\n";
     m + DESCRIPTION
 }
 
@@ -283,16 +287,19 @@ mod tests {
         let program: Vec<u8> = b"\x7fELF a program, with a, comma\n".iter().cycle().take(100_000).copied().collect();
         std::fs::write(d.join("glyd"), &program).unwrap();
         std::fs::write(d.join("LICENSE"), "Apache License\n").unwrap();
+        std::fs::write(d.join("NOTICE"), "the credits\n").unwrap();
         let mut out = String::new();
-        let args: Vec<String> = ["--bin", "BIN", "--version", "0.36.0-rc.1", "--platform", "manylinux_2_28_x86_64", "--out", "OUT", "--license", "LIC"]
-            .iter()
-            .map(|a| match *a {
-                "BIN" => d.join("glyd").display().to_string(),
-                "OUT" => d.join("wheels").display().to_string(),
-                "LIC" => d.join("LICENSE").display().to_string(),
-                a => a.to_string(),
-            })
-            .collect();
+        let args: Vec<String> =
+            ["--bin", "BIN", "--version", "0.36.0-rc.1", "--platform", "manylinux_2_28_x86_64", "--out", "OUT", "--license", "LIC", "--notice", "NOT"]
+                .iter()
+                .map(|a| match *a {
+                    "BIN" => d.join("glyd").display().to_string(),
+                    "OUT" => d.join("wheels").display().to_string(),
+                    "LIC" => d.join("LICENSE").display().to_string(),
+                    "NOT" => d.join("NOTICE").display().to_string(),
+                    a => a.to_string(),
+                })
+                .collect();
         main(Path::new("/nonexistent"), &args, &mut out).unwrap();
         let path = d.join("wheels").join("glyd-0.36.0rc1-py3-none-manylinux_2_28_x86_64.whl");
         assert_eq!(out.trim(), path.display().to_string());
@@ -307,6 +314,7 @@ mod tests {
                 format!("{info}/METADATA"),
                 format!("{info}/WHEEL"),
                 format!("{info}/licenses/LICENSE"),
+                format!("{info}/licenses/NOTICE"),
                 format!("{info}/RECORD")
             ]
         );
@@ -315,22 +323,28 @@ mod tests {
         assert!(files[1..].iter().all(|f| f.mode == 0o100644));
         let text = |i: usize| String::from_utf8(files[i].data.clone()).unwrap();
         let meta = text(1);
-        for line in ["Metadata-Version: 2.4\n", "Name: glyd\n", "Version: 0.36.0rc1\n", "License-Expression: Apache-2.0\n", "License-File: LICENSE\n"] {
+        for line in [
+            "Metadata-Version: 2.4\n",
+            "Name: glyd\n",
+            "Version: 0.36.0rc1\n",
+            "License-Expression: Apache-2.0\n",
+            "License-File: LICENSE\nLicense-File: NOTICE\n",
+        ] {
             assert!(meta.contains(line), "{line}: {meta}");
         }
         assert!(meta.contains("\n\n# glyd\n") && meta.contains("install.sh") && !meta.contains("Requires-Dist") && !meta.contains("Provides-Extra"), "{meta}");
         assert_eq!(text(2), "Wheel-Version: 1.0\nGenerator: glyd xtask\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_28_x86_64\n");
-        assert_eq!(text(3), "Apache License\n");
+        assert_eq!((text(3).as_str(), text(4).as_str()), ("Apache License\n", "the credits\n"));
         // RECORD: each file but itself with its digest and size, itself with neither
-        let record = text(4);
+        let record = text(5);
         let lines: Vec<&str> = record.lines().collect();
         assert_eq!(lines.len(), files.len());
-        for (f, line) in files[..4].iter().zip(&lines) {
+        for (f, line) in files[..5].iter().zip(&lines) {
             assert_eq!(*line, format!("{},sha256={},{}", f.name, base64url(&sha256::digest(&f.data)), f.data.len()));
         }
-        assert_eq!(lines[4], format!("{info}/RECORD,,"));
+        assert_eq!(lines[5], format!("{info}/RECORD,,"));
         // the same program and version: the same bytes
-        let again = wheel(&program, "glyd", "0.36.0rc1", "manylinux_2_28_x86_64", b"Apache License\n").unwrap();
+        let again = wheel(&program, "glyd", "0.36.0rc1", "manylinux_2_28_x86_64", b"Apache License\n", b"the credits\n").unwrap();
         assert_eq!(again, bytes);
         // a zip reader of the system's, where there is one, takes it too
         if std::process::Command::new("unzip").arg("-v").output().is_ok_and(|o| o.status.success()) {
@@ -345,17 +359,19 @@ mod tests {
         let d = tmp("refused");
         std::fs::write(d.join("glyd"), b"x").unwrap();
         std::fs::write(d.join("LICENSE"), b"x").unwrap();
-        let (bin, lic, out) = (d.join("glyd"), d.join("LICENSE"), d.join("w"));
+        std::fs::write(d.join("NOTICE"), b"x").unwrap();
+        let (bin, lic, not, out) = (d.join("glyd"), d.join("LICENSE"), d.join("NOTICE"), d.join("w"));
         for (version, platform) in [("0.36", "manylinux_2_28_x86_64"), ("0.36.0", "Manylinux_2_28"), ("0.36.0", ""), ("0.36.0", "linux-x86_64")] {
-            assert_eq!(write(&bin, version, platform, &lic, &out).unwrap_err().code, 2, "{version} {platform}");
+            assert_eq!(write(&bin, version, platform, &lic, &not, &out).unwrap_err().code, 2, "{version} {platform}");
         }
-        assert_eq!(write(&d.join("none"), "0.36.0", "macosx_11_0_arm64", &lic, &out).unwrap_err().code, 1);
-        assert_eq!(write(&bin, "0.36.0", "macosx_11_0_arm64", &d.join("none"), &out).unwrap_err().code, 1);
+        assert_eq!(write(&d.join("none"), "0.36.0", "macosx_11_0_arm64", &lic, &not, &out).unwrap_err().code, 1);
+        assert_eq!(write(&bin, "0.36.0", "macosx_11_0_arm64", &d.join("none"), &not, &out).unwrap_err().code, 1);
+        assert_eq!(write(&bin, "0.36.0", "macosx_11_0_arm64", &lic, &d.join("none"), &out).unwrap_err().code, 1);
         let mut s = String::new();
         assert_eq!(main(Path::new("/nonexistent"), &["--bin".to_string(), bin.display().to_string()], &mut s).unwrap_err().code, 2);
         assert_eq!(main(Path::new("/nonexistent"), &["--what".to_string()], &mut s).unwrap_err().code, 2);
         // and a release's version in Cargo's spelling is written in Python's
-        assert!(write(&bin, "v0.36.0-beta.2", "macosx_11_0_arm64", &lic, &out).unwrap().ends_with("glyd-0.36.0b2-py3-none-macosx_11_0_arm64.whl"));
+        assert!(write(&bin, "v0.36.0-beta.2", "macosx_11_0_arm64", &lic, &not, &out).unwrap().ends_with("glyd-0.36.0b2-py3-none-macosx_11_0_arm64.whl"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

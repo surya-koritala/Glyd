@@ -88,7 +88,7 @@ const TASKS: &str = "tasks:
   ci-doctor-check BUNDLE.json
   ci-restore-mtimes MANIFEST.json
   site-release RELEASE.json TAG
-  wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
+  wheel --bin PATH --version V --platform TAG --out DIR [--license FILE] [--notice FILE]
   wheel-check WHEEL --version V [--install PREFIX]
   pack-listing PACKED_DIR OUT_DIR
   pack-check GLYD_JSON MODEL REVISION LEVEL
