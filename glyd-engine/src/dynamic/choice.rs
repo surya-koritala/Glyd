@@ -11,7 +11,7 @@ use crate::ffi::Result;
 pub(super) enum Way {
     /// The tile of 1 to 16 rows on Hopper (`SkinnyKern::first`).
     First,
-    /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`); on Hopper, of any so many, where it is asked for (`dense_hopper::Steps`).
+    /// The tile of 17 to 64 rows that decode, on Ada (`SkinnyKern::tile`); on Hopper, of any so many: those that only make guesses, by a draft model's own matrices, and the model's where it is asked for (`dense_hopper::Steps`).
     Tile,
     /// Hopper's of 17 to 64 rows (`DenseHopper::run_step`), where it is asked for.
     Step,
@@ -127,8 +127,10 @@ mod tests {
         experts: bool,
         before: bool,
         steps: Steps,
+        /// By a draft model's own matrices (`PackBuf::guesses`).
+        drafts: bool,
     }
-    const STEP: Pass = Pass { step: true, experts: false, before: false, steps: Steps::Anew };
+    const STEP: Pass = Pass { step: true, experts: false, before: false, steps: Steps::Anew, drafts: false };
     const PROMPT: Pass = Pass { step: false, ..STEP };
     const EXPERTS: Pass = Pass { experts: true, ..STEP };
     const BEFORE: Pass = Pass { before: true, ..STEP };
@@ -160,7 +162,12 @@ mod tests {
             Ok(match ask {
                 // (Hopper's own are the block layouts': the lossless one has them where a development build asks for them, `dense_hopper::lossless_asked`)
                 Ask::First => m <= skinny::FIRST_ROWS && shaped && skinny::first_rows(rows, cols) && blocks,
-                Ask::Tile => past && (known && few(1) || matches!(steps, Steps::Shared | Steps::Anew) && shaped && blocks),
+                Ask::Tile => {
+                    // (`SkinnyKern::guesses_take`)
+                    let guesses =
+                        pass.drafts && matches!(steps, Steps::Library | Steps::Anew) && shaped && blocks && (EXACT_ROWS + 1..=skinny::TILE_ROWS).contains(&m);
+                    past && (known && few(1) || matches!(steps, Steps::Shared | Steps::Anew) && shaped && blocks) || guesses
+                }
                 Ask::Step => past && steps == Steps::Own && blocks && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
@@ -222,6 +229,35 @@ mod tests {
             for (pass, few) in [(STEP, Sixteens), (EXPERTS, Library), (PROMPT, Library), (Pass { steps: Steps::Library, ..STEP }, Library)] {
                 assert_eq!(row(*layout, (192, 8192), pass)[..4], [Library, Library, few, few], "{layout:?}, {pass:?}");
             }
+        }
+    }
+
+    /// A draft model's own matrices have the tile at 17 to 64 rows on a whole Hopper GPU, by their shape and layout, whatever the pass's rows are and where the model's are asked to be the library's too; at every other number
+    /// of rows, and on every other GPU, they have what the model's have.
+    #[test]
+    fn a_draft_models_own_matrices_have_the_tile_on_hopper() {
+        const SHAPES: [(usize, usize); 8] = [(4096, 2688), (512, 2688), (2688, 4096), (6144, 2688), (2688, 6144), (256, 2048), (192, 8192), (30720, 3840)];
+        for gpu in std::iter::once(H100).chain(OTHERS) {
+            for (layout, shape) in LAYOUTS.iter().flat_map(|l| SHAPES.map(|s| (*l, s))) {
+                for m in (1..=70).chain([128, 255, 256, 1024]) {
+                    for pass in [STEP, PROMPT, EXPERTS] {
+                        assert_eq!(
+                            of(gpu, layout, shape, m, Pass { drafts: true, ..pass }),
+                            of(gpu, layout, shape, m, pass),
+                            "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}"
+                        );
+                        let pass = Pass { steps: Steps::Library, ..pass };
+                        let (own, model) = (of(gpu, layout, shape, m, Pass { drafts: true, ..pass }), of(gpu, layout, shape, m, pass));
+                        let tile = gpu == H100 && layout.is_some() && shape != (192, 8192) && (17..=64).contains(&m);
+                        assert_eq!(own, if tile { Way::Tile } else { model }, "{gpu:?}, {layout:?}, {shape:?}, {m} rows, {pass:?}");
+                        assert!(gpu != H100 || model != Way::Tile, "{layout:?}, {shape:?}, {m} rows, {pass:?}");
+                    }
+                }
+            }
+        }
+        // (a development build that asks for one of the forms has it for every matrix)
+        for (steps, way) in [(Steps::Own, Way::Step), (Steps::Shared, Way::Tile), (Steps::Anew, Way::Tile), (Steps::First, Way::Sixteens)] {
+            assert_eq!(of(H100, Some(INT6_TAG), (4096, 2688), 32, Pass { drafts: true, steps, ..STEP }), way, "{steps:?}");
         }
     }
 

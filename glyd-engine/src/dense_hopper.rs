@@ -50,7 +50,8 @@ const STEP_SHARED: [u32; 4] = [138_496, 150_784, 163_072, 138_496];
 const LOSSLESS_STEP_SHARED: u32 = 215_296;
 
 /// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few: `Anew`, by which the replies of every model that was read stayed as near to its
-/// release's as by the library's product (H100, 2026-12-26); with `Own` those of one did not, though the sums of its matrices did. The others are a development build's, to read them.
+/// release's as by the library's product (H100, 2026-12-26); with `Own` those of one did not, though the sums of its matrices did. The others are a development build's, to read them. (The
+/// products that only make guesses, a draft model's, have that tile whatever the model's have: `SkinnyKern::guesses_take`.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Steps {
     Library,

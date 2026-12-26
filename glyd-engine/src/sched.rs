@@ -1066,9 +1066,9 @@ pub fn stats_json_of(rt: &Context) -> String {
         // (what a comparison of the experts' two ways through a server reads, to know that the one launch ran, or Hopper's products of many rows: a graph's calls count once, as it is captured)
         let (one, tile, many) = (crate::experts_core::taken(), crate::experts_tile::taken(), crate::experts_hopper::taken());
         let experts = format!("{experts},\"experts_in_one_launch\":{one},\"experts_by_tile\":{tile},\"experts_on_hopper\":{many}");
-        // (and what one of requests that draw reads: beside `drafts`, how many of the guesses were checked by what they were drawn from)
+        // (and what one of requests that draw reads: beside `drafts`, how many of the guesses were checked by what they were drawn from; and how many products of a draft model's own matrices the shared tile made)
         #[cfg(feature = "dev")]
-        let experts = format!("{experts},\"guesses_by_ratio\":{}", crate::dynamic::guesses_given());
+        let experts = format!("{experts},\"guesses_by_ratio\":{},\"drafts_by_tile\":{}", crate::dynamic::guesses_given(), crate::skinny::guesses_tiled());
         format!(
             "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"prefix_window_lost\":{lost},\"prefix_window_lost_tokens\":{lost_tokens},\"preemptions\":{},\"swapped\":{},\"swap_no_room\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{},\"wide_passes\":{},\"wide_prompts\":{},\"wide_tokens\":{}{experts}}}",
             v[0], v[2], v[29], v[37], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27], v[38], v[39], v[40]

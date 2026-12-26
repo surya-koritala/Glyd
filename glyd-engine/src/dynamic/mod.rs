@@ -3561,7 +3561,7 @@ impl Dyn {
         let beside = draft.as_ref().filter(|_| flash.is_some()).map(|x| x.dir);
         // (a draft model is packed lossy here: the big model checks every draft token, so its precision moves only how many are kept; a draft head of the model
         // at the model's layout, a chunk's rows (it reads each prompt row's streams), its rings after the model's, its LM head and embedding the model's)
-        let draft = match draft {
+        let mut draft = match draft {
             None => None,
             Some(x) if matches!(x.desc.first, Op::MtpIn { .. }) => {
                 let mut hd = x.desc;
@@ -3592,6 +3592,12 @@ impl Dyn {
                 head: None,
             }),
         };
+        // (what a draft model's or a release's own draft head's matrices give is guesses, or read by later ones, and nothing of the model reads it)
+        for m in draft.iter_mut().flat_map(|x| x.p.mats.iter_mut()) {
+            if let Mat::Packed(p) = m {
+                p.guesses = true;
+            }
+        }
         let mut e = Dyn::build(dev, big, draft, ropes, layout, st, o)?;
         if let Some(at) = beside {
             e.own_rows(at, &ck)?;
@@ -4456,6 +4462,14 @@ impl Dyn {
         self.as_a_step(m) && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && (self.skinny_takes(p, 1) || self.first_takes(p, 1))
     }
 
+    /// Whether a product of `m` rows by `p` is by that tile because it only makes guesses, on a GPU where the model's have the library's (`SkinnyKern::guesses_take`): 17 to 64 rows, a step's or a prompt's; by a
+    /// draft model's own matrix (`PackBuf::guesses`), or for one (`guess`) by the LM head it shares with the model. A greedy reply is the model's own tokens whatever is guessed, and so is one that draws by a seed; one
+    /// that names none is right by the chance each guess was drawn with, which is read from the sums the guess itself was drawn from (src/dynamic/drawn.rs). So no reading of replies stands between a guess and the
+    /// faster kernel, as one does for the model's own products (`dense_hopper::Steps`). Exact replies keep their products here too.
+    fn guess_tile_takes(&self, p: &PackBuf, m: usize, guess: bool) -> bool {
+        (p.guesses || guess) && !self.even_sums() && self.skinny.guesses_take(&p.pack, p.whole_rows(), m)
+    }
+
     /// Whether the products of `m` rows by `p`, over 16, are by the tile of 1 to 16 rows in launches of so many (`dense_hopper::Steps::First`).
     fn first_slices(&self, p: &PackBuf, m: usize) -> bool {
         // (not a small matrix's, of which four launches take longer than the library's one)
@@ -4531,25 +4545,26 @@ impl Dyn {
 
     /// `lin` of a head, y [m, rows] of floats: the same products with their sums as they are, not rounded to 16 bits, at which one or two in fifty rows' best token is not the exact
     /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most, and on Hopper past those of `dense_hopper::HEAD_ROWS` (`choice::head_launch`).
-    unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+    /// `guess`: its rows are a draft model's or a draft head's, whatever matrix it is by (`guess_tile_takes`).
+    unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<()> {
         if crate::calibrate::reading() {
             self.record_input(w, x, m)?;
         }
         #[cfg(feature = "dev")]
         if self.products.on() {
-            return self.head_held(w, x, m, y);
+            return self.head_held(w, x, m, y, guess);
         }
-        self.lin_wide_as(w, x, m, y)
+        self.lin_wide_as(w, x, m, y, guess)
     }
 
-    unsafe fn lin_wide_as(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+    unsafe fn lin_wide_as(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<()> {
         let (rows, cols) = w.whole_shape();
         let mut next = 0;
         while next < m {
             let (at, n) = (next, choice::head_launch(m - next, |n| self.head_many(w, n).is_some()));
             next += n;
             let (xa, ya) = (x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
-            let wide = || self.wide_rows(w, xa, n, ya);
+            let wide = || self.wide_rows(w, xa, n, ya, guess);
             #[cfg(feature = "dev")]
             let wide = || match self.products.named() {
                 true => self.launches_named(&format!("the head's products by {rows} x {cols}"), products::Of::Head { rows, cols }, n, wide),
@@ -4580,7 +4595,7 @@ impl Dyn {
     }
 
     /// A launch of `lin_wide`; false where the matrix's product only rounds.
-    unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<bool> {
+    unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<bool> {
         let (s, ws) = (self.dev.stream, (self.ws.ptr, self.ws.bytes, self.done.ptr));
         if let Some((k, p)) = self.head_many(w, m) {
             return k.run_wide(s, &p.pack, x, y, m, &self.ws, &self.done).map(|_| true);
@@ -4599,14 +4614,14 @@ impl Dyn {
             let sl = p.pack.rows as usize;
             let t = c.temp(s, LogitRows::bytes_of(sl, m))?;
             // (a float is two of the 16-bit values a gather moves)
-            return Ok(self.wide_packed(p, x, m, t)? && c.gather(s, t, m, 2 * sl, y, 2 * p.tp_rows).map(|_| true)?);
+            return Ok(self.wide_packed(p, x, m, t, guess)? && c.gather(s, t, m, 2 * sl, y, 2 * p.tp_rows).map(|_| true)?);
         }
-        self.wide_packed(p, x, m, y)
+        self.wide_packed(p, x, m, y, guess)
     }
 
     /// `wide_rows` of a packed matrix as it is (a slice of one: its rows alone), by the kernels `lin_whole` takes for a step's rows; where replies are exact by those `lin_exact`
     /// gives the rows that decode, a prompt's last row too: a head's row is one token's, whatever pass it ends.
-    unsafe fn wide_packed(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<bool> {
+    unsafe fn wide_packed(&self, p: &PackBuf, x: u64, m: usize, y: u64, guess: bool) -> Result<bool> {
         let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, LogitRows::bytes_of(p.pack.rows as usize, 1) as u64);
         if self.even_sums() {
             let ((ws, bytes), few) = (self.exact_ws()?, self.skinny_takes(p, 1));
@@ -4631,8 +4646,8 @@ impl Dyn {
         if first(m) {
             return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
         }
-        // (on Hopper a head's rows past 16 are the library's, whatever its layers' are: below)
-        if !self.hopper_steps() && self.tile_takes(p, m) {
+        // (on Hopper the rows past 16 of the model's own head are the library's, whatever its layers' are: below. Those that make guesses are the tile's, by a draft model's own head or by the model's)
+        if self.guess_tile_takes(p, m, guess) || !self.hopper_steps() && self.tile_takes(p, m) {
             return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
         }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
@@ -4754,7 +4769,7 @@ impl Dyn {
         let way = choice::way(m, dec, |ask| {
             Ok(match ask {
                 Ask::First => self.first_rows_take(p, m),
-                Ask::Tile => self.tile_takes(p, m),
+                Ask::Tile => self.tile_takes(p, m) || self.guess_tile_takes(p, m, false),
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
@@ -6103,7 +6118,7 @@ impl Dyn {
         let hl = self.head_rows_in(p, from, head)?;
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
-        self.lin_wide(lm, hl, head, logits)?;
+        self.lin_wide(lm, hl, head, logits, !std::ptr::eq(p, &self.big))?;
         let steps = self.head_steps(p);
         if !steps.none() {
             self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;

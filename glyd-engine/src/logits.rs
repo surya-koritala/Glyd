@@ -4330,12 +4330,13 @@ const BLOCK_FORMS: [(&str, BlockForm); 5] =
 /// The one of them whose files hold an embedding too: the model's but for the row of its mask token (`own_mask_row`), as released ones are.
 const OWN_ROW: &str = "+own";
 
-/// The model of a case `CASE+block` in `dir` with the block draft model beside it guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
-fn load_beside(dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
+/// The model in `dir` with the draft model in `beside`, or where None with its own draft head, guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
+fn load_beside(dir: &Path, beside: Option<&Path>, o: &DynOpts, k: usize) -> Result<Dyn> {
     let m = crate::runtime::config::ModelConfig::load(dir)?;
     let one = crate::dynamic::split::one_gpu(&crate::runtime::describe::describe_dir_of(dir, &m)?.0)?;
-    let (own, level) = (dir.join("drafter"), o.layout.unwrap_or(Layout::Tiered));
-    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft: Some((&own, k)), head: None, experts: None, saved: None, embed: false };
+    let level = o.layout.unwrap_or(Layout::Tiered);
+    let (draft, head) = (beside.map(|d| (d, k)), beside.is_none().then_some(k));
+    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft, head, experts: None, saved: None, embed: false };
     (one.load)(dir, &m, &load)
 }
 
@@ -11622,7 +11623,7 @@ pub(crate) fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -
             let m = crate::runtime::config::ModelConfig::load(dir)?;
             crate::dynamic::dense::load_drafting(dir, &m, o, &dir.join("drafter"), k)
         }
-        other if block_beside(other).is_some() => load_beside(dir, o, k),
+        other if block_beside(other).is_some() => load_beside(dir, Some(&dir.join("drafter")), o, k),
         other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }

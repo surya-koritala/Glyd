@@ -10,6 +10,9 @@
 //! `--values` tells what single values are beside their sums too (`values`), and makes each product twice more, with its rows in other places and beside other rows. `--before N`: the tokens a sequence has read before the
 //! rows held (24). `--layers all`: every layer.
 //!
+//! `--draft DIR|own [--k N] [--users 2,4]` in the place of `--layers`, `--rows` and `--prompt`: the products of the draft model in DIR beside the model, or of the release's own draft head (with no `--dir`, the case's
+//! random one), in the passes that follow steps of so many sequences (`drafts`).
+//!
 //! The LM head's product is held in every such run too, whatever the layers (`--layers none`: it alone). Its kernels write their sums as floats, which are what the best token is read from, and so its error is held to a small
 //! part of a rounding to 16 bits (`HEAD`), and what it adds in one direction to the bound of every other product.
 //!
@@ -17,6 +20,8 @@
 //! A shared expert's two are held as the model's own matrices' are. The weights are the pack's as it stands for them, code times scale rounded once to bf16, which is what every product's kernel multiplies by. Against code times scale not rounded every kernel looks too large, by a
 //! thousandth, where the pack takes the lowest scale whose products round to the release's weights (`glyd_gpu::pack`'s exact four-bit runs).
 
+/// `--draft`: a draft model's passes.
+mod drafts;
 /// `--values`: single values beside their sums.
 mod values;
 
@@ -480,6 +485,9 @@ fn pass(a: &crate::args::Args, out: &Path) -> Result<()> {
     use crate::sched::Row;
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
+    if let Some(named) = a.flag("draft") {
+        return drafts::pass(a, case, level, named, out);
+    }
     let prompts = numbers(a, "prompt")?.unwrap_or_default();
     let counts = numbers(a, "rows")?.unwrap_or_else(|| if prompts.is_empty() { vec![1, 4, 16, 48] } else { Vec::new() });
     if counts.iter().chain(&prompts).any(|&m| m == 0) {
