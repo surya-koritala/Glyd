@@ -49,7 +49,8 @@ include/humming/kernel/humming_ws.cuh and src/humming/tune/sm90.py; Copyright Hu
 
 The experts' products of a round of replies on Hopper GPUs, glyd-engine/kernels/experts_tile.cu, take their tile from humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
 src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0), changed to our packs' own layouts, to experts with a gate and without one, and to one launch for an expert's
-products, the activation between them and the sum over a token's experts. The head of the file says what was taken and what is ours.
+products, the activation between them and the sum over a token's experts. The head of the file says what was taken and what is ours. The tile of 1 to 16 rows by twelve warps in glyd-engine/kernels/tile.cu
+takes from the same file of version 0.1.20 that a processor runs more warps than one such tile has.
 
 The attention of a step's rows in glyd-engine/kernels/step_attn.cu is written after vLLM's kernel_unified_attention and reduce_segments (vllm/v1/attention/ops/triton_unified_attention.py; Apache License 2.0;
 Copyright contributors to the vLLM project; by Burkhard Ringlein, Jan van Lunteren, Chih-Chieh Yang and Thomas Parnell), changed to parts of the keys whose places follow from a row's position, so that a row's

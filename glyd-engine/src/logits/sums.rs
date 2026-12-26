@@ -154,9 +154,11 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
         return Some(cols / 8); // (kernels/skinny.cu: eight warps, whatever the form)
     }
     // (kernels/tile.cu: two warps along a stage's columns; the tile of the first 16 rows begins its sums anew, as those below do)
-    if kernel.starts_with("rowtile1w") {
+    // (`firstrows`: the same tile by 384 outputs)
+    let first = if kernel.starts_with("firstrows") { Some(384) } else { kernel.starts_with("rowtile1w").then_some(256) };
+    if let Some(outputs) = first {
         // (16 rows a launch at most: a head's rows past them may be several)
-        let stages = (rows.div_ceil(256) * (cols / 64)).div_ceil(blocks).min(cols / 64);
+        let stages = (rows.div_ceil(outputs) * (cols / 64)).div_ceil(blocks).min(cols / 64);
         return Some((32 * stages).min(ANEW));
     }
     if let Some(tiles) = kernel.strip_prefix("rowtile").and_then(number) {
@@ -733,6 +735,7 @@ mod tests {
         assert_eq!((in_a_row("skinnyx4h", 480, up), in_a_row("skinnyt6o4", 60, down)), (Some(480), Some(1920)));
         assert_eq!((in_a_row("rowtile1wl4h", 114, up), in_a_row("rowtile3l4", 114, down)), (Some(1920), Some(32 * 64)));
         assert_eq!(in_a_row("rowtile1wl4h", 114, (30_720, 3840, 48)), Some(1920));
+        assert_eq!((in_a_row("firstrows2l4h", 114, up), in_a_row("firstrows1l4", 132, (3840, 15_360, 16))), (Some(32 * 43), Some(32 * 19)));
         let full = (3840, 15_360, 64);
         assert_eq!(
             (in_a_row("rowtile4l4h", 132, full), in_a_row("rowtile4al4h", 132, full), in_a_row("fold_gemm_int4h_4", 132, full)),

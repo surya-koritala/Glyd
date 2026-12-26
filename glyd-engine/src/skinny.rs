@@ -35,6 +35,10 @@ const TILE_GROUPS: usize = 8192;
 pub const FIRST_ROWS: usize = 16;
 const FIRST_BLOCKS: usize = 4;
 
+/// The row blocks of a group of that tile with twelve warps in place of eight (kernels/tile.cu, `FIRST_WIDE`), and the stages of 64 columns that a processor has of a matrix at least where it is the tile (`wide_shape`).
+const WIDE_BLOCKS: usize = 6;
+const WIDE_STAGES: usize = 8;
+
 /// The rows of a matrix from which every processor takes a share of its products by the shared tiles. A smaller one, down to `SMALL_FROM` rows, is shared out over fewer blocks (`grid`).
 pub(crate) const LARGE: usize = 1536;
 const SMALL_FROM: usize = 256;
@@ -88,6 +92,16 @@ impl Tiles {
     }
 }
 
+/// The tile of 1 to 16 rows by twelve warps (kernels/tile.cu, `FIRST_WIDE`).
+struct Wide {
+    /// [Int4, Int5, Int6, Int4H].
+    kernels: [By<crate::kt::firstrows2l4>; 4],
+    /// The stages of a turn: two, or one where a development build asks for it (GLYD_ENGINE_FIRST_WIDE=1). The bits are the same.
+    turn: usize,
+    /// GLYD_ENGINE_FIRST_WIDE=all (a development build's, for checks on small models): every matrix that the tile of 1 to 16 rows takes, whatever its shape.
+    all: bool,
+}
+
 pub struct SkinnyKern {
     // [Loads, Asks][Int4, Int5, Int6]
     x: [[By<crate::kt::skinnyx4>; 3]; 2],
@@ -102,6 +116,8 @@ pub struct SkinnyKern {
     anew: bool,
     /// [Int4, Int5, Int6, Int4H]: the tile of 1 to 16 rows, on the GPU class it was measured on (`first_measured`; kernels/tile.cu, `FIRST_ROWS`).
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
+    /// The same by twelve warps, for the large matrices there (`Wide`).
+    wide: Option<Wide>,
     /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
     /// Whether the products of 1 to 16 rows by the smaller matrices (`first_rows`) are the tile's too: only where a development build asks for it (GLYD_ENGINE_SMALL_TILE=1), to time the one beside the other.
@@ -146,9 +162,9 @@ fn tile_shared(layout: u32, m: usize, anew: bool) -> u32 {
     (4 * (tile_tiles(m) * 16 * 128 + TILE_BLOCKS * (4 * step_bytes(layout) + 256)) + 16 * 256 * TILE_BLOCKS * places) as u32
 }
 
-/// Its bytes for the tile of the first 16 rows: twice the outputs.
-fn first_shared(layout: u32) -> u32 {
-    (4 * (FIRST_ROWS * 128 + FIRST_BLOCKS * (4 * step_bytes(layout) + 256)) + 16 * 256 * FIRST_BLOCKS) as u32
+/// Its bytes for the tile of the first 16 rows by `blocks` row blocks, four turns of `turn` stages.
+fn first_shared(layout: u32, blocks: usize, turn: usize) -> u32 {
+    (4 * turn * (FIRST_ROWS * 128 + blocks * (4 * step_bytes(layout) + 256)) + 16 * 256 * blocks) as u32
 }
 
 /// The same of the lossless layout's kernels: for `tiles` tiles of 16 rows by `blocks` row blocks, with the exceptions of a stage, 512 bytes a warp, in the scales' place, and a warp's kilobyte by which its lanes hand them out.
@@ -267,6 +283,12 @@ pub(crate) fn first_rows(rows: usize, cols: usize) -> bool {
     rows >= FIRST_LARGE && rows * cols >= FIRST_WEIGHTS
 }
 
+/// Whether a matrix of `rows` rows and `cols` columns, one that the tile of 1 to 16 rows takes, has it by twelve warps on a GPU of `sms` processors: where each has `WIDE_STAGES` of its stages at least. A launch of a few stages lasts by
+/// what every launch costs, and a block's part of a tile half as large again takes longer to hand over. (The limit is reckoned from the times of the tile of eight warps on an H100, not measured yet.) A matter of the matrix and the GPU alone, never of the rows multiplied: a row's bits are its own in every pass of up to 16.
+fn wide_shape(rows: usize, cols: usize, sms: i32) -> bool {
+    rows.div_ceil(64 * WIDE_BLOCKS) * (cols / 64) >= WIDE_STAGES * sms.max(1) as usize
+}
+
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
 pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
     if known {
@@ -327,6 +349,8 @@ impl SkinnyKern {
         let (tiles, engine) = (crate::tune!("GLYD_ENGINE_TILES"), crate::tune!("GLYD_SKINNY"));
         let kept = crate::tune!("GLYD_ENGINE_FIRST_ROWS").as_deref() == Some("0");
         let first = first_measured(dev.cc, dev.sms) && !kept && tiles.as_deref() != Some("0") && engine.is_none();
+        // (GLYD_ENGINE_FIRST_WIDE=0, a development build's: that tile by eight warps for every matrix, as before the one by twelve)
+        let wide = crate::tune!("GLYD_ENGINE_FIRST_WIDE");
         // (a whole Hopper GPU's steps of 17 rows and more by the shared tile, its sums begun anew: `dense_hopper::Steps`)
         let steps = crate::dense_hopper::Steps::asked();
         let anew = first && begun_anew(dev.cc, dev.sms, steps);
@@ -363,6 +387,12 @@ impl SkinnyKern {
             #[cfg(feature = "dev")]
             tiles_all: Default::default(),
             first: if first { Some(tiles!(dev, rowtile1wl4, rowtile1wl5, rowtile1wl6, rowtile1wl4h)) } else { None },
+            wide: match wide.as_deref() {
+                _ if !first => None,
+                Some("0") => None,
+                Some("1") => Some(Wide { kernels: tiles!(dev, firstrows1l4, firstrows1l5, firstrows1l6, firstrows1l4h), turn: 1, all: false }),
+                asked => Some(Wide { kernels: tiles!(dev, firstrows2l4, firstrows2l5, firstrows2l6, firstrows2l4h), turn: 2, all: asked == Some("all") }),
+            },
             first_lossless: if first && few_lossless() {
                 Some((dev.by_args::<crate::kt::rowtile1wl12>()?, tiles!(dev, rowtile2l12, rowtile3l12, rowtile4l12)))
             } else {
@@ -394,7 +424,12 @@ impl SkinnyKern {
             }
         }
         for (k, layout) in kern.first.iter().flatten().zip([INT4, INT5, INT6, INT4H]) {
-            k.allow_smem(first_shared(layout))?;
+            k.allow_smem(first_shared(layout, FIRST_BLOCKS, 1))?;
+        }
+        if let Some(w) = &kern.wide {
+            for (k, layout) in w.kernels.iter().zip([INT4, INT5, INT6, INT4H]) {
+                k.allow_smem(first_shared(layout, WIDE_BLOCKS, w.turn))?;
+            }
         }
         if let Some((one, more)) = &kern.first_lossless {
             one.allow_smem(lossless_shared(1, FIRST_BLOCKS))?;
@@ -470,9 +505,9 @@ impl SkinnyKern {
             return err(format!("a tile of {m} rows by {} x {}: a matrix it takes, 1 to {FIRST_ROWS} rows aligned to 16 bytes", w.rows, w.cols));
         }
         let (rows, cols) = (w.rows as usize, w.cols as usize);
-        let grid = self.grid(64 * FIRST_BLOCKS, rows, cols);
+        let grid = |blocks: usize| self.grid(64 * blocks, rows, cols);
         if let (Words::Twelve { exc, exc_base, sym }, Some((k, _))) = (w.words, &self.first_lossless) {
-            return launch!(k, [grid, 1, 1], [256, 1, 1], smem lossless_shared(1, FIRST_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
+            return launch!(k, [grid(FIRST_BLOCKS), 1, 1], [256, 1, 1], smem lossless_shared(1, FIRST_BLOCKS), s; w.data, exc, exc_base, x, y, w.rows as i32, w.cols as i32, m as i32, sym[0], wide as i32, self.parts.ptr, self.done.ptr);
         }
         let (Words::Tiered { blocks, tiers, .. }, Some(kernels)) = (w.words, &self.first) else {
             return err("the tile of 1 to 16 rows has no kernel here, or not this layout's words");
@@ -480,7 +515,12 @@ impl SkinnyKern {
         let layout = tiers[0] >> 24;
         let b = [INT4, INT5, INT6, INT4H].iter().position(|&l| l == layout).expect("a layout these take");
         let base = if layout == INT4H { tiers[1] } else { 0 };
-        launch!(kernels[b], [grid, 1, 1], [256, 1, 1], smem first_shared(layout), s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
+        let (k, blocks_of_tile, turn) = match &self.wide {
+            Some(k) if k.all || wide_shape(rows, cols, self.sms) => (&k.kernels[b], WIDE_BLOCKS, k.turn),
+            _ => (&kernels[b], FIRST_BLOCKS, 1),
+        };
+        let shared = first_shared(layout, blocks_of_tile, turn);
+        launch!(k, [grid(blocks_of_tile), 1, 1], [64 * blocks_of_tile as u32, 1, 1], smem shared, s; w.data, blocks, x, y, w.rows as i32, w.cols as i32, m as i32, base, wide as i32, self.parts.ptr, self.done.ptr)
     }
 
     /// Whether products of 17 to `TILE_ROWS` rows are the tile's here, where it takes the matrix.
@@ -745,7 +785,50 @@ mod tests {
         let faster = [(2688, 4096), (4608, 2688), (2048, 6144), (32768, 512), (2048, 10240), (30720, 3840), (248_320, 2560)];
         assert!(slower.iter().all(|&(r, c)| first_shape(r, c) && !first_rows(r, c)) && faster.iter().all(|&(r, c)| first_shape(r, c) && first_rows(r, c)));
         assert!([(3712, 2688), (2560, 4096), (1536, 15360)].iter().all(|&(r, c)| !first_rows(r, c)));
-        assert_eq!([INT4, INT5, INT6, INT4H].map(first_shared), [61440, 69632, 77824, 61440]);
+        let shared = |blocks, turn| [INT4, INT5, INT6, INT4H].map(|l| first_shared(l, blocks, turn));
+        assert_eq!(shared(FIRST_BLOCKS, 1), [61440, 69632, 77824, 61440]);
+        assert_eq!([1, 2].map(|turn| shared(WIDE_BLOCKS, turn)), [[88_064, 100_352, 112_640, 88_064], [151_552, 176_128, 200_704, 151_552]]);
+        // (a block sets aside two parts of a tile at most, 16 rows of floats each)
+        assert!([FIRST_BLOCKS, WIDE_BLOCKS].iter().all(|b| 2 * FIRST_ROWS * 64 * b * 4 <= tile_sums(1)));
+    }
+
+    /// The tile of the first rows by twelve warps is the large matrices': by the matrix's shape and the GPU's processors, which are all that its choice is given, so that 1 to 16 rows have one set of bits.
+    #[test]
+    fn the_large_matrices_of_the_first_rows_have_the_tile_of_twelve_warps() {
+        let shapes =
+            [(30720, 3840), (3840, 15360), (8192, 3840), (39936, 6656), (6656, 4096), (262_144, 1024), (3840, 4096), (2048, 6656), (512, 4096), (256, 512)];
+        for sms in [114, 132] {
+            let wide = shapes.map(|(r, c)| wide_shape(r, c, sms));
+            assert_eq!(wide, [true, true, true, true, true, true, false, false, false, false], "{sms} processors");
+            assert!(shapes
+                .iter()
+                .zip(wide)
+                .all(|(&(r, c), wide)| !wide || first_shape(r, c) && first_rows(r, c) && blocks_of(64 * WIDE_BLOCKS, r, c, sms) == sms as u32));
+        }
+        // (no more groups than their counts have places for, where the tile of eight warps has them)
+        assert!((1..=64 * FIRST_BLOCKS * TILE_GROUPS).step_by(4093).all(|rows| rows.div_ceil(64 * WIDE_BLOCKS) <= TILE_GROUPS));
+    }
+
+    /// An exact four-bit scale in the two bf16s that kernels/tile.cu multiplies a code by (`weights` of `Int4H2`, whose steps these are): together they are the scale, to the bit, for every word of a scale and both halves of a word.
+    #[test]
+    fn an_exact_scale_is_the_sum_of_its_two_parts() {
+        let bf = |w: u32, half: u32| f32::from_bits((w >> (16 * half)) << 16);
+        // (from an exponent of 12, under which the second part is less than any bf16 of full precision: 2^-115, which no release's scale is near)
+        for base in [12, 100, 117, 239u32] {
+            for h in 0..=u16::MAX {
+                // (another word beside it, so that nothing may cross from one half to the other)
+                let beside = h.rotate_left(5) ^ 0x8421;
+                let sc = h as u32 | (beside as u32) << 16;
+                let hi = (((sc >> 4) & 0x07FF_07FF) + base * 0x0080_0080) | (sc & 0x8000_8000);
+                let low = hi - 0x0200_0200;
+                let (with, without) = ((low & 0xFFF0_FFF0) | (sc & 0x000F_000F), low & 0xFFF0_FFF0);
+                for (half, h) in [(0, h), (1, beside)] {
+                    let rest = bf(with, half) - bf(without, half);
+                    assert_eq!(bf(hi, half) + rest, glyd_gpu::pack::int4h_scale(h, base), "{h:#06x} over {base}");
+                    assert_eq!(rest.to_bits() & 0xFFFF, 0, "{h:#06x} over {base}: no bf16");
+                }
+            }
+        }
     }
 }
 
