@@ -408,8 +408,8 @@ impl Choice {
         let offer = self.offer(to)?;
         match self.out {
             None => Some(to),
-            Some(out) if out.to != to => Some(out.to).filter(|_| out.answered && !out.lost),
-            Some(out) => Some(to).filter(|_| out.number != offer.next.number),
+            Some(out) if out.to != to => (out.answered && !out.lost).then_some(out.to),
+            Some(out) => (out.number != offer.next.number).then_some(to),
         }
     }
 }
@@ -759,8 +759,7 @@ mod tests {
             let mut went_on = None;
             'time: for t in 0..lost + LOOKED {
                 let now = from + Duration::from_millis(t * 100);
-                for k in 1..HOLDERS {
-                    let m = &mut machines[k];
+                for (k, m) in machines.iter_mut().enumerate().skip(1) {
                     if t < m.next || (t >= lost && k == also) {
                         continue;
                     }
