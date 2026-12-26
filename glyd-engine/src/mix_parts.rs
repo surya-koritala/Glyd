@@ -2,14 +2,18 @@
 //! the columns a block, and the up product with the mix in another. Where the products of whole rows of blocks (src/skinny.rs, the library's) leave most processors without work on matrices this short, these give each a piece.
 //!
 //! A row's bits are its own at any number of rows (the parts are cut by the matrix's shape, a row is a column of its own of the tensor cores' tile), and not those of the launches they replace, which add the columns up in
-//! another order: `--exact-replies` keeps those. `most_rows` says on which GPU classes and up to how many rows a mix runs so.
+//! another order: `--exact-replies` keeps those. `most_rows` says on which GPU classes and up to how many rows a mix runs so; the passes of more rows are mix_parts/many.rs's.
 //!
-//! `glyd-engine mixcheck [--bits 4,5,6,13] [--m 1,4,8,16,32,48,64] [--mb N (512)] [--no-speed] [--plant part]` (a development build's; no model needed): on random matrices of several shapes every sum against the exact one beside the
-//! launches they replace, a row's bits beside others and however its parts are added, and the time of both. `--plant part`: one part of one row's sums is lost in one of the runs, which it has to see.
+//! `glyd-engine mixcheck [--bits 4,5,6,13] [--m 1,4,...,2048] [--mb N (512)] [--shapes 2048x4x256,...] [--no-speed] [--plant part|block]` (a development build's; no model needed): on random matrices of
+//! several shapes every sum against the exact one beside the launches they replace, a row's bits beside others and however its parts are added, and the time of both; then the same of passes of more rows
+//! (mix_parts/check/many.rs; times for the rows of --m above 64). `--plant part`: one part of one row's sums is lost in one of the runs, which it has to see; `--plant block`: a block's part of the inject product in one
+//! of the runs of many rows.
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Pack, Result, Stream, Words};
 use crate::launch;
+
+pub(crate) mod many;
 
 /// The layouts' numbers (tiers[0] >> 24), in the order of the kernels.
 const LAYOUTS: [u32; 4] = [glyd_gpu::pack::INT4_TAG, glyd_gpu::pack::INT5_TAG, glyd_gpu::pack::INT6_TAG, glyd_gpu::pack::INT4H_TAG];
@@ -26,7 +30,7 @@ fn a_block(n: usize, cuts: usize, processors: usize) -> usize {
     ROWS.into_iter().find(|&r| n.div_ceil(r) * cuts <= processors).unwrap_or(ROWS[2])
 }
 
-/// The most rows by parts on any class: a block's most rows on one read of its weights. With more of them the launches these replace were the faster ones for the largest matrices.
+/// The most rows by parts on any class: a block's most rows on one read of its weights. With more of them the launches these replace were the faster ones for the largest matrices; what passes of more rows have is `many`'s.
 pub(crate) const ROWS_MOST: usize = ROWS[2];
 
 /// The most rows of a pass whose mixes run by parts on a GPU of the code `code` (`fold::gpu_code`) with `sms` processors; 0: none do. A class belongs here once these take less time than the launches they replace
@@ -89,6 +93,7 @@ pub(crate) struct MixParts {
     down: [By<crate::kt::mix_downl4>; 4],
     up: [By<crate::kt::mix_upl4>; 4],
     sums: crate::kt::mix_sums,
+    many: many::Many,
     /// The parts' sums and the blocks' counts, for the mixes `new` was told of.
     parts: Buf,
     done: Buf,
@@ -127,6 +132,7 @@ impl MixParts {
                 dev.by_args::<crate::kt::mix_upl4h>()?,
             ],
             sums: dev.typed()?,
+            many: many::Many::load(dev)?,
             parts: Buf::new(parts.max(4))?,
             done: Buf::zeroed(done.max(4))?,
             processors: dev.sms as usize,
@@ -157,18 +163,18 @@ impl MixParts {
     }
 
     unsafe fn by(&self, apart: bool, s: Stream, m: &Mats, rows: Rows, n: usize) -> Result<()> {
-        self.down(apart, s, m, rows, n)?;
+        self.down(apart, s, m, rows, n, (&self.parts, &self.done))?;
         self.up(s, m, rows, n)
     }
 
-    /// The down product, its activation and the inject product; `apart`: the parts added in a launch of their own (the same bits).
-    unsafe fn down(&self, apart: bool, s: Stream, m: &Mats, w: Rows, n: usize) -> Result<()> {
+    /// The down product, its activation and the inject product; `apart`: the parts added in a launch of their own (the same bits). `sums`, `done`: the parts' sums and the blocks' counts (`room`).
+    unsafe fn down(&self, apart: bool, s: Stream, m: &Mats, w: Rows, n: usize, (sums, done): (&Buf, &Buf)) -> Result<()> {
         let (Some((l, base)), Words::Tiered { blocks, .. }) = (layout(m.down), m.down.words) else {
             return err("a mix by parts of a layout its kernels do not read");
         };
         let (k, r) = (m.streams * m.d, m.down.rows as usize);
         let need = room(n, k, r);
-        if w.x % 16 != 0 || need.0 > self.parts.bytes || need.1 > self.done.bytes {
+        if w.x % 16 != 0 || need.0 > sums.bytes || need.1 > done.bytes {
             return err(format!("a mix by parts of {n} rows of {k}: more than it has room for, or rows off 16 bytes"));
         }
         let (parts, groups) = (k.div_ceil(PART), r / 64 + usize::from(m.inject != 0));
@@ -176,15 +182,15 @@ impl MixParts {
         let grid = [parts as u32, groups as u32, n.div_ceil(per) as u32];
         launch!(
             self.down[l], grid, [320, 1, 1], s;
-            m.down.data, blocks, m.inject, w.x, w.mid, w.inj, self.parts.ptr, self.done.ptr, k as i32, r as i32, m.streams as i32, n as i32, base, apart as i32, 0i32, per as i32
+            m.down.data, blocks, m.inject, w.x, w.mid, w.inj, sums.ptr, done.ptr, k as i32, r as i32, m.streams as i32, n as i32, base, apart as i32, 0i32, per as i32
         )?;
         if !apart {
             return Ok(());
         }
         #[cfg(feature = "dev")]
-        check::plant(&self.parts, s, (n, per), r / 64, parts)?;
+        check::plant(sums, s, (n, per), r / 64, parts)?;
         let inj = if m.inject != 0 { w.inj } else { 0 };
-        launch!(self.sums, [n as u32, groups.div_ceil(4) as u32, 1], [256, 1, 1], s; self.parts.ptr, w.mid, inj, parts as i32, r as i32, m.streams as i32, per as i32)
+        launch!(self.sums, [n as u32, groups.div_ceil(4) as u32, 1], [256, 1, 1], s; sums.ptr, w.mid, inj, parts as i32, r as i32, m.streams as i32, per as i32)
     }
 
     /// The up product and the mix.
@@ -239,10 +245,13 @@ pub use check::run;
 mod check {
     use super::*;
     use crate::args::Args;
+    use crate::dense_hopper::DenseHopper;
     use crate::dev::Timer;
     use crate::ffi::{Error, Lib};
     use crate::gpu_ops::GpuOps;
     use crate::skinny::SkinnyKern;
+
+    mod many;
 
     struct Rng(u64);
 
@@ -302,12 +311,13 @@ mod check {
 
     /// (d, streams, rank): the shape the kernels were cut for, smaller ones, and other counts of streams and ranks.
     const SHAPES: &[(usize, usize, usize)] =
-        &[(2560, 4, 320), (4096, 4, 512), (1536, 4, 192), (1024, 4, 128), (512, 4, 64), (2560, 2, 320), (2560, 3, 256), (2560, 1, 320)];
+        &[(2560, 4, 320), (2048, 4, 256), (4096, 4, 512), (1536, 4, 192), (1024, 4, 128), (512, 4, 64), (2560, 2, 320), (2560, 3, 256), (2560, 1, 320)];
 
-    /// The launches the mix by parts replaces, as the engine picks them for rows that decode.
+    /// The launches the mix by parts replaces, as the engine picks them for rows that decode, and for a pass of many.
     struct Before {
         lib: Lib,
         skinny: SkinnyKern,
+        many: Option<DenseHopper>,
         kres: crate::dynamic::residual::KernRes,
         kqx: crate::kern::qwen4x::KernQx,
         gates: Buf,
@@ -316,7 +326,33 @@ mod check {
     }
 
     impl Before {
+        /// With room for the passes of each count of `rows`, of mixes of `k` columns and rank `rank`.
+        fn new(dev: &Dev, k: usize, rank: usize, rows: impl Iterator<Item = usize>) -> Result<Before> {
+            let (lib, many) = (Lib::find()?, DenseHopper::load(dev)?);
+            let (mut bytes, mut most) = (many.as_ref().map_or(16, DenseHopper::room), 1);
+            for n in rows {
+                most = most.max(n);
+                bytes = bytes.max(room(n, k, rank).0);
+                for (o, i) in [(rank, k), (k, rank)] {
+                    bytes = bytes.max(lib.linear_workspace(false, o as i64, i as i64, n as i64)?);
+                }
+            }
+            Ok(Before {
+                lib,
+                skinny: SkinnyKern::load(dev)?,
+                many,
+                kres: crate::dynamic::residual::KernRes::load(dev)?,
+                kqx: crate::kern::qwen4x::KernQx::load(dev)?,
+                gates: Buf::zeroed(most * k * 2)?,
+                ws: Buf::zeroed(bytes)?,
+                done: Buf::zeroed(1 << 20)?,
+            })
+        }
+
         unsafe fn lin(&self, s: Stream, w: &Pack, x: u64, n: usize, y: u64) -> Result<()> {
+            if let Some(k) = self.many.as_ref().filter(|k| k.takes(w, n)) {
+                return k.run(s, w, x, y, n, &self.ws, &self.done);
+            }
             let few = self.skinny.chosen(w, w.rows as usize, false);
             if few && self.skinny.tiled(w, w.rows as usize, n) {
                 return self.skinny.tile(s, w, x, (y, false), n);
@@ -327,9 +363,13 @@ mod check {
             self.lib.linear(w, x, n as i64, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s)
         }
 
-        unsafe fn run(&self, s: Stream, m: &Mats, w: Rows, n: usize) -> Result<()> {
+        unsafe fn down(&self, s: Stream, m: &Mats, w: Rows, n: usize) -> Result<()> {
             self.lin(s, m.down, w.x, n, w.mid)?;
-            self.kqx.silu4(s, w.mid, n * m.down.rows as usize, m.streams)?;
+            self.kqx.silu4(s, w.mid, n * m.down.rows as usize, m.streams)
+        }
+
+        unsafe fn run(&self, s: Stream, m: &Mats, w: Rows, n: usize) -> Result<()> {
+            self.down(s, m, w, n)?;
             self.lin(s, m.up, w.mid, n, self.gates.ptr)?;
             let inject = if m.inject != 0 { crate::dynamic::residual::Inject::By(m.inject) } else { crate::dynamic::residual::Inject::None };
             self.kres.gated(s, self.gates.ptr, w.x, inject, w.h, w.inj, n as u32, m.d as i32, m.streams)
@@ -359,18 +399,156 @@ mod check {
         inj: Vec<f32>,
     }
 
+    /// A value no launch writes, in the rows it may not: of mid and h, and of inj.
+    const NONE: (u16, f32) = (0x7FC1, 7e7);
+
+    /// Where the mixes of up to `most` rows write, with the widths of a row's mid, h and inj.
+    struct Outs {
+        bufs: [Buf; 3],
+        most: usize,
+        wide: [usize; 3],
+    }
+
+    impl Outs {
+        fn new(most: usize, (d, streams, rank): (usize, usize, usize)) -> Result<Outs> {
+            Ok(Outs { bufs: [Buf::zeroed(most * rank * 2)?, Buf::zeroed(most * d * 2)?, Buf::zeroed(most * streams * 4)?], most, wide: [rank, d, streams] })
+        }
+
+        /// The rows of the launches that read their streams at `x`.
+        fn rows(&self, x: u64) -> Rows {
+            Rows { x, mid: self.bufs[0].ptr, h: self.bufs[1].ptr, inj: self.bufs[2].ptr }
+        }
+
+        fn clear(&self) -> Result<()> {
+            self.bufs[0].write(0, &vec![NONE.0; self.most * self.wide[0]])?;
+            self.bufs[1].write(0, &vec![NONE.0; self.most * self.wide[1]])?;
+            self.bufs[2].write(0, &vec![NONE.1; self.most * self.wide[2]])
+        }
+
+        fn read(&self, dev: &Dev) -> Result<Out> {
+            dev.sync()?;
+            let [mid, h, inj] = self.wide.map(|w| self.most * w);
+            let mut o = Out { mid: vec![0; mid], h: vec![0; h], inj: vec![0.0; inj] };
+            self.bufs[0].read(0, &mut o.mid)?;
+            self.bufs[1].read(0, &mut o.h)?;
+            self.bufs[2].read(0, &mut o.inj)?;
+            Ok(o)
+        }
+
+        /// Whether the `n` rows of `got` have the bits of those of `all` from row `from` on, and nothing was written past them.
+        fn same(&self, got: &Out, all: &Out, from: usize, n: usize) -> bool {
+            let [rank, d, streams] = self.wide;
+            got.mid[..n * rank] == all.mid[from * rank..(from + n) * rank]
+                && got.h[..n * d] == all.h[from * d..(from + n) * d]
+                && got.inj[..n * streams].iter().zip(&all.inj[from * streams..]).all(|(p, q)| p.to_bits() == q.to_bits())
+                && got.mid[n * rank..].iter().chain(&got.h[n * d..]).all(|&v| v == NONE.0)
+                && got.inj[n * streams..].iter().all(|&v| v == NONE.1)
+        }
+    }
+
+    /// The time of launches over `copies` matrices in turn, `reps` of them a reading.
+    struct Clock<'a> {
+        dev: &'a Dev,
+        timer: Timer,
+        copies: usize,
+        reps: usize,
+    }
+
+    impl Clock<'_> {
+        /// Microseconds of one, the best of three readings.
+        fn time(&self, one: &dyn Fn(usize) -> Result<()>) -> Result<f64> {
+            let (s, mut best) = (self.dev.stream, f64::MAX);
+            for _ in 0..3 {
+                (0..4).try_for_each(|i| one(i % self.copies))?;
+                self.dev.sync()?;
+                self.timer.start(s)?;
+                (0..self.reps).try_for_each(|i| one(i % self.copies))?;
+                best = best.min(self.timer.stop(s)? as f64 * 1e3 / self.reps as f64);
+            }
+            Ok(best)
+        }
+
+        /// The same by kernel.
+        fn split(&self, one: &dyn Fn(usize) -> Result<()>) -> Result<String> {
+            crate::dev::kprof_start();
+            (0..self.reps).try_for_each(|i| one(i % self.copies))?;
+            Ok(crate::dev::kprof_stop().iter().map(|(k, c, us)| format!("{k} {:.1}", us / *c as f64)).collect::<Vec<_>>().join(", "))
+        }
+    }
+
+    /// How far each of `N` ways is off the exact mix, over the rows it was told: the error's square, and its part along the exact values, which is where a kernel that leans to one side shows; of the activation, the
+    /// block's weights and the mix.
+    struct Off<const N: usize> {
+        of: [[(f64, f64); N]; 3],
+        norm: [f64; 3],
+    }
+
+    impl<const N: usize> Off<N> {
+        fn new() -> Off<N> {
+            Off { of: [[(0.0, 0.0); N]; 3], norm: [0.0; 3] }
+        }
+
+        fn add(&mut self, part: usize, want: f64, got: [f64; N]) {
+            self.norm[part] += want * want;
+            for (e, g) in self.of[part].iter_mut().zip(got) {
+                *e = (e.0 + (g - want).powi(2), e.1 + (g - want) * want);
+            }
+        }
+
+        /// The row `row` of each way's output against the exact mix of the streams `xr` by the matrices as decoded (down, up) and the inject matrix.
+        fn row(&mut self, (d, streams, rank): (usize, usize, usize), [down, up, inject]: [&[u16]; 3], xr: &[u16], row: usize, ways: [&Out; N]) {
+            let k = d * streams;
+            let xr: Vec<f64> = xr.iter().map(|&v| of(v)).collect();
+            let sum = |m: &[u16], o: usize| -> f64 { m[o * k..(o + 1) * k].iter().zip(&xr).map(|(&p, &q)| of(p) * q).sum() };
+            let low: Vec<f64> = (0..rank).map(|o| sum(down, o) / streams as f64).map(|v| v * sigmoid(v)).collect();
+            for (o, &want) in low.iter().enumerate() {
+                self.add(0, want, ways.map(|g| of(g.mid[row * rank + o])));
+            }
+            for o in 0..streams {
+                let want = 2.0 * sigmoid(sum(inject, o) / streams as f64);
+                self.add(1, want, ways.map(|g| g.inj[row * streams + o] as f64));
+            }
+            for v in 0..d {
+                let gate = |q: usize| sigmoid(up[(q * d + v) * rank..(q * d + v + 1) * rank].iter().zip(&low).map(|(&p, &l)| of(p) * l).sum());
+                let want = (0..streams).map(|q| gate(q) * xr[q * d + v]).sum::<f64>() / streams as f64;
+                self.add(2, want, ways.map(|g| of(g.h[row * d + v])));
+            }
+        }
+
+        fn rel(&self, part: usize) -> [f64; N] {
+            self.of[part].map(|e| (e.0 / self.norm[part]).sqrt())
+        }
+
+        fn lean(&self, part: usize) -> [f64; N] {
+            self.of[part].map(|e| e.1 / self.norm[part])
+        }
+
+        /// Whether way `i` is no further off than the last, the launches replaced; the weights' few values within twice.
+        fn near(&self, i: usize) -> bool {
+            let no_more = |part: usize, times: f64, least: f64| self.rel(part)[i] <= self.rel(part)[N - 1] * times + least;
+            no_more(0, 1.02, 0.0) && no_more(1, 2.0, 1e-6) && no_more(2, 1.02, 0.0) && self.norm.iter().all(|n| *n > 0.0)
+        }
+    }
+
     /// `glyd-engine mixcheck` (above): whether all of it held.
     pub fn run(a: &Args) -> Result<bool> {
         let dev = Dev::new(0)?;
         let list = |name: &str, default: &str| -> Result<Vec<usize>> {
             a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
         };
-        let (bits, ms, cycle) = (list("bits", "4,5,6,13")?, list("m", "1,4,8,16,32,48,64")?, a.num("mb", 512usize)? << 20);
-        let most = ms.iter().copied().max().unwrap_or(1).max(64);
+        let (bits, ms, cycle) = (list("bits", "4,5,6,13")?, list("m", "1,4,8,16,32,48,64,65,96,128,192,256,512,1024,2048")?, a.num("mb", 512usize)? << 20);
+        let (ms, longer): (Vec<usize>, Vec<usize>) = ms.into_iter().partition(|&n| n <= ROWS_MOST);
+        let planted = |what: &str| a.flag("plant") == Some(what);
+        if a.flag("plant").is_some() && !planted("part") && !planted("block") {
+            return err("--plant part or block");
+        }
+        let most = ROWS_MOST;
         let s = dev.stream;
         println!("{} (sm_{}{}, {} processors): the gated residuals' mix by parts beside the launches it replaces", dev.name, dev.cc.0, dev.cc.1, dev.sms);
         let (mut ok, mut tried) = (true, 0);
-        for &(d, streams, rank) in SHAPES {
+        let named =
+            |&(d, streams, rank): &(usize, usize, usize)| a.flag("shapes").is_none_or(|l| l.split(',').any(|w| w.trim() == format!("{d}x{streams}x{rank}")));
+        for &(d, streams, rank) in SHAPES.iter().filter(|s| named(s)) {
             let k = d * streams;
             let mix = MixParts::new(&dev, most, k, rank)?;
             for &b in &bits {
@@ -388,78 +566,41 @@ mod check {
                 let (w, x) = (Buf::new(wi.len() * 2)?, Buf::new(xs.len() * 2)?);
                 w.write(0, &wi)?;
                 x.write(0, &xs)?;
-                let lib = Lib::find()?;
-                let mut room = 16;
-                for n in 1..=most {
-                    room = room.max(lib.linear_workspace(false, rank as i64, k as i64, n as i64)?).max(lib.linear_workspace(
-                        false,
-                        k as i64,
-                        rank as i64,
-                        n as i64,
-                    )?);
-                }
-                let before = Before {
-                    lib,
-                    skinny: SkinnyKern::load(&dev)?,
-                    kres: crate::dynamic::residual::KernRes::load(&dev)?,
-                    kqx: crate::kern::qwen4x::KernQx::load(&dev)?,
-                    gates: Buf::zeroed(most * k * 2)?,
-                    ws: Buf::zeroed(room)?,
-                    done: Buf::zeroed(1 << 20)?,
-                };
-                let (mid, h, inj) = (Buf::zeroed(most * rank * 2)?, Buf::zeroed(most * d * 2)?, Buf::zeroed(most * streams * 4)?);
+                let before = Before::new(&dev, k, rank, 1..=most)?;
+                let outs = Outs::new(most, (d, streams, rank))?;
                 let mats = |i: usize, inject: bool| Mats { down: &held[i].0.pack, up: &held[i].1.pack, inject: if inject { w.ptr } else { 0 }, d, streams };
-                let at = |row: usize| Rows { x: x.ptr + (row * k * 2) as u64, mid: mid.ptr, h: h.ptr, inj: inj.ptr };
+                let at = |row: usize| outs.rows(x.ptr + (row * k * 2) as u64);
                 if !MixParts::takes(&mats(0, true)) {
                     println!("FAIL {d} x {streams}, rank {rank}, {b} bits: not taken");
                     ok = false;
                     continue;
                 }
-                // (rows no launch may write keep a value none writes)
-                let clear = || -> Result<()> {
-                    mid.write(0, &vec![0x7FC1u16; most * rank])?;
-                    h.write(0, &vec![0x7FC1u16; most * d])?;
-                    inj.write(0, &vec![7e7f32; most * streams])
-                };
-                let read = || -> Result<Out> {
-                    dev.sync()?;
-                    let mut o = Out { mid: vec![0; most * rank], h: vec![0; most * d], inj: vec![0.0; most * streams] };
-                    mid.read(0, &mut o.mid)?;
-                    h.read(0, &mut o.h)?;
-                    inj.read(0, &mut o.inj)?;
-                    Ok(o)
-                };
                 // SAFETY (all of these): live device buffers of the sizes the launches read and write.
-                clear()?;
+                outs.clear()?;
                 unsafe { mix.run(s, &mats(0, true), at(0), 64)? };
-                let all = read()?;
-                clear()?;
+                let all = outs.read(&dev)?;
+                outs.clear()?;
                 unsafe { before.run(s, &mats(0, true), at(0), 64)? };
-                let old = read()?;
+                let old = outs.read(&dev)?;
                 // every form and number of rows, from the first row and from a later one: the bits of the row beside 63 others, and nothing written past the rows
                 let (mut other, mut forms) = (0usize, 0usize);
                 for n in [1usize, 3, 8, 9, 16, 17, 31, 32, 33, 48, 63, 64] {
                     for apart in [false, true] {
                         let from = (64 - n) / 2;
-                        clear()?;
-                        if a.flag("plant").is_some() && apart && n == 48 {
+                        outs.clear()?;
+                        if planted("part") && apart && n == 48 {
                             PLANT.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         unsafe { mix.by(apart, s, &mats(0, true), at(from), n)? };
-                        let got = read()?;
-                        let same = got.mid[..n * rank] == all.mid[from * rank..(from + n) * rank]
-                            && got.h[..n * d] == all.h[from * d..(from + n) * d]
-                            && got.inj[..n * streams].iter().zip(&all.inj[from * streams..]).all(|(p, q)| p.to_bits() == q.to_bits());
-                        let past = got.mid[n * rank..].iter().chain(&got.h[n * d..]).any(|&v| v != 0x7FC1) || got.inj[n * streams..].iter().any(|&v| v != 7e7);
-                        other += usize::from(!same || past);
+                        other += usize::from(!outs.same(&outs.read(&dev)?, &all, from, n));
                         forms += 1;
                     }
                 }
                 // (the last mix of a model: no inject matrix, no weights written)
-                clear()?;
+                outs.clear()?;
                 unsafe { mix.run(s, &mats(0, false), at(0), 64)? };
-                let last = read()?;
-                other += usize::from(last.h != all.h || last.inj.iter().any(|&v| v != 7e7));
+                let last = outs.read(&dev)?;
+                other += usize::from(last.h != all.h || last.inj.iter().any(|&v| v != NONE.1));
                 // against the exact mix of the matrices as the library decodes them
                 let hat = |p: &Pack| -> Result<Vec<u16>> {
                     let (rows, cols) = (p.rows as usize, p.cols as usize);
@@ -470,35 +611,12 @@ mod check {
                     Ok(v)
                 };
                 let (dh, uh) = (hat(&held[0].0.pack)?, hat(&held[0].1.pack)?);
-                // (of each way: the error's square, and its part along the exact values, which is where a kernel that leans to one side shows)
-                let mut off = [[(0f64, 0f64); 2]; 3];
-                let add = |e: &mut (f64, f64), got: f64, want: f64| *e = (e.0 + (got - want).powi(2), e.1 + (got - want) * want);
-                let mut norm = [0f64; 3];
+                let hats = [&dh[..], &uh[..], &wi[..]];
+                let mut off = Off::<2>::new();
                 for row in [0usize, 7, 8, 31, 40, 63] {
-                    let xr: Vec<f64> = xs[row * k..(row + 1) * k].iter().map(|&v| of(v)).collect();
-                    let sum = |m: &[u16], o: usize| -> f64 { m[o * k..(o + 1) * k].iter().zip(&xr).map(|(&p, &q)| of(p) * q).sum() };
-                    let low: Vec<f64> = (0..rank).map(|o| sum(&dh, o) / streams as f64).map(|v| v * sigmoid(v)).collect();
-                    for (o, &want) in low.iter().enumerate() {
-                        [&all, &old].iter().zip(&mut off[0]).for_each(|(g, e)| add(e, of(g.mid[row * rank + o]), want));
-                        norm[0] += want * want;
-                    }
-                    for o in 0..streams {
-                        let want = 2.0 * sigmoid(sum(&wi, o) / streams as f64);
-                        [&all, &old].iter().zip(&mut off[1]).for_each(|(g, e)| add(e, g.inj[row * streams + o] as f64, want));
-                        norm[1] += want * want;
-                    }
-                    for v in 0..d {
-                        let gate = |q: usize| sigmoid(uh[(q * d + v) * rank..(q * d + v + 1) * rank].iter().zip(&low).map(|(&p, &l)| of(p) * l).sum());
-                        let want = (0..streams).map(|q| gate(q) * xr[q * d + v]).sum::<f64>() / streams as f64;
-                        [&all, &old].iter().zip(&mut off[2]).for_each(|(g, e)| add(e, of(g.h[row * d + v]), want));
-                        norm[2] += want * want;
-                    }
+                    off.row((d, streams, rank), hats, &xs[row * k..(row + 1) * k], row, [&all, &old]);
                 }
-                let rel = |i: usize| off[i].map(|e| (e.0 / norm[i]).sqrt());
-                let lean = |i: usize| off[i].map(|e| e.1 / norm[i]);
-                // (no further off than the launches replaced, the inject weights' few values within twice)
-                let near =
-                    rel(0)[0] <= rel(0)[1] * 1.02 && rel(1)[0] <= rel(1)[1] * 2.0 + 1e-6 && rel(2)[0] <= rel(2)[1] * 1.02 && norm.iter().all(|n| *n > 0.0);
+                let (near, rel, lean) = (off.near(0), |i: usize| off.rel(i), |i: usize| off.lean(i));
                 tried += 1;
                 ok &= other == 0 && near && forms > 0;
                 println!(
@@ -518,40 +636,25 @@ mod check {
                     lean(2)[0],
                     lean(2)[1]
                 );
-                if a.has("no-speed") {
-                    continue;
-                }
-                let t = Timer::new()?;
-                for &n in &ms {
-                    let reps = (copies * 3).max(60);
-                    let time = |one: &dyn Fn(usize) -> Result<()>| -> Result<f64> {
-                        let mut best = f64::MAX;
-                        for _ in 0..3 {
-                            (0..4).try_for_each(|i| one(i % copies))?;
-                            dev.sync()?;
-                            t.start(s)?;
-                            (0..reps).try_for_each(|i| one(i % copies))?;
-                            best = best.min(t.stop(s)? as f64 * 1e3 / reps as f64);
+                let clock = if a.has("no-speed") { None } else { Some(Clock { dev: &dev, timer: Timer::new()?, copies, reps: (copies * 3).max(60) }) };
+                if let Some(c) = &clock {
+                    for &n in &ms {
+                        let whole = |i: usize| unsafe { before.run(s, &mats(i, true), at(0), n) };
+                        println!("  {n:>3} rows: before {:6.1} us ({})", c.time(&whole)?, c.split(&whole)?);
+                        for apart in [false, true] {
+                            let by = |i: usize| unsafe { mix.by(apart, s, &mats(i, true), at(0), n) };
+                            println!(
+                                "      {}by parts, added {}: {:6.1} us ({})",
+                                if apart == (n > LAST) { "*" } else { " " },
+                                if apart { "apart  " } else { "by last" },
+                                c.time(&by)?,
+                                c.split(&by)?
+                            );
                         }
-                        Ok(best)
-                    };
-                    let whole = time(&|i| unsafe { before.run(s, &mats(i, true), at(0), n) })?;
-                    let split = |one: &dyn Fn(usize) -> Result<()>| -> Result<String> {
-                        crate::dev::kprof_start();
-                        (0..reps).try_for_each(|i| one(i % copies))?;
-                        Ok(crate::dev::kprof_stop().iter().map(|(k, c, us)| format!("{k} {:.1}", us / *c as f64)).collect::<Vec<_>>().join(", "))
-                    };
-                    println!("  {n:>3} rows: before {whole:6.1} us ({})", split(&|i| unsafe { before.run(s, &mats(i, true), at(0), n) })?);
-                    for apart in [false, true] {
-                        let us = time(&|i| unsafe { mix.by(apart, s, &mats(i, true), at(0), n) })?;
-                        println!(
-                            "      {}by parts, added {}: {us:6.1} us ({})",
-                            if apart == (n > LAST) { "*" } else { " " },
-                            if apart { "apart  " } else { "by last" },
-                            split(&|i| unsafe { mix.by(apart, s, &mats(i, true), at(0), n) })?
-                        );
                     }
                 }
+                let case = many::Case { mix: &mix, held: &held, inject: (&w, &wi), hats, shape: (d, streams, rank), bits: b };
+                ok &= many::check(&dev, &case, &longer, planted("block"), clock.as_ref())?;
             }
         }
         println!("{}: {tried} shapes and layouts", if ok && tried > 0 { "MIX PASS" } else { "MIX FAIL" });

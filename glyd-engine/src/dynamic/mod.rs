@@ -4963,7 +4963,7 @@ impl Dyn {
     }
 
     /// The kernels and matrices of a mix of `n` rows by parts, where it runs so: whole matrices of the block layouts, an inject matrix in bf16, no pass whose sums are to be the other launches' (`even_sums`) and
-    /// none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own.
+    /// none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own. (More rows than that: `MixParts::run_many`.)
     fn mix_in_parts<'a>(
         &'a self,
         p: &'a Part,
@@ -4972,7 +4972,7 @@ impl Dyn {
         up: usize,
         inject: Option<usize>,
     ) -> Option<(&'a crate::mix_parts::MixParts, crate::mix_parts::Mats<'a>)> {
-        let k = self.mix.as_ref().filter(|k| n <= k.most && !self.even_sums() && !crate::calibrate::reading())?;
+        let k = self.mix.as_ref().filter(|k| k.has(n) && !self.even_sums() && !crate::calibrate::reading())?;
         let whole = |w: usize| match &p.mats[w] {
             Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
             _ => None,
@@ -4990,16 +4990,20 @@ impl Dyn {
     /// streams before has done it), `down`'s product into Mid and its activation, `up`'s into Cp, the gated mean into H; with `inject`, its product into Kv and the streams'
     /// weights into hcp.
     unsafe fn gated_mix(&self, p: &Part, n: usize, norm: Option<usize>, down: usize, up: usize, inject: Option<usize>) -> Result<()> {
-        let (k, s, d, hc) = (self.kqx()?, self.dev.stream, p.d.hidden, p.d.streams());
+        let (s, d, hc) = (self.dev.stream, p.d.hidden, p.d.streams());
         let (sn, mid, gw) = (p.slot(Slot::Hq), p.slot(Slot::Mid), p.slot(Slot::Cp));
         if let Some(w) = norm {
             self.kern.rows.run(s, &Rows::stream_norm(p.slot(Slot::S), p.small[w].ptr, sn, n as u32, d as i32, hc as u32, p.d.eps))?;
         }
         if let Some((k, m)) = self.mix_in_parts(p, n, down, up, inject) {
-            return k.run(s, &m, crate::mix_parts::Rows { x: sn, mid, h: p.slot(Slot::H), inj: self.hcp.ptr }, n);
+            let rows = crate::mix_parts::Rows { x: sn, mid, h: p.slot(Slot::H), inj: self.hcp.ptr };
+            if n <= k.most {
+                return k.run(s, &m, rows, n);
+            }
+            let room = crate::mix_parts::many::Room { gates: gw, ws: &self.ws, done: &self.done };
+            return k.run_many(s, &m, rows, n, room, || self.gated_down(p, down, sn, n, mid));
         }
-        self.lin(&p.mats[down], sn, n, mid)?;
-        k.silu4(s, mid, n * p.d.width(Slot::Mid), hc)?;
+        self.gated_down(p, down, sn, n, mid)?;
         self.lin(&p.mats[up], mid, n, gw)?;
         // (a bf16 matrix's product is made in the mix's own launch: both read the normed streams, and its sums are those of its own launch)
         let inject = match inject.map(|w| &p.mats[w]) {
@@ -5016,6 +5020,12 @@ impl Dyn {
             }
         };
         self.kres.gated(s, gw, sn, inject, p.slot(Slot::H), self.hcp.ptr, n as u32, d as i32, hc)
+    }
+
+    /// The gated mix's down product of the normed streams at `x` with its activation, by launches of their own.
+    unsafe fn gated_down(&self, p: &Part, down: usize, x: u64, n: usize, mid: u64) -> Result<()> {
+        self.lin(&p.mats[down], x, n, mid)?;
+        self.kqx()?.silu4(self.dev.stream, mid, n * p.d.width(Slot::Mid), p.d.streams())
     }
 
     /// The gated residual streams S after a block on n rows: each += the block's output O times its weight in hcp, and then the steps joined to the update (`fuse::finish`),
