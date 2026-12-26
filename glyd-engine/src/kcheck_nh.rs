@@ -226,8 +226,6 @@ const SCAN_OUT_OFF: f64 = 0.01;
 /// The mistake the steep heads' case is for: a chunk's running sum of A dt that stands still behind so many units of ln 2. The three launches had it (a release's steepest heads pass it within a chunk), and
 /// heads that lose less a token, as `ScanIn::random`'s, never came near.
 const SCAN_LIMIT: f64 = 1e6;
-/// The tokens of a chunk of the one launch (kernels/scan.cu, `SC_T`).
-const ONE_CHUNK: usize = 32;
 
 /// A scan's inputs as a model's are: x, B and C of width one, every head's dt between 0.001 and 0.1 where its column is zero, A between -16 and -1.
 struct ScanIn {
@@ -396,6 +394,147 @@ fn scan_off(nh: usize, (state, y): &(Vec<f64>, Vec<f64>), got: &(Vec<f32>, Vec<u
     (worst, most, holds)
 }
 
+/// The tokens behind the prompts of `scan_ends`: each of the least dt, so that a head keeps as much of the prompt's state as it ever does.
+const AFTER: usize = 8;
+/// The tokens of the prompt's full chunks, before those of the last one.
+const BEFORE: usize = 128;
+
+impl ScanIn {
+    /// A prompt of `n` tokens and `AFTER` behind it. Every other head is steep, as some of a release's are: A from e^7 to e^11 and dt from 0.2 to 1.2 where its column is zero. Its sums of A dt go into the tens of
+    /// thousands within a few tokens and all it holds is the last token's; but one token of the least dt leaves up to a third of that.
+    fn ending(nh: usize, ng: usize, n: usize) -> ScanIn {
+        let mut i = ScanIn::random(nh, ng, n + AFTER);
+        let word = |x: f32| (crate::cpu_experts::bf16_round(x).to_bits() >> 16) as u16;
+        let most = (nh / 2).max(2) as f32 - 1.0;
+        for (k, h) in (1..nh).step_by(2).enumerate() {
+            let dt = 0.2 + ((5 * k) % 8) as f32 / 7.0;
+            i.a_log[h] = word(7.0 + 4.0 * k as f32 / most);
+            i.dt_bias[h] = word(dt + (-(-dt).exp_m1()).ln());
+        }
+        i.dt[n * nh..].fill(word(-40.0));
+        i
+    }
+
+    /// The recurrence in 64 bits of head `h` over the tokens `at`, from its state `st` [64, 128] on, which is then the state after them: the outputs [tokens, 64].
+    fn head_over(&self, h: usize, at: std::ops::Range<usize>, st: &mut [f64]) -> Vec<f64> {
+        let f = |w: u16| crate::cpu_experts::bf16_to_f32(w) as f64;
+        let (w, group) = (self.width(), self.nh * MAMBA2_HEAD + h / (self.nh / self.ng) * MAMBA2_STATE);
+        let mut y = Vec::with_capacity(at.len() * MAMBA2_HEAD);
+        for t in at {
+            let row = &self.x[t * w..(t + 1) * w];
+            let dt = (f(self.dt[t * self.nh + h]) + f(self.dt_bias[h])).exp().ln_1p().max(SCAN_DT_MIN as f64);
+            let keep = (-f(self.a_log[h]).exp() * dt).exp();
+            let of = |at: usize| -> Vec<f64> { row[at..at + MAMBA2_STATE].iter().map(|&w| f(w)).collect() };
+            let (b, c) = (of(group), of(group + self.ng * MAMBA2_STATE));
+            for (p, st) in st.chunks_exact_mut(MAMBA2_STATE).enumerate() {
+                let x = f(row[h * MAMBA2_HEAD + p]);
+                st.iter_mut().zip(&b).for_each(|(v, b)| *v = *v * keep + dt * x * b);
+                y.push(f(self.d[h]) * x + st.iter().zip(&c).map(|(v, c)| v * c).sum::<f64>());
+            }
+        }
+        y
+    }
+
+    /// What `scan_ends` holds a scan to: every head's state after the first `n` tokens [nh, 64, 128], and its outputs at the `AFTER` tokens behind them [nh, AFTER, 64].
+    fn ends(&self, n: usize) -> (Vec<f64>, Vec<f64>) {
+        let each = MAMBA2_HEAD * MAMBA2_STATE;
+        let mut state: Vec<f64> = self.state.iter().map(|&x| x as f64).collect();
+        std::thread::scope(|s| {
+            state.chunks_mut(each).enumerate().for_each(|(h, st)| {
+                s.spawn(move || self.head_over(h, 0..n, st));
+            })
+        });
+        let y = self.after(n, &state);
+        (state, y)
+    }
+
+    /// The outputs at the `AFTER` tokens behind the first `n`, from the state `state` after those: [nh, AFTER, 64], in 64 bits, so that they differ by the state alone.
+    fn after(&self, n: usize, state: &[f64]) -> Vec<f64> {
+        state.chunks(MAMBA2_HEAD * MAMBA2_STATE).enumerate().flat_map(|(h, st)| self.head_over(h, n..n + AFTER, &mut st.to_vec())).collect()
+    }
+
+    /// What a scan that ended the chunk's sum of A dt at its 32nd place would leave of each head's `state` after the first `n` tokens: the state times e to what that place's sum and the last token's differ by. Both are added
+    /// up in pairs in 32 bits, as kernels/scan.cu adds them, and the places behind the prompt add nothing but make the 32nd place's pairs others than the last token's.
+    fn ended_late(&self, n: usize, state: &[f64]) -> Vec<f64> {
+        let f = crate::cpu_experts::bf16_to_f32;
+        let late = |h: usize| -> f64 {
+            let from = (n - 1) / 32 * 32;
+            let step = |t: usize| -f(self.a_log[h]).exp() * (f(self.dt[t * self.nh + h]) + f(self.dt_bias[h])).exp().ln_1p().max(SCAN_DT_MIN);
+            let mut a: [f32; 32] = std::array::from_fn(|l| if from + l < n { step(from + l) } else { 0.0 });
+            for o in [1, 2, 4, 8, 16] {
+                let b = a;
+                (o..32).for_each(|l| a[l] = b[l] + b[l - o]);
+            }
+            (a[31] as f64 - a[n - 1 - from] as f64).exp()
+        };
+        let scaled = |(h, st): (usize, &[f64])| {
+            let by = late(h);
+            st.iter().map(|v| v * by).collect::<Vec<_>>()
+        };
+        state.chunks(MAMBA2_HEAD * MAMBA2_STATE).enumerate().flat_map(scaled).collect()
+    }
+}
+
+/// How far `got` is from `want` in the head that is furthest, by the root of its mean square over the head's own, `each` values a head.
+fn furthest(each: usize, want: &[f64], got: &[f64]) -> f64 {
+    let square = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>();
+    let off = |(w, g): (&[f64], &[f64])| (square(&mut w.iter().zip(g).map(|(a, b)| a - b)) / square(&mut w.iter().copied())).sqrt();
+    want.chunks(each).zip(got.chunks(each)).map(off).fold(0.0, f64::max)
+}
+
+/// The end of a prompt, where it leaves 1, 7, 21 and 31 tokens in the last chunk of the one launch, and half of the heads steep (`ScanIn::ending`): each way's state against the recurrence's, and what the next `AFTER` tokens read of
+/// it. Then the prompt with those tokens as its second piece, which starts from that state. Last, the same bounds on a state whose last chunk's sum was taken at the chunk's 32nd place, a planted mistake (`ScanIn::ended_late`).
+fn scan_ends(dev: &Dev, k: &KernMamba2, ways: impl Iterator<Item = Scan>) -> Result<()> {
+    let (nh, ng, each) = (64, 8, MAMBA2_HEAD * MAMBA2_STATE);
+    let holds = |state: f64, next: f64| state <= SCAN_STATE_OFF && next <= SCAN_STATE_OFF;
+    let mut bad = 0;
+    let mut told = |line: String, good: bool| {
+        bad += !good as usize;
+        println!("  {line}{}", if good { "" } else { "   FAIL" });
+    };
+    let cases: Vec<(usize, ScanIn, (Vec<f64>, Vec<f64>))> = [1, 7, 21, 31]
+        .map(|full| {
+            let i = ScanIn::ending(nh, ng, BEFORE + full);
+            let want = i.ends(BEFORE + full);
+            (full, i, want)
+        })
+        .into();
+    for how in ways {
+        for (full, i, (state, next)) in &cases {
+            let n = BEFORE + full;
+            let got: Vec<f64> = i.on_gpu(dev, k, how, &[n])?.0.iter().map(|&x| x as f64).collect();
+            let (s, y) = (furthest(each, state, &got), furthest(AFTER * MAMBA2_HEAD, next, &i.after(n, &got)));
+            told(format!("a prompt that leaves {full} tokens in its last chunk, half of {nh} heads steep, {}: the worst head's state {s:.2e} off, the next {AFTER} outputs {y:.2e}", how.name()), holds(s, y));
+            if *full == 21 {
+                let y = i.on_gpu(dev, k, how, &[n, AFTER])?.1;
+                let word = |x: f64| (crate::cpu_experts::bf16_round(x as f32).to_bits() >> 16) as u16;
+                let other = |h: usize| {
+                    (0..AFTER * MAMBA2_HEAD)
+                        .filter(|v| word(next[h * AFTER * MAMBA2_HEAD + v]) != y[((n + v / MAMBA2_HEAD) * nh + h) * MAMBA2_HEAD + v % MAMBA2_HEAD])
+                        .count()
+                };
+                let (most, of) = ((0..nh).map(other).max().unwrap_or(0) as f64, (AFTER * MAMBA2_HEAD) as f64);
+                let line = format!(
+                    "the same prompt with the {AFTER} tokens as its second piece, {}: {:.3}% of the worst head's outputs there another number",
+                    how.name(),
+                    100.0 * most / of
+                );
+                told(line, most <= SCAN_OUT_OFF * of + 2.0);
+            }
+        }
+    }
+    for (full, i, (state, next)) in &cases[1..] {
+        let late = i.ended_late(BEFORE + full, state);
+        let (s, y) = (furthest(each, state, &late), furthest(AFTER * MAMBA2_HEAD, next, &i.after(BEFORE + full, &late)));
+        let seen = s > SCAN_STATE_OFF && y > SCAN_STATE_OFF;
+        told(format!("{full} tokens in the last chunk with its sum taken at the chunk's end, a planted mistake: the worst head's state {s:.2e} off, the next {AFTER} outputs {y:.2e}: {}", if seen { "seen" } else { "not seen" }), seen);
+    }
+    if bad > 0 {
+        return err(format!("scancheck: {bad} of its prompts' ends failed"));
+    }
+    Ok(())
+}
+
 /// `glyd-engine scancheck`: a prompt's Mamba-2 scan on random inputs, each way the kernels have (token by token, in five launches, in one: src/kern/mamba2.rs `one_launch`
 /// says which a GPU takes by itself, and this runs them all on any; on a whole Hopper GPU also in three with the chunks beside one another, `ScanParts`), against the recurrence in 64 bits on the host: prompts shorter and longer than a chunk, and one in two calls, whose state
 /// goes from the first to the second; the same with a release's steep heads among the others (`ScanIn::steep`). Then two planted mistakes that the same bounds have to see: the last way with one head's dt a
@@ -448,10 +587,6 @@ pub fn scan_check() -> Result<()> {
         let want = i.recurrence(None);
         let heads = if steep { ", half of them steep" } else { "" };
         for &how in &ways {
-            // (the one launch's state behind a last chunk that is not full is less exact at heads as steep as these; a change of its own holds it to these bounds)
-            if steep && how == Scan::One && pieces.iter().any(|n| n % ONE_CHUNK != 0) {
-                continue;
-            }
             let (state, other, holds) = scan_off(nh, &want, &i.on_gpu(&dev, &k, how, pieces)?);
             bad += !holds as usize;
             println!(
@@ -486,6 +621,7 @@ pub fn scan_check() -> Result<()> {
     if bad > 0 {
         return err(format!("scancheck: {bad} of its cases failed"));
     }
+    scan_ends(&dev, &k, ways.iter().copied())?;
     crate::kcheck35::held_scans(&dev)?;
     println!("scancheck: every way holds");
     Ok(())
@@ -1415,6 +1551,23 @@ mod tests {
         let mut wren = CachePlan { in_place: false, ram: total, ..plan };
         assert!(host_budget(&args(&["--host-memory", "0.0003"]), &mut wren).unwrap_err().msg.contains("only the Hummingbird level"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// scancheck's prompts that end inside a chunk (`ScanIn::ending`) see the mistake they are for, by the state and by what the next tokens read of it: the chunk's sum at its 32nd place is the last token's own where that
+    /// token is the only one, and out of the check's bounds behind 7, 21 and 31; a state as exact as 32 bits have it is inside them.
+    #[test]
+    fn a_prompts_end_inside_a_chunk_tells_a_sum_taken_at_the_chunks_end() {
+        let each = MAMBA2_HEAD * MAMBA2_STATE;
+        for full in [1, 7, 21, 31] {
+            let n = BEFORE + full;
+            let i = ScanIn::ending(64, 8, n);
+            let (state, next) = i.ends(n);
+            let off = |got: &[f64]| (furthest(each, &state, got), furthest(AFTER * MAMBA2_HEAD, &next, &i.after(n, got)));
+            let (s, y) = off(&state.iter().map(|&x| x as f32 as f64).collect::<Vec<_>>());
+            assert!(s < 1e-7 && y < 1e-6, "{full}: {s:.1e} {y:.1e}");
+            let (s, y) = off(&i.ended_late(n, &state));
+            assert_eq!([s, y].map(|x| x > SCAN_STATE_OFF), [full > 1; 2], "{full}: {s:.1e} {y:.1e}");
+        }
     }
 }
 
