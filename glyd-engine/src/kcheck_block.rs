@@ -1,7 +1,9 @@
-//! `glyd-engine blockdraftcheck [--plant conv|walk|sure]`: a block draft model's kernels (kernels/block_draft.cu) against the CPU reference's definitions
+//! `glyd-engine blockdraftcheck [--plant conv|walk|sure|beside|draws]`: a block draft model's kernels (kernels/block_draft.cu) against the CPU reference's definitions
 //! (src/runtime/reference/mtp.rs) on made-up values: the convolutions of both sides at several widths, taps, groups and counts of rows (blocks of a pass one after
-//! another, the last one cut short), each value bf16 of the reference's sum or the one beside it; and the tokens chosen among pairs, with every candidate's
-//! score. `--plant conv` gives the kernel the other side of the weights and `--plant walk` another token before the first row: each must fail.
+//! another, the last one cut short), each value bf16 of the reference's sum or the one beside it; and the tokens chosen among pairs for several sequences in
+//! one launch, with every candidate's score. `--plant conv` gives the kernel the other side of the weights, `--plant walk` another token before the first rows,
+//! `--plant beside` each sequence a wrong token before its rows, `--plant sure` leaves a candidate out of the sums, and `--plant draws` gives
+//! each row its number a row later: each must fail.
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Result};
@@ -80,8 +82,30 @@ fn conv(dev: &Dev, k: &KernBlockDraft, r: &mut Values, c: BlockConv, (d, n, bloc
     Ok((worst, apart))
 }
 
-/// One form of the choice among pairs over `rows` rows of `vocab` logits: the largest relative difference of a score, whether every token is the reference's,
-/// in how many rows it is not the row's largest logit, and the largest relative difference of a row's sum over its candidates. `plant`: the walk's fault; `short`: the sum's, a candidate left out.
+/// The sequences whose guessing rows a launch chooses the tokens of, `rows` in all: of the first the half of them, of the second one, of the third the rest. Each its first row and how many.
+fn sequences(rows: usize) -> Vec<(usize, usize)> {
+    let a = rows.div_ceil(2);
+    [(0, a), (a, 1), (a + 1, rows.saturating_sub(a + 1))].into_iter().filter(|x| x.0 < rows && x.1 > 0).collect()
+}
+
+/// The lists of the sequences `of` as the kernel reads them, with the token before each one's first row: every second one's named by its row among those of a step.
+fn lists(of: &[(usize, usize)], last: &[u32]) -> Result<Buf> {
+    let mut v: Vec<i32> = of.iter().flat_map(|x| [x.0 as i32, x.1 as i32]).collect();
+    v.extend(last.iter().enumerate().map(|(i, &t)| if i % 2 == 0 { t as i32 } else { -1 - i as i32 }));
+    v.extend(last.iter().enumerate().map(|(i, &t)| if i % 2 == 0 { 0 } else { t as i32 }));
+    let b = Buf::new(4 * v.len())?;
+    b.write(0, &v)?;
+    Ok(b)
+}
+
+/// Where in `lists` the sequences' rows are, the tokens before them, and the step's.
+fn at(b: &Buf, n: usize) -> (u64, u64, u64) {
+    (b.ptr, b.ptr + 8 * n as u64, b.ptr + 12 * n as u64)
+}
+
+/// One form of the choice among pairs over `rows` rows of `vocab` logits, of several sequences in one launch: the largest relative difference of a score, whether every token is the reference's,
+/// in how many rows it is not the row's largest logit, and the largest relative difference of a row's sum over its candidates. `plant`: the walk's fault; `short`: the sum's, a candidate left out;
+/// `beside`: the sequences', each with a wrong token before its rows.
 fn pairs(
     dev: &Dev,
     kern: &Kern,
@@ -89,11 +113,20 @@ fn pairs(
     r: &mut Values,
     p: PairPick,
     (vocab, rows): (usize, usize),
-    (plant, short): (bool, bool),
+    (plant, short, beside): (bool, bool, bool),
 ) -> Result<(f32, bool, usize, f64)> {
     let logits: Vec<f32> = (0..rows * vocab).map(|_| 4.0 * r.next()).collect();
     let (h, before, after) = (r.some(rows * p.rank, 1.0), r.some(vocab * p.rank, 0.5), r.some(vocab * p.rank, 0.5));
-    let last = 7u32;
+    let of = sequences(rows);
+    let last: Vec<u32> = (0..of.len() as u32).map(|i| 7 + 11 * i).collect();
+    let mut given = last.clone();
+    if plant {
+        given.iter_mut().for_each(|t| *t += 1);
+    }
+    if beside {
+        given.rotate_left(1);
+    }
+    let told = lists(&of, &given)?;
     let gl = Buf::new(4 * logits.len())?;
     gl.write(0, &logits)?;
     let (cand, val) = (Buf::zeroed(4 * rows * TOPK)?, Buf::zeroed(4 * rows * TOPK)?);
@@ -102,9 +135,9 @@ fn pairs(
     // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
     unsafe {
         kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
-        let from = if plant { last + 1 } else { last };
         let state = if p.state { gh.ptr } else { 0 };
-        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), from, rows, (out.ptr, scores.ptr, sums.ptr), (0, 0, 0))?;
+        let (tables, to) = ((gb.ptr, ga.ptr, vocab), (out.ptr, scores.ptr, sums.ptr));
+        k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, tables, at(&told, of.len()), of.len(), to, (0, 0, 0), 0)?;
     }
     dev.sync()?;
     let (mut gt, mut gs, mut gc, mut sum) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK], vec![0f64; rows]);
@@ -118,8 +151,11 @@ fn pairs(
     w.put("pair_hidden", &[p.rank, p.rank], one);
     w.put("pair_before", &[vocab, p.rank], before);
     w.put("pair_after", &[vocab, p.rank], after);
-    let (mut worst, mut same, mut moved, mut prev, mut far) = (0f32, true, 0usize, last, 0f64);
+    let (mut worst, mut same, mut moved, mut prev, mut far) = (0f32, true, 0usize, 0u32, 0f64);
     for j in 0..rows {
+        if let Some(i) = of.iter().position(|x| x.0 == j) {
+            prev = last[i];
+        }
         let want = pair_scores(&p, &w, &h[j * p.rank..][..p.rank], prev, &logits[j * vocab..][..vocab])?;
         let mut best = 0;
         for c in 0..p.top {
@@ -141,11 +177,14 @@ fn pairs(
 }
 
 /// The same choice for replies that draw: each row's token drawn among its candidates by their scores, whose row is the kernel's own, with the number of its place (`sampler::emu::guess_of`): how many
-/// tokens, sums or lists of what a token was drawn from are others than the host's, of how many. A row past the numbers takes its best score.
+/// tokens, sums or lists of what a token was drawn from are others than the host's, of how many. A row past the numbers takes its best score. Every sequence has an ask of its own; in every second
+/// launch its first row's number is found by the place of the token before it (the sequence i's the number i), in the others it is the ask's first.
 ///
 /// `plant`: the kernel is given each row's number a row later, a mistake that has to be seen.
 fn drawn(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick, (vocab, rows): (usize, usize), plant: bool) -> Result<(usize, usize)> {
     use crate::sampler::{emu, GuessAsk, GuessList, Sampler};
+    // (the place of the token that each sequence's first number is for)
+    const FROM: usize = 10;
     let logits: Vec<f32> = (0..rows * vocab).map(|_| 4.0 * r.next()).collect();
     let (h, before, after) = (r.some(rows * p.rank, 1.0), r.some(vocab * p.rank, 0.5), r.some(vocab * p.rank, 0.5));
     let gl = Buf::new(4 * logits.len())?;
@@ -153,22 +192,34 @@ fn drawn(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
     let (cand, val) = (Buf::zeroed(4 * rows * TOPK)?, Buf::zeroed(4 * rows * TOPK)?);
     let (gh, gb, ga) = (held(&h)?, held(&before)?, held(&after)?);
     let (out, scores, sums) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows * p.top)?, Buf::zeroed(8 * rows)?);
-    let (asks, points) = (Buf::zeroed(std::mem::size_of::<GuessAsk>())?, Buf::zeroed(8 * rows)?);
-    let lists = Buf::zeroed(std::mem::size_of::<GuessList>() * rows)?;
+    let of = sequences(rows);
+    let told = lists(&of, &vec![7; of.len()])?;
+    let (asks, points, places) =
+        (Buf::zeroed(std::mem::size_of::<GuessAsk>() * of.len())?, Buf::zeroed(8 * (rows + of.len() * of.len()))?, Buf::zeroed(4 * of.len())?);
+    let kept = Buf::zeroed(std::mem::size_of::<GuessList>() * rows)?;
     let (mut made, mut apart) = (0, 0);
     for (turn, base) in emu::samplings().into_iter().filter(|p| p.temperature > 0.0).enumerate() {
-        let s = Sampler::new(crate::sampler::Params { seed: turn as u64, ..base }, &[]);
-        let told = s.guess_draws(0, 0, rows - 1).expect("a draw that turns on the row alone");
-        asks.write(0, &[GuessAsk { list: 0, ..told.ask(0, 1.0) }])?;
-        let mut numbers = told.points.clone();
+        // (the numbers a sequence passes over, and its draws: one fewer than its rows)
+        let skip = |i: usize| if turn % 2 == 0 { 0 } else { i };
+        let draws: Vec<_> = (0..of.len())
+            .map(|i| {
+                let s = Sampler::new(crate::sampler::Params { seed: (turn * of.len() + i) as u64, ..base.clone() }, &[]);
+                s.guess_draws(FROM, 0, skip(i) + of[i].1 - 1).expect("a draw that turns on the row alone")
+            })
+            .collect();
+        let first = |i: usize| draws[..i].iter().map(|d| d.points.len()).sum::<usize>();
+        asks.write(0, &(0..of.len()).map(|i| GuessAsk { list: of[i].0 as i32, ..draws[i].ask(first(i), 1.0) }).collect::<Vec<_>>())?;
+        let mut numbers: Vec<u64> = draws.iter().flat_map(|d| d.points.iter().copied()).collect();
         numbers.rotate_right(plant as usize);
         points.write(0, &numbers)?;
+        places.write(0, &(0..of.len()).map(|i| (FROM - 2 + skip(i)) as i32).collect::<Vec<i32>>())?;
         // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
         unsafe {
             kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
             let state = if p.state { gh.ptr } else { 0 };
-            let given = (out.ptr, scores.ptr, sums.ptr);
-            k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, (gb.ptr, ga.ptr, vocab), 7, rows, given, (asks.ptr, points.ptr, lists.ptr))?;
+            let (tables, to) = ((gb.ptr, ga.ptr, vocab), (out.ptr, scores.ptr, sums.ptr));
+            let (drawn, pos) = ((asks.ptr, points.ptr, kept.ptr), if turn % 2 == 0 { 0 } else { places.ptr });
+            k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, tables, at(&told, of.len()), of.len(), to, drawn, pos)?;
         }
         dev.sync()?;
         let (mut gt, mut gs, mut gc, mut sum) = (vec![0i32; rows], vec![0f32; rows * p.top], vec![0i32; rows * TOPK], vec![0f64; rows]);
@@ -177,24 +228,25 @@ fn drawn(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
         scores.read(0, &mut gs)?;
         cand.read(0, &mut gc)?;
         let mut from = vec![GuessList { n: -1, tok: 0, sum: 0, w: [0; TOPK], id: [0; TOPK] }; rows];
-        lists.read(0, &mut from)?;
+        kept.read(0, &mut from)?;
         for j in 0..rows {
             let mut row = vec![f32::NEG_INFINITY; vocab];
             (0..p.top).for_each(|c| row[gc[j * TOPK + c] as usize] = gs[j * p.top + c]);
-            let (want, share, kept) = match told.points.get(j) {
+            let i = of.iter().rposition(|x| x.0 <= j).expect("a row of a sequence");
+            let (want, share, right) = match draws[i].points.get(skip(i) + j - of[i].0) {
                 Some(&point) => {
-                    let (mut list, at) = emu::guess_of(&row, &told.ask(0, 1.0), point);
+                    let (mut list, at) = emu::guess_of(&row, &draws[i].ask(0, 1.0), point);
                     // (the row's other tokens stand at minus infinity: where nothing cuts the row they are on the host's list, with no weight, and on none of the kernel's)
                     list.truncate(p.top);
                     let sum = list.iter().map(|x| x.1).sum::<u64>();
                     let same = (0..list.len()).all(|k| (from[j].id[k] as u32, from[j].w[k]) == list[k]);
-                    let kept = same && (from[j].n as usize, from[j].tok as u32, from[j].sum) == (list.len(), list[at].0, sum);
-                    (list[at].0 as i32, sum as f64 / list[at].1 as f64, kept)
+                    let right = same && (from[j].n as usize, from[j].tok as u32, from[j].sum) == (list.len(), list[at].0, sum);
+                    (list[at].0 as i32, sum as f64 / list[at].1 as f64, right)
                 }
                 None => (emu::top(&row)[0].0 as i32, sum[j], from[j].n == 0),
             };
             made += 1;
-            apart += (gt[j] != want || sum[j] != share || !kept) as usize;
+            apart += (gt[j] != want || sum[j] != share || !right) as usize;
         }
     }
     Ok((apart, made))
@@ -203,18 +255,20 @@ fn drawn(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
 /// The check: whether every line passed.
 pub fn run(a: &crate::args::Args) -> Result<bool> {
     let plant = match a.flag("plant") {
-        None => [false; 4],
-        Some(p) => match ["conv", "walk", "sure", "draws"].map(|x| x == p) {
-            [false, false, false, false] => return err(format!("--plant {p}: conv, walk, sure or draws")),
-            one => one,
-        },
+        None => (false, (false, false, false), false),
+        Some("conv") => (true, (false, false, false), false),
+        Some("walk") => (false, (true, false, false), false),
+        Some("sure") => (false, (false, true, false), false),
+        Some("beside") => (false, (false, false, true), false),
+        Some("draws") => (false, (false, false, false), true),
+        Some(p) => return err(format!("--plant {p}: conv, walk, sure, beside or draws")),
     };
     let dev = Dev::new(0)?;
     let (kern, k) = (Kern::load(&dev)?, KernBlockDraft::load(&dev)?);
     let mut r = Values(0x2026_1225_0000_0002);
     let mut ok = true;
     for (taps, group, d, n, block) in [(2, 16, 6656, 16, 16), (2, 16, 6656, 40, 16), (1, 8, 1024, 5, 8), (3, 32, 4096, 16, 16), (4, 16, 1040, 9, 4)] {
-        let (worst, apart) = conv(&dev, &k, &mut r, BlockConv { taps, group }, (d, n, block), plant[0])?;
+        let (worst, apart) = conv(&dev, &k, &mut r, BlockConv { taps, group }, (d, n, block), plant.0)?;
         let good = worst <= ULPS;
         ok &= good;
         println!(
@@ -225,16 +279,17 @@ pub fn run(a: &crate::args::Args) -> Result<bool> {
     }
     let forms = [(256, 16, 202_048, 15, true), (64, 16, 4096, 15, true), (40, 5, 4096, 7, true), (512, 64, 32_768, 4, true), (512, 64, 131_072, 7, false)];
     for (rank, top, vocab, rows, state) in forms {
-        let (worst, same, moved, far) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), (plant[1], plant[2]))?;
+        let (worst, same, moved, far) = pairs(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), plant.1)?;
         let good = worst <= SCORE && same && moved > 0 && far <= SURE;
         ok &= good;
         println!(
-            "{} the choice among pairs{}, {top} candidates at rank {rank}, {rows} rows of {vocab}: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e}), the farthest sum {far:.1e} (at most {SURE:.0e})",
+            "{} the choice among pairs{}, {top} candidates at rank {rank}, {rows} rows of {vocab} for {} sequences: {} the reference's, {moved} of them not their row's largest logit, the farthest score {worst:.1e} apart (at most {SCORE:.0e}), the farthest sum {far:.1e} (at most {SURE:.0e})",
             if good { "ok  " } else { "FAIL" },
             if state { "" } else { " without the rows' states" },
+            sequences(rows).len(),
             if same { "every token" } else { "NOT every token" }
         );
-        let (apart, made) = drawn(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), plant[3])?;
+        let (apart, made) = drawn(&dev, &kern, &k, &mut r, PairPick { rank, top, state }, (vocab, rows), plant.2)?;
         ok &= apart == 0;
         println!("{} the same drawn for replies that draw: {apart} of {made} not the host's", if apart == 0 { "ok  " } else { "FAIL" });
     }

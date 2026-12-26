@@ -6196,6 +6196,14 @@ impl Dyn {
         if let Some(f) = self.follows.as_ref().filter(|f| f.reads_moved() && std::ptr::eq(p, &self.big) && moves(rows_moved, n)) {
             f.keep_states(self, n)?;
         }
+        // (a block drafter's, some rows of each sequence's block, are listed: in one launch for all of them)
+        let listed = if std::ptr::eq(p, &self.big) { 0 } else { self.kblock.as_ref().map_or(0, block::BlockRun::moves) };
+        let rows_moved: &[usize] = if listed == 0 {
+            rows_moved
+        } else {
+            self.move_listed(p, listed, n, rows_moved.len())?;
+            &[]
+        };
         for (j, &src) in rows_moved.iter().enumerate().rev() {
             let dst = n - rows_moved.len() + j;
             if dst != src {

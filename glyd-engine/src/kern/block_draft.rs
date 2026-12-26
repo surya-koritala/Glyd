@@ -48,14 +48,15 @@ impl KernBlockDraft {
         launch!(self.conv, grid, [256, 1, 1], s; x, w, base, y, d as i32, c.taps as i32, c.group as i32, side as i32, block as i32)
     }
 
-    /// The tokens of a block's `rows` rows after the token `last`, chosen one after another by `p`'s scores: each row's `TOPK` largest logits and their tokens
-    /// (`Kern::topk_rows`'s `cand` int32 and `val` f32, of which the first `p.top` are candidates), `h` bf16 [rows, rank] the rows' states projected (0 where they are no part
-    /// of a score: `PairPick::state`), `before`
-    /// and `after` bf16 [vocab, rank]; `out` int32 [rows]; `scores` f32 [rows, top], or 0: not kept; `sums` f64 [rows], or 0: a row's sum of exp(score - the largest). `drawn`: the ask of a sequence whose
-    /// reply draws and the list its numbers are in (`sampler::GuessAsk`), by which each row's token is drawn from the scores; 0, 0: the token of the best.
+    /// The tokens of the guessing rows of `n` sequences' blocks, in one launch: sequence b's rows are named by two int32 of `spans` (its first and how many), and their tokens chosen one after another by
+    /// `p`'s scores, the first after the token `last[b]` (int32; below 0: the one at `tok[-1 - last[b]]`). Each row's `TOPK` largest logits and their tokens (`Kern::topk_rows`'s `cand` int32 and `val` f32, of
+    /// which the first `p.top` are candidates), `h` bf16 [., rank] the rows' states projected (0 where they are no part of a score: `PairPick::state`), `before` and `after` bf16 [vocab, rank]; `out` int32
+    /// a row; `scores` f32 [., top], or 0: not kept; `sums` f64 a row, or 0: a row's sum of exp(score - the largest). `drawn`: the asks of the sequences whose replies draw, one each, the list their
+    /// numbers are in (`sampler::GuessAsk`), and where what the guesses are drawn from goes, by which each row's token is drawn from the scores; 0, 0, 0: the token of the best. `pos` (int32 a sequence): its
+    /// first guess is of the token two places after that one, and has the number that is for it; 0: its first guess has its ask's first number.
     ///
     /// # Safety
-    /// Live device buffers of the sizes said; every candidate below `vocab`.
+    /// Live device buffers of the sizes said, every row named one of theirs; every candidate below `vocab`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn pairs(
         &self,
@@ -64,10 +65,11 @@ impl KernBlockDraft {
         (cand, val): (u64, u64),
         h: u64,
         (before, after, vocab): (u64, u64, usize),
-        last: u32,
-        rows: usize,
+        (spans, last, tok): (u64, u64, u64),
+        n: usize,
         (out, scores, sums): (u64, u64, u64),
         drawn: (u64, u64, u64),
+        pos: u64,
     ) -> Result<()> {
         if let Some(why) = pairs_refused(p) {
             return err(why);
@@ -75,8 +77,11 @@ impl KernBlockDraft {
         if p.state != (h != 0) {
             return err(format!("a choice among pairs whose scores {} the rows' states", if p.state { "lack" } else { "take none of" }));
         }
-        let threads = p.rank.div_ceil(32) as u32 * 32;
+        if n == 0 {
+            return Ok(());
+        }
+        let threads = p.rank.max(p.top).div_ceil(32) as u32 * 32;
         let (cs, rank, top) = (crate::kern::TOPK as i32, p.rank as i32, p.top as i32);
-        launch!(self.pairs, [1, 1, 1], [threads.max(p.top.div_ceil(32) as u32 * 32), 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, last as i32, rows as i32, out, scores, sums, drawn.0, drawn.1, drawn.2)
+        launch!(self.pairs, [n as u32, 1, 1], [threads, 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, spans, last, tok, out, scores, sums, drawn.0, drawn.1, pos, drawn.2)
     }
 }
