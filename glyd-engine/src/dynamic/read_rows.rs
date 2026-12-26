@@ -214,12 +214,17 @@ impl Dyn {
             && !self.products_held()
     }
 
+    /// Where the rows of a pass of which few are read end (`End`), whatever pass runs.
+    pub(super) fn rows_end(&self) -> Option<End> {
+        End::of_part(&self.big, self.follows.as_ref().and(self.draft.as_ref()).map(|dr| head::state(&dr.p.d)))
+    }
+
     /// Where the rows that nothing reads end in this pass of part `p` over `n` rows, whose head reads `head`; None: every row runs to the end.
     pub(super) fn end_of(&self, p: &Part, n: usize, head: usize, mode: pieces::Mode) -> Option<End> {
         if !self.few.asked.get() || head >= n || !std::ptr::eq(p, &self.big) {
             return None;
         }
-        let end = End::of_part(p, self.follows.as_ref().and(self.draft.as_ref()).map(|dr| head::state(&dr.p.d)))?;
+        let end = self.rows_end()?;
         // (a pass of pieces, whose graphs are of all its rows, can leave them between two)
         let between = || pieces::role(&p.d.layers[end.at.0][end.at.1]) == pieces::Role::Cut;
         match mode {

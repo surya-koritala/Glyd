@@ -24,12 +24,13 @@ namespace dh {
 // them read from global memory) and behind them the five bounds that say which are whose step's. A thread a row block fetches them, beside the one that feeds the rest, and a warp has 256 bytes, zero between two steps, that
 // its lanes hand each other the exceptions in.
 // WIDE, a head's: the sums go out as they are, a float each.
-// TALL: a warpgroup's two sets of sums are of the same 64 outputs over 2 ROWS rows, not of 128 outputs over ROWS. The tensor cores do the same work; the weights a warp makes for it are half as many, for each serves twice
-// the rows, and so are the bytes of the matrix a stage holds, beside twice the rows' values. A commit then holds two pieces of 16 columns (PAIR), one after the other to the same sums.
+// TALL: a warpgroup's two sets of sums are of the same 64 outputs over 2 ROWS rows, not of 128 outputs over ROWS, and one instruction adds to both. The tensor cores do the same work; the weights a warp makes for it are half
+// as many, for each serves twice the rows, and so are the bytes of the matrix a stage holds, beside twice the rows' values. A commit then holds two pieces of 16 columns (PAIR), one after the other to the same sums. In a cluster
+// (CL 2) each block copies half of the rows to both.
 template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ = false, bool WIDE_ = false, bool TALL_ = false> struct Form {
     static constexpr bool EXACT = EXACT_, WIDE = WIDE_, TALL = TALL_;
     static_assert(!WIDE_ || !TOGETHER_);
-    static_assert(!TALL_ || (CL_ == 1 && BITS_ != 12 && !TOGETHER_ && !WIDE_), "no such tile is launched");
+    static_assert(!TALL_ || (CL_ <= 2 && BITS_ != 12 && !TOGETHER_ && !WIDE_), "no such tile is launched");
     static constexpr int SETS = TALL ? 1 : 2, HALVES = 2 / SETS;  // (row blocks of 64 outputs a warpgroup, and how many times ROWS rows each is multiplied by)
     static constexpr bool FEW = ROWS_ <= 64;  // (a step's rows: blocks that share a tile hand over the sums of the rows there are, not of all the tile has)
     static constexpr int BITS = BITS_, HIGH = 128 * (BITS - 4);  // (a step's bytes of the bits above a code's low four, which come before those)
@@ -44,6 +45,9 @@ template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ 
     static_assert(NS >= 2, "a stage is filled while another is read");
 };
 
+// Whether `weights` has room for a bf16 scale: of a size under 128, however small (what is lost of a small one is said there).
+__device__ __forceinline__ bool has_room(uint32_t scale) { return (scale & 0x7FFFu) < 0x4300u; }
+
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 // d [64, ROWS] += (or = where `acc` is 0) the products of 64 outputs by ROWS rows over 16 columns: the weights in registers, the rows in shared memory at the descriptor `at`.
 #define DH_RA "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31"
@@ -54,6 +58,8 @@ template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ 
 #define DH_DC "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79])
 #define DH_RD "%80, %81, %82, %83, %84, %85, %86, %87"
 #define DH_DD "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87])
+#define DH_RH "%64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127"
+#define DH_DH "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
 #define DH_RS "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15"
 #define DH_DS "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
 #define DH_WGMMA(ROWS, REGS, OUTS, A0, A1, A2, A3, AT, ACC) \
@@ -67,6 +73,7 @@ DH_WGMMA(64, DH_RA, DH_DA, "%32", "%33", "%34", "%35", "%36", "%37")
 DH_WGMMA(128, DH_RA ", " DH_RB, DH_DA DH_COMMA DH_DB, "%64", "%65", "%66", "%67", "%68", "%69")
 DH_WGMMA(160, DH_RA ", " DH_RB ", " DH_RC, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC, "%80", "%81", "%82", "%83", "%84", "%85")
 DH_WGMMA(176, DH_RA ", " DH_RB ", " DH_RC ", " DH_RD, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC DH_COMMA DH_DD, "%88", "%89", "%90", "%91", "%92", "%93")
+DH_WGMMA(256, DH_RA ", " DH_RB ", " DH_RH, DH_DA DH_COMMA DH_DB DH_COMMA DH_DH, "%128", "%129", "%130", "%131", "%132", "%133")
 
 typedef __nv_bfloat162 bf2;
 __device__ __forceinline__ bf2 as_bf2(uint32_t v) { return *reinterpret_cast<const bf2*>(&v); }
@@ -84,10 +91,6 @@ struct Scales {
         }
     }
 };
-// 0x43004300 in a register. As a number the compiler knows, a code's mask and the exponents laid over it are two instructions, for one of them holds one such number; a multiplying warp makes its weights beside products that
-// leave it few instructions, so that one less in each pair of weights is felt. (A grid has one layer: `gridDim.z` is 1, which the compiler does not know.)
-__device__ __forceinline__ uint32_t exponents_of_128() { return 0x43004300u - 1u + gridDim.z; }
-
 // v's lower half twice, or its upper one: written so, an fma that reads them picks the half itself.
 template <int UPPER> __device__ __forceinline__ bf2 twice_the_half(uint32_t v) {
     uint32_t r;
@@ -96,38 +99,60 @@ template <int UPPER> __device__ __forceinline__ bf2 twice_the_half(uint32_t v) {
     return as_bf2(r);
 }
 
-// How a layout's weights are made of their codes. With bf16 scales an exponent is laid over each code, so that it is a number, and one subtraction takes that and the middle of the layout's codes away. With exact ones a code
-// needs none: bf16's lowest eight bits, read as a whole number n, are n x 2^-133 throughout, below the normal numbers (n under 128) and in the first of them, and fma takes such numbers as they are. So a masked pair of codes
-// is a pair of bf16, and one fma makes it the codes less eight, of 2^-SMALLER of their size; the scales are made as much larger, in their exponents. (A bf16 scale would need a multiplication for that.)
-// Of every scale word with every base from 5 to 233, with every code in every place, the weights have the bits of the layout's own definition (read on a GPU of class 8.9, 2026-12-26: 5 is where a scale's last bits begin to be
-// lost, as they are with an exponent laid over, and past 233 a scale would have to be larger than bf16's numbers). src/dense_hopper.rs `layout` holds a pack to it.
+// How a layout's weights are made of their codes. A code needs no exponent laid over it to be a number: bf16's lowest eight bits, read as a whole number n, are n x 2^-133 throughout, below the normal numbers (n under 128) and
+// in the first of them, and fma takes such numbers as they are. So a masked pair of codes is a pair of bf16.
+// With bf16 scales one fma is the whole weight, rounded once: code x S - middle x S, whose second part is exact. S x 2^133 would be past bf16's range, so the weights are made of 1/`UNIT` of their size; the sums are of that size too,
+// and are multiplied by it where they go out (`whole`). A power of two moves no bit of either, but of a sum under 2^-114, which stands below fp32's normal numbers in the loop: of those nothing is promised.
+// With exact scales one fma makes the codes less eight, of 2^-SMALLER of their size, and the scales are made as much larger, in their exponents: these weights and their sums have their own size.
+// Read on a GPU of class 8.9, 2026-12-26, against the layout's own definition: every bf16 scale whose size is 0 or from 2^-114 up to 128, at four, five and six bits, and every exact scale word with every base from 5 to 233, with
+// every code in every place. (5 is where an exact scale's last bits begin to be lost, and past 233 it would have to be larger than bf16's numbers.) src/dense_hopper.rs holds a pack to both ends of the bases, and to the upper end of the scales (`EXACT_BASES`, `has_room`).
+// A bf16 scale under 2^-114 is let in too, for packs have them: a group of 32 weights that are all but empty has one, and there are whole matrices with some hundreds of such groups in many thousands. Of 1/`UNIT` of their size such
+// weights stand below bf16's normal numbers, where its steps are 2^-133: each is within 2^-121 of what Fmt::decode gives, and the smallest become 0. In a sum with any weight of an ordinary size that is far below the last bit of fp32. A sum of
+// such weights alone, which is 2^-109 of its inputs or less, is off by as much, and never infinite or no number.
+constexpr float UNIT = 4096.f;
 constexpr uint32_t SMALLER = 6;
-// What `weights` is given in a register: bf16's exponent of 128, or -1/8, twice.
-template <class C> __device__ __forceinline__ uint32_t number_held() { return C::EXACT ? 0xBE00BE00u - 1u + gridDim.z : exponents_of_128(); }
+template <class C> __device__ __forceinline__ float whole(float sum) { return C::LOSSLESS || C::EXACT ? sum : sum * UNIT; }
+
+// The two scales of a lane's word, of pairs 0 and 1 and of pairs 2 and 3 of 32 columns, as `weights` wants them. EXACT: `Scales` of a base `SMALLER` above the pack's, `a` and `b`. Else the scale times 2^121 (`a`), and times
+// 2^117 for a code that stands four bits up (`b`, at four bits), and times the middle of the layout's codes, less and of 1/`UNIT` of its size (`c`).
+template <class C> struct Made {
+    uint32_t a, b, c;
+    __device__ __forceinline__ void set(uint32_t sc, uint32_t base) {
+        if constexpr (C::EXACT) {
+            Scales s;
+            s.template set<true>(sc, base);
+            a = s.hi, b = s.rest, c = 0;
+        } else {
+            constexpr uint32_t LESS = 0x8000u | (uint32_t)(127 + C::BITS - 1 - 12) << 7;
+            a = bits(__hmul2(as_bf2(sc), as_bf2(0x7C007C00u))), b = C::BITS == 4 ? bits(__hmul2(as_bf2(sc), as_bf2(0x7A007A00u))) : 0, c = bits(__hmul2(as_bf2(sc), as_bf2(LESS * 0x00010001u)));
+        }
+    }
+};
+// -1/8 twice in a register, as a number the compiler does not know. (One instruction holds one number of its own: two in one are two instructions, on every pair of weights, beside products that leave a processor few. A grid has
+// one layer: `gridDim.z` is 1.)
+__device__ __forceinline__ uint32_t an_eighth_less() { return 0xBE00BE00u - 1u + gridDim.z; }
 
 // The eight weights of 16 columns that a lane holds of a row block: `lo` the low four bits of their codes (pair r at bits 4 r and 16 + 4 r), `hi` the bits above those (BITS - 4 of each, pair r at bits (BITS - 4) r and as
-// far above 16), `sc` their scales (EXACT: of a base `SMALLER` above the pack's), `in_a_register` from `number_held`. Into `a` in wgmma's order (pairs 0, 2, 1, 3), each weight the bits Fmt::decode gives it.
-template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t hi, const Scales& sc, uint32_t in_a_register, uint32_t (&a)[4]) {
-    if constexpr (!C::EXACT) {
-        constexpr int H = C::BITS - 4;
-        constexpr uint32_t MIDDLE = 0x43004300u | (0x00010001u << (C::BITS - 1)), MASK = ((1u << H) - 1) * 0x00010001u;
-        const bf2 middle = as_bf2(MIDDLE);  // (a code under bf16's exponent of 128, less 128 and the middle of the layout's codes)
-        const bf2 h0 = as_bf2(__byte_perm(sc.hi, 0, 0x1010)), h1 = as_bf2(__byte_perm(sc.hi, 0, 0x3232));
-        const auto code = [&](int r) {
-            uint32_t v = ((lo >> (4 * r)) & 0x000F000Fu) | in_a_register;
-            if (H > 0) v |= ((hi >> (H * r)) & MASK) << 4;
-            return __hsub2(as_bf2(v), middle);
-        };
-        a[0] = bits(__hmul2(code(0), h0)), a[2] = bits(__hmul2(code(1), h0)), a[1] = bits(__hmul2(code(2), h1)), a[3] = bits(__hmul2(code(3), h1));
-    } else {
-        const auto weight = [&](auto pair) {
-            constexpr int r = decltype(pair)::value, UPPER = r >> 1, UP = r & 1;  // (UP: the pair stands four bits up in its half of the word, sixteen times as large, and is taken there)
-            const bf2 k = __hfma2(as_bf2((UPPER ? lo >> 8 : lo) & (UP ? 0x00F000F0u : 0x000F000Fu)), as_bf2(UP ? 0x7D007D00u : 0x7F007F00u), as_bf2(in_a_register));
-            // (a code by a scale's last four bits is exact, four bits by four: one rounding of the sum of both products is the rounded product of the code and the whole scale)
-            return bits(__hfma2(k, twice_the_half<UPPER>(sc.hi), __hmul2(k, twice_the_half<UPPER>(sc.rest))));
-        };
-        a[0] = weight(std::integral_constant<int, 0>()), a[2] = weight(std::integral_constant<int, 1>()), a[1] = weight(std::integral_constant<int, 2>()), a[3] = weight(std::integral_constant<int, 3>());
-    }
+// far above 16), `sc` their scales, `eighth` from `an_eighth_less`. Into `a` in wgmma's order (pairs 0, 2, 1, 3), each weight the bits Fmt::decode gives it, of the size that `whole` undoes.
+template <class C> __device__ __forceinline__ void weights(uint32_t lo, uint32_t hi, const Made<C>& sc, uint32_t eighth, uint32_t (&a)[4]) {
+    constexpr int H = C::BITS - 4;
+    const auto weight = [&](auto pair) {
+        constexpr int r = decltype(pair)::value, UPPER = r >> 1;
+        if constexpr (H > 0) {
+            const uint32_t above = H * r >= 4 ? hi >> (H * r - 4) : hi << (4 - H * r), v = ((lo >> (4 * r)) & 0x000F000Fu) | (above & (((1u << H) - 1) << 4) * 0x00010001u);
+            return bits(__hfma2(as_bf2(v), twice_the_half<UPPER>(sc.a), twice_the_half<UPPER>(sc.c)));
+        } else {
+            constexpr bool UP = r & 1;  // (the pair stands four bits up in its half of the word, sixteen times as large, and is taken there)
+            const bf2 v = as_bf2((UPPER ? lo >> 8 : lo) & (UP ? 0x00F000F0u : 0x000F000Fu));
+            if constexpr (!C::EXACT) return bits(__hfma2(v, twice_the_half<UPPER>(UP ? sc.b : sc.a), twice_the_half<UPPER>(sc.c)));
+            else {
+                const bf2 k = __hfma2(v, as_bf2(UP ? 0x7D007D00u : 0x7F007F00u), as_bf2(eighth));
+                // (a code by a scale's last four bits is exact, four bits by four: one rounding of the sum of both products is the rounded product of the code and the whole scale)
+                return bits(__hfma2(k, twice_the_half<UPPER>(sc.a), __hmul2(k, twice_the_half<UPPER>(sc.b))));
+            }
+        }
+    };
+    a[0] = weight(std::integral_constant<int, 0>()), a[2] = weight(std::integral_constant<int, 1>()), a[1] = weight(std::integral_constant<int, 2>()), a[3] = weight(std::integral_constant<int, 3>());
 }
 
 // Sums of many inputs. The tensor cores round towards zero each time they add products to a sum in fp32, so that a sum of many inputs in a row leans towards zero, in step with their number (over a real prompt's inputs on an
@@ -318,7 +343,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             const uint32_t to = base + sl * C::SLOT, bar = full + 8 * sl;
             if (j >= NS) glib::mbar_wait(empty + 8 * sl, (j / NS - 1) & 1);
             glib::mbar_expect_tx(bar, C::XB + C::BLOCKS * (C::LOSSLESS ? 4 * C::STEP : C::BLOCK));
-            if constexpr (CL > 1) glib::tma_2d_mc(to + rank * (C::XB / CL), &xmap, s * 64, t * NT + rank * (NT / CL), bar, (uint16_t)((1 << CL) - 1));
+            if constexpr (CL > 1) glib::tma_2d_mc(to + rank * (C::XB / CL), &xmap, s * 64, t * TILE + rank * (TILE / CL), bar, (uint16_t)((1 << CL) - 1));
             else
 #pragma unroll
                 for (int h = 0; h < C::HALVES; h++) glib::tma_2d(to + h * NT * 128, &xmap, s * 64, t * TILE + h * NT, bar);
@@ -344,8 +369,8 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     for (int i = 0; i < 2 * F; i++) d[i / F][i % F] = 0.f;
     constexpr int R = C::PAIR, KS = 4 / R;  // (pieces of 16 columns a commit, commits a stage)
     uint32_t A[2][R][C::SETS][4];
-    Scales held[C::SETS];
-    const uint32_t in_a_register = number_held<C>();
+    Made<C> held[C::SETS];
+    const uint32_t eighth = an_eighth_less();
     const auto keep_d = [&]() {
 #pragma unroll
         for (int i = 0; i < 2 * F; i++) asm volatile("" : "+f"(d[i / F][i % F])::"memory");
@@ -383,7 +408,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
         }
         constexpr int ALL = R * C::SETS;
         uint32_t lo[ALL], hi[ALL];
-        Scales sc[ALL];
+        Made<C> sc[ALL];
 #pragma unroll
         for (int i = 0; i < ALL; i++) {
             const int b = i % C::SETS, k = kk * R + i / C::SETS;
@@ -392,11 +417,11 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             lo[i] = *reinterpret_cast<const uint32_t*>(step + C::HIGH + (w >> 1) * 256 + lane * 8 + (w & 1) * 4), hi[i] = 0;
             if (C::BITS == 5) hi[i] = reinterpret_cast<const uint32_t*>(step)[lane] >> (4 * w);
             if (C::BITS == 6) hi[i] = reinterpret_cast<const uint32_t*>(step)[lane + 32 * (w >> 1)] >> (8 * (w & 1));
-            if (!(k & 1)) held[b].template set<C::EXACT>(*reinterpret_cast<const uint32_t*>(p + 4 * C::STEP + (k >> 1) * 128 + (lane >> 2) * 16 + w * 4), twice);
+            if (!(k & 1)) held[b].set(*reinterpret_cast<const uint32_t*>(p + 4 * C::STEP + (k >> 1) * 128 + (lane >> 2) * 16 + w * 4), twice);
             sc[i] = held[b];
         }
 #pragma unroll
-        for (int i = 0; i < ALL; i++) weights<C>(lo[i], hi[i], sc[i], in_a_register, a[i / C::SETS][i % C::SETS]);
+        for (int i = 0; i < ALL; i++) weights<C>(lo[i], hi[i], sc[i], eighth, a[i / C::SETS][i % C::SETS]);
     };
     const auto let_go = [&](int j) {  // (warp 0's first lanes, one on each block of the cluster: the products of all four warps are done, so their reads are)
         const uint32_t go = w == 0 && lane < CL, bar = empty + 8 * (j % NS);
@@ -418,7 +443,11 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 keep_d(), keep_a(A[kk & 1]);
                 glib::wg_fence();
 #pragma unroll
-                for (int i = 0; i < 2 * R; i++) wgmma(d[i / R], A[kk & 1][i % R][i / R % C::SETS], desc + 2 * (kk * R + i % R) + (C::TALL ? i / R * NT * 8 : 0), j != begin || kk > 0 || i % R > 0);  // (a descriptor counts in 16 bytes)
+                for (int i = 0; i < C::SETS * R; i++) {  // (a descriptor counts in 16 bytes)
+                    const int k = kk * R + i % R, add = j != begin || k > 0;
+                    if constexpr (C::TALL) wgmma(reinterpret_cast<float (&)[2 * F]>(d), A[kk & 1][i][0], desc + 2 * k, add);
+                    else wgmma(d[i / R], A[kk & 1][i % R][i / R], desc + 2 * k, add);
+                }
                 asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
                 const bool more = kk < KS - 1 || j + 1 < end;
                 if (kk == KS - 1 && more) glib::mbar_wait(full + 8 * ((j + 1) % NS), ((j + 1) / NS) & 1);
@@ -474,7 +503,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 const auto part = [&](int64_t b, int i) { return place(b) + ((i & 1) * (NT / 8) + (i >> 1)) * 128 * WG + tid; };
                 const auto write = [&](int i, const float (&v)[4]) {
 #pragma unroll
-                    for (int u = 0; u < 4; u++) out[(i - from) * 512 + (2 * (lane & 3) + (u & 1)) * 64 + 16 * w + (lane >> 2) + 8 * (u >> 1)] = __float2bfloat16_rn(v[u]);
+                    for (int u = 0; u < 4; u++) out[(i - from) * 512 + (2 * (lane & 3) + (u & 1)) * 64 + 16 * w + (lane >> 2) + 8 * (u >> 1)] = __float2bfloat16_rn(whole<C>(v[u]));
                 };
                 if (sharers <= 2) add_parts<8, 2>(from, to, first, fin, part, write);
                 else add_parts<4, 4>(from, to, first, fin, part, write);
@@ -515,7 +544,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 #pragma unroll
                     for (int h = 0; h < 2; h++)
 #pragma unroll
-                        for (int c = 0; c < 2; c++) turn[(8 * jn + 2 * (lane & 3) + c) * 64 + 16 * w + (lane >> 2) + 8 * h] = d[b][4 * jn + 2 * h + c];
+                        for (int c = 0; c < 2; c++) turn[(8 * jn + 2 * (lane & 3) + c) * 64 + 16 * w + (lane >> 2) + 8 * h] = whole<C>(d[b][4 * jn + 2 * h + c]);
                 glib::bar_sync<128>(2 + wg);
 #pragma unroll
                 for (int i = 0; i < NT / 8; i++) {
@@ -533,7 +562,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 #pragma unroll
                     for (int h = 0; h < 2; h++)
 #pragma unroll
-                        for (int c = 0; c < 2; c++) out[(8 * jn + 2 * (lane & 3) + c) * 64 * C::SETS + (C::TALL ? NT : 1) * 64 * b + 16 * w + (lane >> 2) + 8 * h] = __float2bfloat16_rn(d[b][4 * jn + 2 * h + c]);
+                        for (int c = 0; c < 2; c++) out[(8 * jn + 2 * (lane & 3) + c) * 64 * C::SETS + (C::TALL ? NT : 1) * 64 * b + 16 * w + (lane >> 2) + 8 * h] = __float2bfloat16_rn(whole<C>(d[b][4 * jn + 2 * h + c]));
             glib::bar_sync<128>(2 + wg);
 #pragma unroll
             for (int i = 0; i < NT / 8; i++) {
@@ -558,18 +587,22 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 MANY_ROWS(128l4, false, 4, 128, 1, 5, false, 194816)
 MANY_ROWS(160l4, false, 4, 160, 1, 4, false, 201984)
 MANY_ROWS(176l4, false, 4, 176, 2, 4, false, 218368)
-// (tall ones, 256 rows by 128 outputs a block)
-#define TALL_ROWS(NAME, EXACT, BITS, SHARED_BYTES) \
+// (tall ones, 256 rows by 128 outputs a block, and by two blocks that read the rows together)
+#define TALL_ROWS(NAME, EXACT, BITS, CL, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
         unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
-        using Tall = dh::Form<EXACT, BITS, 128, 1, 4, false, false, true>; \
+        using Tall = dh::Form<EXACT, BITS, 128, CL, 4, false, false, true>; \
         static_assert(Tall::SHARED == SHARED_BYTES && Tall::THREADS == 384 && Tall::NS == 4, "src/dense_hopper.rs `SHARED`"); \
         dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
-TALL_ROWS(256l4, false, 4, 218368)
-TALL_ROWS(256l5, false, 5, 222464)
-TALL_ROWS(256l6, false, 6, 226560)
-TALL_ROWS(256l4h, true, 4, 218368)
+TALL_ROWS(256l4, false, 4, 1, 218368)
+TALL_ROWS(256l5, false, 5, 1, 222464)
+TALL_ROWS(256l6, false, 6, 1, 226560)
+TALL_ROWS(256l4h, true, 4, 1, 218368)
+TALL_ROWS(256pl4, false, 4, 2, 218368)
+TALL_ROWS(256pl5, false, 5, 2, 222464)
+TALL_ROWS(256pl6, false, 6, 2, 226560)
+TALL_ROWS(256pl4h, true, 4, 2, 218368)
 MANY_ROWS(128l5, false, 5, 128, 1, 5, false, 205056)
 MANY_ROWS(160l5, false, 5, 160, 1, 4, false, 210176)
 MANY_ROWS(176l5, false, 5, 176, 2, 4, false, 226560)
@@ -584,6 +617,13 @@ MANY_ROWS(128wl4, false, 4, 128, 1, 5, true, 194816)
 MANY_ROWS(128wl5, false, 5, 128, 1, 5, true, 205056)
 MANY_ROWS(128wl6, false, 6, 128, 1, 5, true, 215296)
 MANY_ROWS(128wl4h, true, 4, 128, 1, 5, true, 194816)
+
+// *outside = 1 where one of the 2 `words` bf16 scales at `scales` is none that the kernels above have room for (`dh::has_room`); src/dense_hopper.rs reads it once a matrix.
+extern "C" __global__ void scales_outside(const unsigned int* scales, long long words, unsigned int* outside) {
+    bool bad = false;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < words; i += (long long)gridDim.x * blockDim.x) bad |= !dh::has_room(scales[i] & 0xFFFFu) || !dh::has_room(scales[i] >> 16);
+    if (bad) *outside = 1;
+}
 
 // The lossless layout's: tiles of 128 and of 160 rows, of three stages. (Of 176 no more than two would have room, and one alone would be read while the other is filled.)
 #define MANY_ROWS_LOSSLESS(NAME, ROWS, MOST, WIDE, SHARED_BYTES) \

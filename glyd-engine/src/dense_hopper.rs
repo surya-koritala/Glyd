@@ -38,15 +38,27 @@ struct Tile {
     copy: u32,
     cluster: u32,
 }
-const TILES: [Tile; 4] = [
+const TILES: [Tile; 5] = [
     Tile { rows: 128, outputs: OUTPUTS, copy: 128, cluster: 1 },
     Tile { rows: 160, outputs: OUTPUTS, copy: 160, cluster: 1 },
     Tile { rows: 176, outputs: OUTPUTS, copy: 88, cluster: 2 },
     Tile { rows: 256, outputs: OUTPUTS / 2, copy: 128, cluster: 1 },
+    Tile { rows: 256, outputs: OUTPUTS / 2, copy: 128, cluster: 2 },
 ];
 
 /// The tall tile among them (kernels/dense_hopper.cu, `TALL`): the weights a block makes serve twice the rows. The lossless layout has none.
 const TALL: usize = 3;
+
+/// The same tile by pairs of blocks that read their rows from memory together, half of them each.
+const PAIRS: usize = 4;
+
+/// The most inputs of a pass, rows by columns, that they read: about as many as the GPU's second-level cache holds. Of 23.6 million (3,840 x 15,360 at 1,536 rows, exact four bits) they were the faster, of 31.5 the tile of 176,
+/// which reads them half as often. (H100 PCIe, 2026-12-26: 81 products at 177 to 2,048 rows, a launch alone.)
+const PAIRS_INPUTS: usize = 24_000_000;
+
+/// The place in `SHARED` of the exact four-bit layout, whose weights cost the most to make. In it the pairs were the fastest tile or level with it at 41 products
+/// of 16 to 118 million weights, all but the one past `PAIRS_INPUTS`. In the others the matrices of fewer than `TALL_LARGE` weights lost by them more often than they gained, and the larger ones gained for one tile alone.
+const EXACT: usize = 3;
 
 /// The tile that a cluster's blocks read together.
 const CLUSTERED: usize = 2;
@@ -73,8 +85,12 @@ const TALL_INPUTS: usize = 9_000_000;
 pub const HEAD_ROWS: usize = TILES[0].rows;
 
 /// A block's shared memory by layout (four, five and six bits, the exact four) and tile (the kernels' assertions hold them to these).
-const SHARED: [[u32; 4]; 4] =
-    [[194_816, 201_984, 218_368, 218_368], [205_056, 210_176, 226_560, 222_464], [215_296, 218_368, 198_912, 226_560], [194_816, 201_984, 218_368, 218_368]];
+const SHARED: [[u32; TILES.len()]; 4] = [
+    [194_816, 201_984, 218_368, 218_368, 218_368],
+    [205_056, 210_176, 226_560, 222_464, 222_464],
+    [215_296, 218_368, 198_912, 226_560, 226_560],
+    [194_816, 201_984, 218_368, 218_368, 218_368],
+];
 
 /// The product of a step's 17 to `STEP_ROWS` rows (kernels/dense_hopper.cu, `STEP_ROWS`): its rows, and a block's shared memory as `SHARED`'s layouts. Its blocks have `THREADS` threads and `OUTPUTS` outputs, one a processor.
 pub const STEP_ROWS: usize = 64;
@@ -308,7 +324,8 @@ impl FedTiles {
 /// The kernels.
 pub struct DenseHopper {
     // [as `SHARED`][`TILES`]
-    kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 4]; 4],
+    kernels: [[ByArgs<ArgsOf<crate::kt::manyrows128l4>>; TILES.len()]; 4],
+    outside: ByArgs<ArgsOf<crate::kt::scales_outside>>,
     // [as `SHARED`]: the first tile's, whose sums go out as they are; and the lossless layout's (None where `lossless` is)
     wide: [ByArgs<ArgsOf<crate::kt::manyrows128l4>>; 4],
     lossless_wide: Option<ByArgs<ArgsOf<crate::kt::manyrows128l12>>>,
@@ -332,10 +349,12 @@ pub struct DenseHopper {
     on: bool,
     sms: u32,
     /// The blocks of each tile's kernel that the GPU runs at once.
-    blocks: [u32; 4],
-    /// Whether the tall tile is among them (false: a development build's GLYD_ENGINE_MANY_ROWS=wide).
-    tall: bool,
-    /// The one tile that every product of the block layouts is made of (a development build's GLYD_ENGINE_MANY_ROWS=128, 160, 176 or 256), to time each beside the one `tile` picks.
+    blocks: [u32; TILES.len()],
+    /// How many of the tiles a product is made of, the first of them: all, or without the pairs of tall ones (a development build's GLYD_ENGINE_MANY_ROWS=alone) or without any tall one (=wide).
+    kinds: usize,
+    /// Where the scales lie, first byte and end, of the matrices in four, five and six bits that these kernels have room for (`read_scales`), in the order of their places.
+    roomy: Vec<(u64, u64)>,
+    /// The one tile that every product of the block layouts is made of (a development build's GLYD_ENGINE_MANY_ROWS=128, 160, 176, 256 or pairs), to time each beside the one `tile` picks.
     only: Option<usize>,
 }
 
@@ -378,6 +397,19 @@ fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
         TALL
     } else {
         wide
+    }
+}
+
+/// The same with the pairs of tall tiles, for a matrix in layout `l` of `SHARED`'s: in the exact one, and in the others for one tile of a large matrix, they stand in for the tile that `tile` names where theirs have no more room
+/// for rows and the pass no more inputs than `PAIRS_INPUTS`.
+fn tile_in(l: usize, rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
+    let i = tile(rows, cols, m, kinds.min(PAIRS));
+    let room = |i: usize| m.next_multiple_of(TILES[i].rows);
+    let gains = l == EXACT || rows * cols >= TALL_LARGE && m <= TILES[PAIRS].rows;
+    if kinds > PAIRS && gains && room(PAIRS) <= room(i) && m * cols <= PAIRS_INPUTS && tiles_of(PAIRS, rows, m) * TILES[PAIRS].cluster as usize <= COUNTS {
+        PAIRS
+    } else {
+        i
     }
 }
 
@@ -453,6 +485,46 @@ fn fed_blocks(sms: u32, rows: usize, cols: usize) -> u32 {
 /// most 248 there. No release's weights are near either end: 233 is a scale of 2^106.
 const EXACT_BASES: std::ops::RangeInclusive<u32> = 16..=254 - 15 - 6;
 
+/// Where the bf16 scales of a pack in four, five or six bits lie, first byte and end: one for each 32 weights of a row. None of an exact pack, whose scales count from a base, nor of another layout.
+pub(crate) fn scales(w: &Pack) -> Option<(u64, u64)> {
+    match (&w.words, layout(w)?) {
+        (Words::Tiered { blocks, .. }, (l, _)) if l < 3 => Some((*blocks, blocks + (w.rows * w.cols / 32 * 2) as u64)),
+        _ => None,
+    }
+}
+
+/// Whether these kernels have room for a bf16 scale (kernels/dense_hopper.cu `has_room`, which `DenseHopper::read_scales` runs on the GPU).
+fn room_for(scale: u16) -> bool {
+    scale & 0x7fff < 0x4300
+}
+
+/// The places of `copied` whose scales these kernels have room for, whichever matrix lies there: a place where one of them lies in part that has a scale of no room is none of them. In any order. And the names of those matrices.
+fn roomy_places<'a, N>(copied: impl Iterator<Item = (N, (u64, u64), &'a [u16])>) -> (Vec<(u64, u64)>, Vec<N>) {
+    // (a piece at a time, each read to its end: a processor then takes many scales at once)
+    let has_room = |scales: &[u16]| scales.chunks(1 << 12).all(|c| c.iter().fold(true, |all, &x| all & room_for(x)));
+    let (roomy, not): (Vec<_>, Vec<_>) = copied.map(|(name, of, scales)| (name, of, has_room(scales))).partition(|x| x.2);
+    let across = |of: (u64, u64)| not.iter().any(|(_, n, _)| of.0 < n.1 && n.0 < of.1);
+    (roomy.into_iter().map(|x| x.1).filter(|&of| !across(of)).collect(), not.into_iter().map(|x| x.0).collect())
+}
+
+/// `places`, which are in the order of their first bytes, with those that touch made one.
+fn joined(places: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (at, end) in places {
+        match out.last_mut() {
+            Some(last) if at <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((at, end)),
+        }
+    }
+    out
+}
+
+/// Whether the bytes `of` lie in one of `places` (as `joined` gives them): a matrix's own, or those of a slice of its rows.
+fn within(places: &[(u64, u64)], of: (u64, u64)) -> bool {
+    let i = places.partition_point(|p| p.0 <= of.0);
+    i > 0 && of.1 <= places[i - 1].1
+}
+
 /// The number of the kernels' layout and the exponent its scales count from, of a pack they read.
 fn layout(w: &Pack) -> Option<(usize, u32)> {
     let Words::Tiered { tiers, .. } = w.words else { return None };
@@ -466,17 +538,17 @@ fn layout(w: &Pack) -> Option<(usize, u32)> {
 }
 
 impl DenseHopper {
-    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows, =wide makes these without the tall tile, and =128, 160, 176 or 256 of that tile alone; GLYD_ENGINE_STEP_ROWS says which a step's have (`Steps`).
+    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows, =alone makes these without the pairs of tall tiles, =wide without the tall tile, and =128, 160, 176, 256 or pairs of that tile alone; GLYD_ENGINE_STEP_ROWS says which a step's have (`Steps`).
     pub fn load(dev: &Dev) -> Result<Option<DenseHopper>> {
         let off = |v: Option<String>| v.as_deref() == Some("0");
         if !measured(dev.cc, dev.sms) {
             return Ok(None);
         }
         let kernels = [
-            kernels!(dev, manyrows128l4, manyrows160l4, manyrows176l4, manyrows256l4),
-            kernels!(dev, manyrows128l5, manyrows160l5, manyrows176l5, manyrows256l5),
-            kernels!(dev, manyrows128l6, manyrows160l6, manyrows176l6, manyrows256l6),
-            kernels!(dev, manyrows128l4h, manyrows160l4h, manyrows176l4h, manyrows256l4h),
+            kernels!(dev, manyrows128l4, manyrows160l4, manyrows176l4, manyrows256l4, manyrows256pl4),
+            kernels!(dev, manyrows128l5, manyrows160l5, manyrows176l5, manyrows256l5, manyrows256pl5),
+            kernels!(dev, manyrows128l6, manyrows160l6, manyrows176l6, manyrows256l6, manyrows256pl6),
+            kernels!(dev, manyrows128l4h, manyrows160l4h, manyrows176l4h, manyrows256l4h, manyrows256pl4h),
         ];
         let sms = dev.sms as u32;
         let mut blocks = TILES.each_ref().map(|t| sms / t.cluster * t.cluster);
@@ -494,8 +566,16 @@ impl DenseHopper {
             k.allow_smem(shared[0])?;
         }
         let many = crate::tune!("GLYD_ENGINE_MANY_ROWS");
-        let only = many.as_deref().and_then(|v| v.parse().ok()).and_then(|n: usize| TILES.iter().position(|t| t.rows == n));
-        let (tall, on) = (many.as_deref() != Some("wide"), !off(many));
+        let only = match many.as_deref() {
+            Some("pairs") => Some(PAIRS),
+            word => word.and_then(|v| v.parse().ok()).and_then(|n: usize| TILES.iter().position(|t| t.rows == n)),
+        };
+        let kinds = match many.as_deref() {
+            Some("wide") => TALL,
+            Some("alone") => PAIRS,
+            _ => TILES.len(),
+        };
+        let on = !off(many);
         // (GLYD_ENGINE_HEAD_MANY=0, a development build's: a head's rows go by a step's products, 64 at a time, as before)
         let heads = !off(crate::tune!("GLYD_ENGINE_HEAD_MANY"));
         let lossless = if on && many_lossless() {
@@ -535,6 +615,7 @@ impl DenseHopper {
         };
         Ok(Some(DenseHopper {
             kernels,
+            outside: dev.by_args::<crate::kt::scales_outside>()?,
             wide,
             lossless_wide,
             heads,
@@ -548,23 +629,57 @@ impl DenseHopper {
             on,
             sms,
             blocks,
-            tall,
+            kinds,
+            roomy: Vec::new(),
             only,
         }))
     }
 
-    /// The tiles that the products of the block layouts are made of here.
-    fn kinds(&self) -> usize {
-        if self.tall {
-            TILES.len()
-        } else {
-            TALL
+    /// Reads the scales of those of `packs` that are in four, five and six bits, once, before the first product by them. The kernels make such a weight of 1/4,096 of its size, by one fma with a scale that must stand 2^121 times
+    /// as large in bf16: so there is room for a scale under 128 (kernels/dense_hopper.cu `has_room`, and what it says of the smallest ones). A matrix with a larger scale, or one that was never read, stays the library's (`reads`):
+    /// the names of the first are returned, for the caller to say. No release's weights are near that; a scale of 128 is one of weights past a thousand.
+    /// `packs`: each with what it is called. `copied`: the matrices that are copied to the GPU before each product by them, their places there and the scales that will lie in them, read where they are now (`DenseRam::held`).
+    pub fn read_scales<'a, 'b, N>(
+        &mut self,
+        s: Stream,
+        packs: impl Iterator<Item = (N, &'a Pack)>,
+        copied: impl Iterator<Item = (N, (u64, u64), &'b [u16])>,
+    ) -> Result<Vec<N>> {
+        let mut of: Vec<((u64, u64), N)> = packs.filter_map(|(name, p)| Some((scales(p)?, name))).collect();
+        of.sort_by_key(|x| x.0);
+        of.dedup_by_key(|x| x.0);
+        let outside = Buf::zeroed(of.len().max(1) * 4)?;
+        for (i, &((at, end), _)) in of.iter().enumerate() {
+            let words = ((end - at) / 4) as i64;
+            // (a block for every 65,536 words, as far as the GPU has places for them)
+            let blocks = words.div_euclid(1 << 16).clamp(1, 8 * self.sms as i64) as u32;
+            // SAFETY: a pack's scales (`scales`), and a word of `outside`, which lives until the launches are done.
+            unsafe { launch!(self.outside, [blocks, 1, 1], [256, 1, 1], s; at, words, outside.ptr + i as u64 * 4)? };
         }
+        crate::dev::sync_stream(s)?;
+        let mut bad = vec![0u32; of.len()];
+        outside.read(0, &mut bad)?;
+        let (mut roomy, mut none) = roomy_places(copied);
+        for ((at, name), bad) in of.into_iter().zip(bad) {
+            if bad == 0 {
+                roomy.push(at);
+            } else {
+                none.push(name);
+            }
+        }
+        roomy.sort_unstable();
+        self.roomy = joined(roomy.into_iter());
+        Ok(none)
     }
 
-    /// The tile of a product of `m` rows by a matrix of `rows` by `cols` in a block layout.
-    fn tile(&self, rows: usize, cols: usize, m: usize) -> usize {
-        self.only.unwrap_or_else(|| tile(rows, cols, m, self.kinds()))
+    /// Whether these kernels have room for the scales of `w`, a matrix `fits` said yes to: read (`read_scales`), or an exact pack's, whose base says it (`EXACT_BASES`).
+    fn has_room(&self, w: &Pack) -> bool {
+        scales(w).is_none_or(|of| within(&self.roomy, of))
+    }
+
+    /// The tile of a product of `m` rows by `w`, a matrix in block layout `l`.
+    fn tile(&self, l: usize, w: &Pack, m: usize) -> usize {
+        self.only.unwrap_or_else(|| tile_in(l, w.rows as usize, w.cols as usize, m, self.kinds))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -576,7 +691,7 @@ impl DenseHopper {
     /// it, the library's packed one, never the dense product of the matrix unpacked first: that was the slower way at every count below some 384 rows where both were measured (the lossless layout, of which
     /// it was not measured, keeps its ways there: `Dyn::decoded_way`).
     pub fn reads(&self, w: &Pack) -> bool {
-        self.on && DenseHopper::fits(w) || self.reads_lossless(w)
+        self.on && DenseHopper::fits(w) && self.has_room(w) || self.reads_lossless(w)
     }
 
     /// `reads` of a matrix in the lossless layout.
@@ -596,8 +711,11 @@ impl DenseHopper {
             let fed = self.fed.as_ref().filter(|_| m > STEP_ROWS).and_then(|t| t.most(w));
             return fed.or(self.tiles.as_ref().map(|t| t.most)).unwrap_or(STEP_ROWS);
         }
-        let (rows, cols) = (w.rows as usize, w.cols as usize);
-        TILES[if w.is_twelve() { tile(rows, cols, m, LOSSLESS_TILES) } else { self.tile(rows, cols, m) }].rows
+        let i = match layout(w) {
+            Some((l, _)) => self.tile(l, w, m),
+            None => tile(w.rows as usize, w.cols as usize, m, LOSSLESS_TILES),
+        };
+        TILES[i].rows
     }
 
     /// Whether a product of `m` rows by `w` is this one.
@@ -621,7 +739,7 @@ impl DenseHopper {
             let (rows, cols) = (w.rows as usize, w.cols as usize);
             return DenseHopper::fits(w) && (tiles_take(rows, cols, m, tiles.most) || self.fed.as_ref().is_some_and(|t| fed_take(rows, cols, m, t.all)));
         }
-        let fits = DenseHopper::fits(w) || self.lossless_step.is_some() && exceptions(w).is_some() && w.rows % 64 == 0 && w.cols % 64 == 0;
+        let fits = DenseHopper::fits(w) && self.has_room(w) || self.lossless_step.is_some() && exceptions(w).is_some() && w.rows % 64 == 0 && w.cols % 64 == 0;
         self.steps.is_some() && (17..=STEP_ROWS).contains(&m) && fits && step_shape(w.rows as usize, w.cols as usize)
     }
 
@@ -713,9 +831,12 @@ impl DenseHopper {
             return self.run_lossless(s, w, x, to, m, ws, done);
         }
         let (Words::Tiered { blocks, .. }, Some((l, base))) = (&w.words, layout(w)) else { return err("a product of many rows of a layout it does not read") };
+        if !self.has_room(w) {
+            return err("a product of many rows of a matrix whose scales it has no room for, or did not read");
+        }
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         // (so few rows are one of the first tile, whichever matrix it is)
-        let i = if wide { 0 } else { self.tile(rows, cols, m) };
+        let i = if wide { 0 } else { self.tile(l, w, m) };
         let (t, k, shared) = (&TILES[i], if wide { &self.wide[l] } else { &self.kernels[l][i] }, SHARED[l][i]);
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, t.copy))?;
         let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
@@ -792,12 +913,45 @@ mod tests {
         assert!(TILES[..LOSSLESS_TILES].iter().all(|t| t.cluster == 1));
     }
 
+    /// Which passes of 177, 256, 257, 512, 768, 1,024, 1,536, 2,048 and 4,096 rows take the pairs of tall tiles in the exact layout, by matrix.
+    const PAIRED: [(usize, usize, [bool; 9]); 8] = [
+        (30720, 3840, [true, true, false, true, true, true, true, true, true]),
+        (3840, 15360, [true, true, false, true, true, true, true, false, false]),
+        (8192, 3840, [true, true, false, true, true, true, true, true, true]),
+        (3840, 4096, [true, true, false, true, true, true, true, true, true]),
+        (39936, 6656, [true, true, false, true, true, true, true, true, false]),
+        (6656, 19968, [true, true, false, true, true, true, false, false, false]),
+        (10240, 6656, [true, true, false, true, true, true, true, true, false]),
+        (6656, 4096, [true, true, false, true, true, true, true, true, true]),
+    ];
+
+    /// In the exact layout the pairs of tall tiles take what the GPU's cache holds the inputs of, and in the others one tile of a large matrix; never with more room for rows than the tile they stand in for.
+    #[test]
+    fn pairs_of_tall_tiles_take_the_layout_they_gain_in() {
+        for (rows, cols, by) in PAIRED {
+            let all = [177, 256, 257, 512, 768, 1024, 1536, 2048, 4096];
+            assert_eq!(all.map(|m| tile_in(EXACT, rows, cols, m, TILES.len()) == PAIRS), by, "{rows} x {cols}");
+            for m in FROM..=4096 {
+                let before = tile(rows, cols, m, TILES.len());
+                let of = |l| tile_in(l, rows, cols, m, TILES.len());
+                assert!(
+                    of(EXACT) == before || of(EXACT) == PAIRS && m.next_multiple_of(256) <= m.next_multiple_of(TILES[before].rows),
+                    "{rows} x {cols}, {m} rows"
+                );
+                let one = rows * cols >= TALL_LARGE && (177..=256).contains(&m);
+                assert!((0..EXACT).all(|l| of(l) == if one { PAIRS } else { before }), "{rows} x {cols}, {m} rows");
+                // (without them, a development build's)
+                assert!((0..SHARED.len()).all(|l| tile_in(l, rows, cols, m, PAIRS) == before), "{rows} x {cols}, {m} rows");
+            }
+        }
+    }
+
     /// What the kernels' source says of a block's shared memory: `most` stages or as many as fit, each the rows' values and the weights of its row blocks; the turned sums, which are of as many bytes whichever way a tile lies;
     /// and the barriers.
     #[test]
     fn a_tiles_shared_memory_is_its_sources() {
         for (l, bits) in [4, 5, 6, 4].into_iter().enumerate() {
-            for (i, (t, most)) in TILES.iter().zip([5, 4, 4, 4]).enumerate() {
+            for (i, (t, most)) in TILES.iter().zip([5, 4, 4, 4, 4]).enumerate() {
                 let slot = (t.rows * 128 + t.outputs / 64 * (4 * 128 * bits + 256)).next_multiple_of(1024);
                 let rest = 1024 + 2 * t.rows * t.outputs + 256;
                 assert_eq!(SHARED[l][i] as usize, rest + slot * most.min((227 * 1024 - rest) / slot), "{} rows, {bits} bits", t.rows);
@@ -812,6 +966,7 @@ mod tests {
         for (rows, cols) in [(512, 4096), (30720, 3840), (248_320, 2560)] {
             for m in FROM..=HEAD_ROWS {
                 assert_eq!([TILES.len(), LOSSLESS_TILES].map(|kinds| tile(rows, cols, m, kinds)), [0, 0], "{rows} x {cols}, {m} rows");
+                assert!((0..SHARED.len()).all(|l| tile_in(l, rows, cols, m, TILES.len()) == 0), "{rows} x {cols}, {m} rows");
             }
         }
         assert_eq!(FROM, crate::fold::WIDE_ROWS as usize + 1);
@@ -834,6 +989,118 @@ mod tests {
         assert!(include_str!("../kernels/dense_hopper.cu").contains(&format!("constexpr uint32_t SMALLER = {};", 254 - 15 - EXACT_BASES.end())));
         // (the others have bf16 scales and no base: any of them is read)
         assert_eq!([INT4_TAG, INT5_TAG, INT6_TAG].map(|tag| layout(&w(tag, 0))), [Some((0, 0)), Some((1, 0)), Some((2, 0))]);
+    }
+
+    /// A matrix in four, five or six bits takes these products where its own scales were read and have room, and so does a slice of its rows; one beside it does not, nor one that reaches past what was read.
+    #[test]
+    fn a_matrix_whose_scales_were_not_read_stays_the_librarys() {
+        let w = |tag: u32, blocks: u64, rows: i64| Pack {
+            data: 4096,
+            words: Words::Tiered { blocks, block_base: 0, tiers: [tag << 24, 117, 0] },
+            rows,
+            cols: 2560,
+        };
+        // (128 rows of 2,560 weights have 80 scales each)
+        assert_eq!([INT4_TAG, INT5_TAG, INT6_TAG].map(|tag| scales(&w(tag, 4096, 128))), [Some((4096, 4096 + 128 * 80 * 2)); 3]);
+        assert_eq!(scales(&w(INT4H_TAG, 4096, 128)), None);
+        let bytes = 128 * 80 * 2;
+        let places = joined([(4096, 4096 + bytes), (4096 + bytes / 2, 4096 + bytes), (1 << 20, (1 << 20) + bytes)].into_iter());
+        assert_eq!(places, [(4096, 4096 + bytes), (1 << 20, (1 << 20) + bytes)]);
+        let roomy = |blocks: u64, rows: i64| within(&places, scales(&w(INT6_TAG, blocks, rows)).unwrap());
+        assert!(roomy(4096, 128) && roomy(4096, 64) && roomy(4096 + bytes / 2, 64) && roomy(1 << 20, 128));
+        assert!(
+            !roomy(4096, 192)
+                && !roomy(4096 + bytes / 2, 128)
+                && !roomy(4096 + bytes, 64)
+                && !roomy(1024, 128)
+                && !roomy((1 << 20) - 64, 64)
+                && !roomy(1 << 21, 64)
+        );
+        assert!(!within(&[], (4096, 8192)));
+    }
+
+    /// The weights of a scale under 2^-114, of which the kernels say how far they are off (kernels/dense_hopper.cu, above `UNIT`): their own steps in f64, each rounded to bf16 as the GPU rounds it, over every such scale and every
+    /// code of the three layouts; and that the scales from there on lose nothing.
+    #[test]
+    fn a_small_scales_weights_are_off_by_little() {
+        // (the nearest bf16, of two as near the even one; its normal numbers begin at 2^-126, and their steps go on below)
+        let bf = |v: f64| {
+            let step = 2f64.powi((v.abs().log2().floor() as i32).max(-126) - 7);
+            if v == 0.0 {
+                0.0
+            } else {
+                (v / step).round_ties_even() * step
+            }
+        };
+        let of = |scale: u16| if scale < 0x80 { scale as f64 * 2f64.powi(-133) } else { (128 + (scale & 0x7f)) as f64 * 2f64.powi((scale >> 7) as i32 - 134) };
+        let (mut most, mut none) = (0f64, 0);
+        for bits in [4, 5, 6] {
+            let middle = 1 << (bits - 1);
+            for scale in 0..0x0700u16 {
+                let (a, c) = (bf(of(scale) * 2f64.powi(121)), bf(-of(scale) * middle as f64 / 4096.0));
+                for code in 0..2 * middle {
+                    let (made, true_) = (bf(code as f64 * 2f64.powi(-133) * a + c) * 4096.0, bf((code - middle) as f64 * of(scale)));
+                    if scale < 0x0680 {
+                        most = most.max((made - true_).abs());
+                        none += (made == 0.0 && true_ != 0.0) as i32;
+                    } else {
+                        assert_eq!(made, true_, "{bits} bits, scale {scale:#06x}, code {code}");
+                    }
+                }
+            }
+        }
+        assert!(most <= 2f64.powi(-121) && most > 2f64.powi(-123) && none > 0, "off by {:.2} times 2^-121 at most, {none} became 0", most * 2f64.powi(121));
+    }
+
+    /// The scales there is room for are the same on the GPU, where most matrices' are read, and here; and the very small ones that a published pack has in matrices of ordinary weights are among them, so that such a matrix keeps
+    /// these products.
+    #[test]
+    fn a_pack_with_a_few_very_small_scales_keeps_these_products() {
+        assert!(include_str!("../kernels/dense_hopper.cu").contains("bool has_room(uint32_t scale) { return (scale & 0x7FFFu) < 0x4300u; }"));
+        // (29 x 2^-133 and a scale of about 2^-117, as they stand in two matrices of such a pack among some hundred thousand others)
+        let mut scales = vec![0x3c12u16; 20_000];
+        (scales[84], scales[85], scales[19_999]) = (0x001d, 0x801d, 0x04ee);
+        let at = (4096, 4096 + 40_000);
+        assert_eq!(roomy_places(std::iter::once(((), at, &scales[..]))), (vec![at], vec![]));
+        scales[7] = 0x4300;
+        assert_eq!(roomy_places(std::iter::once(((), at, &scales[..]))), (vec![], vec![()]));
+    }
+
+    /// Layers that are copied to one place in turn: a matrix takes these products where every scale that ever lies in its place has room, and stays the library's where one layer has a scale outside, in that matrix or in another
+    /// that lies across it. The other places keep them.
+    #[test]
+    fn a_place_that_layers_share_is_theirs_where_every_layer_has_room() {
+        assert_eq!(
+            [0x0000, 0x8000, 0x0001, 0x801d, 0x067f, 0x3f80, 0x42ff, 0xc2ff, 0x4300, 0xc300, 0x7f80, 0xffff].map(room_for),
+            [true, true, true, true, true, true, true, true, false, false, false, false]
+        );
+        let good = vec![0x3c12u16; 5000];
+        // (two matrices a layer, their scales at the same bytes in every layer; a third layer's first is as long as both)
+        let (a, b, c) = ((4096, 14_096), (14_336, 24_336), (32_768, 42_768));
+        let read = |layers: &[&[((u64, u64), &[u16])]]| {
+            roomy_places(layers.iter().enumerate().flat_map(|(l, of)| of.iter().map(move |&(at, scales)| ((l, at), at, scales))))
+        };
+        let placed = |layers: &[&[((u64, u64), &[u16])]]| joined(read(layers).0.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter());
+        assert_eq!(placed(&[&[(a, &good), (b, &good), (c, &good)], &[(a, &good), (b, &good)]]), [a, b, c]);
+        for at in [0, 4095, 4096, 4999] {
+            let mut outside = good.clone();
+            outside[at] = 0x4300;
+            // the layer with it is the last, the first, the only one of the place
+            let theirs = placed(&[&[(a, &good), (b, &good), (c, &good)], &[(a, &good), (b, &outside)]]);
+            assert_eq!(theirs, [a, c]);
+            // (it alone is named)
+            assert_eq!(read(&[&[(a, &good), (b, &good), (c, &good)], &[(a, &good), (b, &outside)]]).1, [(1, b)]);
+            assert!(within(&theirs, a) && !within(&theirs, b) && within(&theirs, c));
+            assert_eq!(placed(&[&[(a, &outside), (b, &good)], &[(a, &good), (b, &good)]]), [b]);
+            assert_eq!(placed(&[&[(a, &good), (c, &outside)]]), [a]);
+            // it lies across both places of the other layers
+            let long = [&outside[..], &good].concat();
+            assert_eq!(placed(&[&[(a, &good), (b, &good), (c, &good)], &[((8192, 8192 + 20_000), &long)]]), [c]);
+        }
+        // (a long matrix that has room is a place of its own, with those it lies across)
+        let long = [&good[..], &good].concat();
+        assert_eq!(placed(&[&[(a, &good), (b, &good)], &[((8192, 8192 + 20_000), &long)]]), [(4096, 28_192)]);
+        assert!(placed(&[]).is_empty());
     }
 
     /// A matrix in the lossless layout takes the product, where it is asked for, if its arrays may be copied from, and never the products of the other layouts.

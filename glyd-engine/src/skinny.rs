@@ -1298,6 +1298,91 @@ mod bench {
         named.chain(list.split(',').filter_map(|w| sized(w).map(|(rows, cols)| (w, rows, cols)))).collect()
     }
 
+    /// The products of many rows at both ends of the scales they have room for (`DenseHopper::read_scales`), at `b` bits: a matrix whose scales are all the largest, or the smallest that loses nothing, or an ordinary one with
+    /// every second one below that, or 0, is theirs and their sums are the library's as nearly as any other's; with one scale more, just past the upper end, it is left to the library. Each time what the matrix takes is held to the f64 product of its decoded weights too. Prints a line; whether all
+    /// of it held.
+    fn ends(dev: &Dev, lib: &Lib, k: &mut crate::dense_hopper::DenseHopper, b: u32, r: &mut Rng) -> Result<bool> {
+        // (as many rows as a matrix this small takes these products for)
+        const SIDE: usize = 2048;
+        const M: usize = 512;
+        const SMALL: u16 = 1;
+        if !crate::dense_hopper::enough(SIDE, SIDE, M, false) {
+            return err("the ends of the scales by a product with too little work for the products of many rows");
+        }
+        let tier = random_pack(b, SIDE, SIDE, r);
+        let with = |r: &mut Rng, size: u16, one: Option<u16>| -> Result<(Dev1, Vec<u16>)> {
+            let mut t = tier.clone();
+            for s in t.blocks.chunks_mut(2) {
+                // (SMALL: every second scale is one under 2^-114, those below bf16's normal numbers among them)
+                let size = if size == SMALL {
+                    if r.next() % 2 == 0 {
+                        (r.next() % 0x0680) as u16 >> (r.next() % 2 * 4)
+                    } else {
+                        0x3C12
+                    }
+                } else {
+                    size
+                };
+                let word = if r.next() % 64 == 0 { 0 } else { size | ((r.next() & 1) << 15) as u16 };
+                s.copy_from_slice(&word.to_le_bytes());
+            }
+            if let Some(v) = one {
+                let at = 2 * (r.next() as usize % (t.blocks.len() / 2));
+                t.blocks[at..at + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut hat = vec![0u16; SIDE * SIDE];
+            assert!(match b {
+                4 => unpack_int4(&t, &mut hat),
+                5 => unpack_int5(&t, &mut hat),
+                _ => unpack_int6(&t, &mut hat),
+            });
+            Ok((upload(&t)?, hat))
+        };
+        let xs: Vec<u16> = (0..M * SIDE).map(|_| bf16(r.f(-1.0, 1.0))).collect();
+        let (x, y) = (Buf::new(xs.len() * 2)?, Buf::zeroed(M * SIDE * 2)?);
+        x.write(0, &xs)?;
+        let ws = Buf::zeroed(lib.linear_workspace(false, SIDE as i64, SIDE as i64, M as i64)?.max(k.room()))?;
+        let done = Buf::zeroed(1 << 20)?;
+        let (mut off, mut far, mut taken) = ([f64::INFINITY; 3], [f64::INFINITY; 4], [false; 4]);
+        // (2^-114, and the bf16 below 128)
+        for (i, (size, one)) in [(0x0680, None), (0x42FF, None), (SMALL, None), (0x42FF, Some(0x4300))].into_iter().enumerate() {
+            let (d, hat) = with(r, size, one)?;
+            k.read_scales(dev.stream, std::iter::once(((), &d.pack)), std::iter::empty())?;
+            taken[i] = k.takes(&d.pack, M);
+            // SAFETY: live device buffers of the sizes the products read and write.
+            unsafe { lib.linear(&d.pack, x.ptr, M as i64, y.ptr, ws.ptr, ws.bytes, done.ptr, dev.stream)? };
+            let theirs = vals(dev, &y, M * SIDE)?;
+            let mut made = theirs.clone();
+            if taken[i] {
+                y.fill_async(0x7F, dev.stream)?;
+                // SAFETY: as above.
+                unsafe { k.run(dev.stream, &d.pack, x.ptr, y.ptr, M, &ws, &done)? };
+                made = vals(dev, &y, M * SIDE)?;
+                if i < 3 {
+                    off[i] = apart(&made, &theirs, SIDE);
+                }
+            }
+            far[i] = far_off(&hat, (SIDE, SIDE), &xs, [&made, &theirs], M)[0].0;
+        }
+        let ok = taken == [true, true, true, false] && off.iter().chain(&far).all(|&o| o <= 0.01);
+        println!(
+            "{} {b} bits, scales at the ends of what the products of many rows have room for: the smallest that lose nothing, the largest, and smaller ones among ordinary ones taken: {}, {} and {}, apart from the library's by {:.1e}, {:.1e} and {:.1e} at most; with one past the end: {}; off the f64 product by {:.1e}, {:.1e}, {:.1e} and {:.1e}",
+            if ok { "ok  " } else { "FAIL" },
+            taken[0],
+            taken[1],
+            taken[2],
+            off[0],
+            off[1],
+            off[2],
+            if taken[3] { "TAKEN" } else { "the library's" },
+            far[0],
+            far[1],
+            far[2],
+            far[3]
+        );
+        Ok(ok)
+    }
+
     /// A pack on the device: the bytes of `t`, or of random codes under valid scales of the shape (rows, cols) at `bits` (13: the exact four-bit layout, `INT4H`).
     #[allow(dead_code)] // (the buffers are held for the pack's addresses)
     struct Dev1 {
@@ -2350,7 +2435,7 @@ mod bench {
         if let Some(spec) = a.flag("prefill") {
             // --prefill M,M,...: the library's product for a prompt chunk of M rows on each shape (TFLOPS against the card's 104 of bf16 with fp32 sums), and on a whole Hopper GPU the engine's own
             // for such a chunk (src/dense_hopper.rs `run`), for a step's 17 to 64 rows (`run_step`) and the tile of up to 16 (`first`) beside it: its values held to the library's and to the exact product, then its time
-            let many = crate::dense_hopper::DenseHopper::load(&dev)?;
+            let mut many = crate::dense_hopper::DenseHopper::load(&dev)?;
             let (mut held, mut shorter, mut bad) = (0, 0, 0);
             let mut borders = std::collections::BTreeMap::<usize, (usize, usize)>::new();
             // (two roundings to bf16 of nearly the same sum: a tenth of this)
@@ -2378,6 +2463,9 @@ mod bench {
                     let few = mlist.iter().any(|&m| m <= most);
                     let more = if few { ((a.num("mb", 1024usize)? << 20) / one).clamp(1, 1024) } else { 0 };
                     let packs: Vec<Dev1> = (0..more).map(|_| made()).collect::<Result<_>>()?;
+                    if let Some(k) = &mut many {
+                        k.read_scales(dev.stream, packs.iter().chain([&d]).map(|p| ((), &p.pack)), std::iter::empty())?;
+                    }
                     for &m in &mlist {
                         let at = |i: usize| if m <= most { &packs[i % packs.len()].pack } else { &d.pack };
                         let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
@@ -2573,6 +2661,11 @@ mod bench {
                             );
                         }
                     }
+                }
+            }
+            if let Some(k) = &mut many {
+                for &b in bits.iter().filter(|b| (4..=6).contains(*b)) {
+                    bad += usize::from(!ends(&dev, &lib, k, b, &mut r)?);
                 }
             }
             if many.is_some() || kern.first.is_some() {

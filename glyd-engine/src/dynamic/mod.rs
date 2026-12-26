@@ -3901,7 +3901,30 @@ impl Dyn {
         let kconv = KernShortConv::load(&dev)?;
         let mut ka = attn::KernAttn::load(&dev)?;
         let skinny = crate::skinny::SkinnyKern::load(&dev)?;
-        let many = crate::dense_hopper::DenseHopper::load(&dev)?;
+        let mut many = crate::dense_hopper::DenseHopper::load(&dev)?;
+        if let Some(k) = &mut many {
+            // (every matrix that `lin` or a block's `dense` may be given: the model's own, a draft head's, and those that their blocks of experts hold; and those of the layers that are copied from the computer's memory before they
+            // run, one after another to the same place)
+            let parts = || std::iter::once(&big).chain(draft.as_ref().map(|x| &x.p));
+            let name = |p: &Part, i: usize| p.d.mats[i].members.join(" + ");
+            let own = parts().flat_map(|p| p.mats.iter().enumerate().filter_map(move |(i, m)| Some((name(p, i), m.packed_opt()?))));
+            let of_blocks = parts().flat_map(|p| p.moe.iter().enumerate()).flat_map(|(n, b)| {
+                let latent = b
+                    .resident()
+                    .and_then(|r| r.1)
+                    .into_iter()
+                    .flat_map(|(a, b)| [("a projection to the experts' width", a), ("a projection from the experts' width", b)]);
+                let shared =
+                    b.shared().into_iter().flat_map(|sx| [("the shared expert, its first matrix", &sx.up), ("the shared expert, its second matrix", &sx.down)]);
+                latent.filter_map(|(what, m)| Some((what, m.packed_opt()?))).chain(shared).map(move |(what, m)| (format!("block {n} of experts: {what}"), m))
+            });
+            let copied = parts()
+                .filter_map(|p| Some((p, p.ram.as_ref()?)))
+                .flat_map(|(p, r)| r.held(crate::dense_hopper::scales).map(move |(i, at, scales)| (name(p, i), at, scales)));
+            for none in k.read_scales(dev.stream, own.chain(of_blocks).filter(|x| x.1.holds_its_bytes()).map(|(name, p)| (name, &p.pack)), copied)? {
+                eprintln!("{none}: a scale of 128 or more in its pack, or one that is no number: prompts are multiplied by it the slower way");
+            }
+        }
         let (ch, one) = (o.chunk.max(1), o.part_rows());
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
         let checked = draft.as_ref().filter(|x| x.head.is_some()).map_or(VERIFY_ROWS, |x| VERIFY_ROWS.max(x.k + 1));
@@ -6082,7 +6105,7 @@ impl Dyn {
         // own; the recurrent kernels the one-sequence ones' on a token))
         let lead = if rows::takes_lead(op) { self.lead.get() } else { 0 };
         // (the prompts that one launch takes together, of an operation nothing is joined to)
-        let together = if stage.is_alone() { self.prompts_at_once(p, op, lead)? } else { usize::MAX };
+        let together = if stage.is_alone() { self.prompts_at_once(p, op, lead, pos, read)? } else { usize::MAX };
         let mut r = Ok(());
         if let Op::Attn(a) = op {
             if a.writes && self.pages12(p, a.ring).is_some() {

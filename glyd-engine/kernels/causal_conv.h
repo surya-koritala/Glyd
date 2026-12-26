@@ -48,8 +48,9 @@ struct RowStates {
     }
 };
 
-// The prompts of a pass whose rows one launch takes together (src/kern/prompts.rs `Prompts`), one kind of state: prompt i has the rows [i] rows of the pass from its row [i] on, its state is at state [i],
-// and of the places along the grid's axis over the rows (a convolution's runs, the delta rule's chunks) those from first [i] up to first [i + 1] are its own. A launch's argument, read where it is.
+// The prompts of a pass whose rows one launch takes together (src/kern/prompts.rs `Prompts`), one kind of state: prompt i has the rows [i] rows of the pass from its row [i] on, its state is at state [i]
+// (an attention's is the sequence's block table), and of the places along the grid's axis over the rows (a convolution's runs, the delta rule's chunks, an attention's blocks) those from first [i] up to
+// first [i + 1] are its own. A launch's argument, read where it is.
 #define PASS_PROMPTS 16
 struct Prompts {
     int k;

@@ -4,6 +4,7 @@
 use crate::dev::{ArgsOf, ByArgs, Dev, Typed};
 use crate::dynamic::attn::AttnArgs;
 use crate::ffi::{err, Error, Result, Stream};
+use crate::kern::prompts::{Prompts, Run};
 use crate::launch;
 
 #[cfg(feature = "dev")]
@@ -96,6 +97,8 @@ pub(crate) struct PromptTiles {
     exact_keeps: bool,
     /// Whether a prompt's rows under an indexer's budget take them (`by_position_on`).
     pub by_position: bool,
+    /// Whether the prompts of a pass attend in one launch (`together_on`).
+    pub together: bool,
 }
 
 /// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). Two things decide it. A model's words, which follow from the kernel's bits: a generation's GPUs compute
@@ -116,6 +119,11 @@ pub(crate) fn tiles_on(code: i64, sms: i32) -> bool {
 /// Whether a prompt's rows under an indexer's budget take the tiles too (`attn::PromptSums::ByPosition`) on a GPU of this code: on whole Hopper GPUs alone. Ada's large cards have the tiles, but no words of a
 /// model with an indexer were read with them there, and what moves a reply's bits is not on unread.
 pub(crate) fn by_position_on(code: i64, sms: i32) -> bool {
+    crate::fold::generation(code) == crate::fold::HOPPER && tiles_on(code, sms)
+}
+
+/// Whether the prompts of a pass attend in one launch on a GPU of this code: on whole Hopper GPUs. (A development build asks for it on any GPU: GLYD_ENGINE_PROMPT_ATTN=tiles.)
+pub(crate) fn together_on(code: i64, sms: i32) -> bool {
     crate::fold::generation(code) == crate::fold::HOPPER && tiles_on(code, sms)
 }
 
@@ -172,6 +180,9 @@ impl PromptTiles {
             more,
             exact_keeps: exact_keeps(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
             by_position,
+            // (where the tiles are asked for by name, `promptscheck` runs their joined launch on any GPU)
+            together: crate::tune!("GLYD_ENGINE_PROMPT_ATTN").as_deref() == Some("tiles")
+                || together_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms),
         })
     }
 
@@ -213,20 +224,40 @@ impl PromptTiles {
     /// # Safety
     /// As `KernAttn::prep`.
     pub unsafe fn launch(&self, s: Stream, a: &AttnArgs) -> Result<()> {
-        let (rows, nk) = ((a.n * (a.nq / a.nk)) as u32, a.nk as u32);
-        let blocks = |f: &Form| rows.div_ceil(16 * f.groups);
+        self.launch_runs(s, a, &[Run { row: 0, rows: a.n as usize, state: a.tab }])
+    }
+
+    /// `launch` for the prompts `runs` of a pass in as few launches as hold them: `a`'s addresses are those of the pass's first row, and a run's state is its sequence's block table (`a.n` and `a.tab` are not read).
+    /// A row's bits are those `launch` gives it for its prompt alone.
+    ///
+    /// # Safety
+    /// As `launch`, of every run's rows.
+    pub unsafe fn launch_runs(&self, s: Stream, a: &AttnArgs, runs: &[Run]) -> Result<()> {
+        let (each, nk) = ((a.nq / a.nk) as usize, a.nk as u32);
+        let of = |f: &Form, rows: usize| (rows * each).div_ceil(16 * f.groups as usize);
+        let run = |f: &Form, runs: &[Run], room: usize| -> Result<()> {
+            for ps in Prompts::launches_by(runs, |rows| of(f, rows), room) {
+                launch!(f.kern, [ps.places(), nk, 1], [32 * f.warps * f.groups, 1, 1], smem f.smem, s; *a, ps)?;
+            }
+            Ok(())
+        };
         let f = match a.d {
             _ if a.pick != 0 || a.rel != 0 || a.d == 192 => {
                 self.wider(a).ok_or_else(|| Error(format!("no tiles for a prompt's attention of heads of {} with a mask or a bias", a.d)))?
             }
             64 => &self.d64,
             128 => &self.d128,
-            256 if blocks(&self.d256_few) * nk <= self.few_most => &self.d256_few,
-            256 => &self.d256,
+            256 => {
+                // (each prompt the form it has alone: those of the smaller blocks share a launch while its blocks all run at once, the others have one for them all)
+                let room = (self.few_most / nk) as usize;
+                let (few, more): (Vec<Run>, Vec<Run>) = runs.iter().partition(|r| of(&self.d256_few, r.rows) <= room);
+                run(&self.d256, &more, usize::MAX)?;
+                return run(&self.d256_few, &few, room);
+            }
             512 => &self.d512,
             d => return err(format!("a prompt's attention of heads of {d}")),
         };
-        launch!(f.kern, [blocks(f), nk, 1], [32 * f.warps * f.groups, 1, 1], smem f.smem, s; *a)
+        run(f, runs, usize::MAX)
     }
 }
 
