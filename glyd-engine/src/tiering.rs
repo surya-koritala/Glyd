@@ -215,7 +215,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     // (`--device-plan`: the decode calls planned on the GPU, src/devplan.rs, and the decode step captured in a graph, which it must be)
     let device = a.has("device-plan");
     // (`--layout`: the level a family's loader packs at, GLM's experts at a block level among them)
-    let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, graph: device, device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, part: 0, graph: device, device: 0, layout: a.layout()? };
     let (graphed, planned) = (std::cell::Cell::new(false), std::cell::Cell::new(0usize));
     // (whether every pair the cached run's host computes is the GPU's bits: `ExpertStore::host_is_gpu`; one GPU's run)
     let host_gpu = std::cell::Cell::new(false);
@@ -561,7 +561,7 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
     let mode = a.flag("mode").map(|m| crate::offload::Mode::parse(m).ok_or_else(|| Error(format!("--mode {m}: copy, cpu, split or auto")))).transpose()?;
     let most = rows_l.iter().copied().max().unwrap_or(1);
     let vocab = crate::runtime::config::ModelConfig::load(dir)?.num("vocab_size").unwrap_or(1000).max(16);
-    let o = crate::dynamic::Opts { ctx: plen + warm + steps + 64, chunk: plen.max(64), graph: false, device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: plen + warm + steps + 64, chunk: plen.max(64), part: 0, graph: false, device: 0, layout: a.layout()? };
     // (`--device-plan`: the decode calls planned on the GPU, src/devplan.rs)
     let offload = crate::offload::Offload { mode: mode.unwrap_or(crate::offload::Mode::Auto), device: a.has("device-plan"), ..Default::default() };
     let caching = crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 };
@@ -798,7 +798,7 @@ pub fn rows_check(a: &crate::args::Args) -> Result<()> {
     let (floor, pairs) = (a.has("floor"), a.has("pairs"));
     let vocab = crate::runtime::config::ModelConfig::load(dir)?.num("vocab_size").unwrap_or(1000).max(16);
     let most = rows_l.iter().copied().max().unwrap_or(1);
-    let o = crate::dynamic::Opts { ctx: (plen + steps + 64).next_multiple_of(256), chunk: plen.max(64), graph: true, device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: (plen + steps + 64).next_multiple_of(256), chunk: plen.max(64), part: 0, graph: true, device: 0, layout: a.layout()? };
     let caching = |mode, device| crate::hbg_store::HbCaching { places, ram: None, offload: Offload { mode, device, ..Default::default() }, dense: 0 };
     let open = |c: Option<crate::hbg_store::HbCaching>| -> Result<crate::dynamic::Dyn> {
         let run = match c {
@@ -1109,7 +1109,7 @@ pub fn floor_trace(a: &crate::args::Args) -> Result<()> {
     let n = tokens.len().max(1);
     let chunk =
         a.flag("chunk").map(|x| x.parse::<usize>().ok().filter(|&c| c > 0).ok_or_else(|| crate::ffi::Error(format!("--chunk {x}: rows")))).transpose()?;
-    let o = crate::dynamic::Opts { ctx: n + 64, chunk: n.max(64), graph: false, device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: n + 64, chunk: n.max(64), part: 0, graph: false, device: 0, layout: a.layout()? };
     type Traced = (Vec<Vec<u16>>, Vec<crate::dynamic::Routes>, Vec<(String, Vec<Vec<u16>>)>);
     let run = |split: bool| -> Result<Traced> {
         if split && chunk.is_none() {

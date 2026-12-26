@@ -3,8 +3,13 @@
 
 use crate::dev::{ArgsOf, ByArgs, Dev, Typed};
 use crate::dynamic::attn::AttnArgs;
-use crate::ffi::{err, Result, Stream};
+use crate::ffi::{err, Error, Result, Stream};
 use crate::launch;
+
+#[cfg(feature = "dev")]
+mod by_position;
+#[cfg(feature = "dev")]
+mod wider;
 
 /// The arguments every form takes.
 type Args = ArgsOf<crate::kt::attn_tile_64>;
@@ -19,9 +24,53 @@ struct Form {
 
 /// Bytes of shared memory of a block of `groups` groups of `warps` warps over heads of `d` (kernels/prompt_attn.cu `pt_smem`): two tiles of `keys` keys and as many values, the block's
 /// queries where they are there, and its probabilities where a group has more than a warp. 16 bytes past each row.
-const fn smem(d: u32, warps: u32, groups: u32, keys: u32, queries: bool) -> u32 {
+pub(super) const fn smem(d: u32, warps: u32, groups: u32, keys: u32, queries: bool) -> u32 {
     let rows = groups * 16;
     (2 * 2 * keys * (d + 8) + if queries { rows * (d + 8) } else { 0 } + if warps > 1 { rows * (keys + 8) } else { 0 }) * 2
+}
+
+/// How a form's scores come about beside their products (kernels/prompt_attn.cu `MASK` and `BIAS`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Scores {
+    Plain,
+    /// The rows read the blocks of positions their masks hold.
+    Mask,
+    /// A bias by a key's distance from the row.
+    Bias,
+}
+
+/// The words of a block's list of tiles, and the bank's distances and values that a block has room for (kernels/prompt_attn.cu `PT_MASK`, `PT_FAR`, `PT_MIX`).
+const MASK_WORDS: usize = 1024;
+const FAR: usize = 1024;
+const MIX: usize = 16;
+
+/// The bytes of shared memory that such scores take beside `smem`'s (kernels/prompt_attn.cu `pt_more`), of a form of one warp a group.
+pub(super) const fn more(groups: u32, keys: u32, by: Scores) -> u32 {
+    match by {
+        Scores::Plain => 0,
+        Scores::Mask => MASK_WORDS as u32 * 4,
+        Scores::Bias => (FAR * MIX) as u32 * 2 + groups * 16 * (keys + 32) * 4,
+    }
+}
+
+/// How the scores of an attention come about, for tiles of `keys` keys; None where no form has it: both of them at once, a mask of blocks that are no power of two or of more positions than a block has room to list,
+/// a bank of more distances or values, a bias a block of positions, a window on both sides, or scores rounded to bf16.
+pub(super) fn scores(a: &AttnArgs, keys: u32) -> Option<Scores> {
+    if a.pbias != 0 || a.two != 0 || a.sbf16 != 0 {
+        return None;
+    }
+    let listed = a.pwords.max(0) as usize * 32 * a.pblock.max(0) as usize <= MASK_WORDS * 32 * keys as usize;
+    match (a.pick != 0, a.rel != 0) {
+        (false, false) => Some(Scores::Plain),
+        (true, false) => (a.pblock > 0 && (a.pblock as u32).is_power_of_two() && listed).then_some(Scores::Mask),
+        (false, true) => (a.drel > 0 && a.drel as usize <= MIX && a.rext > 0 && a.rext as usize <= FAR).then_some(Scores::Bias),
+        (true, true) => None,
+    }
+}
+
+/// Whether the tiles of masks, of biases by distance and of heads of 192 are asked for: always, but where a development build's GLYD_ENGINE_TILE_FORMS=0 keeps those on the kernels before.
+pub(super) fn more_forms() -> bool {
+    crate::tune!("GLYD_ENGINE_TILE_FORMS").is_none_or(|v| v != "0")
 }
 
 fn form<T: Typed<Args = Args>>(dev: &Dev, (warps, groups, smem): (u32, u32, u32)) -> Result<Form> {
@@ -41,33 +90,75 @@ pub(crate) struct PromptTiles {
     /// The blocks of `d256_few` this GPU runs at once: its processors, times those a processor has room for. Up to that many the smaller blocks took less time on an L40S (one a processor) and an
     /// H100 (two), past it more.
     few_most: u32,
+    /// The forms of masks, of biases by distance and of heads of 192, by the head's width: on whole Hopper GPUs alone (`step_attn::class_takes`).
+    more: Vec<(i32, Scores, Form)>,
+    /// Whether exact replies keep the kernels before (`exact_keeps`).
+    exact_keeps: bool,
+    /// Whether a prompt's rows under an indexer's budget take them (`by_position_on`).
+    pub by_position: bool,
 }
 
 /// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). Two things decide it. A model's words, which follow from the kernel's bits: a generation's GPUs compute
 /// the same ones (a head's width chooses the tile, and the two forms of 256 that a GPU's processors choose between are each other's bits), so they are read on one card of it. They were read
-/// beside the kernels before, against the release, and held on Ada; on Hopper one of the four readings (Gemma 4 on plain texts of 127 tokens) was further from the release, so it keeps the
-/// kernels before until a larger reading says which it is, and so does every generation where none was made. And the time, which is a class's own: the L4 and GeForce, whose processors and memory are
-/// other than those it was timed on, keep them until it is timed there.
-fn tiles_on(code: i64) -> bool {
-    use crate::fold::{generation, ADA, GEFORCE, L4};
-    generation(code) == ADA && ![ADA + L4, ADA + GEFORCE].contains(&code)
+/// beside the kernels before, against the release, and held on Ada; on Hopper one of four short readings (Gemma 4 on plain texts of 127 tokens) was further from the release, with scores that were still
+/// rounded to bf16. They are kept in 32 bits since, and single rows are as often far from the exact sums in the kernels before as in this one. A generation where no reading was made keeps the kernels before.
+/// And the time, which is a class's own: the L4 and GeForce, whose processors and memory are other than those it was timed on, keep them until it is timed there, and so does a Hopper GPU of fewer than
+/// `HOPPER_SMS` processors.
+pub(crate) fn tiles_on(code: i64, sms: i32) -> bool {
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4};
+    match generation(code) {
+        ADA => ![ADA + L4, ADA + GEFORCE].contains(&code),
+        HOPPER => sms >= HOPPER_SMS,
+        _ => false,
+    }
 }
 
+/// Whether a prompt's rows under an indexer's budget take the tiles too (`attn::PromptSums::ByPosition`) on a GPU of this code: on whole Hopper GPUs alone. Ada's large cards have the tiles, but no words of a
+/// model with an indexer were read with them there, and what moves a reply's bits is not on unread.
+pub(crate) fn by_position_on(code: i64, sms: i32) -> bool {
+    crate::fold::generation(code) == crate::fold::HOPPER && tiles_on(code, sms)
+}
+
+/// Whether an exact reply keeps the kernels before on a GPU of this code that takes the tiles: on Hopper, so that its bits stay what they were. On Ada those held exact by a pass a prompt have had the tiles
+/// since the tiles are there.
+pub(crate) fn exact_keeps(code: i64) -> bool {
+    crate::fold::generation(code) != crate::fold::ADA
+}
+
+/// The processors of the smallest whole Hopper GPU, the H100 PCIe, which the kernel was timed on; a part of a GPU has fewer.
+const HOPPER_SMS: i32 = 114;
+
 impl PromptTiles {
-    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`tiles_on`); a development build's GLYD_ENGINE_PROMPT_ATTN=tiles and =before ask for either.
+    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`tiles_on`); a development build's GLYD_ENGINE_PROMPT_ATTN=tiles and =before ask for either, for the rows under an indexer's budget too.
     pub fn load(dev: &Dev) -> Result<Option<PromptTiles>> {
-        let on = match crate::tune!("GLYD_ENGINE_PROMPT_ATTN").as_deref() {
-            Some(way) => way == "tiles",
-            None => tiles_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+        let code = crate::fold::gpu_code(dev.cc_pair(), &dev.name);
+        let (on, by_position) = match crate::tune!("GLYD_ENGINE_PROMPT_ATTN").as_deref() {
+            Some(way) => (way == "tiles", way == "tiles"),
+            None => (tiles_on(code, dev.sms), by_position_on(code, dev.sms)),
         };
         // (blocks of 64 KiB, AMD's and Turing's, hold none of the wide heads' forms)
         if !on || crate::dev::smem64() {
             return Ok(None);
         }
+        PromptTiles::new(dev, more_forms() && super::step_attn::class_takes(dev.cc, dev.sms), by_position).map(Some)
+    }
+
+    /// Every form, for a check on any GPU whose blocks have the shared memory. None where they have not.
+    #[cfg(feature = "dev")]
+    pub(crate) fn made(dev: &Dev) -> Result<Option<PromptTiles>> {
+        if crate::dev::smem64() || dev.smem_optin()? < 99 << 10 {
+            return Ok(None);
+        }
+        PromptTiles::new(dev, true, true).map(Some)
+    }
+
+    /// The forms, those of masks, of biases by distance and of heads of 192 (`more`) among them where asked for, and whether the rows under an indexer's budget take them.
+    fn new(dev: &Dev, more: bool, by_position: bool) -> Result<PromptTiles> {
         let wide = smem(512, 4, 2, 32, false);
+        let more = if more { PromptTiles::more(dev)? } else { Vec::new() };
         let few = form::<crate::kt::attn_tile_256_few>(dev, (2, 2, smem(256, 2, 2, 32, false)))?;
         let few_most = dev.sms.max(1) as u32 * few.kern.blocks_per_sm_allowed(32 * few.warps * few.groups, few.smem)? as u32;
-        Ok(Some(PromptTiles {
+        Ok(PromptTiles {
             d64: form::<crate::kt::attn_tile_64>(dev, (1, 4, smem(64, 1, 4, 64, false)))?,
             d128: form::<crate::kt::attn_tile_128>(dev, (1, 4, smem(128, 1, 4, 32, false)))?,
             d256: form::<crate::kt::attn_tile_256>(dev, (1, 4, smem(256, 1, 4, 32, true)))?,
@@ -78,7 +169,42 @@ impl PromptTiles {
                 form::<crate::kt::attn_tile_512>(dev, (2, 2, smem(512, 2, 2, 16, true)))?
             },
             few_most,
-        }))
+            more,
+            exact_keeps: exact_keeps(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+            by_position,
+        })
+    }
+
+    /// The forms of masks, of biases by distance and of heads of 192.
+    fn more(dev: &Dev) -> Result<Vec<(i32, Scores, Form)>> {
+        let at = |d: u32, keys: u32, by: Scores| (1, 4, smem(d, 1, 4, keys, false) + more(4, keys, by));
+        Ok(vec![
+            (192, Scores::Plain, form::<crate::kt::attn_tile_192>(dev, at(192, 32, Scores::Plain))?),
+            (64, Scores::Mask, form::<crate::kt::attn_tile_mask_64>(dev, at(64, 64, Scores::Mask))?),
+            (128, Scores::Mask, form::<crate::kt::attn_tile_mask_128>(dev, at(128, 32, Scores::Mask))?),
+            (64, Scores::Bias, form::<crate::kt::attn_tile_bias_64>(dev, at(64, 64, Scores::Bias))?),
+            (128, Scores::Bias, form::<crate::kt::attn_tile_bias_128>(dev, at(128, 32, Scores::Bias))?),
+        ])
+    }
+
+    /// The form of an attention that only the warp kernels took before (`AttnOp::warp_only`): of masks, of biases by distance, of heads of 192, of values narrower than the head. None where there is none.
+    fn wider(&self, a: &AttnArgs) -> Option<&Form> {
+        let by = scores(a, if a.d == 64 { 64 } else { 32 })?;
+        let narrow = a.dv != 0 && a.dv != a.d;
+        if narrow && a.gate != 0 {
+            return None;
+        }
+        self.more.iter().find(|f| f.0 == a.d && f.1 == by).map(|f| &f.2)
+    }
+
+    /// Whether it takes an attention that only the warp kernels took before (`wider`).
+    pub fn takes_wider(&self, a: &AttnArgs) -> bool {
+        self.wider(a).is_some()
+    }
+
+    /// Whether a prompt's rows take the tiles, `exact`: every reply is to be the reply alone.
+    pub fn takes(&self, exact: bool) -> bool {
+        !(exact && self.exact_keeps)
     }
 
     /// The attention of `a.n` rows of one sequence at rising positions (`a.kpos`) over a bf16 cache, a ring or pages, into `a.out`. Its tiles of keys begin at multiples of their size
@@ -90,6 +216,9 @@ impl PromptTiles {
         let (rows, nk) = ((a.n * (a.nq / a.nk)) as u32, a.nk as u32);
         let blocks = |f: &Form| rows.div_ceil(16 * f.groups);
         let f = match a.d {
+            _ if a.pick != 0 || a.rel != 0 || a.d == 192 => {
+                self.wider(a).ok_or_else(|| Error(format!("no tiles for a prompt's attention of heads of {} with a mask or a bias", a.d)))?
+            }
             64 => &self.d64,
             128 => &self.d128,
             256 if blocks(&self.d256_few) * nk <= self.few_most => &self.d256_few,
@@ -103,8 +232,9 @@ impl PromptTiles {
 
 /// attncheck's shapes, those of the layers prompts spend their time in: what, a head's width, the query heads, the key heads, the window.
 #[cfg(feature = "dev")]
-const SHAPES: [(&str, usize, usize, usize, usize); 4] = [
+const SHAPES: [(&str, usize, usize, usize, usize); 5] = [
     ("16 query heads of 256 over 8, a window of 1,024", 256, 16, 8, 1_024),
+    ("16 query heads of 256 over 2", 256, 16, 2, 0),
     ("16 query heads of 512 over 1", 512, 16, 1, 0),
     ("32 query heads of 128 over 8", 128, 32, 8, 0),
     ("32 query heads of 64 over 8", 64, 32, 8, 0),
@@ -121,7 +251,7 @@ pub(crate) fn check(
     lib: &crate::ffi::Lib,
     rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>,
 ) -> Result<bool> {
-    use crate::dev::Buf;
+    use crate::{dev::Buf, dynamic::attn::PromptSums};
     const ROWS: usize = 512;
     const CUTS: [usize; 5] = [0, 1, 64, 149, ROWS];
     const SEEN: [usize; 8] = [0, 1, 15, 16, 97, 300, 510, 511];
@@ -214,7 +344,7 @@ pub(crate) fn check(
                     let row = (c[0] * nq * d * 2) as u64;
                     let piece = AttnArgs { n: (c[1] - c[0]) as i32, qo: a.qo + row, out: out.ptr + row, kpos: a.kpos + 4 * c[0] as u64, ..*a };
                     // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
-                    unsafe { k.prompt(lib, dev.stream, &piece, start + c[0], false)? };
+                    unsafe { k.prompt(lib, dev.stream, &piece, start + c[0], PromptSums::Any)? };
                 }
                 dev.sync()?;
                 let mut got = vec![0u16; ROWS * nq * d];
@@ -247,6 +377,8 @@ pub(crate) fn check(
         }
         ok &= check_every_row(dev, k, lib, rnd, (what, d, nq, nk, window))?;
     }
+    ok &= wider::check(dev, k, lib, rnd)?;
+    ok &= by_position::check(dev, k, lib, rnd)?;
     Ok(ok)
 }
 
@@ -261,7 +393,7 @@ fn check_every_row(
     rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>,
     (what, d, nq, nk, window): (&str, usize, usize, usize, usize),
 ) -> Result<bool> {
-    use crate::{dev::Buf, muse::bf};
+    use crate::{dev::Buf, dynamic::attn::PromptSums, muse::bf};
     // (a pass of another length than the forms' groups of rows, after 300 tokens)
     const START: usize = 300;
     const ROWS: usize = 404;
@@ -315,7 +447,7 @@ fn check_every_row(
     let run = |a: AttnArgs| -> Result<Vec<u16>> {
         let out = Buf::zeroed(ROWS * row * 2)?;
         // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
-        unsafe { k.prompt(lib, dev.stream, &AttnArgs { out: out.ptr, ..a }, START, false)? };
+        unsafe { k.prompt(lib, dev.stream, &AttnArgs { out: out.ptr, ..a }, START, PromptSums::Any)? };
         dev.sync()?;
         let mut got = vec![0u16; ROWS * row];
         out.read(0, &mut got)?;
@@ -373,26 +505,30 @@ fn check_every_row(
 mod tests {
     use super::*;
 
-    /// Ada's cards take the kernel but the L4 and GeForce, where it was not timed; every other generation keeps the kernels before.
+    /// Ada's cards take the kernel but the L4 and GeForce, where it was not timed, and Hopper's whole ones; every other generation keeps the kernels before, and so does a part of a Hopper GPU.
     #[test]
     fn a_prompts_attention_takes_the_tiles_where_its_words_were_read() {
-        let of = |cc, name| tiles_on(crate::fold::gpu_code(cc, name));
+        let on = |cc, name, sms| tiles_on(crate::fold::gpu_code(cc, name), sms);
+        let of = |cc, name| on(cc, name, 142);
         for name in ["NVIDIA L40S", "NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"] {
             assert!(of((8, 9), name), "{name}");
         }
         for (cc, name) in [
             ((8, 9), "NVIDIA L4"),
             ((8, 9), "NVIDIA GeForce RTX 4090"),
-            ((9, 0), "NVIDIA H100 PCIe"),
-            ((9, 0), "NVIDIA H100 80GB HBM3"),
-            ((9, 0), "NVIDIA H200"),
-            ((9, 0), "NVIDIA GH200 480GB"),
             ((8, 6), "NVIDIA A10"),
             ((8, 0), "NVIDIA A100-PCIE-40GB"),
             ((12, 0), "NVIDIA GeForce RTX 5090"),
         ] {
             assert!(!of(cc, name), "{name}");
         }
+        for (name, sms) in [("NVIDIA H100 PCIe", 114), ("NVIDIA H100 80GB HBM3", 132), ("NVIDIA H200", 132), ("NVIDIA GH200 480GB", 132)] {
+            assert!(on((9, 0), name, sms), "{name}");
+        }
+        assert!(!on((9, 0), "NVIDIA H100 PCIe", 60));
+        // (exact replies keep each generation's own bits)
+        let keeps = |cc, name| exact_keeps(crate::fold::gpu_code(cc, name));
+        assert!(keeps((9, 0), "NVIDIA H100 PCIe") && keeps((9, 0), "NVIDIA H200") && !keeps((8, 9), "NVIDIA L40S"));
     }
 
     /// Every form but the wide one of heads of 512 fits an Ada block's shared memory, and that one a Hopper block's.
@@ -400,6 +536,9 @@ mod tests {
     fn the_forms_fit_a_blocks_shared_memory() {
         for f in [smem(64, 1, 4, 64, false), smem(128, 1, 4, 32, false), smem(256, 1, 4, 32, true), smem(256, 2, 2, 32, false), smem(512, 2, 2, 16, true)] {
             assert!(f <= 101_376, "{f} bytes");
+        }
+        for (d, keys, by) in [(192, 32, Scores::Plain), (64, 64, Scores::Mask), (128, 32, Scores::Mask), (64, 64, Scores::Bias), (128, 32, Scores::Bias)] {
+            assert!(smem(d, 1, 4, keys, false) + more(4, keys, by) <= 101_376, "{d} {by:?}");
         }
         assert!((101_377..=232_448).contains(&smem(512, 4, 2, 32, false)));
     }

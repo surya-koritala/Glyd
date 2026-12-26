@@ -49,8 +49,10 @@ impl KernBlockDraft {
     }
 
     /// The tokens of a block's `rows` rows after the token `last`, chosen one after another by `p`'s scores: each row's `TOPK` largest logits and their tokens
-    /// (`Kern::topk_rows`'s `cand` int32 and `val` f32, of which the first `p.top` are candidates), `h` bf16 [rows, rank] the rows' states projected, `before`
-    /// and `after` bf16 [vocab, rank]; `out` int32 [rows]; `scores` f32 [rows, top], or 0: not kept.
+    /// (`Kern::topk_rows`'s `cand` int32 and `val` f32, of which the first `p.top` are candidates), `h` bf16 [rows, rank] the rows' states projected (0 where they are no part
+    /// of a score: `PairPick::state`), `before`
+    /// and `after` bf16 [vocab, rank]; `out` int32 [rows]; `scores` f32 [rows, top], or 0: not kept; `sums` f64 [rows], or 0: a row's sum of exp(score - the largest). `drawn`: the ask of a sequence whose
+    /// reply draws and the list its numbers are in (`sampler::GuessAsk`), by which each row's token is drawn from the scores; 0, 0: the token of the best.
     ///
     /// # Safety
     /// Live device buffers of the sizes said; every candidate below `vocab`.
@@ -64,13 +66,17 @@ impl KernBlockDraft {
         (before, after, vocab): (u64, u64, usize),
         last: u32,
         rows: usize,
-        (out, scores): (u64, u64),
+        (out, scores, sums): (u64, u64, u64),
+        drawn: (u64, u64, u64),
     ) -> Result<()> {
         if let Some(why) = pairs_refused(p) {
             return err(why);
         }
+        if p.state != (h != 0) {
+            return err(format!("a choice among pairs whose scores {} the rows' states", if p.state { "lack" } else { "take none of" }));
+        }
         let threads = p.rank.div_ceil(32) as u32 * 32;
         let (cs, rank, top) = (crate::kern::TOPK as i32, p.rank as i32, p.top as i32);
-        launch!(self.pairs, [1, 1, 1], [threads.max(p.top.div_ceil(32) as u32 * 32), 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, last as i32, rows as i32, out, scores)
+        launch!(self.pairs, [1, 1, 1], [threads.max(p.top.div_ceil(32) as u32 * 32), 1, 1], s; cand, val, cs, h, before, after, vocab as i32, rank, top, last as i32, rows as i32, out, scores, sums, drawn.0, drawn.1, drawn.2)
     }
 }

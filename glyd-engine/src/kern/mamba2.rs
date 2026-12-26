@@ -28,11 +28,12 @@ fn one_launch_on(code: i64) -> bool {
     generation(code) == HOPPER || (generation(code) == ADA && ![L4 + ADA, GEFORCE + ADA].contains(&code))
 }
 
-/// The same for the GPU `dev`, whose blocks must have the shared memory it takes; a development build's GLYD_ENGINE_SCAN=one and =five ask for one way.
+/// The same for the GPU `dev`, whose blocks must have the shared memory it takes; a development build's GLYD_ENGINE_SCAN=one and =five ask for one way. (=three: a longer prompt's chunks beside one another, `ScanParts`,
+/// and one launch for the shorter.)
 pub fn one_launch(dev: &Dev) -> bool {
     !crate::dev::smem64()
         && match crate::tune!("GLYD_ENGINE_SCAN").as_deref() {
-            Some(way) => way == "one",
+            Some(way) => way == "one" || way == "three",
             None => one_launch_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
         }
 }
@@ -64,12 +65,99 @@ impl SsdWs {
     }
 }
 
+/// Bytes of dynamic shared memory of the blocks that make the chunks' changes and of those that make their outputs (kernels/scan_hopper.cu, `AHEAD_SHARED` and `OUTS_SHARED`).
+const PARTS_SHARED: [u32; 2] = [65_536, 114_688];
+
+/// Whether a GPU of this compute capability and processors scans the chunks of a longer prompt beside one another: a whole Hopper GPU, the class the kernels were written for. One launch leaves most of
+/// its processors with one block that waits on itself; the chunks give every processor several.
+pub(crate) fn beside_on(cc: (i32, i32), sms: i32) -> bool {
+    cc == (9, 0) && sms >= 114
+}
+
+/// A prompt's scan with its chunks beside one another (kernels/scan_hopper.cu): the states before the chunks and each chunk's sum of A dt between its three launches, for up to `rows` tokens a call.
+pub struct ScanParts {
+    rows: usize,
+    heads: usize,
+    ahead: crate::kt::nh_scan_ahead,
+    states: crate::kt::nh_scan_states,
+    outs: crate::kt::nh_scan_outs,
+    st: Buf,
+    last: Buf,
+}
+
+impl ScanParts {
+    /// The bytes of its two buffers for `heads` heads and `rows` tokens a call, by which they are made and a plan counts them (`dynamic::StepRoom::scan_on`): a state a head before each chunk, and its sum.
+    pub(crate) fn room(heads: usize, rows: usize) -> [usize; 2] {
+        let nch = rows.div_ceil(MAMBA2_CHUNK).max(1);
+        [nch * heads * MAMBA2_HEAD * MAMBA2_STATE * 4, nch * heads * 4]
+    }
+
+    /// For `heads` heads; None on a GPU that keeps the one launch or the five, or where a development build's GLYD_ENGINE_SCAN names another way than `three`.
+    pub fn sized(dev: &Dev, heads: usize, rows: usize) -> Result<Option<ScanParts>> {
+        if !beside_on(dev.cc, dev.sms) || crate::dev::smem64() || crate::tune!("GLYD_ENGINE_SCAN").is_some_and(|way| way != "three") {
+            return Ok(None);
+        }
+        let [st, last] = ScanParts::room(heads, rows);
+        let (ahead, outs): (crate::kt::nh_scan_ahead, crate::kt::nh_scan_outs) = (dev.typed()?, dev.typed()?);
+        ahead.allow_smem(PARTS_SHARED[0])?;
+        outs.allow_smem(PARTS_SHARED[1])?;
+        Ok(Some(ScanParts { rows, heads, ahead, states: dev.typed()?, outs, st: Buf::new(st)?, last: Buf::new(last)? }))
+    }
+
+    /// Whether a run of `n` tokens is scanned so: from the second chunk on there is something to do beside the first, and no more tokens than the buffers were made for.
+    pub fn takes(&self, n: usize) -> bool {
+        n > MAMBA2_CHUNK && n <= self.rows
+    }
+
+    /// `KernMamba2::scan` in three launches: every chunk's own change of the state, the state from chunk to chunk, every chunk's outputs.
+    ///
+    /// # Safety
+    /// As `KernMamba2::conv`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan(
+        &self,
+        s: Stream,
+        xc: u64,
+        cs: i32,
+        dtr: u64,
+        dts: i32,
+        dt_bias: u64,
+        a_log: u64,
+        d: u64,
+        state: u64,
+        y: u64,
+        n: i32,
+        nh: i32,
+        ng: i32,
+        dt_min: f32,
+    ) -> Result<()> {
+        if n as usize > self.rows || nh as usize > self.heads {
+            return err(format!("{n} rows of {nh} heads in a scan that has buffers for {} of {}", self.rows, self.heads));
+        }
+        let (nch, st, last) = ((n as u32).div_ceil(MAMBA2_CHUNK as u32), self.st.ptr, self.last.ptr);
+        launch!(self.ahead, [nh as u32, nch, 1], [256, 1, 1], smem PARTS_SHARED[0], s; xc, cs, dtr, dts, dt_bias, a_log, st, last, n, nh, ng, dt_min)?;
+        launch!(self.states, [nh as u32, (MAMBA2_STATE / 32) as u32, 1], [256, 1, 1], s; st, last, state, n, nh)?;
+        launch!(self.outs, [nh as u32, nch, 1], [256, 1, 1], smem PARTS_SHARED[1], s; xc, cs, dtr, dts, dt_bias, a_log, d, st, y, n, nh, ng, dt_min)
+    }
+}
+
+/// The bytes of a row's notes in the scan of `nh` heads in `ng` groups (kernels/held.cu `ScanHeld::size`).
+pub(crate) fn scan_noted_bytes(nh: usize, ng: usize) -> usize {
+    4 * ((nh * (MAMBA2_HEAD + 1)).next_multiple_of(4) + ng * MAMBA2_STATE / 2)
+}
+
+/// The channels of a head a warp of the scan with held rows has (kernels/held.cu `NH_W`).
+const HELD_CHANNELS: usize = 4;
+
 /// The Mamba-2 kind's kernels with typed launches.
 pub struct KernMamba2 {
     conv: crate::kt::nh_conv,
     conv_rows: crate::kt::nh_conv_rows,
     ssm: crate::kt::nh_ssm,
     ssm_rows: crate::kt::nh_ssm_rows,
+    conv_held: crate::kt::nh_conv_held,
+    ssm_held: crate::kt::nh_ssm_held,
+    held_state: crate::kt::nh_held_state,
     cum: crate::kt::nh_ssd_cum,
     gmat: crate::kt::nh_ssd_g,
     states: crate::kt::nh_ssd_states,
@@ -90,6 +178,9 @@ impl KernMamba2 {
             conv_rows: dev.typed()?,
             ssm: dev.typed()?,
             ssm_rows: dev.typed()?,
+            conv_held: dev.typed()?,
+            ssm_held: dev.typed()?,
+            held_state: dev.typed()?,
             cum: dev.typed()?,
             gmat: dev.typed()?,
             states: dev.typed()?,
@@ -143,6 +234,45 @@ impl KernMamba2 {
         dt_min: f32,
     ) -> Result<()> {
         launch!(self.ssm_rows, [nh as u32, (MAMBA2_HEAD / 8) as u32, rows], [256, 1, 1], s; xc, cs, dtr, dts, dt_bias, a_log, d, sts, ss, y, nh, ng, dt_min)
+    }
+
+    /// `conv_rows` of sequences whose states are written now and then: `table` is the rows' table of states, rings and words, which state this is and of how many.
+    ///
+    /// # Safety
+    /// As `conv`; the table holds `rows` rows of the layout of kernels/causal_conv.h `HeldStates`, their addresses 0 or a live state and a live ring of the rows their word says.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn conv_held(&self, s: Stream, x: u64, xs: i32, (w, bias): (u64, u64), table: (u64, i32, i32), y: u64, rows: u32, c: i32) -> Result<()> {
+        launch!(self.conv_held, [(c as u32).div_ceil(256), rows, 1], [256, 1, 1], s; x, xs, w, bias, table.0, table.1, table.2, y, c)
+    }
+
+    /// `ssm_rows` of sequences whose states are written now and then, as `conv_held` of `conv_rows`: `x` the convolution's rows and the entries from one to the next, `dt` the dt columns' too.
+    ///
+    /// # Safety
+    /// As `conv_held`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ssm_held(
+        &self,
+        s: Stream,
+        x: (u64, i32),
+        dt: (u64, i32),
+        (dt_bias, a_log, d): (u64, u64, u64),
+        table: (u64, i32, i32),
+        y: u64,
+        rows: u32,
+        (nh, ng): (i32, i32),
+        dt_min: f32,
+    ) -> Result<()> {
+        let grid = [nh as u32, (MAMBA2_HEAD / (8 * HELD_CHANNELS)) as u32, rows];
+        launch!(self.ssm_held, grid, [256, 1, 1], s; x.0, x.1, dt.0, dt.1, dt_bias, a_log, d, table.0, table.1, table.2, y, nh, ng, dt_min)
+    }
+
+    /// The scan's state after the held rows `word` names: from the one at `st` and the ring at `notes`, written to `to`.
+    ///
+    /// # Safety
+    /// As `conv`: two live states (or one) and a live ring of the rows the word says.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_held_state(&self, s: Stream, st: u64, notes: u64, word: u64, to: u64, nh: i32, ng: i32) -> Result<()> {
+        launch!(self.held_state, [nh as u32, (MAMBA2_HEAD / (8 * HELD_CHANNELS)) as u32, 1], [256, 1, 1], s; st, notes, word, to, nh, ng)
     }
 
     /// The selective state update of n rows, one token after another (a decode step: n = 1): xc [n, cs] the convolution's output, dtr the dt columns of the in_proj's output (rows `dts` apart),
@@ -245,6 +375,23 @@ impl KernMamba2 {
 
 #[cfg(test)]
 mod tests {
+    /// The chunks run beside one another on whole Hopper GPUs alone, by their processors: not on a slice of one, nor on Ada or Blackwell.
+    #[test]
+    fn a_long_prompts_chunks_run_beside_one_another_on_a_whole_hopper_gpu() {
+        assert!(super::beside_on((9, 0), 114) && super::beside_on((9, 0), 132));
+        for (cc, sms) in [((9, 0), 60), ((8, 9), 142), ((10, 0), 148), ((12, 0), 188)] {
+            assert!(!super::beside_on(cc, sms), "{cc:?} {sms}");
+        }
+    }
+
+    /// The shared memory the launches ask for is what the kernels lay out.
+    #[test]
+    fn the_blocks_shared_memory_is_the_kernels() {
+        let kernel = include_str!("../../kernels/scan_hopper.cu");
+        let [ahead, outs] = super::PARTS_SHARED;
+        assert!(kernel.contains(&format!("AHEAD_SHARED == {ahead} && OUTS_SHARED == {outs}")));
+    }
+
     /// Every card of Hopper and of Ada takes the one launch, whatever its name, but an L4 and GeForce; an A100's PCIe card (a class by its name alone) and the other generations keep
     /// the five.
     #[test]

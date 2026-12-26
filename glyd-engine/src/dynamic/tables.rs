@@ -5,7 +5,7 @@
 //! pass: the embedding's into X where the pass begins (`Dyn::embed`), an n-gram block's into its slot where its operation runs (`Op::NgramRows`: staged with
 //! the pass's tokens, the copy a node of a step's graph), their ids from the pass's tokens and each sequence's last two tokens as its state on the GPU holds
 //! them (kernels/qwen4x.cu `qx_ngram_rows`'s hash, the same ids). Nothing of such a table is on the GPU, and the planner counts its bytes in the computer's
-//! memory (`off_gpu`), at the bytes it is stored in. A table may be stored at 4 bits (`formats::q4_name`: NF4 codes and a bf16 scale a row, Glyd's slim
+//! memory (`off_gpu`), at the bytes it is stored in; but the token embedding goes to the GPU, lossless, where the plan has room left for it (`LoadPlan::embed`, `Placing::embed`). A table may be stored at 4 bits (`formats::q4_name`: NF4 codes and a bf16 scale a row, Glyd's slim
 //! checkpoints' n-gram table), or in FP8 with E8M0 block scales beside it (`X.scale`: DeepSeek-V4.1's Engram tables, E4M3 rows and a scale a run of 32), its
 //! rows decoded as they are gathered: the rows staged are bf16 either way (v0.34.2's decode; the FP8 decode the GPU's load makes, `glyd_gpu::fp8::dequant`).
 //! GLYD_TABLES=gpu or =host (a development build's, or `force` in a check) holds every such table on the GPU (a stored form as the bf16 it decodes to), or on
@@ -37,6 +37,12 @@ pub fn force(at: Option<TableAt>) {
     FORCED.store(at.map_or(0, |a| if a == TableAt::Gpu { 1 } else { 2 }), Ordering::Relaxed);
 }
 
+#[cfg(feature = "dev")]
+thread_local! {
+    /// The token embedding of the engines this thread loads is on the GPU in the host's place, as where the plan has room for it (`plan::sizing::with_embedding`): for checks.
+    pub(crate) static EMBED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The placement a check (`force`) or GLYD_TABLES (gpu, host) asks of every table read by rows; None: the description's.
 pub fn forced() -> Option<TableAt> {
     match FORCED.load(Ordering::Relaxed) {
@@ -48,6 +54,15 @@ pub fn forced() -> Option<TableAt> {
             _ => None,
         },
     }
+}
+
+/// Whether `ck` holds item `it` in the release's own values, each member a tensor of its own (bf16, FP8 beside its scales, or at 4 bits beside its name), and not packed at a level as a save of the
+/// whole model holds its embedding: what the host reads by rows, and what is packed lossless of it has the same bits.
+pub(super) fn as_released(ck: &Checkpoint, it: &Item) -> bool {
+    it.members.iter().filter(|m| *m != ZERO_ROWS).all(|m| {
+        let packed = ck.get(&format!("{}.glyd_data", m.trim_end_matches(".weight"))).is_some();
+        !packed && (ck.get(m).is_some() || crate::formats::q4_beside(ck, m).is_some())
+    })
 }
 
 /// The matrices of a lowered description held on the host (an averaged n-gram embedding's tables are named by their lowering, `lower::latent_moe`): its embedding (`embed`, where it is not the head `lm`) as the kinds' `m.embed.table` says, and each
@@ -66,6 +81,7 @@ pub fn host_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
     };
     let at = |t: TableAt| forced().unwrap_or(t) == TableAt::Host;
     let mut out: Vec<String> = Vec::new();
+    // (where the plan has room for the embedding on the GPU it says so itself: `plan::sizing::with_embedding`)
     if d.head.is_some() && at(d.desc.embed.table) {
         out.push(d.embed.clone());
     }
@@ -625,6 +641,26 @@ impl Dyn {
             true => Ok(()),
             false => self.dev.sync(),
         }
+    }
+
+    /// The rows and tokens staged for the last step written over with noise, once it has read them: of what a pass of the draft head that is given none of them must not change by a bit
+    /// (`Dyn::embed_head`). The bytes written.
+    #[cfg(feature = "dev")]
+    pub(super) fn spoil_staged(&self) -> usize {
+        let Some(h) = &self.hosted else { return 0 };
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut n = 0;
+        for b in h.ngram.iter().flat_map(|g| [&g.rows, &g.last]) {
+            // SAFETY: the pinned rooms of the step that has run: no copy queued reads or writes them until the next one stages its own.
+            for w in unsafe { std::slice::from_raw_parts_mut(b.ptr as *mut u8, b.bytes) } {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *w = x as u8;
+            }
+            n += b.bytes;
+        }
+        n
     }
 
     /// `stage_ngram`'s rows, after `ngram_last` on the same tokens: their ids and the rows gathered; nothing waits for the stream.

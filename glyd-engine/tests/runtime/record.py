@@ -7,7 +7,7 @@ and range, never its values, so it stays a few KB.
 
     python glyd-engine/tests/runtime/record.py [CASE ...]
 
-The block drafters' cases (dflash, dflash2) also need vLLM's source, its folder in VLLM_SRC: they run its own functions, read out of its files, not a copy.
+The block drafters' cases (dflash, dflash2, dspark) also need vLLM's source, its folder in VLLM_SRC: they run its own functions, read out of its files, not a copy.
 
 Needs torch and transformers (the version is written into each fixture). Run with -I from a directory of its own.
 """
@@ -576,14 +576,18 @@ def vllm_functions(path, names):
 
 def dflash(case, what, dflash_config, **keys):
     """A block drafter on a context of 9 positions, from the parts of transformers' Qwen3 layer in the order of vLLM's DFlash (DFlash2) decoder layer, with
-    vLLM's own convolution, pair scores and rule for a layer's window and causality."""
+    vLLM's own convolution, pair scores and rule for a layer's window and causality. With `markov_rank` a DSpark drafter: vLLM's qwen3_dspark.py adds to each row's
+    logits the product of its two tables for the token chosen before it. With `attention_sink_bias` the attention is transformers' own with a logit a head
+    beside its keys' (gpt-oss's)."""
+    from transformers.models.gpt_oss.modeling_gpt_oss import eager_attention_forward as with_sinks
     from transformers.models.qwen3 import modeling_qwen3 as M
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
     layer_attention, _ = vllm_functions("vllm/model_executor/models/qwen3_dflash.py", ["_resolve_layer_attention", "_dflash_layer_causal"])
     layer_attention.__globals__["Qwen3Config"] = Qwen3Config
     conv, score = vllm_functions("vllm/model_executor/models/qwen3_dflash2.py", ["_grouped_conv", "_score_edges_reference"])
-    config = dict(architectures=["DFlash2DraftModel" if "selector_rank" in dflash_config else "DFlashDraftModel"], model_type="qwen3", hidden_size=32,
+    kind = "DFlash2DraftModel" if "selector_rank" in dflash_config else "Qwen3DSparkModel" if "markov_rank" in keys else "DFlashDraftModel"
+    config = dict(architectures=[kind], model_type="qwen3", hidden_size=32,
                   intermediate_size=48, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8, rms_norm_eps=1e-5, vocab_size=61,
                   hidden_act="silu", attention_bias=False, tie_word_embeddings=False, max_position_embeddings=4096,
                   rope_parameters={"rope_type": "default", "rope_theta": 500000.0}, num_target_layers=6, dflash_config=dflash_config, **keys)
@@ -614,6 +618,9 @@ def dflash(case, what, dflash_config, **keys):
     anchor = 7
     x = embed[torch.tensor([anchor] + [dflash_config["mask_token_id"]] * (block - 1))] * dflash_config.get("input_embedding_scale", 1.0)
     attentions = []
+    if keys.get("attention_sink_bias"):
+        for i, l in enumerate(layers):
+            l.self_attn.sinks = tensor(f"layers.{i}.self_attn.attention_sink_bias", c.num_attention_heads, lo=-1.0, hi=2.0)
 
     def attend(l, i, h):
         window, causal = layer_attention(c, i)
@@ -627,7 +634,7 @@ def dflash(case, what, dflash_config, **keys):
         back = pos[ctx_len:, None] - pos[None, :]
         seen = (back < window if window else torch.ones_like(back, dtype=torch.bool)) & (back >= 0 if causal else torch.ones_like(back, dtype=torch.bool))
         mask = torch.where(seen, 0.0, float("-inf"))[None, None]
-        o, _ = M.eager_attention_forward(a, q, k, v, mask, scaling=a.scaling, dropout=0.0)
+        o, _ = (with_sinks if hasattr(a, "sinks") else M.eager_attention_forward)(a, q, k, v, mask, scaling=a.scaling, dropout=0.0)
         return a.o_proj(o.reshape(1, block, -1))[0]
 
     def between(name, h, body):
@@ -659,9 +666,17 @@ def dflash(case, what, dflash_config, **keys):
             at = int(edges[j, at].argmax())
             tokens.append(int(cand[j, at]))
         extra |= {"candidates": cand.tolist(), "scores": [float(v) for v in edges.reshape(-1)]}
+    elif rank := keys.get("markov_rank"):
+        p, s = (tensor(f"markov_head.markov_w{n}.weight", c.vocab_size, rank, lo=-1.0, hi=1.0) for n in (1, 2))
+        tokens, scores = [anchor], []
+        for row in logits:
+            scores.append(row + s @ p[tokens[-1]])
+            tokens.append(int(scores[-1].argmax()))
+        tokens = tokens[1:]
+        extra |= {"scores": [float(v) for v in torch.stack(scores).reshape(-1)]}
     else:
         tokens = logits.argmax(-1).tolist()
-    write(case, what, "Qwen3's layers with vLLM's qwen3_dflash.py and qwen3_dflash2.py", d, specs, logits, extra | {"tokens_drafted": tokens})
+    write(case, what, "Qwen3's layers with vLLM's qwen3_dflash.py and " + ("qwen3_dspark.py" if "markov_rank" in keys else "qwen3_dflash2.py"), d, specs, logits, extra | {"tokens_drafted": tokens})
 
 
 def muse_glimmer_assistant():
@@ -744,6 +759,10 @@ CASES = {
         dict(block_size=4, mask_token_id=60, target_layer_ids=[3], sample_from_anchor=True, input_embedding_scale=2.0, output_multiplier=0.5,
              final_logit_softcapping=3.0),
         sliding_window=6, use_sliding_window=True, max_window_layers=0, layer_types=["sliding_attention", "full_attention"]),
+    "dspark": lambda: dflash(
+        "dspark", "a DSpark drafter at reduced widths: a block of 6 filled in, every layer causal with a window of 8, a sink a head, a Markov head of rank 4",
+        dict(block_size=6, mask_token_id=60, target_layer_ids=[0, 2, 5], sample_from_anchor=False, causal=True, use_swa=True, swa_window_size=8),
+        sliding_window=8, layer_types=["sliding_attention"] * 2, attention_sink_bias=True, markov_rank=4, markov_head_type="vanilla"),
     "dsv4_model": dsv4_model,
     "glm53_model": glm53_model,
     "glm53flash_model": glm53flash_model,

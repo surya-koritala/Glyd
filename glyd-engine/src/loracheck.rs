@@ -386,7 +386,7 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     }
     let adapters = random_adapters(&base, dir, ADAPTERS)?;
     let layout = crate::logits::level_layout(level)?;
-    let o = DynOpts { ctx: 512, chunk: 128, graph: true, device: 0, layout };
+    let o = DynOpts { ctx: 512, chunk: 128, part: 0, graph: true, device: 0, layout };
     let m = crate::runtime::config::ModelConfig::load(&base)?;
     let which = |j: usize| (j % (ADAPTERS + 1)) as u32;
     // (the base model served with every adapter: 64 requests at once, request j with adapter j mod 9, prompts of 8 to 20 tokens of its vocabulary)

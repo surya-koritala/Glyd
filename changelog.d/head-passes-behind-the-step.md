@@ -1,0 +1,1 @@
+- On an H100 a server that guesses ahead with a release's own draft head, or with Gemma's draft model, no longer waits between the passes that make the guesses, and sends a step's tokens while the next guesses are still being made. The replies and the guesses are the same as before.

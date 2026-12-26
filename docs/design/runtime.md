@@ -479,7 +479,9 @@ Two details the records found that the policy keeps:
   where the engine's few-row products are the faster ones for nearly all its matrices, steps of 17 to 64 rows that all decode have one set of bits of their own, whatever their count, since
   2026-12-25: `Dyn::same_rows_most`; with exact replies those rows keep the bits of a pass of their own); in a larger one they differ by the rounding of
   bf16 values (gemma-4-12B at wren, a text's tokens: a KL of 0.002 to 0.005 from the row alone on average, at most 0.04), whether the
-  other rows are a prompt's chunk or other sequences that decode. What the other sequences hold never changes a row's bits, except where
+  other rows are a prompt's chunk or other sequences that decode. On a Hopper GPU a pass of 256 rows or more, a prompt's with the rows of the
+  replies beside it, computes a layer's experts and its router's logits by products of its own (`kernels/experts_hopper.cu`, `moe_logits_tiles`): one other set of bits, the same whatever rows share such a pass (`glyd-engine hoppercheck`); with exact
+  replies every row keeps the step products. What the other sequences hold never changes a row's bits, except where
   the host computes some experts' pairs (the expert cache's cpu, split and auto modes, the codebook cache): the host sums a pair in another
   order than the GPU, and which pairs it takes turns on the call and on the places' state, so the checks (`usercheck`, `keepcheck`,
   `roundcheck`) hold such a row to the row alone at the kind's lossless bound unless the first discrete choice the two runs made apart in its
@@ -500,7 +502,13 @@ from the host's tokens and step N's head (`tok`, the argmax), and the library's 
 bit for bit the rows `unpack` gives. A draw that turns on its own row alone (a temperature, top-k, top-p and min-p: `Params::drawn_by_the_step`) is made by the step
 (`ModelStep::draw_rows`, kernel `draw_rows`) from the generator's next number (`sampler::Draw`), seed for seed the host's token: the row's tokens are counted into 256 bins by how
 far below the largest they lie, those of the first bins that hold at most 1,024 tokens are sorted, and the top-k's, the top-p's and the draw's place are read off
-their sums; a place past them is found by narrowing the tokens left, 64 bins at a time. A step's logits are floats from the head's product on: neither the product, nor
+their sums; a place past them is found by narrowing the tokens left, 64 bins at a time. What a draft head or a draft model guesses for such a request is drawn
+the same way behind its pass (`ModelStep::guess_draws`, kernel `guess_rows`): among the 64 largest logits of its row, with the number that the step's draw of
+that token takes, so that the two are one token the more often the nearer the two rows are. For a request with no seed what each guess was drawn from is kept on the
+GPU, and the step checks the guesses in its rows by it behind its own draws (`ModelStep::check_guesses`, kernel `check_guesses`): a guess is kept with the chance p / q, else a token is
+drawn from max(p - q, 0). Which guesses ride may then not turn on the tokens guessed, so for such a request it goes by their places alone (`sched::by_ratio`). Beside a draft head, where no step
+is launched before the one in hand lands, a step also chooses for a request whose next row alone is the model's own (tools with no call open: `Sampler::chosen_by_the_step`); what it chose behind a token
+that changes the rows after it is not taken. A step's logits are floats from the head's product on: neither the product, nor
 the multiplier, the soft-cap or a correction after it, is rounded to bf16. A step with any other draw, or that asks for log-probabilities, lands before
 the next is launched: its draws are made on the host from what the GPU made of its rows; its candidates (the 64 largest logits a row, `top`) and the total of a draw's weights
 or a row's log-sum-exp (`Sum`) are queued with the step and copied back with its samples (`ModelStep::draws`), so a draw whose cut and

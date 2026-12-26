@@ -393,7 +393,7 @@ fn inverse_from_chol(l: &[f64], n: usize) -> Vec<f64> {
 /// The upper factor U of GPTQ: a damped Hessian's inverse as U^T U. None where the damped Hessian is not positive definite. With J the order reversed,
 /// J H J = L L^T (its lower Cholesky factor) makes H = V V^T with V = J L J upper triangular, so H^-1 = V^-T V^-1 and U = V^-1 = J L^-1 J: one
 /// factor and one triangular inverse, each a dot product of two rows a step.
-fn gptq_factor(h: &mut [f64], n: usize, damp: f64) -> Option<Vec<f64>> {
+pub(crate) fn gptq_factor(h: &mut [f64], n: usize, damp: f64) -> Option<Vec<f64>> {
     let mean = (0..n).map(|i| h[i * n + i]).sum::<f64>() / n as f64;
     for i in 0..n {
         h[i * n + i] += damp * mean;

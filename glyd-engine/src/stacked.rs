@@ -153,7 +153,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let vocab = crate::runtime::config::ModelConfig::load(&each)?.num("vocab_size").unwrap_or(1000).max(16);
     let tokens: Vec<u32> = (0..n).map(|i| ((i * 7919 + 13) % (vocab - 4) + 2) as u32).collect();
     let run = |dir: &Path, layout: Option<Layout>, cached: bool| -> Result<Vec<Vec<f32>>> {
-        let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, graph: false, device: 0, layout };
+        let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, part: 0, graph: false, device: 0, layout };
         let mut e = if cached {
             let caching = crate::hbg_store::HbCaching {
                 places,
@@ -234,7 +234,7 @@ fn load_only(dir: &Path, layout: Option<crate::weights::Layout>, places: usize, 
     let moe = crate::dynamic::experts::of_layers(&d, (0, d.desc.blocks.len() / 2), 2).count();
     let experts = crate::dynamic::experts::of_layers(&d, (0, d.desc.blocks.len() / 2), 2).next().map_or(0, |(_, m, _)| m.experts);
     drop(ck);
-    let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, graph: false, device: 0, layout };
+    let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, part: 0, graph: false, device: 0, layout };
     let caching = crate::hbg_store::HbCaching {
         places,
         ram: None,

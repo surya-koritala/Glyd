@@ -396,7 +396,11 @@ pub fn pair_scores(pp: &PairPick, p: &Params, h: &[f32], before: u32, logits: &[
     }
     // (a token past the drafter's vocabulary takes its last row, as the reference reads it: the guesses after such a token are poor, and checked)
     let at = (before as usize).min(prev.len() / pp.rank - 1);
-    let m: Vec<f32> = p.prod("pair_hidden", h)?.iter().zip(&prev[at * pp.rank..][..pp.rank]).map(|(a, b)| a * b).collect();
+    let prev = &prev[at * pp.rank..][..pp.rank];
+    let m: Vec<f32> = match pp.state {
+        true => p.prod("pair_hidden", h)?.iter().zip(prev).map(|(a, b)| a * b).collect(),
+        false => prev.to_vec(),
+    };
     let mut order: Vec<usize> = (0..vocab).collect();
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
     let mut out = vec![f32::NEG_INFINITY; logits.len()];

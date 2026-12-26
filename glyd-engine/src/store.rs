@@ -595,8 +595,8 @@ pub fn experts_saved(source: &Source, layout: Layout) -> Option<PathBuf> {
 }
 
 /// `source`'s routed experts at the block level `layout` packed once from the release into the cache (`experts_saved`, `dynamic::experts::save_experts`), for a
-/// row that saves no level and whose loader packs each matrix as it loads (Qwen4's: its n-gram table is read by rows from the release's files, so no save of
-/// the whole model is made): each later start reads them from there in place of packing them again (69 to 86 s a start of Qwen4's release on an RTX 4080
+/// row whose runs save no level and whose loader packs each matrix as it loads (Qwen4's: its n-gram table is read by rows from the release's files, so a run makes no
+/// save of the whole model, `Saves::asked`): each later start reads them from there in place of packing them again (69 to 86 s a start of Qwen4's release on an RTX 4080
 /// SUPER). `expect`: about the bytes they take. Where the disk has no room for them, said, and None: the run packs them as it loads, as before.
 ///
 /// A copy whose codes an earlier packer chose (`SavedExperts::earlier`) is made again, once, so that the experts and the matrices packed at every start are of one

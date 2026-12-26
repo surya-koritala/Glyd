@@ -1,0 +1,1 @@
+- Qwen models that mix several streams before each layer: on a GeForce RTX 4080 SUPER, 4090 or 4090 D too that mix runs on all of the GPU's processors at once, for up to 64 tokens in a step. The last bits of their scores differ from before there; `--exact-replies` computes them as before.

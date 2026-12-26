@@ -809,7 +809,7 @@ pub fn cmd(a: &crate::args::Args) -> Result<()> {
 pub fn check(a: &crate::args::Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let n: usize = a.num("tokens", 64)?;
-    let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, part: 0, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
     let mut r = RefKimi::load(dir)?;
     let mut e = match crate::dynamic::split::tp_args(a)? {
         Some(gpus) => crate::dynamic::split::open_tp(dir, &o, &gpus)?,
@@ -884,7 +884,7 @@ pub fn layers(a: &crate::args::Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let n: usize = a.num("tokens", 4)?;
     let c = ConfigKimi::load(dir)?;
-    let o = crate::dynamic::Opts { ctx: 256, chunk: 16, graph: false, device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: 256, chunk: 16, part: 0, graph: false, device: 0, layout: a.layout()? };
     let toks: Vec<u32> = (0..n).map(|i| if i == 0 { 1 } else { ((i as u32 - 1) * 37 + 11) % c.vocab as u32 }).collect();
     let mut r = RefKimi::load(dir)?;
     r.trace = Some(Vec::new());

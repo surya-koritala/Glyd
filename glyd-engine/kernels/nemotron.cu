@@ -8,6 +8,15 @@
 #define NH_L 128   // tokens a chunk of the chunked scan
 
 // ---- the convolution ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// A channel's output: its taps (the oldest first) over the three inputs before `xv` and `xv`, on its bias; SiLU.
+__device__ __forceinline__ bf16 nh_taps(float w0, float w1, float w2, float w3, float bias, const float* s, float xv) {
+    float acc = fmaf(w0, s[0], bias);
+    acc = fmaf(w1, s[1], acc);
+    acc = fmaf(w2, s[2], acc);
+    acc = fmaf(w3, xv, acc);
+    return f2b(acc / (1.f + expf(-acc)));
+}
+
 // The causal depthwise convolution of kernel 4 over the first C channels of the rows x [n, xs], plus the channel's bias, then SiLU (fp32, one rounding): w [C, 4] (the oldest tap first),
 // st [3, C] the channel's last three inputs (the oldest first), read and left holding the last three of these rows; y [n, C]. A thread a channel and a run of `cut` rows (causal_conv.h).
 template <typename Keep>
@@ -16,13 +25,8 @@ __device__ __forceinline__ void nh_conv_of(const bf16* x, int xs, const bf16* w,
     if (c >= C) return;
     const float w0 = b2f(w[c * 4]), w1 = b2f(w[c * 4 + 1]), w2 = b2f(w[c * 4 + 2]), w3 = b2f(w[c * 4 + 3]), bb = b2f(bias[c]);
     auto in = [&](int t) { return b2f(x[(size_t)t * xs + c]); };
-    causal_walk<3, Keep::each>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int t, int j, float v) { to.at(t)[j * C + c] = f2b(v); }, [&](int t, const float* s, float xv) {
-        float acc = fmaf(w0, s[0], bb);
-        acc = fmaf(w1, s[1], acc);
-        acc = fmaf(w2, s[2], acc);
-        acc = fmaf(w3, xv, acc);
-        y[(size_t)t * C + c] = f2b(acc / (1.f + expf(-acc)));
-    });
+    causal_walk<3, Keep::each>(run, cut, n, 3, in, [&](int j) { return b2f(st[j * C + c]); }, [&](int t, int j, float v) { to.at(t)[j * C + c] = f2b(v); },
+                               [&](int t, const float* s, float xv) { y[(size_t)t * C + c] = nh_taps(w0, w1, w2, w3, bb, s, xv); });
 }
 
 // (grid C / 256 by the pass's runs)

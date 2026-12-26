@@ -158,9 +158,12 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/moe_hbg.cu");
     println!("cargo:rerun-if-changed=kernels/nemotron.cu");
     println!("cargo:rerun-if-changed=kernels/scan.cu");
+    println!("cargo:rerun-if-changed=kernels/scan_hopper.cu");
     println!("cargo:rerun-if-changed=kernels/short_conv.cu");
+    println!("cargo:rerun-if-changed=kernels/guesses.cu");
     println!("cargo:rerun-if-changed=kernels/block_draft.cu");
     println!("cargo:rerun-if-changed=kernels/delta.cu");
+    println!("cargo:rerun-if-changed=kernels/delta_channels.cu");
     println!("cargo:rerun-if-changed=kernels/held.cu");
     println!("cargo:rerun-if-changed=kernels/lora.cu");
     println!("cargo:rerun-if-changed=kernels/glm.cu");
@@ -172,7 +175,11 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/muse.cu");
     println!("cargo:rerun-if-changed=kernels/cb2_prefill.cu");
     println!("cargo:rerun-if-changed=kernels/experts.cu");
+    println!("cargo:rerun-if-changed=kernels/experts_tile.cu");
+    println!("cargo:rerun-if-changed=kernels/experts_hopper.cu");
+    println!("cargo:rerun-if-changed=kernels/calibrate.cu");
     println!("cargo:rerun-if-changed=kernels/skinny.cu");
+    println!("cargo:rerun-if-changed=kernels/mix_parts.cu");
     println!("cargo:rerun-if-changed=kernels/tile.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4x.cu");
     println!("cargo:rerun-if-changed=kernels/vision.cu");
@@ -180,6 +187,8 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/gemma4.cu");
     println!("cargo:rerun-if-changed=kernels/attn.cu");
     println!("cargo:rerun-if-changed=kernels/prompt_attn.cu");
+    println!("cargo:rerun-if-changed=kernels/step_attn.cu");
+    println!("cargo:rerun-if-changed=kernels/mla_tiles.cu");
     println!("cargo:rerun-if-changed=kernels/row_steps.cu");
     println!("cargo:rerun-if-changed=kernels/steps.h");
     println!("cargo:rerun-if-changed=kernels/tp.cu");
@@ -189,6 +198,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../gpu/warp_emu.h");
     println!("cargo:rerun-if-changed=../gpu/glyd_gpu_kernels.h");
     println!("cargo:rerun-if-changed=kernels/fold.cu");
+    println!("cargo:rerun-if-changed=kernels/dense_hopper.cu");
     println!("cargo:rerun-if-env-changed=GLYD_HIP");
     println!("cargo:rerun-if-env-changed=GLYD_HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIPCC");
