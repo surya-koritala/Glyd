@@ -241,6 +241,11 @@ pub trait Device {
     /// # Safety
     /// `f` is a kernel `function` found, of a module loaded still.
     unsafe fn allow_smem(f: Self::Function, bytes: u32) -> Result<()>;
+    /// The most threads a block of `f` may have, and the most dynamic shared memory it was last allowed (0 where the driver does not say).
+    ///
+    /// # Safety
+    /// As `allow_smem`.
+    unsafe fn limits(f: Self::Function) -> Result<[i32; 2]>;
     /// The blocks of `threads` threads and `smem` bytes of dynamic shared memory an SM holds at once of `f` (its shared memory allowed first).
     ///
     /// # Safety
@@ -755,6 +760,16 @@ impl Device for CudaDevice {
                 e
             }
         })
+    }
+
+    unsafe fn limits(f: CuFunction) -> Result<[i32; 2]> {
+        // (0 and 8: CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK and CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+        let mut most = [0; 2];
+        for (v, what) in most.iter_mut().zip([0, 8]) {
+            // SAFETY: a host out-pointer; a function of a loaded module (the caller's contract).
+            unsafe { cu("cuFuncGetAttribute", (driver()?.cuFuncGetAttribute)(v, what, f))? };
+        }
+        Ok(most)
     }
 
     unsafe fn occupancy(f: CuFunction, threads: u32, smem: u32) -> Result<i32> {
