@@ -1732,7 +1732,7 @@ impl RegistryClient {
             self.saved = saved;
         }
         Ok(Some(Vote {
-            promised: self.saved.promised,
+            promised: (self.saved.promised).filter(|_| self.choice.is_for(self.next_route)),
             given: given.is_some(),
             newest: self.saved.newest.unwrap_or_default(),
         }))

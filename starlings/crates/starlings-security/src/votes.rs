@@ -131,8 +131,11 @@ impl Key {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vote {
-    /// The highest number it gave its word to, and whether that word is still given.
+    /// The highest number it gave its word to, where it is for the standby it asks: that one has to
+    /// go above it. No other is told, since it would raise its number for nothing, which ends the
+    /// words it has, and has to wait before it raises it again for this machine (`RAISES`).
     pub promised: Option<Offered>,
+    /// Whether that word is given with this.
     pub given: bool,
     /// The newest edition it knows a standby to hold.
     pub newest: Edition,
@@ -348,6 +351,10 @@ impl Choice {
                 self.out = None;
             }
         }
+    }
+    /// Whether this machine is for the standby at `route`.
+    pub(crate) fn is_for(&self, route: usize) -> bool {
+        self.to.is_some_and(|to| to.0 == route)
     }
     fn offer(&self, route: usize) -> Option<Offer> {
         self.offers.get(&route).copied().filter(|offer| offer.fit)
@@ -892,7 +899,7 @@ mod tests {
                     m.next = t + quick + if gone { 30 } else { 0 };
                     if up {
                         let word = Vote {
-                            promised: m.promised,
+                            promised: m.promised.filter(|_| m.choice.is_for(r)),
                             given: given.is_some(),
                             newest: Edition::default(),
                         };
@@ -1107,7 +1114,7 @@ mod tests {
                     }
                     let given = given.is_some();
                     let word = Vote {
-                        promised: m[k].promised,
+                        promised: m[k].promised.filter(|_| m[k].choice.is_for(r)),
                         given,
                         newest: m[k].newest,
                     };
