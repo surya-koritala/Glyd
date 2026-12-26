@@ -1755,6 +1755,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "delta_channels.cu"  // the delta rule with a decay a key channel of a prompt in two passes, every family's with the kind (after delta.cu and glm.cu: their helpers)
 #include "mla.cu"  // the latent attention layer kind's and the indexer's (after glm.cu and qwen35.cu: they use their helpers)
 #include "row_steps.cu"  // the small steps of a row and the kernels that run a list of them, every family's (after moe.cu and mla.cu: they use their helpers)
+#include "attn_prep.cu"  // the attention's preparation of many rows, several heads a warp, every family's (after attn.cu and row_steps.cu: their arguments, helpers and stores)
 #include "glm_cb.cu"  // GLM-5.3-Flash's routed experts as codebook rows (after glm.cu)
 #include "kimi.cu"  // Kimi-K3's kernels (after glm.cu and moe.cu)
 #include "dsv4.cu"  // DeepSeek-V4's kernels (after glm.cu and moe.cu: they use their helpers)

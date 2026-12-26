@@ -1,0 +1,1 @@
+- A prompt's queries, keys and values are normed, turned and stored in less time on every NVIDIA GPU: a thread makes eight values where it made two, and several heads share a block. Replies keep every bit.

@@ -190,6 +190,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/tower.cu");
     println!("cargo:rerun-if-changed=kernels/gemma4.cu");
     println!("cargo:rerun-if-changed=kernels/attn.cu");
+    println!("cargo:rerun-if-changed=kernels/attn_prep.cu");
     println!("cargo:rerun-if-changed=kernels/prompt_attn.cu");
     println!("cargo:rerun-if-changed=kernels/step_attn.cu");
     println!("cargo:rerun-if-changed=kernels/mla_tiles.cu");

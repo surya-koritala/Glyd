@@ -149,6 +149,8 @@ pub mod kcheck_moe;
 #[cfg(feature = "dev")]
 pub mod kcheck_nh;
 #[cfg(feature = "dev")]
+pub mod kcheck_prep;
+#[cfg(feature = "dev")]
 pub mod kcheck_rows;
 pub mod kept;
 pub mod kern;

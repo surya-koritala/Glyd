@@ -9,10 +9,10 @@ use crate::ffi::Result;
 use crate::kern::steps::{lists, Step, StepList};
 use crate::kern::{Kern35, RowKern, Rows};
 
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -20,7 +20,7 @@ impl Rng {
     }
 
     /// A normal value of deviation `s`.
-    fn normal(&mut self, s: f32) -> f32 {
+    pub fn normal(&mut self, s: f32) -> f32 {
         let (u, v) = (((self.next() >> 11) + 1) as f64 / (1u64 << 53) as f64, (self.next() >> 11) as f64 / (1u64 << 53) as f64);
         ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32 * s
     }
@@ -31,7 +31,7 @@ fn round(x: f32) -> f32 {
 }
 
 /// bf16's bits of `x`, rounded to nearest, ties to even; the GPU's NaN.
-fn round_bits(x: f32) -> u16 {
+pub(crate) fn round_bits(x: f32) -> u16 {
     let b = x.to_bits();
     if x.is_nan() {
         return 0x7fff;
@@ -468,19 +468,20 @@ pub fn run() -> Result<bool> {
         println!("{} {name}: {how} ({apart} apart); {off} of {n} values not the host's, at most {most} places of bf16", if good { "ok  " } else { "FAIL" });
     }
     ok &= eights(&dev, &kern, &mut rng, &all)?;
+    ok &= crate::kcheck_prep::run(&dev, &mut rng)?;
     println!("{}: {calls} calls of {} lists, {values} values", if ok { "the row kernels: ok" } else { "the row kernels: FAIL" }, all.len());
     Ok(ok)
 }
 
 /// Random bf16 values, `RING` bytes, handed out a piece after another and from the start again: what a launch reads there was last touched `RING` bytes ago, so it comes from
 /// the GPU's memory and not from its L2. A model reads each matrix once a pass, and rows that were written some products ago are gone from the L2 too.
-struct Ring(Buf, std::cell::Cell<usize>);
+pub(crate) struct Ring(Buf, std::cell::Cell<usize>);
 
 /// More than five times the largest L2 there is (96 MiB, on 142 multiprocessors of Ada).
 const RING: usize = 640 << 20;
 
 impl Ring {
-    fn new(dev: &Dev, rng: &mut Rng) -> Result<Ring> {
+    pub fn new(dev: &Dev, rng: &mut Rng) -> Result<Ring> {
         const PART: usize = 16 << 20;
         let b = Buf::new(RING)?;
         let some: Vec<u16> = (0..1 << 16).map(|_| round_bits(rng.normal(1.0))).collect();
@@ -501,14 +502,14 @@ impl Ring {
     }
 
     /// The addresses of a launch's operands, of `bytes` each: the same ones at every call, but for those of `cold` (a bit an operand), which move on.
-    fn places<const N: usize>(&self, bytes: [usize; N], cold: u32) -> impl Fn() -> [u64; N] + '_ {
+    pub fn places<const N: usize>(&self, bytes: [usize; N], cold: u32) -> impl Fn() -> [u64; N] + '_ {
         let same = bytes.map(|b| self.next(b));
         move || std::array::from_fn(|i| if cold >> i & 1 == 1 { self.next(bytes[i]) } else { same[i] })
     }
 }
 
 /// What keeps the stream busy while the host queues a timing's runs (`us`): a buffer, and how many times it is filled for 16 ms, longer than the queueing takes.
-fn held(dev: &Dev, t: &Timer) -> Result<(Buf, usize)> {
+pub(crate) fn held(dev: &Dev, t: &Timer) -> Result<(Buf, usize)> {
     let big = Buf::new(256 << 20)?;
     t.start(dev.stream)?;
     (0..4).try_for_each(|_| big.fill_async(0, dev.stream))?;
@@ -518,7 +519,7 @@ fn held(dev: &Dev, t: &Timer) -> Result<(Buf, usize)> {
 
 /// The microseconds of one `run` among many queued one after another, the least of three: the stream is kept busy by `hold` until they are all queued, so that the GPU
 /// never waits for the host.
-fn us(dev: &Dev, t: &Timer, hold: &(Buf, usize), run: impl Fn() -> Result<()>) -> Result<f64> {
+pub(crate) fn us(dev: &Dev, t: &Timer, hold: &(Buf, usize), run: impl Fn() -> Result<()>) -> Result<f64> {
     const RUNS: usize = 200;
     let mut least = f64::INFINITY;
     for _ in 0..3 {
@@ -571,6 +572,8 @@ pub fn speed() -> Result<()> {
             }
         }
     }
+
+    crate::kcheck_prep::speed(&dev, (&ring, &t, &hold))?;
 
     println!("\nthe short lists, in the L2 and out of it: a value a thread by the kernel for it, the same by the kernel for every call, 8 values a thread (*: what the engine takes);");
     println!("blocks: of a value a thread, for each multiprocessor");
