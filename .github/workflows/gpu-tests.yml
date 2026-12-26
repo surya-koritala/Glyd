@@ -161,6 +161,8 @@ jobs:
           # (`red LINE NAME=VALUE COMMAND`: a fault that a development build is asked for, which the check has to see: it ends red, and by a line of its own that begins so)
           red() { local line=$1; shift; env "$@" > "$RUNNER_TEMP/red.log" 2>&1 && { cat "$RUNNER_TEMP/red.log"; echo "a planted fault was not seen: $*"; exit 1; }
             cat "$RUNNER_TEMP/red.log"; grep -q "^FAIL $line" "$RUNNER_TEMP/red.log" || { echo "red with no line of its own: $*"; exit 1; }; }
+          # (that head multiplies four rows a token, in launches of no more rows than have their own bits: here with all of a pass's rows in one)
+          red "qwen4x: the draft head multiplies 4 rows a token" GLYD_ENGINE_HEAD_STREAMS=0 "$E" usercheck qwen4x --draft 3 --level wren --users 4
           # (the rows of that family's n-gram tables, gathered while the GPU runs what comes before them: the same scores as with rows gathered before the pass; then with rows no pass waited for)
           "$E" promptscheck qwen4x
           red "qwen4x at penguin" GLYD_ENGINE_GATHER_LATE=unread "$E" promptscheck qwen4x
