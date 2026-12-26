@@ -179,6 +179,10 @@ impl Steps {
 /// So the sums of a wider matrix are begun anew every so many stages (kernels/dense_hopper.cu: `set_aside`).
 const RUN: i32 = 32;
 
+/// The same for a prompt's products of many rows (`DenseHopper::run`): 4,096 inputs, so that most matrices' sums are never set aside, and those of 15,360 inputs three times. Twice `RUN` leans by twice as much, which is
+/// still some millionths of a sum where its rounding to 16 bits is up to some thousandths.
+const MANY_RUN: i32 = 64;
+
 /// The same for a head's sums (`DenseHopper::run_wide`): 512 inputs, where the products of a head's fewer rows add 256 to 832 in a row, by its width. A head's sums go out as they are, so that a lean stays in the scores
 /// that a layer's rounding to 16 bits would drown.
 pub(crate) const HEAD_RUN: i32 = 8;
@@ -191,6 +195,17 @@ pub(crate) fn fed_run(word: Option<&str>, by: usize, exact: bool) -> Option<i32>
     let inputs: i32 = word.parse().ok()?;
     // (the kernel takes no other number: it asks for a stage's remainder by a mask, and by 0 less 1 no stage but the first has none)
     (inputs == 0 || inputs >= 64 && inputs.count_ones() == 1).then_some(inputs / 64)
+}
+
+/// The same for a prompt's many rows: `MANY_RUN`, or as GLYD_ENGINE_MANY_ANEW names it to a development build (2048: as often as before).
+pub(crate) fn many_run(word: Option<&str>) -> Option<i32> {
+    // (this kernel counts the stages down and divides by their number once a tile: for never, more than a matrix has)
+    if word.is_none() {
+        Some(MANY_RUN)
+    } else {
+        // (a run that is asked for is the same whatever the rows and the layout)
+        fed_run(word, 0, true).map(|run| if run == 0 { 1 << 20 } else { run })
+    }
 }
 
 /// Where a product's sums go: to `y`, as they are (`wide`: floats) or rounded to 16 bits, each begun anew every `run` stages.
@@ -441,6 +456,8 @@ pub struct DenseHopper {
     on: bool,
     /// Whether the tiles of several groups of rows are dealt out whole (`dealt`; false where a development build asks for the runs alone, GLYD_ENGINE_MANY_DEALT=0).
     deals: bool,
+    /// The stages after which the sums of a prompt's rows are begun anew (`many_run`).
+    anew: i32,
     sms: u32,
     /// The blocks of each tile's kernel that the GPU runs at once.
     blocks: [u32; TILES.len()],
@@ -695,6 +712,10 @@ impl DenseHopper {
         };
         let on = !off(many);
         let deals = !off(crate::tune!("GLYD_ENGINE_MANY_DEALT"));
+        let anew = crate::tune!("GLYD_ENGINE_MANY_ANEW");
+        let Some(anew) = many_run(anew.as_deref()) else {
+            return err(format!("GLYD_ENGINE_MANY_ANEW={}: the inputs of a sum, a power of two from 64 on, or 0", anew.unwrap_or_default()));
+        };
         // (GLYD_ENGINE_HEAD_MANY=0, a development build's: a head's rows go by a step's products, 64 at a time, as before)
         let heads = !off(crate::tune!("GLYD_ENGINE_HEAD_MANY"));
         let lossless = if on && many_lossless() {
@@ -747,6 +768,7 @@ impl DenseHopper {
             lossless,
             on,
             deals,
+            anew,
             sms,
             blocks,
             kinds,
@@ -940,7 +962,7 @@ impl DenseHopper {
     /// # Safety
     /// The pack is live, `x` holds [m, cols] and `y` [m, rows]; `ws` has `room` bytes, `done` is `COUNTS` counts that are zero and are left so, and one stream runs the products that share them in turn.
     pub unsafe fn run(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
-        self.run_to(s, w, x, Out { y, wide: false, run: RUN }, m, ws, done)
+        self.run_to(s, w, x, Out { y, wide: false, run: self.anew }, m, ws, done)
     }
 
     /// `run` with its sums begun anew as often as a head's: what those of `run_wide` round to, for a check.
@@ -1468,6 +1490,7 @@ mod tests {
         // (as it comes: every 1,024 inputs at up to 64 rows, but for the exact layout, and every 2,048 past them; asked for: the same everywhere)
         assert_eq!(FedTiles::runs(None), Some([[16, 16, 32, 32], [16, 16, 32, 32], [16, 16, 32, 32], [32; 4]]));
         assert_eq!((FedTiles::runs(Some("512")), FedTiles::runs(Some("768"))), (Some([[8; 4]; 4]), None));
+        assert_eq!([None, Some("2048"), Some("0"), Some("768")].map(many_run), [Some(64), Some(RUN), Some(1 << 20), None]);
         // A head's rows by them: 17 to 64, of heads of every size; past those the product of many rows was as fast on heads of three sizes. They are the first of the tiles.
         for (rows, cols) in [(202_048, 6_656), (248_320, 2_560), (262_144, 3_840), (131_072, 2_688)] {
             assert_eq!([16, 17, 64, 65, 128].map(|m| fed_head_takes(rows, cols, m)), [false, true, true, false, false], "{rows} x {cols}");
