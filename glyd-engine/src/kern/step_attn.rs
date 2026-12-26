@@ -66,14 +66,16 @@ struct Ahead {
 
 const HOPPER: ((i32, i32), i32) = ((9, 0), 114);
 
-/// The ones where the tiles were the faster of the two on an H100, each kernel alone (`stepattnbench`), at 1 to 64 rows with one and four of them a sequence, over 256 to 16,000 keys; everywhere else the decode's kernel stays, and with it
+/// The ones where the tiles were the faster of the two on an H100, each kernel alone (`stepattnbench`), at 1 to 64 rows with one and four of them a sequence, over 256 to 16,000 keys, and 96 and 128 with four, over 700 to 2,000; everywhere else the decode's kernel stays, and with it
 /// every step of up to 16 rows: the two have other bits, and a row's are the same in every step of so many (`FEW_ROWS`), whether guesses are beside it or not. A step is captured once for its number of rows and replayed whatever its sequences' lengths are, so a line cannot ask for the keys: these win from 1,024 keys on, and lose at 256 by little.
 /// Each with where the tiles were the faster ones at 1,024 keys and more.
 const AHEAD: &[Ahead] = &[
-    // (from 16 rows on; with a row a sequence the decode's was the faster one from 32 rows on)
-    Ahead { class: HOPPER, d: 256, heads: 2, window: (513, 1_024), several: true, rows: (FEW_ROWS + 1, 64) },
+    // (from 16 rows on; with a row a sequence the decode's was the faster one from 32 rows on. To 128 rows, which a step of 32 sequences with three guesses each has: no slower at any length read there)
+    Ahead { class: HOPPER, d: 256, heads: 2, window: (513, 1_024), several: true, rows: (FEW_ROWS + 1, 128) },
     // (with four rows a sequence and with one; at 16 rows of four a sequence from 4,000 keys on, and not at 1,024)
     Ahead { class: HOPPER, d: 512, heads: 16, window: (0, 0), several: false, rows: (32, 64) },
+    // (and the faster at every length read of 96 and 128 rows, four of them a sequence)
+    Ahead { class: HOPPER, d: 512, heads: 16, window: (0, 0), several: true, rows: (65, 128) },
     // (from 8 rows on, but for 8 rows of 1,024 keys; with a row a sequence the two cross between 1,024 and 4,000 keys, up to 48 rows)
     Ahead { class: HOPPER, d: 128, heads: 4, window: (0, 0), several: true, rows: (FEW_ROWS + 1, 64) },
     // (up to 4,000 keys, and not at 16,000)
@@ -192,7 +194,7 @@ pub(crate) struct StepTiles {
 
 impl StepTiles {
     /// The forms for the GPU `dev`, None where its class keeps the kernels before (`CLASSES`). They come before the library's decode where they were the faster ones (`before_the_library`). A development build's GLYD_ENGINE_STEP_ATTN=0 asks for
-    /// them on none, =1 on any but nowhere before that decode, =rows on any and before it by the same lines, =first on any and before it at every shape they take.
+    /// them on none, =1 on any but nowhere before that decode, =rows on any and before it by the same lines, =64 by those lines to 64 rows, =first on any and before it at every shape they take.
     pub fn load(dev: &Dev) -> Result<Option<StepTiles>> {
         let on = match crate::tune!("GLYD_ENGINE_STEP_ATTN").as_deref() {
             Some(way) => way != "0",
@@ -241,12 +243,15 @@ impl StepTiles {
         let picked = crate::tune!("GLYD_ENGINE_STEP_PICKED").is_none_or(|v| v != "0");
         let fewest = crate::tune!("GLYD_ENGINE_STEP_HEADS").and_then(|v| v.parse().ok()).unwrap_or(FEWEST_HEADS);
         let asked = crate::tune!("GLYD_ENGINE_STEP_ATTN");
-        let of_class = |l: &&Ahead| matches!(asked.as_deref(), None | Some("rows")) && l.class.0 == dev.cc && dev.sms >= l.class.1;
+        let of_class = |l: &Ahead| matches!(asked.as_deref(), None | Some("rows" | "64")) && l.class.0 == dev.cc && dev.sms >= l.class.1;
+        // (GLYD_ENGINE_STEP_ATTN=64: the lines as far as 64 rows, as they were before steps of more were timed)
+        let most = if asked.as_deref() == Some("64") { 64 } else { usize::MAX };
+        let up_to = |l: Ahead| Ahead { rows: (l.rows.0, l.rows.1.min(most)), ..l };
         Ok(StepTiles {
             forms,
             picked,
             fewest,
-            ahead: AHEAD.iter().filter(of_class).copied().collect(),
+            ahead: AHEAD.iter().copied().filter(of_class).map(up_to).collect(),
             first: asked.as_deref() == Some("first"),
             few: if few_parts() { FEW_ROWS } else { 0 },
             merge: dev.typed()?,
@@ -688,9 +693,9 @@ mod tests {
     fn the_tiles_come_before_the_library_only_where_a_line_says_so() {
         let takes = |shape: (i32, i32, usize), several: bool| (1..=128).filter(|&n| ahead(AHEAD, shape, n, several)).collect::<Vec<usize>>();
         let (sliding, every) = ((256, 2, 1_024), (512, 16, 0));
-        assert_eq!(takes(sliding, true), (17..=64).collect::<Vec<_>>());
+        assert_eq!(takes(sliding, true), (17..=128).collect::<Vec<_>>());
         assert!(takes(sliding, false).is_empty(), "a row a sequence is the decode's");
-        assert!([true, false].iter().all(|&s| takes(every, s) == (32..=64).collect::<Vec<_>>()));
+        assert_eq!((takes(every, true), takes(every, false)), ((32..=128).collect(), (32..=64).collect()));
         assert_eq!((takes((128, 4, 0), true), takes((128, 4, 0), false)), ((17..=64).collect(), vec![64]));
         assert_eq!((takes((256, 4, 0), true), takes((256, 4, 0), false)), ((17..=64).collect(), vec![64]));
         // (another window, no window, and other heads are not a line's)
