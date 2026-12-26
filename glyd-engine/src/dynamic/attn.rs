@@ -988,6 +988,17 @@ pub(crate) struct AttnArgs {
     pub two: i32,
 }
 
+impl AttnArgs {
+    /// Whether the preparation of eight values a thread (kernels/attn_prep.cu) takes the call: every head, weight and angle it reads or writes lies on 16 bytes, eight values of a head turn alike, and
+    /// the GPU is NVIDIA's (an AMD compiler joins the products and sums of the other kernel in a way of its own).
+    pub(crate) fn by_eights(&self) -> bool {
+        let at = [self.src, self.qw, self.kw, self.cs, self.sn, self.qo, self.kc, self.vc].iter().all(|p| p % 16 == 0);
+        let shard = self.stride / self.shards.max(1);
+        let values = [self.stride, shard, self.q_step, self.k_off, self.v_off.max(0), self.dv, self.span / 2, self.pairs].iter().all(|v| v % 8 == 0);
+        at && values && !crate::vendor::amd()
+    }
+}
+
 /// kernels/attn.cu's attn_prompt_mask, line for line, for one word of one row's mask: the bits of positions 32 `word` on that the row at position `row`
 /// of a sequence whose prompt is `prompt` tokens attends to under a window of `window` that keeps the prompt. What the tests hold to the CPU
 /// reference's rule (`reference::attention::in_window`).
@@ -1003,6 +1014,9 @@ fn prompt_mask_word(row: i32, word: i32, prompt: i32, window: i32) -> u32 {
     bits
 }
 
+/// The threads for each multiprocessor (`KernAttn::prep_many`): half of what one holds.
+const PREP_MANY: u64 = 1024;
+
 /// Threads of a block of the kernel that writes the masks of a window that keeps the prompt (kernels/attn.cu `attn_prompt_mask`: a thread a row's word).
 const PROMPT_MASK_THREADS: usize = 256;
 
@@ -1013,6 +1027,15 @@ pub(crate) struct KernAttn {
     prep192: crate::kt::attn_prep192,
     prep256: crate::kt::attn_prep256,
     prep512: crate::kt::attn_prep512,
+    many64: crate::kt::attn_prep_eights64,
+    many128: crate::kt::attn_prep_eights128,
+    many192: crate::kt::attn_prep_eights192,
+    many256: crate::kt::attn_prep_eights256,
+    many512: crate::kt::attn_prep_eights512,
+    /// The multiprocessors, and the threads for each of them past which a preparation goes by eight values a thread (`by_eights`). A development build's
+    /// GLYD_ENGINE_PREP_EIGHTS=N: N of them (a large number: never).
+    sms: u32,
+    prep_many: u64,
     rows64: crate::kt::attn_rows64,
     rows128: crate::kt::attn_rows128,
     rows192: crate::kt::attn_rows192,
@@ -1077,6 +1100,13 @@ impl KernAttn {
             prep192: dev.typed()?,
             prep256: dev.typed()?,
             prep512: dev.typed()?,
+            many64: dev.typed()?,
+            many128: dev.typed()?,
+            many192: dev.typed()?,
+            many256: dev.typed()?,
+            many512: dev.typed()?,
+            sms: dev.sms as u32,
+            prep_many: crate::tune!("GLYD_ENGINE_PREP_EIGHTS").and_then(|v| v.parse().ok()).unwrap_or(PREP_MANY),
             rows64: dev.typed()?,
             rows128: dev.typed()?,
             rows192: dev.typed()?,
@@ -1134,7 +1164,37 @@ impl KernAttn {
     /// # Safety
     /// `a`'s buffers live and of the sizes its fields give.
     pub(crate) unsafe fn prep(&self, s: Stream, a: &AttnArgs, heads: usize) -> Result<()> {
+        // SAFETY: the caller's word.
+        unsafe { self.prep_as(s, a, heads, self.prep_goes_by_eights(a, heads)) }
+    }
+
+    /// Whether `prep` takes the kernel of eight values a thread: a call it takes, of so many heads that the other's blocks, of d / 2 threads a head, wait for each other.
+    pub(crate) fn prep_goes_by_eights(&self, a: &AttnArgs, heads: usize) -> bool {
+        a.by_eights() && a.n as u64 * heads as u64 * a.d as u64 / 2 > self.prep_many * self.sms as u64
+    }
+
+    /// `prep` by the kernel of eight values a thread, or of two. Both write the same bits (`rowcheck`).
+    ///
+    /// # Safety
+    /// As `prep`; `eights` only where `AttnArgs::by_eights`.
+    pub(crate) unsafe fn prep_as(&self, s: Stream, a: &AttnArgs, heads: usize, eights: bool) -> Result<()> {
         let (n, d) = (a.n as u32, a.d as usize);
+        if eights {
+            // (a head's threads, a power of two: heads of 192 leave four of 16 idle)
+            let threads = |blocks: u32| 32 * blocks;
+            let warps = (n as u64 * heads as u64 * (d as u64).div_ceil(16).next_power_of_two()).div_ceil(32) as u32;
+            // (a warp a block while the processors have room for them all, else four)
+            let by = if warps <= 16 * self.sms { 1 } else { 4 };
+            let (grid, block) = ([warps.div_ceil(by), 1, 1], [threads(by), 1, 1]);
+            return match d {
+                64 => launch!(self.many64, grid, block, s; *a, heads as i32),
+                128 => launch!(self.many128, grid, block, s; *a, heads as i32),
+                192 => launch!(self.many192, grid, block, s; *a, heads as i32),
+                256 => launch!(self.many256, grid, block, s; *a, heads as i32),
+                512 => launch!(self.many512, grid, block, s; *a, heads as i32),
+                _ => err(format!("attention heads of {d}")),
+            };
+        }
         let grid = [n, heads as u32, 1];
         let block = [(d / 2) as u32, 1, 1];
         match d {

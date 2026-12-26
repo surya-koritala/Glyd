@@ -140,6 +140,7 @@ pub struct StepList {
     n: usize,
     code: u128,
     reads: u32,
+    stores: u32,
     whole: bool,
 }
 
@@ -148,19 +149,22 @@ impl StepList {
     pub const fn of(steps: &[Step]) -> StepList {
         assert!(steps.len() <= STEPS, "a list of more steps than a kernel takes");
         let mut held = [Step::Round; STEPS];
-        let (mut code, mut reads, mut sums, mut i) = (0u128, 1u32, 0, 0);
+        let (mut code, mut reads, mut stores, mut sums, mut i) = (0u128, 1u32, 0u32, 0, 0);
         while i < steps.len() {
             let (op, k) = steps[i].parts();
             assert!(k < steps[i].operands(), "a step's operand past the call's slots or numbers");
             held[i] = steps[i];
             code |= ((op | k << 5) as u128) << (8 * i);
             reads |= steps[i].reads();
+            if let Step::Store(k) = steps[i] {
+                stores |= 1 << k;
+            }
             sums += steps[i].whole() as usize;
             i += 1;
         }
         assert!(reads >> READS == 0, "a step reads a slot past those read before the steps");
         assert!(sums <= 4, "a list of more sums than a kernel's pass over a wide row holds");
-        StepList { steps: held, n: steps.len(), code, reads, whole: sums > 0 }
+        StepList { steps: held, n: steps.len(), code, reads, stores, whole: sums > 0 }
     }
 
     /// Its steps, in order.
@@ -415,6 +419,14 @@ impl Rows {
         self.list.whole || self.groups > 1
     }
 
+    /// Whether the kernels of eight shares a thread (`Shape::Eights`) take the call, a row's sum shared out over `threads`: its rows are whole 16 bytes of bf16 wherever the list reads or stores one.
+    fn by_eights(&self, threads: u32) -> bool {
+        let named = self.a.reads as u32 | self.list.stores;
+        let on_16 = |m: &RowMem| m.p % 16 == 0 && m.rs % EACH as i32 == 0 && m.hs % EACH as i32 == 0;
+        let rows = self.a.mem.iter().enumerate().all(|(i, m)| named >> i & 1 == 0 || on_16(m) && self.a.f32s >> i & 1 == 0);
+        self.by_row() && rows && self.a.k % EACH as i32 == 0 && self.a.k <= EIGHTS_MOST && matches!(threads, 256 | 512 | 1024) && self.a.plan == 0
+    }
+
     /// The blocks a row takes and their threads, on a GPU of `sms` multiprocessors. A list without a norm gives the same bits however its values are shared out: one a thread
     /// while the call's blocks are few enough for the GPU to hold them at once, which ends soonest; else 8, which reads and writes 16 bytes at a time.
     fn blocks(&mut self, sms: u32) -> Result<(u32, u32)> {
@@ -439,11 +451,16 @@ const EACH: u32 = 8;
 /// this limit a call of up to 16 rows ends 0.01 us later than by the better way in the mean.
 const SPREAD: u64 = 10;
 
+/// The widest row that a kernel of eight shares a thread takes (kernels/row_steps.cu's `EIGHTS_MOST`).
+const EIGHTS_MOST: i32 = 8192;
+
 /// The calls a compiled kernel takes, by its kind (kernels/row_steps.cu's macros).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     /// A list with a norm, or one on rows of groups: a block of at most so many threads a row or group.
     Row(u32),
+    /// The same calls where they are of more rows than the GPU holds blocks of so many threads for: a block of an eighth of the threads, each of which makes eight of the shares of a sum. The same bits.
+    Eights,
     /// A list without one, every call.
     Each,
     /// The same, a call of a value a thread whose fp32 slots are those of the bits `f32s`, its rows neither a plan's nor a cache's.
@@ -465,6 +482,7 @@ fn code_of(name: &str) -> Option<(u128, Shape)> {
     let shape = match kind {
         "sums" => Shape::Row(1024),
         "long" => Shape::Row(512),
+        "eights" => Shape::Eights,
         "each" => Shape::Each,
         "one" => Shape::One { f32s: parts.next()?? as u16 },
         _ => return None,
@@ -484,6 +502,9 @@ pub struct RowKern {
     /// (a list compiled in two shapes: the narrower first)
     compiled: Vec<Compiled>,
     sms: u32,
+    /// The rows of 1,024 threads each past which a call goes by eight shares a thread: one for each multiprocessor. Two such blocks beside each other on one take longer than two of an eighth of the threads,
+    /// and one alone does not. A development build's GLYD_ENGINE_ROW_EIGHTS=N: N of them (a large number: never).
+    many: u64,
 }
 
 impl RowKern {
@@ -492,6 +513,18 @@ impl RowKern {
             sums: dev.typed()?,
             each: dev.typed()?,
             compiled: vec![
+                compiled::<crate::kt::row_eights_e2241b_0>(dev)?,
+                compiled::<crate::kt::row_eights_e2251b_0>(dev)?,
+                compiled::<crate::kt::row_eights_e2441b0223_0>(dev)?,
+                compiled::<crate::kt::row_eights_e2451b0223_0>(dev)?,
+                compiled::<crate::kt::row_eights_641c22012301441c_e2>(dev)?,
+                compiled::<crate::kt::row_eights_2201aa012301441c_e2641c>(dev)?,
+                compiled::<crate::kt::row_eights_e224011b_0>(dev)?,
+                compiled::<crate::kt::row_eights_e2261b1d_0>(dev)?,
+                compiled::<crate::kt::row_eights_e21b0124_0>(dev)?,
+                compiled::<crate::kt::row_eights_e2251a_0>(dev)?,
+                compiled::<crate::kt::row_eights_2223016a_0>(dev)?,
+                compiled::<crate::kt::row_eights_e2451a012223016a_0>(dev)?,
                 compiled::<crate::kt::row_sums_e2241b_0>(dev)?,
                 compiled::<crate::kt::row_sums_e2251b_0>(dev)?,
                 compiled::<crate::kt::row_sums_e2441b0223_0>(dev)?,
@@ -534,6 +567,7 @@ impl RowKern {
                 compiled::<crate::kt::row_each_22240112_0>(dev)?,
             ],
             sms: dev.sms as u32,
+            many: crate::tune!("GLYD_ENGINE_ROW_EIGHTS").and_then(|v| v.parse().ok()).unwrap_or(dev.sms as u64),
         })
     }
 
@@ -549,9 +583,25 @@ impl RowKern {
         let (blocks, threads) = r.blocks(self.sms)?;
         let grid = [r.rows, blocks, 1];
         match self.fixed(&r, threads) {
+            Some(Compiled { k, shape: Shape::Eights, .. }) => launch!(k, grid, [threads / EACH, 1, 1], s; r.a),
             Some(c) => launch!(c.k, grid, [threads, 1, 1], s; r.a),
             None => self.run_read(s, &r, grid, threads),
         }
+    }
+
+    /// The call `r` by the kernel of eight shares a thread, or by the one of a share a thread, whatever its rows (`rowcheck`). False, and nothing run: no kernel of that form takes it.
+    ///
+    /// # Safety
+    /// As `run`.
+    #[cfg(feature = "dev")]
+    pub unsafe fn run_as(&self, s: Stream, r: &Rows, eights: bool) -> Result<bool> {
+        let mut r = *r;
+        let (blocks, threads) = r.blocks(self.sms)?;
+        let as_asked =
+            |c: &&Compiled| c.code == r.list.code && if eights { c.shape == Shape::Eights } else { matches!(c.shape, Shape::Row(most) if threads <= most) };
+        let Some(c) = self.compiled.iter().find(as_asked).filter(|_| !eights || r.by_eights(threads)) else { return Ok(false) };
+        launch!(c.k, [r.rows, blocks, 1], [if eights { threads / EACH } else { threads }, 1, 1], s; r.a)?;
+        Ok(true)
     }
 
     /// `run`, whichever list, by the kernel that reads it as it runs (`rowcheck`).
@@ -579,6 +629,14 @@ impl RowKern {
         launch!(c.k, [r.rows, (r.a.k as u32).div_ceil(per * 256), 1], [256, 1, 1], s; r.a)
     }
 
+    /// Whether `run` takes the kernel of eight shares a thread for the call `r`.
+    #[cfg(feature = "dev")]
+    pub fn takes_eights(&self, r: &Rows) -> Result<bool> {
+        let mut r = *r;
+        let (_, threads) = r.blocks(self.sms)?;
+        Ok(self.fixed(&r, threads).is_some_and(|c| c.shape == Shape::Eights))
+    }
+
     /// What `run` gives a thread of the call `r`: 1 value or `EACH`.
     #[cfg(feature = "dev")]
     pub fn values_a_thread(&self, r: &Rows) -> Result<i32> {
@@ -599,6 +657,7 @@ impl RowKern {
         self.compiled.iter().filter(|c| c.code == r.list.code).find(|c| match c.shape {
             // (a slot of one value may be fp32, those read value by value not)
             Shape::Row(most) => by_row && threads <= most && a.f32s & a.reads == 0,
+            Shape::Eights => r.by_eights(threads) && r.rows as u64 * r.groups as u64 * threads as u64 > self.many * 1024,
             Shape::Each => !by_row,
             Shape::One { f32s } => !by_row && a.per == 1 && a.f32s == f32s && a.plan == 0 && a.pos == 0,
         })
@@ -674,7 +733,16 @@ mod tests {
             let steps: Vec<u8> = (0..STEPS).map(|i| (code >> (8 * i)) as u8).take_while(|b| *b != 0).collect();
             let sums = steps.iter().any(|b| b & 31 >= Step::RmsInTurn.parts().0);
             let by_row = sums || code == lists::STREAM_UPDATE.code;
-            assert_eq!(by_row, matches!(shape, Shape::Row(_)), "{name}: a list with a norm, or one on rows of groups, is a block a row, no other is");
+            assert_eq!(
+                by_row,
+                matches!(shape, Shape::Row(_) | Shape::Eights),
+                "{name}: a list with a norm, or one on rows of groups, is a block a row, no other is"
+            );
+            // (and has both forms: many rows of any family's norm go by the one of eight shares a thread)
+            if by_row {
+                let has = |of: fn(&Shape) -> bool| crate::kt::NAMES.iter().filter_map(|(name, _)| code_of(name)).any(|(c, s)| c == code && of(&s));
+                assert!(has(|s| *s == Shape::Eights) && has(|s| matches!(s, Shape::Row(_))), "{name}: one form alone");
+            }
             n += 1;
         }
         assert!(n > 0);
@@ -684,5 +752,24 @@ mod tests {
         assert_eq!(code_of("row_one_e2240113_0_0"), Some((lists::GELU_GATE_ROUNDED.code, Shape::One { f32s: 0 })));
         assert_eq!(code_of("row_sums_641c22012301441c_e2"), Some((lists::SANDWICH.code, Shape::Row(1024))));
         assert_eq!(code_of("row_long_e2451a012223016a_0"), Some((lists::STREAM_UPDATE_NORM.code, Shape::Row(512))));
+        assert_eq!(code_of("row_eights_e2241b_0"), Some((lists::NORM.code, Shape::Eights)));
+    }
+
+    /// Which calls the kernels of eight shares a thread take: rows that are read and written 16 bytes at a time, and as many threads' shares as their blocks have an eighth of.
+    #[test]
+    fn eight_shares_a_thread_take_rows_of_whole_16_bytes() {
+        let text = include_str!("../../kernels/row_steps.cu");
+        assert_eq!(text.split("#define EIGHTS_MOST ").nth(1).and_then(|v| v.split_whitespace().next()?.parse().ok()), Some(EIGHTS_MOST));
+        let norm = |x: u64, xs: i32, y: u64, k: i32| Rows::norm(lists::NORM, (x, xs), 1 << 20, (y, k), 300, k, 1e-6);
+        let takes = |r: Rows, threads: u32| r.by_eights(threads);
+        assert!(takes(norm(0, 6656, 1 << 30, 6656), 1024) && takes(norm(0, 9216, 1 << 30, 3840), 1024) && takes(norm(0, 1152, 1 << 30, 1152), 256));
+        assert!(!takes(norm(0, 6656, 1 << 30, 6656), 128) && !takes(norm(0, 100, 1 << 30, 100), 128), "an eighth of the threads is no whole warp");
+        assert!(!takes(norm(2, 6656, 1 << 30, 6656), 1024) && !takes(norm(0, 6660, 1 << 30, 6656), 1024) && !takes(norm(0, 4100, 1 << 30, 4100), 1024));
+        assert!(!takes(norm(0, 6656, 8, 6656), 1024), "what a list stores lies so as well");
+        assert!(!takes(norm(0, 8200, 1 << 30, 8200), 1024), "wider than what is kept of a row");
+        // (a weight of one value a row is no row, and may be fp32 and anywhere)
+        assert!(takes(Rows::stream_update(1 << 20, 1 << 21, 4, 300, 2048, 4), 256));
+        assert!(takes(Rows::sandwich(0, 1 << 20, 1 << 21, 6, 1 << 22, 1 << 23, 300, 3840, 1e-6), 1024));
+        assert!(!takes(Rows::add(0, 1 << 20, 4096), 1024), "a list without a sum has kernels of its own");
     }
 }

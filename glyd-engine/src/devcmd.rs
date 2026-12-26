@@ -31,7 +31,8 @@
 //!                                                             the same logits bits resident and through the expert cache at each level, the same save at each lossy level (src/stacked.rs);
 //!                                                             --load: a model through the cache alone, the process's peak memory against the experts packed
 //!   glyd-engine rowcheck   the row kernels (kernels/row_steps.cu) on random rows, list by list of the layers' small steps: a compiled list's bits against the same list
-//!                                                             read as the kernel runs, and each list against the host's arithmetic (src/kcheck_rows.rs); --speed: the times
+//!                                                             read as the kernel runs, and each list against the host's arithmetic (src/kcheck_rows.rs), and the attention's
+//!                                                             preparation of many rows against that of few (src/kcheck_prep.rs); --speed: the times
 //!                                                             of the short lists' forms and of the gated residual streams' launches, apart and joined
 //!   glyd-engine actcheck   the activations the expert cache's host computes beside the GPU (situ, the release's SiLU), the host's against the GPU kernels' on every bf16 input up to 64 (src/cpu_fp4.rs)
 //!   glyd-engine mmacheck [--tiles 20000] [--seed S]   the tensor cores' sums of GPU 0 (mma.sync m16n8k16, bf16, fp32) against the rule the expert cache's host replays them by
