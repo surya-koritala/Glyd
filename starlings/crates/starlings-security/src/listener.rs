@@ -31,6 +31,19 @@ pub(crate) fn transient_accept(error: &std::io::Error) -> bool {
 pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_PER_IP: usize = 4;
 pub const MAX_HANDSHAKES: usize = 8;
+/// Of those, the most for one address that the cluster does not know, which has as many connections waiting at most, and the ones that
+/// only known addresses get. An address is known for `KNOWN_FOR` after an approved peer's handshake from it, `TRACKED_ADDRESSES` of
+/// them at once.
+pub const MAX_STRANGER: usize = 4;
+pub const KNOWN_PLACES: usize = 2;
+pub const KNOWN_FOR: Duration = Duration::from_secs(600);
+/// The connections that wait at a port (`PeerListener::try_accept`), all of them and those of one known address, and how long one
+/// waits for its first byte.
+pub const MAX_ARRIVED: usize = 32;
+pub const MAX_ARRIVED_PER_ADDRESS: usize = 24;
+pub(crate) const FIRST_BYTE: Duration = Duration::from_secs(2);
+/// The connections that one look at a port takes in at most.
+const AT_ONCE: usize = 256;
 /// Enrolment handshakes (an invitation's TLS on the registry port) have a budget of their own, apart from the other handshakes, and a share
 /// for each client (an IPv4 address, or an IPv6 /64), so that connections from a few addresses cannot hold every place while an approved
 /// machine tries to join.
@@ -42,6 +55,11 @@ pub const ADMISSIONS_A_SECOND: usize = 32;
 pub const ADMISSIONS_PER_ADDRESS: usize = 8;
 pub const NEWCOMER_ADMISSIONS: usize = 32;
 pub const TRACKED_ADDRESSES: usize = 64;
+/// The connections a second that approved peers make at one port, for each of them and each sequence the port serves
+/// (`ListenerBudget::for_approved`; one and one where a listener does not say). A connection is counted here, and no more among the admissions above, once its handshake has named
+/// the approved peer that was asked for. A sequence's requests come one after another and each makes one, so more a second is no
+/// request's; past it nothing is dropped: the port takes no connection until the second is over.
+pub const APPROVED_A_SECOND: usize = 64;
 /// An unauthenticated enrolment (its TLS handshake and its request) ends within this from its admission; one that stalls or goes
 /// silent is cut and its place freed. Where every place is taken, a client with fewer places may have one closed of the client holding
 /// the most (`ListenerBudget::admit`).
@@ -68,12 +86,18 @@ pub fn client_key(ip: IpAddr) -> IpAddr {
 pub struct ListenerBudget(
     Arc<Mutex<State>>,
     Arc<Mutex<VecDeque<crate::reconnect::Probe>>>,
+    /// the addresses that are known, each until when (`KNOWN_FOR`)
+    Arc<Mutex<BTreeMap<IpAddr, Instant>>>,
 );
 struct State {
     window: Instant,
     admitted: usize,
+    /// the approved peers' connections of this window, and the most of them (`APPROVED_A_SECOND`)
+    approved: usize,
+    approved_most: usize,
     active: usize,
-    handshakes: usize,
+    /// handshakes in progress, by client
+    shaking: BTreeMap<IpAddr, usize>,
     enrolments: usize,
     /// enrolment handshakes in progress, by client
     enrolling: BTreeMap<IpAddr, usize>,
@@ -87,7 +111,8 @@ struct State {
     /// the machines' own connections, one each: a handle of its socket, to close it where the
     /// same machine connects anew
     registry: BTreeMap<starlings_protocol::NodeId, Option<TcpStream>>,
-    peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
+    /// by address: the open connections, and the admissions in this window (an approved peer's are taken out again: `Permit::approved`)
+    peers: BTreeMap<IpAddr, (usize, usize)>,
     /// one client's share of the connections (`MAX_PER_IP`, or a listener's own: `with_share`)
     per_ip: usize,
 }
@@ -114,8 +139,10 @@ impl ListenerBudget {
             Arc::new(Mutex::new(State {
                 window: Instant::now(),
                 admitted: 0,
+                approved: 0,
+                approved_most: APPROVED_A_SECOND,
                 active: 0,
-                handshakes: 0,
+                shaking: BTreeMap::new(),
                 enrolments: 0,
                 enrolling: BTreeMap::new(),
                 inflight: VecDeque::new(),
@@ -126,10 +153,71 @@ impl ListenerBudget {
                 per_ip: per_ip.clamp(1, MAX_CONNECTIONS),
             })),
             Arc::new(Mutex::new(VecDeque::new())),
+            Arc::default(),
         )
+    }
+    /// The same budget at a port that knows the addresses `other`'s ports know, and they its: a coordinator hears every machine at its
+    /// registry port.
+    pub fn knowing(mut self, other: &Self) -> Self {
+        self.2 = other.2.clone();
+        self
+    }
+    /// The same budget at a port where `peers` approved machines connect, for `sequences` sequences at once.
+    pub fn for_approved(self, peers: usize, sequences: usize) -> Self {
+        if let Ok(mut s) = self.0.lock() {
+            s.approved_most = APPROVED_A_SECOND * peers.max(1) * sequences.max(1);
+        }
+        self
     }
 }
 impl ListenerBudget {
+    /// A second that begins now and lasts as long as the test does.
+    #[cfg(test)]
+    pub(crate) fn one_second(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.window = Instant::now() + Duration::from_secs(3600);
+        (s.admitted, s.approved) = (0, 0);
+        s.peers.values_mut().for_each(|(_, rate)| *rate = 0);
+    }
+    /// Whether the port takes no connection now: approved peers have made all their connections of this second.
+    fn rests(&self) -> Result<bool> {
+        let s = self.0.lock().map_err(|_| Error::Denied)?;
+        Ok(s.approved >= s.approved_most && s.window.elapsed() < Duration::from_secs(1))
+    }
+    /// An approved peer's handshake from `ip` has ended.
+    pub(crate) fn know(&self, ip: IpAddr) {
+        let ip = client_key(ip);
+        let Ok(mut known) = self.2.lock() else { return };
+        if !known.contains_key(&ip) && known.len() >= TRACKED_ADDRESSES {
+            let oldest = known
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(a, _)| *a);
+            if let Some(a) = oldest {
+                known.remove(&a);
+            }
+        }
+        known.insert(ip, Instant::now() + KNOWN_FOR);
+    }
+    pub(crate) fn knows(&self, ip: IpAddr) -> bool {
+        let (ip, known) = (client_key(ip), self.2.lock());
+        known.is_ok_and(|k| k.get(&ip).is_some_and(|until| Instant::now() < *until))
+    }
+    /// Which of the connections in `arrived` gets a place among the handshakes now: one whose first byte is here, a known address's
+    /// first, of those the address's with the fewest handshakes in progress, and the one that came first.
+    fn next(&self, arrived: &VecDeque<Arrived>) -> Result<Option<usize>> {
+        let shaking = self.0.lock().map_err(|_| Error::Denied)?.shaking.clone();
+        if shaking.values().sum::<usize>() >= MAX_HANDSHAKES {
+            return Ok(None);
+        }
+        let of = |a: &Arrived| shaking.get(&a.ip).copied().unwrap_or(0);
+        let strangers = shaking.iter().filter(|(ip, _)| !self.knows(**ip));
+        let room = strangers.map(|(_, n)| n).sum::<usize>() < MAX_HANDSHAKES - KNOWN_PLACES;
+        let may = |a: &Arrived| a.known || room && of(a) < MAX_STRANGER;
+        let ready = arrived.iter().enumerate();
+        let ready = ready.filter(|(_, a)| may(a) && a.spoke() == Some(true));
+        Ok(ready.min_by_key(|(_, a)| (!a.known, of(a))).map(|(i, _)| i))
+    }
     /// The place of the machine `node`, which has proved its key on `socket`. Where an earlier
     /// connection of its own holds it, that one is closed, and this one takes the place on a later
     /// try: a machine that lost its power leaves a connection that looks open for a while.
@@ -161,6 +249,7 @@ impl ListenerBudget {
             handshake: false,
             enrolment: None,
             node: Some(node),
+            counted: None,
         })
     }
     pub fn usage(&self) -> Result<ListenerUsage> {
@@ -168,7 +257,7 @@ impl ListenerBudget {
         let s = self.0.lock().map_err(|_| Error::Denied)?;
         Ok(ListenerUsage {
             connections: s.active + s.registry.len(),
-            handshakes: s.handshakes,
+            handshakes: s.shaking.values().sum(),
             enrolments: s.enrolments,
             tracked_addresses: s.peers.len(),
             pending_admissions,
@@ -191,6 +280,7 @@ impl ListenerBudget {
         if s.window.elapsed() >= Duration::from_secs(1) {
             s.window = Instant::now();
             s.admitted = 0;
+            s.approved = 0;
             s.peers.retain(|_, (active, rate)| {
                 *rate = 0;
                 *active != 0
@@ -206,7 +296,7 @@ impl ListenerBudget {
             || rate >= ADMISSIONS_PER_ADDRESS.max(s.per_ip)
             || (s.admitted >= ADMISSIONS_A_SECOND && rate > 0)
             || s.admitted >= ADMISSIONS_A_SECOND + NEWCOMER_ADMISSIONS
-            || (handshake && s.handshakes >= MAX_HANDSHAKES)
+            || (handshake && s.shaking.values().sum::<usize>() >= MAX_HANDSHAKES)
         {
             return Err(Error::Capacity);
         }
@@ -278,7 +368,9 @@ impl ListenerBudget {
         }
         s.active += 1;
         s.admitted += 1;
-        s.handshakes += usize::from(handshake);
+        if handshake {
+            *s.shaking.entry(ip).or_default() += 1;
+        }
         let mut number = None;
         if let Some(socket) = enrolment {
             let handle = socket.try_clone().map_err(|_| Error::Capacity)?;
@@ -296,6 +388,7 @@ impl ListenerBudget {
             handshake,
             enrolment: number,
             node: None,
+            counted: Some(s.window),
         })
     }
 }
@@ -307,8 +400,18 @@ pub(crate) struct Permit {
     /// the enrolment's number, while it holds an enrolment place
     enrolment: Option<u64>,
     node: Option<starlings_protocol::NodeId>,
+    /// the window whose admissions it is counted among, until `approved`
+    counted: Option<Instant>,
 }
 impl State {
+    fn end_handshake(&mut self, client: IpAddr) {
+        if let Some(n) = self.shaking.get_mut(&client) {
+            *n -= 1;
+            if *n == 0 {
+                self.shaking.remove(&client);
+            }
+        }
+    }
     fn end_enrolment(&mut self, client: IpAddr, number: u64) {
         if let Some(i) = self.inflight.iter().position(|(n, _, _)| *n == number) {
             self.inflight.remove(i);
@@ -337,7 +440,9 @@ impl Permit {
         }
         state.registry.insert(node, None);
         state.active -= 1;
-        state.handshakes -= usize::from(self.handshake);
+        if self.handshake {
+            state.end_handshake(self.ip);
+        }
         if let Some(n) = self.enrolment.take() {
             state.end_enrolment(self.ip, n);
         }
@@ -352,13 +457,34 @@ impl Permit {
     pub(crate) fn established(&mut self) {
         if self.handshake || self.enrolment.is_some() {
             if let Ok(mut s) = self.budget.0.lock() {
-                s.handshakes -= usize::from(self.handshake);
+                if self.handshake {
+                    s.end_handshake(self.ip);
+                }
                 if let Some(n) = self.enrolment {
                     s.end_enrolment(self.ip, n);
                 }
             }
             self.handshake = false;
             self.enrolment = None;
+        }
+    }
+
+    /// The handshake has ended and named the approved peer that was asked for: `established`, and the connection is counted as an
+    /// approved peer's instead of among the second's admissions. (A window that has turned since holds nothing of it.)
+    fn approved(&mut self) {
+        self.established();
+        self.budget.know(self.ip);
+        let Some(window) = self.counted.take() else {
+            return;
+        };
+        if let Ok(mut s) = self.budget.0.lock() {
+            if s.window == window {
+                s.admitted -= 1;
+                if let Some((_, rate)) = s.peers.get_mut(&self.ip) {
+                    *rate -= 1;
+                }
+            }
+            s.approved += 1;
         }
     }
 }
@@ -370,7 +496,9 @@ impl Drop for Permit {
                 return;
             }
             s.active -= 1;
-            s.handshakes -= usize::from(self.handshake);
+            if self.handshake {
+                s.end_handshake(self.ip);
+            }
             if let Some(n) = self.enrolment {
                 s.end_enrolment(self.ip, n);
             }
@@ -385,6 +513,45 @@ impl Drop for Permit {
 pub struct PeerListener {
     listener: TcpListener,
     budget: ListenerBudget,
+    arrived: Mutex<VecDeque<Arrived>>,
+}
+/// A connection that has come in and waits: for its first byte (who connects speaks first), and for a place among the handshakes.
+struct Arrived {
+    socket: TcpStream,
+    /// the client's key (`client_key`)
+    ip: IpAddr,
+    known: bool,
+    /// one that has said nothing until then goes
+    silent_until: Instant,
+}
+impl Arrived {
+    /// Whether its first byte is here; nothing where it has ended, or stayed silent for `FIRST_BYTE`.
+    fn spoke(&self) -> Option<bool> {
+        match self.socket.peek(&mut [0]) {
+            Ok(1..) => Some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                (Instant::now() < self.silent_until).then_some(false)
+            }
+            _ => None,
+        }
+    }
+}
+/// Room in `arrived` for one more connection from `ip`. A known address's takes the place of the stranger's that has waited longest where
+/// all are taken.
+fn room(arrived: &mut VecDeque<Arrived>, ip: IpAddr, known: bool) -> bool {
+    let most = if known {
+        MAX_ARRIVED_PER_ADDRESS
+    } else {
+        MAX_STRANGER
+    };
+    if arrived.iter().filter(|a| a.ip == ip).count() >= most {
+        return false;
+    }
+    if arrived.len() < MAX_ARRIVED {
+        return true;
+    }
+    let stranger = arrived.iter().position(|a| !a.known);
+    known && stranger.and_then(|i| arrived.remove(i)).is_some()
 }
 pub struct IncomingPeer {
     socket: TcpStream,
@@ -466,21 +633,94 @@ impl PeerListener {
     pub fn bind(address: SocketAddr, budget: ListenerBudget) -> Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, budget })
+        Ok(Self {
+            listener,
+            budget,
+            arrived: Mutex::default(),
+        })
     }
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.listener.local_addr()?)
     }
+    /// The next connection whose handshake can begin. Everything that has connected is taken in at once and waits here for its first byte
+    /// and for a place among the handshakes: a machine the cluster knows (`KNOWN_FOR`) gets the next free one, an address it does not
+    /// know holds four at most. `Capacity` where there is none to give and some were refused.
     pub fn try_accept(&self) -> Result<Option<IncomingPeer>> {
-        match self.listener.accept() {
-            Ok((socket, peer)) => match self.accepted(socket, peer) {
-                Ok(peer) => Ok(Some(peer)),
-                Err(Error::Transport | Error::Denied) => Ok(None),
-                Err(error) => Err(error),
-            },
-            Err(e) if transient_accept(&e) => Ok(None),
-            Err(e) => Err(e.into()),
+        self.take(None)
+    }
+    /// `try_accept` at a port where only machines at the addresses `may` names have anything to ask: those are known, and a connection
+    /// from another is dropped as it comes.
+    pub fn try_accept_of(&self, may: impl Fn(IpAddr) -> bool) -> Result<Option<IncomingPeer>> {
+        self.take(Some(&may))
+    }
+    fn take(&self, may: Option<&dyn Fn(IpAddr) -> bool>) -> Result<Option<IncomingPeer>> {
+        if self.budget.rests()? {
+            return Ok(None);
         }
+        let mut arrived = self.arrived.lock().map_err(|_| Error::Denied)?;
+        arrived.retain_mut(|a| {
+            a.known |= self.budget.knows(a.ip);
+            a.spoke().is_some()
+        });
+        let mut refused = false;
+        for _ in 0..AT_ONCE {
+            let (socket, peer) = match self.listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if transient_accept(&e) => break,
+                Err(e) => return Err(e.into()),
+            };
+            let ip = client_key(peer.ip());
+            let known = may.map_or_else(|| self.budget.knows(ip), |may| may(peer.ip()));
+            if may.is_some() && !known
+                || socket.set_nonblocking(true).is_err()
+                || !room(&mut arrived, ip, known)
+            {
+                refused = true;
+                continue;
+            }
+            arrived.push_back(Arrived {
+                socket,
+                ip,
+                known,
+                silent_until: Instant::now() + FIRST_BYTE,
+            });
+        }
+        while let Some(i) = self.budget.next(&arrived)? {
+            let Some(Arrived { socket, ip, .. }) = arrived.remove(i) else {
+                break;
+            };
+            match self.budget.acquire(ip, true) {
+                Ok(permit) => {
+                    if socket.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    return Ok(Some(IncomingPeer {
+                        socket,
+                        permit,
+                        deadline: Instant::now() + REQUEST_TIME,
+                    }));
+                }
+                Err(Error::Capacity) => refused = true,
+                Err(error) => return Err(error),
+            }
+        }
+        if refused {
+            Err(Error::Capacity)
+        } else {
+            Ok(None)
+        }
+    }
+    /// Close every connection that is here: for a port where nobody has anything to ask now.
+    pub fn turn_away(&self) -> Result<()> {
+        self.arrived.lock().map_err(|_| Error::Denied)?.clear();
+        for _ in 0..AT_ONCE {
+            match self.listener.accept() {
+                Ok(accepted) => drop(accepted),
+                Err(e) if transient_accept(&e) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
     pub fn accept(&self) -> Result<IncomingPeer> {
         loop {
@@ -510,6 +750,10 @@ impl PeerListener {
             grant.check()?;
             if Instant::now() >= deadline {
                 return Err(Error::Expired);
+            }
+            if self.budget.rests()? {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
             }
             let (socket, address) = match self.listener.accept() {
                 Ok(accepted) => accepted,
@@ -552,7 +796,7 @@ impl PeerListener {
             match PeerStream::accept_stage_until(incoming.socket, local, pin, grant.clone(), until)
             {
                 Ok(mut stream) => {
-                    incoming.permit.established();
+                    incoming.permit.approved();
                     stream.permit = Some(incoming.permit);
                     return Ok((stream, refused));
                 }
@@ -580,7 +824,7 @@ impl IncomingPeer {
     ) -> Result<PeerStream> {
         let mut stream =
             PeerStream::accept_stage_until(self.socket, identity, pin, grant, self.deadline)?;
-        self.permit.established();
+        self.permit.approved();
         stream.permit = Some(self.permit);
         Ok(stream)
     }
@@ -596,16 +840,12 @@ impl IncomingPeer {
         let report = crate::probes::serve(self.socket, reader, node, self.deadline, budget)?;
         Ok(crate::probes::ProbeObservation::captured(report, at, wall))
     }
-    /// Worker-side generation TLS; the worker retains only its own enrolled identity.
-    /// The connecting address, for a caller that admits only known peers before any handshake.
-    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
-        self.socket.peer_addr().ok().map(|a| a.ip())
-    }
     /// A shorter handshake deadline than the listener's.
     pub fn within(mut self, limit: Duration) -> Self {
         self.deadline = self.deadline.min(Instant::now() + limit);
         self
     }
+    /// Worker-side generation TLS; the worker retains only its own enrolled identity.
     pub fn generation(
         mut self,
         local: &Identity,
@@ -621,7 +861,7 @@ impl IncomingPeer {
             binding,
             self.deadline,
         )?;
-        self.permit.established();
+        self.permit.approved();
         Ok(stream.with_permit(self.permit))
     }
     pub fn authenticate(
@@ -632,7 +872,7 @@ impl IncomingPeer {
     ) -> Result<PeerStream> {
         let mut stream =
             PeerStream::accept_until(self.socket, local, trust, channel, self.deadline)?;
-        self.permit.established();
+        self.permit.approved();
         stream.permit = Some(self.permit);
         Ok(stream)
     }
@@ -651,6 +891,7 @@ impl IncomingPeer {
             crate::RegistryRequest::Enrollment(pending) => pending.permit = Some(self.permit),
             crate::RegistryRequest::Heartbeat(pending) => {
                 self.permit.registry(pending.node())?;
+                self.permit.budget.know(self.permit.ip);
                 pending.permit = Some(self.permit);
             }
         }
@@ -709,6 +950,216 @@ mod tests {
                 .count();
             assert_eq!(admitted, most);
         }
+    }
+
+    /// A place given back is the connection's own: not one of a second that began after it was counted, which holds nothing of it.
+    #[test]
+    fn a_place_is_given_back_only_in_the_second_it_was_counted_in() {
+        let budget = ListenerBudget::default();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let counts = || {
+            let s = budget.0.lock().unwrap();
+            (s.admitted, s.peers[&ip].1, s.approved)
+        };
+        budget.one_second();
+        let mut first = budget.acquire(ip, true).unwrap();
+        let mut second = budget.acquire(ip, true).unwrap();
+        assert_eq!(counts(), (2, 2, 0));
+        first.approved();
+        first.approved();
+        assert_eq!(counts(), (1, 1, 1), "one place, once");
+        budget.one_second();
+        let _third = budget.acquire(ip, true).unwrap();
+        second.approved();
+        assert_eq!(counts(), (1, 1, 1), "the third connection's place stays");
+    }
+
+    /// Approved peers have a bound too. Past it the port takes nothing until the second is over, and drops nothing: what connects waits.
+    #[test]
+    fn a_port_rests_once_approved_peers_have_made_all_their_connections_of_a_second() {
+        let budget = ListenerBudget::default().for_approved(2, 3);
+        budget.one_second();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        for n in 0..6 * APPROVED_A_SECOND {
+            assert!(!budget.rests().unwrap(), "{n}");
+            budget.acquire(ip, true).unwrap().approved();
+        }
+        assert!(budget.rests().unwrap());
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let mut waits = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        std::io::Write::write_all(&mut waits, &[22]).unwrap();
+        waits
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(listener.try_accept().unwrap().is_none());
+        let still = std::io::Read::read(&mut waits, &mut [0]);
+        assert!(
+            matches!(&still, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "a connection past the bound is dropped: {still:?}"
+        );
+        // (the second is over)
+        budget.0.lock().unwrap().window = Instant::now() - Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
+        while listener.try_accept().unwrap().is_none() {
+            assert!(Instant::now() < until, "it is not taken in the next second");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A connection from `ip` as it waits at a port, its first byte there, and its other end.
+    fn waiting(budget: &ListenerBudget, ip: IpAddr) -> (Arrived, TcpStream) {
+        let (socket, mut end) = connection();
+        std::io::Write::write_all(&mut end, &[22]).unwrap();
+        socket.peek(&mut [0]).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let arrived = Arrived {
+            socket,
+            ip,
+            known: budget.knows(ip),
+            silent_until: Instant::now() + Duration::from_secs(3600),
+        };
+        (arrived, end)
+    }
+
+    /// A port makes eight handshakes at once. What a machine it knows connects meanwhile waits, and is taken as soon as one of them ends.
+    #[test]
+    fn a_connection_waits_for_one_of_the_handshakes_in_progress_to_end() {
+        let budget = ListenerBudget::with_share(MAX_CONNECTIONS);
+        budget.one_second();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.know(address.ip());
+        let clients: Vec<_> = (0..=MAX_HANDSHAKES)
+            .map(|_| {
+                let mut client = TcpStream::connect(address).unwrap();
+                std::io::Write::write_all(&mut client, &[22]).unwrap();
+                client
+            })
+            .collect();
+        let mut in_progress: Vec<_> = (0..MAX_HANDSHAKES)
+            .map(|_| listener.accept().unwrap())
+            .collect();
+        let until = Instant::now() + Duration::from_secs(10);
+        let ninth = |now: &str| {
+            let of = listener.try_accept().map(|taken| taken.is_some());
+            assert_eq!(of, Ok(false), "the ninth connection, {now}");
+            assert!(!clients.iter().any(closed), "one is dropped, {now}");
+        };
+        while listener.arrived.lock().unwrap().is_empty() {
+            assert!(Instant::now() < until, "the ninth has not come");
+            ninth("while eight handshakes are in progress");
+        }
+        ninth("and again");
+        assert_eq!(budget.usage().unwrap().handshakes, MAX_HANDSHAKES);
+        drop(in_progress.pop());
+        let taken = listener.accept().map(|_| ());
+        assert_eq!(taken, Ok(()), "the ninth, once one of the eight has ended");
+    }
+
+    /// Of the connections that wait, those of addresses the cluster knows go first, and of those the address's with the fewest handshakes
+    /// in progress. An address it does not know has four places at most, and all such addresses six.
+    #[test]
+    fn the_next_place_is_a_known_address_s_and_a_stranger_has_four_at_most() {
+        let [known, other, stranger, another] = [1, 2, 3, 4].map(client);
+        for (come, places, of) in [
+            (
+                vec![(stranger, 5), (known, 5), (other, 2)],
+                vec![known, other, known, other, known, known, known, stranger],
+                "a place goes to",
+            ),
+            (vec![(stranger, 6)], vec![stranger; 4], "one stranger has"),
+            (
+                vec![(stranger, 5), (another, 5)],
+                [stranger, another].repeat(3),
+                "strangers together have",
+            ),
+        ] {
+            let budget = ListenerBudget::with_share(MAX_CONNECTIONS);
+            budget.one_second();
+            for ip in [known, other] {
+                budget.know(ip);
+            }
+            let come = come.into_iter().flat_map(|(ip, n)| vec![ip; n]);
+            let (mut arrived, _ends): (VecDeque<_>, Vec<_>) =
+                come.map(|ip| waiting(&budget, ip)).unzip();
+            let (mut in_progress, mut given) = (Vec::new(), Vec::new());
+            while let Some(i) = budget.next(&arrived).unwrap() {
+                let next = arrived.remove(i).unwrap();
+                in_progress.push(budget.acquire(next.ip, true).unwrap());
+                given.push(next.ip);
+            }
+            assert_eq!(given, places, "{of}");
+        }
+    }
+
+    /// What waits at a port has a bound: four connections of an address the cluster does not know, 24 of one it knows, 32 in all. Where all
+    /// are taken, a known address's connection has the place of a stranger's.
+    #[test]
+    fn the_connections_that_wait_at_a_port_are_bounded() {
+        let budget = ListenerBudget::default();
+        let mut arrived = VecDeque::new();
+        let mut ends = Vec::new();
+        let mut come = |ip, n: usize| {
+            let known = budget.knows(ip);
+            let taken = (0..n).filter(|_| {
+                let room = room(&mut arrived, ip, known);
+                if room {
+                    let (next, end) = waiting(&budget, ip);
+                    arrived.push_back(next);
+                    ends.push(end);
+                }
+                room
+            });
+            let taken = taken.count();
+            let known = arrived.iter().filter(|a| a.known).count();
+            (taken, known, arrived.len())
+        };
+        for n in 1..=8 {
+            let of = come(client(n), 6);
+            assert_eq!(of, (4, 0, 4 * n as usize), "stranger {n}");
+        }
+        assert_eq!(come(client(9), 6), (0, 0, 32), "a stranger, all 32 taken");
+        for n in [10, 11, 12] {
+            budget.know(client(n));
+        }
+        assert_eq!(come(client(10), 40), (24, 24, 32), "a known address");
+        assert_eq!(come(client(11), 40), (8, 32, 32), "another known address");
+        assert_eq!(come(client(12), 1), (0, 32, 32), "all 32 known");
+    }
+
+    /// The addresses that are known have a bound and an end.
+    #[test]
+    fn sixty_four_addresses_are_known_each_for_ten_minutes() {
+        let budget = ListenerBudget::default();
+        for n in 0..=TRACKED_ADDRESSES {
+            budget.know(client(n as u8));
+        }
+        let known = |n| budget.knows(client(n));
+        assert_eq!(budget.2.lock().unwrap().len(), TRACKED_ADDRESSES);
+        assert!(!known(0) && (1..=64).all(known), "the oldest gives way");
+        let mut until = budget.2.lock().unwrap();
+        assert!(until[&client(1)] <= Instant::now() + KNOWN_FOR);
+        until.insert(client(1), Instant::now());
+        drop(until);
+        assert!(!known(1) && known(2), "a known address stays known");
+    }
+
+    /// A connection that says nothing has no place among the handshakes, and is closed in the end.
+    #[test]
+    fn a_connection_that_says_nothing_takes_no_place_and_goes() {
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let given = || listener.try_accept().map(|taken| taken.is_some());
+        let until = Instant::now() + Duration::from_secs(10);
+        while listener.arrived.lock().unwrap().is_empty() {
+            assert!(Instant::now() < until, "it has not come");
+            assert_eq!(given(), Ok(false), "a silent connection is given");
+        }
+        assert_eq!(budget.usage().unwrap().handshakes, 0);
+        listener.arrived.lock().unwrap()[0].silent_until = Instant::now();
+        assert_eq!(given(), Ok(false), "a silent connection is given");
+        assert!(closed(&silent), "a silent connection stays");
     }
 
     #[test]
@@ -1127,7 +1578,8 @@ mod peer_deadline_tests {
         let (_temp, _, authority, _) = setup();
         let budget = ListenerBudget::default();
         let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        std::io::Write::write_all(&mut client, &[22]).unwrap();
         let mut incoming = listener.accept().unwrap();
         incoming.deadline = Instant::now() + Duration::from_millis(100);
         assert_eq!(budget.usage().unwrap().handshakes, 1);

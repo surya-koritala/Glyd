@@ -1128,4 +1128,165 @@ mod limits_tests {
         });
         assert_eq!(budget.usage().unwrap().connections, 0);
     }
+    /// A member of the cluster connects as often as it has something to ask: 40 times within one second at one port.
+    #[test]
+    fn a_member_connects_forty_times_a_second() {
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "often");
+        let trust = authority.trust().unwrap();
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.one_second();
+        for n in 1..=40 {
+            let taken = thread::scope(|s| {
+                let port = s.spawn(|| {
+                    let incoming = listener.accept()?;
+                    incoming.authenticate(&authority.identity, &trust, Channel::Control)
+                });
+                let made = PeerStream::connect(
+                    TcpStream::connect(address).unwrap(),
+                    &worker,
+                    &trust,
+                    authority.identity.node(),
+                    Channel::Control,
+                );
+                port.join().unwrap().and(made).map(|_| ())
+            });
+            assert_eq!(taken, Ok(()), "connection {n} of a second");
+        }
+    }
+    /// Requests of sixteen members' clients that arrive at one moment at the port where members ask, from an address the port knows, each
+    /// handshake on a thread of its own as a coordinator makes them: eight begin before the first has ended, the others wait for their
+    /// places, none is dropped.
+    #[test]
+    fn sixteen_members_that_ask_together_are_all_heard() {
+        const TOGETHER: usize = 16;
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "together");
+        let trust = authority.trust().unwrap();
+        let budget = ListenerBudget::with_share(2 * TOGETHER);
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.one_second();
+        budget.know(address.ip());
+        let arrived = std::sync::Barrier::new(TOGETHER + 1);
+        thread::scope(|threads| {
+            let ask = || {
+                let socket = TcpStream::connect(address).unwrap();
+                arrived.wait();
+                let node = authority.identity.node();
+                PeerStream::connect(socket, &worker, &trust, node, Channel::Api).is_ok()
+            };
+            let asked: Vec<_> = (0..TOGETHER).map(|_| threads.spawn(ask)).collect();
+            arrived.wait();
+            let (mut taken, mut dropped) = (Vec::new(), 0);
+            let mut take = |taken: &mut Vec<_>| match listener.try_accept() {
+                Ok(Some(incoming)) => taken.push(incoming),
+                Ok(None) => thread::sleep(Duration::from_millis(1)),
+                Err(_) => dropped += 1,
+            };
+            let until = Instant::now() + Duration::from_secs(5);
+            while taken.len() < crate::listener::MAX_HANDSHAKES && Instant::now() < until {
+                take(&mut taken);
+            }
+            // (none of the eight has ended: the next ones wait)
+            (0..20).for_each(|_| take(&mut taken));
+            let in_progress = taken.len();
+            let hear = |incoming: crate::IncomingPeer| {
+                threads.spawn(|| incoming.authenticate(&authority.identity, &trust, Channel::Api))
+            };
+            let mut heard: Vec<_> = taken.drain(..).map(hear).collect();
+            while heard.len() < TOGETHER && Instant::now() < until {
+                take(&mut taken);
+                heard.extend(taken.drain(..).map(hear));
+            }
+            let heard: Vec<_> = heard.into_iter().map(|h| h.join().unwrap()).collect();
+            let heard = heard.iter().filter(|h| h.is_ok()).count();
+            let asked = asked.into_iter().map(|a| a.join().unwrap());
+            assert_eq!(
+                (in_progress, dropped, heard, asked.filter(|a| *a).count()),
+                (crate::listener::MAX_HANDSHAKES, 0, TOGETHER, TOGETHER),
+                "in progress before the first ends, dropped, heard, answered"
+            );
+        });
+    }
+    /// Two hundred connections from one address that say nothing, or no more than their first byte, and then a member at another address,
+    /// whose own is known to the port or not yet: it is heard within a second.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_is_heard_within_a_second_beside_two_hundred_connections_from_elsewhere() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// The port's thread ends where the test does, by a failure too.
+        struct Ends<'a>(&'a AtomicBool);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "beside");
+        let trust = authority.trust().unwrap();
+        for (said, known) in [(0, false), (0, true), (1, false), (1, true)] {
+            let budget = ListenerBudget::with_share(crate::listener::MAX_CONNECTIONS);
+            // (one port for both kinds of address, the machine's own two)
+            let listener = PeerListener::bind("[::]:0".parse().unwrap(), budget.clone()).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let [elsewhere, member] =
+                ["127.0.0.1", "::1"].map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), port));
+            let ended = AtomicBool::new(false);
+            thread::scope(|threads| {
+                let ends = Ends(&ended);
+                threads.spawn(|| {
+                    while !ended.load(Ordering::Relaxed) {
+                        match listener.try_accept() {
+                            Ok(Some(incoming)) => {
+                                threads.spawn(|| {
+                                    let _ = incoming
+                                        .authenticate(&authority.identity, &trust, Channel::Api)
+                                        .map(|mut s| s.receive_record::<bool>());
+                                });
+                            }
+                            _ => thread::sleep(Duration::from_millis(1)),
+                        }
+                    }
+                });
+                let ask = || {
+                    let node = authority.identity.node();
+                    let socket = TcpStream::connect(member).unwrap();
+                    PeerStream::connect(socket, &worker, &trust, node, Channel::Api)
+                };
+                if known {
+                    let first = ask().unwrap();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !budget.knows(member.ip()) && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(budget.knows(member.ip()), "a member's address is not known");
+                    drop(first);
+                }
+                let others: Vec<_> = (0..200)
+                    .map(|_| {
+                        let mut socket = TcpStream::connect(elsewhere).unwrap();
+                        let _ = socket.write_all(&[22][..said]);
+                        socket
+                    })
+                    .collect();
+                let begun = Instant::now();
+                let answered = ask().is_ok();
+                let took = begun.elapsed();
+                let handshakes = budget.usage().unwrap().handshakes;
+                drop((others, ends));
+                assert!(
+                    answered && took < Duration::from_secs(1),
+                    "the member (known: {known}) beside others that say {said} bytes: {answered}, {took:?}"
+                );
+                assert!(handshakes <= 5, "{handshakes} handshakes in progress");
+                assert!(
+                    !budget.knows(elsewhere.ip()),
+                    "a stranger's address is known"
+                );
+            });
+        }
+    }
 }

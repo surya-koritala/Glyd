@@ -4715,6 +4715,58 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
     cluster.stop();
 }
 
+/// Short requests one after another in one session, each of which makes a connection of its own to
+/// every stage: all 40 are answered, and no stage counts one as failed, however many of them come
+/// within a second (the test says how many did; `a_data_port_takes_its_peer_forty_times_a_second`
+/// is the one that holds a second still).
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_many_short_requests_one_after_another_are_all_answered() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 2);
+    let begun = Instant::now();
+    let mut ended = Vec::new();
+    let mut first = None;
+    for n in 1..=40 {
+        let reply = cluster.chat("REPEAT abc abd", 1, (0.0, 1.0, 1), true).0;
+        assert!(
+            reply.trim_end().ends_with("data: [DONE]"),
+            "short request {n} of 40 is not answered: {reply}\n{}",
+            cluster.logs()
+        );
+        let text = sse_text(&reply);
+        assert_eq!(&text, first.get_or_insert_with(|| text.clone()), "{n}");
+        ended.push(begun.elapsed());
+    }
+    let within = |from: &Duration| {
+        let second = *from..*from + Duration::from_secs(1);
+        ended.iter().filter(|e| second.contains(*e)).count()
+    };
+    println!(
+        "SHORT_REQUESTS most_within_a_second={}",
+        ended.iter().map(within).max().unwrap()
+    );
+    for worker in &cluster.workers {
+        let state = stage_state(worker);
+        assert_eq!(
+            (&state["requests"], &state["failed_requests"]),
+            (&40.into(), &0.into()),
+            "{state}"
+        );
+    }
+    cluster.stop();
+}
+
 /// #200 with the stand-in engine, whose pass takes one time for however many rows: eight requests at
 /// once share their passes on both stages, and each answer is the one it gets alone, where every
 /// pass has its one row; two clients that leave in the middle take no one else's answer with them,
@@ -6806,6 +6858,15 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
     onboarding(2);
 }
 
+/// #200: two machines that serve sixteen sessions, where every session's request begins at one moment,
+/// at either machine.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; two interactive processes"]
+fn pipeline_fake_engine_sixteen_requests_that_begin_together_are_all_answered() {
+    onboarding_with(2, Tamper::Together);
+}
+
 /// Three machines (#200): `up --machines 3` and two `join`s, each pasting its own join code (the
 /// plan comes over the cluster's channel, #582); the stand-in engine's plan cuts the model in
 /// three.
@@ -7225,6 +7286,8 @@ enum Tamper {
     Finds,
     /// #200: a machine that stands between the two, and others that do not fit this cluster.
     Between,
+    /// #200: nothing is changed; sixteen sessions, and requests that begin together at both machines.
+    Together,
 }
 
 /// The check words a program shows last, and how many times it showed any.
@@ -7619,6 +7682,56 @@ fn pipeline_fake_engine_a_machine_between_the_two_shows_other_words() {
     onboarding_with(2, Tamper::Between);
 }
 
+/// `Tamper::Together`'s part once two machines serve sixteen sessions: sixteen clients that ask at the same moment, at the machine
+/// that coordinates and at the one that passes its requests on, three times each. Every one has the answer it gets alone.
+#[cfg(all(feature = "test-backend", unix))]
+fn begin_together(
+    coordinator: &Path,
+    fronts: [u16; 2],
+    ask_at: impl Fn(u16, &str, u32) -> String + Sync,
+    logs: impl Fn() -> String,
+) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(("127.0.0.1", fronts[1])).is_err() {
+        assert!(Instant::now() < until, "machine 2 has no API: {}", logs());
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut unanswered = Vec::new();
+    for wave in 0..3 {
+        for (machine, front) in (1..).zip(fronts) {
+            // (each time in a second of its own)
+            thread::sleep(Duration::from_millis(1100));
+            let begin = std::sync::Barrier::new(16);
+            let ask = |_| {
+                begin.wait();
+                ask_at(front, "hello", 8)
+            };
+            let replies: Vec<String> = thread::scope(|threads| {
+                let asked: Vec<_> = (0..16).map(|n| threads.spawn(move || ask(n))).collect();
+                asked.into_iter().map(|a| a.join().unwrap()).collect()
+            });
+            for reply in replies {
+                if !reply.trim_end().ends_with("data: [DONE]") || sse_text(&reply) != "ffffffff" {
+                    unanswered.push(format!("at machine {machine}, time {wave}: {reply}"));
+                }
+            }
+        }
+    }
+    let reports = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ");
+    let sessions: std::collections::BTreeSet<_> = reports
+        .iter()
+        .filter_map(|r| r["session"].as_u64())
+        .collect();
+    println!("TOGETHER sessions_used={}", sessions.len());
+    assert!(
+        unanswered.is_empty(),
+        "{} of 96 requests that began together have no whole answer: {}\n{}",
+        unanswered.len(),
+        unanswered.join("\n"),
+        logs()
+    );
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
     onboarding_with(machines, Tamper::None);
@@ -7740,6 +7853,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         if tamper == Tamper::Standby {
             cmd.args(["--standby", "2"]);
         }
+        if tamper == Tamper::Together {
+            cmd.args(["--sessions", "16"]);
+        }
         cmd
     };
     struct Up(Child);
@@ -7816,7 +7932,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 | Tamper::Standby
                 | Tamper::Finds
                 | Tamper::Between
-                | Tamper::Takes => None,
+                | Tamper::Takes
+                | Tamper::Together => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
                 }
@@ -7831,6 +7948,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
                 let own = if k == 1 { second } else { third };
                 joining.env("STARLINGS_TEST_FRONT_PORT", own.to_string());
+            }
+            if tamper == Tamper::Together {
+                joining.env("STARLINGS_TEST_FRONT_PORT", second.to_string());
             }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
@@ -8151,6 +8271,10 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             "{planned}"
         );
         assert_eq!(planned["ranges"][stages - 1][1], layer_count, "{planned}");
+        if tamper == Tamper::Together {
+            begin_together(&coordinator, [front, second], ask_at, logs);
+            return;
+        }
         if tamper == Tamper::Lost {
             lose_a_machine(
                 &mut peers,
