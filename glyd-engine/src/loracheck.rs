@@ -360,7 +360,7 @@ fn serve(e: &mut crate::dynamic::Dyn, prompts: &[Vec<u32>], adapter: &dyn Fn(usi
 }
 
 /// KL(p || q) of two rows of logits (f64), and whether their best tokens are one.
-fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
+pub(crate) fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
     let lse = |l: &[f32]| {
         let m = l.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
         m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()

@@ -296,9 +296,9 @@ pub fn check_saved(decoder: &Decoder) -> Result<(Vec<String>, Vec<String>)> {
     Ok((lines, failed))
 }
 
-/// `packcheck [--gpu [--device N]] [--record] [--engine [--scratch DIR]]`: every saved checkpoint of tests/data/packs on the CPU reference against its digest (its packs decoded on
+/// `packcheck [--gpu [--device N]] [--record] [--engine [--scratch DIR]] [--calibrated [CASE...] [--texts N]]`: every saved checkpoint of tests/data/packs on the CPU reference against its digest (its packs decoded on
 /// the CPU, or by the GPU library with --gpu); --engine the formats the engine reads, each made from a random model, loaded from the saved directory and held to its fixtures
-/// (`check_engine`). --record writes the saved checkpoints' digests instead (from the CPU's decode); --engine --record writes the Hummingbird level's digest of this GPU's
+/// (`check_engine`); --calibrated [CASE...] the packs made by their inputs alone (`check_calibrated`), over N texts. --record writes the saved checkpoints' digests instead (from the CPU's decode); --engine --record writes the Hummingbird level's digest of this GPU's
 /// kernel set and no other (a recording on a GPU leaves the CPU's digests as they are). Exit 1 where one is not within.
 pub fn check(a: &crate::args::Args) -> Result<()> {
     if a.has("record") && a.has("engine") {
@@ -320,6 +320,14 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         println!("{}: the tensors of {} fixtures", tensors(), all.len());
         return Ok(());
     }
+    if a.has("calibrated") {
+        let (only, draws) = (a.pos.get(1..).unwrap_or_default(), a.num("texts", DRAWS)?.max(2));
+        if let Some(o) = only.iter().find(|o| CALIBRATED.iter().all(|c| c.0 != o.as_str())) {
+            return err(format!("packcheck --calibrated {o}: no such case"));
+        }
+        let failed = with_scratch(a, |scratch| check_calibrated(scratch, only, draws))?;
+        return if failed.is_empty() { Ok(()) } else { err(format!("OFF: {}", failed.join(", "))) };
+    }
     let mut failed = Vec::new();
     let (lines, f) = if a.has("gpu") {
         let lib = glyd_gpu::Library::find().map_err(|e| Error(e.to_string()))?;
@@ -334,7 +342,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         let fixtures = a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| source_dir().join("tests/logits"));
         let (f, same, tally) = with_scratch(a, |scratch| {
             let (mut f, same, mut tally) = check_engine(scratch, &fixtures)?;
-            f.extend(check_calibrated(scratch)?);
+            f.extend(check_calibrated(scratch, &[], DRAWS)?);
             // (the Hummingbird level's digest is the engine's own bits: a pin where it is compared)
             match hummingbird(scratch, false)? {
                 Some(true) => tally.add(logits::Held::Pin),
@@ -431,11 +439,28 @@ pub const SAVED: &[(&str, &str, &str, &str)] = &[
 const CALIBRATED: &[(&str, &str, &str)] =
     &[("dense", "wren", "i4"), ("qwen35moe", "wren", "i4"), ("qwen35moe-st", "linnet", "i5"), ("qwen4", "wren", "i4"), ("qwen4", "kestrel", "i6")];
 
-/// Each of `CALIBRATED` packed with its own inputs over made-up texts and loaded: every matrix the calibration rounds has codes made apart, and the model's rows are no further from the
-/// lossless ones than the plain pack's by more than a quarter (a few rows of a random model: the products' own error is `calcheck`'s to hold, and the pack's line says it). The names that failed.
-fn check_calibrated(scratch: &Path) -> Result<Vec<String>> {
+/// The texts `check_calibrated` reads of each model where --texts names no other number, and the tokens of each: half of them its prompt, the others a step each.
+const DRAWS: usize = 64;
+const DRAW: usize = 64;
+
+/// How far the share of the plain pack's distance that a calibrated one has may scatter over the texts (its standard error): were it more, too few rows would have been read to tell the two apart.
+const SCATTER: f64 = 0.03;
+
+/// The share of the first distances' sum that the second ones' is, over the texts of `far`, and the standard error of that share (of a ratio of sums, a text's two distances going together).
+fn share(far: &[(f64, f64)]) -> (f64, f64) {
+    let (n, a, b) = far.iter().fold((0.0, 0.0, 0.0), |s, x| (s.0 + 1.0, s.1 + x.0, s.2 + x.1));
+    let r = b / a;
+    let off: f64 = far.iter().map(|x| (x.1 - r * x.0).powi(2)).sum();
+    (r, (off * n / (n - 1.0)).sqrt() / a)
+}
+
+/// Each of `CALIBRATED` packed with its own inputs over made-up texts and loaded: every matrix the calibration rounds has codes made apart, the products' squared error on those inputs is under the
+/// plain rounding's, and over `draws` other texts the model's rows are no further from the lossless ones than the plain pack's, but for three times what that share scatters by (KL over the whole
+/// vocabulary; of a random model at six bits a weight one text says 0.8 and the next 1.4). `only`: these cases alone, where any is named. GLYD_ENGINE_CALIBRATE=astray makes the codes by other
+/// matrices' inputs, which has to fail: the pack's own error does not see that, for it is measured on the same inputs. The names that failed.
+fn check_calibrated(scratch: &Path, only: &[String], draws: usize) -> Result<Vec<String>> {
     let mut failed = Vec::new();
-    for &(case, level, layout) in CALIBRATED {
+    for &(case, level, layout) in CALIBRATED.iter().filter(|c| only.is_empty() || only.iter().any(|o| o == c.0)) {
         let c = logits::find_case(logits::case_of_form(case))?;
         let (model, plain) = (scratch.join(case), scratch.join(format!("{case}-{layout}")));
         if !model.join("config.json").exists() {
@@ -447,44 +472,49 @@ fn check_calibrated(scratch: &Path) -> Result<Vec<String>> {
         }
         let out = scratch.join(format!("{case}-{layout}-by-inputs"));
         let texts = scratch.join(format!("{case}-texts.json"));
-        // (the check's own prompt is another draw of the vocabulary: `token_list`)
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut token = || {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            (x % (c.vocab as u64 - 2) + 1).to_string()
+            (x % (c.vocab as u64 - 2) + 1) as u32
         };
-        let lists: Vec<String> = (0..16).map(|_| format!("[{}]", (0..crate::calibrate::PIECE).map(|_| token()).collect::<Vec<_>>().join(","))).collect();
-        std::fs::write(&texts, format!("[{}]", lists.join(","))).map_err(|e| Error(e.to_string()))?;
+        let lists: Vec<Vec<u32>> = (0..16).map(|_| (0..crate::calibrate::PIECE).map(|_| token()).collect()).collect();
+        std::fs::write(&texts, format!("{lists:?}")).map_err(|e| Error(e.to_string()))?;
+        // (the check's own texts are the draws behind those the pack was made by)
+        let asked: Vec<Vec<u32>> = (0..draws).map(|_| (0..DRAW).map(|_| token()).collect()).collect();
         let how = crate::calibrate::Opts { device: 0, texts: Some(texts) };
         let said = std::sync::Mutex::new(Vec::new());
         crate::calibrate::pack(&model.to_string_lossy(), &out, threads(), l, &how, &|s| said.lock().expect("the lines").push(s.to_string()))?;
-        let (prompt, decode, long) = logits::standard_tokens(c.vocab);
-        let rows = |dir: &Path, level: &str| -> Result<Vec<Vec<f32>>> {
+        let rows = |dir: &Path, level: &str| -> Result<Vec<Vec<Vec<f32>>>> {
             let mut run = if dir == model { (c.engine)(dir, level)? } else { logits::engine_at(case, dir, level, l)? };
-            logits::drive(run.as_mut(), &prompt, &decode, &long)
+            asked.iter().map(|t| logits::drive(run.as_mut(), &t[..DRAW / 2], &t[DRAW / 2..], &[])).collect()
         };
-        let want = Fixture {
-            case: case.into(),
-            family: c.family.into(),
-            model: format!("random {case} model, lossless"),
-            provenance: BTreeMap::new(),
-            gpu: None,
-            bounds: Vec::new(),
-            prompt: prompt.clone(),
-            decode: decode.clone(),
-            long: long.clone(),
-            rows: rows(&model, "penguin")?.iter().map(|r| Row::from_logits(r)).collect::<Result<_>>()?,
+        let want = rows(&model, "penguin")?;
+        let far = |dir: &Path| -> Result<Vec<f64>> {
+            let kl = |(p, q): (&Vec<Vec<f32>>, &Vec<Vec<f32>>)| p.iter().zip(q).map(|(p, q)| crate::loracheck::kl(p, q).0).sum::<f64>() / p.len() as f64;
+            Ok(want.iter().zip(&rows(dir, level)?).map(kl).collect())
         };
-        let far = |dir: &Path| -> Result<f64> { Ok(logits::compare(&want, &Bound::Bits, &rows(dir, level)?).mean_kl) };
-        let (a, b) = (far(&plain)?, far(&out)?);
+        let both: Vec<(f64, f64)> = far(&plain)?.into_iter().zip(far(&out)?).collect();
+        let (r, wide) = share(&both);
+        let error = crate::calibrate::error_of(&out)?;
         let said = said.into_inner().expect("the lines");
         // (these models are so small that every expert is chosen: one that is not would leave its rounding untried)
         let left = |s: &String| s.contains("did not see") || s.contains("no token of the texts");
         let whole = !said.iter().any(left);
-        let ok = whole && b.is_finite() && b <= 1.25 * a;
-        println!("{} {case}-{layout} by its inputs at {level}: KL from the lossless rows {b:.2e}, the plain pack's {a:.2e}", if ok { "PASS" } else { "FAIL" });
+        let ok = whole && error < 1.0 && wide <= SCATTER && r <= 1.0 + 3.0 * wide;
+        let mean = |f: &dyn Fn(&(f64, f64)) -> f64| both.iter().map(f).sum::<f64>() / draws as f64;
+        let each = both.iter().map(|x| x.1 / x.0).fold((f64::MAX, 0f64), |m, r| (m.0.min(r), m.1.max(r)));
+        println!(
+            "{} {case}-{layout} by its inputs at {level}: KL from the lossless rows {:.2e}, {r:.3} (+- {wide:.3}) of the plain pack's {:.2e} over {} rows of {draws} texts ({:.2} to {:.2} by text), at most {:.3}",
+            if ok { "PASS" } else { "FAIL" },
+            mean(&|x| x.1),
+            mean(&|x| x.0),
+            want.iter().map(Vec::len).sum::<usize>(),
+            each.0,
+            each.1,
+            1.0 + 3.0 * wide
+        );
         for s in said.iter().filter(|s| !ok || s.contains("of the plain rounding's") || left(s)) {
             println!("       {s}");
         }
@@ -713,6 +743,18 @@ fn hummingbird(scratch: &Path, record: bool) -> Result<Option<bool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The share of two distances and how far it scatters over the texts: none where every text has the same one, and by hand for two that part.
+    #[test]
+    fn a_share_of_distances_says_how_far_it_scatters() {
+        let (r, wide) = share(&[(1.0, 0.9), (3.0, 2.7), (0.5, 0.45)]);
+        assert!((r - 0.9).abs() < 1e-12 && wide < 1e-12, "{r} {wide}");
+        // (1 of 2 and 3 of 2: the sums are 4 of 4, each text 1 off, so the error is sqrt((1 + 1) * 2 / 1) / 4)
+        let (r, wide) = share(&[(2.0, 1.0), (2.0, 3.0)]);
+        assert!((r - 1.0).abs() < 1e-12 && (wide - 0.5).abs() < 1e-12, "{r} {wide}");
+        // (every case that is named has its model)
+        assert!(CALIBRATED.iter().all(|c| logits::find_case(logits::case_of_form(c.0)).is_ok()));
+    }
 
     /// A format whose digest is not recorded fails the check with a line that says how to record it, and does not stop the other formats' checks.
     #[test]

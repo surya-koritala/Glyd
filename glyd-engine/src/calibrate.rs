@@ -330,6 +330,26 @@ struct Gather {
     layers: usize,
 }
 
+impl Gather {
+    /// The mistake GLYD_ENGINE_CALIBRATE=astray plants, which `packcheck --calibrated` has to see: every matrix is given the inputs of another one as wide, half of them further on, and every block of
+    /// experts those of the next.
+    fn astray(&mut self) {
+        let widths: BTreeSet<usize> = self.sums.values().map(|s| s.0).collect();
+        for w in widths {
+            let at: Vec<usize> = self.sums.iter().filter(|s| s.1 .0 == w).map(|s| *s.0).collect();
+            let mut of: Vec<_> = at.iter().filter_map(|k| self.sums.remove(k)).collect();
+            of.rotate_left(at.len() / 2);
+            self.sums.extend(at.into_iter().zip(of));
+        }
+        let at: Vec<usize> = self.experts.keys().copied().collect();
+        let mut of: Vec<_> = std::mem::take(&mut self.experts).into_values().collect();
+        if !of.is_empty() {
+            of.rotate_left(1);
+        }
+        self.experts.extend(at.into_iter().zip(of));
+    }
+}
+
 /// The inputs of a block of experts over a pass: x [n, width] in bf16 and the experts [n, k] each took.
 #[derive(Default)]
 struct Taken {
@@ -730,6 +750,15 @@ fn calibration_of(out: &Path) -> Result<Option<bool>> {
     Ok(Some(v.get("calibration").is_some()))
 }
 
+/// The products' squared error of the calibrated save in `out` on the inputs its codes were made by, as a share of the plain rounding's.
+pub fn error_of(out: &Path) -> Result<f64> {
+    let t = std::fs::read_to_string(out.join("glyd.json")).map_err(|e| Error(format!("{}: glyd.json: {e}", out.display())))?;
+    let v = glyd_gpu::json::parse(&t).map_err(|e| Error(format!("{}: glyd.json: {e}", out.display())))?;
+    let e =
+        v.get("calibration").and_then(|c| c.get("of the plain rounding's error")).and_then(|e| if let Value::Number(n) = e { n.parse().ok() } else { None });
+    e.ok_or_else(|| Error(format!("{}: glyd.json holds no error of a calibration", out.display())))
+}
+
 /// What the rounding did: the matrices rounded by their inputs, those left with the nearest codes, and the two errors summed over the matrices both were made of.
 #[derive(Default)]
 struct Sum {
@@ -828,6 +857,9 @@ fn round_all(
         let mine = &all[w.clone()];
         let t = std::time::Instant::now();
         let mut got = pass(&mut e, &k, mine, &place, texts)?;
+        if crate::tune!("GLYD_ENGINE_CALIBRATE").as_deref() == Some("astray") {
+            got.astray();
+        }
         let passed = t.elapsed().as_secs_f64();
         round_window(&dev, &k, &acts, packs, mine, &place, d, tokens as u64, &mut got, ready, &mut sum)?;
         let (a, b) = (mine[0].layer, mine[mine.len() - 1].layer);

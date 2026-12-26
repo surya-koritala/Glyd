@@ -943,6 +943,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("busy"),
     DevFlag::switch("by-layers"),
     DevFlag::switch("calibrate").but(&["ceiling"]),
+    DevFlag::switch("calibrated"),
     DevFlag::switch("card"),
     DevFlag::value("case"),
     DevFlag::switch("cb2"),
