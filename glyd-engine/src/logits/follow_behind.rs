@@ -474,7 +474,7 @@ fn served(e: &mut Dyn, k: usize, ask: Ask) -> Result<Served> {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,

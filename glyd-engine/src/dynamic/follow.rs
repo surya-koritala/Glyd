@@ -1494,7 +1494,7 @@ fn ran<B: ModelStep>(s: &mut crate::sched::Sched<B>, asks: Vec<(Vec<u32>, crate:
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
