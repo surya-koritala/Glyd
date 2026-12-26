@@ -112,7 +112,7 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .flat_map(quoted)
-        .filter(|w| w.ends_with(".exe") || w.ends_with(".dll") || w == "LICENSE-engine")
+        .filter(|w| w.ends_with(".exe") || w.ends_with(".dll") || w == "LICENSE-engine" || w == "NOTICE-engine")
         .collect();
     ours.sort();
     written.sort();
@@ -484,6 +484,10 @@ fn install_sh_takes_the_engine_without_its_kernels_and_asks_for_this_gpus() {
         std::fs::write(d.join("glyd"), format!("#!/bin/sh\necho \"{kind} $*\" >> \"$ASKED\"\necho 'glyd {version}'\n")).unwrap();
         std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(d.join("LICENSE"), "license").unwrap();
+        // (the credits of others' work: in the later release's alone, as the releases before it had none)
+        if version != "0.41.0" {
+            std::fs::write(d.join("NOTICE"), "notice").unwrap();
+        }
         let line = format!(
             "{}\ncd '{}' && tar -czf {name}.tar.gz {name} && sha256_of {name}.tar.gz > {name}.tar.gz.sha256",
             sh_function(&install, "sha256_of"),
@@ -514,9 +518,12 @@ fn install_sh_takes_the_engine_without_its_kernels_and_asks_for_this_gpus() {
         assert!(ok, "{said}");
         std::fs::read_to_string(&asked).unwrap_or_default()
     };
+    let credits = || std::fs::read_to_string(dir.join("cli/NOTICE-engine")).ok();
     let core = run("0.42.0", &[]);
+    assert_eq!(credits().as_deref(), Some("notice"));
     assert!(core.contains("core backend fetch\n") && !core.contains("engine "), "{core}");
     let before = run("0.41.0", &[]);
+    assert_eq!(credits(), None, "a release without the file installs as it did");
     assert!(before.contains("engine --version") && !before.contains("backend"), "{before}");
     let tarball = |kind: &str| [("GLYD_ENGINE_TARBALL", release.join(format!("glyd-{kind}-v0.42.0-linux-x86_64.tar.gz")).display().to_string())];
     assert!(run("0.42.0", &tarball("core")).contains("core backend fetch\n"));

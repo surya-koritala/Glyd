@@ -1,0 +1,1 @@
+- Every package of a release holds the file `NOTICE` beside its licence, with the credits of the work of others that is in Glyd: the tarballs, the Windows zip, the wheel, the container images and the packages of GPU kernels. The installers and `glyd update` put it beside the program (`NOTICE-engine` for the engine). Earlier releases have no such file and install as before.
