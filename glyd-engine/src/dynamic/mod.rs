@@ -4542,7 +4542,10 @@ impl Dyn {
             let (n, xa, ya) = (MOST.min(m - at), x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
             let wide = || self.wide_rows(w, xa, n, ya);
             #[cfg(feature = "dev")]
-            let wide = || if self.products.named() { self.lin_named(w, n, wide) } else { wide() };
+            let wide = || match self.products.named() {
+                true => self.launches_named(&format!("the head's products by {rows} x {cols}"), products::Of::Head { rows, cols }, n, wide),
+                false => wide(),
+            };
             if !wide()? {
                 // (a product that only rounds, an old layout's: made into the second half of y, then widened from the front, each time as far as nothing still to be read is written)
                 self.lin_as(w, xa, n, ya + (n * rows * 2) as u64)?;
@@ -5251,6 +5254,8 @@ impl Dyn {
                 self.kern.parts_rows(s, src, from_row, dst, to_row, width, n)?;
                 self.mark("columns copied")
             }
+            #[cfg(feature = "dev")]
+            Op::Moe(ref m) if self.products.named() => self.launches_named("experts", products::Of::Experts, n, || self.moe(p, m, n)),
             Op::Moe(ref m) => self.moe(p, m, n),
             Op::Streams => self.kres.streams(s, p.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams()),
             Op::StreamsPre { mix: mix @ (StreamsMix::Hc { f, base, scale } | StreamsMix::HcOutside { f, base, scale }), norm, round } => {

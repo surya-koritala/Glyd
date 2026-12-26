@@ -1260,13 +1260,27 @@ thread_local! {
     static NOTED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// What `f` gave, and the names of the kernels it launched from this thread, those captured into a graph too, each once, by name.
+/// What `f` gave, and the names of the kernels it launched from this thread, those captured into a graph too, each once, by name. A call within another's `f`: the outer one's are its launches too.
 #[cfg(feature = "dev")]
 pub fn launched_in<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    launched_by(f, true)
+}
+
+/// `launched_in` of a part of another's `f` whose launches are to be this one's alone.
+#[cfg(feature = "dev")]
+pub fn launched_apart<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    launched_by(f, false)
+}
+
+#[cfg(feature = "dev")]
+fn launched_by<R>(f: impl FnOnce() -> R, outer_too: bool) -> (R, Vec<String>) {
     WATCH.fetch_or(W_NAMED, std::sync::atomic::Ordering::Relaxed);
-    NOTED.with(|n| *n.borrow_mut() = Some(Vec::new()));
+    let outer = NOTED.with(|n| n.borrow_mut().replace(Vec::new()));
     let r = f();
-    let noted = NOTED.with(|n| n.borrow_mut().take()).unwrap_or_default();
+    let noted = NOTED.with(|n| std::mem::replace(&mut *n.borrow_mut(), outer)).unwrap_or_default();
+    if outer_too {
+        NOTED.with(|n| n.borrow_mut().iter_mut().for_each(|o| o.extend(&noted)));
+    }
     let mut names: Vec<String> = kprof_table().lock().map(|t| noted.iter().filter_map(|k| t.get(k).map(|v| v.0.clone())).collect()).unwrap_or_default();
     names.sort();
     names.dedup();

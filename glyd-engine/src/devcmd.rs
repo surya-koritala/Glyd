@@ -51,6 +51,8 @@
 //!                                                             sequence's slot, held to the kernel that reads it through its own table (src/logits/pass_rows.rs)
 //!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every
 //!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
+//!   glyd-engine launchcheck CASE[:LEVEL] ... | CASE --dir DIR [--level L] [--rows 100,700] [--users 1,8,16,17,32,64]   the kernels a prompt's pass and a step launch, and which of them are the older
+//!                                                             ones: with a release's own widths on a whole Hopper GPU one that should not be there fails (src/logits/launched.rs)
 //!   glyd-engine turnscheck MODEL [--plant word|space]   conversations of the tokenizer in MODEL, a turn longer each time, made into ids with the pieces of the turns before and whole: the same ids (src/tok/turns.rs)
 //!   glyd-engine headkeep MODEL PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7]   how many of its draft head's first, second and third guesses the model in MODEL keeps, by kind of prompt
 //!                                                             (--draft DIR: a block draft model's in the head's place; --against RELEASE: its rows held to the CPU reference on its own weights, and other readings)
@@ -317,6 +319,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "usercheck" => glyd_engine::logits::users_check(a),
         "passrowscheck" => glyd_engine::logits::pass_rows::check(a),
         "readrowscheck" => glyd_engine::logits::read_rows::check(a),
+        "launchcheck" => glyd_engine::logits::launched::check(a),
         "turnscheck" => glyd_engine::tok::turns::check(a),
         "samplecheck" => glyd_engine::logits::sample_check(a),
         "promptlpcheck" => glyd_engine::logits::prompt_lp_check(a),

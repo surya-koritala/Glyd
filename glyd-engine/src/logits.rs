@@ -23,6 +23,7 @@ mod guess_room;
 mod guesses;
 mod head_parts;
 mod judge;
+pub mod launched;
 mod parted;
 pub mod pass_rows;
 mod priced;

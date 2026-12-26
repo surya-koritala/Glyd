@@ -60,16 +60,51 @@ struct Asked {
     left: Vec<String>,
 }
 
-/// The holding of a model's products, off until a check begins it; and which kernels ran them, said on stderr where a development build's GLYD_ENGINE_NAME_PRODUCTS is set.
+/// What a part of a pass was that launched kernels (`Part::of`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Of {
+    /// A product by a matrix of (rows, columns), `lossless` in the 12-bit layout; or the LM head's, by such a matrix.
+    Product {
+        rows: usize,
+        cols: usize,
+        lossless: bool,
+    },
+    Head {
+        rows: usize,
+        cols: usize,
+    },
+    /// A mixture's block but its shared expert's products.
+    Experts,
+    Attention,
+}
+
+/// A part of a pass and the kernels it launched, by name (`Products::hear`).
+#[derive(Clone, Debug)]
+pub struct Launched {
+    pub of: Of,
+    /// The rows of its launch, which a pass may have more of: those of a last layer are read alone.
+    pub m: usize,
+    pub kernels: Vec<String>,
+}
+
+/// The holding of a model's products, off until a check begins it; and which kernels ran them, said on stderr where a development build's GLYD_ENGINE_NAME_PRODUCTS is set, or kept for a check (`hear`).
 pub(crate) struct Products {
     asked: Mutex<Option<Asked>>,
     /// What was said (None: nothing is).
     said: Option<Mutex<std::collections::BTreeSet<String>>>,
+    /// Whether a check hears the parts of the passes, and those it has heard.
+    hears: std::sync::atomic::AtomicBool,
+    heard: Mutex<Vec<Launched>>,
 }
 
 impl Default for Products {
     fn default() -> Products {
-        Products { asked: Mutex::default(), said: crate::tune!("GLYD_ENGINE_NAME_PRODUCTS").map(|_| Mutex::default()) }
+        Products {
+            asked: Mutex::default(),
+            said: crate::tune!("GLYD_ENGINE_NAME_PRODUCTS").map(|_| Mutex::default()),
+            hears: Default::default(),
+            heard: Mutex::default(),
+        }
     }
 }
 
@@ -99,7 +134,13 @@ impl Products {
     }
 
     pub fn named(&self) -> bool {
-        self.said.is_some()
+        self.said.is_some() || self.hears.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the parts of the passes from here on are kept with their kernels, which are then no longer among those of a `launched_in` around them; and those kept so far.
+    pub fn hear(&self, on: bool) -> Vec<Launched> {
+        self.hears.store(on, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut *self.heard.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// A line said the first time it comes.
@@ -303,11 +344,17 @@ impl Dyn {
     /// and not what the rules of the choice say of it.
     pub(super) fn lin_named<R>(&self, w: &Mat, m: usize, run: impl FnOnce() -> Result<R>) -> Result<R> {
         let (rows, cols) = w.whole_shape();
-        self.launches_named(&format!("products by {rows} x {cols}"), m, run)
+        let lossless = matches!(w, Mat::Packed(p) if p.pack.is_twelve());
+        self.launches_named(&format!("products by {rows} x {cols}"), Of::Product { rows, cols, lossless }, m, run)
     }
 
     /// `run`, whose launches are `what` for `m` rows, and the kernels it launched, said as `lin_named` says a product's.
-    pub(super) fn launches_named<R>(&self, what: &str, m: usize, run: impl FnOnce() -> Result<R>) -> Result<R> {
+    pub(super) fn launches_named<R>(&self, what: &str, of: Of, m: usize, run: impl FnOnce() -> Result<R>) -> Result<R> {
+        if self.products.hears.load(std::sync::atomic::Ordering::Relaxed) {
+            let (ran, kernels) = crate::dev::launched_apart(run);
+            self.products.heard.lock().unwrap_or_else(|e| e.into_inner()).push(Launched { of, m, kernels });
+            return ran;
+        }
         let (ran, kernels) = crate::dev::launched_in(run);
         let (from, to) = counts_of(m);
         let whose = if self.dec.get() >= m { "rows that decode" } else { "rows, a prompt's among them" };

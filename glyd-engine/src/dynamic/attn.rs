@@ -1493,7 +1493,7 @@ impl Dyn {
     pub(super) fn read_named(&self, what: impl FnOnce() -> String, n: usize, run: impl FnOnce() -> Result<()>) -> Result<()> {
         #[cfg(feature = "dev")]
         if self.products.named() {
-            return self.launches_named(&what(), n, run);
+            return self.launches_named(&what(), super::products::Of::Attention, n, run);
         }
         run()
     }

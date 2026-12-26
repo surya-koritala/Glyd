@@ -36,7 +36,13 @@ impl DenseBy for Dyn {
                 self.products.leave(name);
             }
         } else if self.products.named() {
-            return self.launches_named(&format!("a shared expert's products by {} x {}", p.whole_rows(), p.pack.cols), t, run);
+            let (rows, cols, lossless) = (p.whole_rows(), p.pack.cols as usize, p.pack.is_twelve());
+            return self.launches_named(
+                &format!("a shared expert's products by {rows} x {cols}"),
+                super::products::Of::Product { rows, cols, lossless },
+                t,
+                run,
+            );
         }
         run()
     }
