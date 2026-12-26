@@ -115,6 +115,10 @@ pub(crate) fn rows_of(code: i64, sms: i64) -> Option<usize> {
     (crate::fold::generation(code) == crate::fold::HOPPER && sms >= WHOLE).then_some(256)
 }
 
+/// The rows from which a layer with a matrix in the lossless 12-bit layout takes them, more than `rows_of` says of the others: three layers of 16 experts, 4 a row, were as fast by the step products at 300 rows and slower by
+/// them at 1,200 (H100 PCIe, 2026-12-25); by a straight line between the two counts the last of the three gains from some 460 rows on. Not measured with more experts, whose pairs are fewer each.
+pub(crate) const TWELVE_FROM: usize = 512;
+
 /// Whether a check asks for these kernels, whatever the pass is for: `force`, or a development build's GLYD_ENGINE_EXPERTS_HOPPER with a count of rows.
 fn asked() -> bool {
     FORCE.load(Ordering::Relaxed) == 2 || crate::tune!("GLYD_ENGINE_EXPERTS_HOPPER").is_some_and(|v| v != "0")
@@ -169,6 +173,15 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// The rows from which a layer of this layout takes the kernels where they take any (`many`).
+    fn rows_from(&self) -> usize {
+        if [self.up_bits, self.down_bits].contains(&TWELVE) {
+            TWELVE_FROM
+        } else {
+            0
+        }
+    }
+
     /// The values the first product writes a pair.
     fn row(&self) -> usize {
         if self.act == 0 {
@@ -333,9 +346,10 @@ impl ExpertsHopper {
         Ok(k)
     }
 
-    /// The shape of a call of `t` rows that these kernels take (`many`; `may`: its pass's word), where the layer's stacks have one.
+    /// The shape of a call of `t` rows that these kernels take (`many`; `may`: its pass's word), where the layer's stacks have one and so many rows are worth it in their layout (whatever a check asks for: from any).
     pub fn choice(&self, up: First, down: Second, experts: usize, act: i64, t: usize, may: bool) -> Result<Option<Shape>> {
-        Ok(if many(t, may)? { shape(up, down, experts, act) } else { None })
+        let shape = if many(t, may)? { shape(up, down, experts, act) } else { None };
+        Ok(shape.filter(|s| t >= s.rows_from() || asked()))
     }
 
     /// Refuses a call whose buffers do not hold what the kernels read and write.
@@ -575,6 +589,10 @@ mod tests {
         // (a level of its own for each matrix)
         let four = tiered(INT4_TAG, 4 * hidden, inter);
         assert_eq!(shape(First::Block(&up), Second::Block(&four), experts, 1).map(|s| (s.up_bits, s.down_bits)), Some((12, 4)));
+        // (from more rows than a layer of block layouts alone)
+        let both = shape(First::Block(&tiered(INT4_TAG, 4 * 2 * inter, hidden)), Second::Block(&four), experts, 1).expect("a gated layer in blocks");
+        let from = [s, Shape { up_bits: 4, ..s }, Shape { down_bits: 4, ..s }, both].map(|s| s.rows_from());
+        assert_eq!(from, [TWELVE_FROM, TWELVE_FROM, TWELVE_FROM, 0]);
         // (exceptions at an address a copy does not start from, and the tiered layout: none)
         assert_eq!(shape(First::Block(&twelve(20, 4 * 2 * inter, hidden)), Second::Block(&down), experts, 1), None);
         assert_eq!(shape(First::Block(&tiered(glyd_gpu::pack::TIERED_TAG, 4 * 2 * inter, hidden)), Second::Block(&down), experts, 1), None);

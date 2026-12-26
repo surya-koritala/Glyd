@@ -1,4 +1,4 @@
-//! The product of a pass of many rows by a whole matrix on Hopper (kernels/dense_hopper.cu): y [M, N] = x [M, K] W^T for the four-, five- and six-bit block layouts from `FROM` rows on and the lossless 12-bit one from `LOSSLESS_FROM`, a prompt's pieces, and by tiles of its own (`run_step`) of a step's 17 to `STEP_ROWS`. The library's products
+//! The product of a pass of many rows by a whole matrix on Hopper (kernels/dense_hopper.cu): y [M, N] = x [M, K] W^T for the four-, five- and six-bit block layouts from `FROM` rows on, a prompt's pieces, and by tiles of its own (`run_step`) of a step's 17 to `STEP_ROWS`; and for the lossless 12-bit one where a development build asks for it (`many_lossless`). The library's products
 //! for such a pass decode the matrix into memory first and multiply it dense, or multiply by the tensor cores' older instruction; this one decodes into registers beside Hopper's own.
 //!
 //! The sums are not the older products' bits: each weight is the same bf16, but wgmma adds a row's terms in an order of its own. A row's last bits also depend on its place in the pass and on the
@@ -22,8 +22,9 @@ const LEAST: usize = 1_800_000_000;
 const THREADS: u32 = 384;
 const OUTPUTS: usize = 256;
 
-/// The same for the lossless 12-bit layout, by the first `LOSSLESS_TILES` tiles: the fewest rows that take it, the least work, and a block's shared memory. Neither border was measured yet: they are the other layouts'. (A development
-/// build's GLYD_ENGINE_FEW_LOSSLESS=0 leaves up to `LOSSLESS_BEFORE` rows to the older product, which decodes into registers too and needs a second tile past those.)
+/// The same for the lossless 12-bit layout, by the first `LOSSLESS_TILES` tiles: the fewest rows that take it, the least work, and a block's shared memory. The borders are the other layouts'. This product is a development build's
+/// alone there (`many_lossless`), and up to `LOSSLESS_BEFORE` rows only beside the layout's tiles of a few rows (`skinny::few_lossless`): the library's own product of up to 1,024 rows decodes into registers beside Hopper's
+/// instruction too, and it was the faster one at all but one of 27 to 39 shapes at each of 129, 160, 256, 512 and 1,024 rows (H100 PCIe, 2026-12-25).
 const LOSSLESS_FROM: usize = FROM;
 const LOSSLESS_BEFORE: usize = 128;
 const LOSSLESS_LEAST: usize = 1_800_000_000;
@@ -101,13 +102,24 @@ pub struct DenseHopper {
     few_lossless: bool,
     /// Which kernels a step's rows have.
     step_way: Steps,
-    // [as `TILES`]: the lossless layout's (None: a development build keeps the older products)
+    // [as `TILES`]: the lossless layout's (None: the library's product, `many_lossless`)
     lossless: Option<[ByArgs<ArgsOf<crate::kt::manyrows128l12>>; LOSSLESS_TILES]>,
     /// Whether a prompt's pass takes these kernels (false: a development build keeps the older products).
     on: bool,
     sms: u32,
     /// The blocks of each tile's kernel that the GPU runs at once.
     blocks: [u32; 3],
+}
+
+/// Whether the lossless layout's products of a prompt's rows are this one on a whole Hopper GPU: only where a development build asks for it (GLYD_ENGINE_MANY_ROWS_LOSSLESS=1; `LOSSLESS_FROM` says why).
+pub(crate) fn many_lossless() -> bool {
+    crate::tune!("GLYD_ENGINE_MANY_ROWS_LOSSLESS").is_some_and(|v| v != "0")
+}
+
+/// Whether the lossless layout's products of `m` rows by a whole matrix are the engine's own on a whole Hopper GPU: those of a few rows and those of many by a switch each, those between `FROM` and `LOSSLESS_BEFORE` by both.
+#[cfg(feature = "dev")]
+pub(crate) fn lossless_asked(m: usize) -> bool {
+    (m > LOSSLESS_BEFORE || crate::skinny::few_lossless()) && (m < LOSSLESS_FROM || many_lossless())
 }
 
 /// Whether this product was measured on a GPU's class: a whole Hopper GPU. Measured 2026-12-25 on an H100 PCIe (114 processors) against the library's product.
@@ -211,8 +223,7 @@ impl DenseHopper {
             }
         }
         let on = !off(crate::tune!("GLYD_ENGINE_MANY_ROWS"));
-        // (GLYD_ENGINE_MANY_ROWS_LOSSLESS=0: the lossless layout alone keeps the older products)
-        let lossless = if on && !off(crate::tune!("GLYD_ENGINE_MANY_ROWS_LOSSLESS")) {
+        let lossless = if on && many_lossless() {
             let k = kernels!(dev, manyrows128l12, manyrows160l12);
             k.iter().zip(LOSSLESS_SHARED).try_for_each(|(k, shared)| k.allow_smem(shared))?;
             Some(k)
@@ -379,7 +390,7 @@ mod tests {
         assert!(TILES[..LOSSLESS_TILES].iter().all(|t| t.cluster == 1));
     }
 
-    /// A matrix in the lossless layout takes the product where its arrays may be copied from, and never the products of the other layouts.
+    /// A matrix in the lossless layout takes the product, where it is asked for, if its arrays may be copied from, and never the products of the other layouts.
     #[test]
     fn the_lossless_layout_is_read() {
         let w = |exc: u64| Pack { data: 4096, words: Words::Twelve { exc, exc_base: 8192, sym: [58, 0, 0, 0] }, rows: 3840, cols: 4096 };

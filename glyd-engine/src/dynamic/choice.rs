@@ -144,20 +144,21 @@ mod tests {
         let steps = if many { pass.steps } else { Steps::Library };
         // (`Dyn::as_a_step`: where Hopper's are asked for, a prompt's pass of so few rows too)
         let past = (pass.step || steps != Steps::Library) && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m);
-        let slices = past && shaped && rows >= skinny::LARGE && steps == Steps::First;
+        let slices = past && shaped && blocks && rows >= skinny::LARGE && steps == Steps::First;
         way(m, if pass.step || slices { m } else { 0 }, |ask| {
             Ok(match ask {
-                Ask::First => m <= skinny::FIRST_ROWS && shaped,
-                Ask::Tile => past && (known && few(1) || steps == Steps::Shared && shaped || steps == Steps::Anew && shaped && blocks),
-                Ask::Step => past && steps == Steps::Own && dense_hopper::step_shape(rows, cols),
+                // (Hopper's own are the block layouts': the lossless one has them where a development build asks for them, `dense_hopper::lossless_asked`)
+                Ask::First => m <= skinny::FIRST_ROWS && shaped && blocks,
+                Ask::Tile => past && (known && few(1) || matches!(steps, Steps::Shared | Steps::Anew) && shaped && blocks),
+                Ask::Step => past && steps == Steps::Own && blocks && dense_hopper::step_shape(rows, cols),
                 Ask::Few => few(m),
                 Ask::Lags => skinny::lagging(rows, cols, m, sms),
-                // (a model in the 12-bit layout has a product of its own at 17 to 64 rows where Hopper's steps have one alone, all but the tile whose sums are begun anew: `Dyn::few_rows_most`)
+                // (a model in the 12-bit layout has the library's product at 17 to 64 rows: `Dyn::few_rows_most`)
                 Ask::Same => {
-                    let one = known && blocks || steps != Steps::Library && (blocks || steps != Steps::Anew);
+                    let one = blocks && (known || steps != Steps::Library);
                     m <= if pass.experts || !one { EXACT_ROWS } else { skinny::TILE_ROWS } || slices
                 }
-                Ask::Many => many && dense_hopper::enough(rows, cols, m, !blocks),
+                Ask::Many => many && blocks && dense_hopper::enough(rows, cols, m, false),
                 Ask::Decoded => !(blocks && many) && m > 64 && super::super::decodes_by(m, !blocks, super::super::unpacks_from(code, unpacker), &route)?,
             })
         })
@@ -173,8 +174,19 @@ mod tests {
         let row = |layout, shape, pass| M.map(|m| of(H100, layout, shape, m, pass));
         // (17 to 64 rows of a step or of a prompt: the library's, and what each of the others is where it is asked for)
         for layout in &LAYOUTS {
-            // (the tile whose sums are begun anew is the block layouts': a lossless matrix has the library's product there)
-            let anew = if layout.is_some() { Tile } else { Library };
+            // (a lossless matrix has the library's product whatever a step's rows are to have, and past the 1,024 rows that one takes at once the decoded matrix's)
+            if layout.is_none() {
+                for shape in [(30720, 3840), (3840, 4096), (512, 4096)] {
+                    for steps in [Steps::Library, Steps::Own, Steps::Shared, Steps::Anew, Steps::First] {
+                        for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
+                            let ways = row(*layout, shape, pass);
+                            assert!(M.iter().zip(ways).all(|(&m, w)| w == if m <= 1024 { Library } else { Decoded }), "{shape:?}, {pass:?}: {ways:?}");
+                        }
+                    }
+                }
+                continue;
+            }
+            let anew = Tile;
             for (steps, by) in [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::Anew, anew), (Steps::First, Sixteens)] {
                 for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
                     assert_eq!(row(*layout, (30720, 3840), pass), [First, First, by, by, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");

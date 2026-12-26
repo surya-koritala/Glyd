@@ -96,7 +96,7 @@ pub struct SkinnyKern {
     anew: bool,
     /// [Int4, Int5, Int6, Int4H]: the tile of 1 to 16 rows, on the GPU class it was measured on (`first_measured`; kernels/tile.cu, `FIRST_ROWS`).
     first: Option<[By<crate::kt::rowtile1wl4>; 4]>,
-    /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`). GLYD_ENGINE_FEW_LOSSLESS=0 (a development build's) keeps the library's.
+    /// The lossless layout's tile of 1 to 16 rows there, and its tiles of 32, 48 and 64 (kernels/tile.cu, `LOSSLESS_TILE`), where a development build asks for them (`few_lossless`); None: the library's.
     first_lossless: Option<(By<crate::kt::rowtile1wl12>, [By<crate::kt::rowtile2l12>; 3])>,
     /// Whether matrices under `LARGE` rows have these tiles too, over fewer blocks: always, but where a development build leaves them to the library's products (GLYD_ENGINE_SMALL_TILE=0).
     small: bool,
@@ -293,9 +293,10 @@ pub(crate) fn lagging(rows: usize, cols: usize, m: usize, sms: i32) -> bool {
     m > 24 && lone_wave(rows / 64, sms) || m > 16 && few_blocks(rows / 64, cols, sms)
 }
 
-/// Whether the lossless layout's products of up to 128 rows are the engine's own on a whole Hopper GPU: always, but where a development build keeps the library's (GLYD_ENGINE_FEW_LOSSLESS=0).
+/// Whether the lossless layout's products of up to 128 rows are the engine's own on a whole Hopper GPU: only where a development build asks for them (GLYD_ENGINE_FEW_LOSSLESS=1; those of 17 to 64
+/// as GLYD_ENGINE_STEP_ROWS says too). The library's were the faster ones at 33 to 37 of 41 shapes at each of 1, 4, 8 and 16 rows, and at all but one of up to 27 at 65 and at 128 (H100 PCIe, 2026-12-25).
 pub(crate) fn few_lossless() -> bool {
-    crate::tune!("GLYD_ENGINE_FEW_LOSSLESS").is_none_or(|v| v != "0")
+    crate::tune!("GLYD_ENGINE_FEW_LOSSLESS").is_some_and(|v| v != "0")
 }
 
 /// The kernels of a layout's products of 17 rows and more, one a number of tiles (`Tiles`' order).

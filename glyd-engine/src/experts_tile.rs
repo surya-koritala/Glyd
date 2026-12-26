@@ -1,4 +1,4 @@
-//! The experts of a round of replies in one launch on a whole Hopper GPU (kernels/experts_tile.cu), for any layer whose stacks are in the four-, five- or six-bit block layouts or in the lossless 12-bit one: a first
+//! The experts of a round of replies in one launch on a whole Hopper GPU (kernels/experts_tile.cu), for any layer whose stacks are in the four-, five- or six-bit block layouts, and where a development build asks for it in the lossless 12-bit one (`lossless_asked`): a first
 //! product with a gate or without one, whatever activation the layer has, and the second product with each token's weighted sum in the same launch, or the first product alone where the second matrix is by rows
 //! (`moe_rows`, which reads the neurons that are not zero alone). The launch of a step's plan (kernels/experts.cu: experts_plan) before it makes the board its blocks take their work from. What it leaves behind is what the step products
 //! leave: the plan, the activation's rows in the plan's order (bf16), each pair's weighted row at its own place (fp32) and the tokens' sums (bf16).
@@ -35,7 +35,7 @@ const PAST_FEW: usize = 65;
 /// The weights a call reads at the least, a pair of a row and one of its choices for as many as an expert has of them: under so many the products there were are as fast or faster, since a unit of this launch waits for
 /// the one before it and a small call has no other to go on with. (There too, at five and six bits: experts of 3 million weights and 8 a row gained from 4 rows, those of 2 million and 4 a row from 16.)
 const WORTH: usize = 96 << 20;
-/// The rows from which experts without a gate take it at six bits, where fewer were no faster. (The lossless layout has the six-bit one's borders until it is timed.)
+/// The rows from which experts without a gate take it at six bits, where fewer were no faster. (The lossless layout has the six-bit one's borders where it is asked for.)
 const PLAIN_SIX: usize = 33;
 /// The block layouts in the kernels' order, and behind them the lossless 12-bit layout's number.
 const LAYOUTS: [u32; 3] = [INT4_TAG, INT5_TAG, INT6_TAG];
@@ -73,11 +73,17 @@ pub struct Layer {
     pub second: bool,
 }
 
-/// The number of a layout the kernels read. (The lossless one's arrays where copies of 16 bytes may start from them; a development build's GLYD_ENGINE_FEW_LOSSLESS=0 leaves that layout to the products there were.)
+/// Whether a round's rows take this launch in the lossless layout too: only where a development build asks for it (GLYD_ENGINE_EXPERTS_TILE_LOSSLESS=1), for nobody has timed it there, and the tiles that a whole matrix has in that
+/// layout were slower than the products they were made for (`skinny::few_lossless`).
+pub(crate) fn lossless_asked() -> bool {
+    crate::tune!("GLYD_ENGINE_EXPERTS_TILE_LOSSLESS").is_some_and(|v| v != "0")
+}
+
+/// The number of a layout the kernels read. (The lossless one's arrays where copies of 16 bytes may start from them.)
 fn layout(w: &Pack) -> Option<usize> {
     match w.words {
         Words::Tiered { tiers, .. } => LAYOUTS.iter().position(|&tag| tag == tiers[0] >> 24),
-        Words::Twelve { .. } => (crate::dense_hopper::exceptions(w).is_some() && crate::skinny::few_lossless()).then_some(LOSSLESS),
+        Words::Twelve { .. } => crate::dense_hopper::exceptions(w).map(|_| LOSSLESS),
     }
 }
 
@@ -130,7 +136,7 @@ pub fn choice(l: &Layer, (t, k): (usize, usize), may: bool) -> Result<bool> {
         (1, _) | (0, Some(0)) => false,
         (2, _) => true,
         (_, Some(from)) => t >= from,
-        _ => rows.contains(&t),
+        _ => rows.contains(&t) && (l.layout != LOSSLESS || lossless_asked()),
     })
 }
 
@@ -836,7 +842,6 @@ mod tests {
             .args(["--exact", "experts_tile::tests::child_with_a_loader_before_the_engine", "--nocapture", "--test-threads", "1"])
             .env(CHILD, "1")
             .env_remove("GLYD_BACKEND")
-            .env_remove("GLYD_ENGINE_FEW_LOSSLESS")
             .output()
             .unwrap();
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
