@@ -13,6 +13,9 @@ const GDN_CHUNK_SMEM: u32 = (2 * 64 * 65 + 64 * 64 + 64 * 64 + 128 * 64 + 2 * 64
 /// Those of the two-pass delta rule (kernels/delta.cu): `gdn_prep`, `gdn_scan`.
 const GDN_PREP_SMEM: u32 = 2 * 64 * 128 * 2 + (3 * 64 * 68 + 192) * 4;
 const GDN_SCAN_SMEM: u32 = (2 * 64 * 128 + 3 * 64 * 64 + 2 * 128 * 32 + 4 * 64 * 32) * 2 + 64 * 4;
+/// Those of their second forms: `gdn_prep_tri` holds one matrix less, `gdn_scan_ahead` a third buffer of a chunk's queries or keys and the decays of a second chunk.
+const GDN_PREP_TRI_SMEM: u32 = 2 * 64 * 128 * 2 + (2 * 64 * 68 + 192) * 4;
+const GDN_SCAN_AHEAD_SMEM: u32 = GDN_SCAN_SMEM + 64 * 128 * 2 + 64 * 4;
 /// Tokens a chunk of the delta rule's chunked forms.
 pub(crate) const GDN_CHUNK: usize = 64;
 
@@ -24,6 +27,32 @@ pub(crate) const GDN_CHUNK: usize = 64;
 pub fn two_passes(code: i64, sms: i32, exact: bool) -> bool {
     use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
     generation(code) == HOPPER && sms >= 114 && !exact || [L4 + ADA, L40S + ADA, GEFORCE + ADA].contains(&code)
+}
+
+/// Which kernels make the two passes (kernels/delta.cu). Each form's outputs and states are the first one's, bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Forms {
+    /// `gdn_prep`, `gdn_scan`.
+    First,
+    /// `gdn_prep_tri`, which leaves out the products with zeros and has no sum wait for the one before it, then `gdn_scan`.
+    Tri,
+    /// `gdn_prep_tri`, then `gdn_scan_ahead`, whose loads of a chunk are asked for while the chunk before is worked on: where a block may have the shared memory of a third buffer.
+    Ahead,
+}
+
+impl Forms {
+    /// The forms on a GPU of this code and so many processors, whose blocks have `room` for the third buffer or not. A whole Hopper GPU's processor holds three blocks of the second preparation
+    /// where it held two, and two of the second walk as before; the other classes keep the first forms until `kcheck35`'s times of all of them say otherwise there. In a development build
+    /// GLYD_ENGINE_GDN_AHEAD=0 asks for the first forms anywhere, and 1 for the second ones on every GPU.
+    fn of(asked: Option<&str>, code: i64, sms: i64, room: bool) -> Forms {
+        match asked {
+            Some("0") => Forms::First,
+            Some("1") if !room => Forms::Tri,
+            Some("1") => Forms::Ahead,
+            _ if room && crate::fold::whole_hopper(code, sms) => Forms::Ahead,
+            _ => Forms::First,
+        }
+    }
 }
 
 /// The two-pass delta rule's scratch, for a prompt's rows: a chunk and value head's T' (two bf16 parts) and M [64, 64] and its decays [64] fp32, then a chunk
@@ -103,6 +132,10 @@ pub struct Kern35 {
     chunk: crate::kt::gdn_chunk,
     prep: crate::kt::gdn_prep,
     scan: crate::kt::gdn_scan,
+    prep_tri: crate::kt::gdn_prep_tri,
+    /// Where a block may have its shared memory.
+    scan_ahead: Option<crate::kt::gdn_scan_ahead>,
+    forms: Forms,
     gnorm: crate::kt::gated_norm,
     pub(crate) small: super::small_linear::SmallLinear,
 }
@@ -111,11 +144,21 @@ impl Kern35 {
     pub fn load(dev: &Dev) -> Result<Kern35> {
         let chunk = dev.typed::<crate::kt::gdn_chunk>()?;
         let (prep, scan) = (dev.typed::<crate::kt::gdn_prep>()?, dev.typed::<crate::kt::gdn_scan>()?);
+        let prep_tri = dev.typed::<crate::kt::gdn_prep_tri>()?;
+        let mut scan_ahead = None;
         if !crate::dev::smem64() {
             chunk.allow_smem(GDN_CHUNK_SMEM)?;
             prep.allow_smem(GDN_PREP_SMEM)?;
             scan.allow_smem(GDN_SCAN_SMEM)?;
+            prep_tri.allow_smem(GDN_PREP_TRI_SMEM)?;
+            if dev.smem_optin()? >= GDN_SCAN_AHEAD_SMEM {
+                let ahead = dev.typed::<crate::kt::gdn_scan_ahead>()?;
+                ahead.allow_smem(GDN_SCAN_AHEAD_SMEM)?;
+                scan_ahead = Some(ahead);
+            }
         }
+        let code = crate::fold::gpu_code(dev.cc_pair(), &dev.name);
+        let forms = Forms::of(crate::tune!("GLYD_ENGINE_GDN_AHEAD").as_deref(), code, dev.sms.into(), scan_ahead.is_some());
         Ok(Kern35 {
             rows: RowKern::load(dev)?,
             conv: dev.typed()?,
@@ -130,6 +173,9 @@ impl Kern35 {
             chunk,
             prep,
             scan,
+            prep_tri,
+            scan_ahead,
+            forms,
             gnorm: dev.typed()?,
             small: super::small_linear::SmallLinear::load(dev)?,
         })
@@ -339,12 +385,51 @@ impl Kern35 {
         runs: &[Run],
         (nk, nv): (i32, i32),
     ) -> Result<()> {
+        self.delta_prompts_by(self.forms, s, ws, (xc, c), (ba, sba), (a_log, dt_bias), core, runs, (nk, nv))
+    }
+
+    /// Whether this GPU's blocks have the shared memory `forms` takes (each of them where the two passes run at all, but for the third buffer).
+    #[cfg(feature = "dev")]
+    pub(crate) fn has(&self, forms: Forms) -> bool {
+        forms != Forms::Ahead || self.scan_ahead.is_some()
+    }
+
+    /// `delta_prompts` by the kernels `forms` names (those of `Forms::Tri` for `Forms::Ahead` where this GPU does not have them).
+    ///
+    /// # Safety
+    /// As `delta_prompts`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn delta_prompts_by(
+        &self,
+        forms: Forms,
+        s: Stream,
+        ws: &GdnWs,
+        (xc, c): (u64, i32),
+        (ba, sba): (u64, i32),
+        (a_log, dt_bias): (u64, u64),
+        core: u64,
+        runs: &[Run],
+        (nk, nv): (i32, i32),
+    ) -> Result<()> {
         for ps in Prompts::launches(runs, GDN_CHUNK, ws.chunks()) {
             let chunks = ps.places();
-            let [th, tl, m, g, kn, qn] = ws.parts(nk as usize, nv as usize, chunks as usize * GDN_CHUNK);
-            launch!(self.prep, [chunks, nv as u32, 1], [256, 1, 1], smem GDN_PREP_SMEM, s; xc, c, ba, sba, a_log, dt_bias, ps, nk, nv, th, tl, m, g, kn, qn)?;
-            // (a block for each prompt too: two of them have room on a processor of a Hopper GPU, so that two prompts are walked side by side)
-            launch!(self.scan, [nv as u32, 4, ps.count()], [256, 1, 1], smem GDN_SCAN_SMEM, s; th, tl, m, g, kn, qn, xc, c, core, ps, nk, nv)?;
+            let [th, tl, m, g, mut kn, mut qn] = ws.parts(nk as usize, nv as usize, chunks as usize * GDN_CHUNK);
+            let made = [chunks, nv as u32, 1];
+            if forms == Forms::First {
+                launch!(self.prep, made, [256, 1, 1], smem GDN_PREP_SMEM, s; xc, c, ba, sba, a_log, dt_bias, ps, nk, nv, th, tl, m, g, kn, qn)?;
+            } else {
+                launch!(self.prep_tri, made, [256, 1, 1], smem GDN_PREP_TRI_SMEM, s; xc, c, ba, sba, a_log, dt_bias, ps, nk, nv, th, tl, m, g, kn, qn)?;
+                // (development: GLYD_ENGINE_GDN_AHEAD=swapped, a planted mistake: the walk after the second preparation takes the keys for the queries)
+                if crate::tune!("GLYD_ENGINE_GDN_AHEAD").as_deref() == Some("swapped") {
+                    std::mem::swap(&mut kn, &mut qn);
+                }
+            }
+            // (a block for each prompt too: two of them have room on a processor of a Hopper GPU, by either form, so that two prompts are walked side by side)
+            let walked = [nv as u32, 4, ps.count()];
+            match self.scan_ahead.as_ref().filter(|_| forms == Forms::Ahead) {
+                Some(scan) => launch!(*scan, walked, [256, 1, 1], smem GDN_SCAN_AHEAD_SMEM, s; th, tl, m, g, kn, qn, xc, c, core, ps, nk, nv)?,
+                None => launch!(self.scan, walked, [256, 1, 1], smem GDN_SCAN_SMEM, s; th, tl, m, g, kn, qn, xc, c, core, ps, nk, nv)?,
+            }
         }
         Ok(())
     }
@@ -395,5 +480,31 @@ mod tests {
         ] {
             assert!(!of(cc, name), "{name}");
         }
+    }
+
+    /// The second forms run on a whole Hopper GPU alone unless a development build asks for others, and none is given a block it has no room for.
+    #[test]
+    fn the_second_forms_run_where_a_block_has_room() {
+        use super::Forms::{self, Ahead, First, Tri};
+        let code = crate::fold::gpu_code;
+        let (h100, ada) = (code((9, 0), "NVIDIA H100 PCIe"), code((8, 9), "NVIDIA GeForce RTX 4080 SUPER"));
+        for (asked, gpu, sms, room, want) in [
+            (None, h100, 114, true, Ahead),
+            (None, h100, 132, true, Ahead),
+            (None, h100, 60, true, First),
+            (None, ada, 80, false, First),
+            (Some("0"), h100, 132, true, First),
+            (Some("1"), ada, 80, false, Tri),
+            (Some("1"), h100, 60, true, Ahead),
+            // (a planted mistake changes no choice)
+            (Some("swapped"), h100, 132, true, Ahead),
+            (Some("swapped"), ada, 80, false, First),
+        ] {
+            assert_eq!(Forms::of(asked, gpu, sms, room), want, "{asked:?} {gpu} {sms} {room}");
+        }
+        // (two blocks of the walk and three of the preparation are what a Hopper processor has room for: 227 KB of its memory at most are blocks')
+        let blocks = |bytes: u32| (227 << 10) / bytes;
+        assert_eq!([super::GDN_SCAN_SMEM, super::GDN_SCAN_AHEAD_SMEM, super::GDN_PREP_SMEM, super::GDN_PREP_TRI_SMEM].map(blocks), [2, 2, 2, 3]);
+        assert_eq!((super::GDN_PREP_TRI_SMEM, super::GDN_SCAN_AHEAD_SMEM), (68_352, 107_008));
     }
 }

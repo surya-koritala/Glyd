@@ -10,6 +10,8 @@
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{AttnArgs, KernAttn, SPLITS};
 use crate::ffi::{err, Result};
+use crate::kern::prompts::Run;
+use crate::kern::qwen35::Forms;
 use crate::kern::{
     held_word, noted_bytes, scan_noted_bytes, GdnWs, Kern35, KernGlm, KernMamba2, KernShortConv, HELD, MAMBA2_HEAD, MAMBA2_STATE, SHORT_CONV_TAPS,
 };
@@ -247,12 +249,13 @@ struct Delta {
     s0: Vec<f32>,
 }
 
-/// Which of the gated delta rule's kernels run: a token after another, the chunks in one pass, the chunks in two.
+/// Which of the gated delta rule's kernels run: a token after another, the chunks in one pass, the chunks in two, and those two by the kernels of a form.
 #[derive(Clone, Copy)]
 enum By {
     Token,
     OnePass,
     TwoPass,
+    Form(Forms),
 }
 
 impl Delta {
@@ -314,7 +317,7 @@ impl Delta {
     fn gpu_by(&self, k: &Kern35, dev: &Dev, by: By) -> Result<(Vec<f32>, Vec<f32>, f64)> {
         let (xc, ba, al, dt) = (up(&self.xc)?, up(&self.ba)?, up32(&self.a_log)?, up(&self.dt_bias)?);
         let core = Buf::zeroed(self.n * self.nv * 128 * 2)?;
-        let ws = matches!(by, By::TwoPass).then(|| GdnWs::sized(self.nk, self.nv, self.n)).transpose()?;
+        let ws = matches!(by, By::TwoPass | By::Form(_)).then(|| GdnWs::sized(self.nk, self.nv, self.n)).transpose()?;
         let (c, sba, n, nk, nv) = (self.c() as i32, 2 * self.nv as i32, self.n as i32, self.nk as i32, self.nv as i32);
         let (mut least, mut end) = (f64::MAX, None);
         for _ in 0..3 {
@@ -325,6 +328,10 @@ impl Delta {
             unsafe {
                 match by {
                     By::Token => k.delta(dev.stream, false, xc.ptr, c, ba.ptr, sba, al.ptr, dt.ptr, st.ptr, core.ptr, n, nk, nv)?,
+                    By::Form(form) => {
+                        let (ws, whole) = (ws.as_ref().expect("made above"), Run { row: 0, rows: self.n, state: st.ptr });
+                        k.delta_prompts_by(form, dev.stream, ws, (xc.ptr, c), (ba.ptr, sba), (al.ptr, dt.ptr), core.ptr, &[whole], (nk, nv))?
+                    }
                     _ => k.delta_prompt(dev.stream, ws.as_ref(), xc.ptr, c, ba.ptr, sba, al.ptr, dt.ptr, st.ptr, core.ptr, n, nk, nv)?,
                 }
             };
@@ -392,6 +399,23 @@ fn attn_case(t: &mut Tally, k: &KernAttn, lib: &crate::ffi::Lib, dev: &Dev, r: &
     Ok(())
 }
 
+/// The second forms of the two passes' kernels (kernels/delta.cu) against the first ones, bit for bit, and the times of each. GLYD_ENGINE_GDN_AHEAD=swapped plants a mistake, the queries and keys
+/// taken for one another, which every line has to say FAIL of.
+fn forms_case(t: &mut Tally, k: &Kern35, dev: &Dev, d: &Delta, what: &str) -> Result<()> {
+    let (want, want_s, first) = d.gpu_by(k, dev, By::Form(Forms::First))?;
+    for (form, how) in [(Forms::Tri, "the triangular preparation"), (Forms::Ahead, "the triangular preparation and the loads a chunk ahead")] {
+        let said = format!("gated delta rule {what}, {} tokens in two passes with {how}", d.n);
+        if !k.has(form) {
+            println!("not checked: {said} (no such shared memory a block on this GPU)");
+            continue;
+        }
+        let (got, got_s, ms) = d.gpu_by(k, dev, By::Form(form))?;
+        t.exact(&format!("{said} ({ms:.3} ms) against without ({first:.3} ms): outputs"), &got, &want);
+        t.exact(&format!("{said} against without: the state after"), &got_s, &want_s);
+    }
+    Ok(())
+}
+
 /// The gated delta rule of nk key heads and nv value heads: 150 tokens token by token and in chunks of 64 against the CPU, the chunks against token by token, one decode step.
 fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: usize, what: &str) -> Result<()> {
     let d = Delta::new(r, 150, nk, nv);
@@ -415,11 +439,13 @@ fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: 
             let (n, rows, cols) = spots(s, &want_rs, 1e-4);
             println!("     {what}, {how}: {n} values of the state past 1e-4 of the largest, in {rows} rows and {cols} columns of its heads");
         }
+        forms_case(t, k, dev, &d, what)?;
         for n in [65, 256, 1024, 2048] {
             let long = Delta::new(r, n, nk, nv);
             let ((o1, s1, ms1), (o2, s2, ms2)) = (long.gpu_by(k, dev, By::OnePass)?, long.gpu_by(k, dev, By::TwoPass)?);
             t.rel(&format!("gated delta rule {what}, {n} tokens: two passes ({ms2:.3} ms) against one ({ms1:.3} ms), outputs"), &o2, &o1, place(&o1), true);
             t.rel(&format!("gated delta rule {what}, {n} tokens: two passes against one, the state after"), &s2, &s1, 1e-4, false);
+            forms_case(t, k, dev, &long, what)?;
         }
     }
     let one = Delta::new(r, 1, nk, nv);
