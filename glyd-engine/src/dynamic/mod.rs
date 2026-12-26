@@ -2555,6 +2555,8 @@ pub struct Dyn {
     share: f64,
     /// The plan the loader took (`take_plan`): the sequences `serve_rows` holds at most and the bytes of their keys, values and states.
     planned: Option<(usize, u64)>,
+    /// The most sequences a scheduler's step holds here (`rows::HEAD_ROWS`; `seqs_to` for a check of steps that a server fills with guesses).
+    seqs_most: usize,
     /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
     planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
@@ -4240,6 +4242,7 @@ impl Dyn {
             one,
             share: 1.0,
             planned: None,
+            seqs_most: rows::HEAD_ROWS,
             planned_guesses: None,
             ctx,
             split_rows: rows_out,
