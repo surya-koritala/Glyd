@@ -950,11 +950,12 @@ mod tests {
         assert!(late.is_empty(), "a takeover takes too long: {late:?}");
     }
 
-    /// Machines, standbys and links that come and go, in random orders. No number is ever gone on
-    /// at twice; one below the highest only with words given before their machines heard that one,
-    /// and no machine goes back to it; nobody goes on with an older copy than one that a machine
-    /// whose word it has knew of as it gave it. With the links back, the highest alone
-    /// coordinates, and all the machines hear it.
+    /// Machines, standbys and links that come and go, in random orders, and machines whose program
+    /// starts again: one of these knows the number it gave its word to and not to whom, so that two
+    /// standbys may count its word for a while. No number is ever gone on at twice; one below the
+    /// highest only with words given before their machines heard that one, and no machine goes back
+    /// to it; nobody goes on with an older copy than one that a machine whose word it has knew of as
+    /// it gave it. With the links back, the highest alone coordinates, and all the machines hear it.
     #[test]
     fn whatever_the_links_do_one_coordinates_and_no_number_is_used_twice() {
         struct Machine {
@@ -969,6 +970,8 @@ mod tests {
             /// Whether the coordinator did not answer at the last question.
             missed: bool,
             next: u64,
+            /// When its program started.
+            began: u64,
         }
         struct Holder {
             acts: Option<u64>,
@@ -989,7 +992,7 @@ mod tests {
                 (self.acts, self.alone, self.waiting) = (None, None, Some(waiting));
             }
         }
-        let (mut changes, mut returned) = (0, 0);
+        let (mut changes, mut returned, mut restarts, mut twice) = (0, 0, 0, 0);
         for seed in 1..=300u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let (machines, holders) = [(3, 2), (3, 3), (4, 4), (5, 3), (8, 8)][dice.below(5)];
@@ -1005,6 +1008,7 @@ mod tests {
                     route: 0,
                     missed: false,
                     next: k as u64 % 3,
+                    began: 0,
                 })
                 .collect();
             let mut h: Vec<Holder> = (0..holders)
@@ -1031,6 +1035,13 @@ mod tests {
                     }
                 } else if t == 600 {
                     cut = vec![vec![false; holders]; machines];
+                }
+                if t < 600 && dice.below(40) == 0 {
+                    let m = &mut m[dice.below(machines)];
+                    m.choice = Choice::new(dice.below(256) as u8);
+                    (m.silent, m.route, m.missed) = (0, 0, false);
+                    (m.began, m.next) = (t, t + 1);
+                    restarts += 1;
                 }
                 for (r, h) in h.iter_mut().enumerate() {
                     let Some(acts) = h.acts else { continue };
@@ -1135,7 +1146,12 @@ mod tests {
                     };
                     let count = h.iter().filter_map(|h| h.waiting.as_ref());
                     let count = count.filter(|w| counts(w)).count();
-                    assert!(count < 2, "seed {seed}: {count} standbys count its word");
+                    let long = Duration::from_secs(t - m[k].began) > super::counts(holders);
+                    assert!(
+                        count < 2 || !long,
+                        "seed {seed}: {count} standbys count its word"
+                    );
+                    twice += u32::from(count > 1);
                     let waiting = h[r].waiting.as_ref().unwrap();
                     if let Some(number) = goes_on {
                         assert!(used.insert(number), "seed {seed}: {number} twice");
@@ -1162,5 +1178,10 @@ mod tests {
         }
         assert!(changes > 300, "only {changes} took over");
         assert!(returned > 10, "only {returned} stood by again");
+        assert!(restarts > 1000, "only {restarts} programs started again");
+        assert!(
+            twice > 10,
+            "a word was only {twice} times with two standbys"
+        );
     }
 }
