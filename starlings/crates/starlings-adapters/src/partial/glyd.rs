@@ -1630,6 +1630,19 @@ mod tests {
         bytes.extend(body);
         bytes
     }
+    /// The messages in `bytes`, without their payloads. Tests compare what they say, not their
+    /// text: the order of a message's keys goes by the build (another crate of the workspace
+    /// turns on serde_json's `preserve_order`), and no reader depends on it.
+    fn messages(mut bytes: &[u8]) -> Vec<Value> {
+        let mut found = vec![];
+        while !bytes.is_empty() {
+            let size = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let (head, end) = (8 + size(0) as usize, 8 + (size(0) + size(4)) as usize);
+            found.push(serde_json::from_slice(&bytes[8..head]).unwrap());
+            bytes = &bytes[end..];
+        }
+        found
+    }
     fn initial(b: &BoundaryContract) -> Vec<u8> {
         let d = describe(b);
         let frames = [
@@ -2074,10 +2087,13 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
-            let sent = String::from_utf8_lossy(&w.writer);
+            let sent = messages(&w.writer);
             for step in [made, made + 1] {
-                let drawn = format!(r#""seed":7,"step":{step},"temperature":0.5"#);
-                assert!(sent.contains(&drawn), "{sent}");
+                let drawn = |m: &Value| {
+                    let s = &m["sampling"];
+                    s["seed"] == 7 && s["step"] == step && s["temperature"] == 0.5
+                };
+                assert!(sent.iter().any(drawn), "step {step}: {sent:?}");
             }
             let mut excess = call(&whole, 3, 1);
             excess.step.phase = TensorHeaderPhase::Decode;
@@ -2345,15 +2361,17 @@ mod tests {
         assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
         // A one-row chunk cannot be rewound.
         assert_eq!(run(&mut w, step(4, 3, &[8])), Err(Error::Conflict));
-        let sent = String::from_utf8_lossy(&w.writer);
-        for expected in [
-            r#""head_rows":2,"id":"c6""#,
-            r#""id":"c7","keep_previous":1"#,
-            r#""id":"c8","keep_previous":1"#,
+        let sent = messages(&w.writer);
+        for (id, key, expected) in [
+            ("c6", "head_rows", 2),
+            ("c7", "keep_previous", 1),
+            ("c8", "keep_previous", 1),
         ] {
-            assert!(sent.contains(expected), "{expected} in {sent}");
+            let said = sent.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(said[key], expected, "{said}");
         }
-        assert_eq!(sent.matches(r#""verify":true"#).count(), 2, "{sent}");
+        let verified = sent.iter().filter(|m| m["verify"] == true).count();
+        assert_eq!(verified, 2, "{sent:?}");
         // A verify reply must carry one token per row, ending with its own.
         for wrong in [json!([9]), json!([7, 8]), json!([7, 16])] {
             let mut w = script(&[
