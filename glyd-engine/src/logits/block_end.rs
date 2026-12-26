@@ -3,6 +3,7 @@
 //! (`Dyn::block_fits`).
 use super::guesses::replies_of;
 use super::{load_drafting_dyn, DynOpts};
+use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
 use crate::sched::{Reply, Sched};
 use std::path::Path;
@@ -64,6 +65,85 @@ fn shorten(v: &mut serde_json::Value, n: usize) -> usize {
     }
 }
 
+/// The scores a reply's tokens `told` were chosen from, made again as the steps of the engine `e` with no guesses make them: the last row of the prompt's pass, then a row a step.
+fn by_steps(e: &mut Dyn, prompt: &[u32], told: &[u32]) -> Result<Vec<Vec<f32>>> {
+    e.reset()?;
+    e.prefill(prompt)?;
+    let mut rows = vec![e.logits()?];
+    for &t in told.iter().take(told.len().saturating_sub(1)) {
+        e.step(t)?;
+        rows.push(e.logits()?);
+    }
+    Ok(rows)
+}
+
+/// The first `n` tokens of a reply in rounds of guesses of the engine `e` and the scores each was chosen from: the last row of the prompt's pass, then the rows of each round that were kept.
+fn by_rounds(e: &mut Dyn, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+    e.reset()?;
+    let first = e.prefill(prompt)?.token;
+    let (mut told, mut rows) = (vec![first], vec![e.logits()?]);
+    while told.len() < n {
+        let out = e.spec_round(told[told.len() - 1], None)?;
+        let scores = e.head_out(out.len(), true)?.1;
+        rows.extend(scores.chunks(scores.len() / out.len()).map(<[f32]>::to_vec));
+        told.extend(out);
+    }
+    told.truncate(n);
+    rows.truncate(n);
+    Ok((told, rows))
+}
+
+/// The two best tokens of a row and their scores, in words.
+fn two_best(row: &[f32]) -> String {
+    let best = |but: Option<usize>| (0..row.len()).filter(|&i| Some(i) != but).reduce(|a, b| if row[b] > row[a] { b } else { a }).unwrap_or(0);
+    let first = best(None);
+    let next = best(Some(first));
+    format!("{first} at {:.6} and {next} at {:.6}", row[first], row[next])
+}
+
+/// The furthest any score of the row `a` is from the one of `b`.
+fn furthest(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+/// The place where the reply `got` is no longer `want`.
+fn parts_at(want: &[u32], got: &[u32]) -> Option<usize> {
+    (0..want.len().max(got.len())).find(|&i| want.get(i) != got.get(i))
+}
+
+/// Of replies one alone, those with no guesses `want` and those in rounds `got`: how far the scores of the rounds' rows are from the steps' of the engine `plain`, and of each reply that parts, where, by
+/// which scores, and how far they were at every token up to there. A near tie parts two replies by the last bits of a row alone: whether the rows have the same bits is told by those distances, 0 where they do.
+fn rows_apart(case: &str, plain: &mut Dyn, e: &mut Dyn, prompts: &[&[u32]], want: &[Vec<u32>], got: &[Vec<u32>]) -> Result<()> {
+    let (mut rows, mut others, mut most) = (0, 0, 0f32);
+    let mut parted = Vec::new();
+    for (i, ((p, a), b)) in prompts.iter().zip(want).zip(got).enumerate() {
+        let at = parts_at(a, b);
+        // (the rows of the tokens after that one are of other tokens before them)
+        let n = at.map_or(a.len(), |at| at + 1).min(a.len());
+        let steps = by_steps(plain, p, &a[..n])?;
+        let (told, rounds) = by_rounds(e, p, n)?;
+        if told[..] != b[..n] {
+            return err(format!("{case}: reply {i} made again in rounds of its own is another one from token {:?} on", parts_at(&b[..n], &told)));
+        }
+        let far: Vec<f32> = steps.iter().zip(&rounds).map(|(x, y)| furthest(x, y)).collect();
+        rows += far.len();
+        others += far.iter().filter(|&&x| x > 0.0).count();
+        most = far.iter().copied().fold(most, f32::max);
+        if let Some(at) = at {
+            parted.push(format!(
+                "    reply {i} parts at its token {at}, {:?} with no guesses and {:?} with them; the two best there {} with none, {} with them; the furthest score of each token up to there {far:?} apart",
+                a.get(at),
+                b.get(at),
+                two_best(&steps[n - 1]),
+                two_best(&rounds[n - 1])
+            ));
+        }
+    }
+    println!("  {case}: the rows of those rounds against a step's each: {others} of {rows} of another value, the furthest score {most} apart");
+    parted.iter().for_each(|x| println!("{x}"));
+    Ok(())
+}
+
 /// `to_the_last_place` of one engine, or its part in a server's steps alone, with the blocks queued `behind` them.
 fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, usize), exact: [bool; 2], behind: bool) -> Result<usize> {
     use crate::conv::Gen;
@@ -107,26 +187,30 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
     // one sequence alone, in rounds of its own (a model that takes none has a block draft model beside a server's steps alone: `dynamic::takes_rounds`)
     let rounds = !behind && crate::dynamic::takes_rounds(e.desc());
     let alone = asks(if rounds { 3 } else { 0 }, true);
-    let mut same = 0;
-    let plain = match rounds {
-        false => Vec::new(),
-        true => {
-            // (an engine that drafts drafts every reply made so: the model's own come of one without its drafter)
-            let mut p = super::load_dyn(case, dir, o, level)?;
-            alone.iter().map(|(p1, r)| p.reply(p1, r, &mut |_| true).map(|x| x.0)).collect::<Result<Vec<_>>>()?
-        }
-    };
+    // (an engine that drafts drafts every reply made so: the model's own come of one without its drafter. Beside a head that goes on from every row's state a prompt's pass runs all its rows to the end, so
+    // there too: else its last row is made by the kernels of a few rows, whose last bits are others, and at a near tie the first token is another one)
+    let mut own = if rounds { Some(super::load_dyn(case, dir, o, level)?) } else { None };
+    if let Some(p) = own.as_mut().filter(|_| !e.reads_few()) {
+        p.few.way.set(crate::dynamic::read_rows::Way::Whole);
+    }
+    let replies = |e: &mut Dyn, asks: &[(Vec<u32>, Reply)]| asks.iter().map(|(p, r)| e.reply(p, r, &mut |_| true).map(|x| x.0)).collect::<Result<Vec<_>>>();
+    let plain = own.as_mut().map_or(Ok(Vec::new()), |p| replies(p, &alone))?;
     let blocks = e.guesses_by_blocks();
     e.furthest_block(false);
     e.furthest_round();
-    for ((p, r), want) in asks(3, false).iter().zip(&plain) {
-        same += (e.reply(p, r, &mut |_| true)?.0 == *want) as usize;
-    }
+    let drafted = if rounds { replies(&mut e, &asks(3, false))? } else { Vec::new() };
+    let same = drafted.iter().zip(&plain).filter(|(a, b)| a == b).count();
     let ends = [("round's row", e.furthest_round()), ("block", e.furthest_block(blocks && rounds))];
     let mut refused = true;
     let mut past_the_end = Vec::new();
     if rounds {
         said("one alone in rounds of its own,", same, 3, &ends[..1 + blocks as usize], LONGEST, exact[0]);
+        if let Some(mut p) = own.take() {
+            // (the same rounds again, where no block is asked for past the end)
+            e.furthest_block(false);
+            rows_apart(case, &mut p, &mut e, &alone.iter().map(|x| &x.0[..]).collect::<Vec<_>>(), &plain, &drafted)?;
+            e.furthest_block(blocks);
+        }
         // (the other side of the same rule: the sequence that holds the last reply)
         let past = e.verify_rows(&[3, 4], LONGEST - 1, &mut Vec::new(), 1).map_or_else(|e| e.to_string(), |()| "no error".into());
         refused = past.contains("a chunk holds");
@@ -149,7 +233,22 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
     drop(s);
     let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
     let how = format!("{users} at once in a server's steps,{}", if behind { " the blocks queued behind them," } else { "" });
-    said(&how, same, users, &[("block", e.furthest_block(true))], LONGEST - cut, exact[(users > 1) as usize]);
+    let strict = exact[(users > 1) as usize];
+    said(&how, same, users, &[("block", e.furthest_block(true))], LONGEST - cut, strict);
+    if strict && same < users {
+        // (the scores by a row a step of the model alone)
+        let mut p = super::load_dyn(case, dir, o, level)?;
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            let Some(at) = parts_at(a, b).filter(|&at| at < a.len()) else { continue };
+            let row = by_steps(&mut p, &asks(users, true)[i].0, &a[..=at])?.pop().unwrap_or_default();
+            println!(
+                "    reply {i} parts at its token {at}, {} with no guesses and {:?} with them; the two best there {} by a step of its own",
+                a[at],
+                b.get(at),
+                two_best(&row)
+            );
+        }
+    }
     if behind {
         let [queued, _, again, early] = e.behind_counts();
         let ok = queued > 0 && (again, early) == (0, 0);

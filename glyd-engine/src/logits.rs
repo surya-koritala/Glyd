@@ -11753,6 +11753,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     if fails > 0 {
         return err(format!("usercheck {case} --draft {k}: {fails} replies not the model's own"));
     }
+    // (the last line of a whole run, which exits with 0; dense+block has 23 at penguin with 4 users and `--draft 15`, more or fewer with the replies that part)
     println!("PASS usercheck {case} --draft {k}");
     Ok(())
 }

@@ -191,7 +191,7 @@ impl Dyn {
     /// Whether a pass of this engine may end for the rows its head reads alone: nothing reads the others after it. A development build's GLYD_ENGINE_READ_ROWS=0 runs every row to the end, to compare.
     /// (The last stage of a model cut across GPUs, each GPU of a group that shares every layer, and experts in the expert cache, whose calls copy in what their own rows choose, end theirs too, so that
     /// their scores are the bits of one GPU that holds everything.)
-    pub(super) fn reads_few(&self) -> bool {
+    pub(crate) fn reads_few(&self) -> bool {
         let off = self.few.way() == Way::Whole || crate::tune!("GLYD_ENGINE_READ_ROWS").as_deref() == Some("0") || crate::tune!("GLYD_OP_PROBE").is_some();
         // (a draft model that reads the model's keys has the state of each sequence's last row, which the head reads too; every other draft goes on from each row's)
         let drafts = self.draft.as_ref().is_none_or(|dr| self.follows.is_some() && head::reads_rings(&dr.p.d));

@@ -1745,6 +1745,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if who != By::Lookup && rounds == 0 {
         return err(format!("usercheck {case} {flag}: no round was drafted"));
     }
+    // (the last line of a whole run, which exits with 0: a log that ends before it is of a run that stopped on its way, whatever it says above. So many lines have whole runs with `--draft 15`, this one
+    // and each part's among them: dense 341 at linnet with 8 users and 296 at penguin with 4, muse-glimmer 418 at linnet with 8; more where a reply parts, a line each)
     println!("PASS usercheck {case} {flag}");
     Ok(())
 }
