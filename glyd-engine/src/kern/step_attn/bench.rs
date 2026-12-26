@@ -10,7 +10,7 @@
 //! few (`Cut::of`); another is a power of two of 64 at least, left out where a row would have more parts than there are places. Every timing is of outputs that agree: the furthest a query head's values by the tiles lie from the decode attention's is held
 //! to a bound, and a line past it is a FAIL and ends the command with an error.
 
-use super::{Cut, Slots, StepTiles, FEW_PLACES, FEW_ROOM, FEW_WIDTH, FORMS, PLACES};
+use super::{Cut, Slots, StepTiles, FEW_PLACES, FEW_ROOM, FORMS, PLACES};
 use crate::args::Args;
 use crate::dev::{copy_d2d_async, launched_in, Buf, Dev, Timer};
 use crate::device::hold_early;
@@ -273,8 +273,7 @@ fn times(
         }
         Ok(best)
     };
-    let cuts: Vec<(usize, Cut)> =
-        units.iter().filter_map(|&u| cut(window, rows.len, u).map(|c| (u, c))).filter(|(_, c)| c.room <= PLACES || d as i32 <= FEW_WIDTH).collect();
+    let cuts: Vec<(usize, Cut)> = units.iter().filter_map(|&u| cut(window, rows.len, u).map(|c| (u, c))).collect();
     // By turns, twice: the decode attention, then the tiles of each cut, begun early and not.
     let (mut old, mut new) = (Vec::new(), vec![[Vec::new(), Vec::new()]; cuts.len()]);
     for _ in 0..2 {

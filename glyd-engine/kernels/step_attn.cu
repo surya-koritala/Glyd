@@ -99,8 +99,12 @@ template <int MOST> __device__ __forceinline__ void attn_step_merge_t(const Attn
     const float o = l > 0.f ? acc / l : 0.f;
     a.out[(size_t)t * a.os + h * DV + d] = a.gate ? f2b(at_gated(a, b2f(f2b(o)), t, h, d)) : f2b(o);
 }
-// (the most parts of a row: src/kern/step_attn.rs `PLACES`, and `FEW_ROOM` for a step of a few rows)
-#define ATTN_STEP_MERGE(NAME, MOST) \
-    extern "C" __global__ void NAME(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) { waits_first(); attn_step_merge_t<MOST>(a, unit, places, below, others); }
-ATTN_STEP_MERGE(attn_step_merge, 16)
-ATTN_STEP_MERGE(attn_step_merge_few, 33)
+// The most parts of a row: src/kern/step_attn.rs `PLACES`, and `FEW_ROOM` for a step of a few rows, whose bound leaves room for a thread for each value of the widest heads, 512: so many parts would have more registers than such a block has.
+extern "C" __global__ void attn_step_merge(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
+    waits_first();
+    attn_step_merge_t<16>(a, unit, places, below, others);
+}
+extern "C" __global__ void __launch_bounds__(512) attn_step_merge_few(const __grid_constant__ AttnArgs a, int unit, int places, int below, int others) {
+    waits_first();
+    attn_step_merge_t<33>(a, unit, places, below, others);
+}

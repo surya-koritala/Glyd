@@ -25,9 +25,6 @@ const FEW_PLACES: usize = 32;
 const FEW_SHORTEST: usize = 64;
 const FEW_ROOM: usize = FEW_PLACES + 1;
 
-/// The widest heads whose rows' keys are cut so: the kernel that adds so many parts has a thread for each of a head's values, and registers for 448 of them a block.
-const FEW_WIDTH: i32 = 256;
-
 /// Whether steps of a few rows have their keys cut so. GLYD_ENGINE_STEP_PARTS=0 (a development build's): into the parts of a step of many.
 fn few_parts() -> bool {
     crate::tune!("GLYD_ENGINE_STEP_PARTS").as_deref() != Some("0")
@@ -248,14 +245,14 @@ impl StepTiles {
         })
     }
 
-    /// How the keys of a step of `rows` rows over a window of `window` keys are cut, for heads of `d` values.
-    fn cut(&self, window: usize, rows: usize, d: i32) -> Cut {
-        Cut::of(window, rows <= self.few && d <= FEW_WIDTH)
+    /// How the keys of a step of `rows` rows over a window of `window` keys are cut.
+    fn cut(&self, window: usize, rows: usize) -> Cut {
+        Cut::of(window, rows <= self.few)
     }
 
-    /// The places from one query head's parts to the next one's in a step of `rows` rows of heads of `d` values: what another launch that leaves parts for the same merge has to keep to (`Picks::leave`).
-    pub(crate) fn room(&self, rows: usize, d: i32) -> usize {
-        self.cut(0, rows, d).room
+    /// The places from one query head's parts to the next one's in a step of `rows` rows: what another launch that leaves parts for the same merge has to keep to (`Picks::leave`).
+    pub(crate) fn room(&self, rows: usize) -> usize {
+        self.cut(0, rows).room
     }
 
     /// The form of an attention: by its shape alone, but that one of fewer query heads to a key head has one where a line of `AHEAD` names it, `several` rows a sequence or one. None for one whose scores no form
@@ -289,7 +286,7 @@ impl StepTiles {
     /// # Safety
     /// As `KernAttn::decode`, with `places_of` places a query head at `a.part`; the slots' tables hold the places of every key the rows read.
     pub unsafe fn launch(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>) -> Result<bool> {
-        self.launch_cut(s, a, of, others, self.cut(a.window.max(0) as usize, a.n as usize, a.d))
+        self.launch_cut(s, a, of, others, self.cut(a.window.max(0) as usize, a.n as usize))
     }
 
     /// `launch` with the keys cut as `cut` says.
@@ -386,7 +383,7 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
     // (the most rows of a step whose keys are cut as a few rows' are: none, then every step here)
     for ((what, d, nq, nk, window, softcap, sinks, gated, reads), few) in SHAPES.into_iter().flat_map(|x| [(x, 0), (x, usize::MAX)]) {
         tiles.few = few;
-        let what = format!("{what}, the keys in {} parts at most", tiles.cut(window, 1, d as i32).places);
+        let what = format!("{what}, the keys in {} parts at most", tiles.cut(window, 1).places);
         let from = if let Reads::Picks(p) = reads { p } else { 0 };
         let by = match reads {
             Reads::Blocks(_) => Scores::Mask,
@@ -575,7 +572,7 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
             let taken = unsafe {
                 let others = if from > 0 {
-                    picks.leave(dev.stream, &ask, pb.ptr, from + lost as usize, tiles.room(of.len(), d as i32))?.map(|o| Others { from, ..o })
+                    picks.leave(dev.stream, &ask, pb.ptr, from + lost as usize, tiles.room(of.len()))?.map(|o| Others { from, ..o })
                 } else {
                     None
                 };
@@ -667,6 +664,14 @@ mod tests {
         }
         let over = |room: u32| FORMS.iter().filter(|&&(d, warps, groups, keys)| smem(d, warps, groups, keys, false) > room).map(|f| f.0).collect::<Vec<u32>>();
         assert_eq!((over(227 << 10), over(99 << 10)), (vec![], vec![512]));
+    }
+
+    /// The kernel that adds the parts of a few rows' keys is held to the registers of a block with a thread for each value of the widest heads: without a bound it had too many for heads of 512, and the driver refused the launch.
+    #[test]
+    fn the_parts_of_the_widest_heads_have_room_for_their_registers() {
+        let widest = FORMS.iter().map(|f| f.0).max();
+        let bound = crate::kt::BOUNDS.iter().find(|b| b.0 == "attn_step_merge_few").map(|b| b.1.parse().expect("a number"));
+        assert_eq!((widest, bound), (Some(512), Some(512u32)));
     }
 
     /// An attention that the GPU library's decode has a kernel for takes the tiles at the shapes, the rows and the number of rows a sequence that a line names, and at no others.
