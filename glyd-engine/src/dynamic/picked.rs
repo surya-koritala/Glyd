@@ -27,7 +27,7 @@
 //! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
 use super::attn::{under_budget, AttnArgs, AttnOp, PromptSums};
-use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
+use super::{copy_d2d_async, Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
 use crate::kern::picks::{Ask, Index};
@@ -162,6 +162,44 @@ impl PickRun {
     }
 }
 
+/// The picks that the later passes of a draft head read again: those its first pass made for each sequence's last row, one row's list a sequence, in the order of the pass that reads them. A later pass goes on
+/// from that row by the guess after it, and chooses nothing anew: its rows' keys and pools are written as ever (`Op::IdxMean`), for the steps after it, and the choice alone is left out (`Op::IdxPick`). After
+/// vLLM, whose draft heads take over their first pass's picks so where its option index_share_for_mtp_iteration is on (vllm/v1/worker/gpu/spec_decode/mtp/speculator.py). A guess is made of a few tokens fewer
+/// then, those guessed since; every guess is checked by the model, so that no reply changes. A row before the position from which an indexer leaves tokens out reads every token up to its own
+/// (`PickRun::whole`), and no list.
+///
+/// A development build's GLYD_ENGINE_HEAD_PICKS=0: every pass picks for itself.
+pub(super) struct KeptPicks {
+    sel: Buf,
+    cnt: Buf,
+    room: usize,
+    rows: usize,
+    /// Whether the pass that runs now reads them.
+    read: std::cell::Cell<bool>,
+}
+
+impl KeptPicks {
+    /// The pick whose lists the later passes of the head `h` read again: its one indexer's, of pooled keys. None: a head with no such indexer, or with more than one, whose rows' lists share a room; and one
+    /// that leaves the states its next pass goes on from at other rows than it made them at (`head::left`), by which the lists are named.
+    fn of(h: &ModelDesc) -> Option<&IdxPick> {
+        let mut picks = h.layers.iter().flatten().filter_map(|op| if let Op::IdxPick(x) = op { Some(x) } else { None });
+        let x = picks.next().filter(|x| !x.weighted && matches!(x.keys, IdxKeys::Pools(_)))?;
+        let stays = super::head::left(h, 3, &[1], false).1 == [1];
+        (stays && picks.next().is_none() && crate::tune!("GLYD_ENGINE_HEAD_PICKS").as_deref() != Some("0")).then_some(x)
+    }
+
+    /// The bytes a row of a step takes of them, for the draft head `h`.
+    pub(super) fn row_bytes(h: &ModelDesc) -> usize {
+        KeptPicks::of(h).map_or(0, |x| 4 * PickRun::picked(x) + 4)
+    }
+
+    /// Room for the lists of `rows` rows of the head `h`, where its later passes read them.
+    pub(super) fn new(h: &ModelDesc, rows: usize) -> Result<Option<KeptPicks>> {
+        let Some(room) = KeptPicks::of(h).map(PickRun::picked) else { return Ok(None) };
+        Ok(Some(KeptPicks { sel: Buf::zeroed(4 * rows * room)?, cnt: Buf::zeroed(4 * rows)?, room, rows, read: Default::default() }))
+    }
+}
+
 /// The block-max indexers' room for a chunk's rows (`IdxKeys::BlockMax`): each row's masks, a bit a block of positions for each of the pick's index heads (a
 /// key-value head each), which the pick writes and the attention after it reads, and the blocks' scores the pick chooses by. One room for every layer, made for
 /// the largest of them (their heads and blocks may differ by layer): a layer's rows lie in it at the layer's own widths, and `at` refuses by name rows or widths
@@ -263,6 +301,59 @@ impl KeptRun {
 }
 
 impl Dyn {
+    /// The room of the picks that the later passes of the draft head read again, where the pass of `p` is the head's.
+    fn picks_of_head(&self, p: &Part) -> Option<&KeptPicks> {
+        self.follows.as_ref().and_then(|f| f.picks.as_ref()).filter(|_| !std::ptr::eq(p, &self.big))
+    }
+
+    /// Where the lists of the rows of the pass of `p` are, and their counts: those kept, in a pass that reads them, or those it picked.
+    fn picks_at(&self, p: &Part, r: &PickRun) -> (u64, u64) {
+        self.picks_of_head(p).filter(|k| k.read.get()).map_or((r.sel.ptr, r.cnt.ptr), |k| (k.sel.ptr, k.cnt.ptr))
+    }
+
+    /// The room of the kept picks with that of a pass's own, for `n` rows. None: every pass of the head picks for itself.
+    fn picks_to_keep(&self, n: usize) -> Result<Option<(&KeptPicks, &PickRun)>> {
+        let (Some(k), Some(r)) = (self.follows.as_ref().and_then(|f| f.picks.as_ref()), self.picks.as_ref()) else { return Ok(None) };
+        if n > k.rows || k.room != r.sk {
+            return err(format!("{n} rows' picks of {} tokens kept, where the room holds {} of {}", r.sk, k.rows, k.room));
+        }
+        Ok(Some((k, r)))
+    }
+
+    /// The lists of the `n` rows of the head's first pass that `pairs` names on the GPU, each behind its place among the `n`, for the passes after it.
+    ///
+    /// # Safety
+    /// That pass is queued on the engine's stream, and no other that picks since; `pairs` holds n pairs of its rows and places below n.
+    pub(super) unsafe fn keep_picks(&self, n: usize, pairs: u64) -> Result<()> {
+        let Some((k, r)) = self.picks_to_keep(n)? else { return Ok(()) };
+        let x = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        // (a check's planted fault: the lists of the rows behind them)
+        let by = if crate::tune!("GLYD_ENGINE_HEAD_PICKS").as_deref() == Some("beside") { 4 } else { 0 };
+        x.picks.keep(self.dev.stream, (r.sel.ptr + by * r.sk as u64, r.cnt.ptr + by), r.sk, pairs, n, (k.sel.ptr, k.cnt.ptr))
+    }
+
+    /// The same of the pass's `rows`, in rising order, which the host knows: of the head's `first` pass, or of a later one, whose rows have their lists here already.
+    ///
+    /// # Safety
+    /// As `keep_picks`; the rows are the pass's.
+    pub(super) unsafe fn keep_picks_of(&self, rows: &[usize], first: bool) -> Result<()> {
+        let Some((k, r)) = self.picks_to_keep(rows.len())? else { return Ok(()) };
+        let (sel, cnt) = if first { (r.sel.ptr, r.cnt.ptr) } else { (k.sel.ptr, k.cnt.ptr) };
+        for (to, &row) in rows.iter().enumerate().filter(|&(to, &row)| first || to != row) {
+            // (each to a place that no later one is read from)
+            copy_d2d_async(k.sel.ptr + (4 * to * k.room) as u64, sel + (4 * row * k.room) as u64, 4 * k.room, self.dev.stream)?;
+            copy_d2d_async(k.cnt.ptr + 4 * to as u64, cnt + 4 * row as u64, 4, self.dev.stream)?;
+        }
+        Ok(())
+    }
+
+    /// The head's passes from here on read the picks kept for them (`keep_picks`, `keep_picks_of`), or make their own.
+    pub(super) fn reads_kept(&self, on: bool) {
+        if let Some(k) = self.follows.as_ref().and_then(|f| f.picks.as_ref()) {
+            k.read.set(on);
+        }
+    }
+
     /// The keys of the selected sequence's first `n` tokens in ring `ring`, `width` bf16 values each, as the kernels find them: by the sequence's block table where the
     /// ring is paged, else one after another.
     fn keys_read(&self, ring: usize, n: usize, width: usize) -> Result<Vec<u16>> {
@@ -806,6 +897,12 @@ impl Dyn {
         let IdxKeys::Pools(pools) = x.keys else { return err("not an indexer of pooled keys") };
         // (the prompt's rows that read every token need no pick; a check that traces the picks gets each row's all the same)
         let past = if self.row_routes.borrow().is_some() { 0 } else { self.whole_rows(p, n) };
+        let past = match self.picks_of_head(p) {
+            Some(k) if k.read.get() => return Ok(()),
+            // (nor does the head's last row, but the passes that go on from it may stand where tokens are left out: they read this row's pick)
+            Some(_) => past.min(n - 1),
+            None => past,
+        };
         if past == n {
             return Ok(());
         }
@@ -856,6 +953,9 @@ impl Dyn {
     /// of them, each row's pools through its own block table (`rows::RowTabs`), into the picks' room at the rows' places (and each row's pick kept where a check traces
     /// them, `trace_row_picked`).
     pub(super) unsafe fn pick_pools_lead(&self, p: &Part, l: usize, x: &IdxPick, rows: usize, pos: u64) -> Result<()> {
+        if self.picks_of_head(p).is_some_and(|k| k.read.get()) {
+            return Ok(());
+        }
         let r = self.picks.as_ref().ok_or_else(|| Error("an indexer's pick in a model loaded without its room".into()))?;
         let IdxKeys::Pools(pools) = x.keys else { return err("not an indexer of pooled keys") };
         let (keys, tab, ts) = self.lead_ring(pools);
@@ -944,7 +1044,8 @@ impl Dyn {
         let q = x.qo + (past * a.nq * a.d * 2) as u64;
         let src = p.slot(a.src) + self.rows_before(a.stride) + (past * a.stride * 2) as u64;
         let out = p.slot(Slot::Att) + self.rows_before(a.nq * a.d) + (past * a.nq * a.d * 2) as u64;
-        let (sel, cnt) = (r.sel.ptr + (row0 * r.sk * 4) as u64, r.cnt.ptr + (row0 * 4) as u64);
+        let lists = self.picks_at(p, r);
+        let (sel, cnt) = (lists.0 + (row0 * r.sk * 4) as u64, lists.1 + (row0 * 4) as u64);
         // (rows that decode in parts, as a step of several sequences runs them (`attn_picked_lead`); a prompt's rows fill the GPU as they are, each row whole)
         let decode = past == 0 && self.picked_decodes(p, n);
         let part = match &self.vpart {
@@ -980,7 +1081,7 @@ impl Dyn {
             self.ka.prep(s, &x, a.nq + a.nk)?;
         }
         let (out, w, gate) = (p.slot(Slot::Att), a.nq * a.d, p.slot(a.src));
-        let (sel, cnt, part) = (r.sel.ptr, r.cnt.ptr, self.part.ptr);
+        let ((sel, cnt), part) = (self.picks_at(p, r), self.part.ptr);
         let ask = Ask { q: x.qo, qs: w, gate, gs: a.stride, kc, vc, tab, ts, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows };
         let of = self.row_slots(a.ring, rows);
         if of.is_none() || !self.picked_step(a, &AttnArgs { kpos: pos, out, part, ..x }, &ask, of)? {

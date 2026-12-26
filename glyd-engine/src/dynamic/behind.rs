@@ -622,13 +622,20 @@ impl Dyn {
                 Left::First(x) if x != hid => copy_d2d_async(hid, x, n * w, s)?,
                 Left::First(_) => {}
             }
+            match left {
+                Left::Named(_) => self.keep_picks(n, at.pairs)?,
+                Left::First(_) => self.keep_picks_of(&(0..n).collect::<Vec<_>>(), d == 0)?,
+            }
             if let Some(t) = &self.tok {
                 copy_d2d_async(t.ptr, at.guesses_of(d), 4 * n, s)?;
             }
             self.lib.rows(&e, at.ids, n as i64, self.big.slot(Slot::X), s)?;
             // (the guess before stands behind the last token kept; a draft model with no keys of its own is asked again at the last row kept)
             let pos = if one_place { (at.pos_of(!early as usize), at.pos_of(0)) } else { (at.pos_of(d + 1), at.pos_of(d + 1)) };
-            self.queued_pass(dr, at, &seqs[..n], pos)?;
+            self.reads_kept(true);
+            let ran = self.queued_pass(dr, at, &seqs[..n], pos);
+            self.reads_kept(false);
+            ran?;
             left = Left::First(dr.p.slot(head::left(&dr.p.d, n, &(0..n).collect::<Vec<_>>(), false).0));
         }
         Ok(())

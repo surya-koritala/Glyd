@@ -164,6 +164,15 @@ __device__ __forceinline__ void attn_picks_t(const bf16* __restrict__ q, int qs,
 ATTN_PICKS(attn_picks, 2)
 ATTN_PICKS(attn_picks_8, 1)
 
+// The lists of picks that the rows of a pass read which picks none itself (src/dynamic/picked.rs `KeptPicks`): list pairs[i].x of `to` [., room], and its count in `many`, is the list that row pairs[i].y was given
+// (sel [., room], cnt). A block a row.
+extern "C" __global__ void __launch_bounds__(256) keep_picks(const int* __restrict__ sel, const int* __restrict__ cnt, int room, const int2* __restrict__ pairs, int* __restrict__ to, int* __restrict__ many) {
+    const int2 p = pairs[blockIdx.x];
+    const int n = min(cnt[p.y], room);
+    if (threadIdx.x == 0) many[p.x] = n;
+    for (int i = threadIdx.x; i < n; i += 256) to[(size_t)p.x * room + i] = sel[(size_t)p.y * room + i];
+}
+
 // What a step's rows need before that attention, in one launch where there were three: the attention's queries, keys and values (`attn_prep_t`, kernels/attn.cu), the indexer's queries and its token's raw key
 // (`qx_ix_prep`, kernels/qwen4x.cu), and the key of the pool that the token completes (`qx_ix_cmp`), each the same bits. That the three go into one launch, the pool's mean taking the keys of the step's own rows
 // from their product and not from the cache, is after vLLM's _qsa_prepare_kernel (vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py; Apache License 2.0; Copyright contributors to the vLLM project); the blocks,

@@ -24,6 +24,7 @@
 //! place, over the same keys, from the state the pass before left. So a prompt costs it nothing, a row it did not see leaves no hole, and no block has to be there for its guesses.
 use super::behind::Queue;
 use super::drawn::Guess;
+use super::picked::KeptPicks;
 use super::{head, op_rides, pools_ride, rides, rows, Draft, Dyn, LogitRows, ModelDesc, MtpFront, Op, Slot, SLOTS};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Error, Result};
@@ -135,6 +136,8 @@ pub(super) struct Follows {
     saw: std::cell::RefCell<Option<Vec<Vec<u16>>>>,
     /// The slots, then the positions, of the rows a brief pass is asked a guess at; of a block drafter's rows, their last keys' positions too.
     pub(super) asked: Buf,
+    /// The picks of a head's indexer that its later passes read again. None: a head whose passes each pick for themselves, or that picks nothing.
+    pub(super) picks: Option<KeptPicks>,
     /// The GPU's waits for the host around the head's passes, for measures: from a step's samples read to the head's first pass queued, and from its last guesses read to the next step queued. Each
     /// the moment it began, if it runs, then how many there were and their time in ns.
     waits: [std::cell::Cell<(Option<std::time::Instant>, u64, u64)>; 2],
@@ -168,9 +171,9 @@ fn says_chances(h: &ModelDesc) -> bool {
 }
 
 /// The bytes of `Follows` that a row of a step takes beside its states, for a draft head or draft model `h` that makes up to `each` guesses a sequence: the sum its guess's chance is made of, the draw
-/// the step makes itself and the lists the passes are queued with; and of all but a block drafter its place among the rows asked. (A block has its rows' places counted by the pass.)
+/// the step makes itself, the lists the passes are queued with and the picks its later passes read again; and of all but a block drafter its place among the rows asked. (A block has its rows' places counted by the pass.)
 pub(super) fn row_bytes(h: &ModelDesc, each: usize) -> usize {
-    8 + DRAW + if super::block::front(h).is_some() { 0 } else { 8 } + super::behind::row_bytes(each)
+    8 + DRAW + if super::block::front(h).is_some() { 0 } else { 8 } + super::behind::row_bytes(each) + KeptPicks::row_bytes(h)
 }
 
 impl Follows {
@@ -443,6 +446,7 @@ impl Dyn {
             noise: Default::default(),
             saw: Default::default(),
             asked: Buf::zeroed(if blocks { 12 * super::block::pass_rows(&dr.p.d, rows) } else { 8 * rows })?,
+            picks: KeptPicks::new(&dr.p.d, rows)?,
             waits: Default::default(),
         });
         Ok(())
@@ -923,6 +927,8 @@ impl Dyn {
             if more.is_empty() {
                 return Ok(out);
             }
+            // (the head's first pass has made one guess a sequence, and every one after it one more)
+            self.keep_picks_of(&more.iter().map(|&j| at_rows[j]).collect::<Vec<_>>(), out[asked[0]].len() == 1)?;
             for (to, &j) in more.iter().enumerate() {
                 // (of a state left where the next pass reads it, a row stands behind its new place or in it)
                 if (left, to) != (Slot::Hid, at_rows[j]) {
@@ -936,7 +942,10 @@ impl Dyn {
             let runs: Vec<Run> =
                 asked.iter().enumerate().map(|(row, &i)| (seqs[i].slot as usize, row, seqs[i].pos + seqs[i].next.len() + further(i) - 1, 1)).collect();
             let tokens: Vec<u32> = asked.iter().map(|&i| out[i][out[i].len() - 1].0).collect();
-            self.launch_pass(dr, &runs, &tokens, (0..n).collect(), false)?;
+            self.reads_kept(true);
+            let ran = self.launch_pass(dr, &runs, &tokens, (0..n).collect(), false);
+            self.reads_kept(false);
+            ran?;
             let further = |g: Guess, made: usize| Guess { token: g.token + made, nth: Some(made), ..g };
             let guesses: Vec<Guess> = asked.iter().enumerate().map(|(j, &i)| further(first_of(&seqs[i], j), out[i].len())).collect();
             self.draw_guesses(dr, &guesses, 0)?;

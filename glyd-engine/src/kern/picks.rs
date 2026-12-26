@@ -110,6 +110,7 @@ pub(crate) struct Picks {
     prep: Option<crate::kt::attn_picks_prep>,
     #[cfg(feature = "dev")]
     prepared: std::cell::Cell<Prepared>,
+    keep: crate::kt::keep_picks,
     tiles: crate::kt::attn_picks,
     /// (the same sums for no more than `FEW` heads to a key-value head, without the products of heads that are not there: on the GPUs whose steps' rows are read together)
     few: Option<crate::kt::attn_picks_8>,
@@ -127,12 +128,24 @@ impl Picks {
             prep,
             #[cfg(feature = "dev")]
             prepared: Default::default(),
+            keep: dev.typed()?,
             tiles: dev.typed()?,
             few,
             warps: dev.typed()?,
             merge: dev.typed()?,
             cores: !crate::vendor::amd() && dev.cc.0 >= 8,
         })
+    }
+
+    /// The lists of picks of the `n` rows that `pairs` names (each its place in `to`, and its row in `from`), with their counts: `from` and `to` each the lists of `room` tokens and the counts.
+    ///
+    /// # Safety
+    /// `pairs` holds n pairs of rows of `from` and places below n; `to` n lists, none of them one of `from`'s.
+    pub(crate) unsafe fn keep(&self, s: Stream, from: (u64, u64), room: usize, pairs: u64, n: usize, to: (u64, u64)) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.keep, [n as u32, 1, 1], [256, 1, 1], s; from.0, from.1, room as i32, pairs, to.0, to.1)
     }
 
     /// (development) A graph keeps the launches it was captured with.

@@ -1657,6 +1657,15 @@ mod tests {
         super::super::head::shift_rings(&mut h, big.rings.len()).unwrap();
         let rings: Vec<usize> = h.layers[0].iter().flat_map(|op| op.rings()).collect();
         assert_eq!(rings, [7, 8, 8, 6]);
+        // (its later passes read the lists of its first one again: two pools of 4 tokens, the open pool's 3, and their count.)
+        let bytes = super::super::picked::KeptPicks::row_bytes;
+        assert_eq!(bytes(&h), 4 * (2 * 4 + 3) + 4);
+        // (one whose rows would share the room of the lists with another indexer's, or that moves its states, reads none again)
+        let (mut two, mut joined) = (h.clone(), h.clone());
+        two.layers.push(two.layers[0].clone());
+        joined.first =
+            super::super::Op::MtpIn { norm_embed, norm_hidden, front: super::super::MtpFront::Joined { eh: embed, norm: super::super::NormW::Plain } };
+        assert_eq!((bytes(&two), bytes(&joined)), (0, 0));
         // (a model without the MTP layer has no head)
         let mut plain = c.clone();
         plain["text_config"].as_object_mut().unwrap().remove("mtp_num_hidden_layers");
