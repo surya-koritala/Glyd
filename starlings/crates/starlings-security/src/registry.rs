@@ -1497,7 +1497,7 @@ impl RegistryClient {
             release: None,
             silence: Duration::ZERO,
             asked: Instant::now(),
-            choice: Choice::new(lot()),
+            choice: Choice::new(lot(), None),
             stream: None,
             invitation,
             saved,
@@ -1568,7 +1568,8 @@ impl RegistryClient {
         self.routes = routes;
         self.source = source;
         self.next_route = 0;
-        self.choice = Choice::new(lot());
+        let promised = self.saved.promised.map(|p| (p.number, Instant::now()));
+        self.choice = Choice::new(lot(), promised);
         Ok(())
     }
     /// Tells the coordinator with each heartbeat where this machine is for the others.
@@ -1841,6 +1842,17 @@ impl RegistryClient {
     /// The next heartbeat goes to the address at `route`.
     pub(crate) fn test_next(&mut self, route: usize) {
         self.next_route = route;
+    }
+    /// Its program ends and starts again: only what is on disk is left.
+    pub(crate) fn test_again(self, path: &Path) -> Self {
+        let Self {
+            identity,
+            invitation,
+            _lock: lock,
+            ..
+        } = self;
+        drop(lock);
+        Self::open(path, identity, invitation).unwrap()
     }
     pub(crate) fn test_saved(&self) -> (Option<Decimal>, Option<Edition>) {
         (self.saved.promised.map(|p| p.number), self.saved.newest)

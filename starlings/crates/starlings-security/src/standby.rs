@@ -1052,6 +1052,43 @@ mod tests {
         assert!(text.contains(&epoch.number.0.to_string()), "{text}");
     }
 
+    /// Two standbys, and a machine whose program starts again after it gave its word to the first:
+    /// it knows from its disk that the first has it. The other gets none, however often it is asked.
+    #[test]
+    fn a_machine_that_starts_again_gives_its_word_to_no_second_standby() {
+        let mut c = cluster();
+        c.authority
+            .name_standbys(c.nodes[0], &c.nodes[1..])
+            .unwrap();
+        let standbys = [1, 2].map(|k: usize| {
+            c.machines[k].ask_copy(String::new());
+            ask(&mut c.machines[k], &c.authority).unwrap();
+            let copy = Copy::read(&c.machines[k].take_copy().unwrap()).unwrap();
+            let standby = Authority::create_from(&c.root.join(format!("at{k}")), &copy).unwrap();
+            standby.stand_by().unwrap();
+            standby
+        });
+        let sites = [bind(), bind(), bind()];
+        let routes: Vec<_> = sites.iter().map(|s| s.local_addr().unwrap()).collect();
+        let mut machine = c.machines.remove(0);
+        let asks = |machine: &mut RegistryClient, k: usize| {
+            machine.test_silent(SILENT);
+            machine.test_next(k);
+            assert!(ask_at(machine, &sites[k], &standbys[k - 1]).is_err());
+            machine.test_saved().0
+        };
+        machine.configure_routes(routes.clone(), None).unwrap();
+        // (what it offers is learned first, and the word is given with the next question)
+        assert_eq!(asks(&mut machine, 1), None);
+        let first = asks(&mut machine, 1);
+        assert!(first.is_some());
+        let mut machine = machine.test_again(&c.root.join("worker0"));
+        machine.configure_routes(routes, None).unwrap();
+        for _ in 0..3 {
+            assert_eq!(asks(&mut machine, 2), first, "the second has a word too");
+        }
+    }
+
     /// A coordinator that most machines do not ask any more sends the others to its standby, and
     /// answers all of them again once most ask.
     #[test]

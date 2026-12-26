@@ -68,6 +68,10 @@ const RAISES: Duration = PATIENCE;
 const MOST_APART: u8 = 4;
 /// The most machines that hold a copy.
 pub const MOST_HOLDERS: usize = 1 << (TERM - SEAT);
+/// The place of the standby whose number this is.
+fn seat(number: Decimal) -> u64 {
+    (number.0 >> SEAT) % MOST_HOLDERS as u64
+}
 const _: () = assert!((RAISES.as_secs() << (64 - TERM)) / MOST_HOLDERS as u64 > 60 * 365 * 86400);
 
 /// Which copy of the coordinator: a later one is greater, also after it was started again or
@@ -307,7 +311,9 @@ pub(crate) struct Choice {
 }
 #[derive(Clone, Copy, Debug)]
 struct Out {
-    to: usize,
+    /// None: the standby whose place is in the number (`Waiting::seat`), which has not said yet at
+    /// which address it is.
+    to: Option<usize>,
     number: Decimal,
     /// When it was last said, and whether the standby has answered since.
     last: Instant,
@@ -317,10 +323,19 @@ struct Out {
     lost: bool,
 }
 impl Choice {
-    /// `lot`: any number, another one on each machine.
-    pub(crate) fn new(lot: u8) -> Self {
+    /// `lot`: any number, another one on each machine. `promised`: the number that this machine gave
+    /// its word to before its program started, and when that was: the standby it names may count the
+    /// word yet.
+    pub(crate) fn new(lot: u8, promised: Option<(Decimal, Instant)>) -> Self {
         Self {
             longer: PATIENCE / 2 * u32::from(lot) / 255,
+            out: promised.map(|(number, last)| Out {
+                to: None,
+                number,
+                last,
+                answered: false,
+                lost: true,
+            }),
             ..Self::default()
         }
     }
@@ -343,7 +358,13 @@ impl Choice {
     pub(crate) fn offered(&mut self, route: usize, offer: Offer, given: bool) {
         self.offers.insert(route, offer);
         self.said_last = Some(route);
-        if let Some(out) = self.out.as_mut().filter(|out| out.to == route) {
+        if let Some(out) = &mut self.out
+            && out.to.is_none()
+            && seat(out.number) == seat(offer.next.number)
+        {
+            out.to = Some(route);
+        }
+        if let Some(out) = self.out.as_mut().filter(|out| out.to == Some(route)) {
             if given && offer.fit {
                 out.answered = true;
             } else if (given || out.answered) && !out.lost {
@@ -410,7 +431,7 @@ impl Choice {
             self.out = None;
         }
         let to = to.filter(|to| *to == route)?;
-        if self.out.is_some_and(|out| out.to != to) {
+        if self.out.is_some_and(|out| out.to != Some(to)) {
             return None;
         }
         // (one below what it gave its word to is raised by hearing of that: the next is said)
@@ -419,7 +440,7 @@ impl Choice {
             return None;
         }
         self.out = Some(Out {
-            to,
+            to: Some(to),
             number: offered.number,
             last: now,
             answered: false,
@@ -435,7 +456,7 @@ impl Choice {
         let offer = self.offer(to)?;
         match self.out {
             None => Some(to),
-            Some(out) if out.to != to => (out.answered && !out.lost).then_some(out.to),
+            Some(out) if out.to != Some(to) => out.to.filter(|_| out.answered && !out.lost),
             Some(out) => (out.number != offer.next.number).then_some(to),
         }
     }
@@ -676,7 +697,7 @@ mod tests {
         let long = Duration::from_secs(60);
         let over = (counts(3) + EXCHANGE).as_secs();
         let start = || {
-            let mut c = Choice::new(0);
+            let mut c = Choice::new(0, None);
             c.offered(1, offer(11, true, 0), false);
             c.offered(2, offer(12, true, 0), false);
             c
@@ -717,6 +738,36 @@ mod tests {
         assert_eq!(start().word((1, 3), long, Some(Decimal(12)), at(0)), None);
     }
 
+    /// The program of a machine starts again: the number it kept on disk says which standby has its
+    /// word. That one is given it again at once, another only once the word can count no longer.
+    #[test]
+    fn a_program_that_starts_again_knows_who_has_its_word() {
+        let from = Instant::now();
+        let at = |s: u64| from + Duration::from_secs(s);
+        let long = Duration::from_secs(60);
+        let over = (counts(3) + EXCHANGE).as_secs();
+        let number = |seat: u64| 11 | (seat << SEAT);
+        let has = (offered(number(2)).number, at(0));
+        // (the standby at the third address is the one at place 2, that at the second at place 1)
+        for (first, waits) in [(2, false), (1, true)] {
+            let mut c = Choice::new(0, Some(has));
+            c.offered(first, offer(number(first as u64), true, 0), false);
+            let least = Some(Decimal(1));
+            let word = Some(offered(number(first as u64)));
+            assert_eq!(
+                c.word((first, 3), long, least, at(1)),
+                word.filter(|_| !waits)
+            );
+            assert_eq!(c.word((first, 3), long, least, at(over)), word);
+        }
+        // the one that has it says that it counts none: a word may still be on its way to it
+        let mut c = Choice::new(0, Some(has));
+        c.offered(2, offer(number(2), false, 0), false);
+        c.offered(1, offer(number(1), true, 0), false);
+        assert_eq!(c.word((1, 3), long, None, at(over - 1)), None);
+        assert!(c.word((1, 3), long, None, at(over)).is_some());
+    }
+
     /// The coordinator was heard again: whom a machine was for before is no reason to be for it
     /// the next time, and the word that is still out holds back the next as before.
     #[test]
@@ -726,7 +777,7 @@ mod tests {
         let long = Duration::from_secs(60);
         let over = (counts(5) + EXCHANGE).as_secs();
         for answered in [true, false] {
-            let mut c = Choice::new(0);
+            let mut c = Choice::new(0, None);
             // (the only one that is up while the cluster starts)
             c.offered(4, offer(14, true, 0), false);
             assert_eq!(c.word((4, 5), long, None, at(0)), Some(offered(14)));
@@ -758,7 +809,7 @@ mod tests {
             ([0, 1, 3], 3),
             ([0, 0, 0], 1),
         ] {
-            let mut c = Choice::new(0);
+            let mut c = Choice::new(0, None);
             for (route, words) in (1..).zip(words) {
                 c.offered(route, offer(10 + route as u64, true, words), false);
             }
@@ -775,7 +826,7 @@ mod tests {
         let at = |s: u64| from + Duration::from_secs(s);
         let long = Duration::from_secs(60);
         for (says, goes) in [(2, 2), (1, 1)] {
-            let mut c = Choice::new(0);
+            let mut c = Choice::new(0, None);
             c.offered(2, offer(12, true, 0), false);
             assert_eq!(c.word((2, 4), long, None, at(0)), Some(offered(12)));
             c.asks(2);
@@ -800,7 +851,7 @@ mod tests {
         let from = Instant::now();
         let long = Duration::from_secs(60);
         for raised in [false, true] {
-            let mut c = Choice::new(0);
+            let mut c = Choice::new(0, None);
             let (mut asked, mut route) = (Vec::new(), 0);
             for t in 0..400u64 {
                 let now = from + Duration::from_secs(t);
@@ -849,7 +900,7 @@ mod tests {
                 .collect();
             let mut machines: Vec<Machine> = (0..HOLDERS)
                 .map(|_| Machine {
-                    choice: Choice::new(dice.below(256) as u8),
+                    choice: Choice::new(dice.below(256) as u8, None),
                     promised: None,
                     heard_at: 0,
                     route: dice.below(HOLDERS),
@@ -951,11 +1002,13 @@ mod tests {
     }
 
     /// Machines, standbys and links that come and go, in random orders, and machines whose program
-    /// starts again: one of these knows the number it gave its word to and not to whom, so that two
-    /// standbys may count its word for a while. No number is ever gone on at twice; one below the
-    /// highest only with words given before their machines heard that one, and no machine goes back
-    /// to it; nobody goes on with an older copy than one that a machine whose word it has knew of as
-    /// it gave it. With the links back, the highest alone coordinates, and all the machines hear it.
+    /// starts again and that know no more than what they keep on disk. One standby at a time counts a
+    /// machine's word. No number is ever gone on at twice; one below the highest only with words
+    /// given before their machines heard that one, and no machine goes back to it; nobody goes on
+    /// with an older copy than one that a machine whose word it has knew of as it gave it. Once one
+    /// has given out plans, since most machines follow it, none with a lower number does, but for
+    /// the time a coordinator still counts on machines that have just gone. With the links back, the
+    /// highest alone coordinates, and all the machines hear it.
     #[test]
     fn whatever_the_links_do_one_coordinates_and_no_number_is_used_twice() {
         struct Machine {
@@ -970,8 +1023,6 @@ mod tests {
             /// Whether the coordinator did not answer at the last question.
             missed: bool,
             next: u64,
-            /// When its program started.
-            began: u64,
         }
         struct Holder {
             acts: Option<u64>,
@@ -980,6 +1031,8 @@ mod tests {
             epoch: u64,
             edition: Edition,
             asked: BTreeMap<usize, u64>,
+            /// When it last answered each machine at the epoch it acts at.
+            answered: BTreeMap<usize, u64>,
             /// Since when it goes on without most of the machines, and at which epoch it was.
             alone: Option<(u64, u64)>,
             /// The highest number it ever went on at.
@@ -990,16 +1043,17 @@ mod tests {
                 let mut waiting = Waiting::new(seat, holders, key()).unwrap();
                 waiting.number(self.went_on).unwrap();
                 (self.acts, self.alone, self.waiting) = (None, None, Some(waiting));
+                self.answered.clear();
             }
         }
-        let (mut changes, mut returned, mut restarts, mut twice) = (0, 0, 0, 0);
+        let (mut changes, mut returned, mut restarts, mut both) = (0, 0, 0, 0);
         for seed in 1..=300u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let (machines, holders) = [(3, 2), (3, 3), (4, 4), (5, 3), (8, 8)][dice.below(5)];
             let from = Instant::now();
             let mut m: Vec<Machine> = (0..machines)
                 .map(|k| Machine {
-                    choice: Choice::new(dice.below(256) as u8),
+                    choice: Choice::new(dice.below(256) as u8, None),
                     promised: None,
                     heard: 1,
                     newest: Edition::default(),
@@ -1008,7 +1062,6 @@ mod tests {
                     route: 0,
                     missed: false,
                     next: k as u64 % 3,
-                    began: 0,
                 })
                 .collect();
             let mut h: Vec<Holder> = (0..holders)
@@ -1018,12 +1071,15 @@ mod tests {
                     epoch: 1,
                     edition: Edition::default(),
                     asked: BTreeMap::new(),
+                    answered: BTreeMap::new(),
                     alone: None,
                     went_on: 0,
                 })
                 .collect();
             let mut cut = vec![vec![false; holders]; machines];
             let mut used = std::collections::BTreeSet::from([1]);
+            // the highest number that gave out plans, and since when
+            let mut plans = (0, 0);
             for t in 0..900u64 {
                 let now = from + Duration::from_secs(t);
                 if t < 600 && dice.below(12) == 0 {
@@ -1038,15 +1094,16 @@ mod tests {
                 }
                 if t < 600 && dice.below(40) == 0 {
                     let m = &mut m[dice.below(machines)];
-                    m.choice = Choice::new(dice.below(256) as u8);
-                    (m.silent, m.route, m.missed) = (0, 0, false);
-                    (m.began, m.next) = (t, t + 1);
+                    let kept = m.promised.map(|p| (p.number, now));
+                    m.choice = Choice::new(dice.below(256) as u8, kept);
+                    (m.silent, m.route, m.missed, m.next) = (0, 0, false, t + 1);
                     restarts += 1;
                 }
                 for (r, h) in h.iter_mut().enumerate() {
                     let Some(acts) = h.acts else { continue };
-                    let follows = |k: &usize| m[*k].heard == acts && m[*k].silent < 6;
-                    let followed = most((0..machines).filter(follows).count(), machines);
+                    let ttl = crate::registry::REGISTRY_TTL.as_secs();
+                    let follow_it = h.answered.values().filter(|a| t - **a < ttl).count();
+                    let followed = most(follow_it, machines);
                     match h.alone {
                         Some(_) if followed => {
                             h.alone = None;
@@ -1062,6 +1119,22 @@ mod tests {
                         // what the operator does: a change of what a later coordinator must know
                         None if followed && dice.below(20) == 0 => h.edition.change.0 += 1,
                         _ => (),
+                    }
+                    if followed && acts > plans.0 {
+                        plans = (acts, t);
+                    } else if followed && acts < plans.0 {
+                        let (higher, since) = plans;
+                        assert!(
+                            t - since < ttl,
+                            "seed {seed}: {acts} gives out plans {} s after {higher} did",
+                            t - since
+                        );
+                        let takes = m.iter().filter(|m| m.heard <= acts).count();
+                        assert!(
+                            !most(takes, machines),
+                            "seed {seed}: most take plans from {acts}, below {higher}"
+                        );
+                        both += 1;
                     }
                 }
                 for k in 0..machines {
@@ -1103,6 +1176,7 @@ mod tests {
                             continue;
                         }
                         (m[k].heard, m[k].silent, m[k].missed) = (acts, 0, false);
+                        h[r].answered.insert(k, t);
                         m[k].choice.heard();
                         // (the machine of one that coordinated hears that another is above it)
                         let below = |own: u64| own < acts;
@@ -1146,12 +1220,7 @@ mod tests {
                     };
                     let count = h.iter().filter_map(|h| h.waiting.as_ref());
                     let count = count.filter(|w| counts(w)).count();
-                    let long = Duration::from_secs(t - m[k].began) > super::counts(holders);
-                    assert!(
-                        count < 2 || !long,
-                        "seed {seed}: {count} standbys count its word"
-                    );
-                    twice += u32::from(count > 1);
+                    assert!(count < 2, "seed {seed}: {count} standbys count its word");
                     let waiting = h[r].waiting.as_ref().unwrap();
                     if let Some(number) = goes_on {
                         assert!(used.insert(number), "seed {seed}: {number} twice");
@@ -1168,6 +1237,7 @@ mod tests {
                         (h[r].acts, h[r].waiting) = (Some(number), None);
                         (h[r].epoch, h[r].went_on) = (number, number);
                         h[r].asked = (0..machines).map(|k| (k, t)).collect();
+                        h[r].answered.clear();
                     }
                 }
             }
@@ -1179,9 +1249,9 @@ mod tests {
         assert!(changes > 300, "only {changes} took over");
         assert!(returned > 10, "only {returned} stood by again");
         assert!(restarts > 1000, "only {restarts} programs started again");
-        assert!(
-            twice > 10,
-            "a word was only {twice} times with two standbys"
+        eprintln!(
+            "{changes} took over, {returned} stood by again, {restarts} programs started again"
         );
+        eprintln!("a lower one had not noticed yet in {both} seconds");
     }
 }
