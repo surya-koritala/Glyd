@@ -875,7 +875,7 @@ fn the_families_served_most_read_several_whole_prompts_in_a_pass() {
     let cases = [
         ("Qwen4-35B-A3B", recorded_release("Qwen4-35B-A3B").0, None, LOSSY_CHUNK),
         ("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", recorded_release("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16").0, None, LOSSY_CHUNK),
-        ("gemma-4-12B-it", fixture("gemma4_12b_config.json"), Some(assistant_config()), GEMMA_CHUNK),
+        ("gemma-4-12B-it", fixture("gemma4_12b_config.json"), Some(assistant_config()), LOSSY_CHUNK),
         ("Muse-Glimmer-30B", recorded_release("Muse-Glimmer-30B").0, Some(crate::runtime::drafter::assistant_config().to_string()), LOSSY_CHUNK),
     ];
     for (name, text, draft, chunk) in cases {
@@ -909,6 +909,53 @@ fn the_families_served_most_read_several_whole_prompts_in_a_pass() {
             let p = plan(name, &words);
             assert!(PASSES.contains(&p.pass) && p.head.held().is_some() && p.gpu_total() <= p.free, "{name}, {users} users: {p:?}");
         }
+    }
+}
+
+/// Where a pass holds several whole prompts, a prompt's part of it is as long as costs no user anything: the plan counts what a sliding layer then keeps for every user before the context is given out, and takes the
+/// longest part that leaves the users, the guesses and the context as they are. On a GPU with less memory free that is a shorter one, or the family's own; on a GPU of another class the family's own.
+#[test]
+fn a_prompts_part_of_a_pass_is_as_long_as_costs_no_user_anything() {
+    let text = fixture("gemma4_12b_config.json");
+    let dir = model_dir("longer-part", "gemma-4-12B-it", &text);
+    let own = dir.join("draft");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.json"), assistant_config()).unwrap();
+    let m = dir.to_str().unwrap();
+    let plan = |name: &str, cc: (i32, i32), free: u64, users: usize, context: Option<usize>| {
+        let gpu = Target { ordinal: 0, name: name.into(), cc, total: 80 << 30, free: free << 30, host: None, cublas: Some(true), rate: 0.0, own_host: None };
+        let (users, context) = (users.to_string(), context.map(|c| c.to_string()));
+        let mut words = vec!["serve", m, "--users", &users, "--draft", own.to_str().unwrap()];
+        words.extend(context.iter().flat_map(|c| ["--context", c.as_str()]));
+        let level = crate::weights::Layout::Int4;
+        sizing::lossy_plan_inner(&args(&words), m, level, &mc(&text), None, free << 30, name, None, None, std::slice::from_ref(&gpu))
+            .unwrap_or_else(|e| panic!("{}", e.what))
+    };
+    // (the bytes a token has in the model's 40 sliding layers, each of which keeps its window and a part for every user)
+    let token = 40 * 2 * 2048 * 2u64;
+    for (free, users, context, part) in [
+        (80, 32, Some(2048), 2048),
+        (80, 32, Some(8192), 2048),
+        (80, 32, None, 2048),
+        (40, 32, Some(8192), 1024),
+        (32, 32, Some(8192), GEMMA_CHUNK),
+        (24, 16, Some(8192), 1024),
+        (24, 16, None, GEMMA_CHUNK),
+        (20, 16, Some(8192), GEMMA_CHUNK),
+        (16, 4, Some(8192), 2048),
+        (16, 4, None, 2048),
+        (12, 4, Some(8192), GEMMA_CHUNK),
+    ] {
+        let (p, own) = (plan("NVIDIA H100 PCIe", (9, 0), free, users, context), plan("NVIDIA A100 80GB PCIe", (8, 0), free, users, context));
+        let what = format!("{free} GiB, {users} users, context {context:?}: {p:?}");
+        assert_eq!((p.chunk, own.chunk), (part, GEMMA_CHUNK), "{what}");
+        assert!(p.users == users && context.is_none_or(|c| p.context == c) && p.gpu_total() <= p.free, "{what}");
+        // (counted, where the context is the one asked for: the rings of every user are longer by what the part is)
+        if context == Some(8192) {
+            assert_eq!(p.kv - own.kv, users as u64 * (part - GEMMA_CHUNK) as u64 * token, "{what}, {own:?}");
+        }
+        // (and said by `glyd fit` and the server's start)
+        assert!(p.text().contains(&format!("up to {part} tokens of each")), "{what}: {}", p.text());
     }
 }
 

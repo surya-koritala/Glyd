@@ -5859,7 +5859,7 @@ impl<B: ModelStep> Sched<B> {
     /// The prompts' chunks of a pass of at most `budget` prompt tokens, with room for each: of `cands`, the sequences that are on their prompts, the oldest first, each with its tokens
     /// that have run (or are in the step in flight). The oldest first, as many as the pass takes together (`Together`); where the oldest is a long one that shorter ones wait behind,
     /// those have a part of the pass beside it (`beside_long`), unless the operator set how much of a pass a long prompt has (`Knobs::long_prefill`).
-    /// `rows`: the rows that decode beside them, which take their room of the part of the pass that one sequence has.
+    /// `rows`: the rows that decode beside them.
     fn fill(&mut self, cands: &[(u64, usize)], budget: usize, rows: usize) -> Result<Vec<(u64, usize)>> {
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
         let most = self.be.prefill_rows().max(1);
@@ -5884,8 +5884,10 @@ impl<B: ModelStep> Sched<B> {
             }
         }
         let cands = if ordered.is_empty() { cands } else { &ordered[..] };
-        // (one sequence's rows and the step's rows that decode are a chunk at most, whoever else is in the pass: a long prompt alone is cut as it always was)
-        let cap = self.prompt_cap(budget).min(part.saturating_sub(rows).max(1));
+        // (a sequence's part is its own: the rows that decode beside it are other sequences', so they take room of the pass, which `budget` has less of, and none of the part.
+        // GLYD_ENGINE_WHOLE_PIECES=0, a development build's: of the part too, for the times before and after)
+        let less = if crate::tune!("GLYD_ENGINE_WHOLE_PIECES").as_deref() == Some("0") { rows } else { 0 };
+        let cap = self.prompt_cap(budget).min(part.saturating_sub(less).max(1));
         let mut used = 0;
         // (vLLM's bound of the long prompts in a pass: one past it waits, and a shorter one after it goes, so every prompt is looked at)
         let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
@@ -13739,11 +13741,8 @@ pub(crate) mod tests {
                     assert_eq!(collect(rx), (reference(p, 4), Finish::Length), "{lens:?} at {fixed}, one step {one_step}");
                 }
                 let ran: Vec<Vec<usize>> = s.be.chunks.iter().filter(|c| !c.is_empty()).cloned().collect();
-                let mut want: Vec<Vec<usize>> = passes.iter().map(|p| p.to_vec()).collect();
-                if one_step && lens[0] == 5000 {
-                    // (the two short prompts' replies are in the steps of its next parts: a row each less of its part, as where no prompts share a pass)
-                    want = vec![vec![2048, 1000, 1000], vec![2046], vec![906]];
-                }
+                // (the last case in one step: the two short prompts' replies are in the steps of the long one's next parts, which are as long as without them)
+                let want: Vec<Vec<usize>> = passes.iter().map(|p| p.to_vec()).collect();
                 assert_eq!(ran, want, "{lens:?} at {fixed}, one step {one_step}");
                 let wide: Vec<&[usize]> = passes.iter().copied().filter(|p| p.len() > 1).collect();
                 let most = |of: &dyn Fn(&[usize]) -> usize| wide.iter().map(|p| of(p)).max().unwrap_or(0) as u64;

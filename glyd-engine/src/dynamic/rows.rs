@@ -3799,9 +3799,14 @@ const STEP_LEAST: usize = 16;
 /// The GPU memory left free beside the sequences' pools or rings, for the products' workspaces and the driver (`Dyn::page`, `Dyn::serve_rows`).
 const KEEP: usize = 512 << 20;
 
-/// `ModelStep::prompt_budget` of an engine whose passes hold `chunk` rows, `rows` of them rows that decode.
+/// The most prompt tokens a step takes beside rows that decode. Their next tokens come with the whole pass, so a reply waits as long as all of its prompts take: a pass that holds more of them (`plan::PASSES`) is for
+/// prompts alone. Two whole parts of a prompt (`plan::PARTS`), so that two users' prompts still share a pass beside replies.
+const BESIDE_REPLIES: usize = 2 * crate::plan::PARTS[0];
+
+/// `ModelStep::prompt_budget` of an engine whose passes hold `chunk` rows, `rows` of them rows that decode: at most `BESIDE_REPLIES`, or what GLYD_ENGINE_STEP_TOKENS leaves of a step beside those rows.
 pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
-    Dyn::step_tokens().unwrap_or(chunk).saturating_sub(rows).max(STEP_LEAST).min(chunk.saturating_sub(rows))
+    let asked = Dyn::step_tokens().map(|n| n.saturating_sub(rows));
+    asked.unwrap_or(if rows == 0 { chunk } else { BESIDE_REPLIES }).max(STEP_LEAST).min(chunk.saturating_sub(rows))
 }
 
 /// The most rows of a pass whose products give every row the bits of its own pass on every GPU and family (the library's kernels change past it: `glyd-engine roundcheck` measures it on every
