@@ -1940,6 +1940,8 @@ struct Flight {
     kv: u64,
     t: std::time::Instant,
     t0: f64,
+    /// How long its launch took the host (the trace says it).
+    launched: std::time::Duration,
     /// Whether every sequence that samples in it takes the token the step chose (its largest logit, or a draw the step made itself: `ModelStep::draw_rows`; no
     /// log-probabilities): the next step can then read the tokens on the GPU and be launched before this one lands.
     on_device: bool,
@@ -6762,7 +6764,7 @@ impl<B: ModelStep> Sched<B> {
         }
         let l = self.be.launch(&rows, &jobs)?;
         drop((rows, jobs));
-        Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, on_device: ahead_of, drawn, late, how })
+        Ok(Flight { l, rows: plan.rows, picks, used: plan.used, kv, t, t0, launched: t.elapsed(), on_device: ahead_of, drawn, late, how })
     }
 
     /// A launched step's samples (`ModelStep::finish`) taken: each decode row's token chosen and sent, each prompt chunk's tokens counted (a prompt's first token at its last), and the sequences
@@ -6781,7 +6783,7 @@ impl<B: ModelStep> Sched<B> {
         let n_rows = f.rows.len();
         if self.trace {
             eprintln!(
-                "sched {:.4} step from {:.4}: {} rows, {} prompts {:?} of {} tokens, {:.1} ms; {} active, {} waiting",
+                "sched {:.4} step from {:.4}: {} rows, {} prompts {:?} of {} tokens, {:.1} ms; {} active, {} waiting; launched in {:.1} ms",
                 crate::monitor::clock(),
                 f.t0,
                 n_rows,
@@ -6790,7 +6792,8 @@ impl<B: ModelStep> Sched<B> {
                 f.used,
                 took.as_secs_f64() * 1e3,
                 self.active.len(),
-                self.waiting.len()
+                self.waiting.len(),
+                f.launched.as_secs_f64() * 1e3
             );
         }
         let took = took.as_nanos() as u64;

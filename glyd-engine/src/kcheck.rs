@@ -654,7 +654,7 @@ pub fn top_vs_row(cands: &[(u32, f32)], total: Option<(u64, f32)>, row: &[f32]) 
 /// host's order, and its time for a step's 8 rows; and the kernel that sums a row's exponentials (the top-p cut's normalizer) on the finite ones at three temperatures, each against the host's sum in fp64, and its time for a row of
 /// Nemotron 3 Super's vocabulary and of Qwen3.5's. False where any row differs.
 pub fn topk_check(dev: &Dev) -> Result<bool> {
-    let k = Kern::load(dev)?;
+    let (k, blocks) = (Kern::load(dev)?, crate::kern::block_draft::KernBlockDraft::load(dev)?);
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     let mut rnd = move || {
         x ^= x << 13;
@@ -750,6 +750,32 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
                 bad += 1;
                 let at = want.iter().zip(&got).position(|(a, b)| a.0 != b.0 || a.1.to_bits() != b.1.to_bits()).unwrap_or(0);
                 println!("DIFFERENT: {name}, {label}: first at {at}: host {:?}, kernel {:?}", want[at], got[at]);
+            }
+        }
+        // a block drafter's candidates, found in one reading of a row: the first of the same lists, for a choice among 5 and 16, and 17 as where a check leaves the best out
+        for top in [5, 16, 17].into_iter().filter(|&top| crate::kern::block_draft::best_takes(v, top)) {
+            tok.write(0, &vec![-1i32; n * crate::kern::TOPK])?;
+            // SAFETY: as `topk_rows` above, whose places these are.
+            unsafe { blocks.best(dev.stream, logits.ptr, v, n, top, (tok.ptr, val.ptr))? };
+            dev.sync()?;
+            tok.read(0, &mut gt)?;
+            val.read(0, &mut gv)?;
+            for (i, (label, row)) in rows.iter().enumerate() {
+                checked += 1;
+                let at = i * crate::kern::TOPK;
+                let apart = host_top(row)[..top].iter().enumerate().find(|(j, x)| **x != (gt[at + j], gv[at + j])).map(|(j, x)| (j, *x));
+                // (and nothing past them written)
+                let past = gt[at + top..at + crate::kern::TOPK].iter().any(|&t| t != -1);
+                if let Some((j, want)) = apart {
+                    bad += 1;
+                    println!(
+                        "DIFFERENT: {name}, {label}: the {top} largest in one reading, first at {j}: host {want:?}, kernel {:?}",
+                        (gt[at + j], gv[at + j])
+                    );
+                } else if past {
+                    bad += 1;
+                    println!("DIFFERENT: {name}, {label}: the {top} largest in one reading: more places written");
+                }
             }
         }
         // the argmax of each row alone, of three rows and of all of them (a row is shared by as many blocks as the GPU has free), each twice, since the first leaves its room for the second
