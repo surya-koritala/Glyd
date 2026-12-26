@@ -3367,6 +3367,10 @@ impl Dyn {
             self.rows_eager.set(self.rows_eager.get() + 1);
         }
         let rows = graph.unwrap_or(n);
+        #[cfg(feature = "dev")]
+        if decode {
+            crate::stepsizes::step(n, rows);
+        }
         if let Some(k) = graph {
             pos.resize(k, -1);
             ropes.resize(k, (0, -1));
@@ -4297,6 +4301,10 @@ impl Dyn {
         }
         // (a graph's padding rows: position -1, no key read or written, any token)
         let wide = bucket.unwrap_or(n);
+        #[cfg(feature = "dev")]
+        if decode {
+            crate::stepsizes::step(n, wide);
+        }
         pos.resize(wide, -1);
         src.resize(wide, 0);
         ropes.resize(wide, (0, -1));
