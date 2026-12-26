@@ -5173,6 +5173,15 @@ impl ModelStep for Dyn {
     fn head_pass_fixed(&self) -> bool {
         self.head_in_blocks() && !self.head_blocks_cut()
     }
+    fn head_lengths(&self) -> Vec<usize> {
+        self.block_lengths()
+    }
+    fn head_length(&mut self, guesses: usize) {
+        self.set_block_length(guesses)
+    }
+    fn head_ran(&self) -> usize {
+        self.block_ran()
+    }
     /// (a block's guesses are made whether a step checks them or not, sixteen of them: how many of those pay goes by the times on every GPU)
     fn every_guess(&self, rows: usize) -> bool {
         rows >= EVERY_FROM && self.follows.is_some() && !self.head_in_blocks() && self.every_guess_here()

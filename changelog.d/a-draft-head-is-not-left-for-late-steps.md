@@ -1,0 +1,1 @@
+- A draft head or draft model is no longer left because the plain steps it is held to were timed too short: where the first of them were seen to land late, they are timed again until they agree. A draft model that guesses in blocks is not left before each length of block had its try, and one that was left finds its way back while a full server's requests come one by one.
