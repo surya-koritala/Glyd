@@ -108,6 +108,12 @@ const FED_SHARED: [[u32; 4]; 4] =
     [[44_288, 68_864, 98_048, 101_632], [48_384, 72_960, 103_168, 105_728], [52_480, 77_056, 108_288, 109_824], [44_288, 68_864, 98_048, 101_632]];
 const FED_OUTPUTS: usize = 128;
 
+/// Those of them that an LM head's rows have as well, their sums left as they are (`Leaves::Sums`), and whether they were read to be the faster ones for a head of four, five and six bits (`SHARED`'s layouts). Of three heads of six
+/// bits, 131,072 to 248,320 outputs over 2,560 to 6,656 columns (H100 PCIe, 2026-12-26), each was the faster by them at 17, 32, 48 and 64 rows than by the tile that all processors share; at 65 to 128 rows neither they nor the
+/// product of many rows was throughout. No head of four or five bits was timed.
+pub const FED_HEADS: [usize; 2] = [32, 64];
+const FED_HEADS_FASTER: [bool; 3] = [false, false, true];
+
 /// The matrices whose products are those tiles': of so many weights at least and at most. Of 19 matrices of four families, 8 to 266 million weights, at 65, 80, 96, 97, 112 and 128 rows (H100 PCIe, 2026-12-26), all but one
 /// product were the faster ones by these tiles than by the product of many rows or the library's, and that one was as fast. The smallest and the largest of the 19 are the borders: nothing past them was timed, and no LM head
 /// is among them.
@@ -261,6 +267,18 @@ impl StepTiles {
     }
 }
 
+/// What a fed tile leaves of a product (kernels/fed_hopper.cu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaves {
+    /// The product in bf16.
+    Product,
+    /// An LM head's: its sums as they are, a float each, begun anew as often as a head's other products begin theirs (`HEAD_RUN`).
+    Sums,
+    /// What `Sums` round to, for a check.
+    #[cfg(feature = "dev")]
+    SumsRounded,
+}
+
 /// The products of 17 rows and more by the matrices that `fed_take` names (kernels/fed_hopper.cu). A row has the same bits in every tile whose sums are begun anew after as many inputs (`run_of`) and beside any number of rows
 /// there, as by `StepTiles`; they are not the bits it has there.
 struct FedTiles {
@@ -276,6 +294,10 @@ struct FedTiles {
     runs: [[i32; FED_TILES.len()]; 4],
     /// A fault put in by hand, which a check of a row's bits must see (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's): every other tile, from the smallest on, begins its sums anew half as often as the one after it.
     uneven: bool,
+    /// For four, five and six bits those of an LM head's rows, by `FED_HEADS`: the sums as they are.
+    heads: [[ByArgs<ArgsOf<crate::kt::fedhead64l6>>; FED_HEADS.len()]; 3],
+    /// Whether the rows that only make guesses have them (`fed_head_takes`), as they do. GLYD_ENGINE_HEAD_FED=0 (a development build's) leaves them to the tile that all processors share.
+    guesses: bool,
 }
 
 impl FedTiles {
@@ -297,8 +319,13 @@ impl FedTiles {
             kernels!(dev, fedtile32l6, fedtile64l6, fedtile96l6, fedtile128l6),
             kernels!(dev, fedtile32l4h, fedtile64l4h, fedtile96l4h, fedtile128l4h),
         ];
+        let heads = [kernels!(dev, fedhead32l4, fedhead64l4), kernels!(dev, fedhead32l5, fedhead64l5), kernels!(dev, fedhead32l6, fedhead64l6)];
         for (l, kernels) in kernels.iter().enumerate() {
             for (t, k) in kernels.iter().enumerate() {
+                k.allow_smem(FedTiles::shared(l, t))?;
+            }
+            // (a head's tiles are the first of those, and their blocks have the same memory)
+            for (t, k) in heads.get(l).into_iter().flatten().enumerate() {
                 k.allow_smem(FedTiles::shared(l, t))?;
             }
         }
@@ -310,6 +337,8 @@ impl FedTiles {
             early,
             runs,
             uneven: is("fed-uneven"),
+            heads,
+            guesses: crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref() != Some("0"),
         }))
     }
 
@@ -344,7 +373,7 @@ impl FedTiles {
     /// # Safety
     /// As there.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, grid: u32, ws: &Buf, done: &Buf) -> Result<()> {
+    unsafe fn run(&self, s: Stream, w: &Pack, x: u64, (y, leaves): (u64, Leaves), m: usize, grid: u32, ws: &Buf, done: &Buf) -> Result<()> {
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         let (Words::Tiered { blocks, .. }, Some((l, base)), Some(t)) = (&w.words, layout(w), FED_TILES.iter().position(|&rows| m <= rows)) else {
             return err("a product of a step's rows by a tile that a thread feeds: a layout it does not read, or too many rows");
@@ -358,7 +387,22 @@ impl FedTiles {
         let run = self.runs[l][t] * if self.uneven && t % 2 == 0 { 2 } else { 1 };
         // (early as `run_step`'s: two of its blocks fit a processor and no third)
         let _early = self.early.then(crate::device::early_in_any_pass);
-        launch!(self.kernels[l][t], [grid, 1, 1], [256, 1, 1], smem FedTiles::shared(l, t), early true, s; map, w.data, *blocks, base, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run)
+        let (grid, shared, n, c, m) = ([grid, 1, 1], FedTiles::shared(l, t), rows as i32, cols as i32, m as i32);
+        match leaves {
+            Leaves::Product => {
+                launch!(self.kernels[l][t], grid, [256, 1, 1], smem shared, early true, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run)
+            }
+            #[cfg(feature = "dev")]
+            Leaves::SumsRounded => {
+                launch!(self.kernels[l][t], grid, [256, 1, 1], smem shared, early true, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, HEAD_RUN)
+            }
+            Leaves::Sums => {
+                let Some(k) = self.heads.get(l).and_then(|h| h.get(t)) else {
+                    return err("a head's rows by a tile that a thread feeds: a layout or a number of rows without one");
+                };
+                launch!(k, grid, [256, 1, 1], smem shared, early true, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, HEAD_RUN)
+            }
+        }
     }
 
     /// The most rows of a product by `w` that is by these and has the bits a row has beside `m` of them.
@@ -511,6 +555,11 @@ pub(crate) fn fed_take(rows: usize, cols: usize, m: usize, all: bool) -> bool {
     let least = if m <= STEP_ROWS { FED_LEAST_FEW } else { FED_LEAST };
     let measured = (least..=FED_MOST).contains(&(rows * cols));
     (FED_FROM..=FED_TILES[FED_TILES.len() - 1]).contains(&m) && rows >= FED_OUTPUTS && cols >= 512 && rows.div_ceil(FED_OUTPUTS) <= COUNTS && (all || measured)
+}
+
+/// Whether a head of `rows` outputs over `cols` columns can have its launches of `m` rows by them (`Leaves::Sums`). Of every size: a head is mostly larger than the matrices that `fed_take` names.
+pub(crate) fn fed_head_takes(rows: usize, cols: usize, m: usize) -> bool {
+    (FED_FROM..=FED_HEADS[FED_HEADS.len() - 1]).contains(&m) && rows >= FED_OUTPUTS && cols >= 512 && rows.div_ceil(FED_OUTPUTS) <= COUNTS
 }
 
 /// Whether a step's rows are by those tiles on a GPU, where `steps` are to be so.
@@ -798,6 +847,28 @@ impl DenseHopper {
         self.steps.is_some() && (17..=STEP_ROWS).contains(&m) && fits && step_shape(w.rows as usize, w.cols as usize)
     }
 
+    /// Whether a head's launch of `m` rows by `w` is `run_head`; `guess`: its rows only make guesses.
+    pub fn takes_head_fed(&self, w: &Pack, m: usize, guess: bool) -> bool {
+        guess && self.fed.as_ref().is_some_and(|t| t.guesses) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
+    }
+
+    /// Whether `run_head` can make a head's `m` rows by `w`, whatever they are for.
+    pub(crate) fn runs_head(&self, w: &Pack, m: usize) -> bool {
+        let read = layout(w).is_some_and(|(l, _)| self.fed.as_ref().is_some_and(|t| l < t.heads.len()));
+        read && DenseHopper::fits(w) && fed_head_takes(w.rows as usize, w.cols as usize, m)
+    }
+
+    /// `run_step` of a head's rows, which `runs_head` said yes to: y [m, w.rows] of floats, the sums as they are (`Leaves::SumsRounded`, a check's: in bf16). A row's bits are its own beside any number of rows here; they are not those
+    /// of the tile that all processors share. Its blocks wait for one another, as `run_step`'s do.
+    ///
+    /// # Safety
+    /// As `run`; `y` holds floats.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_head(&self, s: Stream, w: &Pack, x: u64, y: (u64, Leaves), m: usize, ws: &Buf, done: &Buf) -> Result<()> {
+        let Some(fed) = self.fed.as_ref().filter(|_| self.runs_head(w, m)) else { return err("a head's rows that no tile takes") };
+        fed.run(s, w, x, y, m, fed_blocks(self.sms, w.rows as usize, w.cols as usize), ws, done)
+    }
+
     /// `run` for a step's rows, which `takes_step` said yes to. A row's bits are its own at any number of them: the blocks' shares are a matter of the matrix and the GPU's processors.
     ///
     /// The blocks that share a tile wait for one another to add it up: there is one a processor, so all of them run at once, and no launch that waits in the same way may run beside it on another stream.
@@ -807,7 +878,7 @@ impl DenseHopper {
     pub unsafe fn run_step(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         if let Some(fed) = self.fed.as_ref().filter(|t| t.take(rows, cols, m)) {
-            return fed.run(s, w, x, y, m, fed_blocks(self.sms, rows, cols), ws, done);
+            return fed.run(s, w, x, (y, Leaves::Product), m, fed_blocks(self.sms, rows, cols), ws, done);
         }
         let grid = step_blocks(self.sms, rows, cols);
         if let Some(tiles) = &self.tiles {
@@ -1268,6 +1339,13 @@ mod tests {
         // (as it comes: every 1,024 inputs at up to 64 rows, but for the exact layout, and every 2,048 past them; asked for: the same everywhere)
         assert_eq!(FedTiles::runs(None), Some([[16, 16, 32, 32], [16, 16, 32, 32], [16, 16, 32, 32], [32; 4]]));
         assert_eq!((FedTiles::runs(Some("512")), FedTiles::runs(Some("768"))), (Some([[8; 4]; 4]), None));
+        // A head's rows by them: 17 to 64, of heads of every size; past those the product of many rows was as fast on heads of three sizes. They are the first of the tiles.
+        for (rows, cols) in [(202_048, 6_656), (248_320, 2_560), (262_144, 3_840), (131_072, 2_688)] {
+            assert_eq!([16, 17, 64, 65, 128].map(|m| fed_head_takes(rows, cols, m)), [false, true, true, false, false], "{rows} x {cols}");
+            // (the kernel reckons a head's shares, its stages by the blocks, in 32 bits)
+            assert!(rows.div_ceil(FED_OUTPUTS) * (cols / 64) * fed_blocks(132, rows, cols) as usize <= u32::MAX as usize);
+        }
+        assert_eq!(FED_HEADS[..], FED_TILES[..FED_HEADS.len()]);
         for (rows, cols) in [(64usize, 64usize), (512, 1024), (3840, 4096), (30720, 3840), (3840, 15360), (248_320, 2560)] {
             for sms in [114, 132] {
                 let (stages, n) = (rows.div_ceil(FED_OUTPUTS) * (cols / 64), fed_blocks(sms, rows, cols) as usize);
