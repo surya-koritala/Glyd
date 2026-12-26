@@ -218,7 +218,7 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
             if key { "YOUR_GLYD_API_KEY" } else { "none" }
         ),
         "opencode" => {
-            let given = crate::code::Given { name: model, base: &base, window: f.window.unwrap_or(32_768), images: false, key: key.then_some("GLYD_API_KEY") };
+            let given = crate::code::Given { name: model, base: &base, window: f.window.unwrap_or(32_768), images: false, thinks: None, key: key.then_some("GLYD_API_KEY") };
             let text = serde_json::to_string_pretty(&crate::code::settings(&given)).unwrap_or_default();
             format!(
                 "{trust}# OpenCode (https://opencode.ai): glyd code opens it on this model with nothing to set up. To have the model in every session of yours, put this in\n# ~/.config/opencode/opencode.json. \"context\" is the server's window{}\n{text}\n",
