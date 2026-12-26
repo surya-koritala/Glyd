@@ -823,6 +823,14 @@ impl Dyn {
         self.draft.as_ref().is_some_and(|dr| super::head::by_blocks(&dr.p.d))
     }
 
+    /// The rows of a whole block of a block draft model and those of one of which `k` guesses are asked in a pass that follows a step (`BlockRun::rows_for`); None for a head of another form.
+    #[cfg(feature = "dev")]
+    pub(crate) fn block_rows(&self, k: usize) -> Option<(usize, usize)> {
+        let dr = self.draft.as_ref()?;
+        let (whole, _, first, _) = front(&dr.p.d)?;
+        Some((whole, self.kblock.as_ref().map_or(whole, |b| b.rows_for(&dr.p.d, k.min(whole - first)))))
+    }
+
     /// The blocks of `each` rows in a pass of the drafter that follows several sequences: as many as its rows' slots and positions have room for, and their tables.
     fn blocks_of_pass(&self, each: usize) -> usize {
         let tables = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);

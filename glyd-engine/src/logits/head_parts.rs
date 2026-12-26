@@ -85,14 +85,15 @@ fn read_later(case: &str, e: &mut Dyn, prompt: &[u32], k: usize) -> Result<usize
 
 /// Two sequences whose prompts say one line three times over, at once, with the draft head and with what a lookup in their own texts finds, whichever is worth more: some of both have to ride, and the
 /// replies are the model's own (`exact`; else they are counted). The first is offered its own reply as if its text held it, one token in five another (`Sched::offering`), for a random model's text need
-/// not offer a thing: of these some have to be kept and some not. The most rows of such a step are sixteen, which have the bits they have alone. How many failed.
+/// not offer a thing: of these some have to be kept and some not. The most rows of such a step are sixteen, which have the bits they have alone. A row beside which a prompt is
+/// read has other ones, and others again where guesses ride there too: so one pass reads both prompts, and a run that read one beside a row says nothing and fails. How many failed.
 fn own_text(case: &str, e: &mut Dyn, exact: bool) -> Result<usize> {
     let vocab = e.desc().vocab as u32;
     let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
     let like = Reply { params, max_new: 160, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
-    let line = |u: u32| (0..12 + 5 * u).map(move |i| 3 + (i * 7919 + u * 104_729) % (vocab - 3));
+    let line = |u: u32| (0..8 + 3 * u).map(move |i| 3 + (i * 7919 + u * 104_729) % (vocab - 3));
     let asks: Vec<(Vec<u32>, Reply)> = (0..2).map(|u| ((0..3).flat_map(|_| line(u)).collect(), like.clone())).collect();
-    let mut run = |copies: bool, offered: Vec<Vec<u32>>| -> Result<(Vec<Vec<u32>>, [u64; 3], [u64; 3], u64)> {
+    let mut run = |copies: bool, offered: Vec<Vec<u32>>| -> Result<(Vec<Vec<u32>>, crate::sched::Stats)> {
         let mut s = sched(e, 2)?;
         s.offering(offered);
         // (none: neither the head's nor the text's)
@@ -101,23 +102,25 @@ fn own_text(case: &str, e: &mut Dyn, exact: bool) -> Result<usize> {
         s.heads_by_place();
         s.heads_cost_nothing();
         let got = replies_of(&mut s, &asks, 0, 0)?;
-        Ok((got, s.stats.drafts, s.stats.copies, s.stats.follow_lost))
+        Ok((got, s.stats))
     };
-    let (want, none, ..) = run(false, Vec::new())?;
-    let (got, all, own, lost) = run(true, vec![[&asks[0].0[..], &want[0]].concat()])?;
+    let (want, none) = run(false, Vec::new())?;
+    let (got, stats) = run(true, vec![[&asks[0].0[..], &want[0]].concat()])?;
+    let (all, own, beside) = (stats.drafts, stats.copies, none.both + stats.both);
     let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
     let on = crate::tune!("GLYD_ENGINE_HEAD_COPIES").as_deref() != Some("0");
     let rode = if on { own[2] > 0 && own[1] > own[2] } else { own[1] == 0 };
-    let good = (same == want.len() || !exact) && none[1] == 0 && lost == 0 && all[0] > own[0] && rode;
+    let good = (same == want.len() || !exact) && none.drafts[1] == 0 && stats.follow_lost == 0 && all[0] > own[0] && rode && beside == 0;
     println!(
-        "{} {case}: two sequences at once with a draft head's guesses and what is looked up in their own texts: {same} of {} replies the model's own{}; of the head's {} guesses {} kept, of the texts' {} {} kept",
+        "{} {case}: two sequences at once with a draft head's guesses and what is looked up in their own texts: {same} of {} replies the model's own{}; of the head's {} guesses {} kept, of the texts' {} {} kept{}",
         if good { "PASS" } else { "FAIL" },
         want.len(),
         if exact { "" } else { " (counted)" },
         all[1] - own[1],
         all[2] - own[2],
         own[1],
-        own[2]
+        own[2],
+        if beside == 0 { String::new() } else { format!("; nothing is said by it: {beside} steps read a prompt beside a row") }
     );
     Ok(!good as usize)
 }
