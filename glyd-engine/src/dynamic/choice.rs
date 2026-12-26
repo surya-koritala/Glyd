@@ -407,7 +407,9 @@ mod tests {
                         Experts::Two | Experts::Four => Experts::Steps,
                         other => other,
                     };
-                    found.extend(borders(kind).iter().map(|b| format!("{}: the experts of {l:?}: {b:?}", gpu.2)));
+                    // (one border there is: experts without a gate have the launch of a round's rows from 2 rows on, on a whole Hopper GPU, where a row alone would wait for it. Every step of more has one set of bits)
+                    let alone = |b: &(usize, Experts)| !gated && gpu == H100 && *b == (2, Experts::Tile);
+                    found.extend(borders(kind).iter().filter(|b| !alone(b)).map(|b| format!("{}: the experts of {l:?}: {b:?}", gpu.2)));
                 }
             }
             // (the attention: Qwen's, Gemma's sliding and global layers, Granite's, Dory's and Cosmos's; a sequence's own token alone, or with guesses beside it)
@@ -484,6 +486,30 @@ mod tests {
         }
     }
 
+    /// Where a step's experts change from the step products to the one launch of a round's rows, by a layer's shape and layout: with a gate at five and six bits past the first 16 rows, at four bits past the 64 that another launch with the
+    /// step products' bits has, and without a gate at two. A row alone always has the step products' bits, and no other GPU has the launch.
+    #[test]
+    fn a_steps_experts_change_products_by_their_shape() {
+        use Experts::*;
+        const T: [usize; 9] = [1, 2, 8, 16, 17, 32, 48, 64, 128];
+        let gated = |layout| Layer { tile: experts_tile::Layer { layout, experts: 256, hidden: 2048, inter: 512, gated: true, second: true }, k: 8 };
+        let plain = |layout, second| Layer { tile: experts_tile::Layer { layout, experts: 128, hidden: 2688, inter: 1856, gated: false, second }, k: 6 };
+        let row = |gpu, l| T.map(|t| experts(gpu, l, t, true, false));
+        for l in [gated(1), gated(2)] {
+            assert_eq!(row(H100, l), [Steps, Steps, Steps, Steps, Tile, Tile, Tile, Tile, Tile], "{l:?}");
+        }
+        assert_eq!(row(H100, gated(0)), [Two, Two, Two, Two, Four, Four, Four, Four, Tile]);
+        for l in [plain(0, false), plain(0, true), plain(1, false), plain(1, true)] {
+            assert_eq!(row(H100, l), [Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Tile], "{l:?}");
+        }
+        assert_eq!(row(H100, plain(2, false)), [Steps, Steps, Steps, Steps, Steps, Steps, Tile, Tile, Tile]);
+        for gpu in OTHERS.into_iter().chain([SLICE]) {
+            for l in [gated(0), gated(1), gated(2), plain(0, false), plain(0, true), plain(2, false)] {
+                assert!(row(gpu, l).iter().all(|e| *e != Tile), "{gpu:?}, {l:?}");
+            }
+        }
+    }
+
     /// The experts of any number of rows on a whole Hopper GPU; where replies are exact the step products it had, and in an embedding's pass only launches with their bits; and none of Hopper's on another GPU.
     #[test]
     fn the_experts_of_any_number_of_rows_have_their_products() {
@@ -498,7 +524,7 @@ mod tests {
         // (few experts: from 12 pairs an expert the older launch of many rows)
         assert_eq!(row(few, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Many, Hopper, Hopper, Hopper]);
         assert_eq!(row(six, true, false), [Steps, Steps, Steps, Steps, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
-        assert_eq!(row(plain, true, false), [Steps, Steps, Steps, Steps, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        assert_eq!(row(plain, true, false), [Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
         for l in [gated, few, six, plain] {
             for (may, exact) in [(true, true), (false, false), (false, true)] {
                 assert!((1..=8192).all(|t| !matches!(experts(H100, l, t, may, exact), Hopper | Tile)), "{l:?}");
