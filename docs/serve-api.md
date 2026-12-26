@@ -1146,6 +1146,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `build.version` | 1 |
 | `capabilities` | 2 |
 | `chat_template.bos_token` | 2 |
+| `chat_template.enable_thinking` | after 21 |
 | `chat_template.eos_token` | 2 |
 | `chat_template.source` | 2 |
 | `chat_template.system_role` | 2 |
@@ -1318,7 +1319,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 - `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
   `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it), `builtin` (Glyd's, for a
   release whose files give none) or `operator` (the file given at the start with `--chat-template`); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
-  message (a conversation that begins with one renders, and its text is in the prompt). Null where the model has no template: a chat is then lines of `role: text`.
+  message (a conversation that begins with one renders, and its text is in the prompt). `enable_thinking` is what the template does where a request's
+  `chat_template_kwargs` do not give it: `on`, `off`, or `model` (it writes neither, and the model decides); null where giving it changes nothing. The server's own
+  default is `defaults.thinking`. `chat_template` is null where the model has no template: a chat is then lines of `role: text`.
 - `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images), `audio` (it reads clips of audio) and `insert` (it has fill-in-the-middle tokens) where so. The list is
   `/api/show`'s. A model with no tools or no thinking has no such entry, and `chat_template.tools` or `.thinking` is false
   (`a_model_with_no_tools_or_no_thinking_says_so`).

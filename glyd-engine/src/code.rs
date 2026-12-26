@@ -44,14 +44,46 @@ const INSTALL: &str = if cfg!(windows) { "npm install -g @opencode/cli" } else {
 
 // ---- the settings OpenCode is given ------------------------------------------------------------------------------------------------------------------------
 
-/// What OpenCode is told of a server: the model's name, the server's address, the context window, whether the model reads images, and the environment variable
-/// that has the server's key, where it has one.
+/// What OpenCode is told of a server: the model's name, the server's address, the context window, whether the model reads images, how it thinks (None: not
+/// known, and OpenCode then offers what it offers of any model), and the environment variable that has the server's key, where it has one.
 pub struct Given<'a> {
     pub name: &'a str,
     pub base: &'a str,
     pub window: usize,
     pub images: bool,
+    pub thinks: Option<Thinks>,
     pub key: Option<&'a str>,
+}
+
+/// What a person can choose of a model's thinking, by its chat template and its server's settings (`thinks_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thinks {
+    /// Nothing: it does not think, or always does.
+    Fixed,
+    /// How much, by OpenCode's own three words; `off`: and not at all.
+    Effort { off: bool },
+    /// Whether it does.
+    Switch,
+}
+
+/// OpenCode's names for a model that does not think and for one that does. It has its short jobs (a conversation's title) done by the first.
+const NO_THINKING: &str = "none";
+const THINKING: &str = "thinking";
+
+impl Thinks {
+    /// The choices as OpenCode lists them (`/variants`), each with what it adds to a request.
+    fn choices(self) -> Value {
+        let switch = |id: &str, on: bool| json!({"id": id, "body": {"chat_template_kwargs": {"enable_thinking": on}}});
+        match self {
+            Thinks::Fixed => json!([]),
+            Thinks::Effort { off } => {
+                let mut all = if off { vec![switch(NO_THINKING, false)] } else { Vec::new() };
+                all.extend(["low", "medium", "high"].map(|e| json!({"id": e, "settings": {"reasoningEffort": e}})));
+                json!(all)
+            }
+            Thinks::Switch => json!([switch(NO_THINKING, false), switch(THINKING, true)]),
+        }
+    }
 }
 
 /// The most tokens of one reply OpenCode plans for. It keeps this much of the window free, and shortens its history where a request would reach it.
@@ -72,11 +104,14 @@ pub fn settings(g: &Given) -> Value {
         to["apiKey"] = json!(format!("{{env:{var}}}"));
     }
     let input = if g.images { vec!["text", "image"] } else { vec!["text"] };
-    let model = json!({
+    let mut model = json!({
         "name": g.name,
         "capabilities": {"tools": true, "input": input, "output": ["text"]},
         "limit": {"context": g.window, "output": reply_room(g.window)},
     });
+    if let Some(t) = g.thinks {
+        model["variants"] = t.choices();
+    }
     json!({
         "model": format!("glyd/{}", g.name),
         "providers": {"glyd": {"name": "Glyd (this computer)", "package": "@opencode/ai/providers/openai-compatible", "settings": to, "models": {(g.name): model}}},
@@ -558,6 +593,18 @@ struct Up {
     window: usize,
     images: bool,
     tools: bool,
+    thinks: Option<Thinks>,
+}
+
+/// What `v` (`GET /v1/glyd/info`) says of the model's thinking. None: a server that says nothing of it (an older Glyd's), or a model with no template.
+fn thinks_of(v: &Value) -> Option<Thinks> {
+    let template = &v["chat_template"];
+    let switch = template.get("enable_thinking")?.as_str();
+    Some(match switch {
+        _ if template["text"].as_str().is_some_and(|t| t.contains("reasoning_effort")) => Thinks::Effort { off: switch.is_some() },
+        None => Thinks::Fixed,
+        Some(_) => Thinks::Switch,
+    })
 }
 
 /// `v` (`GET /v1/glyd/info`) of the server on `port` whose model answers to `name`.
@@ -570,6 +617,7 @@ fn up_of(port: u16, name: &str, v: &Value) -> Option<Up> {
         window: v["limits"]["context_tokens"].as_u64()? as usize,
         images: has(&v["modalities"]["input"], "image"),
         tools: has(&v["capabilities"], "tools"),
+        thinks: thinks_of(v),
     })
 }
 
@@ -1631,12 +1679,12 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let theirs = std::env::var("OPENCODE_CONFIG_CONTENT").ok().filter(|_| !agent.ours);
     let env_for = |up: &Up, others: &[String], port: u16, own: &str| -> Result<Vec<(&'static str, String)>, String> {
         let base = format!("http://127.0.0.1:{port}");
-        let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, key: Some(WAY_KEY) };
+        let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, thinks: up.thinks, key: Some(WAY_KEY) };
         let settings = with_others(settings_here(&given), others);
         Ok(environment(text_over(theirs.as_deref(), settings)?, own, agent.ours.then(|| again(a, &[]))))
     };
     // (asked of the agent with a name in the model's place: the model is not read yet)
-    let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true };
+    let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None };
     takes_settings(&agent, &folder, &env_for(&probe, &[], probe.port, "none")?, &probe.name)?;
 
     let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
@@ -1708,7 +1756,7 @@ mod tests {
     const NAME: &str = "org/model:wren";
 
     fn given(window: usize, key: Option<&'static str>) -> Value {
-        settings_here(&Given { name: NAME, base: "http://127.0.0.1:8001", window, images: false, key })
+        settings_here(&Given { name: NAME, base: "http://127.0.0.1:8001", window, images: false, thinks: None, key })
     }
 
     #[test]
@@ -1725,7 +1773,7 @@ mod tests {
         assert_eq!(p["models"][NAME]["capabilities"], json!({"tools": true, "input": ["text"], "output": ["text"]}));
         // a server with no key: none is named, and nothing is sent
         assert!(given(65_536, None)["providers"]["glyd"]["settings"].get("apiKey").is_none());
-        let images = settings(&Given { name: NAME, base: "", window: 1, images: true, key: None });
+        let images = settings(&Given { name: NAME, base: "", window: 1, images: true, thinks: None, key: None });
         assert_eq!(images["providers"]["glyd"]["models"][NAME]["capabilities"]["input"], json!(["text", "image"]));
         // the room kept for a reply is a share of a small window, and never all of it
         assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_room), [1_024, 2_048, 8_192, 8_192, 16_384]);
@@ -1796,6 +1844,41 @@ mod tests {
         assert_eq!((listens_on(line), listens_on("glyd service: listening on http://0.0.0.0:8000"), listens_on("")), (Some(41233), None, None));
         let w = service_words(Some(65_536));
         assert!(w.windows(2).any(|x| x == ["--host", "127.0.0.1"]) && w.windows(2).any(|x| x == ["--context", "65536"]));
+    }
+
+    /// What a model's chat template can do of its thinking is what OpenCode's list offers. A session begins as the template has it.
+    #[test]
+    fn what_can_be_chosen_of_a_models_thinking_is_what_its_template_can_do() {
+        let info = |switch: Value, text: &str| thinks_of(&json!({"chat_template": {"enable_thinking": switch, "text": text}}));
+        let v = |t: Option<Thinks>| settings_here(&Given { name: NAME, base: "", window: 65_536, images: false, thinks: t, key: None });
+        for (t, choices) in [
+            (info(json!("off"), "enable_thinking"), vec!["none", "thinking"]),
+            (info(json!("on"), "enable_thinking"), vec!["none", "thinking"]),
+            (info(json!("model"), "enable_thinking"), vec!["none", "thinking"]),
+            // (a template that takes how much)
+            (info(json!("on"), "enable_thinking reasoning_effort"), vec!["none", "low", "medium", "high"]),
+            (info(Value::Null, "reasoning_effort"), vec!["low", "medium", "high"]),
+            // (no switch: nothing to choose)
+            (info(Value::Null, ""), vec![]),
+        ] {
+            let v = v(Some(t.unwrap()));
+            let ids: Vec<_> = v["providers"]["glyd"]["models"][NAME]["variants"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+            assert_eq!(
+                (ids, v["model"].as_str(), v["agents"]["build"]["model"].as_str()),
+                (choices, Some("glyd/org/model:wren"), Some("glyd/org/model:wren")),
+                "{t:?}"
+            );
+        }
+        assert_eq!(
+            v(Some(Thinks::Switch))["providers"]["glyd"]["models"][NAME]["variants"],
+            json!([
+                {"id": "none", "body": {"chat_template_kwargs": {"enable_thinking": false}}},
+                {"id": "thinking", "body": {"chat_template_kwargs": {"enable_thinking": true}}},
+            ])
+        );
+        // (an older Glyd's server says nothing of it, and `glyd connect opencode` does not ask: OpenCode's own offer stays)
+        assert_eq!(thinks_of(&json!({"chat_template": {"text": "enable_thinking"}})), None);
+        assert!(v(None)["providers"]["glyd"]["models"][NAME].get("variants").is_none());
     }
 
     #[test]
@@ -1992,7 +2075,7 @@ mod tests {
 
     #[test]
     fn the_first_line_says_which_model_answers_where_and_with_what_window() {
-        let mut up = Up { port: 1, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: false, tools: true };
+        let mut up = Up { port: 1, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: false, tools: true, thinks: None };
         assert_eq!(start_line("OpenCode", &up), "OpenCode works on org/model at the wren level, which runs on this computer, with a context of 65536 tokens");
         up.window = 16_384;
         assert!(start_line("OpenCode", &up).contains("16384 tokens. That is tight"), "{}", start_line("OpenCode", &up));
@@ -2157,7 +2240,7 @@ mod tests {
         };
         // the other account's comes first and is passed over, in words that say why; it has seen no key
         let (up, notes) = here(&[theirs, mine], None, None);
-        assert_eq!(up, Some(Up { port: mine, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: true, tools: true }));
+        assert_eq!(up, Some(Up { port: mine, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: true, tools: true, thinks: None }));
         assert!(notes.contains(&format!("port {theirs}")) && notes.contains("run its own as you") && notes.contains("glyd connect opencode"), "{notes}");
         let seen = seen.lock().unwrap().clone();
         assert!(seen.contains("/health?challenge=") && !seen.contains("sk-key") && !seen.contains("/v1/glyd/info"), "{seen}");

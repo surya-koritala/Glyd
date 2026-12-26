@@ -12999,7 +12999,8 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 ///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: where a step's rows are held to the bit not one may differ.
 ///
 /// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`), every logit is the reference's, bit for bit; in steps of 17 rows that decode and more, to as many as the engine says
-/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit; with --users 128, where such steps are run in 80, 96, 112 or 128 rows (`Dyn::steps_between`), those of 65 to 128 rows are
+/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit. Where a row alone has other bits than one beside others (`Dyn::alone_apart`: experts that take one launch from 2 rows on),
+/// the steps of 2 to 16 rows are held to the bit against the step of 2, that one against the row beside another sequence, and a prompt beside a row against that prompt beside another row; the row alone, and the prompt alone, within the bound. With --users 128, where such steps are run in 80, 96, 112 or 128 rows (`Dyn::steps_between`), those of 65 to 128 rows are
 /// every one that of the step of 65, bit for bit (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's, plants a fault that they have to show);
 /// in a larger one every row within the kind's bound (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run
 /// again with their choices kept, and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their
@@ -13033,7 +13034,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         )?,
     };
     let (vocab, exact, experts, host, most) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e), e.exact_rows_most());
-    let (same, between) = (e.same_rows_most(), e.steps_between());
+    let (same, between, apart) = (e.same_rows_most(), e.steps_between(), exact && e.alone_apart()?);
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -13098,9 +13099,10 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         })
         .fold(f32::INFINITY, f32::min);
     println!(
-        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); a mixture of experts: {experts}; a step's rows held to the bit: {exact}, those that decode up to {most}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
+        "{case} at {level}: {steps} steps of a sequence after {} prompt tokens ({}); a mixture of experts: {experts}; a step's rows held to the bit: {exact}, those that decode up to {most}{}; experts computed on the host: {host}; a chunk {chunk}, a sequence {window}",
         pa.len(),
-        if text.is_some() { "a text's tokens, the bench's passage" } else { "tokens by a rule, not a text's" }
+        if text.is_some() { "a text's tokens, the bench's passage" } else { "tokens by a rule, not a text's" },
+        if apart { " (against the step of 2: a row alone has its experts by other products)" } else { "" }
     );
     println!(
         "the reference (the row alone): its two largest logits are {margin:e} apart at the closest step{}",
@@ -13178,11 +13180,11 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         a.0.into_iter().zip(b.0).zip(a.1.into_iter().zip(b.1)).map(|((w, g), ch)| (w, g, ch)).collect()
     };
     // (the rows held to the bit: at more of them another kernel makes the products, and a row's last bits are that kernel's)
-    let held = |rows: usize| if rows <= crate::dynamic::EXACT_ROWS || strict { Hold::Bits } else { Hold::Bound };
-    // with other sequences' rows: decode steps of 2 to 64 rows
-    let among = |s: &mut dyn ModelStep, n: usize| -> Result<Rows> {
+    let held = |rows: usize| if rows <= crate::dynamic::EXACT_ROWS && !apart || strict { Hold::Bits } else { Hold::Bound };
+    // with other sequences' rows: decode steps of 2 to 64 rows (`of`: which other sequences)
+    let among = |s: &mut dyn ModelStep, n: usize, of: u32| -> Result<Rows> {
         fill(s, 0, &pa, chunk, false)?;
-        let others: Vec<(Vec<u32>, Vec<u32>)> = (1..n).map(|j| (toks(9 + j % 5, 50 + j as u32), toks(steps, 100 + j as u32))).collect();
+        let others: Vec<(Vec<u32>, Vec<u32>)> = (1..n).map(|j| (toks(9 + j % 5, of + 50 + j as u32), toks(steps, of + 100 + j as u32))).collect();
         for (j, (p, _)) in others.iter().enumerate() {
             fill(s, j as i32 + 1, p, chunk, false)?;
         }
@@ -13202,14 +13204,26 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         s.release(&slots.concat())?;
         Ok((got, ch))
     };
+    let two = if apart { Some(among(s, 2, 0)?) } else { None };
     let mut past: Option<(usize, Vec<Vec<f32>>)> = None;
     // (24, 32 and 48: the few-row products' tiles; 17, 20, 25 and 40 a graph's padded rows)
     for n in [2usize, 4, 8, 16, 17, 20, 24, 25, 32, 40, 48, 63, 64].into_iter().filter(|&n| n <= k) {
-        let (got, got_ch) = among(s, n)?;
+        let (got, got_ch) = among(s, n, 0)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
         let what = format!("{n} rows a step, the row with {} other sequences' rows, against alone", n - 1);
-        let hold = if n <= most { Hold::Bits } else { held(n) };
-        report(s, &what, hold, &pairs, &paired(&ref_ch, &got_ch), &|s| Ok(traced(alone(s)?, among(s, n)?)))?;
+        let hold = if n <= most && !apart { Hold::Bits } else { held(n) };
+        report(s, &what, hold, &pairs, &paired(&ref_ch, &got_ch), &|s| Ok(traced(alone(s)?, among(s, n, 0)?)))?;
+        // (where the row alone is no reference for bits: the step of 2 is, and its own row is held beside another sequence)
+        if let Some((two, two_ch)) = two.as_ref().filter(|_| n <= most) {
+            let (of, what) = match n {
+                2 => (2000, "2 rows a step, the row with another sequence's row beside it, against the first".into()),
+                _ => (0, format!("{n} rows a step, the row with {} other sequences' rows, against the step of 2", n - 1)),
+            };
+            let other = if of > 0 { Some(among(s, n, of)?) } else { None };
+            let (got, got_ch) = other.as_ref().map_or((&got, &got_ch), |(rows, ch)| (rows, ch));
+            let pairs: Vec<(&[f32], &[f32])> = two.iter().zip(got).map(|(w, g)| (&w[..], &g[..])).collect();
+            report(s, &what, Hold::Bits, &pairs, &paired(two_ch, got_ch), &|s| Ok(traced(among(s, 2, 0)?, among(s, n, of)?)))?;
+        }
         // (past the rows that keep their own passes' bits: one set of bits, whatever the count)
         if n > most && n <= same {
             if let Some((_, first)) = &past {
@@ -13229,13 +13243,13 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     }
     // (past 64 rows, where a step is run in 80, 96, 112 or 128 of them: one set of bits again, whichever of the graphs runs it)
     if between && k > 64 {
-        let (first, first_ch) = among(s, 65)?;
+        let (first, first_ch) = among(s, 65, 0)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&first).map(|(w, g)| (&w[..], &g[..])).collect();
         report(s, "65 rows a step, the row with 64 other sequences' rows, against alone", Hold::Bound, &pairs, &paired(&ref_ch, &first_ch), &|s| {
-            Ok(traced(alone(s)?, among(s, 65)?))
+            Ok(traced(alone(s)?, among(s, 65, 0)?))
         })?;
         for n in [80usize, 81, 96, 97, 112, 113, 128].into_iter().filter(|&n| n <= k) {
-            let (got, _) = among(s, n)?;
+            let (got, _) = among(s, n, 0)?;
             let pairs: Vec<(&[f32], &[f32])> = first.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
             report(s, &format!("{n} rows a step, the row with {} other sequences' rows, against the step of 65", n - 1), Hold::Bits, &pairs, &[], &never)?;
         }
@@ -13262,8 +13276,8 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         let n = px.len() / c;
         let rows = c + 1;
         // the row beside a prompt's chunks, and the prompt's logits after its last; the row's choices and the prompt's last row's
-        let beside = |s: &mut dyn ModelStep, prompt: &[u32]| -> Result<(Vec<Vec<f32>>, Vec<f32>, Vec<Ch>, Ch)> {
-            fill(s, 0, &pa, chunk, false)?;
+        let beside_row = |s: &mut dyn ModelStep, prompt: &[u32], (pa, fa): (&[u32], &[u32])| -> Result<(Vec<Vec<f32>>, Vec<f32>, Vec<Ch>, Ch)> {
+            fill(s, 0, pa, chunk, false)?;
             let (mut got, mut after) = (Vec::new(), Vec::new());
             for t in 0..n {
                 room(s, 0, pa.len() + t + 2)?;
@@ -13279,6 +13293,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
             s.release(&[0, 1])?;
             Ok((got, after, ch, last))
         };
+        let beside = |s: &mut dyn ModelStep, prompt: &[u32]| beside_row(s, prompt, (&pa, &fa));
         let py = toks(n * c, 1005 + c as u32);
         let (gx, after, gx_ch, after_ch) = beside(s, &px)?;
         let (gy, _, _, _) = beside(s, &py)?;
@@ -13309,6 +13324,12 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
                 Ok(vec![(w, after, (w_ch, after_ch))])
             },
         )?;
+        // (where the prompt alone is no reference for bits: beside another row it has those it has beside this one)
+        if apart && rows <= crate::dynamic::EXACT_ROWS {
+            let (_, other, _, _) = beside_row(s, &px, (&toks(pa.len(), 3), &toks(steps, 4)))?;
+            let what = format!("{rows} rows a step, that prompt with another row beside it, against the first");
+            report(s, &what, Hold::Bits, &[(&after[..], &other[..])], &[], &never)?;
+        }
         let whole = fill(s, 1, &px, chunk, true)?.expect("the last chunk's logits");
         s.release(&[1])?;
         let what = format!("(yardstick) that prompt alone in chunks of {c}, against alone in chunks of {chunk}");
@@ -13374,7 +13395,7 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         report(
             s,
             &format!("prompts of {lens:?} in one pass ({rows} rows), each one's logits after it and after its next step, against alone"),
-            if rows <= crate::dynamic::EXACT_ROWS { Hold::Bits } else { Hold::Bound },
+            held(rows),
             &pairs,
             &ch,
             &|s| {

@@ -113,6 +113,9 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. An agent that a project adds and
   gives another model keeps that model, so work handed to it goes to that model's provider; the two agents Glyd Code starts with, `build` and `plan`, work on
   Glyd's model whatever a project's settings say.
+- **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
+  where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
+  begins as the model's template has it.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
 - **Its settings** are in `~/.config/glyd/code`, its conversations in `~/.local/share/glyd/code`. An OpenCode that you have installed is not touched, and touches
