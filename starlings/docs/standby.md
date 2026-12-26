@@ -61,8 +61,9 @@ more than half of the cluster's machines goes on as the coordinator. So:
 
 It goes on under an epoch that no other standby ever uses, far above any the coordinator before it can
 reach by starting again. A machine keeps the number it gave its word to on its disk and tells it to the
-next standby, which has to go above it. A machine that has heard the new coordinator refuses every lower
-epoch from then on, so nothing the old one sends is taken.
+next standby, which has to go above it. The number also says which standby it is of: a machine whose
+program starts again gives no other its word before that one can no longer count it. A machine that has
+heard the new coordinator refuses every lower epoch from then on, so nothing the old one sends is taken.
 
 A number comes with a proof that a machine with the cluster's keys gave it out, and counts for nothing
 without one. So no other machine can raise the numbers, or stop a coordinator by naming a later one;
