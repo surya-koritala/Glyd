@@ -9,6 +9,8 @@ use super::prompt_attn::{more, more_forms, scores, smem, Scores};
 
 #[cfg(feature = "dev")]
 pub(crate) mod bench;
+#[cfg(feature = "dev")]
+mod ends;
 
 /// The most parts of a row's keys, for each of which a step has room (`AttnArgs::part`).
 const PLACES: usize = SPLITS;
@@ -123,6 +125,13 @@ impl Cut {
         Cut { unit: unit as i32, places: window.div_ceil(unit) + 2, room }
     }
 
+    /// The same of a window that reaches as far after a row as before it (`AttnArgs::two`), whose rows read up to `after` keys past their own. None where those have more parts than there is room for.
+    fn of_both(window: usize, few: bool, after: usize) -> Option<Cut> {
+        let cut = Cut::of(window, few);
+        let places = cut.places + after.min(window).div_ceil(cut.unit.max(1) as usize);
+        (window > 0 && places <= cut.room).then_some(Cut { places, ..cut })
+    }
+
     /// The keys of a part of a row whose last key is at `p` (`sa_unit`, the same).
     #[cfg(any(test, feature = "dev"))]
     fn unit_at(self, p: usize) -> usize {
@@ -187,6 +196,9 @@ pub(crate) struct StepTiles {
     first: bool,
     /// The most rows of a step whose keys are cut into more and shorter parts (`Cut::of`), 0: no step's.
     few: usize,
+    /// The fewest rows of a launch whose windows reach after them as before them (`AttnArgs::two`: a block draft model's, whose rows read each other) that they take. A development build's
+    /// GLYD_ENGINE_STEP_BOTH=N: from so many rows on, 0 none, which stay the parts kernel's, a block and a reading of the keys for each row and head.
+    both: usize,
     merge: crate::kt::attn_step_merge,
     /// (the same with registers for the parts of a step of a few rows)
     merge_few: crate::kt::attn_step_merge_few,
@@ -254,6 +266,11 @@ impl StepTiles {
             ahead: AHEAD.iter().copied().filter(of_class).map(up_to).collect(),
             first: asked.as_deref() == Some("first"),
             few: if few_parts() { FEW_ROWS } else { 0 },
+            both: match crate::tune!("GLYD_ENGINE_STEP_BOTH").and_then(|v| v.parse().ok()) {
+                Some(0) => usize::MAX,
+                Some(n) => n,
+                None => 1,
+            },
             merge: dev.typed()?,
             merge_few: dev.typed()?,
         })
@@ -262,6 +279,15 @@ impl StepTiles {
     /// How the keys of a step of `rows` rows over a window of `window` keys are cut.
     fn cut(&self, window: usize, rows: usize) -> Cut {
         Cut::of(window, rows <= self.few)
+    }
+
+    /// How the keys of the rows of `a` are cut: where a window reaches after a row too, the keys there are the ones of the launch's own rows. None where they have more parts than there is room for.
+    fn cut_of(&self, a: &AttnArgs) -> Option<Cut> {
+        let (window, rows) = (a.window.max(0) as usize, a.n.max(0) as usize);
+        match a.two != 0 && window > 0 {
+            true => Cut::of_both(window, rows <= self.few, rows),
+            false => Some(self.cut(window, rows)),
+        }
     }
 
     /// The places from one query head's parts to the next one's in a step of `rows` rows: what another launch that leaves parts for the same merge has to keep to (`Picks::leave`).
@@ -275,7 +301,10 @@ impl StepTiles {
         let whole = (a.dv == 0 || a.dv == a.d || a.gate == 0) && a.S as usize >= PLACES;
         let heads = a.nq / a.nk;
         let enough = heads >= self.fewest || self.listed(a, several);
-        self.forms.iter().find(|f| f.d == a.d && whole && scores(a, f.keys) == Some(f.by) && enough && heads <= f.rows)
+        let window = a.two == 0 || (a.n.max(0) as usize >= self.both && self.cut_of(a).is_some());
+        // (a window on both sides is asked for above: the scores are those of one behind the row)
+        let behind = AttnArgs { two: 0, ..*a };
+        self.forms.iter().find(|f| f.d == a.d && whole && window && scores(&behind, f.keys) == Some(f.by) && enough && heads <= f.rows)
     }
 
     /// Whether the attention's shape and rows are in `ahead`.
@@ -294,13 +323,14 @@ impl StepTiles {
     }
 
     /// The attention of `a.n` rows, each at its own position (`a.kpos`; negative: no row), into `a.out`, with the gate where there is one. of: their sequences, those of one side by side at rising
-    /// positions; None: one sequence's rows, over the ring or through the table `a` names. others: the rows that another launch has left the parts of. False, and nothing done, where the attention is not one it takes
+    /// positions; None: one sequence's rows, over the ring or through the table `a` names. Where a window reaches after a row too (`AttnArgs::two`), the last key it reads is one of the launch's rows'. others: the rows that another launch has left the parts of. False, and nothing done, where the attention is not one it takes
     /// (`form`).
     ///
     /// # Safety
     /// As `KernAttn::decode`, with `places_of` places a query head at `a.part`; the slots' tables hold the places of every key the rows read.
     pub unsafe fn launch(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>) -> Result<bool> {
-        self.launch_cut(s, a, of, others, self.cut(a.window.max(0) as usize, a.n as usize))
+        let Some(cut) = self.cut_of(a) else { return Ok(false) };
+        self.launch_cut(s, a, of, others, cut)
     }
 
     /// `launch` with the keys cut as `cut` says.
@@ -656,6 +686,7 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
             }),
         );
     }
+    ok &= ends::check(dev, &mut tiles, rnd)?;
     Ok(ok)
 }
 
@@ -728,6 +759,19 @@ mod tests {
                 }
             }
         }
+        // (a window on both sides of a row whose last key is some rows on: from its first row's first key to the last)
+        for (few, after) in [(true, FEW_ROWS), (false, 64), (false, 128), (false, 512)] {
+            for window in [6, 300, 1_024, 2_048, 2_049, 4_096] {
+                let cut = Cut::of_both(window, few, after).expect("room for its parts");
+                assert!(cut.places <= if few { FEW_ROOM } else { PLACES } && cut.unit == Cut::of(window, few).unit, "{window}: {cut:?}");
+                for p in 0..3 * window {
+                    let (first, last) = ((p + 1).saturating_sub(window), p + after.min(window) - 1);
+                    assert!(last / cut.unit as usize - first / (cut.unit as usize) < cut.places, "a window of {window} on both sides, a row at {p}");
+                }
+            }
+        }
+        // (more rows than there are places for the parts of their keys: another kernel's)
+        assert!(Cut::of_both(4_096, false, 4_096).is_none() && Cut::of_both(0, false, 4).is_none());
         // (2,048 keys are a part for each 64 of them in a step of a few rows)
         assert_eq!(
             (Cut::of(0, true).unit_at(2_047), Cut::of(1_024, true).unit, Cut::of(0, false).unit_at(2_047), Cut::of(1_024, false).unit),
