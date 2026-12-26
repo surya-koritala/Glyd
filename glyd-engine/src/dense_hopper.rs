@@ -439,6 +439,8 @@ pub struct DenseHopper {
     lossless: Option<[ByArgs<ArgsOf<crate::kt::manyrows128l12>>; LOSSLESS_TILES]>,
     /// Whether a prompt's pass takes these kernels (false: a development build keeps the older products).
     on: bool,
+    /// Whether the tiles of several groups of rows are dealt out whole (`dealt`; false where a development build asks for the runs alone, GLYD_ENGINE_MANY_DEALT=0).
+    deals: bool,
     sms: u32,
     /// The blocks of each tile's kernel that the GPU runs at once.
     blocks: [u32; TILES.len()],
@@ -535,6 +537,23 @@ pub(crate) fn exceptions(w: &Pack) -> Option<[u64; 2]> {
 /// The clusters of a launch: as many as run at once, each with eight stages or more where the matrix has so many (a block with no stage at all would leave a tile's count open).
 fn clusters(blocks: u32, i: usize, rows: usize, cols: usize, m: usize) -> u32 {
     (blocks / TILES[i].cluster).min((tiles_of(i, rows, m) * (cols / 64) / 8).max(1) as u32).max(1)
+}
+
+/// Whether the blocks of a launch, `blocks` clusters, share out its `tiles` whole tiles first, those of all its `bands` of rows by the same outputs side by side (kernels/dense_hopper.cu `many`). A weight is then read by all the
+/// bands' tiles at one moment, and the GPU's memory is asked for it once; in runs, one band behind another, it is asked again for each band where the matrix is larger than the second-level cache. One band has nothing to gain by it.
+/// And there must be as many tiles as clusters: with fewer, the clusters that share a tile ask for the same inputs again and again, and the older order keeps those together (3,840 x 15,360 at 1,024 rows on an H100 PCIe, 2026-12-26:
+/// 60 tiles for 57 clusters and 120 for 114 were the faster by this order, and 48 for 57 the slower).
+/// A tile has `stages` stages, and what is left over must give every cluster one: a cluster without any, between the first and the last that share a tile, would never count itself in, and the tile's sums would never be
+/// written. A tile of ten stages or more always leaves enough (`rounds`); a matrix of fewer than 640 columns may not.
+fn dealt(tiles: usize, bands: usize, blocks: usize, stages: usize) -> bool {
+    let left = tiles - rounds(tiles, blocks) * blocks;
+    bands > 1 && tiles >= blocks && (left == 0 || left * stages >= blocks)
+}
+
+/// The whole tiles each of `blocks` clusters has of `tiles` that are dealt out. A rest of a tenth of the clusters or less joins the last round before it, and is cut among all with that: its tiles alone would be in very many shares.
+fn rounds(tiles: usize, blocks: usize) -> usize {
+    let rest = tiles % blocks;
+    tiles / blocks - (rest > 0 && rest * 10 <= blocks && tiles > blocks) as usize
 }
 
 /// Whether a step's rows by a matrix of `rows` rows and `cols` columns take `run_step`: the shapes measured the faster, five of 3,840 to 30,720 rows in the four-bit layouts, each beside the older products at 17 to 64 rows. A matrix
@@ -675,6 +694,7 @@ impl DenseHopper {
             _ => TILES.len(),
         };
         let on = !off(many);
+        let deals = !off(crate::tune!("GLYD_ENGINE_MANY_DEALT"));
         // (GLYD_ENGINE_HEAD_MANY=0, a development build's: a head's rows go by a step's products, 64 at a time, as before)
         let heads = !off(crate::tune!("GLYD_ENGINE_HEAD_MANY"));
         let lossless = if on && many_lossless() {
@@ -726,6 +746,7 @@ impl DenseHopper {
             step_way,
             lossless,
             on,
+            deals,
             sms,
             blocks,
             kinds,
@@ -965,12 +986,16 @@ impl DenseHopper {
         let i = if wide { 0 } else { self.tile(l, w, m) };
         let (t, k, shared) = (&TILES[i], if wide { &self.wide[l] } else { &self.kernels[l][i] }, SHARED[l][i]);
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, t.copy))?;
-        let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
+        let blocks_run = clusters(self.blocks[i], i, rows, cols, m);
+        // (0: in runs; else one more than each cluster's whole tiles)
+        let (tiles, at_once) = (tiles_of(i, rows, m), blocks_run as usize);
+        let deal = if self.deals && dealt(tiles, m.div_ceil(t.rows), at_once, cols / 64) { 1 + rounds(tiles, at_once) as i32 } else { 0 };
+        let grid = blocks_run * t.cluster;
         let (n, c, m) = (rows as i32, cols as i32, m as i32);
         if t.cluster == 1 {
-            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run);
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal);
         }
-        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run);
+        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
 
@@ -992,7 +1017,8 @@ impl DenseHopper {
         }
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, TILES[i].rows as u32))?;
         let grid = clusters(self.blocks[i], i, rows, cols, m);
-        launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run)
+        // (in runs: whole tiles first were not read for this layout)
+        launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run, 0i32)
     }
 }
 
@@ -1270,6 +1296,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A cluster's work as the kernel cuts it (kernels/dense_hopper.cu `many`, the same names): for each tile it has a part of, the tile, the part's stages, the clusters the kernel takes for the first and the last of that
+    /// tile, and which of its two places a shared tile's sums go to. `late`: a cut a stage off, which the test must see.
+    fn work(tiles: i64, s: i64, nb: i64, me: i64, deals: bool, late: i64) -> Vec<(i64, std::ops::Range<i64>, i64, i64, bool)> {
+        let round = if deals { rounds(tiles as usize, nb as usize) as i64 } else { 0 };
+        let (alone, before) = (round * s, round * nb);
+        let all = (tiles - before) * s;
+        let cut = |b: i64| b * all / nb;
+        let (u0, mut j, mut out) = (cut(me) + if me > 0 { late } else { 0 }, 0, Vec::new());
+        let n = alone + cut(me + 1) - u0;
+        while j < n {
+            let (p, at) = if j < alone { (me + j / s * nb, 0) } else { (before + (u0 + j - alone) / s, (u0 + j - alone) % s) };
+            let len = (s - at).min(n - j);
+            let top = (p - before) * s;
+            let (first, fin) = if top < 0 { (me, me) } else { (((top + 1) * nb - 1) / all, ((top + s) * nb - 1) / all) };
+            out.push((p, at..at + len, first, fin, me == first && first != fin && cut(first) < top));
+            j += len;
+        }
+        out
+    }
+
+    /// Whether the clusters' work is the product's: every stage of every tile by one of them, each tile's sums added up by those that have a part of it and no other, and no cluster with two tiles for one place.
+    fn work_is_whole(tiles: i64, s: i64, nb: i64, deals: bool, late: i64) -> bool {
+        let (mut stages, mut has) = (vec![0u8; (tiles * s) as usize], vec![Vec::new(); tiles as usize]);
+        for me in 0..nb {
+            let mut places = [false; 2];
+            for (p, part, first, fin, early) in work(tiles, s, nb, me, deals, late) {
+                let Some(of) = stages.get_mut((p * s + part.start) as usize..(p * s + part.end) as usize) else { return false };
+                of.iter_mut().for_each(|x| *x += 1);
+                has[p as usize].push((me, first, fin));
+                if first != fin && std::mem::replace(&mut places[early as usize], true) {
+                    return false;
+                }
+            }
+        }
+        stages.iter().all(|&x| x == 1)
+            && has
+                .iter()
+                .all(|of| !of.is_empty() && of.iter().enumerate().all(|(k, &(me, first, fin))| me == first + k as i64 && fin == first + of.len() as i64 - 1))
+    }
+
+    /// The tiles dealt out whole and their rest, and the runs, at every tile, on both of the class's GPUs: 560 products. And which of a prompt's products are dealt out.
+    #[test]
+    fn every_stage_of_a_dealt_product_is_done_once() {
+        let mut seen = [0; 2];
+        for (rows, cols) in [(30720, 3840), (3840, 15360), (8192, 3840), (3840, 4096), (39936, 6656), (6656, 19968), (8704, 6656), (262_144, 3840)] {
+            for m in [177, 256, 449, 512, 1024, 2048, 4096] {
+                for (i, t) in TILES.iter().enumerate() {
+                    for sms in [114, 132] {
+                        let (tiles, s, nb) = (tiles_of(i, rows, m) as i64, (cols / 64) as i64, clusters(sms, i, rows, cols, m) as i64);
+                        assert!(
+                            work_is_whole(tiles, s, nb, true, 0) && work_is_whole(tiles, s, nb, false, 0),
+                            "{rows} x {cols}, {m} rows by tiles of {}: {tiles} for {nb} clusters",
+                            t.rows
+                        );
+                        assert!(!work_is_whole(tiles, s, nb, true, 1), "a cut a stage off is not seen");
+                        let deals = dealt(tiles as usize, m.div_ceil(t.rows), nb as usize, s as usize);
+                        // (so many stages a tile leave enough for every cluster: the condition on what is left decides nothing here)
+                        assert_eq!(deals, m > t.rows && tiles >= nb);
+                        seen[deals as usize] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen[0] + seen[1] == 560 && seen[1] > 200, "{seen:?}");
+        // (tiles, groups of rows, clusters) one group; fewer tiles than clusters; a rest of a tenth that joins the only round, so that all of them are cut; one a little larger
+        assert_eq!([(240, 1, 114), (48, 6, 57), (62, 2, 57), (64, 2, 57), (960, 4, 114)].map(|(t, b, n)| dealt(t, b, n, 60)), [false, false, true, true, true]);
+        assert_eq!([(114, 114), (120, 114), (240, 114), (960, 114)].map(|(t, n)| rounds(t, n)), [1, 0, 2, 8]);
+    }
+
+    /// The same of narrow matrices, whose tiles have one to nine stages, by the order `dealt` picks. Without its condition on what is left over they fail, in the first of them for one: whole tiles first would leave clusters
+    /// without a stage between those that share a tile.
+    #[test]
+    fn a_narrow_product_leaves_no_cluster_empty() {
+        let (mut fail, mut dealt_out) = (Vec::new(), 0);
+        for cols in (1..=9).map(|s| 64 * s) {
+            for rows in [1792, 512, 2048, 3840, 5120, 8192, 16384, 32768, 248_320] {
+                for m in [2304, 177, 256, 257, 512, 1000, 1024, 2048, 4096] {
+                    for (i, t) in TILES.iter().enumerate() {
+                        for sms in [114, 132] {
+                            let (tiles, s, bands) = (tiles_of(i, rows, m), cols / 64, m.div_ceil(t.rows));
+                            let nb = clusters(sms / t.cluster * t.cluster, i, rows, cols, m) as usize;
+                            let deals = dealt(tiles, bands, nb, s);
+                            assert!(
+                                work_is_whole(tiles as i64, s as i64, nb as i64, deals, 0),
+                                "{rows} x {cols}, {m} rows by tiles of {}: {tiles} for {nb} clusters, dealt out {deals}",
+                                t.rows
+                            );
+                            dealt_out += deals as usize;
+                            if !deals && bands > 1 && tiles >= nb && !work_is_whole(tiles as i64, s as i64, nb as i64, true, 0) {
+                                fail.push((rows, cols, m, i, sms));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            fail.iter().any(|&(rows, cols, m, ..)| (rows, cols, m) == (1792, 512, 2304)) && dealt_out > 1000,
+            "{} fail without the condition, {dealt_out} are dealt out",
+            fail.len()
+        );
     }
 
     /// The same of a step's rows, down to a matrix of one stage; and the matrices that take it.
