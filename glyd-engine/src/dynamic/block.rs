@@ -1525,7 +1525,7 @@ impl Dyn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{HeadMix, Op, Slot, StreamsMix, EXACT_ROWS, VERIFY_ROWS};
     use crate::runtime::kinds::Rounding;
 
@@ -1536,6 +1536,21 @@ mod tests {
         let kinds = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
         let d = super::super::lower::dense(&kinds, Vec::new(), 1 << 17).unwrap();
         (kinds, d)
+    }
+
+    /// The three forms of a block drafter, each beside a model without recurrent states: by a chain of tokens, by a choice among pairs, and each row's largest logit.
+    #[cfg(feature = "dev")]
+    pub(in crate::dynamic) fn drafters() -> Vec<(String, super::ModelDesc, super::ModelDesc)> {
+        let all = crate::runtime::reference::testing::Fixture::load("drafters").j;
+        let of = |(name, hidden, vocab, layers): (&str, usize, usize, usize)| {
+            let mut big = lowered("Muse-Glimmer-30B").1;
+            (big.hidden, big.vocab) = (hidden, vocab);
+            let c = crate::runtime::config::ModelConfig::from_value(&all[name]).unwrap();
+            let d = crate::runtime::drafter::describe_drafter(&c, crate::runtime::drafter::Target { hidden, vocab, layers }, None).unwrap();
+            let h = super::lower(&d, &big).unwrap();
+            (name.to_string(), big, h)
+        };
+        [("a DSpark release", 2688, 131_072, 52), ("a DFlash2 release", 2048, 248_320, 40), ("a DFlash release", 2688, 131_072, 52)].map(of).to_vec()
     }
 
     /// The guessing rows of a pass's blocks, one sequence's after the other's whatever each asks for, and the list they are moved by: each to its own place, and with the fault planted those of the sequences to

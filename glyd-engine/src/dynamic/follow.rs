@@ -176,6 +176,16 @@ pub(super) fn row_bytes(h: &ModelDesc, each: usize) -> usize {
     8 + DRAW + if super::block::front(h).is_some() { 0 } else { 8 } + super::behind::row_bytes(each) + KeptPicks::row_bytes(h)
 }
 
+/// The bytes of the lists that `Dyn::follow_room` makes for the head `h` with steps of up to `rows` rows of `users` sequences, `deep` guesses each: those of `Follows`, of the passes queued behind the steps, of a block drafter's
+/// own passes, and of what its guesses are drawn from.
+#[cfg(all(test, feature = "dev"))]
+pub(super) fn made(h: &ModelDesc, rows: usize, deep: usize, users: usize) -> usize {
+    let pass = super::block::pass_rows(h, rows);
+    let asked = if pass > 0 { 12 * pass } else { 8 * rows };
+    let own = (8 * says_chances(h) as usize + DRAW + KeptPicks::row_bytes(h) + super::block::row_bytes(h)) * rows + asked;
+    own + super::behind::made(rows.max(pass), deep) + super::drawn::made(h, rows, deep, users)
+}
+
 impl Follows {
     /// The bytes of its states and lists on the GPU, which a plan counts (`HeadRoom`).
     #[cfg(feature = "dev")]
