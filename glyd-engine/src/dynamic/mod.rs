@@ -4646,8 +4646,12 @@ impl Dyn {
         if first(m) {
             return self.skinny.first(s, &p.pack, x, (y, true), m).map(|_| true);
         }
-        // (on Hopper the rows past 16 of the model's own head are the library's, whatever its layers' are: below. Those that make guesses are the tile's, by a draft model's own head or by the model's)
-        if self.guess_tile_takes(p, m, guess) || !self.hopper_steps() && self.tile_takes(p, m) {
+        // (on Hopper the rows from 17 to 64 of the model's own head are that tile's whose sums are begun anew, and so are those that make guesses, by a draft model's own head or by the model's; where it does not take the
+        // head, the library's: below)
+        let guessed = self.guess_tile_takes(p, m, guess);
+        if guessed || self.skinny.head_takes(&p.pack, p.whole_rows(), m) || !self.hopper_steps() && self.tile_takes(p, m) {
+            #[cfg(feature = "dev")]
+            crate::skinny::count_guesses(guessed);
             return self.skinny.tile(s, &p.pack, x, (y, true), m).map(|_| true);
         }
         let few = m <= rows::EXACT_ROWS || self.dec.get() >= m;
@@ -4780,7 +4784,11 @@ impl Dyn {
         })?;
         match (way, &self.many) {
             (Way::First, _) => return self.skinny.first(s, &p.pack, x, (y, false), m),
-            (Way::Tile, _) => return self.skinny.tile(s, &p.pack, x, (y, false), m),
+            (Way::Tile, _) => {
+                #[cfg(feature = "dev")]
+                crate::skinny::count_guesses(self.guess_tile_takes(p, m, false));
+                return self.skinny.tile(s, &p.pack, x, (y, false), m);
+            }
             (Way::Step, Some(k)) => return k.run_step(s, &p.pack, x, y, m, &self.ws, &self.done),
             (Way::Few, _) => return self.skinny.gemv(s, &p.pack, x, y, m),
             (Way::Sixteens, _) => {

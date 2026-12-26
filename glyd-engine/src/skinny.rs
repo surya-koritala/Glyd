@@ -27,14 +27,20 @@ pub const MOST_ROWS: usize = 48;
 /// The most rows of a product by the tile that all of a GPU's processors share (kernels/tile.cu): four tiles of 16.
 pub const TILE_ROWS: usize = 64;
 
-/// The products by the tile that only made guesses, on a GPU whose model's have the library's (`SkinnyKern::guesses_take`; `guesses_tiled`).
+/// The products by the tile that only made guesses (`SkinnyKern::guesses_take`; `guesses_tiled`).
 #[cfg(feature = "dev")]
-pub(crate) static GUESSES_TILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GUESSES_TILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many of them there were since the process started: a check's proof of what ran, and a development build's /stats' (`drafts_by_tile`).
 #[cfg(feature = "dev")]
 pub(crate) fn guesses_tiled() -> u64 {
     GUESSES_TILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One more of them, where `one` says so.
+#[cfg(feature = "dev")]
+pub(crate) fn count_guesses(one: bool) {
+    GUESSES_TILED.fetch_add(one as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The row blocks of a group of the tile's (kernels/tile.cu, `ROW_TILE`), whose stages several blocks may share and count (`TILE_GROUPS` of them at most in a matrix).
@@ -177,6 +183,9 @@ pub struct SkinnyKern {
     /// Whether the products that only make guesses have those of 17 rows and more on a GPU of the class of `first` whose model's have the library's (`guesses_take`). GLYD_ENGINE_DRAFT_TILE=0 (a development
     /// build's): they are made as the model's are.
     guesses_here: bool,
+    /// Whether the rows of the model's own LM head have them there too (`head_takes`). A head's sums go out as they are, so what they lean by stays in the scores: this form adds 512 inputs in a row at the most.
+    /// GLYD_ENGINE_HEAD_ROWS=0 (a development build's): the library's product makes them.
+    head_here: bool,
     /// Whether the GPU is of the class whose first rows have a tile (`first_measured`).
     hopper: bool,
     /// GLYD_SKINNY_FORM=0, 1 or 2 (a development build's): every product by its own loads, asking ahead, or split where the GPU splits at all, whatever `form` says.
@@ -396,7 +405,8 @@ impl SkinnyKern {
         // (the products that only make guesses have it too where the model's are asked to be the library's)
         let asked = matches!(steps, crate::dense_hopper::Steps::Library | crate::dense_hopper::Steps::Anew);
         let guesses = first && asked && crate::tune!("GLYD_ENGINE_DRAFT_TILE").as_deref() != Some("0");
-        let anew = guesses || model;
+        let head = first && asked && crate::tune!("GLYD_ENGINE_HEAD_ROWS").as_deref() != Some("0");
+        let anew = guesses || head || model;
         let shared = known || model || first && steps == crate::dense_hopper::Steps::Shared;
         let kern = SkinnyKern {
             x: [
@@ -452,6 +462,7 @@ impl SkinnyKern {
             known,
             shared_here: shared,
             guesses_here: guesses,
+            head_here: head,
             hopper: first_measured(dev.cc, dev.sms) && !kept,
             pick: crate::tune!("GLYD_SKINNY_FORM").map(|v| match v.as_str() {
                 "0" => Form::Loads,
@@ -461,7 +472,7 @@ impl SkinnyKern {
             engine,
         };
         // (the tile's stages are more than the 48 KiB a kernel may ask for unasked)
-        if shared || guesses {
+        if shared || guesses || head {
             for (kernels, layout) in kern.shared.iter().zip([INT4, INT5, INT6, INT4H]) {
                 for (k, m) in kernels.iter().zip([16, 32, 48, 64]) {
                     k.allow_smem(tile_shared(layout, m, anew))?;
@@ -495,9 +506,9 @@ impl SkinnyKern {
         self.shared_here && self.tile_reads(w, whole)
     }
 
-    /// Whether that tile is here at all, for the model's products or for those that make guesses.
+    /// Whether that tile is here at all: for the model's products, for its head's or for those that make guesses.
     fn tile_here(&self) -> bool {
-        self.shared_here || self.guesses_here
+        self.shared_here || self.guesses_here || self.head_here
     }
 
     /// Whether that tile's kernels read `w`: the whole matrix here (a slice's share of the processors would be another, and so its sums), and columns a multiple of the tile's 64.
@@ -521,14 +532,24 @@ impl SkinnyKern {
     /// (`dense_hopper::Steps::Library`): of a shape that `first_takes`, whatever the rows are. In every shape of those timed on an H100 (256 to 248,320 rows by 512 to 19,968 columns, four to six bits, 17 to 64 rows) it was
     /// the faster one. A row's bits are then the same at any number of rows from 17 to `TILE_ROWS`, and others than in a pass of up to 16.
     pub fn guesses_take(&self, w: &Pack, whole: usize, m: usize) -> bool {
-        self.guesses_here && (17..=TILE_ROWS).contains(&m) && SkinnyKern::takes(w) && self.tile_reads(w, whole) && self.first_takes(w, whole)
+        self.guesses_here && self.anew_takes(w, whole, m)
+    }
+
+    /// Whether `m` rows of the model's own LM head `w` are the tile's (`head_here`).
+    pub fn head_takes(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        self.head_here && self.anew_takes(w, whole, m)
+    }
+
+    /// Whether the form whose sums are begun anew takes `m` rows by `w`, whatever they are for.
+    fn anew_takes(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        (17..=TILE_ROWS).contains(&m) && SkinnyKern::takes(w) && self.tile_reads(w, whole) && self.first_takes(w, whole)
     }
 
     /// No product is the tile's from now on (`Dyn::hold_rows`).
     #[cfg(feature = "dev")]
     pub fn no_tile(&mut self) {
         self.tiles_from = usize::MAX;
-        self.guesses_here = false;
+        (self.guesses_here, self.head_here) = (false, false);
     }
 
     /// The products of 16 rows and fewer are the tile's too from now on, or as before again: a check's, for a pass whose sums are rounded in another order and nothing else is changed.
@@ -601,10 +622,6 @@ impl SkinnyKern {
                 "a shared tile of {m} rows by {} x {}: columns in 64s, 1 to {TILE_ROWS} rows aligned to 16 bytes, on a GPU class it was measured on",
                 w.rows, w.cols
             ));
-        }
-        #[cfg(feature = "dev")]
-        if !self.shared_here {
-            GUESSES_TILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         // (the matrices that only Hopper's tiles take, no others, are small ones: `first_takes`)
