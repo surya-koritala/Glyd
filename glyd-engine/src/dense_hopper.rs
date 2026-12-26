@@ -53,6 +53,11 @@ const TALL: usize = 3;
 const TALL_LARGE: usize = 100_000_000;
 const TALL_LONGEST: usize = 512;
 
+/// The most inputs of a pass, rows by columns, that the tall tile reads. Its tiles have half the outputs and no cluster shares their copies, so a pass's inputs are read twice as often as by the tiles of 128 and 160 rows
+/// and four times as often as by that of 176. That costs nothing while they lie in the GPU's second-level cache beside the weights; past it every tile waits for the GPU's memory. On an H100 PCIe (2026-12-26, eight shapes
+/// at up to 2,048 rows, four layouts) the tall tile was the faster one or level up to 16.8 MB of inputs, a little slower from 20 on, and by far the slower from 41 on.
+const TALL_INPUTS: usize = 9_000_000;
+
 /// The most rows of a head's launch (`DenseHopper::run_wide`): the first tile's.
 pub const HEAD_ROWS: usize = TILES[0].rows;
 
@@ -339,11 +344,15 @@ pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
 
 /// The tile (`TILES`) of a product of `m` rows by a matrix of `rows` rows and `cols` columns: the one that holds them in the fewest tiles, the smallest of those. By the smallest one alone for a matrix under 20 million
 /// weights, whose shares a processor are short: there the larger ones were no faster. `kinds`: how many of the tiles the layout has. In place of that one the tall tile, where the layout has it, if tall tiles have no more
-/// room for rows than those would (`TALL_LARGE` says which matrix does not): a tile costs its whole time however few rows it holds.
+/// room for rows than those would, for a tile costs its whole time however few rows it holds; not for a large matrix (`TALL_LARGE`), nor for more inputs than the GPU's cache has room for (`TALL_INPUTS`).
 fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
     let wide = if rows * cols < 20_000_000 { 0 } else { (0..kinds.min(TALL)).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0) };
     let room = |i: usize| m.next_multiple_of(TILES[i].rows);
-    let tall = kinds > TALL && room(TALL) <= room(wide) && (rows * cols < TALL_LARGE || m <= TALL_LONGEST) && tiles_of(TALL, rows, m) <= COUNTS;
+    let tall = kinds > TALL
+        && room(TALL) <= room(wide)
+        && (rows * cols < TALL_LARGE || m <= TALL_LONGEST)
+        && m * cols <= TALL_INPUTS
+        && tiles_of(TALL, rows, m) <= COUNTS;
     if tall {
         TALL
     } else {
@@ -707,14 +716,14 @@ mod tests {
             [65, 128, 129, 160, 161, 256, 257, 320, 321, 352, 448, 512, 1024, 1188, 2048].map(of),
             [128, 128, 160, 160, 176, 256, 160, 160, 176, 176, 160, 256, 176, 176, 176]
         );
-        // (the tall tile where its tiles have no more room than the others' would: a matrix of fewer weights at any length)
+        // (the tall tile where its tiles have no more room than the others' would: a matrix of fewer weights at any length that the GPU's cache holds the inputs of)
         let of = |m| TILES[tile(3840, 15360, m, TILES.len())].rows;
         assert_eq!(
             [128, 176, 177, 256, 257, 384, 480, 481, 512, 528, 704, 705, 768, 1024, 1056, 2048].map(of),
-            [128, 176, 256, 256, 160, 128, 160, 256, 256, 176, 176, 256, 256, 256, 176, 256]
+            [128, 176, 256, 256, 160, 128, 160, 256, 256, 176, 176, 160, 160, 176, 176, 176]
         );
         let of = |m| TILES[tile(3840, 4096, m, TILES.len())].rows;
-        assert_eq!([115, 128, 129, 256, 257, 384, 385, 512, 1024].map(of), [128, 128, 256, 256, 128, 128, 256, 256, 256]);
+        assert_eq!([115, 128, 129, 256, 257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 128, 128, 256, 256, 256, 256, 128]);
         // (without it, a development build's)
         let of = |m| TILES[tile(3840, 15360, m, TALL)].rows;
         assert_eq!([177, 256, 512, 1024].map(of), [128, 128, 176, 176]);
