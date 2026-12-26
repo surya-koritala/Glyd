@@ -2708,6 +2708,9 @@ pub struct Dyn {
     row_procs: Vec<Option<crate::sampler::Proc>>,
     /// The draws the next launched step makes itself, one for each of its sampled rows (`ModelStep::draw_rows`).
     row_draws: Vec<Option<crate::sampler::Draw>>,
+    /// What is put on those rows themselves before (`ModelStep::lay`), and the lists that go to the GPU for it.
+    row_laid: Vec<Option<crate::sampler::Proc>>,
+    laid: Option<crate::kern::LaidRows>,
     procg: Option<crate::kern::ProcGpu>,
     sums: Option<Buf>,
     /// The room a prompt's log-probabilities are made in, by its own passes (src/dynamic/score.rs).
@@ -4264,6 +4267,8 @@ impl Dyn {
             status_from: None,
             row_procs: Vec::new(),
             row_draws: Vec::new(),
+            row_laid: Vec::new(),
+            laid: None,
             procg: None,
             sums: None,
             score: None,

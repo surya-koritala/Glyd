@@ -625,8 +625,8 @@ impl Dyn {
         copy_d2d_async(f.kept.ptr + (at * w) as u64, from, n * w, s)
     }
 
-    /// The draws of the last pass's `rows` head rows that the scheduler asked of the step (`ModelStep::draw_rows`) queued after its head: each in the place of its row's largest logit's token. Whether
-    /// there were any.
+    /// What the scheduler asked of the last pass's `rows` head rows queued after its head: what is put on them (`ModelStep::lay`), then the draws of them (`ModelStep::draw_rows`), each in the place of its
+    /// row's largest logit's token. Whether there was any.
     pub(super) fn queue_draws(&mut self, rows: usize) -> Result<bool> {
         let told = self.drawn.as_mut().map_or(Vec::new(), |x| x.take_checks());
         let (mut draws, mut checks) = (Vec::new(), Vec::new());
@@ -634,8 +634,11 @@ impl Dyn {
             checks.extend(told.get(r).copied().flatten().map(|c| crate::sampler::GuessCheck { draw: draws.len() as i32, ..c }));
             draws.push(crate::sampler::Draw { row: r as i32, ..d });
         }
+        let laid: Vec<_> = std::mem::take(&mut self.row_laid).into_iter().take(rows).enumerate().filter_map(|(r, p)| Some((r, p?))).collect();
+        // SAFETY: the pass's head is queued and holds `rows` rows; the step before this one, which laid the rows it had, was waited for.
+        unsafe { self.lay_on(&laid, rows)? };
         if draws.is_empty() {
-            return Ok(false);
+            return Ok(!laid.is_empty());
         }
         let Some(q) = self.follows.as_ref().map(|f| &f.draws) else { return err("draws asked of a step that makes none") };
         let bytes = DRAW * draws.len();

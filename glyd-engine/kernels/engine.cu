@@ -470,6 +470,76 @@ extern "C" __global__ void __launch_bounds__(256) proc_entries(const float* logi
     W[(size_t)r * V + t] = x;
 }
 
+// The same changes put on the model's row itself, for the token that the step chooses there (src/kern/mod.rs `LaidRows`): what draws from the row behind this (`draw_rows`), and the
+// steps behind that, find it as the request has it. Row r's changes go on head row src[r]: its mask as proc_fill reads it, its entries ent[from[r]] up to ent[from[r + 1]] with their biases
+// and scal[r] as proc_entries reads them, a token once; the bit of a token that is put back at 0 (flag 4) is set in the mask. The entries come first, while the row is the model's own, and
+// the tokens taken out after them. maxv[src[r]] and tok[src[r]] are then the changed row's largest and its token, of equal ones the smaller (all taken out: -inf and token 0). One block of
+// 1024 threads a row; V a multiple of 8.
+extern "C" __global__ void __launch_bounds__(1024) lay_rows(float* logits, int V, const int* src, const int* from, const unsigned* mask, int words, const int4* ent, const float* bias, const float4* scal, float* maxv, int* tok) {
+    __shared__ float most[32];
+    __shared__ int whose[32];
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, head = src[r];
+    float* row = logits + (size_t)head * V;
+    const unsigned* m = mask + (size_t)r * words;
+    const bool held = m[0] != 0u;
+    const float4 s = scal[r];
+    const int last = from[r + 1];
+    for (int i = from[r] + tid; i < last; i += blockDim.x) {
+        const int4 e = ent[i];
+        const unsigned said = (unsigned)e.w;
+        float x = row[e.x];
+        if (e.z & 1) x = __fadd_rn(x, bias[i]);
+        if (e.z & 4) x = 0.f;
+        if (e.z & 2) x = x > 0.f ? __fdiv_rn(x, s.x) : __fmul_rn(x, s.x);
+        if (said) x = __fsub_rn(x, __fadd_rn(s.y, __fmul_rn(s.z, __uint2float_rn(said))));
+        row[e.x] = x;
+    }
+    __syncthreads();
+    float best = -INFINITY;
+    int at = 0;
+    for (int c = tid; c * 8 < V; c += blockDim.x) {
+        float4* d = reinterpret_cast<float4*>(row + (size_t)c * 8);
+        const float4 a = d[0], b = d[1];
+        float p[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        const unsigned mb = held ? (m[1 + (c >> 2)] >> ((c & 3) * 8)) & 0xFFu : 0xFFu;
+        if (mb != 0xFFu) {
+#pragma unroll
+            for (int k = 0; k < 8; k++)
+                if (!((mb >> k) & 1u)) p[k] = -INFINITY;
+            d[0] = make_float4(p[0], p[1], p[2], p[3]);
+            d[1] = make_float4(p[4], p[5], p[6], p[7]);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+            if (p[k] > best) {
+                best = p[k];
+                at = c * 8 + k;
+            }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float x = __shfl_xor_sync(0xffffffffu, best, o);
+        const int t = __shfl_xor_sync(0xffffffffu, at, o);
+        if (x > best || (x == best && t < at)) {
+            best = x;
+            at = t;
+        }
+    }
+    if (lane == 0) {
+        most[warp] = best;
+        whose[warp] = at;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 1; i < (int)(blockDim.x >> 5); i++)
+            if (most[i] > best || (most[i] == best && whose[i] < at)) {
+                best = most[i];
+                at = whose[i];
+            }
+        maxv[head] = best;
+        tok[head] = at;
+    }
+}
+
 // A row's TOPK largest, of rows of V floats (a step's logits or W; V a multiple of 8 and at least TOPK): row r's, largest first, equal values by the smaller index (-0 and +0 equal), into tok
 // and val at row dst[r] (null: r). Four histograms of 8 bits each find the TOPK-th largest key (the high byte over the row, each next byte over the values whose higher bytes are those
 // found); one pass in index order takes every value above it and the first of those equal to it, by block-wide counts; a last step ranks the TOPK. One block of 1024 threads a row.

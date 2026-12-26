@@ -1301,7 +1301,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if headed && !KEYLESS.contains(&case) {
         e.few.way.set(crate::dynamic::read_rows::Way::Whole);
     }
-    // (requests whose draws a step can make itself, then those whose draws the host makes, each kind of them apart: one request of the host's among them has the host draw for all)
+    // (requests whose draws a step can make itself, then those whose draws the host makes, each kind of them apart: one request of the host's among them has the host draw for all. The rows that a penalty or a
+    // grammar changes are a step's too, unless GLYD_ENGINE_LAY_ROWS=0)
     let drawing: Vec<Vec<(&str, (Vec<u32>, Reply))>> = match headed {
         true => {
             let kinds = drawing_requests(vocab as usize, &e.desc().eos, &greedy)?;
@@ -1516,7 +1517,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         // (the drafter's own guesses, few of them kept of draws of a random model; then guesses from the replies themselves, one token in five another, so that draws after kept ones are made too)
         let held = if exact { usize::MAX } else { 0 };
         let (mut drafted, mut kept) = (0, 0);
-        for (g, by) in ["the step draws", "the host draws"].into_iter().enumerate() {
+        // (the second kind of requests: penalties and a grammar, whose rows the step draws from too where it puts what they change on them)
+        let lays = s.lays();
+        for (g, by) in ["the step draws", if lays { "the step draws from changed rows" } else { "the host draws" }].into_iter().enumerate() {
             let (own, n) = drawn(&mut s, g)?;
             // (the first token of a request alone is its prompt's, read by the same passes with guesses to come and without: held where the rows of the steps after it are not)
             fails += compare(g, &format!("alone, {by}, against no guess"), &own[0], &bare[g][0], if own_bits { usize::MAX } else { 1 });
@@ -1532,7 +1535,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
             s.knowing(Vec::new());
             fails += compare(g, &format!("at once, {by}, most guesses kept, against no guess"), &told, &bare[g][1], held);
             (drafted, kept) = (drafted + s.stats.drafts[1] - before[1], kept + s.stats.drafts[2] - before[2]);
-            if (n > 0) != (g == 0 && steps_draw) {
+            if (n > 0) != ((g == 0 || lays) && steps_draw) {
                 fails += 1;
                 println!("FAIL {case}: requests that draw, {by}: {n} tokens drawn by the steps");
             }

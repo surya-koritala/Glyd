@@ -1650,8 +1650,8 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   tokens say it: whether the last of the thinking's marks in them opens it). The budget and a grammar's wait then hold as in a chat.
 - A reply begun by a forced tool call has its thinking closed in the prompt (above), so there is none to bound. A reply held to a grammar that waits for the
   thinking (A grammar after the thinking, below) has its grammar start at the forced close as at any other: the budget bounds the wait.
-- A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
-  ahead of it, and a model with a draft model takes plain steps for it. A request with none runs as before, token for token.
+- A request with a budget has each token chosen once the one before it is known, since the mark may take a sample's place: its own row of the step waits for that,
+  the other requests' rows do not, and a model with a draft model guesses nothing for it. A request with none runs as before, token for token.
 - The usage of a chat on a model whose thinking the server follows has `completion_tokens_details.reasoning_tokens`: the reply's tokens of thinking, from the
   opening mark where the model wrote it to the closing mark, among `completion_tokens`. The Responses API has them as `output_tokens_details.reasoning_tokens`.
 - The tests: `a_thinking_past_its_budget_is_closed_and_the_answer_follows` and `the_thinking_is_followed_token_by_token` (the scheduler),

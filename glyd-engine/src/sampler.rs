@@ -309,6 +309,12 @@ impl Params {
         self.temperature > 0.0 && self.plain() && self.host_reason().is_none()
     }
 
+    /// Whether a token of the reply may turn on more than its own row of the model (a check's: `plain`, and a temperature or none).
+    #[cfg(feature = "dev")]
+    pub(crate) fn changes_rows(&self) -> bool {
+        !self.plain()
+    }
+
     /// Whether the token chosen turns on the model's row alone, not on the tokens before it, and stands as it was chosen.
     fn plain(&self) -> bool {
         self.repetition_penalty == 1.0
@@ -417,6 +423,19 @@ pub struct Resolved {
 }
 
 impl Proc {
+    /// What leaves `tok` alone on a row, whatever the model gives it: a token that is put in the reply in the place of a choice (`Sampler::forced`).
+    pub fn only(tok: u32) -> Proc {
+        Proc {
+            gram: None,
+            allowed: Some(std::sync::Arc::new(vec![tok])),
+            suppress: Vec::new(),
+            entries: vec![Entry { token: tok, bias: None, seen: false, said: 0, rescue: true }],
+            repetition: 1.0,
+            presence: 0.0,
+            frequency: 0.0,
+        }
+    }
+
     /// The request's changes for a row of `v` logits, as `Sampler::processed` makes them: the allowed list, the grammar's mask (waited for; where its worker died, the end tokens alone,
     /// as the grammar then gives) and the tokens held back taken out together; where that leaves no token under a grammar, its end tokens put back.
     pub fn resolve(&self, v: usize) -> Resolved {
@@ -1487,6 +1506,12 @@ impl Sampler {
     /// (`sched::Thinking::budget`, `after`): those stand in the place of what a row gives.
     pub fn chosen_by_the_step(&self) -> bool {
         !self.host && !self.changes() && self.p.thinking.as_ref().is_none_or(|t| t.budget.is_none() && t.after.is_empty())
+    }
+
+    /// Whether a step can choose this request's tokens itself, whatever the tokens so far have changed on the row, where it puts that on the row first (`proc`, `sched::ModelStep::lay`). Each row's changes
+    /// are known once the token before it is read. Not where the draw reads the row on the host (`host_only`).
+    pub fn laid_by_the_step(&self) -> bool {
+        !self.host
     }
 
     /// The draw for a step to make, `ahead` draws after the next one (a step in flight has those): the generator is left where it is, and goes on as each token is taken

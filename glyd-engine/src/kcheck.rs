@@ -287,6 +287,59 @@ fn proc_check(
     Ok((checked, bad, sums, off, worst))
 }
 
+/// The same changes put on the rows themselves (`LaidRows`), for the tokens that a step chooses where they are: of the rows `rows` (at `logits` on the device) all but one, in the other order than they
+/// stand in, a round of changes for each kind (`changes`). Each row is then the host's bit for bit (`Resolved::apply`), with its largest logit and that one's token beside it, and the row left out is as it
+/// was. And, as a fault, each row by the changes of the kind after its own: seen where the row is another. Returns the rows checked, those that differ, and those of the fault that were seen.
+fn laid_check(k: &Kern, dev: &Dev, logits: &Buf, v: usize, rows: &[(String, Vec<f32>)], name: &str, rnd: &mut dyn FnMut() -> u64) -> Result<[usize; 3]> {
+    use crate::sampler::Resolved;
+    let n = rows.len();
+    let mut told = [0usize; 3];
+    let mut g = crate::kern::LaidRows::new(v);
+    let (own, tok, val) = (Buf::zeroed(4 * n * v)?, Buf::zeroed(4 * n)?, Buf::zeroed(4 * n)?);
+    for round in 0..CHANGES {
+        let mut of = |more: usize| -> Vec<Resolved> { (0..n).map(|i| changes(i + round + more, v, rnd)).collect() };
+        let (res, other) = (of(0), of(1));
+        let out = if n > 1 { round % n } else { usize::MAX };
+        for (fault, by) in [(false, &res), (true, &other)] {
+            let list: Vec<(usize, &Resolved)> = by.iter().enumerate().rev().filter(|x| x.0 != out).collect();
+            let (mut w, mut gt, mut gv) = (vec![0f32; n * v], vec![-7i32; n], vec![-7f32; n]);
+            tok.write(0, &gt)?;
+            val.write(0, &gv)?;
+            // SAFETY: n rows of v logits, and a token and a logit for each; the stream was synchronized before the lists are written again and is before anything is read
+            unsafe {
+                crate::dev::copy_d2d_async(own.ptr, logits.ptr, 4 * n * v, dev.stream)?;
+                g.queue(k, dev, &list, own.ptr, (val.ptr, tok.ptr))?;
+            }
+            dev.sync()?;
+            own.read(0, &mut w)?;
+            tok.read(0, &mut gt)?;
+            val.read(0, &mut gv)?;
+            for (i, (label, row)) in rows.iter().enumerate() {
+                let (got, host) = (&w[i * v..(i + 1) * v], if i == out { row.clone() } else { res[i].apply(row) });
+                let same = got.iter().zip(&host).position(|(a, b)| a.to_bits() != b.to_bits());
+                if fault {
+                    told[2] += (i != out && same.is_some()) as usize;
+                    continue;
+                }
+                told[0] += (i != out) as usize;
+                // (the largest of a row that has no NaN: the smaller token of equal ones. A row left out keeps what stood there)
+                let best = if i == out { Some((-7, -7.0)) } else { host.iter().all(|x| !x.is_nan()).then(|| host_top(&host)[0]) };
+                let off = best.is_some_and(|b| b.0 != gt[i] || b.1.to_bits() != gv[i].to_bits());
+                if same.is_some() || off {
+                    told[1] += 1;
+                    println!(
+                        "DIFFERENT: {name}, {label}, changes of kind {} put on the row itself{}: first token that differs {same:?}, the largest {:?} on the GPU, {best:?} on the host",
+                        (i + round) % CHANGES,
+                        if i == out { " (left out)" } else { "" },
+                        (gt[i], gv[i])
+                    );
+                }
+            }
+        }
+    }
+    Ok(told)
+}
+
 /// A draw's questions of the row of `v` floats at `row` on the GPU (its largest at `maxv`) at temperature `t` against the host's of `host` (the
 /// same row: `sampler::emu`): the total of its weights; its bins for every token, for a min-p's floor past the 100th token's key, and for the largest bin's range by its
 /// keys' differing bits; and that range's tokens where they are SELECT_CAP or fewer. Each the host's bit for bit (whole numbers: no order of sums is the host's or the GPU's). The
@@ -618,6 +671,7 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
     let (mut made, mut unlike) = (0usize, 0usize);
     let (mut guessed, mut astray) = (0usize, 0usize);
     let mut by_lists = [0usize; 3];
+    let mut laid = [0usize; 3];
     for (v, name) in [(151_936usize, "a vocabulary"), (64, "64 values"), (72, "72 values"), (4096, "4,096 values")] {
         let mut rows: Vec<(String, Vec<f32>)> = Vec::new();
         // a spread of values (the sum of three uniforms: roughly a bell)
@@ -744,6 +798,8 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         {
             let (c, b, s, o, w) = proc_check(&k, dev, &logits, v, &rows, name, &mut rnd)?;
             (pchecked, pbad, psums, poff, pworst) = (pchecked + c, pbad + b, psums + s, poff + o, pworst.max(w));
+            let c = laid_check(&k, dev, &logits, v, &rows, name, &mut rnd)?;
+            laid = std::array::from_fn(|i| laid[i] + c[i]);
         }
         // a draw's questions of the model's rows, each of whose largest is a number, about the largest the argmax leaves
         for (i, (label, row)) in rows.iter().enumerate() {
@@ -853,6 +909,10 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
                 t.stop(dev.stream)? / 50.0
             };
         }
+        println!(
+            "changes put on a step's rows themselves: {} rows against the host's, {} differ; by the changes of another kind, a fault: {} of {} seen",
+            laid[0], laid[1], laid[2], laid[0]
+        );
         println!("a drafter's drawn guesses: {guessed} against the host's, {astray} differ");
         println!("guesses checked by what they were drawn from: {} against the host's, {} of them kept, {} differ", by_lists[0], by_lists[1], by_lists[2]);
         println!(
@@ -906,7 +966,16 @@ pub fn topk_check(dev: &Dev) -> Result<bool> {
         "the rows the draws see: {pchecked} rows with changes of {CHANGES} kinds (masks, penalties, biases, ends put back, each change alone) checked against the host's, {pbad} differ (the row bit for bit, its 64 largest); \
          {psums} draw's questions of those rows and the model's (totals, bins, tokens) checked, {poff} not the host's bit for bit; {ms:.3} ms to make a step's {rows} rows of {v} and their candidates"
     );
-    Ok(bad == 0 && off == 0 && pbad == 0 && poff == 0 && unlike == 0 && astray == 0 && by_lists[2] == 0 && by_lists[1] > 0)
+    Ok(bad == 0
+        && off == 0
+        && pbad == 0
+        && poff == 0
+        && unlike == 0
+        && astray == 0
+        && by_lists[2] == 0
+        && by_lists[1] > 0
+        && laid[1] == 0
+        && 2 * laid[2] > laid[0])
 }
 
 #[cfg(test)]

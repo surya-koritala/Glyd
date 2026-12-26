@@ -14347,7 +14347,9 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
 /// document against its schema, no row read on the host at once or alone, and each request at once against its run alone: token for token, and its log-probabilities to the bit,
 /// where a step's rows are each their own pass's bits (prompts one a pass,
 /// GLYD_ENGINE_BATCH_PREFILL=0, as `usercheck` holds them, and 16 users or fewer: the rows a pass keeps the bits of; more are counted here), else counted (a prompt run beside others
-/// rounds its rows' values otherwise, #528, and a drawn token may then differ). Then the host's time a step both ways, on this model and for 8 and 64 rows of a vocabulary of V (262,144 by default: the rows of
+/// rounds its rows' values otherwise, #528, and a drawn token may then differ). Then the same requests at once, with no log-probabilities, their tokens chosen by the steps, launched ahead of
+/// each other, what each request changes put on its row there (`sched::ModelStep::lay`, `choose`): the host's replies, most of the changed rows' tokens chosen once the step before had landed, and as a
+/// fault other replies with the changes left off. Then the host's time a step both ways, on this model and for 8 and 64 rows of a vocabulary of V (262,144 by default: the rows of
 /// requests with the penalties, a bias and a top-k, half of them an allowed list of half the tokens) read and drawn on the host, or made on the GPU and drawn from their candidates.
 pub fn sample_check(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
@@ -14419,17 +14421,29 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         adapter: 0,
     };
     type Got = (Vec<u32>, Vec<Lp>, Finish);
-    // the requests `which` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
-    let run = |e: &mut Dyn, which: &[usize]| -> Result<(Vec<Got>, crate::sched::Stats)> {
+    /// Who chooses the tokens: as the engine does it by itself; the host, or the steps launched ahead of each other, of every request; and so with what the requests change left off their rows (the fault).
+    #[derive(Clone, Copy, PartialEq)]
+    enum By {
+        Own,
+        Host,
+        Steps,
+        Fault,
+    }
+    // the requests `asks` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
+    let serve = |e: &mut Dyn, asks: &[(usize, Reply)], by: By| -> Result<(Vec<Got>, crate::sched::Stats)> {
         let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, k).keeping(false);
-        let rxs: Vec<_> = which
+        if by != By::Own {
+            s = s.overlapping(by != By::Host).laying(by != By::Host);
+            s.lay_nothing(by == By::Fault);
+        }
+        let rxs: Vec<_> = asks
             .iter()
-            .map(|&u| {
+            .map(|(u, reply)| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 s.submit(Submit {
-                    prompt: prompts[u].clone(),
-                    reply: reply(u),
+                    prompt: prompts[*u].clone(),
+                    reply: reply.clone(),
                     out: tx,
                     abort: Default::default(),
                     resumed: Default::default(),
@@ -14462,6 +14476,9 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
             })
             .collect::<Result<Vec<Got>>>()?;
         Ok((got, s.stats))
+    };
+    let run = |e: &mut Dyn, which: &[usize]| -> Result<(Vec<Got>, crate::sched::Stats)> {
+        serve(e, &which.iter().map(|&u| (u, reply(u))).collect::<Vec<_>>(), By::Own)
     };
     let all: Vec<usize> = (0..users).collect();
     e.host_sampling = false;
@@ -14559,6 +14576,38 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
     if st_gpu.row_reads > 0 {
         println!("FAIL {} rows read on the host with the rows made on the GPU (none is to be)", st_gpu.row_reads);
         fails += 1;
+    }
+    // (the tokens of every request chosen by the steps, each launched ahead of the landing of the one before it: with no log-probabilities, which are the host's to make)
+    let quiet: Vec<(usize, Reply)> = (0..users).map(|u| (u, Reply { logprobs: None, ..reply(u) })).collect();
+    let changed: Vec<bool> = quiet.iter().map(|(_, r)| r.params.changes_rows()).collect();
+    let lays = e.as_step(users)?.is_some_and(|(_, step)| step.overlaps() && step.lays_rows());
+    if !lays {
+        println!("NOT CHECKED {case}: its steps are not launched ahead, or do not choose the tokens of rows that requests change");
+    } else {
+        let ((host, _), (steps, st), (fault, _)) = (serve(&mut e, &quiet, By::Host)?, serve(&mut e, &quiet, By::Steps)?, serve(&mut e, &quiet, By::Fault)?);
+        let apart = |got: &[Got], of: bool| (0..users).filter(|&u| changed[u] == of && got[u].0 != host[u].0).collect::<Vec<_>>();
+        let (off, plain) = (apart(&steps, true), apart(&steps, false));
+        let (seen, others) = (apart(&fault, true).len(), apart(&fault, false).len());
+        let n = changed.iter().filter(|&&c| c).count();
+        // (chosen late, the most of them: the steps were launched ahead with such requests among them)
+        let late = st.laid[1] > st.laid[0] && st.laid[1] > 0;
+        let same = off.is_empty() && plain.is_empty();
+        let word = match late && 2 * seen > n && (others == 0 || !strict) {
+            false => "FAIL",
+            true if same => "PASS",
+            true if strict => "FAIL",
+            true => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
+        println!(
+            "{word} {n} requests that change their rows and {} that do not, their tokens chosen by the steps, launched ahead: {} replies not the host's{}; {} tokens of changed rows chosen with the step, {} \
+             once the step before had landed; with the changes left off, a fault: {seen} of the {n} and {others} of the others are other replies",
+            users - n,
+            off.len() + plain.len(),
+            if same { String::new() } else { format!(" (requests {off:?} and {plain:?})") },
+            st.laid[0],
+            st.laid[1]
+        );
     }
     // (--split CUT [--devices A,B] or --tp A,B: the same requests on the model cut into stages or across GPUs, each against one GPU's reply alone, to the bit)
     let (cuts, devices) = crate::dynamic::split::split_args(a)?;
