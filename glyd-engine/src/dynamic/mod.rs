@@ -1282,6 +1282,15 @@ impl Stage {
 }
 
 impl Op {
+    /// The matrices of a gated mix of the residual's streams: the down product's, the up product's and, before a layer's half, the inject product's.
+    pub(crate) fn gated_mix(&self) -> Option<(usize, usize, Option<usize>)> {
+        match *self {
+            Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => Some((down, up, Some(inject))),
+            Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => Some((down, up, None)),
+            _ => None,
+        }
+    }
+
     /// The matrix the operation multiplies by, the ring it reads or writes, the state it carries.
     pub(crate) fn mats(&self) -> Vec<usize> {
         match *self {
@@ -1465,6 +1474,8 @@ struct Part {
     ram: Option<crate::dense_ram::DenseRam>,
     /// The tables read by rows held on the host (`ModelDesc::host`, src/dynamic/tables.rs), by matrix.
     host: Vec<(usize, tables::HostTable)>,
+    /// The bf16 values the checkpoint holds of the gated mixes' matrices, by matrix, from the load to `Dyn::hold_mixes`, which takes them (`mix_values`).
+    mixes: std::collections::BTreeMap<usize, Vec<u16>>,
     slots: Vec<Buf>,
     logits: LogitRows,
     tok: Buf,
@@ -1530,7 +1541,7 @@ impl Part {
         let mut small_sc = l.small_sc;
         small_sc.resize_with(l.small.len(), || None);
         let plans = fuse::Plans::new(l.mats.iter().map(Mat::fused).collect());
-        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, slots, logits, tok, val, plans })
+        Ok(Part { d, mats: l.mats, f8: l.f8, moe: l.moe, small: l.small, small_sc, ram: l.ram, host: l.host, mixes: l.mixes, slots, logits, tok, val, plans })
     }
 }
 
@@ -2362,7 +2373,16 @@ fn load_part(
         })
         .collect::<Result<_>>()?;
     let moe = experts(&ck, layout)?;
-    Part::from_loaded(d, Loaded { mats, small, small_sc, moe, ram, host, ..Loaded::default() }, rows, out)
+    let mixes = if crate::mix_parts::plain::own_values(dev) && !rows::exact() { mix_values(&ck, &d, v7.is_some(), want)? } else { Default::default() };
+    Part::from_loaded(d, Loaded { mats, small, small_sc, moe, ram, host, mixes, ..Loaded::default() }, rows, out)
+}
+
+/// The down and up matrices of the gated mixes of `d` in bf16 as the checkpoint has them, those `want` names: for the kernels that multiply by them so (`mix_parts::plain`), which the codes of the same matrices, made at the load at
+/// the nearest, would give a rounding that a release does not have. Not one that a save (`saved`) holds packed: its codes are all there is of it.
+fn mix_values(ck: &Checkpoint, d: &ModelDesc, saved: bool, want: Option<&[bool]>) -> Result<std::collections::BTreeMap<usize, Vec<u16>>> {
+    let packed = |k: usize| saved && d.mats[k].members.iter().any(|m| ck.get(&format!("{}.glyd_data", m.trim_end_matches(".weight"))).is_some());
+    let mixes = d.layers.iter().flatten().filter_map(Op::gated_mix).flat_map(|(down, up, _)| [down, up]);
+    mixes.filter(|&k| want.is_none_or(|w| w[k]) && !packed(k)).map(|k| Ok((k, crate::weights::item_words_as(ck, &d.mats[k], &d.stored)?))).collect()
 }
 
 /// What a family's loader puts on the GPU for its description: the matrices, the FP8 ones, the small tensors, the blocks of experts.
@@ -2378,6 +2398,8 @@ pub struct Loaded {
     pub moe: Vec<Box<dyn MoeBlock>>,
     /// The tables read by rows held on the host, by matrix (src/dynamic/tables.rs).
     pub host: Vec<(usize, tables::HostTable)>,
+    /// `Part::mixes`; empty: none, and the mixes are of what their packs hold.
+    pub mixes: std::collections::BTreeMap<usize, Vec<u16>>,
 }
 
 /// A draft model on the executor: its part, its tokens a round, and the positions [the queries', the last key's] its attention reads at; a draft head's
@@ -3789,7 +3811,15 @@ impl Dyn {
         st: Stage,
         o: &Opts,
     ) -> Result<Dyn> {
-        Dyn::from_parts(dev, d, Loaded { mats, f8, small, small_sc: Vec::new(), moe, ram: None, host: Vec::new() }, ropes, layout, st, o)
+        Dyn::from_parts(
+            dev,
+            d,
+            Loaded { mats, f8, small, small_sc: Vec::new(), moe, ram: None, host: Vec::new(), mixes: Default::default() },
+            ropes,
+            layout,
+            st,
+            o,
+        )
     }
 
     /// A model its family's loader put on the GPU, whatever it holds (`Loaded`).
@@ -5078,17 +5108,15 @@ impl Dyn {
         self.kqx.as_ref().ok_or_else(|| Error("a gated residual, n-gram embedding or mean-pooled indexer in a model loaded without its kernels".into()))
     }
 
-    /// The matrices of the gated mixes made in plain bf16 beside their packs, where this engine runs them by those (`mix_parts::plain`): the model's, and those of its own draft head.
+    /// The matrices of the gated mixes made in plain bf16 beside their packs, where this engine runs them by those (`mix_parts::plain`): the model's, and those of its own draft head. The checkpoint's own values where the load kept them
+    /// (`Part::mixes`), whose room on the host is given back here.
     fn hold_mixes(&mut self) -> Result<()> {
         let Some(mut k) = self.mix.take() else { return Ok(()) };
-        for p in std::iter::once(&self.big).chain(self.draft.as_ref().map(|x| &x.p)) {
-            for op in p.d.layers.iter().flatten() {
-                let m = match *op {
-                    Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => p.mix_mats(down, up, Some(inject)),
-                    Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => p.mix_mats(down, up, None),
-                    _ => None,
-                };
-                m.map_or(Ok(()), |m| k.hold(self.dev.stream, &m))?;
+        for p in std::iter::once(&mut self.big).chain(self.draft.as_mut().map(|x| &mut x.p)) {
+            let own = std::mem::take(&mut p.mixes);
+            for (down, up, inject) in p.d.layers.iter().flatten().filter_map(Op::gated_mix) {
+                let Some(m) = p.mix_mats(down, up, inject) else { continue };
+                k.hold(self.dev.stream, &m, own.get(&down).zip(own.get(&up)).map(|(a, b)| [&a[..], &b[..]]))?;
             }
         }
         self.mix = Some(k);

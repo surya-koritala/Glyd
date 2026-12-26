@@ -1,6 +1,7 @@
 //! `mixcheck`'s part for the mixes by matrices in plain bf16 (`plain::Plain`), on a whole Hopper GPU, beside the launches an engine made such a pass with before any of the kernels here.
 //!
-//! The planted fault (`--plant plain`): in one run an eighth of the columns of the down product's last output are zero, which is what its sums are where one block of a cluster is not heard.
+//! The planted fault (`--plant plain`): in one run an eighth of the columns of the down product's last output are zero, which is what its sums are where one block of a cluster is not heard;
+//! and the run whose values are given beside a pack (`Plain::hold`) is given the codes' own.
 
 use super::super::plain::{here, takes, Plain};
 use super::many::Case;
@@ -37,11 +38,15 @@ pub(super) fn check(dev: &Dev, c: &Case, rows: &[usize], planted: bool, clock: O
     outputs.few_by_outputs(true);
     plain.few_by_outputs(false);
     for p in [&mut plain, &mut outputs] {
-        (0..c.held.len()).try_for_each(|i| p.hold(s, &mats(i, true)))?;
+        (0..c.held.len()).try_for_each(|i| p.hold(s, &mats(i, true), None))?;
     }
+    // the values given beside a pack are those multiplied by, not its codes': the first mix with its down product's halved, off the exact mix of these no further than the codes' own run is off theirs
+    let half: Vec<u16> = c.hats[0].iter().map(|&v| if v & 0x7f80 > 0x0080 { v - 0x0080 } else { v & 0x8000 }).collect();
+    let mut given = Plain::load(dev)?;
+    given.hold(s, &mats(0, true), Some([if planted { c.hats[0] } else { &half }, c.hats[1]]))?;
     let lost = if planted {
         let mut p = Plain::load(dev)?;
-        p.hold(s, &mats(0, true))?;
+        p.hold(s, &mats(0, true), None)?;
         dev.sync()?;
         p.lose(&mats(0, true), rank - 1)?;
         Some(p)
@@ -78,8 +83,15 @@ pub(super) fn check(dev: &Dev, c: &Case, rows: &[usize], planted: bool, clock: O
             }
         }
     }
+    let (mut values, mut codes, by_values) = (Off::<1>::new(), Off::<1>::new(), of(&given, 0, 64, true)?);
+    for row in [0usize, 7, 31, 63] {
+        let xr = &xs[row * k..(row + 1) * k];
+        values.row(c.shape, [&half, c.hats[1], c.hats[2]], xr, row, [&by_values]);
+        codes.row(c.shape, c.hats, xr, row, [&step]);
+    }
+    let own = (0..3).all(|part| values.rel(part)[0] <= codes.rel(part)[0] * 2.0 + 1e-6);
     // against the exact mix, each kind of pass beside the launches before
-    let (mut good, mut told) = (other == 0, Vec::new());
+    let (mut good, mut told) = (other == 0 && own, Vec::new());
     for (name, all, rows) in [("few", &few, &[0usize, 1, 2, 3][..]), ("step", &step, &[0, 7, 8, 31, 63]), ("many", &long, &[0, 63, 64, 200, LONG - 1])] {
         let mut off = Off::<2>::new();
         for &row in rows {
@@ -90,8 +102,12 @@ pub(super) fn check(dev: &Dev, c: &Case, rows: &[usize], planted: bool, clock: O
         told.push(format!("{name}: activation {}, weights {}, mix {}", two(off.rel(0)), two(off.rel(1)), two(off.rel(2))));
     }
     println!(
-        "{}   by plain matrices: {other} of {runs} runs with other bits; off the exact mix, so and before: {}",
+        "{}   by plain matrices: {other} of {runs} runs with other bits; by values given beside a pack {:.2e}, {:.2e}, {:.2e} off their exact mix{}; off the exact mix, so and before: {}",
         if good { "ok  " } else { "FAIL" },
+        values.rel(0)[0],
+        values.rel(1)[0],
+        values.rel(2)[0],
+        if own { "" } else { ", which is not theirs" },
         told.join("; ")
     );
     let Some(clock) = clock else { return Ok(good) };

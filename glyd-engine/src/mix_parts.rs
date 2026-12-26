@@ -144,9 +144,9 @@ impl MixParts {
         })
     }
 
-    /// The mix `m` made ready in plain bf16, where this engine has its mixes so and those kernels take it.
-    pub(crate) fn hold(&mut self, s: Stream, m: &Mats) -> Result<()> {
-        self.plain.as_mut().map_or(Ok(()), |p| p.hold(s, m))
+    /// The mix `m` made ready in plain bf16, where this engine has its mixes so and those kernels take it (`own`: `plain::Plain::hold`).
+    pub(crate) fn hold(&mut self, s: Stream, m: &Mats, own: Option<[&[u16]; 2]>) -> Result<()> {
+        self.plain.as_mut().map_or(Ok(()), |p| p.hold(s, m, own))
     }
 
     /// The kernels that run `m` by its matrices in plain bf16, where `hold` made them.

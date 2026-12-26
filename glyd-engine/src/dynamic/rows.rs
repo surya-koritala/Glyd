@@ -1389,17 +1389,11 @@ impl StepRoom {
 
     /// The bytes of the mixes of `d` in plain bf16, and of as many as a block of its own draft head has: one before each half of the block and the last (a model without such a head has them counted too).
     pub(crate) fn mixes(d: &super::ModelDesc) -> u64 {
-        use super::{HeadMix, Op, StreamsMix};
-        let of = |op: &Op| match *op {
-            Op::StreamsPre { mix: StreamsMix::Gated { down, .. }, .. } => Some((down, true)),
-            Op::StreamsHead { mix: HeadMix::Gated { down, .. }, .. } => Some((down, false)),
-            _ => None,
-        };
-        let one = |(down, inject): (usize, bool)| {
+        let one = |(down, _, inject): (usize, usize, Option<usize>)| {
             let rank = d.mats[down].rows;
-            crate::mix_parts::plain::takes(d.hidden, d.streams(), rank).then(|| crate::mix_parts::plain::bytes(d.hidden, rank, inject) as u64)
+            crate::mix_parts::plain::takes(d.hidden, d.streams(), rank).then(|| crate::mix_parts::plain::bytes(d.hidden, rank, inject.is_some()) as u64)
         };
-        let each = || d.layers.iter().flatten().filter_map(of).filter_map(one);
+        let each = || d.layers.iter().flatten().filter_map(super::Op::gated_mix).filter_map(one);
         each().sum::<u64>() + 3 * each().max().unwrap_or(0)
     }
 

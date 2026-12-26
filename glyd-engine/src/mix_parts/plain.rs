@@ -2,8 +2,9 @@
 //! product with its gates and the mean in another, for a step's rows and for a prompt's.
 //!
 //! The matrices of a mix are the smallest of a layer and its launches the most of a step: read as the pack's codes they are cut where a layout has its blocks, and what a block saves in memory it spends in turning codes into
-//! weights. In bf16 they are cut where the rows want it. A model's take little room beside its other weights (`bytes`), and a plan counts it (`StepRoom::mix_bytes`). The values are those the codes stand for, so a mix has other
-//! last bits than by the packed matrices and no other error; `--exact-replies` keeps the launches whose sums it was held to.
+//! weights. In bf16 they are cut where the rows want it. A model's take little room beside its other weights (`bytes`), and a plan counts it (`StepRoom::mix_bytes`). The values are the checkpoint's own where it holds these
+//! matrices in 16 bits, as a release does and every save of `glyd pack` (`hold`): no codes stand between them and the rows, whatever the level of the matrices beside them. Of a save that packed them they are those its codes
+//! stand for. `--exact-replies` keeps the launches whose sums it was held to, and with them the packed matrices.
 
 use super::*;
 use crate::dev::KernelArgs;
@@ -85,6 +86,11 @@ pub(crate) fn wanted() -> bool {
     crate::tune!("GLYD_ENGINE_MIX_PLAIN").as_deref() != Some("0")
 }
 
+/// Whether an engine on this GPU gives them the checkpoint's own values. GLYD_ENGINE_MIX_PLAIN=codes (a development build's): those of the packed matrices, to read the words of the one beside the other's.
+pub(crate) fn own_values(dev: &Dev) -> bool {
+    wanted() && here(dev) && crate::tune!("GLYD_ENGINE_MIX_PLAIN").as_deref() != Some("codes")
+}
+
 /// Whether these kernels take a mix of `streams` streams of `d` values at rank `rank`.
 pub(crate) fn takes(d: usize, streams: usize, rank: usize) -> bool {
     // (a cluster's blocks have equal shares of the columns, in stages of 64; the few rows' blocks have registers for as many columns, and either gate kernel for as wide a rank)
@@ -146,19 +152,24 @@ impl Plain {
         self.held.contains_key(&m.down.data)
     }
 
-    /// The matrices of `m` made in bf16, where these kernels take it.
-    pub(crate) fn hold(&mut self, s: Stream, m: &Mats) -> Result<()> {
+    /// The matrices of `m` made in bf16, where these kernels take it: of the checkpoint's own values where the caller has them (`own`: the down product's and the up product's), else of what the packed codes stand for.
+    pub(crate) fn hold(&mut self, s: Stream, m: &Mats, own: Option<[&[u16]; 2]>) -> Result<()> {
         let (k, rank) = (m.streams * m.d, m.down.rows as usize);
         if !takes(m.d, m.streams, rank) || (m.down.cols, m.up.rows, m.up.cols) != (k as i64, k as i64, rank as i64) || self.has(m) {
             return Ok(());
         }
         let row = k * 2;
         let (low, up) = (Buf::new((rank + if m.inject != 0 { STREAMS } else { 0 }) * row)?, Buf::new(k * rank * 2)?);
-        // SAFETY: live packs of those sizes, and buffers for all their rows; the inject matrix is [streams, k] in bf16.
-        unsafe {
-            for (w, to) in [(m.down, &low), (m.up, &up)] {
-                crate::fold::unpack(crate::fold::unpacker(w)?, w, 0, w.rows, to.ptr, s)?;
+        for (i, (w, to)) in [(m.down, &low), (m.up, &up)].into_iter().enumerate() {
+            match own.map(|x| x[i]) {
+                Some(v) if v.len() == k * rank => to.write(0, v)?,
+                Some(v) => return err(format!("a mix's matrix of {k} by {rank}, given {} values", v.len())),
+                // SAFETY: a live pack of that size, and a buffer for all its rows.
+                None => unsafe { crate::fold::unpack(crate::fold::unpacker(w)?, w, 0, w.rows, to.ptr, s)? },
             }
+        }
+        // SAFETY: the inject matrix is [streams, k] in bf16, its rows' place behind the down product's.
+        unsafe {
             if m.inject != 0 {
                 crate::dev::copy_d2d_async(low.ptr + (rank * row) as u64, m.inject, STREAMS * row, s)?;
             }
