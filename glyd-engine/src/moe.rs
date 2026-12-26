@@ -2338,6 +2338,19 @@ impl MoeLayer {
         Ok(Some(experts_tile::Call { up, down, layer, act: c.act, t, k, x, ids, wts, plan, board, a, slots, y }))
     }
 
+    /// Whether the experts of a pass of `t` rows take that launch on this GPU where its bits may be the row's (`MoeScratch::may_tile`), its room aside.
+    #[cfg(feature = "dev")]
+    pub(crate) fn tiled(&self, t: usize) -> Result<bool> {
+        let (c, whole) = (&self.cfg, |st: &ExpertStack| st.tp_rows == 0 && st.placed == 0);
+        let down = match &self.w.down {
+            Down::Block(d) if whole(d) => Some(&d.pack),
+            Down::Rows(_) => None,
+            _ => return Ok(false),
+        };
+        let layer = experts_tile::layer(&self.w.up.pack, down, c.experts, c.inter, &c.act).filter(|_| whole(&self.w.up));
+        layer.map_or(Ok(false), |l| experts_tile::choice(&l, (t, c.router.top_k), true))
+    }
+
     /// The second product of a call on Hopper by a matrix that leaves each pair's weighted row (every layout but the one by rows), and their sum: `rows` the activation's, `wts` the pairs' weights by their places,
     /// y [t, hidden].
     ///
