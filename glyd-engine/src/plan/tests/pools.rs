@@ -735,11 +735,12 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
             [vec![], vec!["--no-draft"]].map(|x| plan(&[&["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4"][..], &x].concat())).into();
         let head = with.head.held().unwrap_or_else(|| panic!("{machine}: {}", with.text()));
         assert!(head.places >= users && with.context >= PREFERRED_CTX, "{machine}: {}", with.text());
-        // (the context it says every user has without the head is that of a server that guesses by prompt lookup, whose steps take more room than those of one that guesses nothing)
-        let (other, token) = (head.instead_of.unwrap_or(with.context), users as u64 * n.per_token);
-        let fewer = without.context.checked_sub(other).unwrap_or_else(|| panic!("{machine}: {}", with.text())) as u64 * token;
-        assert!(fewer <= with.work - without.work + n.grain.max(n.page) as u64 * token, "{machine}: {}, and {}", with.text(), without.text());
-        assert!(head.instead_of.is_some() || fewer == 0, "{machine}: {}", with.text());
+        // (the context it says every user has without the head is one that a server without it has, named: left to itself such a server may give a little of it to longer passes)
+        let other = head.instead_of.unwrap_or(with.context);
+        let words = ["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4", "--no-draft", "--context", &other.to_string()].map(String::from);
+        let named = plan(&words.each_ref().map(|w| w.as_str()));
+        assert_eq!((named.context, named.users, named.level), (other, users, with.level), "{machine}: {}, and {}", with.text(), named.text());
+        assert!(head.instead_of.is_some() || without.context == with.context, "{machine}: {}", with.text());
         // (its guesses ride beside held rows, and a card the model just fits gives up tokens of context that nobody asked for, not guesses)
         assert_eq!((head.place, head.places), (0, h.places(users)), "{machine}: {}", with.text());
     }

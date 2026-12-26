@@ -1486,10 +1486,10 @@ pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize,
     Some(steps(pass).saturating_sub(steps(chunk)) + (pass.saturating_sub(chunk) * row) as u64)
 }
 
-/// Whether prompts share a pass by what it costs (`ModelStep::pass_fixed`) on a GPU of this compute capability and so many processors: a whole Hopper GPU. The other classes were not measured, and
-/// their recorded replies are of passes shared by `prefill_shared`.
-pub(super) fn shares_by_cost(cc: (i32, i32), sms: i32) -> bool {
-    cc == (9, 0) && sms >= 114
+/// Whether prompts share a pass by what it costs (`ModelStep::pass_fixed`) on a GPU of this code (`fold::gpu_code`) and so many processors: a whole Hopper GPU. A server of 1 to 16 users on a large
+/// GeForce card of the Ada generation gained nothing by it. The other classes were not measured, and their recorded replies are of passes shared by `prefill_shared`.
+pub(super) fn shares_by_cost(code: i64, sms: i32) -> bool {
+    crate::fold::whole_hopper(code, sms.into())
 }
 
 /// A development build's GLYD_ENGINE_BY_COST: prompts share a pass by its cost on any GPU (1) or on none (0), for the times and the replies of a class before and after. None: as its class does.
@@ -2508,11 +2508,11 @@ impl Dyn {
 
     /// Whether this engine's GPU takes every guess of a draft head (`takes_every_guess`).
     fn every_guess_here(&self) -> bool {
-        takes_every_guess(self.dev.cc_pair(), self.dev.sms)
+        takes_every_guess(self.gpu_code, self.dev.sms)
     }
 
     /// Whether a step may have `BLOCK_ROWS` rows whose logits are read (`head_rows`).
-    pub(super) fn wide_steps(&self) -> bool {
+    pub(crate) fn wide_steps(&self) -> bool {
         self.head_in_blocks() || self.every_guess_here()
     }
 
@@ -3764,14 +3764,15 @@ pub(crate) const BLOCK_ROWS: usize = 256;
 /// nothing for a rule that is about many.
 const EVERY_FROM: usize = 9;
 
-/// Whether a GPU of the compute capability `cc` and `sms` processors runs every guess of a draft head for every sequence of a step (`ModelStep::every_guess`), in steps of up to `BLOCK_ROWS` rows: 64 for 16
-/// sequences of three guesses each, 128 for 32. The running requests have their token and all their guesses first, and the prompts what is left. That holds for a whole Hopper GPU alone (measured on an H100 PCIe of
-/// 114 processors), and the guesses are fewer where the steps' own times say that fewer make clearly more tokens (`draft::each_all`). Other GPUs have 64 rows and the number that pays by the times (`draft::ahead`).
+/// Whether a GPU of the code `code` (`fold::gpu_code`) and `sms` processors runs every guess of a draft head for every sequence of a step (`ModelStep::every_guess`), in steps of up to `BLOCK_ROWS` rows: 64 for 16
+/// sequences of three guesses each, 128 for 32. The running requests have their token and all their guesses first, and the prompts what is left. That holds for a whole Hopper GPU (measured on an H100 PCIe of
+/// 114 processors; a server of 1 to 16 users on a large GeForce card of the Ada generation gained nothing by it), and the guesses are fewer where the steps' own times say that fewer make clearly more tokens
+/// (`draft::each_all`). Other GPUs have 64 rows and the number that pays by the times (`draft::ahead`).
 /// A development build's GLYD_ENGINE_EVERY_GUESS=0 turns it off, to compare, and =1 has it on any GPU, for the times and the replies of a class before and after.
-pub(crate) fn takes_every_guess(cc: (i32, i32), sms: i32) -> bool {
+pub(crate) fn takes_every_guess(code: i64, sms: i32) -> bool {
     match crate::tune!("GLYD_ENGINE_EVERY_GUESS").as_deref() {
         Some(way) => way != "0",
-        None => cc == (9, 0) && sms >= 114,
+        None => crate::fold::whole_hopper(code, sms.into()),
     }
 }
 
@@ -4976,7 +4977,7 @@ impl ModelStep for Dyn {
             || !self.prompts_together()
             || bound
             || exact()
-            || !by_cost_asked().unwrap_or_else(|| shares_by_cost(self.dev.cc, self.dev.sms))
+            || !by_cost_asked().unwrap_or_else(|| shares_by_cost(self.gpu_code, self.dev.sms))
         {
             return 0;
         }
@@ -6143,11 +6144,12 @@ mod step_room_tests {
         }
     }
 
-    /// A whole GPU of the generation where every guess was measured to pay takes them all; a slice of one, and every other generation, chooses by the times.
+    /// A whole GPU of the generation where every guess was measured to pay takes them all; a slice of one, and every other class, chooses by the times.
     #[test]
     fn a_whole_hopper_gpu_takes_every_guess() {
-        assert!([114, 132].map(|sms| takes_every_guess((9, 0), sms)) == [true; 2] && !takes_every_guess((9, 0), 60));
-        assert!([(8, 0), (8, 6), (8, 9), (10, 0), (12, 0)].iter().all(|&cc| !takes_every_guess(cc, 144)));
+        use crate::fold::{ADA, GEFORCE, HOPPER, L4, L40S};
+        assert!([114, 132].map(|sms| takes_every_guess(HOPPER, sms)) == [true; 2] && !takes_every_guess(HOPPER, 60));
+        assert!([80, 86, ADA, L4 + ADA, L40S + ADA, GEFORCE + ADA, 100, 120, GEFORCE + 86, GEFORCE + 120].iter().all(|&code| !takes_every_guess(code, 144)));
     }
 
     /// A model without experts guesses in steps of as many rows as its products take as few: 48 on a GPU where these were measured. Not in steps of the rows that keep their own pass's bits, which are 16

@@ -1401,11 +1401,12 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let most = crate::dynamic::guess_rows(e.desc(), blocks).min(crate::sched::ModelStep::chunk(&e));
     let each = if let (By::Head(k), true) = (who, blocks) { k } else { crate::plan::HEAD_GUESSES };
     let planned = crate::plan::head_places(users, most, each).min(most.saturating_sub(users));
-    let (places, experts) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts());
+    let (places, wide) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts() || blocks || e.wide_steps());
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if headed {
-        // (a head beside experts, or a block draft model, has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows of a pass of few)
-        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if experts || blocks { places } else { places.min(few.saturating_sub(users)) });
+        // (a head beside experts, a block draft model, or a head on a GPU that takes every guess, has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows of
+        // a pass of few)
+        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if wide { places } else { places.min(few.saturating_sub(users)) });
         fails += (rows != due) as usize;
         println!(
             "{} {case}: a step of all {users} users has rows for {rows} guesses, where {due} are due and places are kept for {places}",

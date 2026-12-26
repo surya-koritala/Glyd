@@ -139,6 +139,11 @@ pub(crate) fn whole_hopper(code: i64, sms: i64) -> bool {
     generation(code) == HOPPER && sms >= 114
 }
 
+/// Whether a GPU of this code and so many processors is a large GeForce card of the Ada generation: from an RTX 4080 SUPER's 80, the one that was measured, on.
+pub(crate) fn large_geforce_ada(code: i64, sms: i64) -> bool {
+    code == GEFORCE + ADA && sms >= 80
+}
+
 /// Whether the current context's GPU is one that `class` says yes to, by its code and its processors.
 pub(crate) fn here_is(class: impl Fn(i64, i64) -> bool) -> bool {
     this_gpu().and_then(|code| Ok(class(code, sm_count()?))).unwrap_or(false)

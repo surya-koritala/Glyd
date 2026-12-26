@@ -3036,7 +3036,7 @@ impl LoadPlan {
                 }
                 if let Some(ctx) = h.instead_of {
                     s += &format!(
-                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--no-draft gives them, or --context {ctx}, without the {})",
+                        ", loaded before the context took the memory: each user has {} tokens and not {ctx} (--context {ctx} gives them, without the {})",
                         self.context,
                         self.drafter()
                     );
@@ -7908,8 +7908,8 @@ pub mod sizing {
         // that follows them is, where it can follow them (`LevelOf::beside`). For more users than it guesses for (`own_draft_for`), or where it cannot follow, the plan has none, and the loader loads
         // none (src/cli.rs `open_lossy`))
         let draft = lv.draft.filter(|_| users == 1).unwrap_or(0) + lv.draft_model;
-        // (on a GPU that takes every guess a head has steps of more rows. A plan has the GPU's compute capability and not its processors: a slice of such a GPU keeps room that it does not use)
-        let every = devs.iter().any(|d| d.name == gpu && crate::dynamic::takes_every_guess(d.cc, i32::MAX));
+        // (on a GPU that takes every guess a head has steps of more rows. A plan has the GPU's compute capability and not its processors: a slice of a Hopper GPU keeps room that it does not use)
+        let every = devs.iter().any(|d| d.name == gpu && crate::dynamic::takes_every_guess(crate::fold::gpu_code(d.cc, &d.name), i32::MAX));
         let head = lv.head.as_ref().or(lv.beside.as_ref().filter(|_| users > 1 && own_draft_for(users, every)));
         let wider = head.filter(|_| every).map(|h| h.as_ref().map(HeadOf::every_guess).map_err(String::clone));
         let head = wider.as_ref().or(head);
@@ -11258,7 +11258,8 @@ mod tests {
     /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load);
     /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file;
     /// and 2026-12-25 for gemma-4-12B's plans of 4 users, and on an H100 of 16, which have its draft model beside them (`LevelOf::beside`),
-    /// and for the served plans on an H100, whose passes hold several whole prompts (`LoadPlan::pass`) and whose steps have room for every guess (`HeadOf::every_guess`).
+    /// and for the served plans on an H100, whose passes hold several whole prompts (`LoadPlan::pass`) and whose steps have room
+    /// for every guess (`HeadOf::every_guess`), and for the room of the lists that a draft head's guesses for sampled replies are drawn from.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

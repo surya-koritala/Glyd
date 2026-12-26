@@ -3583,7 +3583,10 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             "Not loaded for {} users: {by}, which guesses for one at a time beside {name}. The model's own draft head guesses for them all.",
             plan.users
         ));
-    } else if let Some(left) = draft_left(a, dir, crate::dynamic::takes_every_guess((crate::vendor::here().like)(gpu.cc), gpu.sms)).filter(|_| one.drafts) {
+    } else if let Some(left) =
+        draft_left(a, dir, crate::dynamic::takes_every_guess(crate::fold::gpu_code((crate::vendor::here().like)(gpu.cc), &gpu.name), gpu.sms))
+            .filter(|_| one.drafts)
+    {
         ui.borrow_mut().line(&left);
     }
     let store = ExpertStore::new();

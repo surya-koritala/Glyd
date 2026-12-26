@@ -260,9 +260,10 @@ pub(super) fn runs_of(rows: &[(usize, usize, usize)], single: impl Fn(usize) -> 
     out
 }
 
-/// Whether a GPU of this code (`fold::gpu_code`) and so many processors queues all of the head's passes behind the step they follow by itself: a whole Hopper GPU, an H100 PCIe's 114 or more.
+/// Whether a GPU of this code (`fold::gpu_code`) and so many processors queues all of the head's passes behind the step they follow by itself: a whole Hopper GPU, an H100 PCIe's 114 or more. (A server
+/// of 1 to 16 users on a large GeForce card of the Ada generation gained nothing by it.)
 pub(crate) fn behind_on(code: i64, sms: i64) -> bool {
-    crate::fold::generation(code) == crate::fold::HOPPER && sms >= 114
+    crate::fold::whole_hopper(code, sms)
 }
 
 /// Whether all of the head's passes are queued behind the step they follow, on the current GPU (`behind_on`). On the others, and with a development build's GLYD_ENGINE_HEAD_BEHIND=0, the first of them is,

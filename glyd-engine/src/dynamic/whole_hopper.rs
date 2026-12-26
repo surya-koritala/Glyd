@@ -7,7 +7,7 @@ use crate::kern::{causal_conv, glm, mamba2, mla_tiles, prompt_attn, qwen35, smal
 /// A GPU: its compute capability, processors and name.
 type Gpu = ((i32, i32), i32, &'static str);
 
-/// A rule of the table: what it chooses, whether a GPU takes it, and the classes beside Hopper that took it before.
+/// A rule of the table: what it chooses, whether a GPU takes it, and the classes beside Hopper that take it too.
 struct Part {
     name: &'static str,
     takes: fn(Gpu) -> bool,
@@ -36,7 +36,7 @@ const PARTS: [Part; 19] = [
         also: &["NVIDIA L4", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L40S"],
     },
     Part { name: "a draft head's passes behind the step", takes: |g| super::follow::behind_on(code(g), g.1.into()), also: &[] },
-    Part { name: "the mix by parts", takes: |(cc, sms, _)| crate::mix_parts::rows_of(cc, sms) > 0, also: &[] },
+    Part { name: "the mix by parts", takes: |g| crate::mix_parts::rows_of(code(g), g.1.into()) > 0, also: &["NVIDIA GeForce RTX 4080 SUPER"] },
     Part { name: "a prompt's scan by chunks", takes: |(cc, sms, _)| mamba2::beside_on(cc, sms), also: &[] },
     Part {
         name: "a prompt's delta rule in two passes",
@@ -48,7 +48,7 @@ const PARTS: [Part; 19] = [
     Part { name: "an attention over latents in tiles", takes: |(cc, sms, _)| mla_tiles::class_takes(cc, sms), also: &[] },
     Part { name: "a prompt's attention in tiles", takes: |g| prompt_attn::tiles_on(code(g), g.1), also: &["NVIDIA L40S"] },
     Part { name: "a prompt's rows under an indexer's budget in tiles", takes: |g| prompt_attn::by_position_on(code(g), g.1), also: &[] },
-    Part { name: "prompts that share a pass by its cost", takes: |(cc, sms, _)| super::rows::shares_by_cost(cc, sms), also: &[] },
+    Part { name: "prompts that share a pass by its cost", takes: |g| super::rows::shares_by_cost(code(g), g.1), also: &[] },
     Part {
         name: "a prompt's short convolutions in runs of its rows",
         takes: |g| causal_conv::across_rows(code(g), g.1.into()),
@@ -64,7 +64,7 @@ const PARTS: [Part; 19] = [
         takes: |g| crate::fold::prompt_kernel_on(code(g), g.1.into()),
         also: &["NVIDIA L4", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA L40S"],
     },
-    Part { name: "every guess of a draft head for every sequence", takes: |(cc, sms, _)| super::takes_every_guess(cc, sms), also: &[] },
+    Part { name: "every guess of a draft head for every sequence", takes: |g| super::takes_every_guess(code(g), g.1), also: &[] },
 ];
 
 const OTHERS: [Gpu; 8] = [
@@ -78,7 +78,7 @@ const OTHERS: [Gpu; 8] = [
     ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition"),
 ];
 
-/// Every whole Hopper GPU takes each of them, none with fewer processors than an H100 PCIe does, and another class only what it took before.
+/// Every whole Hopper GPU takes each of them, none with fewer processors than an H100 PCIe does, and another class only what the table says it takes.
 #[test]
 fn a_part_for_a_whole_hopper_gpu_is_taken_by_no_other() {
     for p in &PARTS {

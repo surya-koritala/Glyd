@@ -29,14 +29,16 @@ fn a_block(n: usize, cuts: usize, processors: usize) -> usize {
 /// The most rows by parts on any class: a block's most rows on one read of its weights. With more of them the launches these replace were the faster ones for the largest matrices.
 pub(crate) const ROWS_MOST: usize = ROWS[2];
 
-/// The GPU classes whose mixes run by parts: the class, the fewest processors of those measured, and the most rows of such a pass. A class belongs here once these took less time than the launches they replace at every
-/// number of rows up to that (`mixcheck`) and the whole model's replies, read against the release's own, are no further off with them. A GPU of a class with fewer processors gives each more of the blocks, which is
-/// another measurement: it keeps the launches it had, as every class that is not here does.
-const CLASSES: &[((i32, i32), i32, usize)] = &[((9, 0), 114, ROWS_MOST)];
-
-/// The most rows of a pass whose mixes run by parts on a GPU of the class `cc` with `sms` processors (`CLASSES`); 0: none do.
-pub(crate) fn rows_of(cc: (i32, i32), sms: i32) -> usize {
-    CLASSES.iter().find(|&&(class, fewest, _)| class == cc && sms >= fewest).map_or(0, |c| c.2)
+/// The most rows of a pass whose mixes run by parts on a GPU of the code `code` (`fold::gpu_code`) with `sms` processors; 0: none do. A class belongs here once these take less time than the launches they replace
+/// (`mixcheck`) and their sums are no further from the exact ones. That holds for a whole Hopper GPU, where a whole model's replies were read against the release's own too, and for a large GeForce card of the Ada
+/// generation (there but for four streams of 4,096 values at a rank of 512, the largest mix of the check, which takes a little more from 32 rows on). A GPU of a class with fewer processors gives each more of the
+/// blocks, which is another measurement: it keeps the launches it had, as every other class does.
+pub(crate) fn rows_of(code: i64, sms: i64) -> usize {
+    if crate::fold::whole_hopper(code, sms) || crate::fold::large_geforce_ada(code, sms) {
+        ROWS_MOST
+    } else {
+        0
+    }
 }
 
 /// `rows_of` this GPU. A development build's GLYD_ENGINE_MIX_PARTS=1 has them run so on any, 0 on none: for checks of a class, and for the time and the replies before and after.
@@ -44,7 +46,7 @@ pub(crate) fn most_rows(dev: &Dev) -> usize {
     match crate::tune!("GLYD_ENGINE_MIX_PARTS").as_deref() {
         Some("0") => 0,
         Some(_) => ROWS_MOST,
-        None => rows_of(dev.cc, dev.sms),
+        None => rows_of(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms.into()),
     }
 }
 
@@ -215,8 +217,10 @@ mod tests {
     /// By parts only where it was measured: the class, and as many processors at the least.
     #[test]
     fn a_mix_runs_by_parts_only_on_the_gpus_it_was_measured_on() {
-        assert_eq!([114, 132].map(|sms| rows_of((9, 0), sms)), [64, 64]);
-        assert_eq!([(8, 0), (8, 6), (8, 9), (12, 0)].map(|cc| rows_of(cc, 192)), [0, 0, 0, 0]);
+        use crate::fold::{ADA, GEFORCE, HOPPER, L4, L40S};
+        assert_eq!([114, 132, 60].map(|sms| rows_of(HOPPER, sms)), [64, 64, 0]);
+        assert_eq!([80, 128, 24].map(|sms| rows_of(GEFORCE + ADA, sms)), [64, 64, 0]);
+        assert_eq!([80, 86, ADA, L4 + ADA, L40S + ADA, 120].map(|code| rows_of(code, 192)), [0; 6]);
     }
 
     /// As few rows a block as leave each block a processor, and never more blocks for want of processors than the most rows make.
