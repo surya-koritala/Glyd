@@ -174,7 +174,8 @@ How another machine joins:
   connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
   and so has one that starts its part again for a new plan.
   Where the network reaches no more than half of the machines, it is rather the network than so many machines at once:
-  `up` says `HOLDING` and moves no layers for three minutes. The time for which the first machine itself slept or stood
+  `up` says `HOLDING` and moves no layers for three minutes. In a cluster of two machines that is so for the other machine
+  alone: one that the network does not reach has the three minutes there. The time for which the first machine itself slept or stood
   still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
 - `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
   no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
