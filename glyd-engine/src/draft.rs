@@ -302,6 +302,8 @@ pub struct Pace {
     /// the better.
     now: f32,
     clocked: bool,
+    /// Whether a size past 64 rows, and larger than those that ran of late, is taken for what these say of a row (`Pace::ONWARD`): so with a draft head's guesses.
+    onward: bool,
     /// Whether a step has none of the sizes of `BETWEEN` (`without_between`).
     padded: bool,
     /// A check's own times, which no step changes.
@@ -317,6 +319,7 @@ impl Default for Pace {
             down: Pace::ROW,
             now: 1.0,
             clocked: false,
+            onward: false,
             padded: false,
             #[cfg(any(test, feature = "dev"))]
             still: false,
@@ -327,17 +330,25 @@ impl Default for Pace {
 impl Pace {
     /// The times of steps that carry a draft head's guesses. Every sequence has some at almost every step, so the sizes to choose between are the one that runs and its neighbours, the smaller ones as
     /// much as the larger: a smaller one too is taken for cheap until a step has shown its time (else a size a little too large, once run, is never left), and what a step showed is remembered for some
-    /// two hundred steps, so that the sizes that do not pay are tried seldom.
+    /// two hundred steps, so that the sizes that do not pay are tried seldom. A development build's GLYD_ENGINE_STEP_ONWARD=0: one past 64 rows that has not run is taken for what `Pace::ROW` says, whatever the others took, to compare.
     pub fn of_heads() -> Pace {
-        Pace { keep: 1.0 - 1.0 / 256.0, down: 0.25, clocked: true, ..Pace::default() }
+        let onward = crate::tune!("GLYD_ENGINE_STEP_ONWARD").as_deref() != Some("0");
+        if !onward {
+            eprintln!("glyd: a step past 64 rows that has not run is held for dear whatever the others took (GLYD_ENGINE_STEP_ONWARD=0)");
+        }
+        Pace { keep: 1.0 - 1.0 / 256.0, down: 0.25, clocked: true, onward, ..Pace::default() }
     }
 
     /// What a row adds to a step's time where no step has shown it, as a share of a step of one row's. Low on purpose: a size is tried where it might pay, and its
     /// own time is known from then on. Measured on an RTX 4080 SUPER, Gemma 4 12B at four bits: 0.02 to 0.05.
     const ROW: f32 = 0.03;
-    /// The same of a size past 64 rows up to 128 where those between them are run (`BETWEEN`): less than any GPU that runs them takes. With `ROW` the next size up would be held for dearer than it is, and a server that runs 64 or 80
-    /// rows would never see that 96, 112 or 128 make more tokens in their time.
+    /// The same of a size past 64 rows up to 128 where those between them are run (`BETWEEN`), less than any GPU that runs them takes; and of any size past 64 with a draft head's guesses where one size alone has run. With `ROW` the
+    /// next size up would be held for dearer than it is, and a server that runs 64 or 80 rows would never see that 96, 112 or 128 make more tokens in their time.
     const ROW_BETWEEN: f32 = 0.005;
+    /// What a row past the largest size that ran of late adds to a step of more than 64 with a draft head's guesses, as a share of what one added between the two largest that did. A GPU's own steps say what its rows cost: one number for all of
+    /// them is too dear for a fast one, whose server then stays at 64 rows and never sees that 128 make more tokens in their time, and too cheap for a slow one, which tries them again and again. Less than all of it, so that a size
+    /// that may pay is run once; from then on its own time stands. Up to 64 rows `ROW` stays, which was measured there: a cheaper price has a head whose guesses are of no use try more of them.
+    const ONWARD: f32 = 0.5;
     /// What a step's weight keeps at each later step: a size not run for some hundred steps is known no better than by `ROW` from the others.
     const KEEP: f32 = 1.0 - 1.0 / 32.0;
     /// The steps the estimate from the other sizes stands for against a size's own.
@@ -389,9 +400,16 @@ impl Pace {
         }
         // (from the size seen most lately and most often)
         let (from, &(w, t)) = self.seen.iter().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).expect("sizes");
+        // (a larger step past 64 rows with a draft head's guesses: by what a row added between the two sizes below it that ran; for cheap where only one did)
+        let onward = self.onward && LADDER[i] > 64 && i > from && w > 0.0;
+        let mut below = (0..i).rev().filter(ran);
+        if let (true, Some(b), Some(a)) = (onward, below.next(), below.next()) {
+            let row = (self.seen[b].1 - self.seen[a].1).max(0.0) / (LADDER[b] - LADDER[a]) as f32;
+            return self.seen[b].1 + Self::ONWARD * row * (LADDER[i] - LADDER[b]) as f32;
+        }
         let row = match i < from && w > 0.0 {
             true => self.down,
-            false if !self.padded && (65..=128).contains(&LADDER[i]) => Self::ROW_BETWEEN,
+            false if onward || !self.padded && (65..=128).contains(&LADDER[i]) => Self::ROW_BETWEEN,
             false => Self::ROW,
         };
         let near = |s: usize| 1.0 + row * LADDER[s] as f32;
@@ -1759,30 +1777,60 @@ mod tests {
     }
 
     /// Thirty-two sequences whose guesses are worth less and less settle on a size that makes as many tokens in its time as the best one, from a start that knows no time: all 128 rows where a step's time hardly goes with its
-    /// rows, one of the sizes between where it does, and none past 64 where a row is dear. The sizes that do not pay are run seldom.
+    /// rows, one of the sizes between where it does and the GPU has them, and none past 64 where a row is dear or a step past 64 takes twice the time. The sizes that do not pay are run seldom.
     #[test]
     fn many_sequences_settle_on_the_size_that_makes_the_most_tokens() {
         let gains: Vec<Vec<f32>> = (0..32).map(|r| [0.95, 0.75, 0.5].map(|g| g * (1.0 - 0.02 * (r % 16) as f32)).to_vec()).collect();
         let mut sorted: Vec<f32> = gains.iter().flatten().copied().collect();
         sorted.sort_by(|a, b| b.total_cmp(a));
         let made = |n: usize| 32.0 + sorted[..n - 32].iter().sum::<f32>();
-        let mut settled = Vec::new();
-        for row in [0.002, 0.008, 0.012, 0.016, 0.02, 0.03, 0.05] {
-            let time = |size: usize| 1.0 + row * size as f32;
-            let (mut pace, mut ran, mut tokens, mut spent) = (Pace::of_heads(), [0usize; LADDER.len()], 0.0, 0.0);
-            for i in 0..1500 {
-                let rows = 32 + ahead(&gains, 96, |rows, _| pace.of(rows)).iter().sum::<usize>();
-                let size = pace.run_in(rows);
-                if i >= 200 {
-                    (ran[size], tokens, spent) = (ran[size] + 1, tokens + made(rows), spent + time(LADDER[size]));
+        // (what a row takes, and how many times as long a step past 64 rows is)
+        let costs = [(0.002, 1.0), (0.008, 1.0), (0.012, 1.0), (0.016, 1.0), (0.02, 1.0), (0.03, 1.0), (0.05, 1.0), (0.002, 1.25), (0.004, 2.0)];
+        for none in [false, true] {
+            let mut settled = Vec::new();
+            for (row, past) in costs {
+                let time = |size: usize| (1.0 + row * size as f32) * if size > 64 { past } else { 1.0 };
+                let (mut pace, mut ran, mut tokens, mut spent) = (Pace::of_heads().without_between(none), [0usize; LADDER.len()], 0.0, 0.0);
+                for i in 0..1500 {
+                    let rows = 32 + ahead(&gains, 96, |rows, _| pace.of(rows)).iter().sum::<usize>();
+                    let size = pace.run_in(rows);
+                    if i >= 200 {
+                        (ran[size], tokens, spent) = (ran[size] + 1, tokens + made(rows), spent + time(LADDER[size]));
+                    }
+                    pace.saw(rows, (time(LADDER[size]) * 6e6) as u64);
                 }
-                pace.saw(rows, (time(LADDER[size]) * 6e6) as u64);
+                let sizes = [32, 48, 64, 80, 96, 112, 128].into_iter().filter(|n| !(none && BETWEEN.contains(n)));
+                let best = sizes.map(|n| made(n) / time(n)).fold(0.0, f32::max);
+                assert!(tokens / spent > 0.99 * best, "{row} a row, {past} past 64, padded {none}: {} of {best}, {ran:?}", tokens / spent);
+                settled.push(LADDER[(0..LADDER.len()).max_by_key(|&s| ran[s]).expect("sizes")]);
             }
-            let best = [32, 48, 64, 80, 96, 112, 128].map(|n| made(n) / time(n)).into_iter().fold(0.0, f32::max);
-            assert!(tokens / spent > 0.99 * best, "{row} a row: {} of {best}, {ran:?}", tokens / spent);
-            settled.push(LADDER[(0..LADDER.len()).max_by_key(|&s| ran[s]).expect("sizes")]);
+            assert!(settled[0] == 128 && settled[6] <= 64 && settled[7] > 64 && settled[8] <= 64, "padded {none}: {settled:?}");
+            assert!(none || settled[2..5].iter().all(|n| BETWEEN.contains(n)), "{settled:?}");
         }
-        assert!(settled[0] == 128 && settled[2..5].iter().all(|n| BETWEEN.contains(n)) && settled[6] <= 64, "{settled:?}");
+    }
+
+    /// With a draft head's guesses a size past 64 rows that has not run is taken for half of what a row added between the two sizes below it that did, for cheap where only one did, and for its own time once it ran. The guesses from the
+    /// replies' own texts go by times that are kept for fewer steps, and take it for what they did.
+    #[test]
+    fn a_larger_size_is_taken_for_what_the_gpus_own_rows_cost() {
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.01;
+        for (more, want) in [(1200, 1400.0), (2000, 3000.0), (900, 900.0)] {
+            let mut p = Pace::of_heads().without_between(true);
+            (0..50).for_each(|_| p.saw(32, 1000));
+            let one = p.of(128);
+            assert!(one > 1000.0 && one < 1.5 * 1000.0, "{one}");
+            (0..50).for_each(|_| p.saw(64, more));
+            assert!(near(p.of(128) / p.now, want), "{more}: {} of {want}, {p:?}", p.of(128));
+            (0..50).for_each(|_| p.saw(128, 2500));
+            assert!(near(p.of(128) / p.now, 2500.0) && p.knows(128), "{p:?}");
+        }
+        // (one of no more than 64 rows for what it was, with a head too)
+        let mut p = Pace::of_heads();
+        [16, 32].into_iter().for_each(|rows| (0..50).for_each(|_| p.saw(rows, 1000)));
+        assert!(near(p.of(64) / p.now, 1000.0 * (1.0 + Pace::ROW * 64.0) / (1.0 + Pace::ROW * 32.0)), "{p:?}");
+        let mut p = Pace::default().without_between(true);
+        (0..50).for_each(|_| p.saw(64, 1000));
+        assert!(near(p.of(128), 1000.0 * (1.0 + Pace::ROW * 128.0) / (1.0 + Pace::ROW * 64.0)), "{p:?}");
     }
 
     /// A draft head's guesses are made where the step and the head's passes make more tokens in their time: none where rows are dear or the head's time is more than they add; as deep as the later
