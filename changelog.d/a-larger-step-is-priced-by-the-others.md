@@ -1,0 +1,1 @@
+- With a draft model, or a model's own draft head, `glyd serve` prices a step past 64 rows that it has not run by what its own steps took, not by one number for every GPU. Whether a server ever tried the larger steps could be a matter of chance. Replies are the same as before.

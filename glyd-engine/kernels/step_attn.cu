@@ -28,7 +28,8 @@ __device__ __forceinline__ int sa_run(bool yes) {
     return no ? __ffs(no) - 1 : 32;
 }
 
-// Grid (the step's rows, the key heads, the places of parts). A block takes the rows from row blockIdx.x on where that is the first of its run or a whole number of blocks after it, and else nothing; a
+// Grid (the step's rows over `apart`, the key heads, the places of parts). apart: 1, a block for each row; or the rows from one block of a sequence's rows to the next (a draft model's), blocks for the first rows alone, where
+// all of a block's rows have parts of one length and are one run (src/kern/step_attn.rs `StepTiles::apart`). A block takes the rows from row blockIdx.x apart on where that is the first of its run or a whole number of blocks after it, and else nothing; a
 // run is rows side by side of one sequence whose parts are equally long. slots: each row's sequence, whose block table is at tab + slot tstride (negative: no row, a graph's padding); null: the rows
 // are one sequence's, tab its table. A block takes the part of the keys that has the place blockIdx.z where the parts are counted round, so that the few parts of a window have places of their own
 // wherever it lies. Rows at the position `below` or past it are another launch's (`attn_picks`, picks.cu: rows for which an indexer picks among their keys, where a row before that position reads every one), and
@@ -36,8 +37,8 @@ __device__ __forceinline__ int sa_run(bool yes) {
 // A window that reaches as far after a row as before it (`AttnArgs::two`) lies about the row's own position, a.qpos; its last key is a.kpos or before it: the last of the rows it stands with, as a block
 // draft model's rows read each other. The keys after a row are so many as its run has rows at the most, and a part of a window is never shorter: the places are enough for them.
 template <int D, int HV, int RG, int KT, bool QS, bool MASK = false, bool BIAS = false>
-__device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit, int below) {
-    const int t = blockIdx.x, places = gridDim.z, most = 16 * RG / (a.nq / a.nk), lane = threadIdx.x & 31;
+__device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit, int below, int apart = 1) {
+    const int t = blockIdx.x * apart, places = gridDim.z, most = 16 * RG / (a.nq / a.nk), lane = threadIdx.x & 31;
     const int slot = slots ? slots[t] : 0, p = a.kpos[t];
     if (slot < 0 || p < 0 || p >= below) return;
     const int u = sa_unit(p, unit);
@@ -54,7 +55,10 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
 
 // (each launched as its form in src/kern/step_attn.rs says)
 #define ATTN_STEP(NAME, D, HV, RG, KT, QS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { waits_first(); attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below); }
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below, int apart) { \
+        waits_first(); \
+        attn_step_t<D, HV, RG, KT, QS>(a, slots, unit, below, apart); \
+    }
 ATTN_STEP(64, 64, 1, 4, 64, false)
 ATTN_STEP(128, 128, 1, 4, 32, false)
 ATTN_STEP(192, 192, 1, 4, 32, false)
@@ -62,8 +66,9 @@ ATTN_STEP(256, 256, 2, 2, 32, false)
 ATTN_STEP(512, 512, 4, 2, 32, false)
 // (the same with a mask of the keys a row reads, and with a bias by distance: `attn_tile_t`)
 #define ATTN_STEP_MORE(NAME, D, HV, RG, KT, MASK, BIAS) \
-    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below) { waits_first(); \
-        attn_step_t<D, HV, RG, KT, false, MASK, BIAS>(a, slots, unit, below); \
+    extern "C" __global__ void __launch_bounds__(32 * HV * RG) attn_step_##NAME(const __grid_constant__ AttnArgs a, const int* slots, int unit, int below, int apart) { \
+        waits_first(); \
+        attn_step_t<D, HV, RG, KT, false, MASK, BIAS>(a, slots, unit, below, apart); \
     }
 ATTN_STEP_MORE(mask_64, 64, 1, 4, 64, true, false)
 ATTN_STEP_MORE(mask_128, 128, 1, 4, 32, true, false)

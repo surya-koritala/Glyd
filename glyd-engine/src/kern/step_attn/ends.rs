@@ -160,7 +160,8 @@ fn one(dev: &Dev, tiles: &StepTiles, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec
             ..AttnArgs::default()
         };
         // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
-        let taken = unsafe { tiles.launch(dev.stream, &a, (!ring).then_some(Slots { slots: slots.ptr, tab: tb.ptr, stride: tlen, several: true }), None)? };
+        let taken =
+            unsafe { tiles.launch(dev.stream, &a, (!ring).then_some(Slots { slots: slots.ptr, tab: tb.ptr, stride: tlen, several: true, apart: 1 }), None)? };
         dev.sync()?;
         if !taken {
             return err(format!("a step's rows of {what}: the kernel does not take them"));

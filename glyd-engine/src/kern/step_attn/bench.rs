@@ -238,7 +238,7 @@ fn times(
         out: out[1].ptr,
         ..AttnArgs::default()
     };
-    let of = Slots { slots: slots.ptr, tab: slot_tabs.ptr, stride: blocks, several: rows.together > 1 };
+    let of = Slots { slots: slots.ptr, tab: slot_tabs.ptr, stride: blocks, several: rows.together > 1, apart: 1 };
     let step = |i: usize, cut: Cut| -> Result<()> {
         let a = AttnArgs { kc: kb.ptr + copy(i), vc: vb.ptr + copy(i), ..args };
         // SAFETY: as above.

@@ -802,6 +802,10 @@ pub trait ModelStep {
     fn steps_between(&self) -> bool {
         false
     }
+    /// The rows of the graph that a step of `rows` rows that decode, and nothing else, runs in: at least as many. None: it has none, and runs launch by launch.
+    fn graph_of(&self, _rows: usize) -> Option<usize> {
+        None
+    }
     /// The most tokens the step guesses for a sequence by a draft head that follows them all (`follow`), which ride in the next step's rows (`Row::drafts`); 0: it has none.
     fn head_most(&self) -> usize {
         0
@@ -1440,6 +1444,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn steps_between(&self) -> bool {
         (**self).steps_between()
+    }
+    fn graph_of(&self, rows: usize) -> Option<usize> {
+        (**self).graph_of(rows)
     }
     fn head_most(&self) -> usize {
         (**self).head_most()
@@ -2266,7 +2273,7 @@ pub struct Sched<B: ModelStep> {
     /// Events for the requests, sent in batches by a thread of their own.
     pending: Vec<(Sender<Ev>, Ev)>,
     emit: Sender<Vec<(Sender<Ev>, Ev)>>,
-    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), and for every prompt pass. It changes nothing but the
+    /// GLYD_ENGINE_TRACE_SCHED: a line to stderr for every step taken back and every request ended for it (to see why), for every prompt pass, and for every step, with the replies in it, the rows it ran and the size of their graph. It changes nothing but the
     /// host's time: a line's printing counts as the host's part of a step, so that steps of less than a millisecond are launched ahead of each other where they would not be without the lines.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     trace: bool,
@@ -2613,13 +2620,14 @@ impl<B: ModelStep> Sched<B> {
             lookup,
             copies,
             heads,
-            heads_all: false,
+            // (a development build's GLYD_ENGINE_EVERY_GUESS=all: every guess of the head at any number of users, whatever the steps' times say, to hold the choice by them against it)
+            heads_all: crate::tune!("GLYD_ENGINE_EVERY_GUESS").as_deref() == Some("all"),
             heads_kept: Default::default(),
             heads_sure: Default::default(),
             heads_say: false,
             heads_mute: false,
             heads_pace: crate::draft::HeadPace::by_passes(one_pass, &lengths),
-            lengths: crate::draft::Lengths::new(lengths),
+            lengths: crate::draft::Lengths::new(lengths).asked(),
             block_ran: 0,
             #[cfg(test)]
             block_price: None,
@@ -6792,8 +6800,12 @@ impl<B: ModelStep> Sched<B> {
         self.landed = Some(now);
         let n_rows = f.rows.len();
         if self.trace {
+            // (all rows it ran, the replies' guesses and the prompts' tokens too, and the graph they ran in, by the rule of its launch: rows that decode alone, or prompts whose last token is all that is left)
+            let ran = heads(&f.rows) + f.used;
+            // (one prompt's last token by itself has none: the graph of one row is a reply's)
+            let graph = if (ran > 1 || f.used == 0) && f.picks.iter().all(|&(_, n, last)| n == 1 && last) { self.be.graph_of(ran) } else { None };
             eprintln!(
-                "sched {:.4} step from {:.4}: {} rows, {} prompts {:?} of {} tokens, {:.1} ms; {} active, {} waiting; launched in {:.1} ms",
+                "sched {:.4} step from {:.4}: {} rows, {} prompts {:?} of {} tokens, {:.1} ms; {} active, {} waiting; launched in {:.1} ms; {ran} rows with the guesses and the prompts, {}",
                 crate::monitor::clock(),
                 f.t0,
                 n_rows,
@@ -6803,7 +6815,8 @@ impl<B: ModelStep> Sched<B> {
                 took.as_secs_f64() * 1e3,
                 self.active.len(),
                 self.waiting.len(),
-                f.launched.as_secs_f64() * 1e3
+                f.launched.as_secs_f64() * 1e3,
+                graph.map_or("no graph".to_string(), |k| format!("a graph of {k}"))
             );
         }
         let took = took.as_nanos() as u64;
@@ -7039,7 +7052,10 @@ impl<B: ModelStep> Sched<B> {
             false => 0,
         };
         if self.heads_all {
-            return next.iter().map(|s| (s.id, most(s))).collect();
+            // (of a block whose length is held, all that it has)
+            let long = self.lengths.held().unwrap_or(usize::MAX);
+            self.be.head_length(long);
+            return next.iter().map(|s| (s.id, most(s).min(long))).collect();
         }
         // (plain steps timed first, or again: no guess rides in them, and the head reads their rows after the last)
         if !next.is_empty() && !self.active.iter().any(|s| s.prefilling) && self.worth.trial(next.len()) {
@@ -9426,6 +9442,31 @@ pub(crate) mod tests {
                     None => assert!(!s.worth.on(4), "{what}: a head that costs six steps a round is followed on, after {all} passes"),
                 }
             }
+        }
+    }
+
+    /// With every guess asked for and the length of the blocks held, each round has all the guesses of a block of that length for every reply, however little they are worth by the times: the bases that two forms
+    /// of a kernel are compared on. The replies are the ones with none.
+    #[test]
+    fn a_block_of_a_held_length_runs_whole_where_every_guess_is_asked_for() {
+        for (held, want) in [(3, 3), (7, 7), (5, 15)] {
+            let mut f = riding(4, 1024, 128, 64);
+            (f.head, f.head_blocks, f.wrong_every, f.sure) = (15, vec![3, 7, 15], 3, Some([0.9, 0.1]));
+            let mut s = Sched::new(f, 4).keeping(false);
+            // (a row that costs ten steps: by the times no guess would run)
+            s.heads_priced(|rows| if rows > 4 { 1e7 } else { 1e6 }, |_| 0.2);
+            (s.heads_all, s.lengths) = (true, s.lengths.clone().hold(held));
+            let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+            let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 200).0).collect();
+            run(&mut s);
+            for (k, r) in rx.iter().enumerate() {
+                assert_eq!(collect(r), (echoed(&ps[k], 200), Finish::Length), "request {k}, held at {held}");
+            }
+            let whole = s.be.block_passes.iter().filter(|&&g| g == want).count();
+            assert!(whole > 20 && whole == s.be.block_passes.len(), "held at {held}: {whole} of {} blocks have {want} guesses", s.be.block_passes.len());
+            // (all but the last of a reply, which has no room for them)
+            let (rows, guesses) = (s.stats.drafts[0] as usize, s.stats.drafts[1] as usize);
+            assert!(rows > 80 && guesses * 10 >= 9 * rows * want, "held at {held}: {guesses} guesses in {rows} rows");
         }
     }
 
