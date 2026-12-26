@@ -324,6 +324,8 @@ pub struct DenseHopper {
     blocks: [u32; 4],
     /// Whether the tall tile is among them (false: a development build's GLYD_ENGINE_MANY_ROWS=wide).
     tall: bool,
+    /// The one tile that every product of the block layouts is made of (a development build's GLYD_ENGINE_MANY_ROWS=128, 160, 176 or 256), to time each beside the one `tile` picks.
+    only: Option<usize>,
 }
 
 /// Whether the lossless layout's products of a prompt's rows are this one on a whole Hopper GPU: only where a development build asks for it (GLYD_ENGINE_MANY_ROWS_LOSSLESS=1; `LOSSLESS_FROM` says why).
@@ -445,7 +447,7 @@ fn layout(w: &Pack) -> Option<(usize, u32)> {
 }
 
 impl DenseHopper {
-    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows, and =wide makes these without the tall tile; GLYD_ENGINE_STEP_ROWS says which a step's have (`Steps`).
+    /// The kernels where the GPU's class was measured; None elsewhere. In a development build GLYD_ENGINE_MANY_ROWS=0 keeps the older products for a pass of many rows, =wide makes these without the tall tile, and =128, 160, 176 or 256 of that tile alone; GLYD_ENGINE_STEP_ROWS says which a step's have (`Steps`).
     pub fn load(dev: &Dev) -> Result<Option<DenseHopper>> {
         let off = |v: Option<String>| v.as_deref() == Some("0");
         if !measured(dev.cc, dev.sms) {
@@ -473,6 +475,7 @@ impl DenseHopper {
             k.allow_smem(shared[0])?;
         }
         let many = crate::tune!("GLYD_ENGINE_MANY_ROWS");
+        let only = many.as_deref().and_then(|v| v.parse().ok()).and_then(|n: usize| TILES.iter().position(|t| t.rows == n));
         let (tall, on) = (many.as_deref() != Some("wide"), !off(many));
         // (GLYD_ENGINE_HEAD_MANY=0, a development build's: a head's rows go by a step's products, 64 at a time, as before)
         let heads = !off(crate::tune!("GLYD_ENGINE_HEAD_MANY"));
@@ -511,7 +514,24 @@ impl DenseHopper {
         } else {
             None
         };
-        Ok(Some(DenseHopper { kernels, wide, lossless_wide, heads, steps, tiles, fed, lossless_step, few_lossless, step_way, lossless, on, sms, blocks, tall }))
+        Ok(Some(DenseHopper {
+            kernels,
+            wide,
+            lossless_wide,
+            heads,
+            steps,
+            tiles,
+            fed,
+            lossless_step,
+            few_lossless,
+            step_way,
+            lossless,
+            on,
+            sms,
+            blocks,
+            tall,
+            only,
+        }))
     }
 
     /// The tiles that the products of the block layouts are made of here.
@@ -521,6 +541,11 @@ impl DenseHopper {
         } else {
             TALL
         }
+    }
+
+    /// The tile of a product of `m` rows by a matrix of `rows` by `cols` in a block layout.
+    fn tile(&self, rows: usize, cols: usize, m: usize) -> usize {
+        self.only.unwrap_or_else(|| tile(rows, cols, m, self.kinds()))
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -552,7 +577,8 @@ impl DenseHopper {
             let fed = self.fed.as_ref().filter(|_| m > STEP_ROWS).and_then(|t| t.most(w));
             return fed.or(self.tiles.as_ref().map(|t| t.most)).unwrap_or(STEP_ROWS);
         }
-        TILES[tile(w.rows as usize, w.cols as usize, m, if w.is_twelve() { LOSSLESS_TILES } else { self.kinds() })].rows
+        let (rows, cols) = (w.rows as usize, w.cols as usize);
+        TILES[if w.is_twelve() { tile(rows, cols, m, LOSSLESS_TILES) } else { self.tile(rows, cols, m) }].rows
     }
 
     /// Whether a product of `m` rows by `w` is this one.
@@ -670,7 +696,7 @@ impl DenseHopper {
         let (Words::Tiered { blocks, .. }, Some((l, base))) = (&w.words, layout(w)) else { return err("a product of many rows of a layout it does not read") };
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         // (so few rows are one of the first tile, whichever matrix it is)
-        let i = if wide { 0 } else { tile(rows, cols, m, self.kinds()) };
+        let i = if wide { 0 } else { self.tile(rows, cols, m) };
         let (t, k, shared) = (&TILES[i], if wide { &self.wide[l] } else { &self.kernels[l][i] }, SHARED[l][i]);
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, t.copy))?;
         let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
