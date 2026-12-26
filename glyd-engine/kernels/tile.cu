@@ -544,6 +544,7 @@ ROW_TILE(4l4h, Int4H, 4, 59392)
 #endif
 #define ANEW_TILE(NAME, FMT, MT, SHARED_) \
     extern "C" __global__ void __launch_bounds__(128, 1) NAME(const unsigned char* data, const unsigned char* scales, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide, float* parts, int* done) { \
+        waits_first(); \
         ANEW_BODY(FMT, MT, SHARED_) \
     }
 ANEW_TILE(rowtile1al4, Int4, 1, 34816)
@@ -574,6 +575,7 @@ ANEW_TILE(rowtile4al4h, Int4H, 4, 83968)
 #endif
 #define LOSSLESS_TILE(NAME, THREADS, MT, RBB, RUN, SHARED_) \
     extern "C" __global__ void __launch_bounds__(THREADS, 1) NAME(const unsigned char* data, const unsigned int* exc, const int* exc_base, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned hb4, int wide, float* parts, int* done) { \
+        waits_first(); \
         LOSSLESS_BODY(MT, RBB, RUN, SHARED_) \
     }
 LOSSLESS_TILE(rowtile2l12, 128, 2, 2, 0, 86016)

@@ -316,6 +316,31 @@ fn begins_early() -> bool {
     *DOES.get_or_init(|| crate::tune!("GLYD_ENGINE_EARLY").as_deref() != Some("0") && CudaDevice::version().is_ok_and(|v| v >= 12030))
 }
 
+/// The most rows of a pass whose launches begin early. From 64 rows on a launch fills the processors by itself: the blocks of the next one, begun beside it, take the places that are free first, several to a processor and
+/// none on others, and have that spread for as long as they run. A step of 64 rows was the slower for it on an H100 NVL, one of 16 the faster.
+const EARLY_ROWS: usize = 63;
+
+thread_local! {
+    /// Whether this thread queues a pass of more rows than `EARLY_ROWS` (`pass_of`).
+    static MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, this thread queues a pass of so many rows (`pass_of`).
+pub(crate) struct Pass(bool);
+
+/// This thread queues a pass of `rows` rows from here on: its launches begin early where they are no more than `EARLY_ROWS` (another number: a development build's GLYD_ENGINE_EARLY_ROWS).
+pub(crate) fn pass_of(rows: usize) -> Pass {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| crate::tune!("GLYD_ENGINE_EARLY_ROWS").and_then(|v| v.parse().ok()).unwrap_or(EARLY_ROWS));
+    Pass(MANY.replace(rows > most))
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        MANY.set(self.0);
+    }
+}
+
 /// Whether every launch waits for the end of the one before it, as with GLYD_ENGINE_EARLY=0 (`hold_early`).
 #[cfg(feature = "dev")]
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -326,9 +351,9 @@ pub(crate) fn hold_early(on: bool) {
     HELD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a launch on `s` that waits for the one before it by itself may begin before that one has ended: what this thread queued last is a kernel on `s`, and launches begin early at all.
+/// Whether a launch on `s` that waits for the one before it by itself may begin before that one has ended: what this thread queued last is a kernel on `s`, and launches begin early at all, and in a pass of so many rows (`pass_of`).
 pub(crate) fn begins_early_on(s: Stream) -> bool {
-    LAST.get() == Some(s) && begins_early()
+    LAST.get() == Some(s) && !MANY.get() && begins_early()
 }
 
 /// A library queued work of its own on a stream of the engine's: whatever comes next on it waits for all of it.
@@ -794,6 +819,26 @@ mod tests {
     }
 
     use super::{Attr, CudaDevice, Device, HostMem};
+
+    /// Launches begin early in a pass of 1 to 63 rows and outside of a pass, and not from 64 rows on; a pass within a pass leaves the one around it as it was.
+    #[test]
+    fn a_pass_of_many_rows_begins_no_launch_early() {
+        use super::{pass_of, MANY};
+        assert!(!MANY.get());
+        let step = pass_of(63);
+        assert!(!MANY.get());
+        let prompt = pass_of(64);
+        assert!(MANY.get());
+        {
+            let _head = pass_of(4);
+            assert!(!MANY.get());
+        }
+        assert!(MANY.get());
+        drop(prompt);
+        assert!(!MANY.get());
+        drop(step);
+        assert!(!MANY.get());
+    }
 
     /// The attribute and flag numbers are the driver's (CUDA's cuda.h; an AMD build's table maps the attributes to HIP's).
     #[test]

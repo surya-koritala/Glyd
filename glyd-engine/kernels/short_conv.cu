@@ -126,6 +126,7 @@ extern "C" __global__ void __launch_bounds__(256) sc_dyn_rows(bf16* x, int xs, c
 // x), each head's values times its learned scale (w bf16 [heads, dim]; null: none), then times min(1, t / (|v| + 1e-6)), |v| the scaled head's L2 length, fp32, rounded
 // once. A block a (row, head), a thread a value (dim up to 512, in blocks of a warp's multiple: the threads past dim hold zeros).
 extern "C" __global__ void __launch_bounds__(512) head_clip(bf16* x, int xs, const bf16* w, int heads, int dim, float t) {
+    waits_first();
     const int r = blockIdx.x, h = blockIdx.y, c = threadIdx.x;
     __shared__ float part[16];
     bf16* at = x + (size_t)r * xs + (size_t)h * dim;

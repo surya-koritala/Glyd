@@ -248,6 +248,7 @@ FOLD_GEMM_12(4, 1)
     extern "C" __global__ void __launch_bounds__(32 * glib::STEP_WARPS, glib::STEP_BLOCKS) fold_step_tiered_##NAME(const uint8_t* data, const uint8_t* blocks, \
         const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, \
         __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::step_body<SW>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_STEP(w, true)
@@ -259,6 +260,7 @@ FOLD_STEP(x, false)
 // to fold_kv_merge_*, a launch of its own (fold::merged_apart says where each is taken).
 #define FOLD_KV_ATTN(NAME, PIPE, FUSE, HV, BF16, NB) \
     extern "C" __global__ void __launch_bounds__(glib::kvc::NW * 32, 1) fold_kv_attn_##NAME(const glib::kvc::AttnParams P) { \
+        waits_first(); \
         glib::kvc::attn_body<PIPE, FUSE, HV, BF16, NB>(P); \
     }
 FOLD_KV_ATTN(1, false, true, 1, false, 1)
@@ -284,6 +286,7 @@ FOLD_KV_ATTN(pipe_1, true, true, 1, false, 1)
 #define FOLD_KV_MERGE(HV) \
     extern "C" __global__ void __launch_bounds__(256) fold_kv_merge_##HV(const float* ml, const float* wo, __nv_bfloat16* out, int64_t out_stride, int H, int G, int splits, int ppc_min, int pfloor, \
                                                                          const int32_t* slen, const int32_t* first) { \
+        waits_first(); \
         glib::kvc::combine_body<HV * glib::kvc::D>(ml, wo, out, out_stride, H, G, splits, ppc_min, pfloor, slen, first); \
     }
 FOLD_KV_MERGE(1)
@@ -296,6 +299,7 @@ FOLD_KV_MERGE(4)
 // and `pfloor`): each share then begins with the first one's or a page after, and rows whose tokens go over a page's end read that page and the others once. 0: the CTAs of a sequence before it take
 // it. Grid (x): 256 sequences a block.
 extern "C" __global__ void __launch_bounds__(256) fold_kv_joined(const int* slot, int n, int S, const int* lens, const int* first, int splits, int ppc_min, int pfloor, int most, int* led) {
+    waits_first();
     const int b = blockIdx.x * 256 + threadIdx.x;
     if (b >= n * S) return;
     const auto follows = [&](int r) { return r > 0 && r < n && slot[r] >= 0 && slot[r] == slot[r - 1]; };
@@ -323,6 +327,7 @@ extern "C" __global__ void __launch_bounds__(256) fold_kv_joined(const int* slot
 // glyd_gpu_kv_prefill and _prefill_bf16: kvc::prefill_body for heads of 128 and 256 (4 groups of 16 rows a CTA) and 512 (2), as the library launches it.
 #define FOLD_KV_PREFILL(HV, RG) \
     extern "C" __global__ void __launch_bounds__(32 * RG * HV, 1) fold_kv_prefill_##HV(const glib::kvc::PrefillParams P) { \
+        waits_first(); \
         glib::kvc::prefill_body<HV, RG>(P); \
     }
 FOLD_KV_PREFILL(1, 4)
@@ -332,17 +337,20 @@ FOLD_KV_PREFILL(4, 2)
 // glyd_gpu_kv_write (a CTA a token: its keys and values into its page, 12 bits a value), _kv_unpack (pages to bf16 keys and values, NHD) and _kv_gather
 // (pages into the bf16 staging cache [blocks][16][H][2 D]): kvc's write_body, unpack_body and gather_body, launched as the library launches them.
 extern "C" __global__ void __launch_bounds__(256) fold_kv_write(const __grid_constant__ glib::kvc::WriteParams P) {
+    waits_first();
     glib::kvc::write_body(P);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fold_kv_unpack(const uint8_t* pool, int64_t page_stride, const int32_t* pages, int n, const uint8_t* kbase, const uint8_t* vbase,
                                                                   int H, int A, const uint32_t* ent, int nc, const glib::kvc::RawPool R, uint16_t* out_k, uint16_t* out_v, int one) {
+    waits_first();
     glib::kvc::unpack_body(pool, page_stride, pages, n, kbase, vbase, H, A, ent, nc, R, out_k, out_v, one);
 }
 
 #define FOLD_KV_GATHER(HV) \
     extern "C" __global__ void __launch_bounds__(128) fold_kv_gather_##HV(const uint8_t* pool, int64_t page_stride, const int32_t* pages, const int32_t* dst, int n, \
         const uint8_t* kbase, const uint8_t* vbase, int H, int A, const uint32_t* ent, int nc, const glib::kvc::RawPool R, uint16_t* out) { \
+        waits_first(); \
         glib::kvc::gather_body<HV>(pool, page_stride, pages, dst, n, kbase, vbase, H, A, ent, nc, R, out); \
     }
 FOLD_KV_GATHER(1)
@@ -657,6 +665,7 @@ FOLD_MOE_TWELVE(4, 2, 2, 1)
 static_assert(glib::MoeP::THREADS == 256 && glib::MoeP::SHARED == 98304 && glib::MoeP::TM == 128, "fold.rs's MOEP_THREADS, MOEP_SHARED and MOEP_TILE");
 #define FOLD_MOEP_TIERED(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_tiered_##ACT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Tiered, ACT>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_TIERED(0)
@@ -664,6 +673,7 @@ FOLD_MOEP_TIERED(1)
 FOLD_MOEP_TIERED(2)
 #define FOLD_MOEP_INT6(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int6_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Int6, ACT>(glib::Int6{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_INT6(0)
@@ -671,6 +681,7 @@ FOLD_MOEP_INT6(1)
 FOLD_MOEP_INT6(2)
 #define FOLD_MOEP_INT5(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int5_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Int5, ACT>(glib::Int5{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_INT5(0)
@@ -678,6 +689,7 @@ FOLD_MOEP_INT5(1)
 FOLD_MOEP_INT5(2)
 #define FOLD_MOEP_INT4(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int4_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Int4, ACT>(glib::Int4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_INT4(0)
@@ -685,6 +697,7 @@ FOLD_MOEP_INT4(1)
 FOLD_MOEP_INT4(2)
 #define FOLD_MOEP_INT4H(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int4h_##ACT(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Int4H, ACT>(glib::Int4H{{data, scales}, base}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_INT4H(0)
@@ -692,6 +705,7 @@ FOLD_MOEP_INT4H(1)
 FOLD_MOEP_INT4H(2)
 #define FOLD_MOEP_FP4(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_fp4_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Fp4, ACT>(glib::Fp4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_FP4(0)
@@ -699,6 +713,7 @@ FOLD_MOEP_FP4(1)
 FOLD_MOEP_FP4(2)
 #define FOLD_MOEP_FP4R(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_fp4r_##ACT(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Fp4R, ACT>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_FP4R(0)
@@ -706,6 +721,7 @@ FOLD_MOEP_FP4R(1)
 FOLD_MOEP_FP4R(2)
 #define FOLD_MOEP_TWELVE(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_twelve_##ACT(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        waits_first(); \
         glib::mma_moe_prompt_body<glib::Nib, ACT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
     }
 FOLD_MOEP_TWELVE(0)
@@ -749,6 +765,7 @@ extern "C" __global__ void __launch_bounds__(glib::f8c::HUNT) fold_f8h_unpack(co
 // variable asks for (GLYD_F8_LIN_A8, _AHEAD, _DENSE, GLYD_F8_SLOTS=3, GLYD_F8H_ONE=2 or 4, GLYD_F8H_CTAS=2) are the library's still.
 #define FOLD_F8_LIN(NAME, NTL, KIND, G) \
     extern "C" __global__ void __launch_bounds__(glib::f8c::LNT, 1) fold_f8_##NAME##_##NTL(const glib::f8c::F8Lin P) { \
+        waits_first(); \
         glib::f8c::f8_linear_body<NTL, KIND, 0, 0, G, 2>(P); \
     }
 FOLD_F8_LIN(block, 1, glib::f8c::F8_BLOCK, 0)
@@ -785,6 +802,7 @@ FOLD_F8_LIN(hmoe, 4, glib::f8c::F8_BLOCK | glib::f8c::F8_H, 1)
 FOLD_F8_LIN(hmoe, 8, glib::f8c::F8_BLOCK | glib::f8c::F8_H, 1)
 #define FOLD_F8H_ONE(NAME, BODY, G) \
     extern "C" __global__ void __launch_bounds__(glib::f8c::LNT, 3) fold_f8h_one_##NAME##_##G(const glib::f8c::F8Lin P) { \
+        waits_first(); \
         glib::f8c::BODY<G, 3>(P); \
     }
 FOLD_F8H_ONE(coded, f8h_lin1_body, 0)
@@ -811,6 +829,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
     }
 #define FOLD_SK_T(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
     extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_sk_##NAME##_##TAG(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_B(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
@@ -819,6 +838,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
     }
 #define FOLD_SK_B(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
     extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_sk_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, scales}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_4H(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
@@ -827,6 +847,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
     }
 #define FOLD_SK_4H(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
     extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_sk_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{{data, scales}, base}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_4R(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
@@ -835,6 +856,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
     }
 #define FOLD_SK_4R(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
     extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_sk_##NAME##_##TAG(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, scales, ks, mg, sh}, O, K, M, X, bias, Y, parts, done); \
     }
 #define FOLD_BIG_12(NAME, FMT, CW, PW, NB, RBB, MOE, TAG) \
@@ -843,6 +865,7 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
     }
 #define FOLD_SK_12(NAME, FMT, CW, PW, NB, RBB, CR, TAG) \
     extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_sk_##NAME##_##TAG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, exc, exc_base, hb4, xmax}, O, K, M, X, bias, Y, parts, done); \
     }
 #if defined(GLYD_BLOCK64)
@@ -902,6 +925,7 @@ FOLD_SK_12(twelve, Nib, 8, 4, 2, 2, 32, v1)
 FOLD_SK_12(twelve, Nib, 8, 4, 2, 1, 32, v2)
 #define FOLD_MID12(NT, WG) \
     extern "C" __global__ void __launch_bounds__(128 * WG + 32, 1) fold_mid12_##NT##_##WG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma12_mid_body<NT, WG>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_MID12(16, 2)
@@ -912,6 +936,7 @@ FOLD_MID12(64, 2)
 FOLD_MID12(64, 4)
 #define FOLD_WS12(CW, NB, NW, RBB, MT, TM) \
     extern "C" __global__ void __launch_bounds__(32 * (CW + 4 * RBB), 1) fold_ws12_##TM(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, int64_t wide, __nv_bfloat16* Y, float* parts, int* done) { \
+        waits_first(); \
         glib::mma12_ws_body<CW, NB, NW, RBB, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, nullptr, Y, parts, done, wide != 0); \
     }
 FOLD_WS12(4, 4, 5, 2, 1, 32)

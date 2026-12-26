@@ -9,6 +9,7 @@
 // [slots] uint (the step a place was last used in), ref [slots] uchar; meta [8] uint: step, hand, reads, hits, fills.
 #define DC_MAX 1024
 extern "C" __global__ void __launch_bounds__(256) dc_plan(const long long* ids, int pairs, int* place_of, int* expert_of, unsigned* last, unsigned char* refb, unsigned* meta, int experts, int slots, long long* way, int2* fills, int* nfill) {
+    waits_first();
     __shared__ int sp[DC_MAX];
     __shared__ int se[DC_MAX];
     __shared__ unsigned sl[DC_MAX];
@@ -87,6 +88,7 @@ extern "C" __global__ void __launch_bounds__(256) dc_plan(const long long* ids, 
 // memory, which the GPU reads through the same addresses) into its place. reg: 4 x (host base, host bytes an expert, this GPU's offset in an expert's,
 // device base, bytes a place), u64s, every one a multiple of 16. Grid: (blocks a fill, the most fills); a block past the fills there are does nothing.
 extern "C" __global__ void __launch_bounds__(256) dc_fill(const int2* fills, const int* nfill, const unsigned long long* reg) {
+    waits_first();
     const int f = blockIdx.y;
     if (f >= *nfill) return;
     const int2 x = fills[f];

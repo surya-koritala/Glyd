@@ -15,6 +15,7 @@
 // stay in the row's block of (base [2, taps, d] of the side, tap and channel + w [n, 2 taps groups] of the row, side, tap and c's group of `group` channels) times x's channel c
 // of row t - j; fp32, rounded once. d and `group` multiples of 8. A thread eight channels; blocks of 256 threads, grid (d / 2048, n).
 extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const bf16* w, const bf16* base, bf16* y, int d, int taps, int group, int side, int block) {
+    waits_first();
     const int t = blockIdx.y, c0 = 8 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (c0 >= d) return;
     const int groups = d / group, at = t % block;
@@ -46,6 +47,7 @@ extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const b
 extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, const float* val, int cs, const bf16* h, const bf16* before, const bf16* after, int vocab, int rank, int top, int last,
                                                             int rows, int* out, float* scores, double* sums, const GuessAsk* ask, const unsigned long long* points,
                                                             GuessList* lists) {
+    waits_first();
     __shared__ unsigned long long w[GUESS_TOP];
     __shared__ float part[32 * BD_TOP];  // each warp's part of each candidate's sum
     __shared__ float z[BD_TOP], sorted[GUESS_TOP];

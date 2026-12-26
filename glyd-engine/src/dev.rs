@@ -442,9 +442,13 @@ unsafe fn function_in(module: CuModule, name: &str) -> Result<Kernel> {
         .entry(f as usize)
         .or_insert_with(|| (name.to_string(), 0, 0.0, 0));
     // SAFETY: the function just found.
-    let early = crate::kt::WAITS.binary_search(&name).is_ok() && !kept_back(name) && unsafe { D::waits(f)? };
+    let early = crate::kt::WAITS.binary_search(&name).is_ok() && !AS_EVER.iter().any(|n| name.starts_with(n)) && !kept_back(name) && unsafe { D::waits(f)? };
     Ok(Kernel(f, early))
 }
+
+/// Kernels, each by the beginning of its name, that are launched when everything before them has ended, though they wait by themselves: what they read is written long before them, so that `earlycheck --plant` could not
+/// show that it would see one of them without its wait. They run once a step or once a pass of the draft head: the rows' ids, tables and embeddings, and what becomes of its choices.
+const AS_EVER: [&str; 6] = ["copy_rows", "fold_rows_", "g4_draft_in", "row_chances", "row_tables", "step_ids"];
 
 /// Whether kernel `name` begins after the launch before it, though it waits by itself: GLYD_ENGINE_EARLY_NOT=NAME,NAME (a development build's), each the beginning of a kernel's name. What tells which kind of launch gains
 /// by beginning early, and which loses.

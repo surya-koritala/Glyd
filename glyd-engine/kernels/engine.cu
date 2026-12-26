@@ -88,6 +88,7 @@ extern "C" __global__ void copy_rows(const bf16* src, const int2* pairs, int K, 
 
 // dst [n, w] (rows ds apart) = n rows of w values of src (rows ss apart), a value a thread: a prompt's part of a fused product's rows copied out (Op::Parts; one token's are read in place).
 extern "C" __global__ void parts_rows(const bf16* src, long long ss, bf16* dst, long long ds, int w, int n) {
+    waits_first();
     const long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= (long long)n * w) return;
     const long long r = e / w, c = e % w;
@@ -99,6 +100,7 @@ extern "C" __global__ void parts_rows(const bf16* src, long long ss, bf16* dst, 
 // i + 64) by the position's cos and sin (bf16 tables [max_pos, 64]), all in fp32 and rounded once at the end. Query heads go to
 // qo [M, nq 128], key heads to ko [M, nk 128]; the value heads stay where they are. Block (token, head), 64 threads.
 extern "C" __global__ void qk_norm_rope(const bf16* qkv, int stride, const bf16* qw, const bf16* kw, const bf16* cs, const bf16* sn, const int* pos, bf16* qo, bf16* ko, int nq, int nk, float eps) {
+    waits_first();
     int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;  // 64 threads: channels i and i + 64
     const bf16* x = qkv + (size_t)t * stride + (size_t)h * 128;
     const bool isq = h < nq;
@@ -228,6 +230,7 @@ extern "C" __global__ void __launch_bounds__(256) gather_f32(const float* row, c
 // written to it at once would be runs of one page in one write (src/dynamic/kvpages.rs `clash`). A null output is not made. Row r's table is at tab + r tstride (the decode
 // rows of several sequences, each its own: `row_tables`; 0: one table for every row).
 extern "C" __global__ void __launch_bounds__(256) kv12_rows(const int* pos, int n, const int* tab, long long tstride, int window, int S, long long* slots, int* lens, int* first) {
+    waits_first();
     const int r = blockIdx.x * 256 + threadIdx.x;
     if (r >= n) return;
     const int p = pos[r];
@@ -309,6 +312,7 @@ extern "C" __global__ void __launch_bounds__(256) kept_rows(const int* seqs, con
 // exponents), each exponential by expf (within 2 ulp), eight of them added in fp32 and the eights in fp64: out[row] (topkcheck holds it within 2e-6 of the sum in fp64). maxv[row]: the row's largest (argmax_f32's value). V a multiple of 8.
 // One block of 1024 threads a row.
 extern "C" __global__ void expsum_f32(const float* logits, int V, const float* maxv, float temp, double* out) {
+    waits_first();
     logits += (size_t)blockIdx.x * V;
     const float mx = maxv[blockIdx.x];
     double acc = 0.0;
@@ -338,6 +342,7 @@ extern "C" __global__ void expsum_f32(const float* logits, int V, const float* m
 // entry's factor (chan [V], null: none), the multiplier (0: none), the soft-cap (0: none), the four-part correction (fix, null: none: with r0 .. r3 its first four numbers and t0 .. t3 the
 // others, x + t0 relu(r0 - x) + t1 relu(x - r1) + t2 relu(r2 - x)^2 + t3 relu(x - r3)^2), and the entries m0 to m1, which the head never writes (`kinds::Head::MASKED`).
 extern "C" __global__ void __launch_bounds__(256) logits_steps_f32(float* x, int n, int B, int v0, const float* chan, float mult, float cap, const float* fix, int m0, int m1) {
+    waits_first();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n * B; i += gridDim.x * 256) {
         const int t = v0 + i % B;
         float v = x[i];
@@ -362,6 +367,7 @@ extern "C" __global__ void __launch_bounds__(256) logits_add_f32(float* x, const
 // the TOPK largest of both, largest first, equal values by the smaller entry (ctok, cval); the sum of exp(x - the largest of both), eight terms added in fp32 and the eights in fp64 as `expsum_f32`'s,
 // the sum before brought to the new largest; and the logit of the row's token next[row], where it is one of the block's. One block of 1024 threads a row.
 extern "C" __global__ void __launch_bounds__(1024) logits_fold_f32(const float* x, int B, int v0, const int* next, const int* tok, const float* val, int* ctok, float* cval, double* sum, float* own) {
+    waits_first();
     __shared__ float a[TOPK], b[TOPK];
     __shared__ int at[TOPK], bt[TOPK];
     __shared__ double sh[32];
@@ -421,6 +427,7 @@ extern "C" __global__ void __launch_bounds__(1024) logits_fold_f32(const float* 
 // Each token's logit where the row's mask allows it, -inf where it does not (as the host's sampler takes a token out). V a multiple of 8; grid (x, rows), 256 threads, eight tokens a thread
 // at a time.
 extern "C" __global__ void __launch_bounds__(256) proc_fill(const float* logits, int V, const int* src, const unsigned* mask, int words, float* W) {
+    waits_first();
     const int r = blockIdx.y;
     const float* row = logits + (size_t)src[r] * V;
     const unsigned* m = mask + (size_t)r * words;
@@ -445,6 +452,7 @@ extern "C" __global__ void __launch_bounds__(256) proc_fill(const float* logits,
 // token, 0 where it is put back, divided by the repetition penalty where above 0 (else multiplied by it), the presence penalty plus the frequency penalty times said taken off. A token
 // is in a row's entries once.
 extern "C" __global__ void __launch_bounds__(256) proc_entries(const float* logits, int V, const int* src, const unsigned* mask, int words, const int4* ent, const float* bias, int n, const float4* scal, float* W) {
+    waits_first();
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     const int4 e = ent[i];
@@ -466,6 +474,7 @@ extern "C" __global__ void __launch_bounds__(256) proc_entries(const float* logi
 // and val at row dst[r] (null: r). Four histograms of 8 bits each find the TOPK-th largest key (the high byte over the row, each next byte over the values whose higher bytes are those
 // found); one pass in index order takes every value above it and the first of those equal to it, by block-wide counts; a last step ranks the TOPK. One block of 1024 threads a row.
 extern "C" __global__ void __launch_bounds__(1024) topk64_f32(const float* W, int V, const int* dst, int* tok, float* val) {
+    waits_first();
     __shared__ unsigned hist[256];
     __shared__ unsigned hist32[256 * 32];  // a lane's counters apart from the other lanes' (the values of a row crowd into a few bins: counters shared by a warp's lanes would be updated one lane at a time)
     __shared__ unsigned sel[3];            // the key's bytes found so far, the values above them, how many equal ones to take
@@ -632,6 +641,7 @@ __device__ __forceinline__ unsigned long long draw_weight(float q) {
 // The sum over row blockIdx.x of the weights of its tokens (not -inf) about maxv[row] (its largest) at temp, into out[row]: a draw's total (src/sampler.rs `View::total`), made with a
 // step's candidates. One block of 1024 threads a row.
 extern "C" __global__ void __launch_bounds__(1024) draw_total(const float* rows, int V, const float* maxv, float temp, unsigned long long* out) {
+    waits_first();
     const float* row = rows + (size_t)blockIdx.x * V;
     const float mx = maxv[blockIdx.x];
     unsigned long long acc = 0;
@@ -654,6 +664,7 @@ extern "C" __global__ void __launch_bounds__(1024) draw_total(const float* rows,
 // shift + 8 of their keys: each bin's count, weight, least and greatest key, into out (count: 256 u32, then weight, least, most: 256 u64 each). A thread takes a run of the row and
 // adds to the bins once a run of tokens of one bin ends (a flat row's tokens are mostly of a few bins). One block of 1024 threads.
 extern "C" __global__ void __launch_bounds__(1024) draw_bins(const float* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int shift, unsigned* out) {
+    waits_first();
     __shared__ unsigned cnt[256];
     __shared__ unsigned long long wsum[256], least[256], most[256];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
@@ -710,6 +721,7 @@ extern "C" __global__ void __launch_bounds__(1024) draw_bins(const float* row, i
 
 // The tokens of a query (as `draw_bins`', without the bins): token and logit into tok and val, cap at most, how many there are into n[0] (zeroed before; more than cap: some left out).
 extern "C" __global__ void __launch_bounds__(256) draw_tokens(const float* row, int V, float mx, float temp, unsigned long long lo, unsigned long long hi, float qmin, int cap, unsigned* n, int* tok, float* val) {
+    waits_first();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) {
         const float x = row[i];
         if (!(x > -INFINITY)) continue;
@@ -804,6 +816,7 @@ struct DrawCut {
 
 // One block of 1024 threads a draw. maxv: each head row's largest, tok: its token, the largest logit's (the head's own), which the draw's takes the place of. cuts: each draw's cut, or 0.
 extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits, int V, const RowDraw* draws, const float* maxv, int* tok, DrawCut* cuts) {
+    waits_first();
     __shared__ unsigned long long room[256 * 16];  // the first count, a lane's counters apart from the other lanes' (as topk64_f32's); then a list's keys, or a narrowing's bins
     __shared__ unsigned long long part[32][2];     // a warp's sums: the weight of the whole row, and of the tokens at the floor or above
     __shared__ unsigned long long want, kept, list, lo, hi, before, upto, hit, low;
@@ -1052,6 +1065,7 @@ extern "C" __global__ void __launch_bounds__(1024) draw_rows(const float* logits
 // Every float q from -0 down to -32 (bits 0x80000001 .. 0xC2000000) weighed (`draw_weight`): the sum of the weights and the sum of each weight times its q's bits, mod 2^64, into
 // out[0], out[1] (zeroed before), against the host's (`weightcheck`). Grid-stride.
 extern "C" __global__ void __launch_bounds__(256) draw_weight_sums(unsigned long long* out) {
+    waits_first();
     unsigned long long s = 0, h = 0;
     for (unsigned long long b = 0x80000001ull + blockIdx.x * 256ull + threadIdx.x; b <= 0xC2000000ull; b += (unsigned long long)gridDim.x * 256ull) {
         const unsigned long long w = draw_weight(__uint_as_float((unsigned)b));
@@ -1081,6 +1095,7 @@ extern "C" __global__ void count_diff_u16(const unsigned short* a, const unsigne
 // For the proofs: the log-sum-exp of V logits (fp32, one block of 1024 threads), so the chosen token's logprob is
 // value - lse without moving the logits.
 extern "C" __global__ void logsumexp_f32(const float* logits, int V, float maxv, float* lse) {
+    waits_first();
     float acc = 0.f;
     for (int i = threadIdx.x; i < V; i += blockDim.x) acc += expf(logits[i] - maxv);
     acc = block_sum(acc);

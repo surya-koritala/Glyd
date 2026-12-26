@@ -455,6 +455,7 @@ extern "C" __global__ void qx_ngram_norm(bf16* e, const float* w, int H, int row
 // Row t's key through its table (ml_row_tab: a step's rows that decode each through its own sequence's); a row at a negative position (a graph's padding row) writes no key and turns no query.
 extern "C" __global__ void qx_ix_prep(const bf16* qk, const bf16* wq, const bf16* cs, const bf16* sn, int half, const int* pos, const int* rpos, unsigned long long rax, bf16* iq, bf16* ik,
                                       const int* ktab, long long ts, int IH, float eps, int ID) {
+    waits_first();
     const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, p = pos[t];
     const bf16* x = qk + (size_t)t * (IH + 1) * ID + (size_t)hh * ID;
     if (hh == IH) {
@@ -482,6 +483,7 @@ extern "C" __global__ void qx_ix_prep(const bf16* qk, const bf16* wq, const bf16
 // position (a graph's padding row) makes none.
 extern "C" __global__ void qx_ix_cmp(const bf16* ik, const int* ktab, long long kts, const bf16* wk, const bf16* cs, const bf16* sn, int half, const int* pos, const int* rpos, unsigned long long rax, bf16* pk,
                                      const int* ptab, long long pts, int n, float eps, int ID, int B) {
+    waits_first();
     pos += blockIdx.y;
     if (rpos) rpos += 6 * blockIdx.y;
     ktab = ml_row_tab(ktab, kts, blockIdx.y);
@@ -516,6 +518,7 @@ extern "C" __global__ void qx_ix_cmp(const bf16* ik, const int* ktab, long long 
 // or than the mask's bits (neither is launched: the host refuses a context past the room), keep nothing.
 extern "C" __global__ void __launch_bounds__(256) qx_ix_max(const bf16* iq, const bf16* pk, const int* ptab, long long pts, const int* pos, float* sc, unsigned* m, int IH, int ID, int B, int K,
                                                             int local, int NB, int W) {
+    waits_first();
     __shared__ float s_v[256];
     __shared__ int s_b[256];
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x, T = blockDim.x, p = pos[t];
@@ -620,6 +623,7 @@ __device__ float qx_block_max(float v) {
 // threads.
 extern "C" __global__ void qx_rg_prep(const bf16* x, int xs, const bf16* wq, const bf16* wk, const bf16* bk, double theta, int R, const int* pos, float* iq, unsigned char* tk, const int* ttab,
                                       long long tts, int IH, int ID, float eps_q, float eps_k, int plus) {
+    waits_first();
     const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, p = pos[t];
     const bf16* r = x + (size_t)t * xs;
     __shared__ float nrm[1024];
@@ -658,6 +662,7 @@ extern "C" __global__ void qx_rg_prep(const bf16* x, int xs, const bf16* wq, con
 // the summaries of the regions closed in them). A block a region from pos[0] / B on (grid ceil(n / B) + 1); one whose last token is past the call's last row is
 // left to the call that closes it. ID threads. Grid y: a step's rows that decode, a sequence's each (n 1), as qx_ix_cmp's.
 extern "C" __global__ void qx_rg_sum(const unsigned char* tk, const int* ttab, long long tts, float* sm, const int* stab, long long sts, const int* pos, int n, int ID, int B) {
+    waits_first();
     pos += blockIdx.y;
     ttab = ml_row_tab(ttab, tts, blockIdx.y);
     stab = ml_row_tab(stab, sts, blockIdx.y);
@@ -689,6 +694,7 @@ extern "C" __global__ void qx_rg_sum(const unsigned char* tk, const int* ttab, l
 // nothing.
 extern "C" __global__ void __launch_bounds__(256) qx_rg_pick(const float* iq, const bf16* w, int ws, const float* sm, const int* stab, long long sts, const int* pos, float* sc, unsigned* m,
                                                              int G, int per, int ID, int B, int K, int NB, int W) {
+    waits_first();
     __shared__ float s_v[256];
     __shared__ int s_b[256];
     const int t = blockIdx.x, g = blockIdx.y, i = threadIdx.x, T = blockDim.x, p = pos[t];

@@ -88,6 +88,7 @@ __device__ __forceinline__ void v4_rot(float& a, float& b, float c, float s) {
 // y [n, W] = x [n, W] as the release's products read it: each block of `block` columns (32, 64 or 128) rounded to E4M3 at its power-of-two scale (act_quant), bf16 values (y = x is fine). A warp a block of columns:
 // block (row, 4 blocks of columns), 128 threads; W a multiple of block.
 extern "C" __global__ void v4_fp8(const bf16* x, bf16* y, int W, int block) {
+    waits_first();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, b = blockIdx.y * 4 + w, m = block >> 5;
     if (b * block >= W) return;  // (a whole warp)
     const size_t at = (size_t)blockIdx.x * W + (size_t)b * block + lane * m;
@@ -102,6 +103,7 @@ extern "C" __global__ void v4_fp8(const bf16* x, bf16* y, int W, int block) {
 // position (cos and sin [positions, 32] fp32). Block (row, head), 128 threads of 4 channels.
 // (`norm` 0: no per-head norm, the rotary alone: `Comp::q_head_norm` false, DeepSeek-V4.1's)
 extern "C" __global__ void __launch_bounds__(128) v4_q_prep(bf16* q, const float* cs, const float* sn, const int* pos, float eps, int norm) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y, H = gridDim.y, c = threadIdx.x * 4;
     bf16* qr = q + ((size_t)t * H + h) * V4_HD;
     float v[4], ss = 0.f;
@@ -131,6 +133,7 @@ extern "C" __global__ void __launch_bounds__(128) v4_q_prep(bf16* q, const float
 // of 64 (`sim` 1) or, after the rotary, the whole row in blocks of 32 (`sim` 2); written to the window's ring [cap, 512] at the row's position (through row t's table, v4_row_tab). Block a row, 128 threads of 4
 // channels (a block of 64 channels is 16 lanes, of 32 8).
 extern "C" __global__ void __launch_bounds__(128) v4_kv_prep(const bf16* kv, const bf16* w, const float* cs, const float* sn, const int* pos, bf16* ring, int cap, const int* tab, long long ts, float eps, int sim) {
+    waits_first();
     const int t = blockIdx.x, c = threadIdx.x * 4;
     if (pos[t] < 0) return;
     tab = v4_row_tab(tab, ts, t);
@@ -166,6 +169,7 @@ extern "C" __global__ void __launch_bounds__(128) v4_kv_prep(const bf16* kv, con
 // y [n, R] (fp32) = x [n, K] W^T for a bf16 W [R, K]: the compressors' two products, which the release makes in fp32 (their sums not rounded to bf16). Block (8 rows of W, 8 rows of x), 8 warps: a warp a row of
 // W, its 8 sums in registers; x's rows through shared memory 1,024 columns at a time. K a multiple of 256.
 extern "C" __global__ void __launch_bounds__(256) v4_lin32(const bf16* x, const bf16* W, float* y, int n, int K, int R) {
+    waits_first();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 8 + w, t0 = blockIdx.y * 8;
     __shared__ __align__(16) bf16 xs[8][1024];
     float acc[8];
@@ -209,6 +213,7 @@ extern "C" __global__ void __launch_bounds__(256) v4_lin32(const bf16* x, const 
 // v4_lin32 for one row of x (a decode step): x through shared memory once, a warp a row of W, its loads 8 x 16 bytes a lane at a time, no rounds of 1,024 columns; a lane's columns in v4_lin32's order
 // (k = 8 lane + 256 m), each sum as it adds them. K a multiple of 256, at most 8,192.
 extern "C" __global__ void __launch_bounds__(256) v4_lin32_1(const bf16* x, const bf16* W, float* y, int K, int R) {
+    waits_first();
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 8 + w;
     __shared__ __align__(16) bf16 xs[8192];
     for (int e = threadIdx.x * 8; e < K; e += 256 * 8) *reinterpret_cast<uint4*>(&xs[e]) = *reinterpret_cast<const uint4*>(x + e);
@@ -280,6 +285,7 @@ __device__ __forceinline__ void v4_comp_pool_of(int c, const float* proj, const 
 }
 
 extern "C" __global__ void v4_comp_pool(const float* proj, const float* ape, float* kvs, float* scs, float* pooled, const int* pos, int n, int ratio, int d, int overlap) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < d) v4_comp_pool_of(c, proj, ape, kvs, scs, pooled, pos, n, ratio, d, overlap);
 }
@@ -288,6 +294,7 @@ extern "C" __global__ void v4_comp_pool(const float* proj, const float* ape, flo
 // table's two entries of the compressor's state: src/dynamic/rows.rs `RowTabs`; 0: a padding row, which reads and writes no state and pools nothing), its row of proj at r 2W, its window's entry
 // (where it completes one) into pooled row r. Each row's arithmetic is v4_comp_pool's on that sequence's one token.
 extern "C" __global__ void v4_comp_pool_rows(const float* proj, const float* ape, const unsigned long long* sts, int ss, float* pooled, const int* pos, int ratio, int d, int overlap) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y, W = overlap ? 2 * d : d;
     float* kvs = reinterpret_cast<float*>(sts[(size_t)r * ss]);
     float* scs = reinterpret_cast<float*>(sts[(size_t)r * ss + 1]);
@@ -329,6 +336,7 @@ __device__ __forceinline__ float v4_idx_tail(float v, float* hs, int c, const fl
 // pos + y, its pooled entry at row y of pooled, its table v4_row_tab's (gridDim.y 1: one sequence's rows); a negative position (a graph's padding row) writes nothing.
 extern "C" __global__ void __launch_bounds__(128) v4_comp_out(const float* pooled, const bf16* w, const float* cs, const float* sn, const int* pos, int n, bf16* cache, const int* tab, long long ts, int ratio, int d,
                                                               int mode, float eps, int sim, bf16* raw) {
+    waits_first();
     pos += blockIdx.y;
     pooled += (size_t)blockIdx.y * d;
     tab = v4_row_tab(tab, ts, blockIdx.y);
@@ -372,6 +380,7 @@ extern "C" __global__ void __launch_bounds__(128) v4_comp_out(const float* poole
 // threads, a channel each. Grid y as v4_comp_out's.
 extern "C" __global__ void __launch_bounds__(128) v4_idx_keys(const bf16* raw, const int* tab, long long ts, const bf16* wk, const bf16* w, const float* cs, const float* sn, const int* pos, int n, bf16* keys, int ratio,
                                                               float eps, int sim) {
+    waits_first();
     pos += blockIdx.y;
     tab = v4_row_tab(tab, ts, blockIdx.y);
     if (pos[0] < 0) return;
@@ -396,6 +405,7 @@ extern "C" __global__ void __launch_bounds__(128) v4_idx_keys(const bf16* raw, c
 // The indexer's queries q [n, IH, 128] in place: the rotary on each head's last 64 channels at the row's position, the Hadamard rotation (but `sim` 2's), E2M1 in blocks of 32 where `sim`. Block (row, head),
 // 128 threads of a channel.
 extern "C" __global__ void __launch_bounds__(128) v4_idx_q(bf16* q, const float* cs, const float* sn, const int* pos, int sim) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y, c = threadIdx.x;
     bf16* qr = q + ((size_t)t * gridDim.y + h) * V4_IDX;
     __shared__ float hs[V4_IDX];
@@ -447,6 +457,7 @@ __device__ __forceinline__ const bf16* v4_key_row(int j, int p, int window, cons
 // shared memory. Row t's window and entries through its tables (v4_row_tab: kts and cts, the window's group's and the entries' group's).
 extern "C" __global__ void __launch_bounds__(256) v4_attn_scores(const bf16* q, const bf16* ring, int cap, const int* ktab, long long kts, const bf16* cache, const int* ctab, long long cts, const int* sel,
                                                                  const int* cnt, int k, const int* pos, float* sc, int H, int lmax, int window, int ratio, float scale, const int* last) {
+    waits_first();
     const int t = blockIdx.x, h0 = blockIdx.z * V4_SG, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     ktab = v4_row_tab(ktab, kts, t);
     ctab = v4_row_tab(ctab, cts, t);
@@ -514,6 +525,7 @@ extern "C" __global__ void __launch_bounds__(256) v4_attn_scores(const bf16* q, 
 
 // Each (row, head)'s softmax over its keys with the sink: the largest score M (of the keys), each score made exp(s - M) in place, and den [n, H] = their sum + exp(sink_h - M). A warp a (row, head).
 extern "C" __global__ void v4_attn_soft(float* sc, const float* sink, float* den, const int* pos, const int* cnt, int H, int lmax, int window, int ratio, const int* last) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (h >= H) return;
     const int L = v4_keys(pos[t], window, ratio, cnt, t, last);
@@ -538,6 +550,7 @@ extern "C" __global__ void v4_attn_soft(float* sc, const float* sink, float* den
 extern "C" __global__ void __launch_bounds__(256) v4_attn_out(const float* pr, const float* den, const bf16* ring, int cap, const int* ktab, long long kts, const bf16* cache, const int* ctab, long long cts,
                                                               const int* sel, const int* cnt, int k, const int* pos, const float* cs, const float* sn, bf16* o, int n, int H, int hpg, int lmax, int window, int ratio,
                                                               int t0, const int* last) {
+    waits_first();
     ktab = v4_row_tab(ktab, kts, blockIdx.x);
     ctab = v4_row_tab(ctab, cts, blockIdx.x);
     // (a head's 512 channels on V4_AQ warps, 4 a lane: 8 / V4_AQ heads a block; each channel's sum over the keys in their order, as one warp a head summed them)
@@ -605,6 +618,7 @@ extern "C" __global__ void __launch_bounds__(256) v4_attn_out(const float* pr, c
 // The grouped low rank's products back in rows: mid [G, n, ol] (a group's products of its rows) into out [n, G ol], each block of `fp8` (128 or 32; 0: none) of a row rounded to E4M3 (the next product's input
 // as the release quantizes it). A warp 128 channels: block (row, 4 of them), 128 threads; ol a multiple of 128.
 extern "C" __global__ void v4_ogather(const bf16* mid, bf16* out, int n, int G, int ol, int fp8) {
+    waits_first();
     const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, b = blockIdx.y * 4 + w;
     if (b * 128 >= G * ol) return;
     const int g = (b * 128) / ol, c = (b * 128) % ol + lane * 4;
@@ -624,6 +638,7 @@ extern "C" __global__ void v4_ogather(const bf16* mid, bf16* out, int n, int G, 
 // expert). A row past the pairs the plan routes is none (a call in waves routes a wave's pairs alone: the plan's order holds nothing past them) and is left as it is. A warp a block of 128:
 // block (row, 4 blocks), 128 threads; I a multiple of 128.
 extern "C" __global__ void v4_moe_act(const bf16* gu, bf16* out, const int* plan, const float* wts, int E, int I, float lim, int fp8) {
+    waits_first();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, b = blockIdx.y * 4 + w;
     if (b * 128 >= I || (plan && r >= plan[1 + E + plan[0]])) return;
     const float wt = plan ? wts[plan[2 + 2 * E + r]] : 1.f;
@@ -641,6 +656,7 @@ extern "C" __global__ void v4_moe_act(const bf16* gu, bf16* out, const int* plan
 
 // The first layers' routing by token: token t's k experts are tid2eid[tok[t]] (int64 [vocab, k]), their weights their scores sqrt(softplus(logit)) divided by their sum, times scale. A thread a token.
 extern "C" __global__ void v4_hash_select(const float* logits, const long long* tid2eid, const int* tok, long long* ids, float* wts, int T, int E, int k, float scale) {
+    waits_first();
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= T) return;
     float s[32], sum = 0.f;

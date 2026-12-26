@@ -6,6 +6,7 @@
 // conv_silu_rows of sequences whose states are written now and then (causal_conv.h `HeldStates`): a row's note is its input, so the inputs before a step's rows are the last three of the
 // state's and the held rows'.
 extern "C" __global__ void conv_silu_held(const bf16* x, int xs, const bf16* w, const unsigned long long* tab, int i, int nst, bf16* y, int C) {
+    waits_first();
     const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x, H = 3;
     if (c >= C) return;
     const HeldStates<bf16> s{tab, i, nst};
@@ -28,6 +29,7 @@ extern "C" __global__ void conv_silu_held(const bf16* x, int xs, const bf16* w, 
 // The dilated causal convolution of an n-gram embedding and its sum into the streams (qx_ple_conv_rows, whose arithmetic a row's is) of sequences whose states are written now and then: a row's
 // note is its input, and a tap reads the input its `dil` rows back wherever that is. Grid ceil(C / 256) by rows.
 extern "C" __global__ void ngram_conv_held(const bf16* gvn, const bf16* gv, const bf16* w, const unsigned long long* tab, int i, int nst, bf16* x, int C, int K, int dil) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y, H = (K - 1) * dil;
     const HeldStates<bf16> s{tab, i, nst};
     bf16 *st = s.state(r), *notes = s.notes(r);
@@ -51,6 +53,7 @@ extern "C" __global__ void ngram_conv_held(const bf16* gvn, const bf16* gv, cons
 // sequence's rows, of which each reads the ones before it, in its first one's.
 extern "C" __global__ void ngram_rows_held(const int* tok, const unsigned long long* tab, int i, int nst, const unsigned long long* mult, const unsigned long long* sizes,
                                            const unsigned long long* offsets, const bf16* table, bf16* e, int H, int per, int row, int eos, int order, const int* map, int segments) {
+    waits_first();
     const int r = blockIdx.x, back = order - 1;
     const HeldStates<int> s{tab, i, nst};
     int *st = s.state(r), *notes = s.notes(r);
@@ -79,6 +82,7 @@ extern "C" __global__ void ngram_rows_held(const int* tok, const unsigned long l
 
 // A state of the last H inputs of C values after the word's `keep` rows, all of them held, written to `to` (grid C / 256): `st` and the ring are left as they are, where `to` is not `st`.
 extern "C" __global__ void inputs_held_state(const bf16* st, const bf16* notes, unsigned long long word, bf16* to, int C, int H) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const HeldWord h(word);
@@ -138,6 +142,7 @@ struct GdnHeld {
 // the row before it is computed.
 extern "C" __global__ void __launch_bounds__(128, 1) gdn_held_rows(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, const unsigned long long* tab, int i,
                                                                    int nst, bf16* core, int nk, int nv) {
+    waits_first();
     const int h = blockIdx.x, r = blockIdx.y, j = threadIdx.x, lane = j & 31, wp = j >> 5;
     const HeldStates<float> s{tab, i, nst};
     float *st = s.state(r), *notes = s.notes(r);
@@ -227,6 +232,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) gdn_held_rows(const bf16* x
 
 // The state gdn_held_rows would write after the word's `keep` rows, all of them held, written to `to` (grid nv): `st` and the ring are left as they are, where `to` is not `st`.
 extern "C" __global__ void __launch_bounds__(128, 1) gdn_held_state(const float* st, const float* notes, unsigned long long word, float* to, int nk, int nv) {
+    waits_first();
     const int h = blockIdx.x, j = threadIdx.x;
     const HeldWord w(word);
     __shared__ __align__(16) float ks[HELD][128];
@@ -242,6 +248,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) gdn_held_state(const float*
 
 // nh_conv_rows of sequences whose states are written now and then, as conv_silu_held of conv_silu_rows.
 extern "C" __global__ void nh_conv_held(const bf16* x, int xs, const bf16* w, const bf16* bias, const unsigned long long* tab, int i, int nst, bf16* y, int C) {
+    waits_first();
     const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x, H = 3;
     if (c >= C) return;
     const HeldStates<bf16> s{tab, i, nst};
@@ -334,6 +341,7 @@ __device__ __forceinline__ float warp_sum4(const float* v, int lane) {
 // while the row before it is computed.
 extern "C" __global__ void __launch_bounds__(256) nh_ssm_held(const bf16* xc, int cs, const bf16* dtr, int dts, const bf16* dt_bias, const bf16* A_log, const bf16* Dp, const unsigned long long* tab,
                                                               int i, int nst, bf16* y, int nh, int ng, float dt_min) {
+    waits_first();
     const int h = blockIdx.x, r = blockIdx.z, lane = threadIdx.x & 31, wp = blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5), p = wp * NH_W;
     const HeldStates<float> s{tab, i, nst};
     float *st = s.state(r), *notes = s.notes(r);
@@ -394,6 +402,7 @@ extern "C" __global__ void __launch_bounds__(256) nh_ssm_held(const bf16* xc, in
 
 // The state nh_ssm_held would write after the word's `keep` rows, all of them held, written to `to` (grid nh by 64 / (warps NH_W)): `st` and the ring are left as they are, where `to` is not `st`.
 extern "C" __global__ void __launch_bounds__(256) nh_held_state(const float* st, const float* notes, unsigned long long word, float* to, int nh, int ng) {
+    waits_first();
     const int h = blockIdx.x, lane = threadIdx.x & 31, p = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * NH_W;
     const HeldWord w(word);
     const size_t at = ((size_t)h * NH_P + p) * NH_N + lane * 4;

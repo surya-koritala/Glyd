@@ -25,14 +25,16 @@ pub(crate) enum Place {
     Product,
 }
 
-/// The places taken, [`Place`]: those of a whole Hopper GPU (`hopper`), where they were made for. GLYD_ENGINE_ASIDE (a development build's): 0 none, `shared` and `products` each alone, 1 both on any GPU.
+/// The places taken, [`Place`]: on a whole Hopper GPU (`hopper`), where they were made for, a layer's shared expert. Not a small product, though it was made for the same: neither the launch behind the fork nor the
+/// one behind the join can begin before what is queued before it has ended, an event being no kernel, and those two waits are longer than a small product that begins early itself, one behind the other.
+/// GLYD_ENGINE_ASIDE (a development build's): 0 none, `shared` and `products` each alone, 1 both on any GPU.
 pub(crate) fn asked(switch: Option<&str>, hopper: bool) -> [bool; 2] {
     match switch {
         Some("0") => [false; 2],
         Some("shared") => [true, false],
         Some("products") => [false, true],
         Some("1") => [true; 2],
-        _ => [hopper; 2],
+        _ => [hopper, false],
     }
 }
 
@@ -290,7 +292,7 @@ mod tests {
     /// On a whole Hopper GPU alone, unless a development build asks for one place, for both or for none.
     #[test]
     fn the_places_are_a_whole_hopper_gpus() {
-        assert_eq!(asked(None, true), [true, true]);
+        assert_eq!(asked(None, true), [true, false]);
         assert_eq!(asked(None, false), [false, false]);
         assert_eq!(asked(Some("0"), true), [false, false]);
         assert_eq!(asked(Some("shared"), true), [true, false]);
