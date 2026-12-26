@@ -242,6 +242,189 @@ __device__ __forceinline__ void row_sums_t(const RowArgs& a) {
     row_passes<L>(at);
 }
 
+// ---- the same with an eighth of the threads: more rows at once ---------------------------------------------------------------------------------------------------------
+// A sum is shared out over T shares, share t the values t, t + T, ... of the row, which a block of T threads makes one a thread (`row_sums_t`) and adds in a set order. Here a block of T / 8 threads makes
+// them, thread i the shares 8 i to 8 i + 7: eight values that lie in a row, read and written 16 bytes at a time. They are added in the same order, so the bits are the same. A row takes an eighth of a
+// processor's threads, so a prompt's rows run many at a time where a block of 1,024 threads a row leaves room for two; a call of few rows ends sooner by those. K a multiple of 8, the rows on 16 bytes.
+//
+// The passes over the row: one for each sum and a last one. A pass makes the list's steps again from the row's first values with the sums found so far, but where the value a sum was taken of is one of
+// bf16 (a rounding right before it): it is kept in shared memory, and the passes after go on from it. What is stored before such a sum is stored in its pass, all else in the last.
+template <class L>
+struct Passes {
+    // The sums, and the step of the g-th.
+    static __device__ __forceinline__ constexpr int sums() {
+        int n = 0;
+        for (int s = 0; s < ST_STEPS; s++) n += st_sums(st_op(L::step(s))) ? 1 : 0;
+        return n;
+    }
+    static __device__ __forceinline__ constexpr int at(int g) {
+        for (int s = 0; s < ST_STEPS; s++)
+            if (st_sums(st_op(L::step(s))) && g-- == 0) return s;
+        return ST_STEPS;
+    }
+    static __device__ __forceinline__ constexpr bool kept(int g) {
+        if (g >= sums()) return false;
+        int s = at(g) - 1;
+        while (s >= 0 && st_op(L::step(s)) == ST_STORE) s--;
+        return s >= 0 && st_op(L::step(s)) == ST_ROUND;
+    }
+    // The sum whose value pass p goes on from (-1: the row's first values), and the pass's steps.
+    static __device__ __forceinline__ constexpr int from(int p) {
+        for (int g = p - 1; g >= 0; g--)
+            if (kept(g)) return g;
+        return -1;
+    }
+    static __device__ __forceinline__ constexpr int begin(int p) { return from(p) < 0 ? 0 : at(from(p)); }
+    static __device__ __forceinline__ constexpr int end(int p) { return p < sums() ? at(p) : ST_STEPS; }
+    static __device__ __forceinline__ constexpr bool reads(int p, unsigned k) {
+        bool r = k == 0 && from(p) < 0;
+        for (int s = begin(p); s < end(p); s++) r = r || st_reads(L::step(s), k);
+        return r;
+    }
+    // (the slots a pass reads, a bit each: asked for as a constant, or the compiler leaves the search through the steps to the threads)
+    static __device__ __forceinline__ constexpr unsigned slots(int p) {
+        unsigned all = 0;
+        for (unsigned k = 0; k < ST_READS; k++) all |= reads(p, k) ? 1u << k : 0u;
+        return all;
+    }
+    static __device__ __forceinline__ constexpr bool stores(int p) { return p == sums() || kept(p); }
+    static __device__ __forceinline__ constexpr bool keeps() {
+        for (int g = 0; g < sums(); g++)
+            if (kept(g)) return true;
+        return false;
+    }
+    // Whether no pass reads a slot that one before it stored to.
+    static __device__ __forceinline__ constexpr bool sound() {
+        for (int g = 0; g < sums(); g++)
+            for (int s = 0; kept(g) && s < at(g); s++)
+                for (int t = at(g); st_op(L::step(s)) == ST_STORE && t < ST_STEPS; t++)
+                    if (st_reads(L::step(t), st_arg(L::step(s)))) return false;
+        return true;
+    }
+};
+
+// The block's shares, eight a thread, added as `block_sum` and `line_sum` add those of a block of one a thread: over 32 in a row by halves (the first two halvings between threads, the other three a
+// thread's own), then those sums.
+__device__ __forceinline__ float eights_total(unsigned op, const float (&share)[8]) {
+    __shared__ __align__(16) float sh[32];
+    float s[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) s[j] = share[j] + __shfl_xor_sync(0xffffffffu, share[j], 2);
+#pragma unroll
+    for (int j = 0; j < 8; j++) s[j] += __shfl_xor_sync(0xffffffffu, s[j], 1);
+#pragma unroll
+    for (int j = 0; j < 4; j++) s[j] += s[j + 4];
+    float t = (s[0] + s[2]) + (s[1] + s[3]);
+    const unsigned n = blockDim.x >> 2;
+    __syncthreads();
+    if ((threadIdx.x & 3) == 0) sh[threadIdx.x >> 2] = t;
+    __syncthreads();
+    if (op == ST_RMSL) {
+        // (all of them read, then added in turn)
+        float4 q[8];
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) q[i] = 4 * i < n ? reinterpret_cast<const float4*>(sh)[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+        t = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) t = (((t + q[i].x) + q[i].y) + q[i].z) + q[i].w;
+        return t;
+    }
+    if (threadIdx.x < 32) {
+        t = warp_sum(threadIdx.x < n ? sh[threadIdx.x] : 0.f);
+        if (threadIdx.x == 0) sh[0] = t;
+    }
+    __syncthreads();
+    return sh[0];
+}
+
+__device__ __forceinline__ uint4 eights_bf16(const float (&v)[8]) {
+    uint4 q;
+    bf16* o = reinterpret_cast<bf16*>(&q);
+#pragma unroll
+    for (int j = 0; j < 8; j++) o[j] = f2b(v[j]);
+    return q;
+}
+
+// Pass P's steps from the S-th on, G sums before it, on the row's c-th eight values. f: the sums' steps (a factor, a mean).
+template <class L, int P, int S, int G>
+__device__ __forceinline__ void eights_steps(const RowAt& at, int c, float (&v)[8], const float (&m)[ST_READS][8], const float* f) {
+    if constexpr (S < Passes<L>::end(P)) {
+        constexpr unsigned b = L::step(S), op = st_op(b), k = st_arg(b);
+        if constexpr (b != 0u) {
+            if constexpr (st_sums(op)) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) v[j] = op == ST_CENTER ? __fsub_rn(v[j], f[G]) : __fmul_rn(v[j], f[G]);
+            } else if constexpr (op == ST_STORE) {
+                if constexpr (Passes<L>::stores(P)) static_cast<uint4*>(const_cast<void*>(at.own(k)))[c] = eights_bf16(v);
+            } else {
+                st_values<8>(b, v, m, at.a.num, at.own(k), at.f32(k));
+            }
+            eights_steps<L, P, S + 1, G + (st_sums(op) ? 1 : 0)>(at, c, v, m, f);
+        }
+    }
+}
+
+#define EIGHTS_AHEAD 4
+template <class L, int P>
+__device__ __forceinline__ void eights_pass(const RowAt& at, uint4* kept, float* f) {
+    using Of = Passes<L>;
+    constexpr bool sums = P < Of::sums();
+    constexpr unsigned op = sums ? st_op(L::step(Of::at(P) % ST_STEPS)) : 0u, slots = Of::slots(P);
+    float share[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int n = at.a.K >> 3, by = blockDim.x;
+    // (a thread's next EIGHTS_AHEAD eights are asked for together: a row alone would wait for the memory once for each)
+#pragma unroll 1
+    for (int first = threadIdx.x; first < n; first += EIGHTS_AHEAD * by) {
+        uint4 q[EIGHTS_AHEAD][ST_READS];
+#pragma unroll
+        for (int u = 0; u < EIGHTS_AHEAD; u++)
+#pragma unroll
+            for (unsigned k = 0; k < ST_READS; k++)
+                if ((slots >> k & 1u) && first + u * by < n) q[u][k] = static_cast<const uint4*>(at.own(k))[first + u * by];
+#pragma unroll
+        for (int u = 0; u < EIGHTS_AHEAD; u++) {
+            const int c = first + u * by;
+            if (c >= n) break;
+            float v[8], m[ST_READS][8];
+#pragma unroll
+            for (unsigned k = 0; k < ST_READS; k++)
+                if (slots >> k & 1u) moe_bf8(q[u][k], m[k]);
+            if constexpr (Of::from(P) < 0) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) v[j] = m[0][j];
+            } else {
+                moe_bf8(kept[c], v);
+            }
+            eights_steps<L, P, Of::begin(P), (Of::from(P) < 0 ? 0 : Of::from(P))>(at, c, v, m, f);
+            if constexpr (sums) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) share[j] = op == ST_CENTER ? __fadd_rn(share[j], v[j]) : fmaf(v[j], v[j], share[j]);
+                if constexpr (Of::kept(P)) kept[c] = eights_bf16(v);
+            }
+        }
+    }
+    if constexpr (sums) {
+        const float sum = eights_total(op, share);
+        f[P] = op == ST_CENTER ? sum / (float)at.a.K : st_factor(op, sum, at.a.K, at.a.eps);
+        eights_pass<L, P + 1>(at, kept, f);
+    }
+}
+
+#define EIGHTS_MOST 8192  // the values of a row at most, where a list keeps them (src/kern/steps.rs holds the same number)
+template <class L>
+__device__ __forceinline__ void row_eights_t(const RowArgs& a) {
+    static_assert(Passes<L>::sound(), "a pass would read what the one before it stored");
+    const RowAt at{a, blockIdx.x, blockIdx.y};
+    if (a.pos && a.pos[at.row] < 0) return;
+    float f[5];
+    if constexpr (Passes<L>::keeps()) {
+        __shared__ uint4 kept[EIGHTS_MOST / 8];
+        eights_pass<L, 0>(at, kept, f);
+    } else {
+        eights_pass<L, 0>(at, nullptr, f);
+    }
+}
+
 // ---- a list without one: any blocks a row -------------------------------------------------------------------------------------------------------------------------------
 // N values in a row a thread: 8, read and written 16 bytes at a time where they lie so, or 1.
 template <class L, int N>
@@ -352,6 +535,9 @@ extern "C" __global__ void __launch_bounds__(256) row_each(RowArgs a) { waits_fi
     extern "C" __global__ void __launch_bounds__(512) row_long_##LO##_##HI(RowArgs a) { waits_first(); row_sums_t<ListOf<0x##LO##ull, 0x##HI##ull>, 16>(a); }
 #define ROW_EACH(LO, HI) \
     extern "C" __global__ void __launch_bounds__(256) row_each_##LO##_##HI(RowArgs a) { waits_first(); row_each_t<ListOf<0x##LO##ull, 0x##HI##ull>>(a); }
+// ROW_EIGHTS: a list of ROW_SUMS or ROW_LONG in the form for many rows (`row_eights_t`), whose block has an eighth of the threads that the sums are shared out over.
+#define ROW_EIGHTS(LO, HI) \
+    extern "C" __global__ void __launch_bounds__(128) row_eights_##LO##_##HI(RowArgs a) { waits_first(); row_eights_t<ListOf<0x##LO##ull, 0x##HI##ull>>(a); }
 // ROW_ONE: a list of a decode step in the form of a call of few rows (`row_one`), with its fp32 slots.
 #define ROW_ONE(LO, HI, F32) \
     extern "C" __global__ void row_one_##LO##_##HI##_##F32(RowArgs a) { waits_first(); row_one<ListOf<0x##LO##ull, 0x##HI##ull>, 0x##F32##u>(a); }
@@ -367,6 +553,18 @@ ROW_LONG(e21b0124, 0)               // NORM_INPUT
 ROW_LONG(e2251a, 0)                 // NORM_PLUS_ONE_IN_TURN
 ROW_LONG(2223016a, 0)               // STREAM_UPDATE
 ROW_LONG(e2451a012223016a, 0)       // STREAM_UPDATE_NORM
+ROW_EIGHTS(e2241b, 0)                 // NORM
+ROW_EIGHTS(e2251b, 0)                 // NORM_PLUS_ONE
+ROW_EIGHTS(e2441b0223, 0)             // ADD_NORM
+ROW_EIGHTS(e2451b0223, 0)             // ADD_NORM_PLUS_ONE
+ROW_EIGHTS(641c22012301441c, e2)      // SANDWICH
+ROW_EIGHTS(2201aa012301441c, e2641c)  // SANDWICH_SCALED
+ROW_EIGHTS(e224011b, 0)               // NORM_ROUNDED
+ROW_EIGHTS(e2261b1d, 0)               // LAYER_NORM
+ROW_EIGHTS(e21b0124, 0)               // NORM_INPUT
+ROW_EIGHTS(e2251a, 0)                 // NORM_PLUS_ONE_IN_TURN
+ROW_EIGHTS(2223016a, 0)               // STREAM_UPDATE
+ROW_EIGHTS(e2451a012223016a, 0)       // STREAM_UPDATE_NORM
 ROW_EACH(223, 0)                    // ADD
 ROW_EACH(24724, 0)                  // GATED_ADD
 ROW_EACH(e2240f, 0)                 // SILU_GATE

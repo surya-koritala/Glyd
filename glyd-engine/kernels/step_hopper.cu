@@ -30,7 +30,7 @@ template <bool EXACT_, int BITS_, int ROWS_> struct Form {
 };
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-// The eight weights of 16 columns that a lane holds, in wgmma's order, as `dh::weights` makes them and to the bit; five instructions a pair of weights with exact scales, four with bf16 ones.
+// The eight weights of 16 columns that a lane holds, in wgmma's order, as `dh::weights` makes them and to the bit; five instructions a pair of weights with exact scales, four with bf16 ones. (`step` takes exact weights from `dh::weights`, which has fewer for them.)
 template <class C> __device__ __forceinline__ void eight(uint32_t lo, uint32_t hi, const dh::Scales& sc, uint32_t (&a)[4]) {
     constexpr int H = C::BITS - 4;
     constexpr uint32_t MIDDLE = 0xC300C300u | (0x00010001u << (C::BITS - 1)), MASK = ((1u << H) - 1) * 0x00010001u, ONE = 0x3F803F80u, NOTHING = 0x80008000u;
@@ -55,7 +55,7 @@ __device__ __forceinline__ void step(const CUtensorMap& xmap, const uint8_t* dat
     const uint32_t raw = (uint32_t)__cvta_generic_to_shared(smem_raw), base = (raw + 1023) & ~1023u, out_at = NS * (C::X + 2 * C::WEIGHTS), full = base + out_at + 2 * C::OUT;
     uint8_t* const sm = smem_raw + (base - raw);
     const int tid = threadIdx.x, wg = tid >> 7, ct = tid & 127, w = ct >> 5, lane = ct & 31;
-    const uint32_t twice = base_exponent * 0x00010001u;
+    const uint32_t twice = (base_exponent + (C::EXACT ? dh::SMALLER : 0u)) * 0x00010001u, in_a_register = dh::number_held<C>();
     const int RB = O / 64, G = (RB + 3) / 4, S = K / 64, all = G * S;
     const int nb = gridDim.x * HALVES / 2, me = blockIdx.x * HALVES / 2, half0 = HALVES == 2 ? 0 : blockIdx.x & 1;
     const auto cut = [&](int b) { return (int)((uint32_t)b * (uint32_t)all / (uint32_t)nb); };  // (`all` by `nb` is below 2^31: src/dense_hopper.rs `run_step`)
@@ -110,7 +110,10 @@ __device__ __forceinline__ void step(const CUtensorMap& xmap, const uint8_t* dat
         dh::Scales sc;
         sc.template set<C::EXACT>(*reinterpret_cast<const uint32_t*>(at + C::CODES + k * 128 + (lane >> 2) * 16 + w * 4), twice);
 #pragma unroll
-        for (int i = 0; i < 2; i++) eight<C>(lo[i], hi[i], sc, a[i]);
+        for (int i = 0; i < 2; i++) {
+            if constexpr (C::EXACT) dh::weights<C>(lo[i], hi[i], sc, in_a_register, a[i]);
+            else eight<C>(lo[i], hi[i], sc, a[i]);
+        }
     };
     const auto multiply = [&](float (&d)[F], uint32_t (&a)[2][4], int place, int k, int more) {  // (more: added to the sums there are)
         const uint64_t desc = glib::sw128_desc(base + place * C::X) + 4 * k;

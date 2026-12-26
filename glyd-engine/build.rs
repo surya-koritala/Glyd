@@ -190,6 +190,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/tower.cu");
     println!("cargo:rerun-if-changed=kernels/gemma4.cu");
     println!("cargo:rerun-if-changed=kernels/attn.cu");
+    println!("cargo:rerun-if-changed=kernels/attn_prep.cu");
     println!("cargo:rerun-if-changed=kernels/prompt_attn.cu");
     println!("cargo:rerun-if-changed=kernels/step_attn.cu");
     println!("cargo:rerun-if-changed=kernels/mla_tiles.cu");
@@ -204,6 +205,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/fold.cu");
     println!("cargo:rerun-if-changed=kernels/dense_hopper.cu");
     println!("cargo:rerun-if-changed=kernels/step_hopper.cu");
+    println!("cargo:rerun-if-changed=kernels/fed_hopper.cu");
     println!("cargo:rerun-if-env-changed=GLYD_HIP");
     println!("cargo:rerun-if-env-changed=GLYD_HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIPCC");

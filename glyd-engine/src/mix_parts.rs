@@ -365,11 +365,11 @@ mod check {
         }
 
         unsafe fn lin(&self, s: Stream, w: &Pack, x: u64, n: usize, y: u64) -> Result<()> {
-            if let Some(k) = self.many.as_ref().filter(|k| k.takes(w, n)) {
-                return k.run(s, w, x, y, n, &self.ws, &self.done);
-            }
             if let Some(k) = self.many.as_ref().filter(|k| k.takes_step(w, n)) {
                 return k.run_step(s, w, x, y, n, &self.ws, &self.done);
+            }
+            if let Some(k) = self.many.as_ref().filter(|k| k.takes(w, n)) {
+                return k.run(s, w, x, y, n, &self.ws, &self.done);
             }
             let few = self.skinny.chosen(w, w.rows as usize, false);
             if few && self.skinny.tiled(w, w.rows as usize, n) {
