@@ -383,7 +383,8 @@ fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Resul
 /// The model word of a command's arguments made a Hub id where it is a short name (one line says which). Err: the refusal, for the caller to print; exit 1.
 pub fn resolve_args(a: &mut Args) -> Result<(), String> {
     const TAKES_MODEL: [&str; 11] = ["run", "serve", "fetch", "pull", "prepare", "preflight", "supports", "costs", "fit", "verify", "rm"];
-    if !a.pos.first().is_some_and(|c| TAKES_MODEL.contains(&c.as_str())) {
+    // (and `pack` at a level: without one it is a development command, or glyd-gpu's)
+    if !a.pos.first().is_some_and(|c| TAKES_MODEL.contains(&c.as_str()) || c == "pack" && a.has("level")) {
         return Ok(());
     }
     let Some(arg) = a.pos.get(1).cloned() else { return Ok(()) };

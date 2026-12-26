@@ -994,6 +994,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
     let o = Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 1024usize.min(chunk_most))?,
+        part: 0,
         graph: !(cfg!(feature = "dev") && a.has("no-graph")),
         device: a.num("device", 0i32)?,
         layout,
@@ -1501,7 +1502,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if n == 0 || n > s.o.chunk || (phase == "decode" && n > if verify { verify_rows } else { 1 }) {
                 return err(format!("{n} rows: a prefill chunk has 1 to {} tokens, a decode step one, a verify chunk 1 to {verify_rows}", s.o.chunk));
             }
-            if at + n + 1 > e.capacity() {
+            // (the last row may stand at the context's last place: `Dyn::stage_rows`)
+            if at + n > e.capacity() {
                 return err(format!("{n} rows at {at}: the context holds {}", e.capacity()));
             }
             if !s.st.first && f.body.len() != n * bpr {
@@ -2454,7 +2456,10 @@ fn spelled<'a>(tok: &Tok, texts: &[&'a str]) -> Option<&'a str> {
 fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((Vec<u32>, Vec<Vec<f32>>), u64)> {
     use crate::sched::{Ev, Reply, Sched, Submit};
     let Some((k, step)) = r.as_step(1)? else { return err("the whole model is no scheduler's step") };
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true);
+    // (the routers' choices not traced: a traced pass runs a prompt's every row to the end, where a server's, and a worker's, end for the row that is read. A development build's
+    // GLYD_ENGINE_STAGE_FAULT=traced plants that difference, which the first sampled line has to see)
+    let traced = crate::tune!("GLYD_ENGINE_STAGE_FAULT").as_deref() == Some("traced");
+    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(traced);
     let (tx, rx) = mpsc::channel();
     let reply = Reply { params, max_new: new, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     s.submit(Submit {
@@ -2465,7 +2470,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
         resumed: Default::default(),
         cached: Default::default(),
         created: Default::default(),
-        salt: 0,
+        scope: 0,
         pin: 0,
         priority: 0,
         key: 0,
@@ -2486,7 +2491,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
         }
     }
     let rows: Vec<Vec<f32>> = s.rows.iter().flatten().map(|x| x.1.clone()).collect();
-    // (the routers' choices no longer traced: the next request's step is captured, where a trace reads them)
+    // (the rows no longer recorded: the next request's scheduler asks for its own)
     s.stop_rows();
     Ok(((toks, rows), s.stats.row_reads))
 }
@@ -2650,7 +2655,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| Error(format!("this program's path: {e}")))?,
         };
-        let o = Opts { ctx, chunk, graph: true, device: 0, layout };
+        let o = Opts { ctx, chunk, part: 0, graph: true, device: 0, layout };
         let t0 = Instant::now();
         let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, sessions, k, &[])).collect::<Result<_>>()?;
         for w in &mut ws {
@@ -2866,7 +2871,7 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let bpr: usize = model.boundary().iter().map(|x| 2 * x.2).sum();
     let cuts = cuts_of(a, nl)?;
-    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
+    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, part: 0, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
     let level = level_name(&dir, layout)?;
     let sessions = a.num("sessions", 1usize)?;
     if !(1..=MAX_SESSIONS).contains(&sessions) {

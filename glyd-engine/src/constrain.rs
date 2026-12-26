@@ -250,7 +250,17 @@ impl Constraint {
 
     /// `start`, the grammar having taken `toks` first (the text after a call's opening mark in the token that wrote the mark: `Calls`).
     pub fn start_with(self: &Arc<Self>, toks: Vec<u32>) -> Gram {
-        let mut g = Gram { m: None, cell: None, current: None, ends: self.ends.clone(), vocab: self.vocab, masks: 0 };
+        let mut g = Gram {
+            m: None,
+            cell: None,
+            lent: None,
+            current: None,
+            ends: self.ends.clone(),
+            vocab: self.vocab,
+            masks: 0,
+            of: self.clone(),
+            taken: toks.clone(),
+        };
         g.hand_over(Src::Start(self.clone()), toks);
         g
     }
@@ -338,6 +348,59 @@ struct Job {
     vocab: usize,
 }
 
+/// The masks behind tokens that may follow, a draft head's guesses (`Gram::ahead`): the matcher (or the job before this one, which leaves it), the tokens, where the mask behind each of them goes, and where
+/// the matcher goes back to, as it was.
+struct Ahead {
+    m: Result<Matcher, Arc<MaskCell>>,
+    toks: Vec<u32>,
+    outs: Vec<Arc<MaskCell>>,
+    back: Arc<MaskCell>,
+    ends: Vec<u32>,
+    vocab: usize,
+}
+
+impl Ahead {
+    /// The masks made one after another, up to a token that the grammar bars, or that ends the reply: nothing behind that one is taken, and the cells left are finished empty. A matcher that did not
+    /// outlive it is not given back (`Gram::settle` makes it anew).
+    fn run(self) {
+        let Ahead { m, toks, outs, back, ends, vocab } = self;
+        let mut back = Leave(back, false);
+        let mut outs = outs.into_iter().map(|o| Leave(o, false)).collect::<Vec<_>>().into_iter();
+        // (the job before this one was sent before it: another worker has it in hand, or is done with it)
+        let m = match m {
+            Ok(m) => Some(m),
+            Err(cell) => {
+                let mut st = cell.wait();
+                st.m.take()
+            }
+        };
+        let Some(mut m) = m else { return };
+        let known = m.tok_env().map_or(0, |e| e.tok_trie().vocab_size());
+        let mut took = 0;
+        for (&t, mut out) in toks.iter().zip(&mut outs) {
+            if ends.contains(&t) || t as usize >= known || m.try_consume_tokens(&[t]).ok() != Some(1) {
+                break;
+            }
+            took += 1;
+            let made = if m.is_stopped() { None } else { m.compute_mask().ok() };
+            out.1 = true;
+            out.0.finish(None, Some(Arc::new(finish_mask(made, &ends, vocab))));
+        }
+        // (whoever waits for one of the others is let go before the matcher is ready again)
+        drop(outs);
+        if m.rollback(took).is_ok() && !m.is_error() {
+            back.1 = true;
+            back.0.finish(Some(m), None);
+        }
+    }
+}
+
+/// What a worker is given.
+enum Work {
+    Next(Job),
+    Ahead(Ahead),
+}
+
 /// What a worker leaves for a sequence: the matcher back and the mask of the tokens that may follow it. `mask` is None, and `m` too, where the worker died.
 struct CellState {
     done: bool,
@@ -417,16 +480,23 @@ fn finish_mask(made: Option<SimpleVob>, ends: &[u32], vocab: usize) -> SimpleVob
 /// How many threads make masks. A mask costs some 50 us and now and then a millisecond or more: they are made beside the GPU's step, not after it, so that a slow one does not hold the others up.
 const WORKERS: usize = 4;
 
-fn workers() -> &'static std::sync::mpsc::Sender<Job> {
-    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+fn workers() -> &'static std::sync::mpsc::Sender<Work> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<Work>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, rx) = std::sync::mpsc::channel::<Work>();
         let rx = Arc::new(Mutex::new(rx));
         for i in 0..WORKERS {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("glyd-mask-{i}")).spawn(move || loop {
                 let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(Job { m, toks, out, ends, vocab }) = job else { return };
+                let Job { m, toks, out, ends, vocab } = match job {
+                    Ok(Work::Next(j)) => j,
+                    Ok(Work::Ahead(a)) => {
+                        a.run();
+                        continue;
+                    }
+                    Err(_) => return,
+                };
                 let mut leave = Leave(out, false);
                 let mut m = match m {
                     Src::Matcher(m) => m,
@@ -449,32 +519,53 @@ pub struct Gram {
     m: Option<Matcher>,
     /// What the worker is making (or has made) for the step to come.
     cell: Option<Arc<MaskCell>>,
+    /// Where the matcher comes back from a worker that makes the masks behind guesses (`ahead`).
+    lent: Option<Arc<MaskCell>>,
     /// The mask of the step in hand (a draw from the GPU's candidates may find it too narrow and ask again with the whole row's).
     current: Option<Arc<SimpleVob>>,
     ends: Vec<u32>,
     vocab: usize,
     /// Masks made so far.
     masks: u64,
+    /// The grammar, and the tokens it has taken.
+    of: Arc<Constraint>,
+    taken: Vec<u32>,
 }
 
 impl Gram {
     /// Sends the matcher to a worker with the token it takes (if any); the mask it makes is then in the cell, when `settle` has the matcher back. Where no worker can be had the matcher stays and the mask is made at the draw.
     fn hand_over(&mut self, m: Src, toks: Vec<u32>) {
         let out = MaskCell::new();
-        if workers().send(Job { m, toks, out: out.clone(), ends: self.ends.clone(), vocab: self.vocab }).is_ok() {
+        if workers().send(Work::Next(Job { m, toks, out: out.clone(), ends: self.ends.clone(), vocab: self.vocab })).is_ok() {
             self.cell = Some(out);
         }
     }
 
     /// The matcher and the mask back from the worker, if they are out (a worker that died took the matcher: the grammar is then lost, and the reply ends).
     fn settle(&mut self) {
+        let lent = self.lent.take();
         if let Some(cell) = self.cell.take() {
             let mut st = cell.wait();
-            self.m = st.m.take();
+            // (a matcher lent since then is that worker's to take from here, and comes back from there)
+            if lent.is_none() {
+                self.m = st.m.take();
+            }
             if self.current.is_none() {
                 self.current = st.mask.clone();
             }
         }
+        if let Some(back) = lent {
+            self.m = back.wait().m.take().or_else(|| Some(self.anew()));
+        }
+    }
+
+    /// The matcher as the tokens taken leave it, made from the grammar's own.
+    fn anew(&self) -> Matcher {
+        let mut m = self.of.matcher.lock().unwrap_or_else(|e| e.into_inner()).deep_clone();
+        for &t in &self.taken {
+            let _ = m.consume_token(t);
+        }
+        m
     }
 
     /// The mask of the next step for an engine to put on the GPU's row (None: the grammar has none to give, as where it has just taken a token and no worker is making the next).
@@ -484,6 +575,34 @@ impl Gram {
             (None, Some(c)) => Some(MaskHandle::Pending(c.clone())),
             _ => None,
         }
+    }
+
+    /// The masks of the steps behind each of `toks`, tokens that may follow the ones so far (a draft head's guesses, not chosen yet), made by a worker one after another; the matcher then stands where it
+    /// stood. Behind a token that the grammar bars, and behind an end token, there is nothing to choose: a mask of the end tokens alone. None at all where no worker can be had.
+    pub fn ahead(&mut self, toks: &[u32]) -> Vec<MaskHandle> {
+        if toks.is_empty() {
+            return Vec::new();
+        }
+        if self.lent.is_some() {
+            self.settle();
+        }
+        // (a matcher still at the next step's mask is not waited for here: the worker that takes this job has it from there)
+        let m = match (self.m.take(), &self.cell) {
+            (Some(m), _) => Ok(m),
+            (None, Some(cell)) => Err(cell.clone()),
+            (None, None) => return Vec::new(),
+        };
+        let (outs, back): (Vec<_>, _) = (toks.iter().map(|_| MaskCell::new()).collect(), MaskCell::new());
+        let job = Ahead { m, toks: toks.to_vec(), outs: outs.clone(), back: back.clone(), ends: self.ends.clone(), vocab: self.vocab };
+        if let Err(e) = workers().send(Work::Ahead(job)) {
+            if let Work::Ahead(Ahead { m: Ok(m), .. }) = e.0 {
+                self.m = Some(m);
+            }
+            return Vec::new();
+        }
+        self.masks += toks.len() as u64;
+        self.lent = Some(back);
+        outs.into_iter().map(MaskHandle::Pending).collect()
     }
 
     /// The tokens that may be chosen next. Where the grammar is complete the end tokens may be chosen (and where nothing more can follow, they alone); where it has gone wrong (the matcher cannot say)
@@ -540,6 +659,7 @@ impl Gram {
         }
         self.settle();
         self.current = None;
+        self.taken.push(tok);
         if let Some(m) = self.m.take() {
             self.hand_over(Src::Matcher(m), vec![tok]);
         }
@@ -2278,6 +2398,40 @@ mod tests {
             }
         }
         assert!(some > 500 && none == 0, "{some} draws from the GPU's view, {none} from the row");
+    }
+
+    /// The masks behind guesses (`Gram::ahead`) are those the grammar has once it has taken them, one after another; behind a guess it bars, and behind an end token, there is nothing but the end tokens;
+    /// and the sequence's own matcher stands where it stood, whatever was guessed and however often.
+    #[test]
+    fn the_masks_behind_guesses_are_those_behind_the_same_tokens() {
+        let c = grammars().compile(&Spec::Regex("(ab|ba|c[0-9])+x".into())).unwrap();
+        let id = |s: &str| vocab().iter().position(|b| b == s.as_bytes()).unwrap() as u32;
+        let words = |m: &MaskHandle| m.words().map(|m| m.as_slice().to_vec());
+        let ends_alone = |m: &MaskHandle| m.words().is_none_or(|m| (0..m.len() as u32).all(|t| m.is_allowed(t) == (t == end())));
+        let (mut own, mut other) = (c.start(), c.start());
+        for (said, guesses) in [("a", ["b", "c", "5"]), ("b", ["b", "a", "x"]), ("c", ["9", "x", "a"]), ("7", ["a", "a", "b"]), ("x", ["a", "b", "a"])] {
+            assert_eq!(own.mask().as_slice(), other.mask().as_slice(), "before {said}");
+            own.consume(id(said));
+            other.consume(id(said));
+            for _ in 0..2 {
+                let toks: Vec<u32> = guesses.iter().map(|g| id(g)).collect();
+                let ahead = own.ahead(&toks);
+                assert_eq!(ahead.len(), 3);
+                // (the same by a matcher of its own that takes them)
+                let mut by = c.start_with(other.taken.clone());
+                let mut barred = false;
+                for (&t, m) in toks.iter().zip(&ahead) {
+                    barred |= !by.mask().is_allowed(t);
+                    if barred {
+                        assert!(ends_alone(m), "behind {said} and {guesses:?}: a mask behind a token the grammar bars");
+                        continue;
+                    }
+                    by.consume(t);
+                    assert_eq!(words(m), Some(by.mask().as_slice().to_vec()), "behind {said} and {guesses:?}, up to {t}");
+                }
+            }
+            assert!(ends_alone(&own.ahead(&[end(), id("a")])[1]));
+        }
     }
 
     /// A least length does not hold a reply that the grammar has ended past its end: the end token is chosen where nothing else may be.

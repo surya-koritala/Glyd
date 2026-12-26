@@ -9,7 +9,7 @@ use crate::gemma4::{ConfigG4, KindG4};
 
 /// Gemma 4's attention of a layer of head `d`, `nk` key-value heads (the values the keys' projection where !`has_v`): q and k normed with weights `q_norm`, `k_norm`
 /// and each rounding of transformers' bf16 arithmetic, the values normed without one, the rotary of table 0 (sliding) or 1 (global) on `pairs` of the head's
-/// half pairs, scale 1, scores the bf16 of their dot products. `writes`: a draft model's layers read the big model's ring `ring` and write none.
+/// half pairs, scale 1, the scores f32 as the attention its class takes by itself has them. `writes`: a draft model's layers read the big model's ring `ring` and write none.
 pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_norm: usize, ring: usize, writes: bool) -> Op {
     let (d, nk, has_v) = c.attn_of(kind);
     let sliding = kind == KindG4::Sliding;
@@ -34,12 +34,14 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         softcap: 0.0,
         gate: None,
         round: true,
-        sbf16: true,
+        sbf16: false,
         picked: false,
         kept: None,
         prompt_kept: None,
         dash: None,
         two_sided: false,
+        in_order: false,
+        keys_alone: false,
         spread: 1,
         sinks: None,
         v_scale: 1.0,
@@ -86,11 +88,17 @@ pub fn load_of(
         return super::Dyn::new(dir, m, d, None, o);
     }
     let c = ConfigG4::load_for_of(dir, m, false)?;
+    let mut low = lowered_of(dir, m, &c)?;
     let spec = match draft {
+        // (a block draft model of a checkpoint of its own, or the draft model that reads this model's keys)
+        Some((d, k)) if crate::cli::block_draft_kind(d) => {
+            let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+            Some(super::block::beside(d, k, &kinds, &mut low, o.chunk).map_err(|e| e.context(&label))?)
+        }
         Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&draft_config(d, &c)?, &c), k, experts: None }),
         None => None,
     };
-    super::Dyn::new(dir, m, lowered_of(dir, m, &c)?, spec, o)
+    super::Dyn::new(dir, m, low, spec, o)
 }
 
 /// The draft model in `dir` ("-assistant") beside the model whose config is `m`, described without loading either: what a plan counts of it.

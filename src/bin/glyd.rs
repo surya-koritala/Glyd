@@ -217,11 +217,14 @@ struct Facts {
     external: Option<PathBuf>,
     /// The command's word is a file here (`./fit`), which the compression program takes where there is no engine.
     is_file: bool,
+    /// The command names a level (`--level wren`): `pack` is then the engine's.
+    level: bool,
 }
 
 impl Facts {
-    fn read(cmd: &str) -> Facts {
-        Facts { gpu_tool_beside: gpu_tool_beside(), external: find_engine(), is_file: Path::new(cmd).exists() }
+    fn read(cmd: &str, after: &[String]) -> Facts {
+        let level = after.iter().any(|a| a == "--level" || a.starts_with("--level="));
+        Facts { gpu_tool_beside: gpu_tool_beside(), external: find_engine(), is_file: Path::new(cmd).exists(), level }
     }
 
     /// The engine that runs a command: the linked one, else a program found.
@@ -257,6 +260,9 @@ fn route(cmd: &str, f: &Facts) -> Route {
     let engine = f.engine();
     if let (true, Some(e)) = (cmd == "verify" && !f.gpu_tool_beside, &engine) {
         return e.clone(); // (no glyd-gpu beside this program, as install.sh lays it out: `glyd verify MODEL` is the engine's)
+    }
+    if cmd == "pack" && f.level {
+        return engine.unwrap_or(Route::NoEngine); // (a save at a level, `glyd pack MODEL OUT --level wren`, is the engine's; without one it is glyd-gpu's)
     }
     if matches!(cmd, "pack" | "verify") {
         return Route::GpuTool; // (a file named pack or verify: ./pack)
@@ -573,7 +579,7 @@ fn run() -> io::Result<()> {
         print!("{}", if args[2] == "schema" { glyd::cmdtable::config_schema() } else { glyd::cmdtable::config_page() });
         return Ok(());
     }
-    match route(&args[1], &Facts::read(&args[1])) {
+    match route(&args[1], &Facts::read(&args[1], &args[2..])) {
         Route::Codec => {}
         other => go(other, &args[1..]),
     }
@@ -1042,7 +1048,7 @@ mod tests {
 
     /// A computer with nothing installed, which a test adds to.
     fn bare() -> Facts {
-        Facts { gpu_tool_beside: false, external: None, is_file: false }
+        Facts { gpu_tool_beside: false, external: None, is_file: false, level: false }
     }
 
     fn engine_program() -> Option<PathBuf> {
@@ -1068,6 +1074,14 @@ mod tests {
         f.gpu_tool_beside = false;
         assert_eq!(route("verify", &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked());
         // (as install.sh lays it out: `verify MODEL` is the engine's)
+        // `pack` at a level is the engine's, whatever else is installed
+        for beside in [false, true] {
+            (f.gpu_tool_beside, f.level) = (beside, true);
+            assert_eq!(route("pack", &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked());
+            f.level = false;
+            assert_eq!(route("pack", &f), Route::GpuTool);
+        }
+        assert_eq!(route("pack", &Facts { level: true, ..bare() }), Route::NoEngine.or_linked());
     }
 
     /// `glyd pack` where glyd-gpu is not here (the release's install has no glyd-gpu) says so, how to get it, and that glyd packs a model for this GPU itself; before,
@@ -1150,9 +1164,9 @@ mod tests {
         let list = &list[..list.find("];").unwrap()];
         let words: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
         assert!(words.len() > 25 && words.contains(&"run"), "{words:?}");
-        // (`completion` is this program's own: it completes the compression commands too)
+        // (`completion` is this program's own: it completes the compression commands too; `pack` is the engine's at a level, else glyd-gpu's)
         for cmd in words.into_iter().filter(|c| *c != "completion") {
-            let mut f = bare();
+            let mut f = Facts { level: cmd == "pack", ..bare() };
             f.external = engine_program();
             assert_eq!(route(cmd, &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked(), "{cmd}");
         }

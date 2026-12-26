@@ -1,0 +1,109 @@
+# OpenCode HTTP API
+${} already shared an OpenCode Console artifact named ${}; give this
+${} could not install OpenCode
+${} did not update this copy of OpenCode
+${} updates arrived on something this session watches through OpenCode Console.
+, which keeps its own record of the installed version, so OpenCode won
+. On macOS restore the OpenCode window if it is minimized or hidden. Th
+Artifacts are off for this OpenCode Console workspace
+Ask OpenCode to use
+Based on OpenCode ${} (MIT), not affiliated
+Based on OpenCode (MIT), not affiliated
+Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.
+Check your network, then run opencode upgrade again.
+Client[OpenCode client]
+Could not check for OpenCode updates
+Could not download the OpenCode installer
+Could not prepare the OpenCode upgrade
+Could not read the OpenCode update information
+Event watches are off for this OpenCode Console workspace.
+Fix the issue above, then run opencode upgrade again.
+Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
+Git Bash is required to update OpenCode
+Glyd Code command line interface. Based on OpenCode (MIT). Not made by or affiliated with t
+Install Git for Windows or set OPENCODE_GIT_BASH_PATH, then run opencode upgrade again.
+Installing OpenCode ${}
+Invalid OpenCode server URL: ${}
+Invalid opencode URI
+No OpenCode Console artifact for ${}
+Opaque to OpenCode. Child sessions inherit the parent
+OpenCode
+OpenCode ${} ${}
+OpenCode ${} has ended
+OpenCode ${} is paused
+OpenCode ${} is paused until ${}
+OpenCode ${} is waiting for its renewal
+OpenCode Console
+OpenCode Console answered ${}
+OpenCode Console budgets are unavailable: ${}
+OpenCode Console connection changed
+OpenCode Console didn
+OpenCode Console has no artifact named ${}
+OpenCode Console instruction ${}
+OpenCode Console is not connected
+OpenCode Console opens artifacts at index.html o
+OpenCode Console usage limits timed out
+OpenCode Go ${}
+OpenCode Go gives you reliable access to the bes
+OpenCode Go is active
+OpenCode Go is active. Switch to an OpenCode Go model to keep going.
+OpenCode Go limit used up
+OpenCode Go usage is unavailable: ${}
+OpenCode Web Search
+OpenCode Web Search requires payment (HTTP 402).
+OpenCode account
+OpenCode is already up to date.
+OpenCode is managed by ${}
+OpenCode mobile notifications v2
+OpenCode organization not found: ${}
+OpenCode update available
+OpenCode web search request timed out
+OpenCode web search returned provider ${}
+OpenCode.make
+Paid models are paused until an admin adds credits in OpenCode Console.
+Reconnect OpenCode Console to continue
+Return the OpenCode Go allowance and Console budgets of the OpenCode Console workspace the location is signe
+Run the command above, then restart OpenCode.
+Scalar/Swagger UI assets are not bundled in OpenCode
+Something this session watches through OpenCode Console changed.
+Stream persistent PTY output through the OpenCode server.
+Switch to an OpenCode Go model with
+T-Live needs an OpenAI API key (a stored key or OPENAI_API_KEY) or an OpenCode Console connection on the server. ChatG
+The OpenCode installer
+The OpenCode installer failed
+The OpenCode installer runs with Git Bash on Windows
+This build runs from a source checkout. Use an installed OpenCode release to check for updates.
+Update successful! Restart closes OpenCode, then run opencode to use the new versi
+Update successful! Restart closes OpenCode, then run opencode to use the new version.
+Updating OpenCode
+Upgrade to OpenCode Go
+Whether an active execution owned by this OpenCode process was interrupted.
+X-OpenCode-Capabilities
+X-OpenCode-Directory
+acy CommonJS ./gui-experimental bundle that is no longer supported by OpenCode Desktop; export a Psychoscript plugin.t
+attached to this session. It attaches when the session is open in the OpenCode desktop app. No action ran. Continue wi
+e web and show workspace files to the person, in the browser of their OpenCode desktop app. browser.tabs.open({ url })
+events through OpenCode Console, and wake sessions when they ch
+events through OpenCode Console. The session wakes on its own w
+failed to load OpenCode provider config
+he OpenCode team.
+hed. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.
+is not provided by OpenCode; plugins must use the host
+is the dev server on the machine that runs OpenCode, which may not be the user
+lists. Slack and GitHub writes through OpenCode Console,
+ll be prompted to restart OpenCode.
+opencode api ${} ${}
+opencode auth login gitlab
+opencode drive backend websocket
+opencode drive backend websocket: ${}
+opencode drive ui websocket
+opencode drive ui websocket: ${}
+opencode pair --remote
+opencode pair --remote --yes
+s OpenCode desktop app. Its tabs show beside the c
+s members open and comment on inside OpenCode Console. Each needs an index.html or in
+th ${}, which keeps its own record of the installed version, so OpenCode won
+the copy at ${} with the package manager that installed it, then run opencode upgrade again.
+u2019s Install button to install the OpenCode web app, including when it runs behind
+updated OpenCode
+your OpenCode Console organization

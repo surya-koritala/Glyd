@@ -1,0 +1,1 @@
+- Models whose attention reads the tokens that an indexer picks (Qwen), for 1 to 16 users on an H100: the products that make the attention's queries, keys and values and those of its indexer are one launch, at four, five and six bits. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

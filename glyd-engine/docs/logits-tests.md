@@ -8,7 +8,7 @@ A fixture holds fixed tokens: a prompt of 24, 12 decode steps (each fed the toke
 
 | Bound | Meaning |
 | :--- | :--- |
-| `bits` | every logit of every row equal to the bit (the hash). For an engine's own recorded output on one kernel set (`gpu`: sm89-geforce-80sm, sm89-l4-58sm, sm86-a10-72sm; see below): the lossless path promises the same bits run to run, and a change that moves one is a change to look at. A GPU of another kernel set skips the file; a case with no fixture its GPU can be held to fails. |
+| `bits` | every logit of every row equal to the bit (the hash). For an engine's own recorded output on one kernel set (`gpu`: sm89-geforce-80sm, sm89-l4-58sm; see below): the lossless path promises the same bits run to run, and a change that moves one is a change to look at. A GPU of another kernel set skips the file; a case with no fixture its GPU can be held to fails. |
 | `kl` | KL divergence of the reference's softmax from the engine's, over the reference's 64 largest tokens and the rest as one bin: at most `max` in every row and `mean` on average, and the engine's best token the reference's wherever the reference's lead over its second is past 0.1 (a lead within the roundings is a coin's toss), `top1` of those at least. |
 
 ## A reference or a pin
@@ -20,7 +20,7 @@ A fixture is one of two things, and `logitscheck` says which on every line and c
 
 A pin's key is everything the engine's kernel choices and launches read of the GPU (`fold::kernel_set`): the compute capability, each word of the name a choice reads (`geforce`: GeForce Ada's stream-K prompt kernels; `l4`, `a10`, `l40s`: their measured routes; `pcie`, `gh200`, `h100`, `nvl`), and the SM count, which the products' blocks and K splits are sized to and so the order of their sums. An RTX 4080 SUPER is `sm89-geforce-80sm`, an L4 `sm89-l4-58sm`, an A10 `sm86-a10-72sm`, an L40 `sm89-142sm`. Two GPUs of one key make the same bits; a GPU of a key with no pin says so ("no pin of this kernel set recorded") and is held to the case's reference alone, or fails where it has none.
 
-A case with pins alone is printed as `pinned only`, never as within bounds: none today, every case has a reference in `tests/logits` (the pins of `dense`, `qwen35`, `gemma4` and `nemotron-h` are beside theirs). `packcheck --engine` reads no pin: it holds each saved directory to the engine's own run of the same model packed as it loads in the same layout, made in the same run, bit for bit, and to the case's reference where one bounds the level.
+A case with pins alone is printed as `pinned only`, never as within bounds: none today, every case has a reference in `tests/logits` (the pins of `dense`, `qwen35` and `nemotron-h` are beside theirs). `packcheck --engine` reads no pin: it holds each saved directory to the engine's own run of the same model packed as it loads in the same layout, made in the same run, bit for bit, and to the case's reference where one bounds the level.
 
 ## The cases
 
@@ -38,7 +38,7 @@ A case with pins alone is printed as `pinned only`, never as within bounds: none
 | `glm-dsa-f8` | The same layout as released in FP8 (E4M3 matrices with fp32 block scales, held as released) | the layer kinds' CPU reference, reading `weight_scale_inv` exactly | penguin (KL), on its choices |
 | `deepseek-v4` | DeepSeek-V4 | `src/dsv4_ref.rs`, without the release's simulated quantizations; held in three parts (below) | penguin (KL), on its choices |
 | `deepseek-v41` | DeepSeek-V4.1 | the layer kinds' CPU reference, rounding where the release's `model.py` does; held in three parts as `deepseek-v4` is (below), with its release's quantizations of FP8 blocks of 32 | penguin (KL), on its choices |
-| `gemma4` | Gemma 4 (sliding, global K = V, soft-capped head) | the layer kinds' CPU reference, rounding where the description says the release does; pin `gemma4.sm86-a10-72sm` | penguin (KL); pin: penguin (bits) |
+| `gemma4` | Gemma 4 (sliding, global K = V, soft-capped head) | the layer kinds' CPU reference, rounding where the description says the release does; no pin: of an A10 (`sm86-a10-72sm`), which had one, no result is recorded for this case until that class is visited again | penguin (KL) |
 | `gemma4-kv` | Gemma 4's E2B/E4B layers (KV sharing across layers, the double-wide MLP) | the layer kinds' CPU reference | penguin (KL) |
 | `nemotron-h` | Nemotron-H (Mamba-2, attention, MoE) | the layer kinds' CPU reference; pins `nemotron-h.KEY` and `nemotron-h.KEY.kestrel` of `sm89-geforce-80sm` and `sm89-l4-58sm` | penguin (KL); pins: penguin, kestrel (bits) |
 | `qwen4x` | Qwen3.8-Flash-Next (Gated DeltaNet, indexed attention, hyper-connections, per-layer embeddings, MoE) | the layer kinds' CPU reference | penguin (KL), on its choices |

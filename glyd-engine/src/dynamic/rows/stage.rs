@@ -60,7 +60,7 @@ impl Dyn {
         let held: Vec<bool> = self.ring_cap.iter().map(|&c| c > 0).collect();
         let (group, windows) = ring_groups(&rings, &held);
         let covers: Vec<usize> = windows.iter().map(|w| BLOCK * w.1).collect();
-        let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.chunk)).collect();
+        let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.one)).collect();
         // (block 0 of each group is the one every entry names that no sequence holds)
         let counts: Vec<u32> = keep.iter().zip(&covers).map(|(&k, &c)| (users * seq_blocks(k, self.ctx, c) + 1) as u32).collect();
         // the one sequence's rings given back first

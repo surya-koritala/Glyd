@@ -4,8 +4,9 @@
 # SHA256SUMS-engine. Each list's Sigstore signature is checked with cosign (the release pinned below, itself checked against its sha256): it must be signed by
 # the release workflow that made it (release.yml; release-gpu.yml, the engine's signing piece of it) at this version's tag. Each tarball must then be the file its list names. Anything else stops
 # the build. What it lays out:
-#   /out/cpu   glyd, glyd-store, LICENSE                              (the compression program)
-#   /out/gpu   glyd (engine linked), glyd-engine -> glyd, glyd-store, LICENSE, LICENSE-engine
+#   /out/cpu   glyd, glyd-store, LICENSE, NOTICE                      (the compression program)
+#   /out/gpu   glyd (engine linked), glyd-engine -> glyd, glyd-store, LICENSE, NOTICE, LICENSE-engine, NOTICE-engine
+# (NOTICE, the credits of others' work, only from a release whose tarballs hold it: the earlier ones do not)
 #
 #   GLYD_VERSION      the release (e.g. 0.37.0)
 #   GLYD_RELEASE_URL  where its files are (default: the GitHub release of the tag; file:///DIR, a folder: the release pipeline's rehearsal, docker/check.sh)
@@ -66,6 +67,8 @@ mkdir -p "$out/cpu" "$out/gpu"
 cp "$w/$cli/glyd" "$w/$cli/glyd-store" "$w/$cli/LICENSE" "$out/cpu/"
 cp "$w/$eng/glyd" "$w/$cli/glyd-store" "$w/$cli/LICENSE" "$out/gpu/"
 cp "$w/$eng/LICENSE" "$out/gpu/LICENSE-engine"
+if [ -f "$w/$cli/NOTICE" ]; then cp "$w/$cli/NOTICE" "$out/cpu/"; cp "$w/$cli/NOTICE" "$out/gpu/"; fi
+if [ -f "$w/$eng/NOTICE" ]; then cp "$w/$eng/NOTICE" "$out/gpu/NOTICE-engine"; fi
 ln -s glyd "$out/gpu/glyd-engine"
 chmod 755 "$out/cpu/glyd" "$out/cpu/glyd-store" "$out/gpu/glyd" "$out/gpu/glyd-store"
 rm -rf "$w"

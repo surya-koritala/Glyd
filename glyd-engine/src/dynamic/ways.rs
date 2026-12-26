@@ -48,7 +48,7 @@ fn read(
     }
     let (mut at, mut io, vocab) = (0, Vec::new(), e.desc().vocab);
     while at < to {
-        let n = (way.pass)(at, text.len(), prompt).min(to - at).min(e.chunk);
+        let n = (way.pass)(at, text.len(), prompt).min(to - at).min(e.one);
         let head = n.min(HEAD);
         e.hold_blocks(at + n)?;
         // (a prompt's pass, or a step)
@@ -296,7 +296,7 @@ fn table(held: &[Held], own: &[(usize, usize, f32)], n: usize) {
 pub fn cmd(a: &crate::args::Args) -> Result<()> {
     let dir = std::path::Path::new(a.need(1, "DIR")?);
     let (tokens, ctx, worst): (usize, usize, usize) = (a.num("tokens", 128usize)?, a.num("ctx", 4096usize)?, a.num("worst", 12usize)?);
-    let o = Opts { ctx, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout: a.layout()? };
+    let o = Opts { ctx, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: a.layout()? };
     // (the texts: a prompt and its reply, and the reply's kind and user)
     let texts = super::follow::plain_replies(a, dir, &o, tokens)?;
     let mut e = super::head::load_of(dir, &o, None)?;

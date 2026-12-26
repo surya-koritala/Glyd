@@ -1,0 +1,1 @@
+- On an H100 the scores of a step of more than 64 tokens are computed up to 128 tokens at a time, not 64, by every model packed at four, five or six bits. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

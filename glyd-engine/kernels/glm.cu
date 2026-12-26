@@ -105,6 +105,7 @@ __device__ __forceinline__ void kda_rec_of(int h, const bf16* xc, const bf16* fg
 }
 
 extern "C" __global__ void __launch_bounds__(128, 1) glm_kda_rec(const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, float* state, bf16* core, int n, int H, float bound) {
+    waits_first();
     kda_rec_of(blockIdx.x, xc, fg, dtb, alog, bb, state, KeepLast<float>{state}, core, n, H, bound);
 }
 
@@ -113,6 +114,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) glm_kda_rec(const bf16* xc,
 // one's blocks, their arithmetic glm_kda_rec's.
 extern "C" __global__ void __launch_bounds__(128, 1) glm_kda_rec_rows(const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, const unsigned long long* sts, int ss, bf16* core, int H,
                                                                       float bound) {
+    waits_first();
     const int r = blockIdx.y, qd = H * GM_D;
     const RowStates s{sts, ss};
     bf16* out = core + (size_t)r * qd;
@@ -132,6 +134,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) glm_kda_rec_rows(const bf16
 // ponytail: the exponents are one exp for each pair and each use (about 270,000 a chunk and head), not measured against the recurrence on a GPU; flash-linear-attention's sub-chunks of 16 with a reference point turn the
 // off-diagonal blocks into products (on tensor cores). A chunk's pairwise sums are a thread a token (the lane) and the keys s = w, w + 8, ...: the lanes whose key is past the token idle (half of the slots).
 extern "C" __global__ void __launch_bounds__(256, 1) glm_kda_chunk(const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, float* state, bf16* core, int n, int H, float bound) {
+    waits_first();
     GM_DYN_SMEM
     float* Kn = smf;
     float* Qn = Kn + GM_L * GM_KS;
@@ -315,9 +318,9 @@ __device__ __forceinline__ void kda_out_of(const bf16* core, const bf16* og, con
     att[at] = f2b(wval(w[threadIdx.x]) * (x * r) * gm_sig(b2f(og[at])));
 }
 
-extern "C" __global__ void glm_kda_out(const bf16* core, const bf16* og, const bf16* w, bf16* att, int H, float eps) { kda_out_of(core, og, w, att, H, eps); }
+extern "C" __global__ void glm_kda_out(const bf16* core, const bf16* og, const bf16* w, bf16* att, int H, float eps) { waits_first(); kda_out_of(core, og, w, att, H, eps); }
 
 // glm_kda_out with an fp32 weight (Kimi-K3's o_norm).
-extern "C" __global__ void glm_kda_out_w32(const bf16* core, const bf16* og, const float* w, bf16* att, int H, float eps) { kda_out_of(core, og, w, att, H, eps); }
+extern "C" __global__ void glm_kda_out_w32(const bf16* core, const bf16* og, const float* w, bf16* att, int H, float eps) { waits_first(); kda_out_of(core, og, w, att, H, eps); }
 
 // (the latent attention over the keys an indexer picks: kernels/mla.cu, the latent attention layer kind's)

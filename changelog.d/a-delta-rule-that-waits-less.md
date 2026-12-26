@@ -1,0 +1,1 @@
+- On an H100 a prompt's pass through the gated delta rule (Qwen) leaves out the products with zeros and asks for each chunk of 64 tokens while the one before is worked on. Replies do not change.

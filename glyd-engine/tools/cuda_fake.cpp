@@ -183,6 +183,10 @@ int cuGraphDestroy(H) { return 0; }
 int cuModuleLoadData(H* m, const void*) { *m = nullptr; return 0; }
 int cuModuleGetFunction(H* f, H, const char*) { *f = nullptr; return 0; }
 int cuFuncSetAttribute(H, int, int) { return 0; }
+int cuFuncGetAttribute(int* v, int, H) {
+    *v = 0;
+    return 0;
+}
 int cuLaunchKernel(H, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, H, void**, void**) { return 1; }
 int cuGetErrorString(int e, const char** s) {
     *s = e == DEADLOCK ? "work waits on work that waits on it (a deadlock of streams)" : e == 600 ? "not ready" : "an error of the fake driver";

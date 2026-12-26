@@ -1,0 +1,1 @@
+- Qwen models that mix several streams before each layer run that mix on all of an H100's processors at once, for up to 64 tokens in a step. A greedy reply can be worded differently there, because the last bits of its scores differ from before; `--exact-replies` computes them as before.

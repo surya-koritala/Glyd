@@ -4,7 +4,8 @@
 //!     cargo xtask wheel-check glyd-0.36.0-py3-none-PLATFORM.whl --version 0.36.0 [--install PREFIX]
 //!
 //! It lists the wheel's files with their sizes, and refuses it:
-//! - where the files are not `glyd-V.data/scripts/glyd` and `glyd-V.dist-info/` with METADATA, WHEEL, licenses/LICENSE and RECORD, in that order, where
+//! - where the files are not `glyd-V.data/scripts/glyd` and `glyd-V.dist-info/` with METADATA, WHEEL, licenses/LICENSE, licenses/NOTICE (the credits of
+//!   others' work in the program) and RECORD, in that order, where
 //!   the program is not executable in the wheel, or where METADATA names another package (`Requires-Dist`, `Provides-Extra`): the inline Python of
 //!   release.yml's "Test the wheel" step through v0.37.0, in Rust. It reads what the zip's directory says and checks every file's CRC-32 (the entries
 //!   `cargo xtask wheel` writes are stored; a compressed entry is refused, so a change of the writer is seen here and not read wrongly);
@@ -214,7 +215,7 @@ fn index(files: &[File], name: &str, version: &str) -> Res<String> {
     if w("Tag") != [tag.as_str()] {
         return Err(fail(format!("WHEEL's Tag is {:?}, the file name's {tag}", w("Tag"))));
     }
-    let record = files.last().expect("check found five files");
+    let record = files.last().expect("check found six files");
     let mut seen = Vec::new();
     for line in text(record)?.lines().filter(|l| !l.is_empty()) {
         let mut cols = line.rsplitn(3, ',');
@@ -368,7 +369,7 @@ fn install(script: &File, prefix: &Path) -> Res<String> {
 /// What the wheel holds, in the zip's order: the line the check ends with where all is well; else why not.
 fn check(files: &[File], version: &str) -> Res<String> {
     let want: Vec<String> = std::iter::once(format!("glyd-{version}.data/scripts/glyd"))
-        .chain(["METADATA", "WHEEL", "licenses/LICENSE", "RECORD"].iter().map(|n| format!("glyd-{version}.dist-info/{n}")))
+        .chain(["METADATA", "WHEEL", "licenses/LICENSE", "licenses/NOTICE", "RECORD"].iter().map(|n| format!("glyd-{version}.dist-info/{n}")))
         .collect();
     let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
     let list = |v: &[&str]| format!("[{}]", v.iter().map(|n| py::repr(n)).collect::<Vec<_>>().join(", "));
@@ -443,6 +444,7 @@ mod tests {
             e(format!("{info}/METADATA"), "Metadata-Version: 2.4\nName: glyd\nVersion: 0.36.0\nDescription-Content-Type: text/markdown\n\n# glyd\n", false),
             e(format!("{info}/WHEEL"), "Wheel-Version: 1.0\n", false),
             e(format!("{info}/licenses/LICENSE"), "Apache License\n", false),
+            e(format!("{info}/licenses/NOTICE"), "the credits\n", false),
             e(format!("{info}/RECORD"), "", false),
         ]
     }
@@ -473,6 +475,8 @@ mod tests {
         cases.push(("another package required", with(&|e| e[1].data = b"Metadata-Version: 2.4\nRequires-Dist: numpy\n\nx".to_vec()), false));
         cases.push(("an extra provided", with(&|e| e[1].data = b"Metadata-Version: 2.4\nProvides-Extra: gpu\n\nx".to_vec()), false));
         cases.push(("METADATA that is not text", with(&|e| e[1].data = vec![0xff, 0xfe, b'M']), false));
+        // (not one of that script's: a wheel had no NOTICE then)
+        cases.push(("no credits", with(&|e| drop(e.remove(4))), false));
         for (name, e, passes) in &cases {
             let got = verdict(e, v);
             assert_eq!(got.is_ok(), *passes, "{name}: {got:?}");
@@ -480,7 +484,7 @@ mod tests {
         let line = verdict(&entries(v), v).unwrap();
         assert_eq!(
             line,
-            "the wheel holds ['glyd-0.36.0.data/scripts/glyd', 'glyd-0.36.0.dist-info/METADATA', 'glyd-0.36.0.dist-info/WHEEL', 'glyd-0.36.0.dist-info/licenses/LICENSE', 'glyd-0.36.0.dist-info/RECORD']\n"
+            "the wheel holds ['glyd-0.36.0.data/scripts/glyd', 'glyd-0.36.0.dist-info/METADATA', 'glyd-0.36.0.dist-info/WHEEL', 'glyd-0.36.0.dist-info/licenses/LICENSE', 'glyd-0.36.0.dist-info/licenses/NOTICE', 'glyd-0.36.0.dist-info/RECORD']\n"
         );
         assert!(verdict(&cases[4].1, v).unwrap_err().contains("where it should hold"));
     }
@@ -488,7 +492,7 @@ mod tests {
     #[test]
     fn a_zip_that_is_not_the_wheel_tasks_is_refused_and_not_read_wrongly() {
         let good = zip(&entries("0.36.0")).unwrap();
-        assert_eq!(read(&good).unwrap().len(), 5);
+        assert_eq!(read(&good).unwrap().len(), 6);
         // (a byte of a file changed: its CRC-32 says so)
         let mut flipped = good.clone();
         flipped[30 + "glyd-0.36.0.data/scripts/glyd".len()] ^= 1;
@@ -517,7 +521,7 @@ mod tests {
                 &[("libgcc_s.so.1", &["GCC_3.0"]), ("libc.so.6", &["GLIBC_2.17", "GLIBC_2.28"])],
             )
         };
-        let bytes = crate::wheel::wheel(&program, "glyd", version, platform, b"Apache License\n").unwrap();
+        let bytes = crate::wheel::wheel(&program, "glyd", version, platform, b"Apache License\n", b"the credits\n").unwrap();
         (read(&bytes).unwrap(), format!("glyd-{version}-py3-none-{platform}.whl"))
     }
 
@@ -558,7 +562,7 @@ mod tests {
                 name.clone(),
                 "PyPI refuses both",
             ),
-            ("a license file not there", meta(&|m| m.replace("License-File: LICENSE", "License-File: NOTICE")), name.clone(), "NOTICE"),
+            ("a license file not there", meta(&|m| m.replace("License-File: LICENSE", "License-File: COPYING")), name.clone(), "COPYING"),
             ("a long summary", meta(&|m| m.replace("Summary: ", &format!("Summary: {}", "x".repeat(600)))), name.clone(), "512"),
             (
                 "a long URL label",
@@ -583,7 +587,7 @@ mod tests {
             x[n].data = f(std::str::from_utf8(&x[n].data).unwrap()).into_bytes();
             index(&x, &name, v).map(|_| ()).unwrap_err().msg
         };
-        let first = std::str::from_utf8(&files[4].data).unwrap().lines().next().unwrap().to_string();
+        let first = std::str::from_utf8(&files[5].data).unwrap().lines().next().unwrap().to_string();
         let digest = first.split(',').nth(1).unwrap().to_string();
         assert!(record(&|r| r.replacen(&digest, "sha256=AAAA", 1)).contains("where its bytes are"));
         assert!(record(&|r| r.lines().skip(1).map(|l| format!("{l}\n")).collect()).contains("does not name"));
@@ -641,6 +645,10 @@ mod tests {
             &{
                 std::fs::write(d.join("LICENSE"), "Apache License\n").unwrap();
                 d.join("LICENSE")
+            },
+            &{
+                std::fs::write(d.join("NOTICE"), "the credits\n").unwrap();
+                d.join("NOTICE")
             },
             &d,
         )

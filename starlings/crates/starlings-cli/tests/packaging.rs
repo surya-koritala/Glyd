@@ -177,9 +177,16 @@ mod beta {
             std::fs::canonicalize(bin.join("starlings")).unwrap(),
             lib.join("starlings")
         );
+        // (an engine's bundle without the credits of others' work installs; the next one has them)
+        assert!(!lib.join("NOTICE-glyd-engine").exists());
+        write(&bundle.join("NOTICE-glyd-engine"), "synthetic credits\n");
         s.binary("0.2.0");
         s.sums();
         s.install(&[], None, true, None);
+        assert_eq!(
+            read(&lib.join("NOTICE-glyd-engine")),
+            b"synthetic credits\n"
+        );
         let previous = read(&lib.join("starlings"));
         assert!(String::from_utf8_lossy(&previous).contains("0.2.0"));
         write(&bundle.join("starlings"), "tampered");
@@ -227,10 +234,11 @@ mod beta {
         if cfg!(target_os = "linux") {
             let engine = root.join("engine");
             std::fs::create_dir(&engine).unwrap();
-            // as an unpacked engine bundle of release-gpu.yml: glyd, glyd-engine a link to it, LICENSE; no GPU library
+            // as an unpacked engine bundle of release-gpu.yml: glyd, glyd-engine a link to it, LICENSE, NOTICE; no GPU library
             std::fs::copy(bundle.join("glyd-engine"), engine.join("glyd")).unwrap();
             symlink("glyd", engine.join("glyd-engine")).unwrap();
             std::fs::copy(bundle.join("LICENSE-glyd-engine"), engine.join("LICENSE")).unwrap();
+            std::fs::copy(bundle.join("NOTICE-glyd-engine"), engine.join("NOTICE")).unwrap();
             let output = root.join("output");
             let result = Command::new("bash")
                 .arg(scripts.join("package-beta.sh"))
@@ -274,6 +282,7 @@ mod beta {
                 "starlings",
                 "glyd-engine",
                 "LICENSE-glyd-engine",
+                "NOTICE-glyd-engine",
                 "SHA256SUMS",
                 "install.sh",
             ] {

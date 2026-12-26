@@ -164,6 +164,7 @@ impl Communicator {
     /// x (`bytes`) and y (`n` times as many) are live buffers on this GPU, valid until the stream has run the gather; every GPU of the group makes the same
     /// calls in the same order.
     pub unsafe fn all_gather(&self, s: Stream, x: u64, y: u64, bytes: usize) -> Result<()> {
+        crate::device::queued_by_a_library();
         // SAFETY: the caller's buffers (its contract).
         let r = unsafe { (self.lib.api.ncclAllGather)(x as *const c_void, y as *mut c_void, bytes, BYTES, self.comm.get()?, s) };
         self.lib.ok("ncclAllGather", r)

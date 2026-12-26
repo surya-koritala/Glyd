@@ -124,6 +124,39 @@ impl Dyn {
                         if picked { v.cnt.ptr + ((row0 + r0) * 4) as u64 } else { 0 },
                     );
                     let q = p.slot(Slot::Qo) + self.rows_before(heads * 512) + (r0 * heads * 512 * 2) as u64;
+                    if let Some(tiles) = k.tiles.as_ref().filter(|_| !self.even_sums()) {
+                        let ask = crate::kern::mla_tiles::Entries {
+                            q,
+                            rows: rn as usize,
+                            heads: heads as i32,
+                            ring: (kc, cap, ktab, 0i64),
+                            cache: (cache, ctab, 0i64),
+                            picks: (sel, cnt, topk as i32),
+                            pos: pr,
+                            window,
+                            ratio: ratio as i32,
+                            last,
+                            scale,
+                            sink: p.small[sink].ptr,
+                            rotary: (c, sn),
+                            out: p.slot(Slot::Att),
+                            order: (rows as i32, hpg as i32, (row0 + r0) as i32),
+                            part: v.sc.ptr,
+                            room: v.ra * v.lmax,
+                        };
+                        let mut taken = false;
+                        self.read_named(
+                            || format!("attention of {heads} heads over compressed entries"),
+                            ask.rows,
+                            || {
+                                taken = tiles.entries(s, &ask)?;
+                                Ok(())
+                            },
+                        )?;
+                        if taken {
+                            continue;
+                        }
+                    }
                     launch!(k.attn_scores, [rn, (v.lmax as u32).div_ceil(32), (heads as u32).div_ceil(16)], [256, 1, 1], s; q, kc, cap, ktab, 0i64, cache, ctab, 0i64, sel, cnt, topk as i32, pr, v.sc.ptr, heads as i32, v.lmax as i32, window, ratio as i32, scale, last)?;
                     launch!(k.attn_soft, [rn, (heads as u32).div_ceil(8), 1], [256, 1, 1], s; v.sc.ptr, p.small[sink].ptr, v.den.ptr, pr, cnt, heads as i32, v.lmax as i32, window, ratio as i32, last)?;
                     // (kernels/dsv4.cu V4_AQ: 8 warps a head, a head a block)
@@ -259,6 +292,39 @@ impl Dyn {
                     );
                     let q = p.slot(Slot::Qo) + (r0 * heads * 512 * 2) as u64;
                     let (kt, ct) = (super::rows::tab_at(ktab, kts, r0), super::rows::tab_at(ctab, cts, r0));
+                    if let Some(tiles) = k.tiles.as_ref().filter(|_| !self.even_sums()) {
+                        let ask = crate::kern::mla_tiles::Entries {
+                            q,
+                            rows: rn as usize,
+                            heads: heads as i32,
+                            ring: (kc, cap, kt, kts as i64),
+                            cache: (cache, ct, cts as i64),
+                            picks: (sel, cnt, topk as i32),
+                            pos: pr,
+                            window,
+                            ratio: ratio as i32,
+                            last: 0,
+                            scale,
+                            sink: p.small[sink].ptr,
+                            rotary: (c, sn),
+                            out: p.slot(Slot::Att),
+                            order: (n as i32, hpg as i32, r0 as i32),
+                            part: v.sc.ptr,
+                            room: v.ra * v.lmax,
+                        };
+                        let mut taken = false;
+                        self.read_named(
+                            || format!("attention of {heads} heads over compressed entries"),
+                            ask.rows,
+                            || {
+                                taken = tiles.entries(s, &ask)?;
+                                Ok(())
+                            },
+                        )?;
+                        if taken {
+                            continue;
+                        }
+                    }
                     launch!(k.attn_scores, [rn, (v.lmax as u32).div_ceil(32), (heads as u32).div_ceil(16)], [256, 1, 1], s; q, kc, cap, kt, kts as i64, cache, ct, cts as i64, sel, cnt, topk as i32, pr, v.sc.ptr, heads as i32, v.lmax as i32, window, ratio as i32, scale, 0u64)?;
                     launch!(k.attn_soft, [rn, (heads as u32).div_ceil(8), 1], [256, 1, 1], s; v.sc.ptr, p.small[sink].ptr, v.den.ptr, pr, cnt, heads as i32, v.lmax as i32, window, ratio as i32, 0u64)?;
                     // (the output laid out by group over the pass's n rows, as the grouped low rank reads it; rows that decode see no row beside them: no `last`)

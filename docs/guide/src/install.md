@@ -159,7 +159,7 @@ user PATH):
 & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
 ```
 
-Takes out the background service (up to v0.43.0 it did not: run `glyd service uninstall` first), then `glyd.exe`, `glyd-engine.exe`, the engine's licence and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
+Takes out the background service (up to v0.43.0 it did not: run `glyd service uninstall` first), then `glyd.exe`, `glyd-engine.exe`, the engine's licence, its credits (`NOTICE-engine`) and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
 the folder's entry on your user PATH, and the folder itself where nothing else is left in it: it removes those files by name, never the folder as a whole.
 The models and the cache (`%USERPROFILE%\.cache\huggingface\hub`, `%USERPROFILE%\.cache\glyd`) and the config file (`%APPDATA%\glyd`) stay, and it says where they
 are. `$env:GLYD_UNINSTALL = '1'` before `irm https://getglyd.com/install.ps1 | iex` does the same. A `glyd.exe` that is still running is not removed: the script

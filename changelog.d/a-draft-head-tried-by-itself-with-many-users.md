@@ -1,0 +1,1 @@
+- A server whose draft head or draft model did not pay for its requests at some number of users tries it once by itself at each larger number above 16, and keeps it there if it pays. Before, the answer at the smaller number stood for every larger one until the next try.
