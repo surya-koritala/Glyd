@@ -25,8 +25,8 @@ const PARTS: [Part; 23] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part { name: "the products of 1 to 16 rows by the smaller matrices", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
     Part {
-        name: "the products of 17 to 64 rows by the shared tile, its sums begun anew",
-        takes: |(cc, sms, _)| crate::skinny::begun_anew(cc, sms, crate::dense_hopper::Steps::of(None)),
+        name: "the products of 17 to 64 rows by a tile of as many rows",
+        takes: |(cc, sms, _)| crate::dense_hopper::tiled_steps(cc, sms, crate::dense_hopper::Steps::of(None)),
         also: &[],
     },
     Part { name: "the products of a prompt's many rows", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },

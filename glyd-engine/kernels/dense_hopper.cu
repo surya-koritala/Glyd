@@ -50,12 +50,15 @@ template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ 
 #define DH_DC "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79])
 #define DH_RD "%80, %81, %82, %83, %84, %85, %86, %87"
 #define DH_DD "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87])
+#define DH_RS "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15"
+#define DH_DS "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
 #define DH_WGMMA(ROWS, REGS, OUTS, A0, A1, A2, A3, AT, ACC) \
     __device__ __forceinline__ void wgmma(float (&d)[ROWS / 2], const uint32_t (&a)[4], uint64_t at, int acc) { \
         asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, " ACC ", 0;\nwgmma.mma_async.sync.aligned.m64n" #ROWS "k16.f32.bf16.bf16 {" REGS "}, {" A0 ", " A1 ", " A2 ", " A3 "}, " AT ", p, 1, 1, 0;\n}\n" \
                      : OUTS : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(at), "r"(acc)); \
     }
 #define DH_COMMA ,
+DH_WGMMA(32, DH_RS, DH_DS, "%16", "%17", "%18", "%19", "%20", "%21")
 DH_WGMMA(64, DH_RA, DH_DA, "%32", "%33", "%34", "%35", "%36", "%37")
 DH_WGMMA(128, DH_RA ", " DH_RB, DH_DA DH_COMMA DH_DB, "%64", "%65", "%66", "%67", "%68", "%69")
 DH_WGMMA(160, DH_RA ", " DH_RB ", " DH_RC, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC, "%80", "%81", "%82", "%83", "%84", "%85")

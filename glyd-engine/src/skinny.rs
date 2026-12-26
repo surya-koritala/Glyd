@@ -29,7 +29,7 @@ pub const MOST_ROWS: usize = 48;
 /// The most rows of a product by the tile that all of a GPU's processors share (kernels/tile.cu): four tiles of 16.
 pub const TILE_ROWS: usize = 64;
 
-/// The products by the tile that only made guesses (`SkinnyKern::guesses_take`; `guesses_tiled`).
+/// The products of 17 rows and more that only made guesses, by this tile (`SkinnyKern::guesses_take`) or by the tiles of a step's rows (`dense_hopper::Steps::Tiles`; `guesses_tiled`).
 #[cfg(feature = "dev")]
 static GUESSES_TILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -212,7 +212,7 @@ pub struct SkinnyKern {
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
-    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on a whole Hopper GPU (`dense_hopper::Steps::Anew`; `Shared` where it is asked for).
+    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on a whole Hopper GPU where that is asked for (`dense_hopper::Steps::Anew`, `Shared`).
     shared_here: bool,
     /// Whether the products that only make guesses have those of 17 rows and more on a GPU of the class of `first` whose model's have the library's (`guesses_take`). GLYD_ENGINE_DRAFT_TILE=0 (a development
     /// build's): they are made as the model's are.
@@ -495,12 +495,15 @@ impl SkinnyKern {
         // (a whole Hopper GPU's steps of 17 rows and more by the shared tile, its sums begun anew: `dense_hopper::Steps`)
         let steps = crate::dense_hopper::Steps::asked();
         let model = first && begun_anew(dev.cc, dev.sms, steps);
-        // (the products that only make guesses have it too where the model's are asked to be the library's)
-        let asked = matches!(steps, crate::dense_hopper::Steps::Library | crate::dense_hopper::Steps::Anew);
+        // (the products that only make guesses have it too where the model's are asked to be the library's; and a head's have it beside the tiles of a step's rows, which write no floats)
+        let tiles_beside = steps == crate::dense_hopper::Steps::Tiles;
+        let asked = tiles_beside || matches!(steps, crate::dense_hopper::Steps::Library | crate::dense_hopper::Steps::Anew);
         let guesses = first && asked && crate::tune!("GLYD_ENGINE_DRAFT_TILE").as_deref() != Some("0");
         let head = first && asked && crate::tune!("GLYD_ENGINE_HEAD_ROWS").as_deref() != Some("0");
         let anew = guesses || head || model;
         let shared = known || model || first && steps == crate::dense_hopper::Steps::Shared;
+        // (a check's order of its own for every product, `all_tile`, is that tile's beside the others too)
+        let fits = shared || tiles_beside && anew;
         let kern = SkinnyKern {
             x: [
                 [dev.by_args::<crate::kt::skinnyx4>()?, dev.by_args::<crate::kt::skinnyx5>()?, dev.by_args::<crate::kt::skinnyx6>()?],
@@ -561,7 +564,7 @@ impl SkinnyKern {
             beside: Default::default(),
             sms: dev.sms,
             known,
-            shared_here: shared,
+            shared_here: fits,
             guesses_here: guesses,
             head_here: head,
             hopper: first_measured(dev.cc, dev.sms) && !kept,
@@ -1167,8 +1170,8 @@ mod tests {
                 places += 1;
             }
         }
-        // (kernels/engine.cu `waits_first`, and what brings its weights before it waits: the two tiles of 1 to 16 rows, the products of whole rows and the mix's two)
-        assert_eq!(places, 6, "the places where a kernel lets the next begin");
+        // (kernels/engine.cu `waits_first`, and the kernels that bring their weights before they wait: the two tiles of 1 to 16 rows, the products of whole rows, the two of the mix and the tiles of 17 to 128 rows)
+        assert_eq!(places, 7, "the places where a kernel lets the next begin");
         assert!(crate::kt::WAITS.windows(2).all(|w| w[0] < w[1]));
         assert!(
             ["row_steps", "attn_step_merge", "mix_upl4", "moe_select8"].iter().all(|k| crate::kt::WAITS.binary_search(k).is_ok()),
@@ -2309,11 +2312,12 @@ mod bench {
                     let d = made()?;
                     let one = d.data.bytes + d.blocks.bytes;
                     // (a step's few rows are timed over so many copies of the matrix that each run reads memory, not the L2; a prompt's many rows take longer than either)
-                    let few = mlist.iter().any(|&m| m <= TILE_ROWS);
+                    let most = crate::dense_hopper::STEP_TILES[2];
+                    let few = mlist.iter().any(|&m| m <= most);
                     let more = if few { ((a.num("mb", 1024usize)? << 20) / one).clamp(1, 1024) } else { 0 };
                     let packs: Vec<Dev1> = (0..more).map(|_| made()).collect::<Result<_>>()?;
                     for &m in &mlist {
-                        let at = |i: usize| if m <= TILE_ROWS { &packs[i % packs.len()].pack } else { &d.pack };
+                        let at = |i: usize| if m <= most { &packs[i % packs.len()].pack } else { &d.pack };
                         let xs: Vec<u16> = (0..m * cols).map(|_| bf16(r.f(-1.0, 1.0))).collect();
                         let x = Buf::new(xs.len() * 2)?;
                         x.write(0, &xs)?;

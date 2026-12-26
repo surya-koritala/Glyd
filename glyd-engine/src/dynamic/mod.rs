@@ -4564,12 +4564,20 @@ impl Dyn {
         self.as_a_step(m) && self.tiles() && self.skinny.tiled(&p.pack, p.whole_rows(), m) && (self.skinny_takes(p, 1) || self.first_takes(p, 1))
     }
 
-    /// Whether a product of `m` rows by `p` is by that tile because it only makes guesses, on a GPU where the model's have the library's (`SkinnyKern::guesses_take`): 17 to 64 rows, a step's or a prompt's; by a
+    /// Whether a product of `m` rows by `p` is by that tile because it only makes guesses, on a GPU where the model's have the library's (`SkinnyKern::guesses_take`), or a head's: 17 to 64 rows, a step's or a prompt's; by a
     /// draft model's own matrix (`PackBuf::guesses`), or for one (`guess`) by the LM head it shares with the model. A greedy reply is the model's own tokens whatever is guessed, and so is one that draws by a seed; one
     /// that names none is right by the chance each guess was drawn with, which is read from the sums the guess itself was drawn from (src/dynamic/drawn.rs). So no reading of replies stands between a guess and the
     /// faster kernel, as one does for the model's own products (`dense_hopper::Steps`). Exact replies keep their products here too.
     fn guess_tile_takes(&self, p: &PackBuf, m: usize, guess: bool) -> bool {
         (p.guesses || guess) && !self.even_sums() && self.skinny.guesses_take(&p.pack, p.whole_rows(), m)
+    }
+
+    /// Whether the products of `m` rows by `p`, a shared expert's, are the shared tile's where the model's own are by the tiles of a step's rows (`dense_hopper::Steps::Tiles`): on an engine that launches a shared expert beside the
+    /// other experts, on a second stream, where the tiles of a step's rows may not go because their blocks wait for one another (`aside::stands_aside`). In a pass that keeps to one stream too, so that a row's bits are the same in both.
+    fn keeps_the_tile(&self, p: &PackBuf, m: usize) -> bool {
+        self.aside.as_ref().is_some_and(|a| a.made_for(crate::aside::Place::SharedExpert))
+            && self.step_takes(p, m).is_some()
+            && self.skinny.head_takes(&p.pack, p.whole_rows(), m)
     }
 
     /// Whether the products of `m` rows by `p`, over 16, are by the tile of 1 to 16 rows in launches of so many (`dense_hopper::Steps::First`).
@@ -4897,7 +4905,9 @@ impl Dyn {
             Ok(match ask {
                 Ask::First => self.first_rows_take(p, m),
                 Ask::Whole => self.whole_takes(p, m),
-                Ask::Tile => self.tile_takes(p, m) || self.guess_tile_takes(p, m, false),
+                Ask::Tile => {
+                    self.tile_takes(p, m) || apart && self.keeps_the_tile(p, m) || self.guess_tile_takes(p, m, false) && self.step_takes(p, m).is_none()
+                }
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
@@ -4924,7 +4934,11 @@ impl Dyn {
                 crate::skinny::count_guesses(self.guess_tile_takes(p, m, false));
                 return self.skinny.tile(s, &p.pack, x, (y, false), m);
             }
-            (Way::Step, Some(k)) => return k.run_step(s, &p.pack, x, y, m, &self.ws, &self.done),
+            (Way::Step, Some(k)) => {
+                #[cfg(feature = "dev")]
+                crate::skinny::count_guesses(p.guesses);
+                return k.run_step(s, &p.pack, x, y, m, &self.ws, &self.done);
+            }
             (Way::Few, _) => return self.skinny.gemv(s, &p.pack, x, y, m),
             (Way::Sixteens, _) => {
                 let (xs, ys) = ((p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);

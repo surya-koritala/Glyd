@@ -335,6 +335,12 @@ pub(crate) fn pass_of(rows: usize) -> Pass {
     Pass(MANY.replace(rows > most))
 }
 
+/// While it lives, this thread's launches that wait for the one before them by themselves begin early in a pass of any number of rows: for a kernel whose blocks lie where they are meant to wherever there is room first, because no more
+/// of them fit a processor than its grid has for each.
+pub(crate) fn early_in_any_pass() -> Pass {
+    Pass(MANY.replace(false))
+}
+
 impl Drop for Pass {
     fn drop(&mut self) {
         MANY.set(self.0);

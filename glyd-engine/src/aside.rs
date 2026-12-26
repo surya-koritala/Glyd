@@ -82,6 +82,11 @@ impl Aside {
         self.places[place as usize]
     }
 
+    /// Whether the engine was made with `place`, whether or not a check has its launches on the engine's own stream for now.
+    pub(crate) fn made_for(&self, place: Place) -> bool {
+        self.places[place as usize]
+    }
+
     /// Whether launches go there that would begin early on the engine's own stream.
     pub(crate) fn has_early(&self) -> bool {
         self.few.get()

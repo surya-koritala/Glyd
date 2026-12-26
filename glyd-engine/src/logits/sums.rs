@@ -190,6 +190,10 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     if kernel.starts_with("steprows") {
         return Some((64 * run(256, 64, blocks)).min(ANEW));
     }
+    // (kernels/step_hopper.cu: the same runs, whatever the tile's rows; two blocks a run up to 64 rows)
+    if let Some(by) = kernel.strip_prefix("steptile").and_then(number) {
+        return Some((64 * run(256, 128, if by <= 64 { blocks / 2 } else { blocks }.max(1))).min(64 * crate::dense_hopper::HEAD_RUN as usize));
+    }
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
         let cluster = if by == 176 { 2 } else { 1 };
         // (a head's, `manyrows128wl6`: begun anew more often)
@@ -774,6 +778,7 @@ mod tests {
         // (blocks of whole outputs: a quarter of 512 columns to each of four warps, and never more than 512 before their sums are begun anew)
         assert_eq!((in_a_row("wholerows16l6", 128, (2048, 4096, 4)), in_a_row("wholerows8c", 256, (2048, 512, 16))), (Some(512), Some(128)));
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
+        assert_eq!((in_a_row("steptile64l4h", 228, up), in_a_row("steptile128l4", 114, down)), (Some(512), Some(512)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
         assert_eq!(["manyrows128wl6", "manyrows128l6"].map(|k| in_a_row(k, 114, (30_720, 3840, 128))), [Some(512), Some(2048)]);
