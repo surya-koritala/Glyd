@@ -4443,8 +4443,8 @@ impl Dyn {
         self.first_takes(p, m) && self.skinny.first_rows_take(&p.pack, p.whole_rows())
     }
 
-    /// Whether a pass of `m` rows, over 16, has the kernels of a step's rows: one whose rows all decode; and on Hopper, where those are asked for (`dense_hopper::Steps`), any pass of so many rows, a short
-    /// prompt's or the end of a long one too.
+    /// Whether a pass of `m` rows, over 16, has the kernels of a step's rows: one whose rows all decode; and on a whole Hopper GPU (`dense_hopper::Steps`) any pass of so many rows, a short prompt's or the
+    /// end of a long one too.
     fn as_a_step(&self, m: usize) -> bool {
         self.dec.get() >= m || self.hopper_steps()
     }

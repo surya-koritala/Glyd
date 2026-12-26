@@ -2424,7 +2424,7 @@ impl Dyn {
         (self.skinny.tile_on() || self.hopper_steps()) && !exact() && self.prompts_together()
     }
 
-    /// Which kernels make the products of a step's 17 rows and more on a whole Hopper GPU, where the matrix's shape has them (`dense_hopper::Steps`); the library's on every other.
+    /// Which kernels make the products of a step's 17 rows and more on a whole Hopper GPU, where the matrix has them (`dense_hopper::Steps`); the library's on every other.
     pub(super) fn step_way(&self) -> Steps {
         self.many.as_ref().map_or(Steps::Library, crate::dense_hopper::DenseHopper::step_way)
     }

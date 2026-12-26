@@ -49,8 +49,9 @@ fn stays(name: &str, part: Option<&Launched>) -> Option<&'static str> {
         }
         // (`Dyn::wide_packed`)
         Some((Of::Head { .. }, _)) if product => Some("a head's sums lean by the newer tiles more than they may"),
-        Some((Of::Product { .. }, 17..=64)) if product => {
-            Some("products of 17 to 64 rows are the library's unless a form is asked for (GLYD_ENGINE_STEP_ROWS)")
+        // (`Dyn::tile_takes`)
+        Some((Of::Product { rows, cols, lossless }, 17..=64)) if product && (lossless || !crate::skinny::first_shape(rows, cols)) => {
+            Some("the tile of 17 to 64 rows takes neither the lossless layout nor a matrix so small")
         }
         Some((Of::Product { rows, cols, .. }, 1..=16)) if product && !(crate::skinny::first_shape(rows, cols) && crate::skinny::first_rows(rows, cols)) => {
             Some("a matrix too small for the tile of 1 to 16 rows")
@@ -275,9 +276,9 @@ mod tests {
         let product = |rows, cols, lossless| move |m| part(Of::Product { rows, cols, lossless }, m);
         let (large, small, head) = (product(8_192, 2_048, false), product(8_192, 256, false), part(Of::Head { rows: 131_072, cols: 2_048 }, 1));
         let gemm = |p: &Launched| stays("fold_gemm_int4h_4", Some(p)).is_some();
-        // (a layer's product of 17 to 64 rows is the library's, and one too small for the newer tiles, by its rows and columns; no other, and nothing of a step's few rows or a prompt's many)
-        assert!([17, 64].into_iter().all(|m| gemm(&large(m))) && ![1, 16, 128, 700].into_iter().any(|m| gemm(&large(m))));
-        assert!([1, 16, 700].into_iter().all(|m| gemm(&small(m))) && !gemm(&small(2_000)));
+        // (a product too small for the newer tiles is the library's, by its rows and columns)
+        assert!(![1, 16, 17, 64, 128, 700].into_iter().any(|m| gemm(&large(m))));
+        assert!([1, 16, 17, 64, 700].into_iter().all(|m| gemm(&small(m))) && !gemm(&small(2_000)));
         assert!(gemm(&head) && stays("fold_big_int6_v2", Some(&small(700))).is_some() && stays("fold_big_int6_v2", Some(&large(700))).is_none());
         // (the same kernel launched by no product at all; the smallest lossless layout's, which has no newer product; the experts of one row and of two)
         assert!(stays("fold_gemm_int4h_4", None).is_none() && stays("fold_sk_tiered_v1", Some(&large(1))).is_none());
@@ -304,7 +305,7 @@ mod tests {
         let pass = Pass {
             what: String::new(),
             alone: vec!["fold_kv_joined".into()],
-            parts: [17, 128].map(|m| Launched { kernels: vec!["fold_gemm_int6_2".into()], ..large(m) }).into(),
+            parts: [small(17), large(128)].map(|p| Launched { kernels: vec!["fold_gemm_int6_2".into()], ..p }).into(),
         };
         assert_eq!(pass.older().iter().map(|o| o.1).collect::<Vec<_>>(), [false, true], "{:?}", pass.older());
         assert_eq!(pass.others(), ["fold_kv_joined"]);

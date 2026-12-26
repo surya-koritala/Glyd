@@ -21,8 +21,13 @@ fn code((cc, _, name): Gpu) -> i64 {
 /// A layer of experts such as that launch takes.
 const ROUND: crate::experts_tile::Layer = crate::experts_tile::Layer { layout: 0, experts: 128, hidden: 2688, inter: 1856, gated: false, second: true };
 
-const PARTS: [Part; 19] = [
+const PARTS: [Part; 20] = [
     Part { name: "the products of 1 to 16 rows by a shared tile", takes: |(cc, sms, _)| crate::skinny::first_measured(cc, sms), also: &[] },
+    Part {
+        name: "the products of 17 to 64 rows by the shared tile, its sums begun anew",
+        takes: |(cc, sms, _)| crate::skinny::begun_anew(cc, sms, crate::dense_hopper::Steps::of(None)),
+        also: &[],
+    },
     Part { name: "the products of a prompt's many rows", takes: |(cc, sms, _)| crate::dense_hopper::measured(cc, sms), also: &[] },
     Part { name: "the experts' products of many rows", takes: |g| crate::experts_hopper::rows_of(code(g), g.1.into()).is_some(), also: &[] },
     Part {

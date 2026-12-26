@@ -1,0 +1,1 @@
+- Many replies at once on an H100, by models packed at four, five or six bits: the matrix products of a step of 17 to 64 tokens are computed by a kernel made for that card. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

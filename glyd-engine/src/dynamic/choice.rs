@@ -117,7 +117,7 @@ mod tests {
         before: bool,
         steps: Steps,
     }
-    const STEP: Pass = Pass { step: true, experts: false, before: false, steps: Steps::Library };
+    const STEP: Pass = Pass { step: true, experts: false, before: false, steps: Steps::Anew };
     const PROMPT: Pass = Pass { step: false, ..STEP };
     const EXPERTS: Pass = Pass { experts: true, ..STEP };
     const BEFORE: Pass = Pass { before: true, ..STEP };
@@ -142,7 +142,7 @@ mod tests {
         // (`SkinnyKern::first_takes`, and a step's rows past 16)
         let shaped = first && skinny::first_shape(rows, cols);
         let steps = if many { pass.steps } else { Steps::Library };
-        // (`Dyn::as_a_step`: where Hopper's are asked for, a prompt's pass of so few rows too)
+        // (`Dyn::as_a_step`: on a whole Hopper GPU a prompt's pass of so few rows too)
         let past = (pass.step || steps != Steps::Library) && (EXACT_ROWS + 1..=dense_hopper::STEP_ROWS).contains(&m);
         let slices = past && shaped && blocks && rows >= skinny::LARGE && steps == Steps::First;
         way(m, if pass.step || slices { m } else { 0 }, |ask| {
@@ -172,7 +172,8 @@ mod tests {
         use Way::*;
         const M: [usize; 13] = [1, 16, 17, 64, 65, 128, 255, 256, 512, 1024, 2048, 4096, 8192];
         let row = |layout, shape, pass| M.map(|m| of(H100, layout, shape, m, pass));
-        // (17 to 64 rows of a step or of a prompt: the library's, and what each of the others is where it is asked for)
+        // (17 to 64 rows of a step or of a prompt: the tile whose sums are begun anew, and what each of the others is where it is asked for)
+        assert_eq!((Steps::of(None), Steps::of(Some("0")), Steps::of(Some("null"))), (Steps::Anew, Steps::Library, Steps::Library));
         for layout in &LAYOUTS {
             // (a lossless matrix has the library's product whatever a step's rows are to have, and past the 1,024 rows that one takes at once the decoded matrix's)
             if layout.is_none() {
@@ -186,8 +187,7 @@ mod tests {
                 }
                 continue;
             }
-            let anew = Tile;
-            for (steps, by) in [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::Anew, anew), (Steps::First, Sixteens)] {
+            for (steps, by) in [(Steps::Library, Library), (Steps::Own, Step), (Steps::Shared, Tile), (Steps::Anew, Tile), (Steps::First, Sixteens)] {
                 for pass in [STEP, EXPERTS, BEFORE, PROMPT].map(|p| Pass { steps, ..p }) {
                     assert_eq!(row(*layout, (30720, 3840), pass), [First, First, by, by, Many, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
                     assert_eq!(row(*layout, (3840, 4096), pass), [First, First, by, by, Library, Many, Many, Many, Many, Many, Many, Many, Many], "{pass:?}");
@@ -199,15 +199,18 @@ mod tests {
                 (Steps::Library, Library, Library),
                 (Steps::Own, Sixteens, Library),
                 (Steps::Shared, Tile, Tile),
-                (Steps::Anew, anew, anew),
+                (Steps::Anew, Tile, Tile),
                 (Steps::First, Sixteens, Library),
             ] {
                 assert_eq!(row(*layout, (512, 4096), Pass { steps, ..STEP }), small(of_replies), "{steps:?}");
                 // (a prompt's rows by a matrix that the form asked for does not take: the library's, all at once)
                 assert_eq!(row(*layout, (512, 4096), Pass { steps, ..PROMPT }), small(of_a_prompt), "{steps:?}");
             }
-            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Library));
-            assert_eq!(row(*layout, (192, 8192), STEP)[..4], [Library; 4]);
+            assert_eq!(row(*layout, (512, 4096), EXPERTS), small(Tile));
+            // (one too small for the tile: the library's product, and under 17 to 64 rows that decode of a model without experts, whose bits are not to turn on how many they are, that product in launches of 16)
+            for (pass, few) in [(STEP, Sixteens), (EXPERTS, Library), (PROMPT, Library), (Pass { steps: Steps::Library, ..STEP }, Library)] {
+                assert_eq!(row(*layout, (192, 8192), pass)[..4], [Library, Library, few, few], "{layout:?}, {pass:?}");
+            }
         }
     }
 
@@ -221,8 +224,8 @@ mod tests {
         let own = Pass { steps: Steps::Own, ..EXPERTS };
         for shape in [(3712, 2688), (2688, 3712)] {
             assert_eq!(row(shape, own), [Library, Library, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
-            assert_eq!(row(shape, EXPERTS), [Library, Library, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
-            assert_eq!(row(shape, PROMPT), [Library, Library, Library, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, EXPERTS), [Library, Library, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, PROMPT), [Library, Library, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
         }
         assert_eq!(row((2048, 512), own), [Library, Library, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
         assert_eq!(row((1024, 2048), own), [Library, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
@@ -241,7 +244,7 @@ mod tests {
                             EXPERTS,
                             BEFORE,
                             Pass { steps: Steps::Own, ..STEP },
-                            Pass { steps: Steps::Anew, ..STEP },
+                            Pass { steps: Steps::Library, ..STEP },
                             Pass { steps: Steps::First, ..STEP },
                         ] {
                             let w = of(gpu, layout, shape, m, pass);

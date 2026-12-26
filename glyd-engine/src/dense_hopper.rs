@@ -46,8 +46,8 @@ pub const STEP_ROWS: usize = 64;
 const STEP_SHARED: [u32; 4] = [138_496, 150_784, 163_072, 138_496];
 const LOSSLESS_STEP_SHARED: u32 = 215_296;
 
-/// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few. The library's, until a model's replies by one of the others have been read
-/// against the release's and held: with `Own` those of one model did not, though the sums of its matrices did.
+/// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few: `Anew`, by which the replies of every model that was read stayed as near to its
+/// release's as by the library's product (H100, 2026-12-26); with `Own` those of one did not, though the sums of its matrices did. The others are a development build's, to read them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Steps {
     Library,
@@ -56,21 +56,26 @@ pub(crate) enum Steps {
     /// The tile that Ada's processors share (`SkinnyKern::tile`).
     Shared,
     /// That tile with its sums begun anew every 512 inputs, for the block layouts: the library's product, with 880 inputs in a row where the tile had 1,760, leaned by less. The lossless layout keeps the library's, which was the
-    /// faster one at 64 rows of nearly every shape.
+    /// faster one at 64 rows of nearly every shape, and so does a matrix too small for the tile of 1 to 16 rows.
     Anew,
     /// The tile of 1 to 16 rows (`SkinnyKern::first`), in launches of so many: a row then has the same bits at every number of rows up to 64.
     First,
 }
 
 impl Steps {
-    /// What a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each: `own`, `shared`, `anew` or `first`; anything else, and every release build, the library's. (`null`: `Steps::null`.)
+    /// `Anew`, or what a development build's GLYD_ENGINE_STEP_ROWS asks for, to read each.
     pub fn asked() -> Steps {
-        match crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref() {
+        Steps::of(crate::tune!("GLYD_ENGINE_STEP_ROWS").as_deref())
+    }
+
+    /// `own`, `shared`, `anew` or `first`; any other word, 0 for one, the library's (`null`: `Steps::null`).
+    pub fn of(word: Option<&str>) -> Steps {
+        match word {
+            None | Some("anew") => Steps::Anew,
             Some("own") => Steps::Own,
             Some("shared") => Steps::Shared,
-            Some("anew") => Steps::Anew,
             Some("first") => Steps::First,
-            _ => Steps::Library,
+            Some(_) => Steps::Library,
         }
     }
 

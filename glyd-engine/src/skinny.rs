@@ -120,7 +120,7 @@ pub struct SkinnyKern {
     sms: i32,
     /// Whether the GPU's class was measured (`measured`): its products are chosen a form.
     known: bool,
-    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on Hopper where it is asked for (`dense_hopper::Steps::Shared`, `Anew`).
+    /// Whether products of 17 rows and more can be the tile's that all processors share (`tile`): on a class measured, and on a whole Hopper GPU (`dense_hopper::Steps::Anew`; `Shared` where it is asked for).
     shared_here: bool,
     /// Whether the GPU is of the class whose first rows have a tile (`first_measured`).
     hopper: bool,
@@ -304,6 +304,11 @@ pub(crate) fn lagging(rows: usize, cols: usize, m: usize, sms: i32) -> bool {
     m > 24 && lone_wave(rows / 64, sms) || m > 16 && few_blocks(rows / 64, cols, sms)
 }
 
+/// Whether the products of 17 to 64 rows are by the shared tile with its sums begun anew: on the class whose first rows have a tile, where `steps` are to be so.
+pub(crate) fn begun_anew(cc: (i32, i32), sms: i32, steps: crate::dense_hopper::Steps) -> bool {
+    first_measured(cc, sms) && steps == crate::dense_hopper::Steps::Anew
+}
+
 /// Whether the lossless layout's products of up to 128 rows are the engine's own on a whole Hopper GPU: only where a development build asks for them (GLYD_ENGINE_FEW_LOSSLESS=1; those of 17 to 64
 /// as GLYD_ENGINE_STEP_ROWS says too). The library's were the faster ones at 33 to 37 of 41 shapes at each of 1, 4, 8 and 16 rows, and at all but one of up to 27 at 65 and at 128 (H100 PCIe, 2026-12-25).
 pub(crate) fn few_lossless() -> bool {
@@ -322,9 +327,9 @@ impl SkinnyKern {
         let (tiles, engine) = (crate::tune!("GLYD_ENGINE_TILES"), crate::tune!("GLYD_SKINNY"));
         let kept = crate::tune!("GLYD_ENGINE_FIRST_ROWS").as_deref() == Some("0");
         let first = first_measured(dev.cc, dev.sms) && !kept && tiles.as_deref() != Some("0") && engine.is_none();
-        // (Hopper's steps of 17 rows and more by the shared tile, where a development build asks for it: `dense_hopper::Steps`)
+        // (a whole Hopper GPU's steps of 17 rows and more by the shared tile, its sums begun anew: `dense_hopper::Steps`)
         let steps = crate::dense_hopper::Steps::asked();
-        let anew = first && steps == crate::dense_hopper::Steps::Anew;
+        let anew = first && begun_anew(dev.cc, dev.sms, steps);
         let shared = known || anew || first && steps == crate::dense_hopper::Steps::Shared;
         let kern = SkinnyKern {
             x: [
