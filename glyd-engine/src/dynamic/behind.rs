@@ -214,6 +214,12 @@ impl Landed {
     }
 }
 
+/// The bytes of the lists on the GPU that a row of a pass takes, where the passes make up to `each` guesses a sequence and are all queued (`Queue::new`). Those of a first pass queued alone are fewer
+/// (`Dyn::first_room`).
+pub(super) const fn row_bytes(each: usize) -> usize {
+    4 * (Queue::UP + 1 + Queue::back(each)) + 8
+}
+
 impl Queue {
     /// Room for passes of up to `rows` rows and `deep` guesses a sequence, made in `blocks` or a pass each.
     fn new(rows: usize, deep: usize, blocks: bool) -> Result<Queue> {
@@ -242,6 +248,12 @@ impl Queue {
         };
         q.up.write(4 * rows * Self::UP, &(0..rows as i32).map(|i| -1 - i).collect::<Vec<i32>>())?;
         Ok(q)
+    }
+
+    /// The bytes of its lists on the GPU, which a plan counts (`row_bytes`).
+    #[cfg(feature = "dev")]
+    pub(super) fn bytes(&self) -> usize {
+        self.up.bytes + self.at.bytes + self.ids.bytes
     }
 
     /// The lists the host writes, in lists of a value a row: three of the sequences, the tokens given, the slots.

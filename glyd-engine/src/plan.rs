@@ -11259,8 +11259,8 @@ mod tests {
     /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file;
     /// and 2026-12-25 for gemma-4-12B's plans of 4 users, and on an H100 of 16, which have its draft model beside them (`LevelOf::beside`),
     /// and for the served plans on an H100, whose passes hold several whole prompts (`LoadPlan::pass`) and whose steps have room
-    /// for every guess (`HeadOf::every_guess`), and for the room of the lists that a draft head's guesses for sampled replies are drawn from.
-    /// Written anew 2026-12-26 for the room of a row's parts, 33 places for each of up to 16 rows (`StepRoom::parts`).
+    /// for every guess (`HeadOf::every_guess`), and for the room of the lists that a draft head's passes are queued with, and its guesses for sampled replies drawn from.
+    /// Written anew 2026-12-26 for the room of a row's parts, 33 places for each of up to 16 rows (`StepRoom::parts`), for the lists of all of a draft head's passes.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

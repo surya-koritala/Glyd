@@ -1530,8 +1530,8 @@ impl HeadRoom {
             block: super::block::pass_rows(head, 0),
             most: guess_rows(model, blocks).min(chunk),
             heads: head_rows(blocks),
-            // (the slot and the position: `follow::Follows`; and what a guess for a reply that draws is drawn with)
-            row: (if blocks { super::block::row_bytes(head) } else { 8 }) + super::drawn::row_bytes(head, each),
+            // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
+            row: super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each),
             each,
             tokens: chunk,
         }
