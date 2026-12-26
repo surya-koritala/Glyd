@@ -255,6 +255,18 @@ macro_rules! table {
             #[allow(dead_code)]
             pub(crate) const DECLARED: &'static [(&'static str, &'static [&'static str], &'static str)] =
                 &[$((stringify!($f), &[$(stringify!($arg)),*], concat!("" $(, stringify!($ret))?)),)*];
+
+            /// (Tests) A table none of whose functions is to be called: each ends the process by its name. The few that a test plays are laid over it (`..refusing()`).
+            #[cfg(test)]
+            #[allow(dead_code, improper_ctypes_definitions)]
+            pub(crate) fn refusing() -> $name {
+                $name { $( $f: {
+                    unsafe extern "C" fn none($(_: $arg),*) $(-> $ret)? {
+                        panic!(concat!(stringify!($f), " is not a function this test plays"))
+                    }
+                    none
+                } ),* }
+            }
         }
     };
 }
@@ -323,10 +335,18 @@ table! {
     }
 }
 
+/// (Tests) The driver that a test plays in a process of its own, set there before the first call: the computer's is not looked for.
+#[cfg(test)]
+pub(crate) static PLAYED: OnceLock<fn() -> Driver> = OnceLock::new();
+
 /// The driver, loaded and initialized once.
 pub fn driver() -> Result<&'static Driver> {
     static D: OnceLock<std::result::Result<Driver, (Kind, String)>> = OnceLock::new();
     D.get_or_init(|| {
+        #[cfg(test)]
+        if let Some(played) = PLAYED.get() {
+            return Ok(played());
+        }
         let d = (crate::vendor::here().driver)().map_err(|e| (Kind::NoDriver, e))?;
         // SAFETY: no pointers.
         match unsafe { (d.cuInit)(0) } {

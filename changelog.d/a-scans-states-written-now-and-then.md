@@ -1,0 +1,1 @@
+- Models with Mamba-2 layers (Nemotron), for several users at once and where a server guesses replies ahead: a token no longer moves its conversation's whole state in and out of GPU memory in each of these layers, but leaves a short note, and the state is written once in several tokens. The replies are the same. The notes take a few megabytes of GPU memory a user.

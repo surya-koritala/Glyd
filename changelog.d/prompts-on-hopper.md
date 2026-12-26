@@ -1,0 +1,1 @@
+- Prompts on an H100, by models packed at four, five or six bits: the large matrix products decode the weights as they multiply them, in passes of more than 64 tokens. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

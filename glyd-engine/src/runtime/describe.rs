@@ -187,6 +187,23 @@ impl Described {
         s
     }
 
+    /// What each matrix it reads is a part of (`parts::Part`), by its tensor's name: a block's by its kind and the role, the draft heads' blocks' too; the embedding and the LM head.
+    pub fn parts(&self) -> BTreeMap<String, crate::parts::Part> {
+        use crate::parts::Part;
+        let heads = self.desc.mtp.iter().zip(&self.mtp).flat_map(|(h, (roles, _))| h.blocks.iter().zip(roles));
+        let mut parts: BTreeMap<String, Part> = self
+            .desc
+            .blocks
+            .iter()
+            .zip(&self.blocks)
+            .chain(heads)
+            .flat_map(|(b, roles)| roles.iter().flat_map(move |(r, src)| src.names().into_iter().map(move |n| (n, Part::of(b, r)))))
+            .collect();
+        parts.insert(self.embed.clone(), Part::Embedding);
+        parts.extend(self.head.iter().map(|h| (h.clone(), Part::Head)));
+        parts
+    }
+
     /// The routed experts' tensors it reads (the Moe kind's `experts_*` roles, the draft heads' too).
     pub fn routed_experts(&self) -> BTreeSet<String> {
         let heads = self.mtp.iter().flat_map(|(blocks, _)| blocks.iter());
@@ -313,26 +330,25 @@ impl Described {
 
     /// The description of a save of this model (a directory the packer wrote at a level, `pack::plan`): a block of experts whose routed experts the
     /// checkpoint stacks in one tensor a layer (`stack_members`) reads them a pack an expert, each expert's matrix named by where its rows are in the
-    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's); every other
-    /// role as it is (the experts every token takes, `sink_*`, the stacks the save keeps as they are).
+    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's), and so do the
+    /// draft heads' blocks, whose experts the packer saves the same way (`pack::head_groups`); every other role as it is (the experts every token takes,
+    /// `sink_*`, the stacks the save keeps as they are).
     pub fn as_saved(&self) -> Result<Described> {
         let mut out = self.clone();
-        for (b, (blk, roles)) in self.desc.blocks.iter().zip(&self.blocks).enumerate() {
+        let shape = |n: &str| self.shapes.get(n).cloned();
+        let Described { blocks, mtp, shapes, .. } = &mut out;
+        let heads = self.desc.mtp.iter().zip(mtp.iter_mut()).flat_map(|(h, (roles, _))| h.blocks.iter().zip(roles.iter_mut()));
+        for (blk, roles) in self.desc.blocks.iter().zip(blocks.iter_mut()).chain(heads) {
             let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
-            for (i, (r, s)) in roles.iter().enumerate() {
-                if !r.starts_with("experts_") {
-                    continue;
-                }
-                let Some(each) = stack_members(s, &|n: &str| self.shapes.get(n).cloned(), m.experts)? else { continue };
-                for v in &each {
-                    for x in v {
-                        let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
-                        if let Some((rows, cols)) = crate::weights::member_shape(inner, &|n: &str| self.shapes.get(n).cloned()) {
-                            out.shapes.insert(inner.to_string(), vec![rows, cols]);
-                        }
+            for (_, s) in roles.iter_mut().filter(|(r, _)| r.starts_with("experts_")) {
+                let Some(each) = stack_members(s, &shape, m.experts)? else { continue };
+                for x in each.iter().flatten() {
+                    let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
+                    if let Some((rows, cols)) = crate::weights::member_shape(inner, &shape) {
+                        shapes.insert(inner.to_string(), vec![rows, cols]);
                     }
                 }
-                out.blocks[b][i].1 = Source::Experts(each);
+                *s = Source::Experts(each);
             }
         }
         Ok(out)
@@ -1015,10 +1031,6 @@ fn text_alone(c: &ModelConfig, have: Option<&BTreeSet<String>>, refusal: Error) 
 /// `describe_config_in`, by the config's type, its draft head as the config counts it.
 fn described_as(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (tc, prefix) = (&c.text, c.prefix());
-    // (a DSpark draft model released apart from the model it drafts for, whatever type its layers are (Ergo-dspark's `qwen3`): refused by name)
-    if c.arch == "DSparkDraftModel" {
-        return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
-    }
     // (a block draft model released apart from the model it drafts for, whatever type its config names: refused by its class)
     if super::drafter::is_block_drafter(c) {
         return err(block_drafter_alone(&c.model_type, &c.arch));
@@ -2113,24 +2125,13 @@ pub const NEOMME_ENCODER_NOT_DESCRIBED: &str = "NeoMME is an encoder, not a mode
      holds yet: a block's input mixed with the first layer's input by two learned weights (`lambdas`), each head's output less tanh(`alpha`) of its \
      projection on its own unit value, and an embedding table of `embedding_rank` values a token under a projection to the hidden width";
 
-/// The refusal of a DSpark draft model released as a checkpoint of its own (`DSparkDraftModel`: Amazon-FMR/Ergo-dspark, Ergo's, its config of the `qwen3`
-/// type): its layers are kinds the engine has (Qwen3's attention with its queries and keys normed a head, over a window, and a gated MLP) and its form is
-/// DSpark's (`kinds::DSpark`: blocks of tokens drafted from the layers of the model it drafts for, a Markov head, a confidence head), which a description
-/// holds as the draft head of the model it drafts for, inside that model's checkpoint (DeepSeek-V4-Flash-0731's). A checkpoint of the drafter alone holds
-/// no embedding and no head; no description takes it apart from the model it drafts for yet.
-pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released apart from the model it drafts for (DSparkDraftModel): its layers draft \
-     blocks of `block_size` tokens from that model's layers' outputs (`target_layer_ids`), with a Markov head and a confidence head, and it holds no \
-     embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
-     checkpoint (DeepSeek-V4's), and none apart from it yet";
-
-/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it denoises a block of
-/// `block_size` positions at once with attention that is not causal, from its model's hidden states at the layers `dflash_config.target_layer_ids`, side by
-/// side, and reads that model's embedding and head.
+/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it drafts a block of
+/// `block_size` positions at once from its model's hidden states at the layers `target_layer_ids`, side by side, and reads that model's embedding and head.
 pub fn block_drafter_alone(model_type: &str, arch: &str) -> String {
     format!(
         "{model_type}: a block draft model released apart from the model it drafts for ({arch}): it drafts a block of `block_size` tokens at once from that \
-         model's hidden states, with attention that is not causal, and reads that model's embedding and head; it runs only beside the model it drafts \
-         for, not alone: run the model it drafts for"
+         model's hidden states, and reads that model's embedding and head; it runs only beside the model it drafts for, not alone: run the model it drafts \
+         for, and name this one with --draft DIR"
     )
 }
 

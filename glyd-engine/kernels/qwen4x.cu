@@ -280,29 +280,28 @@ extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, b
 
 // The dilated causal convolution of PLE and the injection: for each channel c of C (= streams D) and row t, y = bf16(silu(bf16(sum_k w[c][k] gvn[t - dil (K - 1 - k)]))) (K taps `dil` rows apart, the
 // kind's `conv` and `dilation`; their products summed oldest first, each rounded as one fp32 op; rows before the call's from the state st [(K - 1) dil, C], oldest first, which is left holding the call's
-// last (K - 1) dil rows of gvn), then x = bf16(x + bf16(gv + y)). A thread a channel; (K - 1) dil at most QX_CONV_HIST.
+// last (K - 1) dil rows of gvn), then x = bf16(x + bf16(gv + y)). A thread a channel and `cut` of the call's rows, a run of them a row of the grid (causal_conv.h says why, and how the runs keep the
+// state apart: the first alone reads and writes it, for `cut` is at least (K - 1) dil where there is more than one, src/kern/causal_conv.rs `conv_runs`). Its few taps lie far apart, so each input is
+// read where it is and none is carried from row to row: the sums are the same whatever the cut. (K - 1) dil at most QX_CONV_HIST.
 #define QX_CONV_HIST 32
-extern "C" __global__ void qx_ple_conv(const bf16* gvn, const bf16* gv, const bf16* w, bf16* st, bf16* x, int n, int C, int K, int dil) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+extern "C" __global__ void qx_ple_conv(const bf16* gvn, const bf16* gv, const bf16* w, bf16* st, bf16* x, int n, int C, int K, int dil, int cut) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * cut, t1 = min(n, t0 + cut);
     if (c >= C) return;
     const int H = (K - 1) * dil;
-    float h[QX_CONV_HIST];
-    for (int i = 0; i < H; i++) h[i] = b2f(st[(size_t)i * C + c]);  // h[i]: the input H - i rows back
-    for (int t = 0; t < n; t++) {
-        const float in = b2f(gvn[(size_t)t * C + c]);
+    // (the input of row t, below 0 the state's)
+    auto in = [&](int t) { return t >= 0 ? gvn[(size_t)t * C + c] : st[(size_t)(H + t) * C + c]; };
+    for (int t = t0; t < t1; t++) {
         // (taps oldest first: tap k reads the input dil (K - 1 - k) rows back, the last this row's)
-        float acc = __fmul_rn(b2f(w[(size_t)c * K]), H > 0 ? h[0] : in);
-        for (int k = 1; k < K; k++) acc = __fadd_rn(acc, __fmul_rn(b2f(w[(size_t)c * K + k]), k == K - 1 ? in : h[k * dil]));
+        float acc = __fmul_rn(b2f(w[(size_t)c * K]), b2f(in(t - H)));
+        for (int k = 1; k < K; k++) acc = __fadd_rn(acc, __fmul_rn(b2f(w[(size_t)c * K + k]), b2f(in(t - dil * (K - 1 - k)))));
         const float a = qx_r(acc);
         const float y = qx_r(a * qx_sig(a));
         const size_t i = (size_t)t * C + c;
         x[i] = f2b(b2f(x[i]) + qx_r(b2f(gv[i]) + y));
-        if (H > 0) {
-            for (int k = 0; k + 1 < H; k++) h[k] = h[k + 1];
-            h[H - 1] = in;
-        }
     }
-    for (int i = 0; i < H; i++) st[(size_t)i * C + c] = f2b(h[i]);
+    // (in place, the oldest first: where the call has fewer rows than the state, value j is the state's own n further on, not yet written)
+    if (blockIdx.y == 0)
+        for (int j = 0; j < H; j++) st[(size_t)j * C + c] = in(n - H + j);
 }
 
 // qx_ple_conv of a step's rows that decode, a token of a sequence each (grid ceil(C / 256) by rows): row r's state at sts[r ss] (a table of addresses: src/dynamic/rows.rs `RowTabs`; 0: a padding row,

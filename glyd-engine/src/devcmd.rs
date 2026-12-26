@@ -45,11 +45,21 @@
 //!                                                             --floor: the draw against itself with its experts' sums split over K, at a tenth of the kind's bound; --pairs: each host pair against the GPU's
 //!   glyd-engine floortrace MODEL [--tokens 16 | --sequence T,T,...] [--ops L] [--chunk N]   where a draw amplifies a reordering of its sums: each layer's residual (and layer L's operations) against the
 //!                                                             same prompt with the experts' sums split over K, or (--chunk) in passes of N rows (src/tiering.rs)
-//!   glyd-engine draftcheck [CASE[:LEVEL] ...]   the draft heads (src/dynamic/head.rs) on small random models: a head's passes against its CPU reference, and a run that drafts against plain steps
+//!   glyd-engine draftcheck CASE [--level L] [--k K] [--tokens N] [--plant candidates|scores|taps]   the draft heads (src/dynamic/head.rs) on small random models: a head's passes against its CPU reference, and a
+//!                                                             run that drafts against plain steps (CASE+block, +block-mean, +spark, +wide, +own: a block draft model beside the case's model, in five forms)
+//!   glyd-engine passrowscheck [--plant slots]   the attention of a draft head's rows of several sequences, some of them asked for a guess, and of a block draft model's: each row read through its own
+//!                                                             sequence's slot, held to the kernel that reads it through its own table (src/logits/pass_rows.rs)
+//!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every
+//!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
+//!   glyd-engine launchcheck CASE[:LEVEL] ... | CASE --dir DIR [--level L] [--rows 100,700] [--users 1,8,16,17,32,64]   the kernels a prompt's pass and a step launch, and which of them are the older
+//!                                                             ones: with a release's own widths on a whole Hopper GPU one that should not be there fails (src/logits/launched.rs)
+//!   glyd-engine turnscheck MODEL [--plant word|space]   conversations of the tokenizer in MODEL, a turn longer each time, made into ids with the pieces of the turns before and whole: the same ids (src/tok/turns.rs)
 //!   glyd-engine headkeep MODEL PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7]   how many of its draft head's first, second and third guesses the model in MODEL keeps, by kind of prompt
+//!                                                             (--draft DIR: a block draft model's in the head's place; --against RELEASE: its rows held to the CPU reference on its own weights, and other readings)
 //!   glyd-engine headcost MODEL PROMPTS.json [--users 1,4,8,16] [--steps 64] [--model]   the time of one pass of its draft head for several users, and (--model) of the model's own step
 //!   glyd-engine textways MODEL PROMPTS.json [--loads a:16] [--tokens 128] [--worst 12]   replies read again whole, in passes and a token a step: which way stands apart, and where
 //!   glyd-engine headusers MODEL PROMPTS.json [--loads chat:1,4,8,16] [--k 1,2,auto] [--rounds 2] [--prompts-first] [--score]   several users at once through the scheduler, by plain steps and with the draft head following them all, in turn
+//!   glyd-engine pack MODEL OUT --layout i6|i5|i4 --calibrate [--texts FILE] [--device N] [--threads N]   the same directory, its matrices' and its experts' codes chosen by the inputs the model gives them over the built-in calibration corpus (or FILE's, a JSON list of lists of token ids), on one GPU (src/calibrate.rs)
 //!   glyd-engine pack MODEL OUT --layout hummingbird --usage FILE [--threads N]   a mixture of experts the description builder maps (Kimi-K3, DeepSeek-V4, GLM-5.3, Muse Spark, Qwen4, the described layers' Flint) at the
 //!                                                             hummingbird level (src/hb_pack.rs): each expert's bits from FILE's counts (calibrate-experts), its rows coded in Rust, the rest copied
 //!   glyd-engine pack MODEL OUT --layout hummingbird --codes DIR [--threads N]   Nemotron 3 Super at the Hummingbird level (src/hbpack.rs): its routed experts' neuron rows from the export in DIR (nemotron_hbr.py --export) in codebook rows of 3 and 2 bits,
@@ -85,7 +95,7 @@
 //!   glyd-engine kvprefill [--chunk 256] [--prefixes 0,1024,4096,8192] [--reps 20]   the prompt attention over 12-bit pages at gemma-4-12B's shapes against the pages unpacked to a bf16 ring and the bf16 kernel on it
 //!   glyd-engine kvdecode [--lens 40,1024,4096] [--ctx 32768] [--reps 100]   a decode row's attention over 12-bit pages against a bf16 cache of the same values, and its token's 12-bit write, us a call (8 kv heads of 128 with 32 query heads, gemma-4-12B's and the Qwen3.5 layout's shapes)
 //!   glyd-engine topkcheck [--no-weights]                      the sampling kernels' 64 largest logits of a row and sum of its exponentials against the host's; the rows the draws see (penalties, a bias, masks put on them) made on the GPU against the host's; a draw's totals, bins and tokens and the weights of every float (but with --no-weights) to the bit
-//!   glyd-engine blockdraftcheck [--plant conv|walk]           a block draft model's kernels (its convolutions, its choice among pairs) against the CPU reference's definitions on made-up values (src/kcheck_block.rs)
+//!   glyd-engine blockdraftcheck [--plant conv|walk|sure|draws] a block draft model's kernels (its convolutions, its choice among pairs) against the CPU reference's definitions on made-up values (src/kcheck_block.rs)
 //!   glyd-engine samplecheck CASE [--users N] [--tokens T] [--vocab V] [--split C --devices A,B | --tp A,B]   a random model's requests of every sampling (a grammar, penalties, a bias, an allowed list, flat top-p, min-p, top-k 200, plain) at once through the scheduler, the rows their draws see made on the GPU: each against its run alone (log-probabilities to the bit) and the host's draws, no row read on the host; on stages or across GPUs, each against one GPU's; the host's time a step both ways
 //!   glyd-engine promptlpcheck CASE [--tokens N] [--top K]     #576: a random model's prompt read for its log-probabilities through the scheduler (`prompt_logprobs`): one for each token after the first, each the engine's own row's, the rows within the kind's bound of the CPU f32 reference's, a second run of the text the same bits, and the figures of the prompt's own passes within a bound of a token a step's
 //!   glyd-engine sampletime DIR PROMPT [--new N] [--ctx N]     a Qwen3.5 or Nemotron-H model's decode speed by greedy steps, by sampled ones from the GPU's candidates and from the row on the host (the same tokens)
@@ -114,13 +124,15 @@
 //!   glyd-engine chat MODEL [--ctx N] [--temp T] [--no-think]  a chat in the terminal, also from a pipe (run's, with --chat)
 //!   glyd-engine kcheck35                                      Qwen3.5's kernels against the CPU reference (src/kcheck35.rs)
 //!   glyd-engine heldcheck CASE [--level L] [--exact]          recurrent states written now and then, the rows since run again, through the scheduler (src/heldcheck.rs): against states written at every step, bit for bit
-//!   glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48] [--layers 48] [--mb 604] [--no-check]   the gated delta rule with states written now and then and rows run again from their notes, against a state written after every row: bits, then a step's time (src/kcheck35.rs)
+//!   glyd-engine sumcheck CASE [--dir MODEL] [--layers 0,9] [--rows 1,4,16,48 | --prompt N] [--against SWITCHES] [--ways 'SWITCHES;SWITCHES']   a model's own products on the rows its running passes give them, beside sums in 64 bits and the product they replace: the size of the error, a lean, a gain, the values that are not the sum rounded once (src/logits/sums.rs)
+//!   glyd-engine deltabench [--users 1,4,8,16] [--heads 16x48 | --scan 64x8] [--layers 48] [--mb 604] [--no-check]   the gated delta rule, or a Mamba-2 scan, with states written now and then and rows run again from their notes, against a state written after every row: bits, then a step's time (src/kcheck35.rs)
 //!   glyd-engine attncheck                                     the attention kind's kernels against an fp64 CPU attention, each family's head and arithmetic (src/dynamic/attn.rs)
 //!   glyd-engine attndecode [--lens 64,170,1024,4096,16384] [--ctx 32768] [--reps 200]   a decode row's attention over bf16 pages at gemma-4-12B's and the Qwen3.5 layout's shapes, us a call in a graph: the parts kernel against the library's (src/dynamic/attn.rs)
 //!   glyd-engine moecheck [CASE...] [--speed] [--no-check] [--dump DIR | --cpu-dump DIR]   the mixture-of-experts layer (src/moe.rs) against the CPU reference on random routers and Int5, Int6 and Int4 experts, and its speed (src/kcheck_moe.rs)
 //!   glyd-engine cpuexperts [--bits 4|5|6] [--threads N] [--kernel auto|scalar|neon|avx2|avx512] [--experts N] [--pairs N] [--reps N] [--tokens N] [--misses M,M,...]   the CPU half of the sparse experts (src/cpu_experts.rs) timed on this computer: Nemotron 3 Super's experts made at random, pairs a second and GB/s read, a decode token's time for M missed experts
 //!   glyd-engine nhkernels IN_DIR OUT_DIR                      Nemotron's kernels on the inputs tools/nemotron_ref.py wrote (src/kcheck_nh.rs); nhlayers DIR IO_DIR: layers of the real model or of a random tiny one with mixture-of-experts layers; nhtoy DIR IO_DIR [--expert-cache GIB|auto|auto:GIB] [--offload-mode MODE] [--cpu-threads N]: a few of its layers as a model (or the whole model through the expert cache, one eager run); nhdecode DIR OUT_DIR --layers L,L [--tokens N]: some layers of a glyd-v7 directory decoded to bf16; nhrandom OUT [--latent N]: a random model at Nemotron 3.5 Lightning's widths
-//!   glyd-engine scancheck                                     a Mamba-2 prompt's scan on random inputs, token by token, in five launches and in one, against the recurrence in 64 bits on the host, and with a planted mistake (src/kcheck_nh.rs)
+//!   glyd-engine scancheck                                     a Mamba-2 prompt's scan on random inputs, token by token, in five launches and in one, against the recurrence in 64 bits on the host, and with a planted mistake; and a reply's rows with states written now and then (src/kcheck_nh.rs)
+//!   glyd-engine calcheck [--time]                            the calibrated rounding (`pack --calibrate`) on random matrices and inputs, against the same in 64 bits on the processor and the packer's own codes, and with a planted mistake; --time: its parts at models' shapes (src/calibrate.rs)
 //!   glyd-engine diskcheck DIR [--reads N] [--depth N]         the disk a Hummingbird directory is on, as the SSD tier reads it: random whole experts, page cache bypassed, one at a time and 16 at a time, MB/s (src/disk.rs); no GPU
 //!   glyd-engine nhoffload DIR IO_DIR [--slots N,N,...] [--offload-mode cpu|split|auto] [--cpu-threads N] [--host-memory GIB,GIB,...]   the random tiny model run with all its experts on the GPU and through the expert cache (src/offload.rs) with N places a layer: the
 //!                                                             logits equal bit for bit (the experts' second matrices in the row layout, the sparse product; GLYD_ENGINE_DENSE_DOWN=1: the block layout, the dense one); with a mode that computes the pairs of missed
@@ -165,6 +177,15 @@ fn memory_words(e: Error, tool: &str, dir: &str, what: &str) -> Error {
 
 /// The command a development build runs by name (`run`, `serve`, `doctor`, `login`, `supports`, `fetch` and `prepare` are main.rs's).
 pub fn run(cmd: &str, a: &Args) -> Result<()> {
+    let done = command(cmd, a);
+    // (a check of a model whose mixes are asked to run by parts says how many did: one with none checked nothing of them)
+    if let Some(n) = glyd_engine::mix_parts::asked_for() {
+        println!("mixes by parts: {n}");
+    }
+    done
+}
+
+fn command(cmd: &str, a: &Args) -> Result<()> {
     match cmd {
         // (a pack made to be put somewhere else: its pieces' hashes beside it, src/chunks.rs)
         "pack" => cmd_pack(a).and_then(|()| glyd_engine::chunks::write(Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?)),
@@ -229,6 +250,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             Ok(())
         }
         "heldcheck" => glyd_engine::heldcheck::run(a),
+        "sumcheck" => glyd_engine::logits::sums::run(a),
         "deltabench" => glyd_engine::kcheck35::time_held(a),
         "attncheck" => {
             if !glyd_engine::dynamic::attn::check()? {
@@ -250,6 +272,12 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             }
             Ok(())
         }
+        "hoppercheck" => {
+            if !glyd_engine::kcheck_hopper::run(a)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "hbcheck" => {
             if !glyd_engine::kcheck_hb::run(a)? {
                 std::process::exit(1);
@@ -260,6 +288,13 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "glmfmtcheck" => glyd_engine::cpu_cb::check_formats(Path::new(a.need(1, "FIXTURE_DIR")?)),
         "cb2prefill" => glyd_engine::cb2_prefill::run(a),
         "expertsbench" => glyd_engine::experts_core::run(a),
+        "tilebench" => glyd_engine::experts_tile::run(a),
+        "mixcheck" => {
+            if !glyd_engine::mix_parts::run(a)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "skinnybench" => glyd_engine::skinny::run(a),
         "promptbench" => glyd_engine::promptbench::run(a),
         "prodbench" => glyd_engine::dynamic::prodbench(a),
@@ -272,6 +307,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "cb2check" => glyd_engine::cpu_cb::check_pack(Path::new(a.need(1, "PACK_DIR")?), a.num("layer", 3usize)?, a.num("expert", 0usize)?),
         "nhkernels" => glyd_engine::kcheck_nh::kernels(Path::new(a.need(1, "IN_DIR")?), Path::new(a.need(2, "OUT_DIR")?)),
         "scancheck" => glyd_engine::kcheck_nh::scan_check(),
+        "calcheck" => glyd_engine::calibrate::check(a),
         "nhlayers" => glyd_engine::kcheck_nh::layers(Path::new(a.need(1, "DIR")?), Path::new(a.need(2, "IO_DIR")?)),
         "logitscheck" => glyd_engine::logits::check(a),
         "paritycheck" => glyd_engine::logits::parity(a),
@@ -281,6 +317,10 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "logitsmodel" => glyd_engine::logits::make_model(a),
         "packcheck" => glyd_engine::packcheck::check(a),
         "usercheck" => glyd_engine::logits::users_check(a),
+        "passrowscheck" => glyd_engine::logits::pass_rows::check(a),
+        "readrowscheck" => glyd_engine::logits::read_rows::check(a),
+        "launchcheck" => glyd_engine::logits::launched::check(a),
+        "turnscheck" => glyd_engine::tok::turns::check(a),
         "samplecheck" => glyd_engine::logits::sample_check(a),
         "promptlpcheck" => glyd_engine::logits::prompt_lp_check(a),
         "twomodels" => glyd_engine::logits::two_models_check(a),
@@ -539,6 +579,10 @@ fn cmd_pack(a: &Args) -> Result<()> {
         None if gemma => Layout::Tiered,
         None => layout_flag(a, Some(&glyd_engine::weights::Config::load(&src.dir)?))?.unwrap_or(Layout::Tiered),
     };
+    if a.has("calibrate") {
+        let how = glyd_engine::calibrate::Opts { device: a.num("device", 0i32)?, texts: a.flag("texts").map(Into::into) };
+        return glyd_engine::calibrate::pack(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, layout, &how, &|l| eprintln!("{l}"));
+    }
     pack::run(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, layout)
 }
 
@@ -687,6 +731,7 @@ fn open_nh(
     let o = glyd_engine::dynamic::Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 2048usize)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: 0,
         layout: Some(level),
@@ -945,6 +990,7 @@ fn open35(a: &Args, dir: &Path) -> Result<(glyd_engine::dynamic::Dyn, f64)> {
     let o = glyd_engine::dynamic::Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 2048usize)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: 0,
         layout: a.layout()?,
@@ -1023,7 +1069,7 @@ fn cmd_check_nh(a: &Args, dir: &Path) -> Result<()> {
     let t0 = Instant::now();
     let mut e = if let Some(cuts) = a.flag("split") {
         // --split 26[,39] [--devices 0,1]: the dynamic engine's stages on those GPUs (all on GPU 0 where none is given)
-        let o = glyd_engine::dynamic::Opts { ctx, chunk, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
+        let o = glyd_engine::dynamic::Opts { ctx, chunk, part: 0, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
         let num = |x: &str| x.trim().parse::<usize>().map_err(|_| Error(format!("--split/--devices {x}: not a number")));
         let cuts: Vec<usize> = cuts.split(',').map(num).collect::<Result<_>>()?;
         let devices: Vec<i32> = match a.flag("devices") {
@@ -1037,7 +1083,7 @@ fn cmd_check_nh(a: &Args, dir: &Path) -> Result<()> {
         });
         NhRun::Split(Box::new(glyd_engine::dynamic::split::Split::with(c.layers, c.eos.clone(), &cuts, &devices, &o, make)?))
     } else {
-        let o = glyd_engine::dynamic::Opts { ctx, chunk, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
+        let o = glyd_engine::dynamic::Opts { ctx, chunk, part: 0, graph: !a.has("no-graph"), device: 0, layout: Some(level) };
         NhRun::New(Box::new(glyd_engine::dynamic::nemotron::load(dir, &o, level)?))
     };
     let load = t0.elapsed().as_secs_f64();
@@ -1158,6 +1204,7 @@ fn cmd_check35_dyn(a: &Args, dir: &Path) -> Result<()> {
     let o = glyd_engine::dynamic::Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 2048usize)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: 0,
         layout: a.layout()?,

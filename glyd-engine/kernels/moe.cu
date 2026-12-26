@@ -119,6 +119,59 @@ extern "C" __global__ void __launch_bounds__(128) moe_logits_many(const bf16* x,
     }
 }
 
+// The router's logits of a pass of many tokens on the tensor cores: moe_logits' sums (bf16 by bf16, exact in fp32) in another order, so other last bits, and a token's own whatever tokens are beside it.
+// Block (32 experts, 64 tokens), a warp a quarter of the rows' columns, 16 at a time, the quarters added in order. H a multiple of 16; what is past the last expert or token reads the last one's row and is not kept.
+extern "C" __global__ void __launch_bounds__(128) moe_logits_tiles(const bf16* x, int xs, const bf16* W, float* logits, int T, int E, int H) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int MT = 4, NT = 4;
+    extern __shared__ __align__(16) float red[];  // [4 quarters][16 MT tokens][8 NT experts]
+    const int q = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, S = H / 16, e0 = blockIdx.x * 8 * NT, t0 = blockIdx.y * 16 * MT;
+    const uint32_t *xp[MT][2], *wp[NT];
+#pragma unroll
+    for (int m = 0; m < MT; m++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) xp[m][h] = reinterpret_cast<const uint32_t*>(x + (size_t)min(t0 + 16 * m + 8 * h + g, T - 1) * xs) + t;
+#pragma unroll
+    for (int n = 0; n < NT; n++) wp[n] = reinterpret_cast<const uint32_t*>(W + (size_t)min(e0 + 8 * n + g, E - 1) * H) + t;
+    float d[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT * NT * 4; i++) d[i / (NT * 4)][i / 4 % NT][i % 4] = 0.f;
+#pragma unroll 2
+    for (int s = q * S / 4; s < (q + 1) * S / 4; s++) {
+        uint32_t a[MT][4], b[NT][2];
+#pragma unroll
+        for (int m = 0; m < MT; m++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) a[m][i] = __ldg(xp[m][i & 1] + 8 * s + 2 * (i & 2));
+#pragma unroll
+        for (int n = 0; n < NT; n++) b[n][0] = __ldg(wp[n] + 8 * s), b[n][1] = __ldg(wp[n] + 8 * s + 4);
+#pragma unroll
+        for (int m = 0; m < MT; m++)
+#pragma unroll
+            for (int n = 0; n < NT; n++)
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(d[m][n][0]), "+f"(d[m][n][1]), "+f"(d[m][n][2]), "+f"(d[m][n][3])
+                             : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]), "r"(b[n][0]), "r"(b[n][1]));
+    }
+    // (a thread holds experts 2 t and 2 t + 1 of tokens g and g + 8 of each tile)
+    constexpr int EACH = 128 * MT * NT;
+#pragma unroll
+    for (int m = 0; m < MT; m++)
+#pragma unroll
+        for (int n = 0; n < NT; n++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) reinterpret_cast<float2*>(red + q * EACH + (16 * m + 8 * h + g) * 8 * NT + 8 * n)[t] = make_float2(d[m][n][2 * h], d[m][n][2 * h + 1]);
+    __syncthreads();
+#pragma unroll 1
+    for (int i = threadIdx.x; i < EACH; i += 128) {
+        const int tok = t0 + i / (8 * NT), e = e0 + i % (8 * NT);
+        if (tok < T && e < E) logits[(size_t)tok * E + e] = ((red[i] + red[EACH + i]) + red[2 * EACH + i]) + red[3 * EACH + i];
+    }
+#else
+    __trap();  // (never launched: `experts_hopper::many`)
+#endif
+}
+
 // A token's experts and their weights from its logits [E]: a warp a token, a lane's experts lane + 32 i in registers (N * 32 >= E). The scores: softmax over the experts (with MOE_CHOSEN
 // exp(l - max) undivided, the softmax over the chosen ones once RENORM divides them), or sigmoid; the k largest of the
 // scores (+ bias [E] where there is one: the bias picks, the score weighs; with softmax scores it is the expert cache's -1e30 for an expert a pack left out), largest first, equal ones by the smaller expert; their scores divided by their sum + 1e-20 (RENORM),

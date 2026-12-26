@@ -134,14 +134,17 @@ pub struct Guess {
     pub toks: Vec<u32>,
     pub len: usize,
     pub others: Others,
+    /// Of a draft head's guesses, the chance it gives each (`ModelStep::follow_sure`); none where it does not say.
+    pub sure: Vec<f32>,
 }
 
 /// A check's guess at what follows `ctx`: the next `k` tokens of the text of `texts` that begins with it (a prompt and the reply known to follow), every fifth of them another
-/// token, so that rounds keep all of their drafts, some and none, whatever the model writes. None where no text goes on from it.
-pub fn known(texts: &[Vec<u32>], ctx: &[u32], k: usize) -> Option<Guess> {
+/// token, so that rounds keep all of their drafts, some and none, whatever the model writes. With `wrong` not 0 every one of them is another token, the text's with those bits turned over, so that none is
+/// kept while the text holds. None where no text goes on from it.
+pub fn known(texts: &[Vec<u32>], ctx: &[u32], k: usize, wrong: u32) -> Option<Guess> {
     let text = texts.iter().find(|t| t.len() > ctx.len() && t.starts_with(ctx))?;
-    let toks = text.iter().enumerate().skip(ctx.len()).take(k).map(|(at, &t)| if at % 5 == 4 { t ^ 1 } else { t }).collect();
-    Some(Guess { toks, len: 32, others: Others::Same })
+    let toks = text.iter().enumerate().skip(ctx.len()).take(k).map(|(at, &t)| if wrong == 0 { t ^ (at % 5 == 4) as u32 } else { t ^ wrong }).collect();
+    Some(Guess { toks, len: 32, others: Others::Same, ..Default::default() })
 }
 
 /// Where the runs of `PromptLookup::min` tokens of one sequence are, by their hash, kept as its tokens arrive (`guess` takes in those it has not seen): a lookup
@@ -228,7 +231,7 @@ impl Index {
         for at in from..from + k {
             toks.push(if at < len { ctx[at] } else { toks[at - len] });
         }
-        Guess { toks, len: best, others }
+        Guess { toks, len: best, others, ..Default::default() }
     }
 }
 
@@ -356,11 +359,15 @@ impl Pace {
         self.now += (ratio.clamp(self.now / 2.0, 2.0 * self.now) - self.now) / 4.0;
     }
 
+    /// Whether steps of as many rows ran of late, so that `of` is their own time and no guess by the other sizes'.
+    pub fn knows(&self, rows: usize) -> bool {
+        self.seen[Self::size(rows)].0 > 0.5
+    }
+
     /// The time of the steps of `rows` rows that ran of late; None: none did.
     #[cfg(feature = "dev")]
     pub fn seen(&self, rows: usize) -> Option<f32> {
-        let (w, t) = self.seen[Self::size(rows)];
-        (w > 0.5).then_some(self.now * t)
+        self.knows(rows).then(|| self.now * self.seen[Self::size(rows)].1)
     }
 
     /// A step of `rows` rows and nothing else took `ns`.
@@ -439,6 +446,18 @@ impl Kept {
         }
     }
 
+    /// `saw` of a step that was given `each`, the chance of every guess the head made (`Sure::each`), of which it checked the first `run`. Which it checked was chosen by those chances, so that the kept ones among
+    /// them alone would speak for guesses that are surer than most: each other one counts for as much as it would have been reached, and is kept as often as its chance says.
+    pub fn saw_some(&mut self, run: usize, kept: usize, each: &[f32], keep: f32) {
+        self.saw(run, kept, keep);
+        let mut reached = if kept < run { 0.0 } else { 1.0 };
+        for ((k, n), &p) in self.0.iter_mut().zip(each).skip(run).take_while(|_| kept >= run) {
+            let left = 1.0 - (1.0 - keep) * reached;
+            (*k, *n) = (*k * left + reached * p, *n * left + reached);
+            reached *= p;
+        }
+    }
+
     /// What each of a sequence's next `k` guesses is expected to add to its reply: the chance that it and every one before it are kept, by its own guesses so far and by every sequence's (`all`).
     pub fn gains(&self, all: &Kept, k: usize) -> Vec<f32> {
         let of = |(kept, seen): (f32, f32), first: f32, weight: f32| (kept + first * weight) / (seen + weight);
@@ -452,14 +471,65 @@ impl Kept {
     }
 }
 
-/// The time of a draft head's passes after a step, by how many guesses the sequence with the most of them had (0: the head only read the step's rows), as the last ones took.
+/// How far the chances a draft head gives its guesses lie from how often those are kept, by a guess's place: of the guesses that ran after others that were all kept, how many were kept, how many the
+/// chances said, and how many there were, the older ones for less. A softmax's share says it well by itself (on one block draft model, of guesses of a share of 0.95 kept 97 in 100, of 0.5 58, of 0.2 40 at every place); what another
+/// draft model says too high or too low is mended here as its guesses are checked.
+#[derive(Clone, Debug, Default)]
+pub struct Sure([[f32; 3]; DEPTHS]);
+
+impl Sure {
+    /// The guesses that speak for the chances as they are given.
+    const WEIGHT: f32 = 16.0;
+    /// The most a guess is sure.
+    const MOST: f32 = 0.99;
+
+    /// The chance of each guess that it is kept where every one before it is, of `said`, those the head gave.
+    pub fn each(&self, said: &[f32]) -> Vec<f32> {
+        let of = |(&p, &[kept, sum, n]): (&f32, &[f32; 3])| {
+            // (as many more as `WEIGHT`, kept as often as those seen were said to be)
+            let more = if n > 0.0 { Self::WEIGHT * sum / n } else { 0.0 };
+            let by = if more > 0.0 { (kept + more) / (sum + more) } else { 1.0 };
+            // (a chance that is no number is none: `min` alone would make it the most a guess is sure)
+            if p > 0.0 {
+                (p * by).min(Self::MOST)
+            } else {
+                0.0
+            }
+        };
+        said.iter().zip(&self.0).map(of).collect()
+    }
+
+    /// Of guesses of the chances `said` the first `run` were checked, and the first `kept` were the model's own tokens.
+    pub fn saw(&mut self, said: &[f32], run: usize, kept: usize) {
+        for (j, (seen, &p)) in self.0.iter_mut().zip(said).enumerate().take(run.min(kept + 1)) {
+            // (`p.max(0.0)`: 0 for one that is no number, which would stay in the sum for good)
+            for (s, x) in seen.iter_mut().zip([(j < kept) as u8 as f32, p.max(0.0), 1.0]) {
+                *s = *s * Kept::ALL + x;
+            }
+        }
+    }
+
+    /// What each guess is expected to add, of the chances `each` of a sequence's: that it and every one before it are kept.
+    pub fn gains(each: &[f32]) -> Vec<f32> {
+        each.iter()
+            .scan(1.0, |all, &p| {
+                *all *= p;
+                Some(*all)
+            })
+            .collect()
+    }
+}
+
+/// The time of a draft head's passes after a step, by how many sequences they had (the sizes of `LADDER`) and how many guesses the one with the most of them (0: the head only read the step's rows), as the
+/// last ones took. The passes of many sequences take longer than those of one, so a time is its own size's; and a time not seen for long is known no longer, so that a number of guesses that was slow once is
+/// tried again.
 #[derive(Clone, Debug, Default)]
 pub struct HeadPace {
-    /// By the guesses: the steps it stands for, and their mean time.
-    seen: [(f32, f32); DEPTHS + 1],
+    /// By the size and the guesses: the passes it stands for (the older ones for less), and their mean time.
+    seen: [[(f32, f32); DEPTHS + 1]; LADDER.len()],
     /// The host's part of a round whose rows the head reads: the steps it stands for, and its mean time.
     host: (f32, f32),
-    /// All of a sequence's guesses come of one pass (`HeadPace::by_passes`).
+    /// All of a sequence's guesses come of one pass, as long for any number of them (`HeadPace::by_passes`).
     one: bool,
     /// A check's own times, which no step changes.
     #[cfg(any(test, feature = "dev"))]
@@ -467,31 +537,42 @@ pub struct HeadPace {
 }
 
 impl HeadPace {
-    /// A pass's time as a share of the step's before any was seen.
-    const SHARE: f32 = 0.05;
+    /// What a time's weight keeps at each later pass, as the steps' does (`Pace::of_heads`): one seen once is known for some two hundred.
+    const KEEP: f32 = 1.0 - 1.0 / 256.0;
+    /// The weight above which a time is known (`Pace::knows`).
+    const KNOWN: f32 = 0.5;
 
-    /// Of a head whose guesses for a sequence come of one pass, however many, or of one more each (`one`: `ModelStep::head_in_one_pass`).
+    /// Of a head whose guesses for a sequence come of one pass that takes as long however many, or of one more each or a longer one (`one`: `ModelStep::head_pass_fixed`).
     pub fn by_passes(one: bool) -> HeadPace {
         HeadPace { one, ..Default::default() }
     }
 
-    /// The time for `depth` guesses beside a step of `step`: where none ran so deep, that of the nearest that did, by the passes. One pass for all of them takes the time of any that guessed; only one
-    /// that guessed nothing is another.
-    pub fn of(&self, depth: usize, step: f32) -> f32 {
-        let passes = |d: usize| if self.one { 1.0 } else { d.max(1) as f32 };
-        let like = |d: usize| !self.one || (d == 0) == (depth == 0);
-        match self.seen.iter().enumerate().filter(|(d, x)| x.0 > 0.0 && like(*d)).min_by_key(|(d, _)| d.abs_diff(depth)) {
-            Some((d, &(_, t))) => t * passes(depth) / passes(d),
-            None => Self::SHARE * step * passes(depth),
-        }
+    /// Where `depth` guesses are kept: one pass for all of them takes the time of any that guessed.
+    fn place(&self, depth: usize) -> usize {
+        depth.min(if self.one { 1 } else { DEPTHS })
     }
 
-    pub fn saw(&mut self, depth: usize, ns: u64) {
+    /// The time for `depth` guesses each of `n` sequences: as such passes took of late. Where none ran it is taken for the least it can be, what fewer guesses of no more sequences took (nothing, where none did),
+    /// so that a number of guesses that may pay is tried, and is known by its own time from then on. (The first pass is queued behind the step and may take no time that is seen, so what two guesses take says
+    /// little of three, and what three take little of two.)
+    pub fn of(&self, depth: usize, n: usize) -> f32 {
+        let (size, d) = (Pace::size(n), self.place(depth));
+        let own = self.seen[size][d];
+        if own.0 > Self::KNOWN {
+            return own.1;
+        }
+        self.seen[..=size].iter().flat_map(|s| &s[..=d]).filter(|x| x.0 > Self::KNOWN).map(|x| x.1).fold(0.0, f32::max)
+    }
+
+    /// The passes for `depth` guesses of `n` sequences took `ns`.
+    pub fn saw(&mut self, depth: usize, n: usize, ns: u64) {
         #[cfg(any(test, feature = "dev"))]
         if self.still {
             return;
         }
-        Self::mean(&mut self.seen[depth.min(DEPTHS)], ns);
+        self.seen.iter_mut().flatten().for_each(|x| x.0 *= Self::KEEP);
+        let d = self.place(depth);
+        Self::mean(&mut self.seen[Pace::size(n)][d], ns);
     }
 
     /// The host's part of a round took `ns`: what is in the round besides its step and the head's pass.
@@ -518,7 +599,7 @@ impl HeadPace {
     /// A time a pass that stays as given.
     #[cfg(any(test, feature = "dev"))]
     pub fn still(pass: f32) -> HeadPace {
-        HeadPace { seen: std::array::from_fn(|d| (1.0, pass * d.max(1) as f32)), host: (0.0, 0.0), one: false, still: true }
+        HeadPace { seen: [std::array::from_fn(|d| (1.0, pass * d.max(1) as f32)); LADDER.len()], still: true, ..Default::default() }
     }
 }
 
@@ -752,6 +833,31 @@ pub fn ahead(gains: &[Vec<f32>], room: usize, time: impl Fn(usize, usize) -> f32
     out
 }
 
+/// How much more tokens fewer guesses must make in their time than all of them for a step to have fewer (`each_all`): what a guess is worth and what its row costs are known no better than that. (By the
+/// times of the steps and what is kept of each guess, one guess a sequence and three were nearer to each other than this at 16 sequences on an H100 PCIe.)
+const CLEARLY: f32 = 1.1;
+
+/// How many guesses each sequence of a step has where its GPU takes them all (`ModelStep::every_guess`): as many as the head makes for each, of at most `room` in all, but where fewer make clearly more
+/// tokens (`CLEARLY`). `gains` and `time` as `ahead`'s; `known`: whether steps of so many rows ran of late (`Pace::knows`). All of them run until their time is known, and again when it no longer is. A
+/// smaller step whose own time is not known counts with what `time` takes it for, which is little (`Pace::of_heads`): so it runs once now and then, and shows whether it is the better one. First how many
+/// each sequence is worth, whatever the room (0: its guesses do not pay), then how many it has.
+pub fn each_all(gains: &[Vec<f32>], room: usize, known: impl Fn(usize) -> bool, time: impl Fn(usize, usize) -> f32) -> (Vec<usize>, Vec<usize>) {
+    let n = gains.len();
+    let most: Vec<usize> = gains.iter().map(Vec::len).collect();
+    let all = even(&most, room);
+    let size = |runs: &[usize]| (n + runs.iter().sum::<usize>(), runs.iter().copied().max().unwrap_or(0));
+    let rate = |runs: &[usize]| {
+        let (rows, depth) = size(runs);
+        (n as f32 + gains.iter().zip(runs).map(|(g, &k)| g[..k].iter().sum::<f32>()).sum::<f32>()) / time(rows, depth)
+    };
+    let fewer = ahead(gains, room, &time);
+    if known(size(&all).0) && rate(&fewer) > CLEARLY * rate(&all) {
+        (ahead(gains, usize::MAX, &time), fewer)
+    } else {
+        (most, all)
+    }
+}
+
 /// The guesses each row runs of those it has (`most`), of at most `room` in all: every row's first, then every row's second, and on.
 pub fn even(most: &[usize], room: usize) -> Vec<usize> {
     let mut out = vec![0; most.len()];
@@ -811,7 +917,8 @@ mod tests {
     #[test]
     fn a_known_text_is_guessed_with_every_fifth_token_another() {
         let texts = vec![vec![9, 9, 9], (10..22).collect::<Vec<u32>>()];
-        let guess = |ctx: &[u32], k| known(&texts, ctx, k).map(|g| g.toks);
+        let guess = |ctx: &[u32], k| known(&texts, ctx, k, 0).map(|g| g.toks);
+        assert_eq!(known(&texts, &[10, 11, 12], 4, 2).map(|g| g.toks), Some(vec![13 ^ 2, 14 ^ 2, 15 ^ 2, 16 ^ 2]), "each of them wrong, where asked");
         assert_eq!(guess(&[10, 11, 12], 4), Some(vec![13, 14 ^ 1, 15, 16]));
         assert_eq!(guess(&(10..20).collect::<Vec<_>>(), 7), Some(vec![20, 21]), "no more than the text has");
         assert_eq!((guess(&(10..22).collect::<Vec<_>>(), 7), guess(&[10, 12], 7)), (None, None), "past its end, and where the reply is another");
@@ -875,7 +982,7 @@ mod tests {
                         _ => Others::Another,
                     };
                     let toks: Vec<u32> = (0..7).map(|j| ctx[from + j % (len - from)]).collect();
-                    assert_eq!(got, Guess { toks, len: best, others }, "at {len}");
+                    assert_eq!(got, Guess { toks, len: best, others, ..Default::default() }, "at {len}");
                     last = Some((from, len));
                     found[others as usize] += 1;
                 }
@@ -894,7 +1001,7 @@ mod tests {
     #[test]
     fn a_guess_is_worth_what_those_before_it_were() {
         let mut t = Trust::default();
-        let g = Guess { toks: vec![1, 2, 3, 4], len: 2, others: Others::None };
+        let g = Guess { toks: vec![1, 2, 3, 4], len: 2, others: Others::None, ..Default::default() };
         let first = t.gains(&g, 7);
         assert_eq!(first.len(), 4);
         assert!(first.windows(2).all(|w| w[1] < w[0]) && first[0] == 0.3, "{first:?}");
@@ -990,6 +1097,54 @@ mod tests {
         assert_eq!(ahead(&vec![vec![0.8, 0.5]; 16], 48, ladder), [1; 16]);
     }
 
+    /// Where a GPU takes every guess, each sequence has all its head makes, as many of them as there is room for and as evenly; fewer only where the time of all is known and fewer make clearly more
+    /// tokens. A sequence that has none for want of room is not said to be worth none.
+    #[test]
+    fn every_sequence_has_all_its_guesses_unless_fewer_make_clearly_more() {
+        let gains = vec![vec![0.7, 0.45, 0.3]; 16];
+        // (each further 16 rows as long as the first: a step without guesses makes the most, once a step of all was timed)
+        let dear = |rows: usize, _: usize| rows as f32;
+        assert_eq!(ahead(&gains, 48, dear), [0; 16]);
+        assert_eq!(each_all(&gains, 48, |rows| rows < 64, dear), (vec![3; 16], vec![3; 16]));
+        assert_eq!(each_all(&gains, 48, |rows| rows == 64, dear), (vec![0; 16], vec![0; 16]));
+        // (one each in half the time of all)
+        let half = |rows: usize, _: usize| if rows <= 32 { 1.0 } else { 2.0 };
+        assert_eq!(each_all(&gains, 48, |_| true, half), (vec![1; 16], vec![1; 16]));
+        // (a twentieth more is not clearly more: 1.7 tokens in 1.0, and 2.45 in 1.5)
+        let near = |rows: usize, _: usize| if rows <= 32 { 1.0 } else { 1.5 };
+        assert_eq!((ahead(&gains, 48, near), each_all(&gains, 48, |_| true, near).1), (vec![1; 16], vec![3; 16]));
+        // (128 rows of 32 sequences; and room for 20 guesses: every one's first, then four seconds)
+        let many = vec![vec![0.7, 0.45, 0.3]; 32];
+        assert_eq!(each_all(&many, 96, |_| true, near).1, [3; 32]);
+        let few = each_all(&gains, 20, |_| false, near);
+        assert_eq!((few.0, few.1.iter().sum::<usize>(), few.1[0], few.1[15]), (vec![3; 16], 20, 2, 1));
+        assert_eq!(each_all(&gains, 0, |_| true, near), (vec![3; 16], vec![0; 16]));
+        // (a reply that is nearly at its end has fewer, or none)
+        assert_eq!(each_all(&[vec![0.7, 0.45, 0.3], vec![0.7], vec![]], 9, |_| false, near).1, [3, 1, 0]);
+    }
+
+    /// The choice settles by the steps it runs, from a start that knows no time: 32 sequences have all three guesses where one each takes three quarters of that time, and one each where it takes half, as
+    /// where a GPU's products of 65 rows and more are slow. Neither is held for good: a time of long ago is no longer known, and the steps of that size run again.
+    #[test]
+    fn the_choice_of_all_guesses_or_fewer_settles_by_the_steps_that_run() {
+        let gains = vec![vec![0.7, 0.45, 0.3]; 32];
+        let mut pace = Pace::of_heads();
+        let mut run = |steps: usize, one: f32| {
+            let mut full = 0;
+            for _ in 0..steps {
+                let asks = each_all(&gains, 96, |rows| pace.knows(rows), |rows, _| pace.of(rows)).1;
+                let rows = 32 + asks.iter().sum::<usize>();
+                full += (rows == 128) as usize;
+                // (a step of no guesses in nearly the time of one each)
+                let time = if rows > 64 { 1.0 } else { one * (0.8 + 0.2 * (rows - 32) as f32 / 32.0) };
+                pace.saw(rows, (time * 20e6) as u64);
+            }
+            full as f32 / steps as f32
+        };
+        let (first, _, slow, _, again) = (run(600, 0.75), run(600, 0.5), run(600, 0.5), run(2500, 0.75), run(600, 0.75));
+        assert!(first > 0.9 && slow < 0.1 && again > 0.9, "{first} {slow} {again}");
+    }
+
     /// What a head's guesses are worth: the start's word until some were seen, then every sequence's, then the sequence's own; a guess after one not kept says nothing.
     #[test]
     fn a_heads_guesses_are_worth_what_was_kept() {
@@ -1005,9 +1160,54 @@ mod tests {
         }
         assert!(own.gains(&all, 1)[0] < 0.25, "{own:?}");
         let mut p = HeadPace::default();
-        assert_eq!((p.of(0, 100.0), p.of(1, 100.0), p.of(3, 100.0)), (5.0, 5.0, 15.0));
-        (0..50).for_each(|_| p.saw(1, 40));
-        assert!((p.of(2, 100.0) - 80.0).abs() < 0.1 && (p.of(0, 100.0) - 40.0).abs() < 0.1);
+        assert_eq!((p.of(0, 1), p.of(3, 1)), (0.0, 0.0));
+        // (what guesses take that did not run is what fewer took, until they ran)
+        (0..50).for_each(|_| p.saw(1, 1, 40));
+        assert_eq!([0, 1, 2, 3].map(|d| p.of(d, 1).round()), [0.0, 40.0, 40.0, 40.0]);
+        p.saw(3, 1, 90);
+        assert_eq!([1, 2, 3].map(|d| p.of(d, 1).round()), [40.0, 40.0, 90.0]);
+        // (more sequences take no less, and say nothing of fewer)
+        p.saw(3, 32, 300);
+        assert_eq!([1, 16, 32].map(|n| p.of(3, n).round()), [90.0, 90.0, 300.0]);
+        // (a time of long ago is known no longer)
+        (0..300).for_each(|_| p.saw(1, 1, 40));
+        assert_eq!([1, 32].map(|n| p.of(3, n).round()), [40.0, 40.0]);
+        // (one pass for all the guesses of a sequence takes the time of any that guessed)
+        let mut one = HeadPace::by_passes(true);
+        one.saw(9, 4, 70);
+        assert_eq!([15, 3, 0].map(|d| one.of(d, 4)), [70.0, 70.0, 0.0]);
+    }
+
+    /// The chances a head gives its guesses are taken as they are until some were checked, and mended by what is kept of them; and what a head's guesses are worth by their places is not what the ones
+    /// that ran were worth, where those were chosen for being sure.
+    #[test]
+    fn a_heads_chances_are_held_to_what_is_kept() {
+        let mut s = Sure::default();
+        assert_eq!(s.each(&[0.9, 0.5, f32::NAN]), [0.9, 0.5, 0.0]);
+        (0..2000).for_each(|i| s.saw(&[0.9, 0.9], 2, i % 2));
+        let each = s.each(&[0.9, 0.9, 0.9]);
+        assert!((each[0] - 0.5).abs() < 0.05 && each[1] < 0.1 && each[2] == 0.9, "{each:?}");
+        assert_eq!(Sure::gains(&[0.5, 0.5, 1.0]), [0.5, 0.25, 0.25]);
+        // (and one that was no number stays in no sum)
+        let mut odd = Sure::default();
+        odd.saw(&[f32::NAN], 1, 1);
+        assert_eq!(odd.each(&[0.5]), [0.5]);
+        // (a head whose every chance is far too low is believed once enough of its guesses were seen kept)
+        let mut low = Sure::default();
+        (0..400).for_each(|i| low.saw(&[0.002], 1, i % 2));
+        let p = low.each(&[0.002])[0];
+        assert!((p - 0.5).abs() < 0.05, "{p}");
+        // (every second guess is kept nine times in ten and the others one time in ten, and the sure ones alone run)
+        let (mut ran, mut all) = (Kept::default(), Kept::default());
+        for i in 0..4000 {
+            let p = [0.9, 0.1][i % 2];
+            let run = (p > 0.5) as usize;
+            let kept = run * ((i / 2) % 10 != 0) as usize;
+            ran.saw(run, kept, Kept::ALL);
+            all.saw_some(run, kept, &[p], Kept::ALL);
+        }
+        let [ran, all] = [ran, all].map(|k| k.gains(&k, 1)[0]);
+        assert!((ran - 0.9).abs() < 0.03 && (all - 0.5).abs() < 0.03, "{ran} {all}");
     }
 
     /// Two models' recorded runs: the time in ms of a step by its rows (the head's first pass queued behind it), of a step without the head, of a pass of the head after its first, and how often a guess was
@@ -1095,7 +1295,7 @@ mod tests {
                     Some(k) => vec![k; users],
                     None => {
                         let gains: Vec<Vec<f32>> = of.iter().map(|u| u.own.gains(&all, if u.followed { HEAD_GUESSES } else { 0 })).collect();
-                        ahead(&gains, places(m, users), |rows, depth| heads.host() + pace.of(rows) + heads.of(depth, pace.of(users)))
+                        ahead(&gains, places(m, users), |rows, depth| heads.host() + pace.of(rows) + heads.of(depth, users))
                     }
                 };
                 let (rows, depth) = (users + asks.iter().sum::<usize>(), asks.iter().copied().max().unwrap_or(0));
@@ -1113,7 +1313,7 @@ mod tests {
                     }
                 }
                 pace.saw(rows, (step * 1e6) as u64);
-                heads.saw(depth, (pass * 1e6) as u64);
+                heads.saw(depth, users, (pass * 1e6) as u64);
                 heads.waited((host * 1e6) as u64);
                 spent += step + pass + host;
                 made += round;
@@ -1323,13 +1523,72 @@ mod tests {
     fn more_guesses_pay_beside_a_slow_host() {
         let mut heads = HeadPace::still(0.1);
         let gains = vec![vec![0.4, 0.2]; 2];
-        let asks = |heads: &HeadPace| ahead(&gains, 8, |rows, depth| heads.host() + rows as f32 * 0.5 + heads.of(depth, 1.0));
+        let asks = |heads: &HeadPace| ahead(&gains, 8, |rows, depth| heads.host() + rows as f32 * 0.5 + heads.of(depth, 2));
         assert_eq!(asks(&heads), [0, 0]);
         heads.host = (1.0, 8.0);
         assert_eq!(asks(&heads), [2, 2]);
         let mut h = HeadPace::default();
         (0..50).for_each(|k| h.waited(if k == 40 { 900_000 } else { 1000 }));
         assert!(h.host() < 1200.0, "{h:?}");
+    }
+
+    /// The guesses each of `users` sequences had on the mean while they made `tokens` tokens each, chosen as `Sched::heads_ask` chooses them from what the rounds before have shown (the steps' times, the head's
+    /// passes' and what was kept). `pass`: the ms of the head's passes by the most guesses and the sequences. A reply is of 400 tokens and the next one's follows it.
+    fn chosen((pace, heads, all): &mut (Pace, HeadPace, Kept), users: usize, tokens: usize, seed: u64, pass: impl Fn(usize, usize) -> f32) -> f32 {
+        let mut state = seed;
+        // (splitmix64)
+        let mut chance = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut of = vec![(Kept::default(), 400usize); users];
+        let (mut made, mut guesses, mut rounds) = (0, 0, 0);
+        while made < tokens * users {
+            let gains: Vec<Vec<f32>> = of.iter().map(|u| u.0.gains(all, u.1.saturating_sub(1).min(HEAD_GUESSES))).collect();
+            let time = |rows: usize, depth: usize| heads.host() + pace.of(rows) + heads.of(depth, users);
+            let asks = if users > 8 { each_all(&gains, 96, |rows| pace.knows(rows), time).1 } else { ahead(&gains, 96, time) };
+            let (rows, depth) = (users + asks.iter().sum::<usize>(), asks.iter().copied().max().unwrap_or(0));
+            let noise = 0.98 + 0.04 * chance();
+            pace.saw(rows, ((5.6 + 0.085 * LADDER[Pace::size(rows)] as f32) * noise * 1e6) as u64);
+            heads.saw(depth, users, (pass(depth, users) * noise * 1e6) as u64);
+            heads.waited(400_000);
+            for (u, &g) in of.iter_mut().zip(&asks) {
+                let kept = (0..g).take_while(|&j| chance() < [0.76, 0.855, 0.74][j]).count();
+                u.0.saw(g, kept, Kept::OWN);
+                all.saw(g, kept, Kept::ALL);
+                made += 1 + kept;
+                u.1 = u.1.saturating_sub(1 + kept);
+                if u.1 == 0 {
+                    *u = (Kept::default(), 400);
+                }
+            }
+            (guesses, rounds) = (guesses + rows - users, rounds + 1);
+        }
+        guesses as f32 / (rounds * users) as f32
+    }
+
+    /// What the head's passes took for many sequences says nothing of what they take for one: when 32 users have gone, the one that is left has all the guesses that pay, as it had before they came, and one that
+    /// does not pay is left out before and after. The times are of the shape timed on an H100 (the first pass hidden behind the step, each one more a quarter of a ms for one sequence and four times that for 32).
+    #[test]
+    fn a_busy_server_leaves_no_wrong_choice_behind() {
+        let cheap = |depth: usize, n: usize| 0.1 + depth.saturating_sub(1) as f32 * (0.24 + 0.86 * (n - 1) as f32 / 31.0);
+        // (the third guess takes as much as half a step more)
+        let dear = |depth: usize, n: usize| cheap(depth, n) + if depth > 2 { 2.7 } else { 0.0 };
+        let mut bad = Vec::new();
+        for (name, pass, want) in [("cheap", &cheap as &dyn Fn(usize, usize) -> f32, 3.0), ("dear", &dear, 2.0)] {
+            for seed in 1..11 {
+                let mut known = (Pace::of_heads(), HeadPace::default(), Kept::default());
+                for (k, users) in [1, 32, 1, 32, 4, 1, 4].into_iter().enumerate() {
+                    let had = chosen(&mut known, users, if users == 32 { 1600 } else { 6400 }, 977 * seed + k as u64, pass);
+                    if users < 32 && (had - want).abs() > 0.1 {
+                        bad.push((name, seed, k, users, had));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of 100: {bad:?}", bad.len());
     }
 
     /// A draft head that was left because its guesses were of no use is found again by the requests that come later, once they are of use: a texts' change is no more than some thousand rounds' loss.

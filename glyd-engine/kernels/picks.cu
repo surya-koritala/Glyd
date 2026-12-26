@@ -10,18 +10,20 @@
 // a step. The channels of the first product are taken in another order (a dot product's terms add in any): in step k of 16 lane t4 of a row holds channels 64 t4 + 4 k .. + 3. The queries wait in shared
 // memory, a head's 64 groups of 4 channels, a group's place XOR-ed by its head and lane so that a step's loads spread over the banks. A row's values do not depend on the rows beside it, nor on a table.
 //
-// With S over 1 a block has the z-th of S parts of the row's picks, and leaves its unnormalized outputs, their maximum and their sum at part [(t nq + h) S + z][258] for attn_merge (kernels/attn.cu).
+// With `part` a block has the z-th of S parts of the row's picks, and leaves its unnormalized outputs, their maximum and their sum at part [(t nq + h) room + z][258] for attn_merge (kernels/attn.cu), or
+// for attn_step_merge (kernels/step_attn.cu), where rows before the position `from_pos` (pos: each row's) read every key and are left to attn_step_t.
 //
-// Grid n nk S blocks of 4 warps. Dynamic shared memory G 512 bytes. A row of no picks (a graph's padding row) gives zeros.
-extern "C" __global__ void __launch_bounds__(128) attn_picks(const bf16* __restrict__ q, int qs, const bf16* __restrict__ gate, int gs, const bf16* __restrict__ kc, const bf16* __restrict__ vc, const int* tab, long long ts,
-                                           const int* __restrict__ sel, const int* __restrict__ cnt, int tmax, bf16* __restrict__ out, int os, int n, int nq, int nk, float sl2, float* __restrict__ part, int S) {
+// Grid n nk S blocks of 4 warps. Dynamic shared memory G 512 bytes. A row of no picks (a graph's padding row) gives zeros. NT: the tiles of 8 query heads, two, or one where G is no more; the heads past G
+// are zeros, so the sums are the same bits.
+template <int NT>
+__device__ __forceinline__ void attn_picks_t(const bf16* __restrict__ q, int qs, const bf16* __restrict__ gate, int gs, const bf16* __restrict__ kc, const bf16* __restrict__ vc, const int* tab, long long ts,
+                                           const int* __restrict__ sel, const int* __restrict__ cnt, int tmax, bf16* __restrict__ out, int os, int n, int nq, int nk, float sl2, float* __restrict__ part, int S, int room, const int* __restrict__ pos, int from_pos) {
     extern __shared__ uint2 picks_sm[];
     __shared__ float sc[16][64], mxs[16], ls[16], cs[16];  // a round's scores in log2 units; at the end each head's maximum and sum; what a round's new maximum leaves of the sums before it
     __shared__ bf16 P[16][64];                             // a round's probabilities, zeros for the heads past G
-    constexpr int NT = 2;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, G = nq / nk;
     const int unit = blockIdx.x, z = unit % S, t = unit / S / nk, kvh = unit / S % nk;
-    if (t >= n) return;
+    if (t >= n || (pos && pos[t] < from_pos)) return;
     tab = ml_row_tab(tab, ts, t);
     for (int e = threadIdx.x; e < G * 64; e += 128) {
         const int r = e >> 6, c = e & 63, tq = c >> 4, kq = c & 15;
@@ -133,8 +135,8 @@ extern "C" __global__ void __launch_bounds__(128) attn_picks(const bf16* __restr
         for (int r = 0; r < 2; r++) {
             const int hq = 8 * T + 2 * t4 + r;
             if (hq >= G) continue;
-            if (S > 1) {
-                float* pp = part + ((size_t)(t * nq + kvh * G + hq) * S + z) * 258;
+            if (part) {
+                float* pp = part + ((size_t)(t * nq + kvh * G + hq) * room + z) * 258;
 #pragma unroll
                 for (int j = 0; j < 4; j++) *reinterpret_cast<float2*>(pp + 64 * warp + 8 * g + 2 * j) = make_float2(o[T][j][r], o[T][j][2 + r]);
                 if (warp == 0 && g == 0) *reinterpret_cast<float2*>(pp + 256) = make_float2(mxs[hq], ls[hq]);
@@ -152,3 +154,12 @@ extern "C" __global__ void __launch_bounds__(128) attn_picks(const bf16* __restr
             *reinterpret_cast<uint4*>(to) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
         }
 }
+
+#define ATTN_PICKS(NAME, NT) \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const bf16* __restrict__ q, int qs, const bf16* __restrict__ gate, int gs, const bf16* __restrict__ kc, const bf16* __restrict__ vc, const int* tab, \
+                                                           long long ts, const int* __restrict__ sel, const int* __restrict__ cnt, int tmax, bf16* __restrict__ out, int os, int n, int nq, int nk, float sl2, \
+                                                           float* __restrict__ part, int S, int room, const int* __restrict__ pos, int from_pos) { \
+        attn_picks_t<NT>(q, qs, gate, gs, kc, vc, tab, ts, sel, cnt, tmax, out, os, n, nq, nk, sl2, part, S, room, pos, from_pos); \
+    }
+ATTN_PICKS(attn_picks, 2)
+ATTN_PICKS(attn_picks_8, 1)

@@ -35,8 +35,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
   over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
   one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
-  16 users at once: a server of more does not load it and says so at its start. A block draft model (DFlash and DFlash 2, `--draft DIR`), which guesses a whole
-  block in one pass, guesses for every user of a server on one GPU whose model has no recurrent states; beside any other it guesses for one user at a time.
+  16 users at once, on an H100 or another whole Hopper GPU for up to 64: a server of more does not load it and says so at its start. A block draft model (DFlash, DFlash 2 and DSpark, `--draft DIR`), which guesses a whole
+  block in one pass, guesses for every user of a server whose model one GPU holds whole, whatever layers the model has, and in the place of the model's own draft head.
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
@@ -1451,7 +1451,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
   tokens. They count in `max_tokens` and in `completion_tokens`, and the reply's state is as after them: its thinking and tool calls read, its
   grammar and stop strings where they were, a draw of the seed's generator passed for each, so the next token is the one the first server was to
-  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
+  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`; a sampled request that names no seed goes on by draws of its own). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
   as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
@@ -1490,7 +1490,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
-  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts, or with
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. What a draft head or a draft model
+  guesses for a sampled reply is itself drawn, from its own row at the request's temperature, `top_k`, `top_p` and `min_p` and with the number of the seed
+  that the request's draw of that token takes. For a sampled request that has no `seed`, neither its own nor from the server's defaults, more of these are kept
+  where the step draws its rows' tokens on the GPU: each with the chance that the model's row, as the request cuts it, gives the token over the drafter's, and
+  in the place of one that is not kept stands a token drawn from what the model's row has over the drafter's. Every token is then as likely as with no drafts,
+  but no seed says which reply it is. On a model with no experts, or with
   all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own. From 17 to 64 rows
   that all decode it is one other set of bits, the same at any of those counts (with no experts, where the engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and
   more). So a step of more than 16 rows, one that reads a prompt beside them, and on a model with experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
@@ -1498,12 +1503,14 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
-  The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
+  The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has), or those of the block draft model that
+  `--draft DIR` names, which guesses for every user in the place of the model's own draft head and may be stored in any quantized form that Glyd reads a model in (rows of the embedding that it holds otherwise than the model are read from its own files, and the start says how many; beside a Llama, Mistral, Qwen2 or Qwen3 model without experts none is loaded yet, and the start says so); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
-  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
+  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, and says how sure it is
+  of each guess. A step runs the surest of them over all its users, as many as pay by the times of the steps. Beside it each request's own prompt and reply are
+  looked up as below, and of the two guesses the one worth more tokens rides. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
   part from the one with no guesses where two tokens are nearly as likely, and `--exact-replies`, which leaves the head out, holds the words. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;

@@ -416,7 +416,7 @@ pub fn run_watched(
     };
     let docs = corpus(&dir, &cfg, own, synthetic, ctx)?;
     // (one sequence a document, prompt passes only; no graph, for the choices are read back after each layer)
-    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device: devices.first().copied().unwrap_or(0), layout: at.layout };
+    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, part: 0, graph: false, device: devices.first().copied().unwrap_or(0), layout: at.layout };
     let mut e = match at.places {
         None => crate::dynamic::split::open(&dir, &o, cuts, devices)?,
         Some(places) => {
@@ -433,7 +433,7 @@ pub fn run_watched(
             }
             let offload = crate::offload::Offload { mode: crate::offload::Mode::Copy, ..crate::offload::Offload::default() };
             let caching = crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 };
-            let l = OneGpuLoad { o, level, draft: None, head: None, experts: Some(Kept::Cache(caching)), saved: None };
+            let l = OneGpuLoad { o, level, draft: None, head: None, experts: Some(Kept::Cache(caching)), saved: None, embed: false };
             crate::dynamic::split::Run::One((one.load)(&dir, &cfg, &l)?)
         }
     };

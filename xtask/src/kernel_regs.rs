@@ -9,7 +9,7 @@
 //! The bounds are read in KERNELS_DIR's .cu files and the files they include ("..."): kernels/fold.cu's include of the GPU library's
 //! gpu/glyd_gpu_kernels.h puts the library's own kernels in the module, by their C++ names (_ZN4glib3kvc12write_kernelE...: write_kernel).
 //!
-//! This is scripts/check_kernel_regs.py in Rust (the script through v0.35.1): the same reading, the same lines and exit code.
+//! This is scripts/check_kernel_regs.py in Rust (the script through v0.35.1): the same reading, the same lines and exit code. Since then it reads the names of a macro's kernels where the whole name is the macro's argument (`made`).
 
 use crate::{fail, py, usage, Res};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +122,61 @@ fn bounded(src: &str) -> BTreeSet<String> {
     out
 }
 
+/// The arguments of a list that begins right behind its `(`, cut at its own commas; None where it is not closed.
+fn arguments(s: &str) -> Option<Vec<&str>> {
+    let (mut depth, mut from, mut out) = (0usize, 0, Vec::new());
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => {
+                out.push(s[from..i].trim());
+                return Some(out);
+            }
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[from..i].trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The kernels of the macros that take a kernel's whole name as an argument, with launch bounds beside it: `#define MACRO(NAME, ..) .. __global__ void BOUND NAME(..`, then `MACRO(name, ..)` at the start of a line. Each by
+/// its own name: `bounded` has the parameter's of these, which is no kernel's.
+fn made(src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut macros: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut lines = src.lines();
+    while let Some(line) = lines.next() {
+        let Some(def) = line.trim_start().strip_prefix("#define ").map(str::trim_start) else {
+            let t = line.trim_start();
+            let w = ident(t);
+            if let Some(&at) = macros.get(&t[..w]) {
+                let name = t[w..].strip_prefix('(').and_then(arguments).and_then(|a| a.get(at).copied());
+                out.extend(name.filter(|n| !n.is_empty() && ident(n) == n.len()).map(str::to_string));
+            }
+            continue;
+        };
+        let mut body = def.to_string();
+        while body.ends_with('\\') {
+            body.pop();
+            body.push('\n');
+            body += lines.next().unwrap_or("");
+        }
+        let w = ident(def);
+        // (a macro defined again, or for another architecture, is what it was defined as last)
+        macros.remove(&def[..w]);
+        let Some(params) = body[w..].strip_prefix('(').and_then(arguments) else { continue };
+        let whole = bounded(&body);
+        if let Some(at) = params.iter().position(|p| whole.contains(*p)) {
+            macros.insert(&def[..w], at);
+        }
+    }
+    out
+}
+
 /// A kernel's name as its source writes it: a C++ kernel's last name (_ZN4glib3kvc12write_kernelENS0_11WriteParamsE: write_kernel), an extern "C" one's own.
 fn plain(k: &str) -> &str {
     if !k.starts_with("_Z") {
@@ -168,8 +223,9 @@ fn registers(text: &str) -> BTreeMap<String, u64> {
 
 fn check(ptxas: &str, src: &str) -> (String, bool) {
     let regs = registers(ptxas);
-    let bounded = bounded(src);
-    let bad: Vec<(&String, &u64)> = regs.iter().filter(|(k, n)| **n > 64 && !bounded.iter().any(|b| plain(k).starts_with(b.as_str()))).collect();
+    let (bounded, made) = (bounded(src), made(src));
+    let named = |k: &str| made.contains(k) || bounded.iter().any(|b| k.starts_with(b.as_str()));
+    let bad: Vec<(&String, &u64)> = regs.iter().filter(|(k, n)| **n > 64 && !named(plain(k))).collect();
     let mut out = String::new();
     for (k, n) in &bad {
         out += &format!("{k}: {n} registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)\n");
@@ -205,6 +261,20 @@ mod tests {
                    __global__ void __launch_bounds__(((1))) c_k(\n__global__ void d_k(\n#define K(N) __global__ void __launch_bounds__(128) e_##N(\n\
                    __launch_bounds__((Tma12<NT, 2>::THREADS)) f_kernel##x\n__global__ void __launch_bounds__(64)g_k(";
         assert_eq!(bounded(src).into_iter().collect::<Vec<_>>(), ["a_kernel", "b_k", "e_", "f_kernel"]);
+    }
+
+    /// A macro whose argument is a kernel's whole name: every use of it is a kernel with the macro's bound, by its own name alone, and one whose kernels have none, or whose argument is something else, names nothing.
+    #[test]
+    fn a_macros_kernels_are_read_by_the_names_it_is_given() {
+        let src = "#define PICKS(NT, NAME) \\\n    extern \"C\" __global__ void __launch_bounds__(128) NAME(const int* a, \\\n        int b) { \\\n        body<NT>(a, b); \\\n    }\n\
+                   PICKS(2, picks)\n  PICKS((1, 2), picks_8)  // its kernel of one tile\n#undef PICKS\n\
+                   #define FREE(NAME) extern \"C\" __global__ void NAME(int b) {}\nFREE(free_one)\n\
+                   #define TILE(NAME, N) __global__ void __launch_bounds__(N, 1) tile##NAME(int b) {}\nTILE(4, 128)\n";
+        assert_eq!(made(src).into_iter().collect::<Vec<_>>(), ["picks", "picks_8"]);
+        let ptxas = |k: &str| format!("info    : Compiling entry function '{k}' for 'sm_89'\ninfo    : Used 90 registers, used 0 barriers\n");
+        for (k, fine) in [("picks", true), ("picks_8", true), ("tile4", true), ("picks_9", false), ("free_one", false), ("NT", false)] {
+            assert_eq!(check(&ptxas(k), src).1, fine, "{k}");
+        }
     }
 
     /// tests/kernels: a small folder of kernels (bounds with parentheses, a macro's, a C++ namespace's, includes in a cycle and one not there, a hidden

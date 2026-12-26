@@ -6,7 +6,8 @@
 // project), which is adapted from LightSeek TokenSpeed (its pull request 1399; MIT License, Copyright (c) 2026 LightSeek Foundation). Changed here: written in CUDA C++, eight channels a thread, over
 // groups of a multiple of 8 channels, the rows of the engine's slots side by side. The pairs' scores are those of `_dflash2_score_edges_kernel` of the same file. Changed here: only the
 // scores after the token really chosen are formed, a row after another, in the launch that chooses, where vLLM scores every pair of candidates and then walks them with a
-// kernel of its own; and the product of the row's state and the token before it is kept in fp32, where vLLM rounds it to bf16.
+// kernel of its own; and the product of the row's state and the token before it is kept in fp32, where vLLM rounds it to bf16. Without the rows' states the scores are a DSpark model's
+// Markov head's, as vLLM's `_sample_markov_chain` (vllm/v1/worker/gpu/spec_decode/dspark/speculator.py, the same license and copyright) makes them for the largest logits of a row.
 
 #define BD_TOP 64  // the most candidates a row (kern::TOPK, which `topk64_f32` gives)
 
@@ -39,20 +40,24 @@ extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const b
 
 // The tokens of a block's `rows` rows, one after another: row j's candidates are the first `top` of its `cs` in cand and val [rows, cs] (tokens below `vocab` and their logits, the largest
 // first), and its token the first of the largest val + sum over r of h[j][r] before[p][r] after[c][r], p the token chosen for the row before (`last` for the first; one past the vocabulary takes the
-// last row). h [rows, rank] bf16; before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given. One block of `rank` threads rounded up to
-// a multiple of 32 (at most 1,024).
+// last row). h [rows, rank] bf16, or 0: no factor of the score (a DSpark drafter's Markov head); before, after [vocab, rank] bf16. out [rows] the tokens; scores [rows, top] fp32 where given; sums [rows] fp64 where given: the sum of exp(score - the largest) over a row's candidates. Where the
+// reply draws (`ask`, with a number in `points` for row j: guesses.cu), row j's token is drawn among its candidates by their scores instead, and sums[j] is 1 over its share of what it was drawn from; which goes to lists[list + j] of the ask's `list`, where it has one.
+// One block of `rank` threads rounded up to a multiple of 32 (at most 1,024), `top` of them at least.
 extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, const float* val, int cs, const bf16* h, const bf16* before, const bf16* after, int vocab, int rank, int top, int last,
-                                                            int rows, int* out, float* scores) {
+                                                            int rows, int* out, float* scores, double* sums, const GuessAsk* ask, const unsigned long long* points,
+                                                            GuessList* lists) {
+    __shared__ unsigned long long w[GUESS_TOP];
     __shared__ float part[32 * BD_TOP];  // each warp's part of each candidate's sum
-    __shared__ float z[BD_TOP];
-    __shared__ int chosen;
+    __shared__ float z[BD_TOP], sorted[GUESS_TOP];
+    __shared__ int ids[GUESS_TOP];
+    __shared__ int chosen, kept;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
     if (top > BD_TOP) return;
     int prev = last;
     for (int j = 0; j < rows; j++) {
         const int* c = cand + (size_t)j * cs;
         const size_t p = (size_t)min(max(prev, 0), vocab - 1) * rank;
-        const float m = r < rank ? b2f(h[(size_t)j * rank + r]) * b2f(before[p + r]) : 0.f;
+        const float m = r < rank ? (h ? b2f(h[(size_t)j * rank + r]) : 1.f) * b2f(before[p + r]) : 0.f;
         float e[BD_TOP];
         for (int k = 0; k < top; k++) e[k] = r < rank ? m * b2f(after[(size_t)c[k] * rank + r]) : 0.f;
         for (int k = 0; k < top; k++) {
@@ -67,12 +72,42 @@ extern "C" __global__ void __launch_bounds__(1024) bd_pairs(const int* cand, con
             if (scores) scores[(size_t)j * top + r] = z[r];
         }
         __syncthreads();
-        if (r == 0) {
+        if (ask && ask->temp > 0.f && j < ask->n) {
+            if (r < top) {
+                // (in the draw's order: the larger score first, the smaller token of equal ones)
+                const unsigned mine = f32_key(__float_as_uint(z[r]));
+                int k = 0;
+                for (int m = 0; m < top; m++) {
+                    const unsigned its = f32_key(__float_as_uint(z[m]));
+                    k += its > mine || (its == mine && c[m] < c[r]);
+                }
+                sorted[k] = z[r];
+                ids[k] = c[r];
+            }
+            __syncthreads();
+            unsigned long long sum;
+            const int at = guess_place(sorted, top, *ask, points[ask->at + j], w, sum, kept);
+            if (r == 0) {
+                chosen = ids[at];
+                out[j] = chosen;
+                if (sums) sums[j] = w[at] ? (double)sum / (double)w[at] : 1.0;
+            }
+            if (lists && ask->list >= 0) {
+                __syncthreads();
+                keep_list(lists + ask->list + j, ids, w, kept, sum, ids[at]);
+            }
+        } else if (r == 0) {
             int best = 0;
             for (int k = 1; k < top; k++)
                 if (z[k] > z[best]) best = k;
             chosen = c[best];
             out[j] = chosen;
+            if (lists && ask && ask->list >= 0) lists[ask->list + j].n = 0;
+            if (sums) {
+                double all = 0.0;
+                for (int k = 0; k < top; k++) all += (double)expf(z[k] - z[best]);
+                sums[j] = all;
+            }
         }
         __syncthreads();
         prev = chosen;

@@ -327,6 +327,87 @@ fn the_notes_of_the_states_take_what_everything_else_leaves() {
     assert!(seen.iter().all(|&n| n > 0) && planted > 0 && headed > 0, "{seen:?}, {planted} planted, {headed} with the head");
 }
 
+/// The token embedding of a model whose description reads it on the host is on the GPU where the plan leaves room for it, after everything else has its own (`sizing::with_embedding`). Over GPUs from
+/// one that just holds the model to one with room to spare, for a context that was asked and one that was not, guessed ahead and not: it is there exactly where what is left holds its lossless
+/// bytes, and the plan is then the plan without it in every other word: no user, token of context, note, place of a guess or byte of the reserve is given up for it. Not beside experts in the
+/// computer's memory, nor over several GPUs.
+#[test]
+fn the_token_embedding_is_on_the_gpu_where_everything_else_leaves_room() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, layout) = (mc(&config), crate::weights::Layout::Int4);
+    let name = "Qwen/Qwen4-35B-A3B";
+    let (mut there, mut not) = (0, 0);
+    for (ctx, more) in [(Some(2048usize), "--no-draft"), (Some(2048), ""), (Some(12_288), ""), (None, "--no-draft"), (None, "")] {
+        let asked = ctx.map(|c| c.to_string());
+        let words: Vec<&str> =
+            ["serve", name, "--users", "16", more].into_iter().filter(|w| !w.is_empty()).chain(asked.iter().flat_map(|c| ["--context", c.as_str()])).collect();
+        let a = args(&words);
+        let lv = sizing::level_of(&a, name, "Qwen4-35B-A3B", layout, &c, None, None, ctx).unwrap_or_else(|r| panic!("{}", r.what));
+        let e = lv.embed.expect("an embedding read on the host, which its loader can hold on the GPU");
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let bf16 = 2 * d.shapes[&d.embed].iter().product::<usize>() as u64;
+        // (lossless whatever the level: about two thirds of its bf16, not the level's quarter)
+        assert!(e.stored == bf16 && lv.tables > e.stored && (0.65..0.76).contains(&(e.held as f64 / bf16 as f64)), "{e:?} of {bf16}");
+        let low = &lv.layers.as_ref().expect("its layers").low;
+        let rings = lv.head.as_ref().map_or(Vec::new(), |h| h.as_ref().expect("its head").rings.clone());
+        let plan = |free: u64| {
+            let p = sizing::lossy_plan_of(&a, "Qwen4-35B-A3B", layout, &c, free, "g", Some(0), &[], ctx, &lv).ok().filter(|p| p.experts.is_none())?;
+            Some(sizing::with_notes(&a, p, low, &rings).with_tables(lv.tables))
+        };
+        let least = (60..800u64).map(|x| x << 26).find(|&free| plan(free).is_some()).expect("a GPU that holds the model");
+        for free in (0..=160u64).map(|x| least + (x << 25)).chain([80 << 30, 400 << 30]) {
+            let p = plan(free).expect("a larger GPU holds it too");
+            let w = sizing::with_embedding(p.clone(), lv.embed);
+            let said = format!("{words:?} on {free} bytes: {}", w.text());
+            assert_eq!(w.embed > 0, p.gpu_total() + e.held <= free, "{said}");
+            assert_eq!(w.text().contains("its token embedding ("), w.embed > 0, "{said}");
+            assert_eq!(w.json("m").contains(&format!("\"embedding_on_gpu_bytes\":{}", e.held)), w.embed > 0, "{said}");
+            if w.embed == 0 {
+                assert_eq!(w, p, "{said}");
+                not += 1;
+                continue;
+            }
+            assert!(w.embed == e.held && w.weights_on_gpu() == p.weights_on_gpu() + e.held && w.gpu_total() <= free, "{said}");
+            assert_eq!(LoadPlan { weights: p.weights, tables: p.tables, embed: 0, ..w.clone() }, p, "{said}");
+            assert_eq!(p.tables - w.tables, e.stored, "{said}");
+            there += 1;
+        }
+        // (the card it fits by a few MB and the one it just does not, found to a MB: on both the same users, context and all the rest as without it)
+        let fits = |free: u64| sizing::with_embedding(plan(free).expect("a larger GPU holds it too"), lv.embed).embed > 0;
+        let (mut no, mut yes) = (least, 400 << 30);
+        assert!(!fits(no) && fits(yes), "{words:?}");
+        while yes - no > 1 << 20 {
+            let mid = no + (yes - no) / 2;
+            *(if fits(mid) { &mut yes } else { &mut no }) = mid;
+        }
+        for (free, has) in [(yes, true), (no, false)] {
+            let p = plan(free).unwrap();
+            let w = sizing::with_embedding(p.clone(), lv.embed);
+            let left = free as i64 - (p.gpu_total() + e.held) as i64;
+            assert!((w.embed > 0) == has && (left >= 0) == has && left.abs() < 4 << 20, "{words:?}: {left} bytes left of {free}: {}", w.text());
+            assert_eq!((w.users, w.context, w.kv, w.notes, w.guesses, w.level), (p.users, p.context, p.kv, p.notes, p.guesses, p.level), "{}", w.text());
+            assert!(ctx.is_none_or(|c| w.context == c) && w.users == 16, "{}", w.text());
+        }
+        // (nor is it moved twice, or without its bytes among the tables' of the host)
+        let w = sizing::with_embedding(plan(400 << 30).unwrap(), lv.embed);
+        assert_eq!(sizing::with_embedding(LoadPlan { tables: e.stored - 1, ..w.clone() }, lv.embed).tables, e.stored - 1);
+    }
+    assert!(there > 100 && not > 100, "{there} with it on the GPU, {not} without");
+    // (the whole way, of a machine: on a GPU with room, and not where the experts are in the computer's memory)
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4-embed", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let fit = |level: &str, machine: &str| {
+        let words = ["fit".to_string(), format!("{}:{level}", dir.display()), "--machine".into(), machine.into(), "--context".into(), "8192".into()];
+        fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{level} on {machine}: {}", r.what))
+    };
+    let f = fit("wren", "h100");
+    assert!(f.json["embedding_on_gpu_bytes"].as_u64().is_some_and(|b| b > 500 << 20) && f.text.contains("its token embedding ("), "{}", f.text);
+    let f = fit("kestrel", "rtx4080s");
+    assert!(!f.json["experts"].is_null() && f.json["embedding_on_gpu_bytes"].is_null(), "{}", f.text);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 /// Where a plan counts no notes (`sizing::with_notes`): `run`, one user without guesses, two models on one GPU, and a model none of whose states a step moves; and the whole way, of a machine, `serve`
 /// at the context the graph of many short conversations has. With guesses, which ride in the steps beside held rows alone, for one user too, and with the rows of up to seven guesses.
 #[test]

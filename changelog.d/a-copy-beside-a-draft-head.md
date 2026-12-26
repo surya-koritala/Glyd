@@ -1,0 +1,1 @@
+- A server that guesses ahead with a draft head looks the next tokens up in the request's own conversation as well, and runs whichever guess is worth more: a reply that writes parts of its prompt out again (a file with a change in it) is guessed up to seven tokens at a time.

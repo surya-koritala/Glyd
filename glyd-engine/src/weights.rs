@@ -106,6 +106,11 @@ impl Config {
         self.layers as u64 * self.layer_matrix_bytes() + 2 * self.vocab as u64 * self.hidden as u64 * if self.tie { 1 } else { 2 }
     }
 
+    /// What one layer's feed-forward takes in bf16: its gate, up and down.
+    pub fn mlp_bytes(&self) -> u64 {
+        2 * 3 * self.inter as u64 * self.hidden as u64
+    }
+
     /// What one layer's matrices take in bf16: its attention's q, k, v and o and its MLP's gate, up and down.
     pub fn layer_matrix_bytes(&self) -> u64 {
         let (h, d, i, kv) = (self.hidden as u64, self.head_dim as u64, self.inter as u64, self.kv_heads as u64);

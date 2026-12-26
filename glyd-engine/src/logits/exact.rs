@@ -19,10 +19,11 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
     let num = |name: &str, default: usize| -> Result<usize> { a.num(name, default) };
     let made = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: num("ctx", 4096)?, chunk: num("chunk", 512)?, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: num("ctx", 4096)?, chunk: num("chunk", 512)?, part: 0, graph: true, device: 0, layout };
             load_dyn(case, Path::new(dir), &o, level)
         }
-        None => random_dyn_with(case, level, tag, &DynOpts { ctx: num("ctx", 1024)?, chunk: num("chunk", 64)?, graph: true, device: 0, layout }).map(|x| x.0),
+        None => random_dyn_with(case, level, tag, &DynOpts { ctx: num("ctx", 1024)?, chunk: num("chunk", 64)?, part: 0, graph: true, device: 0, layout })
+            .map(|x| x.0),
     };
     let refused = |why: &str| -> Result<Option<Dyn>> {
         if a.has("refuse") && why.contains("--exact-replies") {

@@ -134,6 +134,21 @@ pub(crate) fn generation(code: i64) -> i64 {
     code % 1000
 }
 
+/// Whether a GPU of this code and so many processors is a whole Hopper GPU: an H100 PCIe, the one of them that was measured, has 114, and a slice of a GPU has fewer.
+pub(crate) fn whole_hopper(code: i64, sms: i64) -> bool {
+    generation(code) == HOPPER && sms >= 114
+}
+
+/// Whether a GPU of this code and so many processors is a large GeForce card of the Ada generation: from an RTX 4080 SUPER's 80, the one that was measured, on.
+pub(crate) fn large_geforce_ada(code: i64, sms: i64) -> bool {
+    code == GEFORCE + ADA && sms >= 80
+}
+
+/// Whether the current context's GPU is one that `class` says yes to, by its code and its processors.
+pub(crate) fn here_is(class: impl Fn(i64, i64) -> bool) -> bool {
+    this_gpu().and_then(|code| Ok(class(code, sm_count()?))).unwrap_or(false)
+}
+
 /// The current context's GPU, and the compute capability whose kernels and launches it takes: its own on NVIDIA's, on AMD's the generation they are built like
 /// (`vendor::Side::like`; HIP's own numbers, 9.x to 12.x, are other NVIDIA GPUs'). Every choice in this file reads the GPU's number here alone.
 fn current_cc() -> Result<(i32, (i32, i32))> {
@@ -794,6 +809,11 @@ fn step_launches(u: Unpacker, k: i64, m: i64, small: bool) -> Option<(i64, StepK
     Some((one, step_plan(u, k, one)?))
 }
 
+/// `step_launches`, by the kernel for `like` tokens where that is more than there are: a row's bits are then the same at every number of tokens up to `like` (the blocks' shares are a matter of the kernel and the matrix alone).
+fn step_launches_like(u: Unpacker, k: i64, m: i64, like: i64, small: bool) -> Option<(i64, StepK)> {
+    Some((step_launches(u, k, m, small)?.0, step_launches(u, k, m.max(like), small)?.1))
+}
+
 /// The workspace the step product takes for `m` tokens (`step_grid`'s bytes for its first launch, which has the most tokens); None: no kernel of the layout here.
 fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<usize>> {
     let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(None) };
@@ -880,7 +900,7 @@ pub fn linear_workspace(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<u
 /// As `GpuOps::linear`; a context with the engine's module is current.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
-    linear_to(w, x, m, y, false, (ws, ws_bytes, done), cs)
+    linear_to(w, x, m, (y, false, 0), (ws, ws_bytes, done), cs)
 }
 
 /// The rows a launch of `linear_wide` takes at most: the step products', whose kernels alone write their sums as they are.
@@ -895,10 +915,23 @@ pub unsafe fn linear_wide(w: &Pack, x: u64, m: i64, y: u64, ws: (u64, usize, u64
     if !on() || m > WIDE_ROWS {
         return Ok(false);
     }
-    linear_to(w, x, m, y, true, ws, cs)
+    linear_to(w, x, m, (y, true, 0), ws, cs)
 }
 
-unsafe fn linear_to(w: &Pack, x: u64, m: i64, y: u64, wide: bool, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+/// `linear_wide` by the step kernel for `WIDE_ROWS` rows, however few there are, so that a row's bits are the same at every number of them. Its blocks are no more than those of the kernel for so few, so that a
+/// workspace `linear_workspace` asked for them holds its sums. False too where so many rows are not the step product's (the 12-bit layout's own route, whose tile is a matter of their number).
+///
+/// # Safety
+/// As `linear`.
+pub unsafe fn linear_wide_alike(w: &Pack, x: u64, m: i64, y: u64, ws: (u64, usize, u64), cs: Stream) -> Result<bool> {
+    if !on() || m > WIDE_ROWS {
+        return Ok(false);
+    }
+    linear_to(w, x, m, (y, true, WIDE_ROWS), ws, cs)
+}
+
+/// `linear`, Y of floats where `wide`, the step product by the kernel for `like` rows at least.
+unsafe fn linear_to(w: &Pack, x: u64, m: i64, (y, wide, like): (u64, bool, i64), (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
     let (o, k) = (w.rows, w.cols);
     let u = match unpacker(w) {
         Ok(Unpacker::V1) | Err(_) => return Ok(false),
@@ -907,10 +940,11 @@ unsafe fn linear_to(w: &Pack, x: u64, m: i64, y: u64, wide: bool, (ws, ws_bytes,
     let twelve = w.is_twelve();
     let Some(r) = this_route(twelve, o, k, m)? else { return Ok(false) };
     match way(u, r, o, k, m) {
-        Some(Way::Step) => step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Step) => step_linear(u, w, x, (m, like), (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Mid | Way::Wg) if like > 0 => Ok(false),
         Some(Way::Mid) => mid12_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), cs),
         Some(Way::Wg) => wg_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), cs),
-        Some(Way::Prompt) if wide => step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Prompt) if wide => step_linear(u, w, x, (m, like), (y, wide), (ws, ws_bytes, done), None, cs),
         Some(Way::Prompt) => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         // (what the library refuses: its own error)
         None => Ok(false),
@@ -927,7 +961,7 @@ fn out_bytes(wide: bool) -> i64 {
 }
 
 /// The step product (mma_gemm_run, the route GEMM: 1 to 64 tokens) by the engine's kernels at the library's default plan, or with K cut alike in every row
-/// block of the whole matrix (`even`: its rows; `step_grid`). `wide`: Y of floats, the sums as they are.
+/// block of the whole matrix (`even`: its rows; `step_grid`). `wide`: Y of floats, the sums as they are. `like`: the kernel for so many tokens at least (`step_launches_like`).
 ///
 /// # Safety
 /// As `linear`.
@@ -936,7 +970,7 @@ unsafe fn step_linear(
     u: Unpacker,
     w: &Pack,
     x: u64,
-    m: i64,
+    (m, like): (i64, i64),
     (y, wide): (u64, bool),
     (ws, ws_bytes, done): (u64, usize, u64),
     even: Option<i64>,
@@ -946,11 +980,30 @@ unsafe fn step_linear(
     if !step_ok(o, k, m) {
         return Ok(false);
     }
-    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some((one, p)) = step_launches_like(u, k, m, like, crate::dev::smem64()) else { return Ok(false) };
     let Some(first) = step_grid(u, p, o, k, one, even)? else { return Ok(false) };
     if done == 0 || (first.4 > 0 && (ws == 0 || ws_bytes < first.4)) {
         return Ok(false);
     }
+    step_runs(u, w, x, m, (y, wide), (ws, done), (one, p, first), cs)
+}
+
+/// `step_linear`'s launches, `one` token count a launch by kernel `p` on the blocks and workspace of `first`.
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_runs(
+    u: Unpacker,
+    w: &Pack,
+    x: u64,
+    m: i64,
+    (y, wide): (u64, bool),
+    (ws, done): (u64, u64),
+    (one, p, first): (i64, StepK, StepGrid),
+    cs: Stream,
+) -> Result<bool> {
+    let (o, k) = (w.rows, w.cols);
     // (more than one run in the stream's order, one after the other in the same workspace; their blocks are the first's: of the kernel and W's shape)
     let mut at = 0;
     loop {
@@ -964,6 +1017,27 @@ unsafe fn step_linear(
             return Ok(true);
         }
     }
+}
+
+/// (a development build's) `linear`'s step product of up to 64 tokens in three quarters of its blocks: the same kernel and as exact, but a row's sum is cut in other parts, so that its last bits are others. Not a candidate
+/// for anything: it is the control of a reading of replies, which must not tell this product from the other. False where `linear` is not the step product.
+///
+/// # Safety
+/// As `linear`.
+#[cfg(feature = "dev")]
+pub unsafe fn linear_in_fewer_blocks(w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+    let (o, k) = (w.rows, w.cols);
+    let Some(u) = unpacker(w).ok().filter(|u| *u != Unpacker::V1) else { return Ok(false) };
+    let Some(r) = this_route(w.is_twelve(), o, k, m)? else { return Ok(false) };
+    if !on() || way(u, r, o, k, m) != Some(Way::Step) {
+        return Ok(false);
+    }
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some((name, threads, smem, blocks, bytes)) = step_grid(u, p, o, k, one, None)? else { return Ok(false) };
+    if done == 0 || ws == 0 || ws_bytes < bytes {
+        return Ok(false);
+    }
+    step_runs(u, w, x, m, (y, false), (ws, done), (one, p, (name, threads, smem, (blocks * 3 / 4).max(1), bytes)), cs)
 }
 
 /// One launch of `step_linear` for `m` tokens: the kernel and its blocks (`step_grid`'s, whose workspace the caller has seen to).
@@ -1362,7 +1436,7 @@ pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, (y, wide): (u64
         return Ok(false);
     }
     let Ok(u) = unpacker(w) else { return Ok(false) };
-    step_linear(u, w, x, m, (y, wide), ws, Some(whole as i64), cs)
+    step_linear(u, w, x, (m, 0), (y, wide), ws, Some(whole as i64), cs)
 }
 
 /// Y [m, rows] = X [m, cols] W^T with every sum cut as the whole matrix's (`whole` rows) is on this GPU (`even_parts`): the first `dec` rows, and all of them where W has no prompt
@@ -1491,7 +1565,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, b
 }
 
 /// Whether this GPU takes Hopper's kernels (compute capability 9.0: the fatbin's sm_90a code; wg_device).
-fn hopper_gpu() -> Result<bool> {
+pub(crate) fn hopper_gpu() -> Result<bool> {
     Ok(current_cc()?.1 == (9, 0))
 }
 
@@ -1680,7 +1754,7 @@ unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, bool
                 return Ok(false);
             }
             if x % 16 != 0 {
-                return step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs);
+                return step_linear(u, w, x, (m, 0), (y, wide), (ws, ws_bytes, done), None, cs);
             }
             let Some(r) = r else { return Ok(true) };
             let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
@@ -1803,7 +1877,7 @@ pub(crate) fn decode_floor(b: usize, h: usize) -> Result<i64> {
 }
 
 /// The GPU's SMs (the library's sm_count).
-fn sm_count() -> Result<i64> {
+pub(crate) fn sm_count() -> Result<i64> {
     Ok((D::attribute(D::current_device()?, Attr::Sms)? as i64).max(1))
 }
 
@@ -2803,11 +2877,17 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
     MOE_PROMPT_FORCE.store(prompt.map_or(0, |p| 1 + p as i32), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a GPU of this code (`gpu_code`) and so many processors takes the experts' prompt kernel by itself: every Ada one, and a whole Hopper GPU.
+pub(crate) fn prompt_kernel_on(code: i64, sms: i64) -> bool {
+    generation(code) == ADA || whole_hopper(code, sms)
+}
+
 /// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
 /// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
 /// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
-/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build,
-/// the 64 KiB mode and an expert cache's places (the caller's).
+/// the GPUs where it was measured (`prompt_kernel_on`): Ada's, and whole Hopper ones by an H100 PCIe (the first product of 128 experts of 1856 by 2688: the step products at 48 pairs
+/// an expert, this one at 96). A layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build, the 64 KiB mode and
+/// an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
     if crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
         return Ok(None);
@@ -2819,7 +2899,7 @@ fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bo
     if force == 1 || (force == 0 && (from < 0 || p < from * experts)) {
         return Ok(None);
     }
-    if force == 0 && current_cc()?.1 != (8, 9) {
+    if force == 0 && !here_is(prompt_kernel_on) {
         return Ok(None);
     }
     // (a tile a block along x, and every tiles-th on by the same block while the expert has pairs: twice the average expert's tiles, so that few blocks find
@@ -3945,6 +4025,8 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
     };
     let ms = [1usize, 2, 7, 8, 9, 15, 16, 17, 24, 32, 33, 48, 64];
     let mut without = Vec::new();
+    // (a head's rows by one kernel: the comparisons, and those that differ)
+    let (mut by_one, mut apart) = (0, Vec::new());
     for (rows, cols) in [(256usize, 1024usize), (128, 4096)] {
         let x: Vec<u16> = (0..64 * cols).map(|_| (((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).to_bits() >> 16) as u16).collect();
         let xb = Buf::new(x.len() * 2)?;
@@ -3956,6 +4038,7 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
             let room = ms.iter().map(|&m| lib.linear_workspace(w.is_twelve(), w.rows, w.cols, m as i64)).collect::<Result<Vec<_>>>()?;
             let ws = Buf::new(room.into_iter().max().unwrap_or(0).max(even_room(rows, cols)).max(16))?;
             let at = (ws.ptr, ws.bytes, done.ptr);
+            let (one, mut alike) = (Buf::new(64 * rows * 4)?, Vec::new());
             for &m in &ms {
                 let what = |by: &str| format!("{by}, {name} {rows} x {cols}, {m} rows");
                 // SAFETY: the pack, X [64, cols], Y [m, rows] of 16 bits and of 32, the workspace the products ask and zeroed counters; one stream.
@@ -3964,6 +4047,14 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
                 })?;
                 if !took && !without.contains(&name) {
                     without.push(name);
+                }
+                if m > ROW_MOST as usize {
+                    // SAFETY: as above.
+                    let took = unsafe { linear_wide_alike(w, xb.ptr, m as i64, one.ptr, at, dev.stream)? };
+                    let mut got = vec![0f32; m * rows];
+                    dev.sync()?;
+                    one.read(0, &mut got)?;
+                    alike.push((m, if took { got } else { Vec::new() }));
                 }
                 if m <= ROW_MOST as usize {
                     // SAFETY: as above.
@@ -3983,6 +4074,20 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
                     })?;
                 }
             }
+            // (a head's 17 to 64 rows by one kernel: each row's floats are those it has among 64)
+            match alike.pop() {
+                Some((_, all)) if !all.is_empty() => {
+                    for (m, got) in &alike {
+                        by_one += 1;
+                        let differ = got.iter().zip(&all).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                        if got.len() != m * rows || differ > 0 {
+                            apart.push(format!("the step product by one kernel, {name} {rows} x {cols}: {differ} floats of {m} rows are not those among 64"));
+                        }
+                    }
+                }
+                _ if !w.is_twelve() && !without.contains(&name) => apart.push(format!("the step product by one kernel, {name} {rows} x {cols}: not taken")),
+                _ => {}
+            }
         }
         // (FP8 as released: any byte but the two that are not numbers, fp32 scales of 128 x 128 blocks)
         let q: Vec<u8> = (0..rows * cols).map(|_| next() as u8).map(|b| if b & 0x7f == 0x7f { b ^ 1 } else { b }).collect();
@@ -4000,7 +4105,8 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
     if !without.is_empty() {
         println!("  (the engine's kernels do not take these layouts on this GPU: {})", without.join(", "));
     }
-    Ok((n, bad))
+    bad.extend(apart);
+    Ok((n + by_one, bad))
 }
 
 /// `foldcheck`'s 12-bit route MID given (the library's product takes a route; the engine's is `mid12_linear`), 1 to 200 tokens: every tile of the route on
@@ -5318,6 +5424,12 @@ mod tests {
             }
             for m in 0..=32 {
                 assert_eq!(step_launches(u, 4096, m, true), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
+            }
+            // (a head's rows by one kernel at every number of them, and never by one for fewer than there are)
+            for m in 1..=64 {
+                assert_eq!(step_launches_like(u, 4096, m, 64, false), Some((m, StepK::Mt(4))), "{u:?}, {m} tokens");
+                assert_eq!(step_launches_like(u, 4096, m, 64, true), Some((m.min(32), StepK::Mt(2))), "{u:?}, {m} tokens");
+                assert_eq!(step_launches_like(u, 4096, m, 0, false), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
             }
         }
     }

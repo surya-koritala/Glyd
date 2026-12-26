@@ -509,7 +509,7 @@ pub fn pass_watched(
     }
     let docs = crate::hb_usage::corpus(&dir, &c, None, synthetic, ctx)?;
     // (one sequence a document, prompt passes only; no graph, for each product's sums are read back as it runs)
-    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device, layout: at.layout };
+    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, part: 0, graph: false, device, layout: at.layout };
     let caching = (at.dense > 0).then(|| crate::hbg_store::HbCaching { places: 0, ram: None, offload: Default::default(), dense: at.dense });
     let mut e = crate::dynamic::split::Run::One(crate::dynamic::dense::load_cached(&dir, &c, &o, caching.as_ref())?);
     watch(Pass::Loaded { secs: t0.elapsed().as_secs_f64() });

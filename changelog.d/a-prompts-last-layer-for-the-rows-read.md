@@ -1,0 +1,1 @@
+- A prompt's last layer runs for the rows whose scores are read alone, once every row has left its keys, values and recurrent state there; the others do no more work. The first token of a reply can differ from the one before in its last bits, as with any change of a pass's length; `--exact-replies` keeps every row to the end.
