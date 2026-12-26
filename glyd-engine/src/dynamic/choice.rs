@@ -185,7 +185,9 @@ mod tests {
                     // (`SkinnyKern::guesses_take`)
                     let guesses =
                         pass.drafts && matches!(steps, Steps::Library | Steps::Anew) && shaped && blocks && (EXACT_ROWS + 1..=skinny::TILE_ROWS).contains(&m);
-                    past && (known && few(1) || matches!(steps, Steps::Shared | Steps::Anew) && shaped && blocks) || guesses || pass.beside && step && shaped
+                    past && (known && few(1) || matches!(steps, Steps::Shared | Steps::Anew) && shaped && blocks)
+                        || guesses
+                        || pass.beside && step && shaped && m <= skinny::TILE_ROWS
                 }
                 Ask::Step => step,
                 Ask::Few => few(m),
@@ -298,26 +300,35 @@ mod tests {
         }
     }
 
-    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): up to 16 rows by the products of whole rows, more of a step by those of a step, a prompt's by its product
+    /// A shared expert's two matrices, which the engine asks for as it does for its own (src/dynamic/shared.rs): up to 16 rows by the products of whole rows, more of a step by those of a step up to 128, a prompt's by its product
     /// of many rows from the work that is worth a launch, and one too small for them by the library's as before.
     #[test]
     fn a_shared_experts_matrices_have_their_kernels_on_hopper() {
         use Way::*;
-        const M: [usize; 11] = [1, 16, 17, 64, 65, 180, 181, 859, 1024, 2048, 8192];
+        const M: [usize; 12] = [1, 16, 17, 64, 65, 128, 180, 181, 859, 1024, 2048, 8192];
         let row = |shape, pass| M.map(|m| of(H100, Some(INT6_TAG), shape, m, pass));
         let own = Pass { steps: Steps::Own, ..EXPERTS };
         for shape in [(3712, 2688), (2688, 3712)] {
-            assert_eq!(row(shape, own), [Whole, Whole, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
+            assert_eq!(row(shape, own), [Whole, Whole, Step, Step, Library, Library, Library, Many, Many, Many, Many, Many], "{shape:?}");
             for pass in [EXPERTS, PROMPT] {
-                assert_eq!(row(shape, pass), [Whole, Whole, Step, Step, Library, Library, Many, Many, Many, Many, Many], "{shape:?}, {pass:?}");
-                // (beside the other experts, on a second stream: a kernel whose blocks do not wait for one another)
+                assert_eq!(row(shape, pass), [Whole, Whole, Step, Step, Step, Step, Library, Many, Many, Many, Many, Many], "{shape:?}, {pass:?}");
+                // (beside the other experts, on a second stream: a kernel whose blocks do not wait for one another; of more rows than go there, the step's own again)
                 let beside = Pass { beside: true, ..pass };
-                assert_eq!(row(shape, beside), [Whole, Whole, Tile, Tile, Library, Library, Many, Many, Many, Many, Many], "{shape:?}, {pass:?}");
-                assert!((17..=64).all(|m| super::super::aside::stands_aside(of(H100, Some(INT6_TAG), shape, m, beside))), "{shape:?}, {pass:?}");
+                assert_eq!(row(shape, beside), [Whole, Whole, Tile, Tile, Step, Step, Library, Many, Many, Many, Many, Many], "{shape:?}, {pass:?}");
+                assert!(
+                    (17..=128).filter(|&m| super::super::aside::few_enough(m)).all(|m| super::super::aside::stands_aside(of(
+                        H100,
+                        Some(INT6_TAG),
+                        shape,
+                        m,
+                        beside
+                    ))),
+                    "{shape:?}, {pass:?}"
+                );
             }
         }
-        assert_eq!(row((2048, 512), own), [Whole, Whole, Step, Step, Library, Library, Library, Library, Library, Many, Many]);
-        assert_eq!(row((1024, 2048), own), [Whole, Whole, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+        assert_eq!(row((2048, 512), own), [Whole, Whole, Step, Step, Library, Library, Library, Library, Library, Library, Many, Many]);
+        assert_eq!(row((1024, 2048), own), [Whole, Whole, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
     }
 
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.

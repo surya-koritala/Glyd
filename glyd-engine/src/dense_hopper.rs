@@ -59,13 +59,11 @@ pub const FED_TILES: [usize; 2] = [96, 128];
 const FED_SHARED: [[u32; 2]; 4] = [[98_048, 101_632], [103_168, 105_728], [108_288, 109_824], [98_048, 101_632]];
 const FED_OUTPUTS: usize = 128;
 
-/// The matrices whose products are those tiles': of so many weights at least, and of at most so much work, in weights by a tile's rows. Of eight shapes of 16 to 266 million weights at 65, 80, 96, 97, 112 and 128 rows (H100 PCIe,
-/// 2026-12-26), every product of up to 25.5 thousand million of work was the faster one by these tiles than by the product of many rows or the library's, or as fast; the one above, 39,936 outputs of 6,656 inputs at 97 to 128
-/// rows, was as fast by either and keeps the product of many rows. Those were tiles that began their sums anew every 512 inputs; at 2,048 (`fed_run`) they have less to do, so that border is on the safe side. The lower border
-/// leaves the library's product to the matrices of a shared expert, of 10 million weights at most: they may be multiplied beside the other experts' on a second stream, where no kernel goes whose blocks wait for one another
-/// (`aside::stands_aside`).
-const FED_LEAST: usize = 11_000_000;
-const FED_MOST: usize = 26_000_000_000;
+/// The matrices whose products are those tiles': of so many weights at least and at most. Of 19 matrices of four families, 8 to 266 million weights, at 65, 80, 96, 97, 112 and 128 rows (H100 PCIe, 2026-12-26), all but one
+/// product were the faster ones by these tiles than by the product of many rows or the library's, and that one was as fast. The smallest and the largest of the 19 are the borders: nothing past them was timed, and no LM head
+/// is among them.
+const FED_LEAST: usize = 8_000_000;
+const FED_MOST: usize = 270_000_000;
 
 /// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few: `Tiles`, the faster ones for every shape timed (eight of 512 to 30,720 rows, four bits with
 /// exact scales and with bf16 ones, 17 to 64 rows; H100 PCIe, 2026-12-26). The others are a development build's, to read them. (A head's rows, and the products that only make guesses where the model's are the library's, have `Anew`'s
@@ -374,11 +372,10 @@ pub(crate) fn tiles_take(rows: usize, cols: usize, m: usize, most: usize) -> boo
     (17..=most).contains(&m) && rows >= OUTPUTS && cols >= 512 && 2 * rows.div_ceil(OUTPUTS) <= COUNTS
 }
 
-/// Whether the products of `m` rows by such a matrix are by the tiles of 65 rows and more (`FedTiles`): the ones they were the faster for, or `all`. By a tile's rows and not by `m`, so that a matrix has them up to the end of one.
+/// Whether the products of `m` rows by such a matrix are by the tiles of 65 rows and more (`FedTiles`): the ones they were the faster for, or `all`. Not by `m`, so that a row has the same bits beside any number of them.
 pub(crate) fn fed_take(rows: usize, cols: usize, m: usize, all: bool) -> bool {
-    let Some(tile) = FED_TILES.into_iter().find(|&t| m <= t) else { return false };
-    let measured = rows * cols >= FED_LEAST && rows * cols * tile <= FED_MOST;
-    m >= FROM && rows >= FED_OUTPUTS && cols >= 512 && rows.div_ceil(FED_OUTPUTS) <= COUNTS && (all || measured)
+    let measured = (FED_LEAST..=FED_MOST).contains(&(rows * cols));
+    (FROM..=FED_TILES[FED_TILES.len() - 1]).contains(&m) && rows >= FED_OUTPUTS && cols >= 512 && rows.div_ceil(FED_OUTPUTS) <= COUNTS && (all || measured)
 }
 
 /// Whether a step's rows are by those tiles on a GPU, where `steps` are to be so.
@@ -804,28 +801,47 @@ mod tests {
         }
     }
 
-    /// The matrices and rows of those tiles: none of 64 rows or of more than 128; a small matrix not at all, a large one up to the end of a tile or not at all either.
+    /// The matrices and rows of those tiles: 65 to 128 rows of every matrix between the borders, and none of a smaller one, a larger one or an LM head.
     #[test]
     fn the_fed_tiles_have_the_matrices_between_their_borders() {
         let rows_of =
             |rows, cols, all| (1..=300).filter(|&m| fed_take(rows, cols, m, all)).fold(None, |r: Option<(usize, usize)>, m| Some((r.map_or(m, |r| r.0), m)));
         for ((rows, cols), most) in [
             ((2048, 2048), None),
-            ((3712, 2688), None),
+            ((2048, 4096), Some(128)),
+            ((3712, 2688), Some(128)),
+            ((2688, 3712), Some(128)),
             ((2688, 4096), Some(128)),
             ((3840, 4096), Some(128)),
             ((3840, 15360), Some(128)),
             ((8704, 6656), Some(128)),
             ((30720, 3840), Some(128)),
             ((6656, 19968), Some(128)),
-            ((39936, 6656), Some(96)),
+            ((39936, 6656), Some(128)),
+            ((131_072, 2688), None),
+            ((248_320, 2048), None),
             ((248_320, 2560), None),
+            ((262_144, 3840), None),
         ] {
             assert_eq!(rows_of(rows, cols, false), most.map(|m| (65, m)), "{rows} x {cols}");
             assert_eq!(rows_of(rows, cols, true), Some((65, 128)), "{rows} x {cols}");
         }
         // (too few columns for a block's stages, and too few outputs for a tile)
         assert_eq!((rows_of(65536, 448, true), rows_of(64, 65536, true)), (None, None));
+    }
+
+    /// The borders were 11 million weights and 26 thousand million of weights by a tile's rows. A family whose matrices all lay between the old ones has the choice it had, at every number of rows, and so has its LM head.
+    #[test]
+    fn wider_borders_leave_the_other_matrices_alone() {
+        let before = |rows: usize, cols: usize, m: usize| {
+            let tile = FED_TILES.into_iter().find(|&t| m <= t);
+            m >= FROM && rows * cols >= 11_000_000 && tile.is_some_and(|t| rows * cols * t <= 26_000_000_000)
+        };
+        for (rows, cols) in [(30720, 3840), (15360, 3840), (3840, 15360), (8192, 3840), (8704, 3840), (3840, 4096), (3840, 8192), (262_144, 3840)] {
+            for m in 1..=2048 {
+                assert_eq!(fed_take(rows, cols, m, false), before(rows, cols, m), "{rows} x {cols}, {m} rows");
+            }
+        }
     }
 
     /// The class measured is a whole Hopper GPU; its slices and every other class keep the products they had.
