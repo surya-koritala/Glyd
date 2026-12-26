@@ -7,6 +7,8 @@ use crate::ffi::{err, Error, Result, Stream};
 use crate::launch;
 
 #[cfg(feature = "dev")]
+mod by_position;
+#[cfg(feature = "dev")]
 mod wider;
 
 /// The arguments every form takes.
@@ -92,6 +94,8 @@ pub(crate) struct PromptTiles {
     more: Vec<(i32, Scores, Form)>,
     /// Whether exact replies keep the kernels before (`exact_keeps`).
     exact_keeps: bool,
+    /// Whether a prompt's rows under an indexer's budget take them (`by_position_on`).
+    pub by_position: bool,
 }
 
 /// Whether a prompt's attention takes this kernel on a GPU of this code (`fold::gpu_code`). Two things decide it. A model's words, which follow from the kernel's bits: a generation's GPUs compute
@@ -109,6 +113,12 @@ pub(crate) fn tiles_on(code: i64, sms: i32) -> bool {
     }
 }
 
+/// Whether a prompt's rows under an indexer's budget take the tiles too (`attn::PromptSums::ByPosition`) on a GPU of this code: on whole Hopper GPUs alone. Ada's large cards have the tiles, but no words of a
+/// model with an indexer were read with them there, and what moves a reply's bits is not on unread.
+pub(crate) fn by_position_on(code: i64, sms: i32) -> bool {
+    crate::fold::generation(code) == crate::fold::HOPPER && tiles_on(code, sms)
+}
+
 /// Whether an exact reply keeps the kernels before on a GPU of this code that takes the tiles: on Hopper, so that its bits stay what they were. On Ada those held exact by a pass a prompt have had the tiles
 /// since the tiles are there.
 pub(crate) fn exact_keeps(code: i64) -> bool {
@@ -119,17 +129,18 @@ pub(crate) fn exact_keeps(code: i64) -> bool {
 const HOPPER_SMS: i32 = 114;
 
 impl PromptTiles {
-    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`tiles_on`); a development build's GLYD_ENGINE_PROMPT_ATTN=tiles and =before ask for either.
+    /// The forms for the GPU `dev`, None where its class keeps the kernels before (`tiles_on`); a development build's GLYD_ENGINE_PROMPT_ATTN=tiles and =before ask for either, for the rows under an indexer's budget too.
     pub fn load(dev: &Dev) -> Result<Option<PromptTiles>> {
-        let on = match crate::tune!("GLYD_ENGINE_PROMPT_ATTN").as_deref() {
-            Some(way) => way == "tiles",
-            None => tiles_on(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms),
+        let code = crate::fold::gpu_code(dev.cc_pair(), &dev.name);
+        let (on, by_position) = match crate::tune!("GLYD_ENGINE_PROMPT_ATTN").as_deref() {
+            Some(way) => (way == "tiles", way == "tiles"),
+            None => (tiles_on(code, dev.sms), by_position_on(code, dev.sms)),
         };
         // (blocks of 64 KiB, AMD's and Turing's, hold none of the wide heads' forms)
         if !on || crate::dev::smem64() {
             return Ok(None);
         }
-        PromptTiles::new(dev, more_forms() && super::step_attn::class_takes(dev.cc, dev.sms)).map(Some)
+        PromptTiles::new(dev, more_forms() && super::step_attn::class_takes(dev.cc, dev.sms), by_position).map(Some)
     }
 
     /// Every form, for a check on any GPU whose blocks have the shared memory. None where they have not.
@@ -138,11 +149,11 @@ impl PromptTiles {
         if crate::dev::smem64() || dev.smem_optin()? < 99 << 10 {
             return Ok(None);
         }
-        PromptTiles::new(dev, true).map(Some)
+        PromptTiles::new(dev, true, true).map(Some)
     }
 
-    /// The forms, those of masks, of biases by distance and of heads of 192 (`more`) among them where asked for.
-    fn new(dev: &Dev, more: bool) -> Result<PromptTiles> {
+    /// The forms, those of masks, of biases by distance and of heads of 192 (`more`) among them where asked for, and whether the rows under an indexer's budget take them.
+    fn new(dev: &Dev, more: bool, by_position: bool) -> Result<PromptTiles> {
         let wide = smem(512, 4, 2, 32, false);
         let more = if more { PromptTiles::more(dev)? } else { Vec::new() };
         let few = form::<crate::kt::attn_tile_256_few>(dev, (2, 2, smem(256, 2, 2, 32, false)))?;
@@ -160,6 +171,7 @@ impl PromptTiles {
             few_most,
             more,
             exact_keeps: exact_keeps(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+            by_position,
         })
     }
 
@@ -220,8 +232,9 @@ impl PromptTiles {
 
 /// attncheck's shapes, those of the layers prompts spend their time in: what, a head's width, the query heads, the key heads, the window.
 #[cfg(feature = "dev")]
-const SHAPES: [(&str, usize, usize, usize, usize); 4] = [
+const SHAPES: [(&str, usize, usize, usize, usize); 5] = [
     ("16 query heads of 256 over 8, a window of 1,024", 256, 16, 8, 1_024),
+    ("16 query heads of 256 over 2", 256, 16, 2, 0),
     ("16 query heads of 512 over 1", 512, 16, 1, 0),
     ("32 query heads of 128 over 8", 128, 32, 8, 0),
     ("32 query heads of 64 over 8", 64, 32, 8, 0),
@@ -238,7 +251,7 @@ pub(crate) fn check(
     lib: &crate::ffi::Lib,
     rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>,
 ) -> Result<bool> {
-    use crate::dev::Buf;
+    use crate::{dev::Buf, dynamic::attn::PromptSums};
     const ROWS: usize = 512;
     const CUTS: [usize; 5] = [0, 1, 64, 149, ROWS];
     const SEEN: [usize; 8] = [0, 1, 15, 16, 97, 300, 510, 511];
@@ -331,7 +344,7 @@ pub(crate) fn check(
                     let row = (c[0] * nq * d * 2) as u64;
                     let piece = AttnArgs { n: (c[1] - c[0]) as i32, qo: a.qo + row, out: out.ptr + row, kpos: a.kpos + 4 * c[0] as u64, ..*a };
                     // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
-                    unsafe { k.prompt(lib, dev.stream, &piece, start + c[0], false)? };
+                    unsafe { k.prompt(lib, dev.stream, &piece, start + c[0], PromptSums::Any)? };
                 }
                 dev.sync()?;
                 let mut got = vec![0u16; ROWS * nq * d];
@@ -365,6 +378,7 @@ pub(crate) fn check(
         ok &= check_every_row(dev, k, lib, rnd, (what, d, nq, nk, window))?;
     }
     ok &= wider::check(dev, k, lib, rnd)?;
+    ok &= by_position::check(dev, k, lib, rnd)?;
     Ok(ok)
 }
 
@@ -379,7 +393,7 @@ fn check_every_row(
     rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>,
     (what, d, nq, nk, window): (&str, usize, usize, usize, usize),
 ) -> Result<bool> {
-    use crate::{dev::Buf, muse::bf};
+    use crate::{dev::Buf, dynamic::attn::PromptSums, muse::bf};
     // (a pass of another length than the forms' groups of rows, after 300 tokens)
     const START: usize = 300;
     const ROWS: usize = 404;
@@ -433,7 +447,7 @@ fn check_every_row(
     let run = |a: AttnArgs| -> Result<Vec<u16>> {
         let out = Buf::zeroed(ROWS * row * 2)?;
         // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
-        unsafe { k.prompt(lib, dev.stream, &AttnArgs { out: out.ptr, ..a }, START, false)? };
+        unsafe { k.prompt(lib, dev.stream, &AttnArgs { out: out.ptr, ..a }, START, PromptSums::Any)? };
         dev.sync()?;
         let mut got = vec![0u16; ROWS * row];
         out.read(0, &mut got)?;

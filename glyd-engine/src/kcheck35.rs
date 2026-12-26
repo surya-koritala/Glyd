@@ -375,7 +375,7 @@ fn attn_case(t: &mut Tally, k: &KernAttn, lib: &crate::ffi::Lib, dev: &Dev, r: &
     (a.qo, a.kc, a.vc, a.cap, a.kpos, a.gate, a.part) = (qb.ptr, kb.ptr, vb.ptr, (p0 + n) as i32, pb.ptr, gb.ptr + 512, part.ptr);
     // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
     unsafe {
-        k.prompt(lib, dev.stream, &AttnArgs { out: outs[0].ptr, ..a }, p0, false)?;
+        k.prompt(lib, dev.stream, &AttnArgs { out: outs[0].ptr, ..a }, p0, crate::dynamic::attn::PromptSums::Any)?;
         k.rows(dev.stream, &AttnArgs { out: outs[1].ptr, ..a })?;
         k.decode(dev.stream, &AttnArgs { out: outs[2].ptr, ..a })?;
     }

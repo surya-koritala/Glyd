@@ -26,7 +26,7 @@
 //! CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
 //! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
-use super::attn::{AttnArgs, AttnOp};
+use super::attn::{under_budget, AttnArgs, AttnOp, PromptSums};
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
@@ -905,7 +905,9 @@ impl Dyn {
             let mut w = x;
             (w.n, w.kpos, w.out) = (past as i32, pos, p.slot(Slot::Att) + self.rows_before(a.nq * a.d));
             w.gate = a.gate.map_or(0, |g| x.src + (g.off * 2) as u64);
-            self.ka.prompt(&self.lib, s, &w, self.start.get(), true)?;
+            let sums = if self.exact_rows() { PromptSums::Exact } else { under_budget() };
+            let what = || format!("attention of {} heads of {} over {}, a prompt's rows under an indexer's budget", a.nq, a.d, a.nk);
+            self.read_named(what, past, || self.ka.prompt(&self.lib, s, &w, self.start.get(), sums))?;
         }
         if past == n {
             return self.mark("attention (the indexer's picks)");

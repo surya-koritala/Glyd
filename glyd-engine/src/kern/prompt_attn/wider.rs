@@ -4,7 +4,7 @@
 
 use super::{more, smem, Scores, FAR, MIX};
 use crate::dev::{Buf, Dev};
-use crate::dynamic::attn::{sl2, AttnArgs, KernAttn, SPLITS};
+use crate::dynamic::attn::{sl2, AttnArgs, KernAttn, PromptSums, SPLITS};
 use crate::ffi::{Lib, Result};
 use crate::kern::step_attn::{class_takes, Slots, StepTiles};
 
@@ -64,7 +64,7 @@ fn masks(start: usize, n: usize, nk: usize, (block, some, words): (usize, usize,
     mask
 }
 
-fn up(v: &[f32]) -> Result<Buf> {
+pub(super) fn up(v: &[f32]) -> Result<Buf> {
     let b = Buf::new(v.len().max(1) * 2)?;
     if !v.is_empty() {
         b.write(0, &v.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>())?;
@@ -206,7 +206,7 @@ pub(super) fn check(dev: &Dev, k: &mut KernAttn, lib: &Lib, rnd: &mut dyn FnMut(
                         ..*a
                     };
                     // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
-                    unsafe { k.prompt(lib, dev.stream, &piece, start + c[0], false)? };
+                    unsafe { k.prompt(lib, dev.stream, &piece, start + c[0], PromptSums::Any)? };
                 }
                 dev.sync()?;
                 let mut got = vec![0u16; ROWS * nq * dv];
@@ -267,7 +267,7 @@ pub(super) fn check(dev: &Dev, k: &mut KernAttn, lib: &Lib, rnd: &mut dyn FnMut(
 }
 
 /// The microseconds of a run: the median of five times eight of them.
-fn median(dev: &Dev, run: &dyn Fn() -> Result<()>) -> Result<f64> {
+pub(super) fn median(dev: &Dev, run: &dyn Fn() -> Result<()>) -> Result<f64> {
     let mut us = Vec::new();
     for _ in 0..5 {
         dev.sync()?;
@@ -282,7 +282,7 @@ fn median(dev: &Dev, run: &dyn Fn() -> Result<()>) -> Result<f64> {
     Ok(us[2])
 }
 
-fn ints(v: &[i32]) -> Result<Buf> {
+pub(super) fn ints(v: &[i32]) -> Result<Buf> {
     let b = Buf::new(4 * v.len().max(1))?;
     b.write(0, v)?;
     Ok(b)
@@ -403,9 +403,9 @@ fn times(dev: &Dev, k: &mut KernAttn, lib: &Lib, rnd: &mut dyn FnMut(usize, f32,
                 ..AttnArgs::default()
             };
             // SAFETY (each): live buffers of the sizes the kernels read and write; the stream orders the launches and is synchronized before they are let go.
-            let tiled = median(dev, &|| unsafe { k.prompt(lib, dev.stream, &a, start, false) })?;
+            let tiled = median(dev, &|| unsafe { k.prompt(lib, dev.stream, &a, start, PromptSums::Any) })?;
             let own = k.tiles.take();
-            let before = median(dev, &|| unsafe { k.prompt(lib, dev.stream, &a, start, false) })?;
+            let before = median(dev, &|| unsafe { k.prompt(lib, dev.stream, &a, start, PromptSums::Any) })?;
             k.tiles = own;
             println!("time a prompt's pass of {ROWS} rows after {start} tokens, {what}: tiles {tiled:.0} us, the kernels before {before:.0} us");
             // (a step: every sequence at the last position, all over the same keys, a table a sequence)

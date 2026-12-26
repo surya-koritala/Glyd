@@ -1045,6 +1045,30 @@ pub(crate) struct KernAttn {
 /// whose blocks have 64 KiB: a multiple of 32 begins a tile of either).
 const PROMPT_KEYS: usize = 32;
 
+/// What a prompt's rows ask of the kernel that attends for them (`KernAttn::prompt`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PromptSums {
+    /// The kernel of the GPU's class, wherever it begins its tiles of keys.
+    Any,
+    /// Each row's sums are those of its position alone, wherever its prompt was cut and whatever rows stand beside it: the tiles copied ahead where the class takes them for such rows
+    /// (`prompt_attn::by_position_on`), whose places go by position.
+    ByPosition,
+    /// The same, by the kernels that were there before the tiles copied ahead: an exact reply keeps the bits it had.
+    Exact,
+    /// The library's kernel from the first row it is given on: sums that change with the place of a cut, for a check to see (`under_budget`).
+    Given,
+}
+
+/// What a prompt's rows under an indexer's budget ask, which read every token before them (src/dynamic/picked.rs `Dyn::whole_rows`): which rows those are goes by a row's position, and its sums go with it. A
+/// development build's GLYD_ENGINE_PICKED_TILES=0 keeps the kernel before the tiles for them, and =given is the mistake that `attncheck` and `kindcheck` have to see.
+pub(crate) fn under_budget() -> PromptSums {
+    match crate::tune!("GLYD_ENGINE_PICKED_TILES").as_deref() {
+        Some("0") => PromptSums::Exact,
+        Some("given") => PromptSums::Given,
+        _ => PromptSums::ByPosition,
+    }
+}
+
 impl KernAttn {
     pub fn load(dev: &Dev) -> Result<KernAttn> {
         let k = KernAttn {
@@ -1179,31 +1203,39 @@ impl KernAttn {
         (a.sink != 0 && !KernAttn::own_prompt(a.d as usize)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0
     }
 
-    /// The tiles copied ahead that a prompt's rows of the attention `a` take (`prompt`, which says what `alone` is); None: they keep the kernels before. Rows over 12-bit pages ask before the pages are unpacked.
-    fn prompt_tiles(&self, a: &AttnArgs, alone: bool) -> Option<&crate::kern::prompt_attn::PromptTiles> {
-        self.tiles.as_ref().filter(|t| self.fa && !alone && t.takes(super::rows::exact()) && a.sbf16 == 0 && (t.takes_wider(a) || !KernAttn::warps_alone(a)))
+    /// The tiles copied ahead that a prompt's rows of the attention `a` take (`prompt`, which says what `sums` is); None: they keep the kernels before. Rows over 12-bit pages ask before the pages are unpacked.
+    fn prompt_tiles(&self, a: &AttnArgs, sums: PromptSums) -> Option<&crate::kern::prompt_attn::PromptTiles> {
+        self.tiles.as_ref().filter(|t| {
+            let asked = match sums {
+                PromptSums::Any => true,
+                PromptSums::ByPosition => t.by_position,
+                PromptSums::Exact | PromptSums::Given => false,
+            };
+            self.fa && asked && t.takes(super::rows::exact()) && a.sbf16 == 0 && (t.takes_wider(a) || !KernAttn::warps_alone(a))
+        })
     }
 
     /// A prompt chunk's attention of `a.n` rows into `a.out` over a bf16 cache, then the gate: the kind's own kernel for heads of 64 and 128 (a block of PF_ROWS
     /// rows of a key-value head's query heads), the GPU library's for heads of 256 and 512 (`lib`'s glyd_gpu_kv_prefill_bf16, the one its 12-bit pages' prompt
     /// attention is: `start` the rows' first position, as it takes them), the warp kernels where the tensor-core ones are off.
     ///
-    /// `alone`: each row's sums are to be those of its position alone, wherever its prompt was cut (exact replies, and a prompt's rows under an indexer's budget). The kind's
-    /// own kernel has its tiles of keys at multiples of their size whatever the piece, so it does that always. The library's begins them at the first row it is given, so it is given
+    /// `sums`: whether each row's sums are to be those of its position alone, wherever its prompt was cut (`PromptSums`). The tiles that are copied ahead and the kind's
+    /// own kernel have their tiles of keys at multiples of their size whatever the piece, so they do that always. The library's begins them at the first row it is given, so it is given
     /// one at a multiple of PROMPT_KEYS: the piece's rows up to the next such position in room of their own (`first`), behind rows no one reads, then the others where
     /// they are. For an attention that reads every key: a window's first key lies where its row is.
     ///
-    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for rows that are to be `alone`, for
-    /// scores that are rounded to bf16 and, on Hopper, where replies are exact, however they are held so (`PromptTiles::takes`): those keep the kernels above, and an exact reply the bits it had.
+    /// Where the GPU's class takes the tiles that are copied ahead (`tiles`: src/kern/prompt_attn.rs), they are the attention of every width, but for scores that are rounded to bf16,
+    /// for rows under an indexer's budget on another class than a whole Hopper GPU (`PromptTiles::by_position`) and where replies are exact, however they are held so (`PromptSums::Exact`; on Hopper
+    /// `PromptTiles::takes` too): those keep the kernels above, and an exact reply the bits it had.
     ///
     /// # Safety
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
-    pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, alone: bool) -> Result<()> {
+    pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize, sums: PromptSums) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
         // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the tiles where the GPU has them for it, else the warp kernels alone, `AttnOp::warp_only`; an
         // attention with sinks too where the heads are the GPU library's, which adds none: the kind's own prompt kernel adds the sink to each row's sum as
         // the warp kernels do, kernels/attn.cu `at_sink`)
-        if let Some(tiles) = self.prompt_tiles(a, alone) {
+        if let Some(tiles) = self.prompt_tiles(a, sums) {
             tiles.launch(s, a)?;
         } else if !self.fa || KernAttn::warps_alone(a) {
             return self.rows(s, a);
@@ -1226,7 +1258,7 @@ impl KernAttn {
                     s,
                 )
             };
-            let (lead, row, os) = (if alone { start % PROMPT_KEYS } else { 0 }, 2 * w as usize, a.os as i64);
+            let (lead, row, os) = (if matches!(sums, PromptSums::Any | PromptSums::Given) { 0 } else { start % PROMPT_KEYS }, 2 * w as usize, a.os as i64);
             let first = if lead == 0 { 0 } else { n.min(PROMPT_KEYS - lead) };
             if first > 0 {
                 let Some((room, most)) = self.first.as_ref().filter(|f| row <= f.1 && os == w) else {
@@ -1481,6 +1513,15 @@ impl Dyn {
             b.read.push((rows, own, furthest));
         }
         Ok(())
+    }
+
+    /// What a prompt's rows ask of their attention (`PromptSums`).
+    pub(super) fn prompt_sums(&self) -> PromptSums {
+        if self.exact_rows() {
+            PromptSums::Exact
+        } else {
+            PromptSums::Any
+        }
     }
 
     /// `run`, the launch of attention `a` for `n` rows; a development build says the kernels it launched where it says the products' (GLYD_ENGINE_NAME_PRODUCTS).
@@ -1752,7 +1793,7 @@ impl Dyn {
         }
         // (on whole Hopper GPUs alone: another class whose bf16 caches take the tiles keeps the library's prompt attention over the pages. A development build's GLYD_ENGINE_PAGES_IN_TILES=0: that for every class)
         let whole = crate::kern::step_attn::class_takes(self.dev.cc, self.dev.sms) && crate::tune!("GLYD_ENGINE_PAGES_IN_TILES").is_none_or(|v| v != "0");
-        let tiles = twelve && whole && self.ka.prompt_tiles(&x, self.exact_rows()).is_some();
+        let tiles = twelve && whole && self.ka.prompt_tiles(&x, self.prompt_sums()).is_some();
         if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) && !tiles {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
             // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits. Where a bf16 cache's rows take the tiles (`KernAttn::prompt_tiles`) on a whole Hopper GPU, these do
@@ -1788,13 +1829,13 @@ impl Dyn {
         } else if both {
             self.ka.rows(s, &x)?;
         } else {
-            self.attn_named(a, n, || self.ka.prompt(&self.lib, s, &x, self.start.get(), self.exact_rows()))?;
+            self.attn_named(a, n, || self.ka.prompt(&self.lib, s, &x, self.start.get(), self.prompt_sums()))?;
         }
         self.mark(if a.window > 0 { "attention (sliding)" } else { "attention (global)" })
     }
 }
 
-/// attncheck's prompt rows whose sums are to be those of their positions alone (`KernAttn::prompt`'s `alone`): in one call, and cut into several.
+/// attncheck's prompt rows whose sums are to be those of their positions alone (`PromptSums`): in one call, and cut into several.
 #[cfg(feature = "dev")]
 const ALONE: &str = "a prompt's rows, each by its position alone";
 #[cfg(feature = "dev")]
@@ -2000,8 +2041,8 @@ pub fn check() -> Result<bool> {
                 // SAFETY: buffers made here of the sizes the kernels read and write; read after a synchronize.
                 unsafe {
                     match how {
-                        "a prompt's rows on the tensor cores" => k.prompt(&lib, dev.stream, &x, p0, false)?,
-                        ALONE => k.prompt(&lib, dev.stream, &x, p0, true)?,
+                        "a prompt's rows on the tensor cores" => k.prompt(&lib, dev.stream, &x, p0, PromptSums::Any)?,
+                        ALONE => k.prompt(&lib, dev.stream, &x, p0, PromptSums::Exact)?,
                         SPLIT => {
                             for (i, &from) in [0].iter().chain(&cuts).enumerate() {
                                 let to = cuts.get(i).copied().unwrap_or(n);
@@ -2014,7 +2055,7 @@ pub fn check() -> Result<bool> {
                                     gate: if x.gate == 0 { 0 } else { x.gate + row },
                                     ..x
                                 };
-                                k.prompt(&lib, dev.stream, &piece, p0 + from, true)?;
+                                k.prompt(&lib, dev.stream, &piece, p0 + from, PromptSums::Exact)?;
                             }
                         }
                         "a prompt's rows, a warp a head" => k.rows(dev.stream, &x)?,
