@@ -238,15 +238,15 @@ pub(super) fn row_dups(groups: usize, sp: impl Iterator<Item = (usize, usize)>) 
 }
 
 /// The rows a CUDA graph of a step of `n` rows that decode is captured for (`Dyn::rows_bucket`): the least power of two at or above n, or 24 or 48 (the few-row products' own
-/// sizes: src/skinny.rs, `Tiles`) or 192 (the products of many rows take them in groups of 64), or 80, 96 or 112 where `between` (`Dyn::steps_between`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
-pub(super) fn bucket(n: usize, most: usize, between: bool) -> Option<usize> {
+/// sizes: src/skinny.rs, `Tiles`) or 192 (the products of many rows take them in groups of 64), or those of `draft::BETWEEN` up to `between` rows (`Dyn::steps_between`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
+pub(super) fn bucket(n: usize, most: usize, between: usize) -> Option<usize> {
     if n < 2 || n > most {
         return None;
     }
     let size = match n {
         17..=24 => 24,
         33..=48 => 48,
-        65..=112 if between => n.next_multiple_of(16),
+        65..=112 | 129..=176 if n.next_multiple_of(16) <= between => n.next_multiple_of(16),
         129..=192 => 192,
         _ => n.next_power_of_two(),
     };
@@ -3464,15 +3464,22 @@ impl Dyn {
         bucket(n, top, self.steps_between())
     }
 
-    /// Whether steps of 65 to 112 rows have graphs of their own here (`draft::BETWEEN`), and are not padded to 128: on a GPU whose tiles for a step's rows have one of 96 beside that of 128 (`dense_hopper::FED_TILES`), which take
-    /// just the rows there are. A row has the bits in each that it has in 128. The products of other GPUs take such rows in groups of 64, and those of the lossless and the FP8 layouts go by other tiles, whose bits of a row are not
-    /// promised to be the same in all these sizes. A development build's GLYD_ENGINE_ROWS_BETWEEN=0: none, to compare; 1: on any GPU, to run `roundcheck`'s steps of them where no such tile is.
-    pub(crate) fn steps_between(&self) -> bool {
+    /// The rows up to which steps have graphs of the sizes of `draft::BETWEEN` here, and are not padded to 128 or 192; 0: none. On a GPU whose tiles for a step's rows have one of 96 beside that of 128 (`dense_hopper::FED_TILES`), which
+    /// take just the rows there are; the same GPU has tiles of 160 and 176 rows for a larger pass, where 177 rows and more take one of 256. A row has the bits in 80, 96 and 112 rows that it has in 128; in more than 128 it has those of
+    /// another tile, and may have others in 160 rows than in 192, as in 192 than in 128. The products of other GPUs take such rows in groups of 64, and those of the lossless and the FP8 layouts go by other tiles, whose bits of a row
+    /// are not promised to be the same up to 128. Those past 128 rows only where a development build asks for them (`dense_hopper::past_128`: GLYD_ENGINE_ROWS_BETWEEN=176); its GLYD_ENGINE_ROWS_BETWEEN=0: none, to compare; 1: all on any GPU, to run `roundcheck`'s steps of them where no such tile is.
+    pub(crate) fn steps_between(&self) -> usize {
         let tiled = |m: &Mat| !matches!(m, Mat::F8(_)) && !m.packed_opt().is_some_and(|p| p.pack.is_twelve());
         let word = crate::tune!("GLYD_ENGINE_ROWS_BETWEEN");
-        (self.many.as_ref().is_some_and(|k| k.has_step_tile(96)) || word.as_deref() == Some("1"))
-            && self.big.mats.iter().all(tiled)
-            && word.as_deref() != Some("0")
+        let all = crate::draft::BETWEEN[crate::draft::BETWEEN.len() - 1];
+        match word.as_deref() {
+            _ if !self.big.mats.iter().all(tiled) => 0,
+            Some("0") => 0,
+            Some("1") => all,
+            _ if !self.many.as_ref().is_some_and(|k| k.has_step_tile(96)) => 0,
+            _ if crate::dense_hopper::past_128() => all,
+            _ => 128,
+        }
     }
 
     /// Whether the graphs of steps of rows that decode are of every row count, not padded: where a block of experts is in the expert cache, whose plan a padding row's
@@ -5255,7 +5262,7 @@ impl ModelStep for Dyn {
     fn drafted(&self) -> [u64; 3] {
         self.rounds_n
     }
-    fn steps_between(&self) -> bool {
+    fn steps_between(&self) -> usize {
         Dyn::steps_between(self)
     }
     fn graph_of(&self, rows: usize) -> Option<usize> {
@@ -6025,21 +6032,23 @@ mod tests {
     /// decode graphs); one row is its sequence's own graph, and more rows than the head holds none.
     #[test]
     fn a_step_takes_the_least_graph_that_holds_its_rows() {
-        let by = |between: bool| move |n: usize, most: usize| super::bucket(n, most, between);
-        let bucket = by(true);
+        let by = |between: usize| move |n: usize, most: usize| super::bucket(n, most, between);
+        let bucket = by(176);
         let got: Vec<Option<usize>> = (0..=10).map(|n| bucket(n, 8)).collect();
         assert_eq!(got, [None, None, Some(2), Some(4), Some(4), Some(8), Some(8), Some(8), Some(8), None, None]);
         // (a head of rows that is no power of two: the ladder ends at it)
         assert_eq!((bucket(5, 6), bucket(6, 6), bucket(3, 6)), (Some(6), Some(6), Some(4)));
         assert_eq!([16, 17, 24, 25, 32, 33, 48, 49, 64].map(|n| bucket(n, 64)), [16, 24, 24, 32, 32, 48, 48, 64, 64].map(Some));
         assert_eq!((bucket(17, 20), bucket(33, 40)), (Some(20), Some(40)));
-        assert_eq!([64, 65, 80, 81, 96, 97, 112, 113, 128, 129].map(|n| bucket(n, 256)), [64, 80, 80, 96, 96, 112, 112, 128, 128, 192].map(Some));
-        assert_eq!([64, 65, 80, 96, 112, 128, 129].map(|n| by(false)(n, 256)), [64, 128, 128, 128, 128, 128, 192].map(Some));
-        assert_eq!((bucket(70, 72), by(false)(70, 72)), (Some(72), Some(72)));
+        assert_eq!([64, 65, 80, 81, 96, 97, 112, 113, 128, 129].map(|n| bucket(n, 256)), [64, 80, 80, 96, 96, 112, 112, 128, 128, 144].map(Some));
+        assert_eq!([144, 145, 160, 161, 176, 177, 192, 193, 256].map(|n| bucket(n, 256)), [144, 160, 160, 176, 176, 192, 192, 256, 256].map(Some));
+        assert_eq!([64, 65, 80, 96, 112, 128, 129, 160].map(|n| by(0)(n, 256)), [64, 128, 128, 128, 128, 128, 192, 192].map(Some));
+        assert_eq!([65, 112, 128, 129, 160, 176].map(|n| by(128)(n, 256)), [80, 112, 128, 192, 192, 192].map(Some));
+        assert_eq!((bucket(70, 72), by(0)(70, 72), bucket(130, 140)), (Some(72), Some(72), Some(140)));
         // (a step's time is kept by the rows it is run in: the sizes `draft::Pace` keeps apart are these)
         let sizes: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| bucket(n, BLOCK_ROWS)).chain([1]).collect();
         assert!(sizes.iter().eq(crate::draft::LADDER.iter()), "{sizes:?}");
-        let padded: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| by(false)(n, BLOCK_ROWS)).chain([1]).collect();
+        let padded: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| by(0)(n, BLOCK_ROWS)).chain([1]).collect();
         assert!(sizes.difference(&padded).eq(crate::draft::BETWEEN.iter()), "{padded:?}");
     }
 
