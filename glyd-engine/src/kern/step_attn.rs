@@ -89,6 +89,15 @@ fn ahead(of: &[Ahead], (d, heads, window): (i32, i32, usize), n: usize, several:
     of.iter().any(|l| (l.d, l.heads) == (d, heads) && within(l.window, window) && within(l.rows, n) && (several || !l.several))
 }
 
+/// What makes the attention of a step of `rows` rows on a GPU of the class `cc` with `sms` processors, for heads of `d` values, `heads` query heads to a key head and a window of `window` keys: whether the tiles come before the
+/// GPU library's decode, and the unit and the places of the keys' parts. For the test that holds a step's first rows to one kernel each (`dynamic::choice`).
+#[cfg(test)]
+pub(crate) fn of_a_step((cc, sms): ((i32, i32), i32), (d, heads, window): (i32, i32, usize), rows: usize, several: bool) -> (bool, i32, usize) {
+    let lines: Vec<Ahead> = AHEAD.iter().filter(|l| l.class.0 == cc && sms >= l.class.1).copied().collect();
+    let cut = Cut::of(window, rows <= FEW_ROWS);
+    (ahead(&lines, (d, heads, window), rows, several), cut.unit, cut.places)
+}
+
 /// How the keys of a step's rows are cut into parts, for each of which a block of its own reads them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Cut {

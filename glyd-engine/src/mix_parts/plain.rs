@@ -65,6 +65,13 @@ fn form(n: usize, outs: usize, processors: usize) -> usize {
     (0..FORMS.len()).find(|i| blocks(i) <= processors).unwrap_or_else(|| (0..FORMS.len()).min_by_key(blocks).unwrap_or(0))
 }
 
+/// Which kinds of launches a mix of `n` rows has, each with bits of its own: whether the first is the one of a few rows, and whether the second is. For the test that holds a step's first rows to one kernel each
+/// (`dynamic::choice`).
+#[cfg(test)]
+pub(crate) fn of_a_step(n: usize) -> (bool, bool) {
+    (n <= first_few(), n <= GATE_FEW)
+}
+
 /// The rows' tiles of the up product of `n` rows, `GATE_FEW` at most, and the eights of rows a block of them has.
 fn gate_tiles(n: usize) -> (usize, usize) {
     let tiles = n.div_ceil(GATE_ROWS);

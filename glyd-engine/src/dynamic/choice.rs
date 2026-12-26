@@ -354,6 +354,57 @@ mod tests {
         assert_eq!(launches(228, &|n| n > 100), [128, 64, 36]);
     }
 
+    /// A step of 1 to 16 rows has one kernel of each kind for all of them, or kernels of the same bits: a conversation's next token has the same scores alone, beside others' and beside its own guesses. Every kind that is chosen by
+    /// a step's rows is asked here, over the shapes of the families that have it; where one changes inside of those rows, this says which and at how many.
+    #[test]
+    fn a_row_has_the_same_kernels_in_every_step_of_up_to_16_rows() {
+        /// The numbers of rows at which what `of` says of a step changes, with what it says from there on.
+        fn borders<T: PartialEq + std::fmt::Debug>(of: impl Fn(usize) -> T) -> Vec<(usize, T)> {
+            (2..=EXACT_ROWS).filter(|&t| of(t) != of(t - 1)).map(|t| (t, of(t))).collect()
+        }
+        let mut found = Vec::new();
+        for gpu in std::iter::once(H100).chain(OTHERS) {
+            // (the products: a layer's, a head's, a shared expert's, a draft model's)
+            for layout in LAYOUTS {
+                for shape in [(30720, 3840), (3840, 15360), (9856, 2048), (3840, 4096), (2048, 512), (512, 4096), (192, 8192), (1024, 2048), (262_144, 2688)] {
+                    for pass in [STEP, PROMPT, EXPERTS, BEFORE, Pass { drafts: true, ..STEP }] {
+                        for b in borders(|m| of(gpu, layout, shape, m, pass)) {
+                            found.push(format!("{}: a product by {shape:?} in {layout:?}, {pass:?}: {b:?}", gpu.2));
+                        }
+                    }
+                }
+            }
+            // (the experts: 256 and 48 with a gate, as wide ones as Gemma's, and those with none whose second matrix is in blocks or by rows, as Nemotron's. The launches of `experts_core` have the step products' bits)
+            for (experts, hidden, inter, gated, second, k) in [
+                (256, 2048, 512, true, true, 8),
+                (48, 1280, 512, true, true, 4),
+                (128, 2816, 704, true, true, 8),
+                (128, 2688, 1856, false, true, 6),
+                (128, 2688, 1856, false, false, 6),
+            ] {
+                for layout in 0..3 {
+                    let l = Layer { tile: experts_tile::Layer { layout, experts, hidden, inter, gated, second }, k };
+                    let kind = |t| match self::experts(gpu, l, t, true, false) {
+                        Experts::Two | Experts::Four => Experts::Steps,
+                        other => other,
+                    };
+                    found.extend(borders(kind).iter().map(|b| format!("{}: the experts of {l:?}: {b:?}", gpu.2)));
+                }
+            }
+            // (the attention: Qwen's, Gemma's sliding and global layers, Granite's, Dory's and Cosmos's; a sequence's own token alone, or with guesses beside it)
+            for shape in [(256, 4, 0), (256, 2, 1_024), (512, 16, 0), (512, 4, 0), (128, 4, 0), (128, 16, 0), (128, 8, 4_096)] {
+                let of = |t: usize, several: bool| crate::kern::step_attn::of_a_step((gpu.0, gpu.1), shape, t, several);
+                found.extend(borders(|t| of(t, false)).iter().map(|b| format!("{}: the attention {shape:?}, a row a sequence: {b:?}", gpu.2)));
+                found.extend(
+                    (1..=EXACT_ROWS).filter(|&t| of(t, true) != of(1, false)).map(|t| format!("{}: the attention {shape:?} with guesses, {t} rows", gpu.2)),
+                );
+            }
+        }
+        // (the mix of several streams, on the one class of GPU that has its matrices in bf16)
+        found.extend(borders(crate::mix_parts::plain::of_a_step).iter().map(|b| format!("the mix by plain matrices: {b:?}")));
+        assert!(found.is_empty(), "{} borders inside of a step's first {EXACT_ROWS} rows:\n{}", found.len(), found.join("\n"));
+    }
+
     /// A pass of up to 16 tokens, or of as many as have their own bits where all decode, has a product of several rows a token in launches of no more rows than have theirs; one token has its one launch.
     #[test]
     fn a_product_of_several_rows_a_token_keeps_each_tokens_bits() {
@@ -427,8 +478,8 @@ mod tests {
         assert_eq!(row(gated, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
         // (few experts: from 12 pairs an expert the older launch of many rows)
         assert_eq!(row(few, true, false), [Two, Two, Two, Two, Four, Four, Tile, Tile, Many, Hopper, Hopper, Hopper]);
-        assert_eq!(row(six, true, false), [Steps, Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
-        assert_eq!(row(plain, true, false), [Steps, Steps, Tile, Tile, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        assert_eq!(row(six, true, false), [Steps, Steps, Steps, Steps, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
+        assert_eq!(row(plain, true, false), [Steps, Steps, Steps, Steps, Tile, Tile, Tile, Tile, Tile, Hopper, Hopper, Hopper]);
         for l in [gated, few, six, plain] {
             for (may, exact) in [(true, true), (false, false), (false, true)] {
                 assert!((1..=8192).all(|t| !matches!(experts(H100, l, t, may, exact), Hopper | Tile)), "{l:?}");
