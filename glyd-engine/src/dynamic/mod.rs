@@ -4530,7 +4530,7 @@ impl Dyn {
     }
 
     /// `lin` of a head, y [m, rows] of floats: the same products with their sums as they are, not rounded to 16 bits, at which one or two in fifty rows' best token is not the exact
-    /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most: their kernels alone write floats, and a head has no more rows but in a check.
+    /// product's. In launches of `fold::WIDE_ROWS` rows, the step products' most, and on Hopper past those of `dense_hopper::HEAD_ROWS` (`choice::head_launch`).
     unsafe fn lin_wide(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
         if crate::calibrate::reading() {
             self.record_input(w, x, m)?;
@@ -4543,10 +4543,12 @@ impl Dyn {
     }
 
     unsafe fn lin_wide_as(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
-        const MOST: usize = crate::fold::WIDE_ROWS as usize;
         let (rows, cols) = w.whole_shape();
-        for at in (0..m).step_by(MOST) {
-            let (n, xa, ya) = (MOST.min(m - at), x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
+        let mut next = 0;
+        while next < m {
+            let (at, n) = (next, choice::head_launch(m - next, |n| self.head_many(w, n).is_some()));
+            next += n;
+            let (xa, ya) = (x + (at * cols * 2) as u64, y + LogitRows::bytes_of(rows, at) as u64);
             let wide = || self.wide_rows(w, xa, n, ya);
             #[cfg(feature = "dev")]
             let wide = || match self.products.named() {
@@ -4570,9 +4572,19 @@ impl Dyn {
         Ok(())
     }
 
+    /// Hopper's product of many rows, where a head's launch of `m` rows by `w` is by it (`DenseHopper::run_wide`). Exact replies keep the products whose bits hold at any number of rows.
+    fn head_many<'a>(&'a self, w: &'a Mat, m: usize) -> Option<(&'a crate::dense_hopper::DenseHopper, &'a PackBuf)> {
+        let Mat::Packed(p) = w else { return None };
+        let k = self.many.as_ref().filter(|k| !self.even_sums() && p.tp_rows == 0 && k.takes_head(&p.pack, m))?;
+        Some((k, p))
+    }
+
     /// A launch of `lin_wide`; false where the matrix's product only rounds.
     unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<bool> {
         let (s, ws) = (self.dev.stream, (self.ws.ptr, self.ws.bytes, self.done.ptr));
+        if let Some((k, p)) = self.head_many(w, m) {
+            return k.run_wide(s, &p.pack, x, y, m, &self.ws, &self.done).map(|_| true);
+        }
         let p = match w {
             Mat::Packed(p) => p,
             Mat::Dense(b, rows, cols) => return self.k35.small.run_wide(s, x, *cols as i32, b.ptr, y, m as u32, *rows as i32, *cols as i32).map(|_| true),

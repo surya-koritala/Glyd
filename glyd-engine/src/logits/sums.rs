@@ -172,7 +172,9 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize))
     }
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
         let cluster = if by == 176 { 2 } else { 1 };
-        return Some((64 * run(256 * cluster, by, blocks / cluster)).min(ANEW));
+        // (a head's, `manyrows128wl6`: begun anew more often)
+        let head = kernel["manyrows".len()..].trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('w');
+        return Some((64 * run(256 * cluster, by, blocks / cluster)).min(if head { 64 * crate::dense_hopper::HEAD_RUN as usize } else { ANEW }));
     }
     // (the library's product of a step, gpu/glyd_gpu_kernels.h: steps of 16 columns shared out alike, a block's within a row block by its eight warps)
     if kernel.starts_with("fold_gemm") {
@@ -744,6 +746,7 @@ mod tests {
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
+        assert_eq!(["manyrows128wl6", "manyrows128l6"].map(|k| in_a_row(k, 114, (30_720, 3840, 128))), [Some(512), Some(2048)]);
         let of = |v: &[Option<usize>]| longest(&v.iter().copied().collect());
         assert_eq!((of(&[Some(480)]), of(&[Some(1920), Some(480)]), of(&[None, Some(480)])), ("480".into(), "480 to 1920".into(), "an unknown number".into()));
     }

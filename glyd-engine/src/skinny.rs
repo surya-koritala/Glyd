@@ -1572,6 +1572,50 @@ mod bench {
         most
     }
 
+    /// `m` rows by `w` as a head's (src/dense_hopper.rs `run_wide`), over the matrix' copies `at`: us a launch, and of the library's product with its sums as they are in launches of 64 rows; how many of its sums do
+    /// not round to what the same tile gives rounded (`run_as_a_heads`); and whether two sums exchanged by hand are among them.
+    fn as_a_head<'a>(
+        (dev, t): (&Dev, &Timer),
+        k: &crate::dense_hopper::DenseHopper,
+        (w, at): (&Pack, &dyn Fn(usize) -> &'a Pack),
+        (x, m): (u64, usize),
+        (ws, done): (&Buf, &Buf),
+        reps: usize,
+    ) -> Result<(f64, f64, usize, bool)> {
+        let (rows, cols, s) = (w.rows as usize, w.cols as usize, dev.stream);
+        let y = Buf::new(4 * m * rows)?;
+        // SAFETY: live device buffers of the sizes the product reads and writes.
+        unsafe { k.run_as_a_heads(s, w, x, y.ptr, m, ws, done)? };
+        let mine = vals(dev, &y, m * rows)?;
+        y.fill_async(0x7F, s)?;
+        // SAFETY: live device buffers of the sizes the product reads and writes, a float a sum.
+        let own = |w: &Pack| unsafe { k.run_wide(s, w, x, y.ptr, m, ws, done) };
+        own(w)?;
+        dev.sync()?;
+        let mut sums = vec![0f32; m * rows];
+        y.read(0, &mut sums)?;
+        let other = |sums: &[f32]| sums.iter().zip(&mine).filter(|(v, r)| bf16(**v) != **r).count();
+        let wrong = other(&sums);
+        sums.swap(0, rows + 1);
+        let seen = other(&sums) > wrong;
+        let time = |run: &dyn Fn(&Pack) -> Result<()>| -> Result<f64> {
+            t.start(s)?;
+            (0..reps).try_for_each(|i| run(at(i)))?;
+            Ok(t.stop(s)? as f64 * 1e3 / reps as f64)
+        };
+        let sixty_fours = |w: &Pack| {
+            (0..m).step_by(64).try_for_each(|r| {
+                let (xa, ya) = (x + (2 * r * cols) as u64, y.ptr + (4 * r * rows) as u64);
+                // SAFETY: as above, rows `r` on.
+                match unsafe { crate::fold::linear_wide(w, xa, 64.min(m - r) as i64, ya, (ws.ptr, ws.bytes, done.ptr), s)? } {
+                    true => Ok(()),
+                    false => err("the library has no product of a head's 64 rows"),
+                }
+            })
+        };
+        Ok((time(&own)?, time(&sixty_fours)?, wrong, seen))
+    }
+
     pub fn run(a: &Args) -> Result<()> {
         let dev = Dev::new(0)?;
         let lib = Lib::find()?;
@@ -1698,6 +1742,10 @@ mod bench {
                         }
                         let own = t.stop(dev.stream)? as f64 * 1e3 / reps as f64;
                         let again = vals(&dev, &y, m * rows)? == mine;
+                        let head = match many.as_ref().filter(|k| k.takes_head(&d.pack, m)) {
+                            Some(k) => Some(as_a_head((&dev, &t), k, (&d.pack, &at), (x.ptr, m), (&ws, &done), reps)?),
+                            None => None,
+                        };
                         // (what a row's bits may turn on: the same pass without its last row gives every other row the same bits, and without its first, each row one place earlier, all but those that come to lie in
                         // the tile before; both where the shorter pass is as many of the same tiles. Where it is by another of the three products, whose bits are its own, there is a border: each is said at the end, and
                         // bits that change anywhere else are a fault)
@@ -1801,6 +1849,16 @@ mod bench {
                             if again { "the same" } else { "OTHER BITS" },
                             if seen { "seen" } else { "NOT SEEN" }
                         );
+                        if let Some((own, sixty_fours, other, seen)) = head {
+                            bad += usize::from(other > 0 || !seen);
+                            println!(
+                                "{:>63} | {own:>9.1} us as a head's, x {:.2} the library's in launches of 64 rows ({sixty_fours:.1}) {} {other} sums that do not round to those of the same cut in 16 bits; two of them exchanged: {}",
+                                "",
+                                sixty_fours / own,
+                                if other == 0 && seen { "ok  " } else { "FAIL" },
+                                if seen { "seen" } else { "NOT SEEN" }
+                            );
+                        }
                     }
                 }
             }

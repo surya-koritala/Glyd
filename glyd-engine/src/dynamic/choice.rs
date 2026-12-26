@@ -81,6 +81,17 @@ pub(super) fn head_at_once(m: usize, same: bool, steps: bool, sliced: bool) -> b
     same && steps && !sliced && (EXACT_ROWS + 1..=crate::fold::WIDE_ROWS as usize).contains(&m)
 }
 
+/// The rows of a head's next launch, `left` of them still to be made: past the most of a step's products (`fold::WIDE_ROWS`) as many as Hopper's product of many rows has in a tile (`DenseHopper::run_wide`), where
+/// `many` says it takes so many; else a step's products' most. So a head's rows up to those have the bits they had, and in a longer pass a row's turn on how many there are, as its layers' do.
+pub(super) fn head_launch(left: usize, many: impl Fn(usize) -> bool) -> usize {
+    let (step, n) = (crate::fold::WIDE_ROWS as usize, left.min(crate::dense_hopper::HEAD_ROWS));
+    if n > step && many(n) {
+        n
+    } else {
+        left.min(step)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +279,29 @@ mod tests {
             assert!(!head_by_tile(true, false) && head_by_tile(true, true) && !head_by_tile(false, true));
             assert!(!head_at_once(m, true, true, true) && !head_at_once(m, true, false, false) && !head_at_once(m, false, true, false), "{m}");
         }
+    }
+
+    /// A head's rows in launches: all of them, in order; up to 64 as they were, past them as many as Hopper's product has in a tile, and where it takes none a step's products' most at a time.
+    #[test]
+    fn a_heads_rows_are_launched_as_many_as_their_product_takes() {
+        let launches = |m: usize, many: &dyn Fn(usize) -> bool| {
+            let mut left = m;
+            std::iter::from_fn(|| {
+                let n = if left > 0 { head_launch(left, many) } else { 0 };
+                left -= n;
+                (n > 0).then_some(n)
+            })
+            .collect::<Vec<usize>>()
+        };
+        let (all, none) = (|_: usize| true, |_: usize| false);
+        for m in 1..=64 {
+            assert_eq!((launches(m, &all), launches(m, &none)), (vec![m], vec![m]));
+        }
+        assert_eq!([65, 100, 128].map(|m| launches(m, &all)), [vec![65], vec![100], vec![128]]);
+        assert_eq!([129, 192, 193, 256].map(|m| launches(m, &all)), [vec![128, 1], vec![128, 64], vec![128, 65], vec![128, 128]]);
+        assert_eq!([65, 128, 256].map(|m| launches(m, &none)), [vec![64, 1], vec![64, 64], vec![64; 4]]);
+        // (a matrix too small for it up to a hundred rows)
+        assert_eq!(launches(228, &|n| n > 100), [128, 64, 36]);
     }
 
     /// A layer of experts as Hopper's one launch of a round takes it, and the choices of a row.
