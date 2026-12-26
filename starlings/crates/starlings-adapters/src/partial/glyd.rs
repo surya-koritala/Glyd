@@ -464,6 +464,11 @@ pub enum Event {
     Committed,
     /// The engine's handle for the new session; later calls name it.
     Begun(String),
+    /// `go_back`'s: the session's new handle, and how many tokens it holds.
+    Back {
+        session: String,
+        tokens: u32,
+    },
     Chunk {
         step: StepIdentity,
         output: Option<Output>,
@@ -499,6 +504,8 @@ enum Pending {
         Option<starlings_protocol::Sampling>,
         u32,
     ),
+    /// The session that goes back, and to how many tokens at most.
+    Back(String, u32),
     Tokenize,
     Detokenize,
     Run {
@@ -767,6 +774,86 @@ impl<R: Read, W: Write> Worker<R, W> {
         made: u32,
     ) -> Result<String> {
         self.idle()?;
+        if self.sessions.len() >= self.approval.boundary.key.workload.sessions.get() as usize {
+            return Err(Error::State);
+        }
+        let sampling = self.admits(&owner, prompt, output, sampling, made)?;
+        let instance = self.instance.as_ref().ok_or(Error::State)?;
+        self.send(
+            json!({"op":"begin_session","instance":instance}),
+            &[],
+            Pending::Begin(owner, prompt, output, sampling, made),
+        )
+    }
+    /// An open session goes back to its first `keep` tokens at most, to go on from there: a
+    /// conversation's next turn, or the rest of a run that paused. Its keys and values stay as
+    /// they are. The engine gives it a new handle and says how many tokens it holds then
+    /// (`Event::Back`): `keep`, or fewer where the model cannot go back there, 0 as one begun
+    /// anew. It takes the next request's chunks once `adopt` has given it that one's bounds.
+    pub fn go_back(&mut self, session: &str, keep: u32) -> Result<String> {
+        self.idle()?;
+        let open = self.session(session)?;
+        if open.cancelled || keep == 0 || keep > open.position {
+            return Err(Error::State);
+        }
+        let handle = open.handle.clone();
+        let instance = self.instance.as_ref().ok_or(Error::State)?;
+        self.send(
+            json!({"op":"begin_session","instance":instance,
+                "from":{"session":handle,"keep":keep}}),
+            &[],
+            Pending::Back(handle, keep),
+        )
+    }
+    /// The open session `session` becomes another request's, at the tokens it holds: the
+    /// request's own first ones, and not all of its prompt (its last gives the first token).
+    /// Bounds as `begin_session_after`'s; nothing is asked of the engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt(
+        &mut self,
+        session: &str,
+        owner: DataScope,
+        prompt: u32,
+        output: u32,
+        sampling: Option<starlings_protocol::Sampling>,
+        made: u32,
+    ) -> Result<()> {
+        self.idle()?;
+        let sampling = self.admits(&owner, prompt, output, sampling, made)?;
+        let open = self.session_mut(session)?;
+        if open.cancelled || open.position == 0 || open.position >= prompt {
+            return Err(Error::State);
+        }
+        *open = Session {
+            handle: open.handle.clone(),
+            owner,
+            prompt,
+            output,
+            sampling,
+            made,
+            position: open.position,
+            rewind: None,
+            sequence: 0,
+            invocations: BTreeSet::new(),
+            last_request: None,
+            cancelled: false,
+        };
+        Ok(())
+    }
+    /// The tokens an open session holds.
+    pub fn held(&self, session: &str) -> Result<u32> {
+        self.session(session).map(|s| s.position)
+    }
+    /// Whether a request of these bounds may have a session here: its sampling, None where it is
+    /// greedy.
+    fn admits(
+        &self,
+        owner: &DataScope,
+        prompt: u32,
+        output: u32,
+        sampling: Option<starlings_protocol::Sampling>,
+        made: u32,
+    ) -> Result<Option<starlings_protocol::Sampling>> {
         let sampling = sampling.filter(|s| s.temperature != 0.0);
         if sampling.as_ref().is_some_and(|s| {
             !self.approval.last
@@ -789,7 +876,6 @@ impl<R: Read, W: Write> Worker<R, W> {
             return Err(Error::Capacity);
         }
         if !self.committed
-            || self.sessions.len() >= workload.sessions.get() as usize
             || self
                 .sessions
                 .iter()
@@ -809,12 +895,7 @@ impl<R: Read, W: Write> Worker<R, W> {
             self.mode,
         )
         .map_err(|_| Error::Invalid)?;
-        let instance = self.instance.as_ref().ok_or(Error::State)?;
-        self.send(
-            json!({"op":"begin_session","instance":instance}),
-            &[],
-            Pending::Begin(owner, prompt, output, sampling, made),
-        )
+        Ok(sampling)
     }
     /// One user message through the model's chat template, with its generation prompt.
     /// Answered by the provider's control thread; it loads no weights and binds no session.
@@ -1379,6 +1460,24 @@ impl<R: Read, W: Write> Worker<R, W> {
                     cancelled: false,
                 });
                 Ok(Event::Begun(handle))
+            }
+            Pending::Back(session, keep) => {
+                let context = self.approval.boundary.key.workload.context_tokens.get();
+                let handle = handle(value, "session")?;
+                let tokens = u32::try_from(number(value, "tokens")?).map_err(|_| Error::Invalid)?;
+                if tokens > keep
+                    || number(value, "context_tokens")? != u64::from(context)
+                    || self.sessions.iter().any(|s| s.handle == handle)
+                {
+                    return Err(Error::Conflict);
+                }
+                let open = self.session_mut(&session)?;
+                open.handle = handle.clone();
+                (open.position, open.rewind, open.last_request) = (tokens, None, None);
+                Ok(Event::Back {
+                    session: handle,
+                    tokens,
+                })
             }
             Pending::Run {
                 session,
@@ -2368,6 +2467,64 @@ mod tests {
             assert_eq!([at(&w, "s0"), at(&w, "s1"), at(&w, "s2")], [3, 2, 3]);
             assert!(!w.is_ambiguous());
         }
+    }
+
+    /// A session that is kept goes back to the tokens another request begins with and becomes
+    /// that one's: its chunks go on from there, under the engine's new handle. One never goes on
+    /// past what it holds, for a request that is all in it, or under the old handle.
+    #[test]
+    fn a_kept_session_goes_on_as_another_requests() {
+        let b = boundary();
+        let mut tail = vec![];
+        let session = |handle: &str, tokens: u32| {
+            json!({"session":handle,"context_tokens":8,"kv_bytes":20,"state_bytes":30,
+                "tokens":tokens})
+        };
+        tail.extend(run_reply("c5", 2, 2));
+        let (h, p) = reply("c6", session("s2", 1), vec![]);
+        tail.extend(frame(&h, &p));
+        tail.extend(run_reply("c7", 1, 2));
+        let mut w = worker(b.clone(), tail);
+        let first = call(&b, 0, 2);
+        open(&mut w, first.step.scope.clone());
+        let inputs = |tokens: usize| vec![vec![0u8; 4 * tokens]; b.inputs.len()];
+        w.run_chunk(
+            "opaque-session",
+            &first,
+            &first.step,
+            &inputs(2),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
+        assert_eq!(w.go_back("opaque-session", 3), Err(Error::State));
+        assert_eq!(w.go_back("opaque-session", 0), Err(Error::State));
+        w.go_back("opaque-session", 1).unwrap();
+        let back = w.receive();
+        assert!(
+            matches!(&back, Ok(Event::Back { session, tokens: 1 }) if session == "s2"),
+            "{:?}",
+            back.err()
+        );
+        assert_eq!(
+            (w.held("s2"), w.held("opaque-session").is_err()),
+            (Ok(1), true)
+        );
+        // (the next request's: another generation, its first step)
+        let mut next = call(&b, 1, 1);
+        next.step.scope.sequence = Decimal(0);
+        next.step.scope.generation_id =
+            serde_json::from_value(json!("00000000-0000-4000-8000-0000000000aa")).unwrap();
+        let scope = next.step.scope.clone();
+        let adopt = |w: &mut Worker<_, _>, prompt| w.adopt("s2", scope.clone(), prompt, 1, None, 0);
+        assert_eq!(adopt(&mut w, 1), Err(Error::State));
+        assert_eq!(adopt(&mut w, 2), Ok(()));
+        w.run_chunk("s2", &next, &next.step, &inputs(1), false, false)
+            .unwrap();
+        assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
+        assert_eq!(w.held("s2"), Ok(2));
+        assert!(!w.is_ambiguous());
     }
 
     /// GLY-360: a multi-row decode chunk goes out as `verify` (and `head_rows` on the last

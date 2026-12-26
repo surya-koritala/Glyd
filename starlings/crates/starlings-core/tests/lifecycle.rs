@@ -1255,6 +1255,7 @@ fn whole_request_has_one_invocation_and_retains_capacity_until_trusted_drain() {
         top_p: Some(s.sampling.top_p),
         seed: Some(s.sampling.seed),
         stream: Some(true),
+        cache_salt: None,
     };
     for outcome in ["success", "cancel", "failure", "expiry"] {
         let cancel = outcome == "cancel";

@@ -84,8 +84,15 @@ The worker rechecks this target before each request.
    A second activation is refused for the process lifetime, preserving sequences.
 7. POST strict text-only ChatRequest JSON to the reported loopback endpoint's
    `/v1/chat/completions`, using the manifest digest and explicit temperature/
-   top-p/seed. JSON/SSE preserve content/reasoning/usage. Successful SSE has
-   `X-Compute-Session-Id` and `[DONE]`.
+   top-p/seed. JSON/SSE preserve content/reasoning/usage. A request's scope is its client
+   token and its own `cache_salt` together: what it leaves in the worker's cache is for no
+   other scope. A server of the `glyd-serve/1` dialect is given the scope's name as its
+   `cache_salt`. A server that takes no `cache_salt` has its cache on for the first scope that
+   asks it, and off (`cache_prompt: false`) for every request from the first of a second scope
+   on, until it is started again. A request that has a `cache_salt` gets all that the server
+   writes. One without gets the answer's `id`, `object`, `created`, `model`,
+   `system_fingerprint`, `choices`, `usage` and `error`, and in `usage` the three counts and
+   `completion_tokens_details`. Successful SSE has `X-Compute-Session-Id` and `[DONE]`.
 
 Admission sends bounded redacted HTTP failures without echoing credentials/input.
 Authorization precedes body allocation. Withdrawn output grants cannot publish a

@@ -639,6 +639,40 @@ fn output_identity_finish_usage_and_reasoning_are_strict() {
     assert!(validate_output(&invalid, &config, true, 8, &mut Output::default()).is_err());
 }
 
+/// What a request leaves in a server's cache is found by its own scope alone: `glyd serve` is told
+/// the scope; the other dialect's server knows none, so its cache is on for the first scope that
+/// asks, and for nobody from the first request of a second one.
+#[test]
+fn a_requests_scope_goes_to_the_server_that_keeps_one() {
+    for mode in ["normal", "glyd-normal"] {
+        let config = fixture_config(mode);
+        let mut chat = request(&config, false);
+        let mut service = start(config);
+        if mode == "glyd-normal" {
+            service.request = Some(RequestCancellation::new(&service));
+        }
+        for (salt, finds) in [
+            (Some("one"), true),
+            (Some("one"), true),
+            (Some("two"), false),
+            (Some("two"), false),
+            (Some("one"), false),
+            (None, false),
+        ] {
+            chat.cache_salt = salt.map(str::to_owned);
+            let body = service.request_body(&chat).unwrap();
+            let body = starlings_protocol::parse_json(&body).unwrap();
+            let sent = (body.get("cache_salt"), body.get("cache_prompt"));
+            let (scope, finds) = (salt.map(serde_json::Value::from), finds.into());
+            match mode {
+                "normal" => assert_eq!(sent, (None, Some(&finds))),
+                _ => assert_eq!(sent, (scope.as_ref(), None)),
+            }
+        }
+        service.stop().unwrap();
+    }
+}
+
 #[test]
 fn glyd_serve_wire_contract_is_opt_in_strict_and_preserves_legacy_digests() {
     let digest = starlings_protocol::byte_digest(b"wire contract");

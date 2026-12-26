@@ -1952,8 +1952,8 @@ fn foreign() -> crate::Identity {
     enrolled(&mut elsewhere, &files, Role::Worker, "foreign")
 }
 
-/// A data port within one second: the approved peer connects as often as it has requests (40 times), and a stranger at the same address,
-/// between those and while one is at work, eight times and no ninth, with no certificate and with another cluster's.
+/// A data port within one second: the approved peer connects as often as it has requests (40 times); connections without a certificate,
+/// or with another cluster's, come between those and while one is at work, eight times and no ninth.
 #[test]
 fn a_data_port_takes_its_peer_forty_times_a_second_and_a_stranger_eight() {
     let f = Fixture::new();

@@ -519,8 +519,7 @@ impl IncomingPeer {
         }
         head += "\r\n";
         asked.set_write_timeout(Some(WRITE))?;
-        asked.write_all(head.as_bytes())?;
-        asked.write_all(&body)?;
+        asked.write_all(&[head.as_bytes(), &body].concat())?;
         asked.set_read_timeout(Some(LOOK))?;
         copy(
             |bytes| asked.read(bytes),

@@ -61,6 +61,8 @@ impl ClientListener {
             Err(error) => return Err(error.into()),
         };
         socket.set_nonblocking(false)?;
+        // A token's event goes out as it is written, not when the client has acknowledged the last.
+        socket.set_nodelay(true)?;
         // Bound queued output before admission; OS accounting may include extra overhead.
         socket2::SockRef::from(&socket).set_send_buffer_size(CLIENT_SEND_BUFFER)?;
         let permit = match self.budget.acquire(peer.ip(), false) {
