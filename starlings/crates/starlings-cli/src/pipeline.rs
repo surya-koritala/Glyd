@@ -576,6 +576,12 @@ impl Warm {
         let (loaded, killed) = watched(&process, LOAD_LIMIT, stop, None, || {
             Self::load(route, process.clone(), stdout, stdin, verify)
         });
+        // (an engine that died, or took too long, said why where it writes, if anywhere)
+        if (killed || loaded.is_err()) && !stop.load(Ordering::Relaxed) {
+            for line in process.last_words() {
+                eprintln!("STAGE_ENGINE_SAID {line}");
+            }
+        }
         if killed {
             return Err(Error::Expired);
         }
