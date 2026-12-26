@@ -6217,9 +6217,9 @@ impl Remote {
         self.start_in(prompt, images, o, (0, 0, 0))
     }
 
-    /// `start_with` in the cache scope `salt` (`sched::Submit::salt`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
+    /// `start_with` in the cache scope `scope` (`sched::Submit::scope`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
     /// (`sched::Submit::priority`; 0: none named).
-    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (salt, pin, priority): (u64, u32, i32)) -> Result<Handle> {
+    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (scope, pin, priority): (u64, u32, i32)) -> Result<Handle> {
         if prompt.is_empty() {
             return err("an empty prompt");
         }
@@ -6240,7 +6240,7 @@ impl Remote {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: created.clone(),
-                salt,
+                scope,
                 pin,
                 priority,
                 key: caller(),
@@ -6533,8 +6533,8 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     Job::Kv(k) => {
                         let _timed = rt.watch.round();
                         match k {
-                            kvfile::KvJob::Save { tokens, salt, out } => {
-                                let _ = out.send(sched.kv_save(&tokens, salt));
+                            kvfile::KvJob::Save { tokens, scope, out } => {
+                                let _ = out.send(sched.kv_save(&tokens, scope));
                             }
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));

@@ -72,7 +72,7 @@ pub struct Submit {
     pub created: Arc<AtomicU32>,
     /// The request's cache scope (its `cache_salt`'s digest; 0: none): it finds in the cache only what requests of its scope left, and what it leaves is found by them alone.
     /// A server several callers share gives each its own, so that no caller learns from what is found, or how soon its first token comes, how another's prompt begins.
-    pub salt: u64,
+    pub scope: u64,
     /// Seconds what this request leaves in a slot is held before other kept sequences when a slot or room is wanted (Anthropic's `cache_control`: 300, or 3,600 with
     /// `ttl: "1h"`; 0: no longer than any other). A preference among kept sequences, never a refusal: a request that needs the slot has it.
     pub pin: u32,
@@ -1620,7 +1620,7 @@ struct Seq {
     resumed: Arc<AtomicU32>,
     cached: Arc<AtomicU32>,
     created: Arc<AtomicU32>,
-    salt: u64,
+    scope: u64,
     pin: u32,
     /// `Submit::priority`, `Submit::key`.
     priority: i32,
@@ -1754,8 +1754,8 @@ fn by_ratio(s: &Seq) -> bool {
 struct Kept {
     slot: i32,
     tokens: Vec<u32>,
-    /// The scope of the request that left it (`Submit::salt`): a request of another scope does not go on in it.
-    salt: u64,
+    /// The scope of the request that left it (`Submit::scope`): a request of another scope does not go on in it.
+    scope: u64,
     /// Held before the others until then (`Submit::pin`).
     pinned: Option<std::time::Instant>,
     /// The tokens of its start that another request of its scope was seen to begin with (0: none): a prefix conversations share, a system prompt's, which
@@ -1769,8 +1769,8 @@ struct Kept {
 /// that may go. None: none may.
 fn victim(kept: &[(&[u32], u64, usize, bool)]) -> Option<usize> {
     let tail_only = |i: usize| {
-        let (tokens, salt, shared, _) = kept[i];
-        shared == 0 || kept.iter().enumerate().any(|(j, o)| j != i && o.1 == salt && common(tokens, o.0) >= shared)
+        let (tokens, scope, shared, _) = kept[i];
+        shared == 0 || kept.iter().enumerate().any(|(j, o)| j != i && o.1 == scope && common(tokens, o.0) >= shared)
     };
     let may: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].3).collect();
     may.iter().copied().find(|&i| tail_only(i)).or(may.first().copied())
@@ -1780,19 +1780,19 @@ fn victim(kept: &[(&[u32], u64, usize, bool)]) -> Option<usize> {
 /// the few tokens every prompt of a template begins with, nor for a system prompt that another conversation shares, unless that is most of it.
 const KEEP_LEAST: usize = 32;
 
-/// A request's cache scope (`Submit::salt`) with its images and its adapter (`Reply::adapter`): the same where it has neither, else a digest of the scope,
+/// A request's cache scope (`Submit::scope`) with its images and its adapter (`Reply::adapter`): the same where it has neither, else a digest of the scope,
 /// the images' keys in order and the adapter, so that what one prompt's tokens left in the cache is found again only by a prompt with the same images in
 /// the same places (their tokens are all the image token) run with the same adapter (an adapter's keys and values are not the base model's).
-fn image_scope(salt: u64, images: &[Arc<crate::vision::Image>], adapter: u32) -> u64 {
+fn image_scope(scope: u64, images: &[Arc<crate::vision::Image>], adapter: u32) -> u64 {
     if images.is_empty() && adapter == 0 {
-        return salt;
+        return scope;
     }
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if adapter == 0 {
-        (salt, images.iter().map(|i| i.seen_key()).collect::<Vec<u64>>()).hash(&mut h);
+        (scope, images.iter().map(|i| i.seen_key()).collect::<Vec<u64>>()).hash(&mut h);
     } else {
-        (salt, images.iter().map(|i| i.seen_key()).collect::<Vec<u64>>(), "lora", adapter).hash(&mut h);
+        (scope, images.iter().map(|i| i.seen_key()).collect::<Vec<u64>>(), "lora", adapter).hash(&mut h);
     }
     h.finish() | 1
 }
@@ -3061,7 +3061,7 @@ impl<B: ModelStep> Sched<B> {
         // (a request with a cache marker: the prompt tokens it left findable by name that it did not find, the first time it runs)
         let s = &self.active[i];
         if s.pin > 0 && self.names() && s.resumed.load(Relaxed) == 0 {
-            let keys = block_names(block_root(s.salt), &s.tokens[..s.tokens.len().saturating_sub(1)]);
+            let keys = block_names(block_root(s.scope), &s.tokens[..s.tokens.len().saturating_sub(1)]);
             let findable = self.be.held_by_name(&keys);
             s.created.store(findable.saturating_sub(s.cached.load(Relaxed) as usize) as u32, Relaxed);
         }
@@ -3079,7 +3079,7 @@ impl<B: ModelStep> Sched<B> {
         let now = std::time::Instant::now();
         let free = |k: &Kept| Some(k.slot) != spare && k.pinned.is_none_or(|t| t <= now);
         // (among those that may go, an old answer's tail before the last holder of a start that requests share: `victim`)
-        let all: Vec<(&[u32], u64, usize, bool)> = self.kept.iter().map(|k| (&k.tokens[..], k.salt, k.shared, free(k))).collect();
+        let all: Vec<(&[u32], u64, usize, bool)> = self.kept.iter().map(|k| (&k.tokens[..], k.scope, k.shared, free(k))).collect();
         let Some(i) = victim(&all).or_else(|| self.kept.iter().position(|k| Some(k.slot) != spare)) else { return Ok(false) };
         let k = self.kept.remove(i).expect("a kept sequence");
         self.be.release(&[k.slot])?;
@@ -3089,7 +3089,7 @@ impl<B: ModelStep> Sched<B> {
         Ok(true)
     }
 
-    /// A slot for a sequence of `tokens` in the scope `salt`, and the tokens of it the slot already holds.
+    /// A slot for a sequence of `tokens` in the scope `scope`, and the tokens of it the slot already holds.
     ///
     /// The kept sequence of its scope it begins with the most of is gone on in, cut back to those tokens, where they are at least KEEP_LEAST and half of what is kept (and
     /// never the prompt's last token, which is run for its logits): a conversation's next turn. Otherwise it has a slot of its own (a free one, else the oldest kept one's,
@@ -3100,9 +3100,9 @@ impl<B: ModelStep> Sched<B> {
     ///
     /// Where the host tier holds more of the start and the copy back is priced over running those tokens again (`host_weigh`), the copy is counted as declined, whichever way the sequence came to
     /// what its slot holds.
-    fn take_slot(&mut self, tokens: &[u32], salt: u64, keys: &[u128]) -> Result<Option<(i32, usize)>> {
+    fn take_slot(&mut self, tokens: &[u32], scope: u64, keys: &[u128]) -> Result<Option<(i32, usize)>> {
         let weighed = if self.names() { self.host_weigh(keys) } else { None };
-        let taken = self.slot_for(tokens, salt, keys, weighed.as_ref().filter(|w| w.2).map_or(0, |w| w.0))?;
+        let taken = self.slot_for(tokens, scope, keys, weighed.as_ref().filter(|w| w.2).map_or(0, |w| w.0))?;
         if let (Some((reach, _, false)), Some((_, held))) = (weighed, taken) {
             self.store.stats.declined += (held < reach) as u64;
         }
@@ -3110,9 +3110,9 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// `take_slot`, with the tokens of the start the host tier's blocks bring where their copy back pays (0: none does).
-    fn slot_for(&mut self, tokens: &[u32], salt: u64, keys: &[u128], copied: usize) -> Result<Option<(i32, usize)>> {
+    fn slot_for(&mut self, tokens: &[u32], scope: u64, keys: &[u128], copied: usize) -> Result<Option<(i32, usize)>> {
         let head = &tokens[..tokens.len().saturating_sub(1)];
-        let best = self.kept.iter().enumerate().filter(|(_, k)| k.salt == salt).map(|(i, k)| (common(&k.tokens, head), i)).max();
+        let best = self.kept.iter().enumerate().filter(|(_, k)| k.scope == scope).map(|(i, k)| (common(&k.tokens, head), i)).max();
         // where the step finds blocks by name (`keys`: the names of the full blocks `head` begins with): the tokens held by them. A kept sequence is gone on in only where
         // that is no fewer tokens (its last block, not full, is its own alone): a conversation's next turn; not a prompt whose start is held longer by name than any kept
         // one has it.
@@ -3138,12 +3138,12 @@ impl<B: ModelStep> Sched<B> {
         let running = self
             .active
             .iter()
-            .filter(|a| a.salt == salt && a.pages.len() == 1)
+            .filter(|a| a.scope == scope && a.pages.len() == 1)
             .map(|a| (common(&a.tokens[..a.done.min(a.tokens.len()).min(a.nameable)], head), a.pages[0]));
         let source = self
             .kept
             .iter()
-            .filter(|k| k.salt == salt)
+            .filter(|k| k.scope == scope)
             .map(|k| (common(&k.tokens, head), k.slot))
             .chain(running)
             .max()
@@ -3204,10 +3204,10 @@ impl<B: ModelStep> Sched<B> {
         self.be.release(&clear)
     }
 
-    /// #594 (src/server/kvfile.rs): the longest start of `tokens` in the scope `salt` (a request's `cache_salt` as the server keys it) that the engine holds
+    /// #594 (src/server/kvfile.rs): the longest start of `tokens` in the scope `scope` (a request's `cache_salt` as the server keys it) that the engine holds
     /// by name, on the GPU or in the host tier, each of its full blocks as the host tier holds it (one held on the GPU alone copied there first, and left on the
     /// GPU): the form they are in (`ModelStep::host_form`) and the names and blocks, in order. Err where the host tier is off: its blocks are what a file holds.
-    pub fn kv_save(&mut self, tokens: &[u32], salt: u64) -> Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)> {
+    pub fn kv_save(&mut self, tokens: &[u32], scope: u64) -> Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)> {
         let off = || {
             Error(format!(
                 "KV blocks are saved from the host tier of KV pages, which is off: {}",
@@ -3218,7 +3218,7 @@ impl<B: ModelStep> Sched<B> {
             return Err(off());
         }
         let form = self.be.host_form().ok_or_else(off)?;
-        let root = block_root(salt);
+        let root = block_root(scope);
         let keys = block_names(root, tokens);
         self.be.make_current()?;
         if self.free.is_some() {
@@ -3429,7 +3429,7 @@ impl<B: ModelStep> Sched<B> {
         let scoring: VecDeque<u32> = if asks && !own { prompt.split_off(1).into() } else { VecDeque::new() };
         let (prompt_len, asked) = (prompt.len(), prompt.len() + scoring.len());
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
-        let salt = image_scope(s.salt, &s.images, s.reply.adapter);
+        let scope = image_scope(s.scope, &s.images, s.reply.adapter);
         // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
         let caller = crate::otel::adopted(&s.abort);
         let mut seq = Seq {
@@ -3451,7 +3451,7 @@ impl<B: ModelStep> Sched<B> {
             resumed: s.resumed,
             cached: s.cached,
             created: s.created,
-            salt,
+            scope,
             pin: s.pin,
             priority: s.priority,
             key: s.key,
@@ -3588,7 +3588,7 @@ impl<B: ModelStep> Sched<B> {
     fn look(&mut self, k: usize) {
         if (self.free.is_none() || self.names()) && self.waiting[k].head_names.is_none() && self.waiting[k].swapped.is_none() {
             let s = &self.waiting[k];
-            let v = block_names(block_root(s.salt), head_of(s));
+            let v = block_names(block_root(s.scope), head_of(s));
             self.waiting[k].head_names = Some(v);
         }
         let s = &self.waiting[k];
@@ -3604,7 +3604,7 @@ impl<B: ModelStep> Sched<B> {
         } else {
             self.kept
                 .iter()
-                .filter(|k| k.salt == s.salt)
+                .filter(|k| k.scope == s.scope)
                 .map(|k| (common(&k.tokens, head_of(s)), k.tokens.len()))
                 .filter(|&(n, kept)| n >= KEEP_LEAST && 2 * n >= kept)
                 .map(|x| x.0)
@@ -3925,7 +3925,7 @@ impl<B: ModelStep> Sched<B> {
             s.pages.clear();
             s.done = 0;
             s.published = 0;
-            s.chain = block_root(s.salt);
+            s.chain = block_root(s.scope);
             s.head_names = None;
             // (as `unrun` has it)
             s.ahead = Default::default();
@@ -4027,7 +4027,7 @@ impl<B: ModelStep> Sched<B> {
         for s in self.waiting.iter_mut() {
             if let Some(t) = s.swapped.take() {
                 self.be.swap_drop(t, &mut self.store);
-                (s.done, s.published, s.chain, s.head_names, s.prefilling) = (0, 0, block_root(s.salt), None, true);
+                (s.done, s.published, s.chain, s.head_names, s.prefilling) = (0, 0, block_root(s.scope), None, true);
                 if replay {
                     Self::replay_of(s);
                 }
@@ -4456,7 +4456,7 @@ impl<B: ModelStep> Sched<B> {
         let head = &s.tokens[..s.tokens.len().saturating_sub(1)];
         self.active.iter().any(|a| {
             let upto = a.done + chunk;
-            a.salt == s.salt && a.prefilling && upto <= a.tokens.len().min(head.len()) && a.tokens[..upto] == head[..upto]
+            a.scope == s.scope && a.prefilling && upto <= a.tokens.len().min(head.len()) && a.tokens[..upto] == head[..upto]
         })
     }
 
@@ -4617,7 +4617,7 @@ impl<B: ModelStep> Sched<B> {
             let first = s.ran.is_none();
             s.ran.get_or_insert_with(std::time::Instant::now);
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
-            let root = block_root(s.salt);
+            let root = block_root(s.scope);
             let most = head_of(&s).len() / PAGE;
             let mut hit = self.pager.lookup_in(root, &s.tokens, most);
             // (and after them, the blocks the host tier holds of it, copied back where that costs less than their recompute)
@@ -5066,7 +5066,7 @@ impl<B: ModelStep> Sched<B> {
         }
         if self.names() && self.waiting[k].head_names.is_none() {
             let s = &self.waiting[k];
-            let v = block_names(block_root(s.salt), head_of(s));
+            let v = block_names(block_root(s.scope), head_of(s));
             self.waiting[k].head_names = Some(v);
         }
         let keys = self.waiting[k].head_names.clone().unwrap_or_default();
@@ -5082,7 +5082,7 @@ impl<B: ModelStep> Sched<B> {
             }
         }
         let held_by = if self.waiting[k].scored.is_some() { Vec::new() } else { self.waiting[k].tokens.clone() };
-        let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].salt, &keys)? else { return Ok(false) };
+        let Some((slot, held)) = self.take_slot(&held_by, self.waiting[k].scope, &keys)? else { return Ok(false) };
         let lost = self.be.window_lost(slot, &keys, held);
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
@@ -5131,7 +5131,7 @@ impl<B: ModelStep> Sched<B> {
         s.pages = vec![slot];
         // (what it holds in full blocks has its names already: they are the names of these tokens)
         s.published = if self.names() { held / PAGE } else { 0 };
-        s.chain = s.published.checked_sub(1).and_then(|b| keys.get(b)).copied().unwrap_or_else(|| block_root(s.salt));
+        s.chain = s.published.checked_sub(1).and_then(|b| keys.get(b)).copied().unwrap_or_else(|| block_root(s.scope));
         s.head_names = None;
         (s.done, s.prefilling) = (held, true);
         s.found(held);
@@ -5183,7 +5183,7 @@ impl<B: ModelStep> Sched<B> {
             self.be.swap_drop(ticket, &mut self.store);
             let replay = self.replay;
             let s = &mut self.waiting[k];
-            (s.swapped, s.done, s.published, s.chain, s.head_names, s.prefilling) = (None, 0, 0, block_root(s.salt), None, true);
+            (s.swapped, s.done, s.published, s.chain, s.head_names, s.prefilling) = (None, 0, 0, block_root(s.scope), None, true);
             if replay {
                 Self::replay_of(s);
             }
@@ -5417,7 +5417,7 @@ impl<B: ModelStep> Sched<B> {
         self.give_back(&mut s)?;
         s.done = 0;
         s.published = 0;
-        s.chain = block_root(s.salt);
+        s.chain = block_root(s.scope);
         // (its tokens are more than they were when it came)
         s.head_names = None;
         s.prefilling = true;
@@ -5514,16 +5514,16 @@ impl<B: ModelStep> Sched<B> {
                 self.be.adapter(slot, 0)?;
                 // (the start it has in common with another conversation of its scope, kept or running: a start requests share)
                 let tokens = s.tokens[..held].to_vec();
-                let others = self.kept.iter().filter(|k| k.salt == s.salt).map(|k| common(&k.tokens, &tokens));
-                let running = self.active.iter().filter(|a| a.salt == s.salt).map(|a| common(&a.tokens[..a.done.min(a.tokens.len())], &tokens));
+                let others = self.kept.iter().filter(|k| k.scope == s.scope).map(|k| common(&k.tokens, &tokens));
+                let running = self.active.iter().filter(|a| a.scope == s.scope).map(|a| common(&a.tokens[..a.done.min(a.tokens.len())], &tokens));
                 let shared = others.chain(running).max().filter(|&n| n >= KEEP_LEAST).unwrap_or(0);
-                for k in self.kept.iter_mut().filter(|k| k.salt == s.salt) {
+                for k in self.kept.iter_mut().filter(|k| k.scope == s.scope) {
                     let n = common(&k.tokens, &tokens);
                     if n >= KEEP_LEAST {
                         k.shared = k.shared.max(n);
                     }
                 }
-                self.kept.push_back(Kept { slot, tokens, salt: s.salt, pinned, shared });
+                self.kept.push_back(Kept { slot, tokens, scope: s.scope, pinned, shared });
             } else {
                 self.be.release(&[slot])?;
                 let free = self.free.as_mut().expect("a slot step");
@@ -7853,7 +7853,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -8041,7 +8041,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -8318,7 +8318,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -8353,7 +8353,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -10278,7 +10278,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -10369,7 +10369,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -10918,7 +10918,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -11071,7 +11071,7 @@ pub(crate) mod tests {
             resumed: resumed.clone(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority,
             key: 0,
@@ -11160,7 +11160,7 @@ pub(crate) mod tests {
             resumed: resumed.clone(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority,
             key,
@@ -11746,7 +11746,7 @@ pub(crate) mod tests {
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: 0,
+                    scope: 0,
                     pin: 0,
                     priority: 0,
                     key: 0,
@@ -11792,7 +11792,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -11871,7 +11871,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -11990,7 +11990,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -12060,7 +12060,7 @@ pub(crate) mod tests {
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: 0,
+                    scope: 0,
                     pin: 0,
                     priority: 0,
                     key: 0,
@@ -12116,7 +12116,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -12148,7 +12148,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -12238,7 +12238,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -14091,7 +14091,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -14179,7 +14179,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 5,
+            scope: 5,
             pin: 0,
             priority: 0,
             key: 0,
@@ -14205,7 +14205,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: created.clone(),
-                salt: 0,
+                scope: 0,
                 pin,
                 priority: 0,
                 key: 0,
@@ -14434,7 +14434,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -14444,8 +14444,8 @@ pub(crate) mod tests {
         (collect(&rx).0, cached.load(Relaxed))
     }
 
-    /// A request of `n` tokens after `prompt` in the scope `salt`, run to its end: its tokens, and the prompt tokens it found in the cache.
-    fn ask_in<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], n: usize, salt: u64) -> (Vec<u32>, u32) {
+    /// A request of `n` tokens after `prompt` in the scope `scope`, run to its end: its tokens, and the prompt tokens it found in the cache.
+    fn ask_in<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], n: usize, scope: u64) -> (Vec<u32>, u32) {
         let (tx, rx) = channel();
         let cached = Arc::new(AtomicU32::new(0));
         s.submit(Submit {
@@ -14456,7 +14456,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt,
+            scope,
             pin: 0,
             priority: 0,
             key: 0,
@@ -14796,7 +14796,7 @@ pub(crate) mod tests {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -14818,7 +14818,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -15215,11 +15215,11 @@ pub(crate) mod tests {
         assert_eq!(Sched::new(Fake::new(12, 32), 1).in_context(Context::new()).host_tier(0).host_tier_state(), (false, None));
     }
 
-    /// A kept sequence is its scope's (`Submit::salt`): a request of another scope that begins with its very tokens runs from its first token in another slot, and is told
+    /// A kept sequence is its scope's (`Submit::scope`): a request of another scope that begins with its very tokens runs from its first token in another slot, and is told
     /// it found nothing; the next request of the scope still goes on in it. On pages the same: a scope's pages are not another's.
     #[test]
     fn a_kept_sequence_is_found_by_its_scope_alone() {
-        fn ask<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], salt: u64) -> (Vec<u32>, u32) {
+        fn ask<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], scope: u64) -> (Vec<u32>, u32) {
             let (tx, rx) = channel();
             let cached = Arc::new(AtomicU32::new(0));
             s.submit(Submit {
@@ -15230,7 +15230,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: Default::default(),
-                salt,
+                scope,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -15338,7 +15338,7 @@ pub(crate) mod tests {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin,
                 priority: 0,
                 key: 0,
@@ -15479,7 +15479,7 @@ pub(crate) mod tests {
                 resumed: resumed.clone(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,

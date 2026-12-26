@@ -816,7 +816,7 @@ fn sched(a: &Args) -> Result<()> {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,

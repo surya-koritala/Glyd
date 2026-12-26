@@ -324,7 +324,7 @@ fn serve(e: &mut crate::dynamic::Dyn, prompts: &[Vec<u32>], adapter: &dyn Fn(usi
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,

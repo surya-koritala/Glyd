@@ -57,22 +57,22 @@ pub const LOOKUP_CASES: &[&str] = &[
     "ernie",
 ];
 
-/// The replies of `s` to the prompts of `asks`, each with a request of its own. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks
+/// The replies of `s` to the prompts of `asks`, each with a request of its own. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `scope`: the scope their blocks
 /// and states are named in.
 pub(super) fn replies_of(
     s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
     asks: &[(Vec<u32>, crate::sched::Reply)],
     wait: usize,
-    salt: u64,
+    scope: u64,
 ) -> Result<Vec<Vec<u32>>> {
-    replies_after(s, asks, salt, |s, _| (0..wait).try_for_each(|_| s.tick()))
+    replies_after(s, asks, scope, |s, _| (0..wait).try_for_each(|_| s.tick()))
 }
 
 /// `replies_of`, with `after` run once each request is given to the scheduler (its place in `asks`), before the next one is.
 fn replies_after(
     s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
     asks: &[(Vec<u32>, crate::sched::Reply)],
-    salt: u64,
+    scope: u64,
     mut after: impl FnMut(&mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>, usize) -> Result<()>,
 ) -> Result<Vec<Vec<u32>>> {
     use crate::sched::{Ev, Finish, Submit};
@@ -89,7 +89,7 @@ fn replies_after(
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt,
+            scope,
             pin: 0,
             priority: 0,
             key: 0,
@@ -398,16 +398,16 @@ impl By {
     }
 }
 
-/// The replies of `s` to the prompts `ps`, each asked with `reply`. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `salt`: the scope their blocks and states
+/// The replies of `s` to the prompts `ps`, each asked with `reply`. `wait`: the steps run between one prompt's coming and the next one's; 0, all at once. `scope`: the scope their blocks and states
 /// are named in.
 fn replies_at_once(
     s: &mut crate::sched::Sched<&mut dyn crate::sched::ModelStep>,
     ps: &[Vec<u32>],
     reply: &crate::sched::Reply,
     wait: usize,
-    salt: u64,
+    scope: u64,
 ) -> Result<Vec<Vec<u32>>> {
-    replies_of(s, &ps.iter().map(|p| (p.clone(), reply.clone())).collect::<Vec<_>>(), wait, salt)
+    replies_of(s, &ps.iter().map(|p| (p.clone(), reply.clone())).collect::<Vec<_>>(), wait, scope)
 }
 
 /// The draft head with as many guesses as pay, which the scheduler finds by trials of plain steps whose rows the head reads after them (`sched::Trial`), on the engine `e` as a server has it: one sequence,
@@ -1659,10 +1659,10 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let mut s = Sched::new(step, slots).keeping(true);
         // (every guess run, whatever the steps took: replies with none can have a draft head found slower than plain steps, which are then launched ahead with no guesses in them)
         s.heads_most(Some(usize::MAX));
-        for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
+        for (scope, reply) in [(1u64, &undrafted), (2, &greedy)] {
             let mut got = Vec::new();
             for some in few.chunks(at_once) {
-                got.extend(ask(&mut s, some, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?);
+                got.extend(ask(&mut s, some, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, scope)?);
             }
             // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
             s.knowing(few.iter().zip(&got).map(|(p, r)| p.iter().chain(r).copied().collect()).collect());
@@ -1670,15 +1670,15 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         }
         let [_, guessed, right] = s.stats.drafts;
         drop(s);
-        let read = |salt: u64, replies: Vec<Vec<u32>>| -> Result<Vec<_>> {
+        let read = |scope: u64, replies: Vec<Vec<u32>>| -> Result<Vec<_>> {
             let of = |(p, r): (&Vec<u32>, Vec<u32>)| {
                 let all: Vec<u32> = p.iter().chain(&r).copied().collect();
-                let keys = crate::kv::block_names(crate::kv::block_root(salt), &all);
+                let keys = crate::kv::block_names(crate::kv::block_root(scope), &all);
                 Ok((e.kept_states(&keys, BOUNDARY)?, r))
             };
             few.iter().zip(replies).map(of).collect()
         };
-        let kept = kept.into_iter().zip(1..).map(|(r, salt)| read(salt, r)).collect::<Result<Vec<_>>>()?;
+        let kept = kept.into_iter().zip(1..).map(|(r, scope)| read(scope, r)).collect::<Result<Vec<_>>>()?;
         let (mut held, mut same) = (0, 0);
         for ((a, ra), (b, rb)) in kept[0].iter().zip(&kept[1]).filter(|(a, b)| a.1 == b.1 || !exact) {
             for (x, y) in a.iter().zip(b).filter_map(|(x, y)| x.as_ref().zip(y.as_ref())) {
