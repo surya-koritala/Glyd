@@ -10212,7 +10212,7 @@ mod tests {
                         resumed: Default::default(),
                         cached: Default::default(),
                         created: Default::default(),
-                        salt: 0,
+                        scope: 0,
                         pin: 0,
                         priority: 0,
                         key: 0,
@@ -11702,7 +11702,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -11902,7 +11902,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
             Ok(())
         };
         let mut rx = Vec::new();
-        for (salt, prompt, n) in asked {
+        for (scope, prompt, n) in asked {
             let (tx, r) = std::sync::mpsc::channel();
             let cached = Arc::new(AtomicU32::new(0));
             sched.submit(Submit {
@@ -11913,7 +11913,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: Default::default(),
-                salt: *salt,
+                scope: *scope,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -12648,7 +12648,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -13838,7 +13838,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -14080,7 +14080,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         progress: false,
         adapter: 0,
     };
-    let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, salt: u64| -> Result<(Vec<u32>, usize)> {
+    let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, scope: u64| -> Result<(Vec<u32>, usize)> {
         let (tx, rx) = std::sync::mpsc::channel();
         let cached = Arc::new(AtomicU32::new(0));
         sched.submit(Submit {
@@ -14091,7 +14091,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt,
+            scope,
             pin: 0,
             priority: 0,
             key: 0,
@@ -14450,7 +14450,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: 0,
+                    scope: 0,
                     pin: 0,
                     priority: 0,
                     key: 0,
@@ -14668,7 +14668,7 @@ fn sample_routes(
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -15176,7 +15176,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -15333,7 +15333,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: 0,
+                    scope: 0,
                     pin: 0,
                     priority: 0,
                     key: 0,
@@ -16319,7 +16319,7 @@ pub(crate) fn served_at_once(
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,

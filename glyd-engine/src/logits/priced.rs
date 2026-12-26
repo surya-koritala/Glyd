@@ -74,7 +74,7 @@ pub(super) fn poor_rate_mends(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt: scope.get(),
+            scope: scope.get(),
             pin: 0,
             priority: 0,
             key: 0,
