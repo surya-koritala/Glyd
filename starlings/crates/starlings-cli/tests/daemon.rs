@@ -5077,7 +5077,7 @@ fn pipeline_fake_engine_a_request_past_the_sessions_waits_and_a_client_that_leav
     // (over a link of 40 ms a round trip, an answer of 40 tokens takes more than a second)
     let link = Some(Duration::from_millis(20));
     let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], link, 0);
-    let (alone, _) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+    let (alone, by_itself) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
     assert!(alone.trim_end().ends_with("data: [DONE]"), "{alone}");
     // N + 1 requests with N = 1 session: the second waits for the first's slow chunk (6.5 s).
     let (first, second) = thread::scope(|threads| {
@@ -5133,7 +5133,11 @@ fn pipeline_fake_engine_a_request_past_the_sessions_waits_and_a_client_that_leav
     thread::sleep(Duration::from_millis(200));
     let (again, waited) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
     assert_eq!(sse_text(&again), sse_text(&alone));
-    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    // (against the same request alone, for a busy machine takes seconds for that one too)
+    assert!(
+        waited < by_itself + Duration::from_secs(3),
+        "{waited:?}, and {by_itself:?} alone"
+    );
     cluster.stop();
 }
 
