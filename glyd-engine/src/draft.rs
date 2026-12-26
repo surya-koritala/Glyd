@@ -672,6 +672,8 @@ pub struct Lengths {
     /// The guesses of a block of each length, the shortest first. Fewer than two: there is nothing to choose, and nothing here changes anything.
     guesses: Vec<usize>,
     sizes: [OfSize; LADDER.len()],
+    /// The one of `guesses` that every block has, whatever the rounds say (a development build's GLYD_ENGINE_BLOCK_LENGTH, `Lengths::asked`); None: the length is chosen.
+    held: Option<usize>,
 }
 
 /// The lengths at a number of users: the one kept (by its place in `Lengths::guesses`), whether any ran there, what is known of each, the try that goes on, and the rounds in a row for which no block was asked.
@@ -760,6 +762,23 @@ impl Lengths {
         Lengths { guesses, ..Default::default() }
     }
 
+    /// The same with the length held that a development build's GLYD_ENGINE_BLOCK_LENGTH names, by its guesses: two runs of one engine may settle on two lengths, and what is compared between them is to
+    /// have the same one in both. Says at the start what it holds, or that no block has so many guesses.
+    pub fn asked(self) -> Lengths {
+        let Some(word) = crate::tune!("GLYD_ENGINE_BLOCK_LENGTH") else { return self };
+        let of = self.hold(word.parse().unwrap_or(0));
+        match of.held {
+            Some(l) => eprintln!("glyd: the draft model's blocks are held at {} guesses (GLYD_ENGINE_BLOCK_LENGTH)", of.guesses[l]),
+            None => eprintln!("glyd: GLYD_ENGINE_BLOCK_LENGTH={word} holds nothing: the lengths to choose from are {:?}", of.guesses),
+        }
+        of
+    }
+
+    fn hold(self, guesses: usize) -> Lengths {
+        let held = self.guesses.iter().position(|&g| g == guesses).filter(|_| self.guesses.len() > 1);
+        Lengths { held, ..self }
+    }
+
     /// Whether there is a length to choose.
     pub fn chosen(&self) -> bool {
         self.guesses.len() > 1
@@ -776,6 +795,10 @@ impl Lengths {
         let (n, size) = (self.guesses.len(), Pace::size(users));
         if n < 2 {
             return usize::MAX;
+        }
+        if let Some(at) = self.held {
+            (self.sizes[size].at, self.sizes[size].ran) = (at, true);
+            return self.guesses[at];
         }
         if !self.sizes[size].ran {
             // (the length kept at the nearest number of users that ran, or at first the block the drafter was made with)
@@ -868,7 +891,7 @@ impl Lengths {
     /// Whether a length is left that had no try at a number of users since the head was tried last: it is not known then whether the head pays with it.
     pub fn open(&self, users: usize) -> bool {
         let (n, z) = (self.guesses.len(), &self.sizes[Pace::size(users)]);
-        n > 1 && (0..n).any(|l| (l != z.at || !z.ran) && !z.of[l].known)
+        n > 1 && self.held.is_none() && (0..n).any(|l| (l != z.at || !z.ran) && !z.of[l].known)
     }
 
     /// The head is tried again after it was left: each length is to have its try before it is left once more, for the texts may be others.
@@ -2443,6 +2466,28 @@ mod tests {
         for lengths in [vec![], vec![15]] {
             let mut l = Lengths::new(lengths);
             assert_eq!((l.pick(4, 4, false), l.kept(4), l.saw(4, 4, 15, 1000, 9, &Pace::even(), None), l.open(4)), (usize::MAX, None, Round::Kept, false));
+        }
+    }
+
+    /// A length that is held is every block's at every number of users, however much better another one's rounds are, and no other has a try; one that no block has holds nothing.
+    #[test]
+    fn a_length_that_is_held_is_never_left() {
+        let (many, took) = (|g: usize| 1.0 + 0.3 * g as f32, |_| 0.7);
+        for held in [3, 7, 15] {
+            let mut l = Lengths::new(vec![3, 7, 15]).hold(held);
+            for users in [1, 16, 32] {
+                for round in 0..3000 {
+                    assert_eq!(l.pick(users, users, round % 7 == 0), held, "{users} users, round {round}");
+                    let ns = (many(held) * 1e6) as u64;
+                    assert_eq!(l.saw(users, users, held, ns, users + users / 2, &Pace::even(), Some(1e6)), Round::Kept);
+                }
+                assert_eq!((l.kept(users), l.open(users)), (Some(held), false));
+            }
+        }
+        // (the same rounds settle on another one where nothing is held, as they do where the word names no length)
+        for mut l in [Lengths::new(vec![3, 7, 15]), Lengths::new(vec![3, 7, 15]).hold(5)] {
+            blocks(&mut l, 16, 2000, 6, many, took);
+            assert_eq!(l.kept(16), Some(3));
         }
     }
 

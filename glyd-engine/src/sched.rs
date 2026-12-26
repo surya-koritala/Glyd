@@ -2619,7 +2619,7 @@ impl<B: ModelStep> Sched<B> {
             heads_say: false,
             heads_mute: false,
             heads_pace: crate::draft::HeadPace::by_passes(one_pass, &lengths),
-            lengths: crate::draft::Lengths::new(lengths),
+            lengths: crate::draft::Lengths::new(lengths).asked(),
             block_ran: 0,
             #[cfg(test)]
             block_price: None,
