@@ -99,7 +99,8 @@ static void select_case(Rng& r, const SelCase& c) {
         esc[e] = r.f(0.5f, 1.5f);
     }
     const int n = E <= 256 ? 8 : E <= 512 ? 16 : 32;
-    auto kernel = n == 8 ? moe_select8 : n == 16 ? moe_select16 : moe_select32;
+    // (the choice by the warp's reductions; `forms_case` holds the other form to it)
+    auto kernel = n == 8 ? moe_choose8 : n == 16 ? moe_choose16 : moe_choose32;
     launch(Dim3{(unsigned)(T + 3) / 4, 1, 1}, Dim3{128, 1, 1}, kernel, (const float*)lg, c.bias ? (const float*)bias : (const float*)nullptr, c.escale ? (const float*)esc : (const float*)nullptr, ids, wts, T, E, k, c.flags, c.scale);
     int bad_ids = 0, bad_w = 0;
     for (int t = 0; t < T; t++) {
@@ -134,6 +135,28 @@ static void select_case(Rng& r, const SelCase& c) {
         }
     }
     CHECK(bad_ids == 0 && bad_w == 0, "moe_select T %d E %d k %d flags %d bias %d escale %d ties %d: %d ids, %d weights off of %d", T, E, k, c.flags, c.bias, c.escale, c.ties, bad_ids, bad_w, T * k);
+}
+
+// The choice by the warp's reductions (moe_choose8 to 80, here by the exchanges of a GPU without them) against the choice by exchanges between the lanes: the same experts and every bit of their weights, for any flags,
+// on rows of ordinary logits, many equal ones, zeros of both signs, some that are not numbers and all but three out of the choice; with experts whose bias takes them out.
+static void forms_case(Rng& r, int E, int k, int flags, bool biased) {
+    const int T = 7, wide = E * ((flags & MOE_TWO) ? 2 : 1);
+    Mem lm((size_t)T * wide * 4), bm((size_t)E * 4), im((size_t)2 * T * k * 8), wm((size_t)2 * T * k * 4);
+    auto *lg = lm.as<float>(), *bias = bm.as<float>(), *wts = wm.as<float>();
+    auto* ids = im.as<long long>();
+    for (int t = 0; t < T; t++)
+        for (int i = 0; i < wide; i++) {
+            const float v = 1.3f * r.n(), q = std::round(v * 4.f) / 4.f;
+            lg[(size_t)t * wide + i] = t < 2 ? v : t < 4 ? q : t == 4 ? (i % 2 ? -0.f : 0.f) : t == 5 ? (i % 3 ? NAN : v) : (i % ((wide + 2) / 3) ? -INFINITY : v);
+        }
+    for (int e = 0; e < E; e++) bias[e] = e % 41 == 7 ? -1e30f : e % 41 == 23 ? -INFINITY : std::round(r.f(-0.5f, 0.5f) * 8.f) / 8.f;
+    const int n = E <= 256 ? 0 : E <= 512 ? 1 : E <= 1024 ? 2 : 3;
+    decltype(&moe_select8) by[2][4] = {{moe_select8, moe_select16, moe_select32, moe_select80}, {moe_choose8, moe_choose16, moe_choose32, moe_choose80}};
+    for (int f = 0; f < 2; f++)
+        launch(Dim3{(unsigned)(T + 3) / 4, 1, 1}, Dim3{128, 1, 1}, by[f][n], (const float*)lg, biased ? (const float*)bias : (const float*)nullptr, (const float*)nullptr, ids + (size_t)f * T * k, wts + (size_t)f * T * k, T, E, k,
+               flags, 2.5f);
+    const bool same = !std::memcmp(ids, ids + (size_t)T * k, (size_t)T * k * 8) && !std::memcmp(wts, wts + (size_t)T * k, (size_t)T * k * 4);
+    CHECK(same, "moe_choose E %d k %d flags %#x bias %d: not the experts or the weights of moe_select", E, k, flags, biased);
 }
 
 // ---- moe_act and moe_add: against the formulas ----------------------------------------------------------------------------------------------
@@ -1166,6 +1189,13 @@ int main(int argc, char** argv) {
         select_case(r, {5, 64, 8, SIG & ~MOE_RENORM, false, false, ties, 1.f});  // (no renormalization)
         select_case(r, {5, 64, 8, 0, false, false, ties, 1.f});
     }
+    const int GROUPS = (8 << MOE_GROUPS_SHIFT) | (4 << MOE_KEEP_SHIFT);
+    for (int E : {1, 5, 48, 256, 288, 1000, 2560})
+        for (int k : {1, 8, 32})
+            for (int flags : {SOFT, 0, MOE_CHOSEN | MOE_RENORM, SIG, SIG | MOE_LBIAS, SIG | MOE_TWO, MOE_SQRTSP | MOE_RENORM | MOE_WBF16, SIG | GROUPS, SIG | GROUPS | MOE_GZERO})
+                if (k <= E && (!(flags & GROUPS) || (E % 8 == 0 && E > 8)) && (E == 48 || E == 288 || flags == SOFT || flags == SIG))
+                    for (bool biased : {false, true})
+                        if (biased || !(flags & MOE_LBIAS)) forms_case(r, E, k, flags, biased);
     // the activation: SwiGLU (plain, and GLM's clamp of 10), GELU (Gemma 4), relu squared (Nemotron 3, in place too); sizes of the models and the edges
     for (int I : {8, 64, 512, 704, 2048}) {
         act_case(r, 3, I, MOE_SILU, INFINITY, false);

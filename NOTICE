@@ -63,3 +63,7 @@ contributors) as vLLM and SGLang run it. The head of the file says what was take
 The delta rule with a decay for each key channel of a prompt in two passes, glyd-engine/kernels/delta_channels.cu, follows vLLM's chunk_kda (vllm/models/glm5next/nvidia/ops/third_party/kda/kernels.py; Apache
 License 2.0; Copyright contributors to the vLLM project), whose code is taken from flash-linear-attention (MIT License; Copyright (c) 2023-2025, Songlin Yang, Yu Zhang). The head of the file says what was taken
 and what was changed.
+
+The rounds of a router's choice by a warp's reductions, `moe_rounds` in glyd-engine/kernels/moe.cu, are written after vLLM's selectTopkFullWarp (csrc/moe/topk_softmax_kernels.cu; Apache License 2.0; Copyright
+(c) 2024, The vLLM team), adapted there from TensorRT-LLM (cpp/tensorrt_llm/kernels/mixtureOfExperts/moe_kernels.cu; Apache License 2.0; Copyright (c) 1993-2023 NVIDIA CORPORATION & AFFILIATES), changed to choice
+scores that may be below zero and to our kernel's scores and weights. The comment above the function says what was taken and what was changed.

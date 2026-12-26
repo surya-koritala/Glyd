@@ -1068,6 +1068,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("no-weights"),
     DevFlag::value("none"),
     DevFlag::value("note"),
+    DevFlag::value("of"),
     DevFlag::switch("one"),
     DevFlag::value("only"),
     DevFlag::value("ops"),

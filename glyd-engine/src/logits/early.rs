@@ -1,6 +1,6 @@
 //! `earlycheck`: a model's steps whose launches begin before the launch before them has ended, bit for bit against the same steps with every launch waiting for that end (src/device.rs `begins_early`).
 //!
-//! `earlycheck CASE [--dir MODEL] [--level L] [--ctx N] [--chunk N] [--k 3] [--rows 1,2,3] [--prompt N] [--plant all|border|NAME,NAME] [--steps N]`: the model in --dir, or without one a random one of the case. As many
+//! `earlycheck CASE [--dir MODEL] [--level L] [--ctx N] [--chunk N] [--k 3] [--rows 1,2,3] [--prompt N] [--plant all|border|NAME,NAME] [--of early|choice] [--steps N]`: the model in --dir, or without one a random one of the case. As many
 //! sequences as the most rows asked for (64) read a prompt each, the first one a whole pass's; then a step of every number of rows from 1 to 64 that decode, and with a draft head that follows them (--k, its most
 //! guesses) steps of a token and its guesses each, every one kept, with the head's passes behind each step. All tokens are given, so that every way reads the same. A number is made of all the bits of every row's
 //! logits, the head's too, and those with launches that begin early have to be those with none: without graphs, and again with every graph captured and replayed, several times each, since a launch that reads what the
@@ -11,6 +11,9 @@
 //! its process, and the next ones go on in another. The last plant is the border (`border`): every launch of a kernel that has no wait of its own, such as a product of a prompt's pass, begun early by force right
 //! behind a kernel that lets the next one begin. It has to fail as well: what keeps such a launch behind the end of the one before it is that it does not ask to begin early (src/device.rs, above `LAST`).
 //!
+//! `--of choice`: the same check of something else that must not move a bit: a router's choice by the warp's own reductions against the choice by exchanges (src/moe.rs `choose_by`), whose plant is every weight one
+//! bit too large. Everything else, launches that begin early among it, is the same on both sides.
+//!
 //! `--steps N`: the time of a step, and of the head's passes behind it, at 1, 4, 16 and 64 rows, both ways by turns.
 
 use super::{draft_model, level_layout, load_drafting_dyn, load_dyn, random_dyn_routed, room, DynOpts};
@@ -20,6 +23,7 @@ use crate::dynamic::early::{told, TOLD};
 use crate::dynamic::Dyn;
 use crate::early::{Kind, Plant};
 use crate::ffi::{err, Error, Result};
+use crate::moe::{choose_by, Choice};
 use crate::sched::{Followed, ModelStep, PrefillJob, Row};
 use std::io::BufRead;
 use std::path::Path;
@@ -40,8 +44,50 @@ const BORDER: &str = "border";
 /// How long a plant's steps may take before one of its launches counts as waiting for ever.
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// What is compared: steps that have it with the same steps without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    /// Launches that begin before the one before them has ended.
+    Early,
+    /// A router's choice by the warp's own reductions.
+    Choice,
+}
+
+/// A planted fault: in the launches (`early::Plant`), or in every router's choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Launches(Plant),
+    Choice,
+}
+
+impl Of {
+    fn named(name: &str) -> Result<Of> {
+        match name {
+            "early" => Ok(Of::Early),
+            "choice" => Ok(Of::Choice),
+            _ => err(format!("--of {name}: early or choice")),
+        }
+    }
+
+    /// From here on without it, or again as this engine has it.
+    fn leave_out(self, out: bool) {
+        match self {
+            Of::Early => hold_early(out),
+            Of::Choice => choose_by(if out { Choice::Exchanges } else { Choice::Taken }),
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Of::Early => "launches that begin early",
+            Of::Choice => "the choice by reductions",
+        }
+    }
+}
+
 /// What every way runs.
 struct Plan {
+    of: Of,
     text: Vec<u32>,
     rows: Vec<usize>,
     prompt: usize,
@@ -78,7 +124,7 @@ pub fn check(a: &Args) -> Result<()> {
         None => (0..997u32).map(|i| 3 + (i * 7919) % (vocab - 3)).collect(),
     };
     let whole = ModelStep::part(&e);
-    let plan = Plan { text, rows, prompt: a.num("prompt", whole)?.clamp(1, whole), guesses };
+    let plan = Plan { of: Of::named(a.flag("of").unwrap_or("early"))?, text, rows, prompt: a.num("prompt", whole)?.clamp(1, whole), guesses };
     if a.has("plant") {
         return planted(a, case, &mut e, &plan);
     }
@@ -223,24 +269,50 @@ fn apart<'a>(a: &'a Told, b: &Told) -> (usize, usize, Option<&'a str>) {
     (other.iter().map(|o| o.1).sum(), a.iter().map(|x| x.1.len()).sum(), other.iter().find(|o| o.1 > 0).map(|o| o.0))
 }
 
-/// The plan's passes with every launch waiting for the end of the one before it (`held`), or with those that begin early.
-fn ran(e: &mut Dyn, plan: &Plan, graphs: bool, held: bool) -> Result<(Told, Vec<Kind>)> {
-    hold_early(held);
-    let r = e.watched(None, |e| e.graphs_anew(graphs).and_then(|()| run(e, plan)));
-    hold_early(false);
+/// The plan's passes without what is compared (`without`), or with it, and the kernels whose launches have it.
+fn ran(e: &mut Dyn, plan: &Plan, graphs: bool, without: bool) -> Result<(Told, Vec<Kind>)> {
+    plan.of.leave_out(without);
+    let r = told_with(e, plan, graphs, None);
+    plan.of.leave_out(false);
     r
 }
 
-/// The launches that begin early against those that wait, one way: how many comparisons failed.
+/// The plan's passes as everything is set, but for a planted fault.
+fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Result<(Told, Vec<Kind>)> {
+    let plant = match fault {
+        Some(Fault::Launches(plant)) => Some(plant),
+        _ => None,
+    };
+    if fault == Some(Fault::Choice) {
+        choose_by(Choice::Planted);
+    }
+    let mut passes = || e.watched(plant, |e| e.graphs_anew(graphs).and_then(|()| run(e, plan)));
+    // (the names are asked for only where they are what is told: a launch that is noted is a little later)
+    let (r, names) = match plan.of {
+        Of::Early => (passes(), Vec::new()),
+        Of::Choice => crate::dev::launched_in(passes),
+    };
+    if fault == Some(Fault::Choice) {
+        choose_by(Choice::Taken);
+    }
+    let (told, early) = r?;
+    Ok(match plan.of {
+        Of::Early => (told, early),
+        Of::Choice => (told, names.into_iter().filter(|n| n.starts_with("moe_choose")).map(|name| Kind { kernel: 0, name, launches: 0 }).collect()),
+    })
+}
+
+/// The steps that have what is compared against those without, one way: how many comparisons failed.
 fn both(case: &str, e: &mut Dyn, plan: &Plan, graphs: bool) -> Result<usize> {
-    let (as_ever, _) = ran(e, plan, graphs, true)?;
+    let of = plan.of.words();
+    let (as_ever, had) = ran(e, plan, graphs, true)?;
+    if let Some(k) = had.first() {
+        println!("FAIL {case} {}: the steps without {of} have it too ({})", way(graphs), k.name);
+        return Ok(1);
+    }
     let (off, all, first) = apart(&as_ever, &ran(e, plan, graphs, true)?.0);
     if off > 0 {
-        println!(
-            "FAIL {case} {}: {off} of {all} rows are others the second time, before any launch begins early (the first: {})",
-            way(graphs),
-            first.unwrap_or("")
-        );
+        println!("FAIL {case} {}: {off} of {all} rows are others the second time without {of} (the first: {})", way(graphs), first.unwrap_or(""));
         return Ok(1);
     }
     let (mut fails, mut kinds) = (0, Vec::new());
@@ -248,30 +320,28 @@ fn both(case: &str, e: &mut Dyn, plan: &Plan, graphs: bool) -> Result<usize> {
         let (early, begun) = ran(e, plan, graphs, false)?;
         let (off, all, first) = apart(&as_ever, &early);
         if off > 0 {
-            println!(
-                "FAIL {case} {}, time {n}: {off} of {all} rows are not those of launches that wait for the one before (the first: {})",
-                way(graphs),
-                first.unwrap_or("")
-            );
+            println!("FAIL {case} {}, time {n}: {off} of {all} rows with {of} are not those without (the first: {})", way(graphs), first.unwrap_or(""));
             fails += 1;
         }
         kinds = begun;
     }
-    let launches: usize = kinds.iter().map(|k| k.launches).sum();
-    if launches == 0 {
-        println!("FAIL {case} {}: no launch began early, so that nothing was compared", way(graphs));
+    if kinds.is_empty() {
+        println!("FAIL {case} {}: no step had {of}, so that nothing was compared", way(graphs));
         return Ok(fails + 1);
     }
     if fails == 0 {
-        println!(
-            "PASS {case} {}: {all} rows of {} passes, {TIMES} times, every bit; {launches} launches of {} kernels began early",
-            way(graphs),
-            as_ever.len(),
-            kinds.len()
-        );
+        println!("PASS {case} {}: {all} rows of {} passes, {TIMES} times, every bit; {of}: {} kernels", way(graphs), as_ever.len(), kinds.len());
     }
-    kinds.iter().for_each(|k| println!("  {} {}", k.launches, k.name));
+    kinds.iter().for_each(|k| println!("  {}", launches_of(k)));
     Ok(fails)
+}
+
+/// A kernel's name, behind the number of its launches where they were counted.
+fn launches_of(k: &Kind) -> String {
+    match k.launches {
+        0 => k.name.clone(),
+        n => format!("{n} {}", k.name),
+    }
 }
 
 /// `--plant`: every plant in processes of its own, each going on after the plant that ended the one before.
@@ -319,8 +389,14 @@ fn planted(a: &Args, case: &str, e: &mut Dyn, plan: &Plan) -> Result<()> {
     for graphs in [false, true] {
         let (as_ever, _) = ran(e, plan, graphs, true)?;
         let (_, kinds) = ran(e, plan, graphs, false)?;
-        let each = kinds.iter().map(|k| (k.name.as_str(), Plant::Unwaited(k.kernel)));
-        for (kernel, plant) in each.chain([(BORDER, Plant::Forced)]) {
+        let each: Vec<(&str, Fault)> = match plan.of {
+            Of::Early => {
+                let kernels = kinds.iter().map(|k| (k.name.as_str(), Fault::Launches(Plant::Unwaited(k.kernel))));
+                kernels.chain([(BORDER, Fault::Launches(Plant::Forced))]).collect()
+            }
+            Of::Choice => vec![("choice", Fault::Choice)],
+        };
+        for (kernel, fault) in each {
             let name = format!("{kernel} {}", way(graphs));
             if !past {
                 past = name == after;
@@ -331,16 +407,15 @@ fn planted(a: &Args, case: &str, e: &mut Dyn, plan: &Plan) -> Result<()> {
             }
             println!("plant {name}");
             let watch = Limit::new(format!("FAIL {name}: its steps did not end in {} s", LIMIT.as_secs()));
-            match e.watched(Some(plant), |e| e.graphs_anew(graphs).and_then(|()| run(e, plan))) {
+            match told_with(e, plan, graphs, Some(fault)) {
                 Ok((now, begun)) => {
                     let (off, all, first) = apart(&as_ever, &now);
-                    if plant == Plant::Forced {
-                        println!("  begun early by force: {}", if begun.is_empty() { "none" } else { "" });
-                        begun.iter().for_each(|k| println!("  {} {}", k.launches, k.name));
+                    if fault == Fault::Launches(Plant::Forced) {
+                        println!("  begun early by force: {}", begun.iter().map(launches_of).collect::<Vec<_>>().join(", "));
                     }
                     match first {
-                        Some(first) => println!("FAIL {name}: {off} of {all} rows are others where its launches do not wait (the first: {first})"),
-                        None => println!("ok   {name}: every bit of {all} rows is the same where its launches do not wait"),
+                        Some(first) => println!("FAIL {name}: {off} of {all} rows are others with the fault (the first: {first})"),
+                        None => println!("ok   {name}: every bit of {all} rows is the same with the fault"),
                     }
                 }
                 Err(x) => {
@@ -387,7 +462,7 @@ fn times(e: &mut Dyn, plan: &Plan, n: usize) -> Result<()> {
         let mut ms = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
         for turn in 0..4 {
             let early = turn % 2;
-            hold_early(early == 0);
+            plan.of.leave_out(early == 0);
             e.graphs_anew(true)?;
             let mut s = Seqs::new(plan, m);
             for q in 0..m {
@@ -408,14 +483,14 @@ fn times(e: &mut Dyn, plan: &Plan, n: usize) -> Result<()> {
             }
             s.end(e)?;
         }
-        hold_early(false);
+        plan.of.leave_out(false);
         let middle = |v: &mut Vec<f64>| -> f64 {
             v.sort_by(f64::total_cmp);
             v.get(v.len() / 2).copied().unwrap_or(0.0)
         };
         for (i, what) in ["a step", "the draft head's passes behind it"].into_iter().enumerate().take(1 + (plan.guesses > 0) as usize) {
             let [held, early] = [middle(&mut ms[0][i]), middle(&mut ms[1][i])];
-            println!("time {m} rows, {what}: {held:.3} ms where every launch waits, {early:.3} ms where they begin early ({:+.3})", early - held);
+            println!("time {m} rows, {what}: {held:.3} ms without {}, {early:.3} ms with ({:+.3})", plan.of.words(), early - held);
         }
     }
     Ok(())

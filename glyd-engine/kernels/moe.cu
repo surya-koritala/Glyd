@@ -34,6 +34,32 @@ __device__ __forceinline__ float moe_warp_max(float v) {
     return v;
 }
 
+// The largest and the smallest of a warp's whole numbers, on every lane: one instruction from Ampere on, five exchanges elsewhere.
+__device__ __forceinline__ int moe_warp_most(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(MOE_FULL, v);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const int u = __shfl_xor_sync(MOE_FULL, v, o);
+        v = u > v ? u : v;
+    }
+    return v;
+#endif
+}
+__device__ __forceinline__ int moe_warp_least(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(MOE_FULL, v);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const int u = __shfl_xor_sync(MOE_FULL, v, o);
+        v = u < v ? u : v;
+    }
+    return v;
+#endif
+}
+
 // ---- the router ------------------------------------------------------------------------------------------------------------------------
 // logits [T, E] (fp32) = x [T, H] W^T for the router's bf16 W [E, H] and the rows of x (xs elements apart): fp32 sums (two bf16 multiply exactly in fp32), nothing rounded after. Block (2 experts,
 // 8 tokens), 256 threads: 4 warps an expert, each a quarter of its row of W read once for the 8 tokens, the lanes' sums added, then the quarters' in order (more blocks, a shorter chain a warp: a decode
@@ -186,19 +212,57 @@ extern "C" __global__ void __launch_bounds__(128) moe_logits_tiles(const bf16* x
 // kept (equal sums: the smaller group), and an expert of another group is never chosen (DeepSeek-V3's noaux_tc with n_group and topk_group, as Ling runs it);
 // the weights are the chosen experts' own scores as without groups. With MOE_GZERO an expert of another group has a choice score of 0 and is chosen where
 // fewer than k experts of the kept groups are above 0 (the reference's masked_fill of 0.0), the smaller expert first.
-template <int N>
+// BY_WARP: the choices found by the warp's own reductions (`moe_rounds`), the same experts and the same bits of their weights.
+template <int N, bool BY_WARP = false>
 __device__ __forceinline__ void moe_select_row(const float* row, const float* bias, const float* escale, long long* ids, float* wts, int t, int E, int k, int flags, float scale);
 
-template <int N>
+template <int N, bool BY_WARP = false>
 __device__ __forceinline__ void moe_select_t(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
     const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;  // (a whole warp)
     // (two routers: a token's row is both routers' logits, 2 E)
-    moe_select_row<N>(logits + (size_t)t * E * ((flags & MOE_TWO) ? 2 : 1), bias, escale, ids, wts, t, E, k, flags, scale);
+    moe_select_row<N, BY_WARP>(logits + (size_t)t * E * ((flags & MOE_TWO) ? 2 : 1), bias, escale, ids, wts, t, E, k, flags, scale);
+}
+
+// The k choices of a warp's row: lane r's `sid` the r-th expert (-1: none is left) and `sw` its score, from each lane's choice scores c and scores s of the experts lane + 32 i. A round is two reductions over the
+// warp: the largest choice score, then the smallest expert that has it. After vLLM's selectTopkFullWarp (csrc/moe/topk_softmax_kernels.cu; Apache License 2.0; Copyright (c) 2024, The vLLM team, and NVIDIA
+// CORPORATION & AFFILIATES: adapted from TensorRT-LLM). Changed here: a choice score may be below zero (a bias, an expert that is out), so it is compared as a whole number that orders as the score does with the two
+// zeros one, and the score that weighs is carried beside it; every lane looks through its scores again in every round, since a warp's lanes wait for the one that has to; and an expert of no choice score
+// (minus infinity, or no number) is never chosen.
+template <int N>
+__device__ __forceinline__ void moe_rounds(const float (&c)[N], const float (&s)[N], int lane, int k, int& sid, float& sw) {
+    constexpr int GONE = -0x7fffffff - 1;  // (below the number of every score)
+    int key[N];
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        const unsigned u = __float_as_uint(c[i]);
+        key[i] = c[i] > -INFINITY ? (int)((u >> 31) ? 0x80000000u - u : u) : GONE;
+    }
+    for (int r = 0; r < k; r++) {
+        int best = key[0], mine = lane;
+        float score = s[0];
+#pragma unroll
+        for (int i = 1; i < N; i++) {
+            const bool more = key[i] > best;  // (strictly: of a lane's equal ones the smaller i, the smaller expert)
+            best = more ? key[i] : best;
+            mine = more ? lane + 32 * i : mine;
+            score = more ? s[i] : score;
+        }
+        const int most = moe_warp_most(best);
+        const int e = moe_warp_least(best == most ? mine : 0x7fffffff);
+        const float won = __shfl_sync(MOE_FULL, score, e & 31);
+        if (lane == r) {
+            sid = most != GONE ? e : -1;
+            sw = most != GONE ? won : 0.f;
+        }
+        if (r + 1 == k) break;
+#pragma unroll
+        for (int i = 0; i < N; i++) key[i] = lane + 32 * i == e ? GONE : key[i];
+    }
 }
 
 // moe_select_t's work for token t's row of logits, on the calling warp.
-template <int N>
+template <int N, bool BY_WARP>
 __device__ __forceinline__ void moe_select_row(const float* row, const float* bias, const float* escale, long long* ids, float* wts, int t, int E, int k, int flags, float scale) {
     const int lane = threadIdx.x & 31;
     float s[N], c[N];
@@ -300,7 +364,8 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
     }
     float sw = 0.f;  // lane r keeps the r-th choice and its score
     int sid = -1;
-    for (int r = 0; r < k; r++) {
+    if constexpr (BY_WARP) moe_rounds<N>(c, s, lane, k, sid, sw);
+    for (int r = 0; r < (BY_WARP ? 0 : k); r++) {
         float bv = -INFINITY;
         int bi = 0x7fffffff;
 #pragma unroll
@@ -362,6 +427,24 @@ extern "C" __global__ void __launch_bounds__(128) moe_select32(const float* logi
 extern "C" __global__ void __launch_bounds__(128) moe_select80(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
     waits_first();
     moe_select_t<80>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
+}
+
+// moe_select8 to moe_select80 with the choices by the warp's own reductions (`moe_rounds`).
+extern "C" __global__ void __launch_bounds__(128) moe_choose8(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
+    moe_select_t<8, true>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
+}
+extern "C" __global__ void __launch_bounds__(128) moe_choose16(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
+    moe_select_t<16, true>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
+}
+extern "C" __global__ void __launch_bounds__(128) moe_choose32(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
+    moe_select_t<32, true>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
+}
+extern "C" __global__ void __launch_bounds__(128) moe_choose80(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    waits_first();
+    moe_select_t<80, true>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
 
 // ---- between the experts' two products, and after them ------------------------------------------------------------------------------------

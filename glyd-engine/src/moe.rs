@@ -965,7 +965,9 @@ pub struct MoeKern {
     logits_many: crate::kt::moe_logits_many,
     // in an order of sums of its own, where a pass takes Hopper's products of many rows (`experts_hopper::many`)
     logits_tiles: crate::kt::moe_logits_tiles,
-    select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4],
+    select: Selects,
+    /// The same choice, bit for bit, by the warp's own reductions, where it is taken: on Hopper GPUs. GLYD_ENGINE_CHOICE=1 and =0 (a development build's): on every GPU, on none.
+    choose: Option<Selects>,
     // the activations between the experts' products, and the sums added a value at a time
     rows: RowKern,
     add: crate::kt::moe_add,
@@ -1000,7 +1002,7 @@ const LOGITS_MANY: usize = 64;
 pub const OUT_NORM_WIDTH: usize = 8192;
 
 /// The select kernel for `experts` (8, 16, 32 or 80 registers a lane: 256, 512, 1,024 or 2,560 experts).
-fn select_index(experts: usize) -> Result<usize> {
+pub(crate) fn select_index(experts: usize) -> Result<usize> {
     match experts {
         1..=256 => Ok(0),
         257..=512 => Ok(1),
@@ -1017,6 +1019,50 @@ fn aligned(p: u64, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A router's choice by 8, 16, 32 and 80 registers a lane (`select_index`).
+pub(crate) type Selects = [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4];
+
+/// The kernels of a router's choice: those that find each choice by the warp's own reductions (`by_warp`), or by exchanges between its lanes.
+pub(crate) fn selects(dev: &Dev, by_warp: bool) -> Result<Selects> {
+    Ok(if by_warp {
+        [
+            dev.by_args::<crate::kt::moe_choose8>()?,
+            dev.by_args::<crate::kt::moe_choose16>()?,
+            dev.by_args::<crate::kt::moe_choose32>()?,
+            dev.by_args::<crate::kt::moe_choose80>()?,
+        ]
+    } else {
+        [
+            dev.by_args::<crate::kt::moe_select8>()?,
+            dev.by_args::<crate::kt::moe_select16>()?,
+            dev.by_args::<crate::kt::moe_select32>()?,
+            dev.by_args::<crate::kt::moe_select80>()?,
+        ]
+    })
+}
+
+/// (development) What a check has every router's choice be from here on (`choose_by`).
+#[cfg(feature = "dev")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Choice {
+    /// the one this engine takes
+    Taken,
+    /// by exchanges between the lanes, as with GLYD_ENGINE_CHOICE=0
+    Exchanges,
+    /// a planted fault: the one it takes, every weight times a scale one bit too large
+    Planted,
+}
+
+#[cfg(feature = "dev")]
+static CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Choice::Taken as u8);
+
+/// (development) A graph keeps the choice it was captured with.
+#[cfg(feature = "dev")]
+pub(crate) fn choose_by(what: Choice) {
+    CHOICE.store(what as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl MoeKern {
     pub fn load(dev: &Dev) -> Result<MoeKern> {
         Ok(MoeKern {
@@ -1024,12 +1070,14 @@ impl MoeKern {
             logits: dev.typed()?,
             logits_many: dev.typed()?,
             logits_tiles: dev.typed()?,
-            select: [
-                dev.by_args::<crate::kt::moe_select8>()?,
-                dev.by_args::<crate::kt::moe_select16>()?,
-                dev.by_args::<crate::kt::moe_select32>()?,
-                dev.by_args::<crate::kt::moe_select80>()?,
-            ],
+            select: selects(dev, false)?,
+            choose: match crate::tune!("GLYD_ENGINE_CHOICE").as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => crate::fold::hopper_gpu()?,
+            }
+            .then(|| selects(dev, true))
+            .transpose()?,
             rows: RowKern::load(dev)?,
             add: dev.typed()?,
             sum_host: dev.typed()?,
@@ -1078,7 +1126,14 @@ impl MoeKern {
     /// As `logits`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn select(&self, s: Stream, logits: u64, bias: u64, escale: u64, ids: u64, wts: u64, t: usize, e: usize, k: usize, r: &Router) -> Result<()> {
-        let kern = &self.select[select_index(e)?];
+        let by = self.choose.as_ref();
+        #[cfg(feature = "dev")]
+        let by = by.filter(|_| CHOICE.load(std::sync::atomic::Ordering::Relaxed) != Choice::Exchanges as u8);
+        let kern = &by.unwrap_or(&self.select)[select_index(e)?];
+        #[cfg(feature = "dev")]
+        let planted = Router { scale: f32::from_bits(r.scale.to_bits() + 1), ..*r };
+        #[cfg(feature = "dev")]
+        let r = if CHOICE.load(std::sync::atomic::Ordering::Relaxed) == Choice::Planted as u8 { &planted } else { r };
         if k == 0 || k > MAX_TOPK || k > e {
             return err(format!("{k} experts a token of {e}"));
         }
@@ -3664,6 +3719,7 @@ mod tests {
             let most = (1..=MAX_EXPERTS).rev().find(|&e| select_index(e).ok() == Some(i)).unwrap();
             assert_eq!(most, 32 * n, "moe_select{n}");
             assert!(SRC.contains(&format!("moe_select{n}(")) && SRC.contains(&format!("moe_select_t<{n}>(")), "moe_select{n} in kernels/moe.cu");
+            assert!(SRC.contains(&format!("moe_choose{n}(")) && SRC.contains(&format!("moe_select_t<{n}, true>(")), "moe_choose{n} in kernels/moe.cu");
         }
     }
 
@@ -3767,7 +3823,7 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_add", "moe_sum_host"] {
+        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_choose8", "moe_choose80", "moe_add", "moe_sum_host"] {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"
