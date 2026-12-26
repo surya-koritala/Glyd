@@ -342,8 +342,11 @@ mod check {
 
     impl Before {
         /// With room for the passes of each count of `rows`, of mixes of `k` columns and rank `rank`.
-        fn new(dev: &Dev, k: usize, rank: usize, rows: impl Iterator<Item = usize>) -> Result<Before> {
-            let (lib, many) = (Lib::find()?, DenseHopper::load(dev)?);
+        fn new(dev: &Dev, k: usize, rank: usize, rows: impl Iterator<Item = usize>, held: &[(Held, Held)]) -> Result<Before> {
+            let (lib, mut many) = (Lib::find()?, DenseHopper::load(dev)?);
+            if let Some(m) = &mut many {
+                m.read_scales(dev.stream, held.iter().flat_map(|h| [((), &h.0.pack), ((), &h.1.pack)]), std::iter::empty())?;
+            }
             let (mut bytes, mut most) = (many.as_ref().map_or(16, DenseHopper::room), 1);
             for n in rows {
                 most = most.max(n);
@@ -584,7 +587,7 @@ mod check {
                 let (w, x) = (Buf::new(wi.len() * 2)?, Buf::new(xs.len() * 2)?);
                 w.write(0, &wi)?;
                 x.write(0, &xs)?;
-                let before = Before::new(&dev, k, rank, 1..=most)?;
+                let before = Before::new(&dev, k, rank, 1..=most, &held)?;
                 let outs = Outs::new(most, (d, streams, rank))?;
                 let mats = |i: usize, inject: bool| Mats { down: &held[i].0.pack, up: &held[i].1.pack, inject: if inject { w.ptr } else { 0 }, d, streams };
                 let at = |row: usize| outs.rows(x.ptr + (row * k * 2) as u64);

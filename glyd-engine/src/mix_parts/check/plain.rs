@@ -25,7 +25,7 @@ pub(super) fn check(dev: &Dev, c: &Case, rows: &[usize], planted: bool, clock: O
     let k = d * streams;
     let timed = || rows.iter().copied().filter(|_| clock.is_some());
     let most = timed().fold(LONG, usize::max);
-    let before = Before::new(dev, k, rank, timed().chain([LONG]))?;
+    let before = Before::new(dev, k, rank, timed().chain([LONG]), c.held)?;
     let mut r = Rng(0x5EED_0000_0000_0031 + (c.bits * 131 + k + rank) as u64);
     let xs: Vec<u16> = (0..LONG * k).map(|_| bf16((0..4).map(|_| r.f(-1.0, 1.0)).sum::<f32>())).collect();
     let x = Buf::new(most * k * 2)?;
