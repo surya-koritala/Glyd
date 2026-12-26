@@ -182,6 +182,7 @@ install_cli() {
   mkdir "$tmp/x"
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd" "$name/glyd-store" "$name/LICENSE" \
     || die "the release's tarball is not laid out as this installer expects ($name/glyd, ...): run this again, or take the program from $REPO/releases."
+  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/NOTICE" 2>/dev/null || true  # (the credits of others' work in the programs: an earlier release's tarball has none)
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd-tray" 2>/dev/null || true  # (the menu bar's icon, glyd tray: in the Mac's tarball, from 0.42.0)
   mkdir -p "$cli.new" "$bin"  # (tried where it will live: a temporary folder can be noexec)
   cp "$tmp/x/$name"/* "$cli.new"/
@@ -310,6 +311,10 @@ install_engine() {
   tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/$one" "$ename/LICENSE" \
     || die "the engine's tarball is not laid out as this installer expects ($ename/$one, ...): run this again, or take it from $REPO/releases."
   cp "$tmp/e/$ename/LICENSE" "$cli/LICENSE-engine" || die "could not write to $cli."
+  # (the credits of others' work in the engine and its kernels: an earlier release's tarball has none)
+  if tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/NOTICE" 2>/dev/null; then
+    cp "$tmp/e/$ename/NOTICE" "$cli/NOTICE-engine" || die "could not write to $cli."
+  fi
   if tar -tzf "$tmp/$ename.tar.gz" "$ename/libglyd_gpu_cuda13.so" >/dev/null 2>&1; then
     # (a release before the engine took its kernels in: its GPU library beside it, the CUDA 12 one too from 0.33.2, for a driver down to R535)
     tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/libglyd_gpu_cuda13.so" && cp "$tmp/e/$ename/libglyd_gpu_cuda13.so" "$cli"/ || die "could not write to $cli."

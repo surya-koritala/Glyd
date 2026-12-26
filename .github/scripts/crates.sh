@@ -59,7 +59,9 @@ reached() {
 # the crate a path is in (its workspace name), `none`, `root` (a file of the build), or `all`
 crate_of() {
   case "$1" in
-    *.md | docs/* | changelog.d/* | research/* | benchmarks/* | cards/* | tools/* | ibis/* | winget/* | docker/* | deploy/* | site/* | .github/* | LICENSE* | NOTICE* | .gitignore | .gitattributes) echo none ;;
+    # (the engine's build puts it in the packages of kernels that `glyd backend export` writes: glyd-engine/src/backend.rs)
+    NOTICE) echo glyd-engine ;;
+    *.md | docs/* | changelog.d/* | research/* | benchmarks/* | cards/* | tools/* | ibis/* | winget/* | docker/* | deploy/* | site/* | .github/* | LICENSE* | .gitignore | .gitattributes) echo none ;;
     # (files the engine takes by their path, with no edge to their crates in Cargo.lock: glyd-engine/src/lib.rs, src/net.rs)
     glyd-store/src/bucket.rs) echo "glyd-store glyd-engine" ;;
     glyd-net/src/net.rs) echo "glyd-net glyd-engine" ;;
@@ -224,6 +226,11 @@ L
   # case: the client of a bucket is the store's file and the engine's too
   out=$(cd "$d" && echo glyd-store/src/bucket.rs | bash "$self" HEAD | xargs)
   case " $out " in *" glyd-engine "*) ;; *) bad "bucket.rs changed: want glyd-engine among them, got '$out'" ;; esac
+  # case: NOTICE is in the engine's build, LICENSE in none
+  out=$(cd "$d" && echo NOTICE | bash "$self" HEAD | xargs)
+  [ "$out" = glyd-engine ] || bad "NOTICE changed: want glyd-engine, got '$out'"
+  out=$(cd "$d" && echo LICENSE | bash "$self" HEAD | xargs)
+  [ "$out" = none ] || bad "LICENSE changed: want none, got '$out'"
   out=$(cd "$d" && printf 'docs/x.md\nchangelog.d/a.md\n' | bash "$self" HEAD | xargs)
   [ "$out" = none ] || bad "docs alone: want none, got '$out'"
   # (--safe: a reading that fails or says nothing is all; a good one passes through)
