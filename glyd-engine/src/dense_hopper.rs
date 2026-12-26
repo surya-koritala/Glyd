@@ -321,8 +321,33 @@ struct FedTiles {
     uneven: bool,
     /// For four, five and six bits those of an LM head's rows, by `FED_HEADS`: the sums as they are.
     heads: [[ByArgs<ArgsOf<crate::kt::fedhead64l6>>; FED_HEADS.len()]; 3],
-    /// Whether the rows that only make guesses have them (`fed_head_takes`), as they do. GLYD_ENGINE_HEAD_FED=0 (a development build's) leaves them to the tile that all processors share.
-    guesses: bool,
+    whose: HeadRows,
+}
+
+/// Whose rows a head makes by those tiles (`fed_head_takes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadRows {
+    Nobodys,
+    /// Those that only make guesses, a draft head's or a draft model's.
+    Guesses,
+    /// The model's own too, whose sums are then others in their last bits than by the tile that all processors share.
+    All,
+}
+
+impl HeadRows {
+    /// The guesses', unless a development build's GLYD_ENGINE_HEAD_FED says 0, nobody's, or 1, all.
+    fn asked(word: Option<&str>) -> HeadRows {
+        match word {
+            Some("0") => HeadRows::Nobodys,
+            Some("1") => HeadRows::All,
+            _ => HeadRows::Guesses,
+        }
+    }
+
+    /// Whether they are so; `guess`: they only make guesses.
+    fn take(self, guess: bool) -> bool {
+        self == HeadRows::All || guess && self == HeadRows::Guesses
+    }
 }
 
 impl FedTiles {
@@ -363,7 +388,7 @@ impl FedTiles {
             runs,
             uneven: is("fed-uneven"),
             heads,
-            guesses: crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref() != Some("0"),
+            whose: HeadRows::asked(crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref()),
         }))
     }
 
@@ -931,7 +956,7 @@ impl DenseHopper {
 
     /// Whether a head's launch of `m` rows by `w` is `run_head`; `guess`: its rows only make guesses.
     pub fn takes_head_fed(&self, w: &Pack, m: usize, guess: bool) -> bool {
-        guess && self.fed.as_ref().is_some_and(|t| t.guesses) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
+        self.fed.as_ref().is_some_and(|t| t.whose.take(guess)) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
     }
 
     /// Whether `run_head` can make a head's `m` rows by `w`, whatever they are for.
@@ -1567,6 +1592,9 @@ mod tests {
             assert!(rows.div_ceil(FED_OUTPUTS) * (cols / 64) * fed_blocks(132, rows, cols) as usize <= u32::MAX as usize);
         }
         assert_eq!(FED_HEADS[..], FED_TILES[..FED_HEADS.len()]);
+        // Whose rows: the guesses' as it comes.
+        let whose = |word| [true, false].map(|guess| HeadRows::asked(word).take(guess));
+        assert_eq!([None, Some("0"), Some("1")].map(whose), [[true, false], [false; 2], [true; 2]]);
         for (rows, cols) in [(64usize, 64usize), (512, 1024), (3840, 4096), (30720, 3840), (3840, 15360), (248_320, 2560)] {
             for sms in [114, 132] {
                 let (stages, n) = (rows.div_ceil(FED_OUTPUTS) * (cols / 64), fed_blocks(sms, rows, cols) as usize);

@@ -4787,7 +4787,7 @@ impl Dyn {
         Some((k, p))
     }
 
-    /// The same by the tiles that a thread feeds (`DenseHopper::run_head`), 17 to 64 rows of a head that only make guesses.
+    /// The same by the tiles that a thread feeds (`DenseHopper::run_head`), 17 to 64 rows of a head that only make guesses, or, where a development build asks for it, the model's own too.
     fn head_fed<'a>(&'a self, w: &'a Mat, m: usize, guess: bool) -> Option<(&'a crate::dense_hopper::DenseHopper, &'a PackBuf)> {
         let Mat::Packed(p) = w else { return None };
         let k = self.many.as_ref().filter(|k| !self.even_sums() && p.tp_rows == 0 && k.takes_head_fed(&p.pack, m, guess || p.guesses))?;
