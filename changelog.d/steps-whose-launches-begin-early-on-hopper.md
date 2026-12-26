@@ -1,1 +1,1 @@
-- On an H100 or H200 the launches of a reply step of up to 63 tokens, and those of a draft head's passes, are queued so that each stands ready on the GPU before the one before it has ended, and waits for that end by itself. No reply changes by a bit.
+- On an H100 or H200 the launches of a reply step of up to 16 tokens, and those of a draft head's passes, are queued so that each stands ready on the GPU before the one before it has ended, and waits for that end by itself. No reply changes by a bit.

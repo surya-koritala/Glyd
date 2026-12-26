@@ -316,9 +316,9 @@ fn begins_early() -> bool {
     *DOES.get_or_init(|| crate::tune!("GLYD_ENGINE_EARLY").as_deref() != Some("0") && CudaDevice::version().is_ok_and(|v| v >= 12030))
 }
 
-/// The most rows of a pass whose launches begin early. From 64 rows on a launch fills the processors by itself: the blocks of the next one, begun beside it, take the places that are free first, several to a processor and
-/// none on others, and have that spread for as long as they run. A step of 64 rows was the slower for it on an H100 NVL, one of 16 the faster.
-const EARLY_ROWS: usize = 63;
+/// The most rows of a pass whose launches begin early. In a pass of more a launch fills the processors by itself: the blocks of the next one, begun beside it, take the places that are free first, several to a processor
+/// and none on others, and have that spread for as long as they run. On H100s steps of 1, 4 and 16 rows were the faster for it, those of 32 and 64 the slower.
+const EARLY_ROWS: usize = 16;
 
 thread_local! {
     /// Whether this thread queues a pass of more rows than `EARLY_ROWS` (`pass_of`).
@@ -820,14 +820,14 @@ mod tests {
 
     use super::{Attr, CudaDevice, Device, HostMem};
 
-    /// Launches begin early in a pass of 1 to 63 rows and outside of a pass, and not from 64 rows on; a pass within a pass leaves the one around it as it was.
+    /// Launches begin early in a pass of 1 to 16 rows and outside of a pass, and not from 17 rows on; a pass within a pass leaves the one around it as it was.
     #[test]
     fn a_pass_of_many_rows_begins_no_launch_early() {
         use super::{pass_of, MANY};
         assert!(!MANY.get());
-        let step = pass_of(63);
+        let step = pass_of(16);
         assert!(!MANY.get());
-        let prompt = pass_of(64);
+        let prompt = pass_of(17);
         assert!(MANY.get());
         {
             let _head = pass_of(4);
