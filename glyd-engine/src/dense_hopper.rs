@@ -48,14 +48,25 @@ const TILES: [Tile; 4] = [
 /// The tall tile among them (kernels/dense_hopper.cu, `TALL`): the weights a block makes serve twice the rows. The lossless layout has none.
 const TALL: usize = 3;
 
+/// The tile that a cluster's blocks read together.
+const CLUSTERED: usize = 2;
+
 /// A matrix of so many weights takes the tall tile for up to `TALL_LONGEST` rows only: at 1,024 rows the tile of 176 was the faster one there by a little, and at 512 the slower (30,720 x 3,840, exact four bits; H100 PCIe,
 /// 2026-12-26). The smaller ones timed beside it, 16 to 59 million weights, were faster by the tall one at 256, 512 and 1,024 rows.
+/// The largest take it for one tile of it alone (`TALL_LARGEST`): at 512 rows that of 176 was the faster for matrices of 133, 266, 352 and 636 million weights (two cards, the first two on both) and the slower for that of 118.
 const TALL_LARGE: usize = 100_000_000;
 const TALL_LONGEST: usize = 512;
+const TALL_LARGEST: usize = 125_000_000;
+
+/// From so many rows, past the most of one other tile, up to `TALL_LONGEST` a matrix of fewer weights takes the tall tile wherever its tiles have no more room than those of 128 rows would: at 449 and 465 rows two
+/// of them were as fast as three of 160 rows, whose room is the smaller, or faster, for the nine matrices of 27 to 59 million weights that were timed, and slower for the larger ones (H100 PCIe, 2026-12-26). The first number of
+/// rows is not later: at 177 and 193 rows the tiles of 128 were the faster for matrices of 3,840 columns in the exact layout, and the slower by more for nearly all others; from 209 on the tall one was ahead for every matrix.
+const TALL_TWO: usize = 177;
 
 /// The most inputs of a pass, rows by columns, that the tall tile reads. Its tiles have half the outputs and no cluster shares their copies, so a pass's inputs are read twice as often as by the tiles of 128 and 160 rows
 /// and four times as often as by that of 176. That costs nothing while they lie in the GPU's second-level cache beside the weights; past it every tile waits for the GPU's memory. On an H100 PCIe (2026-12-26, eight shapes
-/// at up to 2,048 rows, four layouts) the tall tile was the faster one or level up to 16.8 MB of inputs, a little slower from 20 on, and by far the slower from 41 on.
+/// at up to 2,048 rows, four layouts) the tall tile was the faster one or level up to 16.8 MB of inputs, a little slower from 20 on, and by far the slower from 41 on. A small matrix takes the tile of 176 past them, for the
+/// same reason: 2,560 by 6,144 at 2,048 rows was faster by it than by the tall one, and that faster than by those of 128 and 160.
 const TALL_INPUTS: usize = 9_000_000;
 
 /// The most rows of a head's launch (`DenseHopper::run_wide`): the first tile's.
@@ -346,15 +357,23 @@ pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
 
 /// The tile (`TILES`) of a product of `m` rows by a matrix of `rows` rows and `cols` columns: the one that holds them in the fewest tiles, the smallest of those. By the smallest one alone for a matrix under 20 million
 /// weights, whose shares a processor are short: there the larger ones were no faster. `kinds`: how many of the tiles the layout has. In place of that one the tall tile, where the layout has it, if tall tiles have no more
-/// room for rows than those would, for a tile costs its whole time however few rows it holds; not for a large matrix (`TALL_LARGE`), nor for more inputs than the GPU's cache has room for (`TALL_INPUTS`).
+/// room for rows than those would (or than the smallest's: `TALL_TWO`), for a tile costs its whole time however few rows it holds; not for a large matrix (`TALL_LARGE`), nor for more inputs than the GPU's cache has room for
+/// (`TALL_INPUTS`), of which a small matrix takes the tile that reads them the least often.
 fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
-    let wide = if rows * cols < 20_000_000 { 0 } else { (0..kinds.min(TALL)).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0) };
+    let (small, long) = (rows * cols < 20_000_000, m * cols > TALL_INPUTS);
+    let wide = match small {
+        true if kinds > TALL && long => CLUSTERED,
+        true => 0,
+        false => (0..kinds.min(TALL)).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0),
+    };
     let room = |i: usize| m.next_multiple_of(TILES[i].rows);
-    let tall = kinds > TALL
-        && room(TALL) <= room(wide)
-        && (rows * cols < TALL_LARGE || m <= TALL_LONGEST)
-        && m * cols <= TALL_INPUTS
-        && tiles_of(TALL, rows, m) <= COUNTS;
+    let longest = match rows * cols {
+        TALL_LARGEST.. => TILES[TALL].rows,
+        TALL_LARGE.. => TALL_LONGEST,
+        _ => usize::MAX,
+    };
+    let beside = if rows * cols < TALL_LARGE && (TALL_TWO..=TALL_LONGEST).contains(&m) { 0 } else { wide };
+    let tall = kinds > TALL && room(TALL) <= room(beside) && m <= longest && !long && tiles_of(TALL, rows, m) <= COUNTS;
     if tall {
         TALL
     } else {
@@ -746,13 +765,27 @@ mod tests {
         let of = |m| TILES[tile(3840, 15360, m, TILES.len())].rows;
         assert_eq!(
             [128, 176, 177, 256, 257, 384, 480, 481, 512, 528, 704, 705, 768, 1024, 1056, 2048].map(of),
-            [128, 176, 256, 256, 160, 128, 160, 256, 256, 176, 176, 160, 160, 176, 176, 176]
+            [128, 176, 256, 256, 160, 128, 256, 256, 256, 176, 176, 160, 160, 176, 176, 176]
         );
+        let of = |m| TILES[tile(8192, 3840, m, TILES.len())].rows;
+        assert_eq!(
+            [128, 176, 177, 256, 257, 320, 321, 384, 385, 512, 513, 1024, 2048].map(of),
+            [128, 176, 256, 256, 160, 160, 176, 128, 256, 256, 176, 256, 256]
+        );
+        // (the largest: one tall tile, or none)
+        for (rows, cols) in [(39936, 6656), (6656, 19968), (248_320, 2560)] {
+            let of = |m| TILES[tile(rows, cols, m, TILES.len())].rows;
+            assert_eq!([128, 176, 177, 256, 257, 449, 512, 1024].map(of), [128, 176, 256, 256, 160, 160, 176, 176], "{rows} x {cols}");
+        }
         let of = |m| TILES[tile(3840, 4096, m, TILES.len())].rows;
-        assert_eq!([115, 128, 129, 256, 257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 128, 128, 256, 256, 256, 256, 128]);
+        assert_eq!([115, 128, 129, 256, 257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 128, 128, 256, 256, 256, 256, 176]);
+        // (a small one's many rows by many columns: past the inputs that the cache holds, the tile that reads them the least often)
+        let of = |m| TILES[tile(2560, 6144, m, TILES.len())].rows;
+        assert_eq!([512, 1024, 1464, 1465, 2048].map(of), [256, 256, 256, 176, 176]);
         // (without it, a development build's)
         let of = |m| TILES[tile(3840, 15360, m, TALL)].rows;
-        assert_eq!([177, 256, 512, 1024].map(of), [128, 128, 176, 176]);
+        assert_eq!([177, 256, 480, 512, 1024].map(of), [128, 128, 160, 176, 176]);
+        assert_eq!(TILES[tile(2560, 6144, 2048, TALL)].rows, 128);
         // (the lossless layout has two of them)
         let of = |m| TILES[tile(30720, 3840, m, LOSSLESS_TILES)].rows;
         assert_eq!([129, 160, 161, 256, 257, 352, 448, 512, 1024, 2048].map(of), [160, 160, 128, 128, 160, 128, 160, 128, 160, 160]);
