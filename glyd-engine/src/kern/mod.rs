@@ -9,6 +9,7 @@ pub mod mamba2;
 pub(crate) mod mla_tiles;
 pub(crate) mod picks;
 pub(crate) mod prompt_attn;
+pub(crate) mod prompts;
 pub mod qwen35;
 pub mod qwen4x;
 pub(crate) mod scores;

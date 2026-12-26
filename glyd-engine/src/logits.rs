@@ -14,6 +14,7 @@
 
 mod agreeing;
 mod assistant;
+pub mod at_once;
 mod block_end;
 mod busy;
 pub mod early;

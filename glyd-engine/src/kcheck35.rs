@@ -4,7 +4,8 @@
 //! bf16 on every value. A bf16 output of a long sum (the delta rule, the attention) is bounded relative to the largest value, its places shown but not bounded: where such a sum
 //! cancels, a small output is many places off while the difference stays small. The attention rounds its probabilities to bf16 for the values (as FlashAttention does), the fp64
 //! CPU does not; a decode step's attention sums its keys in parts, so it is not the prompt kernel's bits. The fp32 states are bounded relative to their largest value. Exit status
-//! 1 where a bound is not kept. The causal convolutions of the other layer kinds are held here too, cut into runs of rows (`conv_runs_cases`), and the delta rule with a decay for each key channel (`channels`). The gated attention is the attention kind's kernels (kernels/attn.cu) with the Qwen3.5 layout's parameters (`dynamic::qwen35::attention`).
+//! 1 where a bound is not kept. The causal convolutions of the other layer kinds are held here too, cut into runs of rows (`conv_runs_cases`), the delta rule with a decay for each
+//! key channel (`channels`), and several prompts of a pass in one launch (`prompts`). The gated attention is the attention kind's kernels (kernels/attn.cu) with the Qwen3.5 layout's parameters (`dynamic::qwen35::attention`).
 
 use crate::dev::{Buf, Dev};
 use crate::dynamic::attn::{AttnArgs, KernAttn, SPLITS};
@@ -15,6 +16,7 @@ use crate::kern::{
 use crate::qwen35_ref::{bf16, conv_step, delta_step, gated_norm, l2norm, sigmoid, softplus};
 
 mod channels;
+mod prompts;
 
 struct Rng(u64);
 
@@ -976,6 +978,7 @@ pub fn run() -> Result<bool> {
     delta_case(&mut t, &k, &dev, &mut r, 2, 4, "(4 over 2)")?;
     delta_case(&mut t, &k, &dev, &mut r, 2, 6, "(6 over 2)")?;
     delta_case(&mut t, &k, &dev, &mut r, 16, 32, "(32 over 16)")?;
+    prompts::cases(&mut t, &k, &dev)?;
     channels::cases(&mut t, &KernGlm::load(&dev)?, &dev, &mut r)?;
     // (the states written now and then, the rows since run again from their notes: the 27B's heads, a small model's, the 35B's)
     let mamba = KernMamba2::load(&dev)?;

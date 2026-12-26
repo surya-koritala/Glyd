@@ -6,6 +6,7 @@ pub mod adapters;
 pub mod alice;
 #[cfg(feature = "dev")]
 mod apart;
+mod at_once;
 pub mod attn;
 mod behind;
 #[cfg(feature = "dev")]
@@ -2591,7 +2592,7 @@ pub struct Dyn {
     at: std::cell::Cell<Option<usize>>,
     head_rows: Vec<usize>,
     /// In such a pass: its first rows that decode, a token of a sequence each, whose operations on their caches and states run as one for all of them (`Dyn::op_lead`,
-    /// `attn::Dyn::attn_lead`, `Dyn::mla`, through `rows::RowTabs`); 0: none.
+    /// `attn::Dyn::attn_lead`, `Dyn::mla`, through `rows::RowTabs`); 0: none. A graph's padding rows are among them, which have no part: it may be more than `parts` (`rows::behind_lead`).
     lead: std::cell::Cell<usize>,
     /// The pass's leading rows that decode (a token of a sequence each, as a decode step computes it); the rows after them are a
     /// prompt's. `usize::MAX`: every row decodes (a step, a draft's passes); 0: a prompt's chunk. Read by the products (`lin_whole`: a pass of 17 rows and more that all decode), and with exact
@@ -2599,6 +2600,8 @@ pub struct Dyn {
     pub(super) dec: std::cell::Cell<usize>,
     /// The end of a pass for the rows that are read alone (src/dynamic/read_rows.rs).
     pub(crate) few: read_rows::Few,
+    /// Prompts that share a launch of a recurrent layer's kernels (src/dynamic/at_once.rs).
+    pub(crate) at_once: at_once::AtOnce,
     /// Exact replies: `exact_self_check` has passed on this engine.
     exact_checked: bool,
     /// Exact replies held one a pass on this engine (`rows::ExactWay::OneAPass`, said by `Dyn::take_exact_way`): its passes take the kernels they take without the
@@ -4193,6 +4196,7 @@ impl Dyn {
             lead: std::cell::Cell::new(0),
             dec: std::cell::Cell::new(usize::MAX),
             few: read_rows::Few::default(),
+            at_once: at_once::AtOnce::default(),
             exact_checked: false,
             exact_one: false,
             rgraphs: Vec::new(),
@@ -5877,6 +5881,8 @@ impl Dyn {
         // for all of them at once, each through its own table or state, which is what each row's own pass computes, bit for bit (the decode's plan is a sequence's
         // own; the recurrent kernels the one-sequence ones' on a token))
         let lead = if rows::takes_lead(op) { self.lead.get() } else { 0 };
+        // (the prompts that one launch takes together, of an operation nothing is joined to)
+        let together = if stage.is_alone() { self.prompts_at_once(p, op, lead)? } else { usize::MAX };
         let mut r = Ok(());
         if let Op::Attn(a) = op {
             if a.writes && self.pages12(p, a.ring).is_some() {
@@ -5896,6 +5902,9 @@ impl Dyn {
         for (k, part) in self.parts.iter().enumerate().skip(lead) {
             if r.is_err() {
                 break;
+            }
+            if part.rows >= together {
+                continue;
             }
             self.at.set(Some(k));
             self.start.set(part.start);

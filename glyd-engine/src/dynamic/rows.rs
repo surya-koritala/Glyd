@@ -540,6 +540,12 @@ pub(super) struct Part {
     pub word: u64,
 }
 
+/// The sequences of a pass behind its first `lead` rows, the rows that decode: the prompts. A graph's step counts its padding rows in the lead (`Dyn::lead`), which are no sequence's and have no part, so that its lead may be
+/// more than the pass has parts (a step of three rows in the graph of four; the graphs' own first passes, of padding alone, before a server's first request): such a pass holds no prompt.
+pub(super) fn behind_lead<T>(parts: &[T], lead: usize) -> &[T] {
+    parts.get(lead..).unwrap_or_default()
+}
+
 /// Whether every operation of `ops` is capturable (`capturable`).
 pub(super) fn graphable_all<'a>(mut ops: impl Iterator<Item = &'a Op>) -> bool {
     ops.all(capturable)
@@ -5789,6 +5795,18 @@ mod tests {
         assert!(holds_more_rows(area(&[(3840, 4096)]), 0) && holds_more_rows(5, 1));
         assert!(!holds_more_rows(area(&[(2688, 4096), (4608, 2688)]), area(&[(10304, 2688)])));
         assert!(!holds_more_rows(4, 1) && !holds_more_rows(0, 0) && !holds_more_rows(0, 7));
+    }
+
+    /// The prompts of a pass are the sequences behind its rows that decode, and a graph's step has none, however many of its rows are padding: the first pass of every graph, before a server's first request, is of padding
+    /// rows alone and has one part.
+    #[test]
+    fn a_graphs_padding_rows_have_no_part() {
+        // (two rows that decode, then two prompts; a prompt alone)
+        assert_eq!((behind_lead(&['a', 'b', 'c', 'd'], 2), behind_lead(&['a'], 0)), (&['c', 'd'][..], &['a'][..]));
+        let without: [(&[char], usize); 5] = [(&['a', 'b', 'c'], 3), (&['a', 'b', 'c'], 4), (&['a'], 2), (&['a'], 64), (&[], 0)];
+        for (parts, lead) in without {
+            assert!(behind_lead(parts, lead).is_empty(), "{parts:?} {lead}");
+        }
     }
 
     /// A step of rows that decode alone is one graph where every operation is capturable: it acts row by row, or takes the step's rows at once, each through its own
