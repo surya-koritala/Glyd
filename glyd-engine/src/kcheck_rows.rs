@@ -276,9 +276,27 @@ fn cases() -> Vec<Case> {
     plain.chain(grouped).collect()
 }
 
-/// One call of a list on random rows, by the kernel a call takes and by the one that reads the list: (the values the two differ in, the values otherwise than the host's, the
-/// most places of bf16 between them past what the GPU's library may be off by, the values).
-fn call(dev: &Dev, kern: &RowKern, rng: &mut Rng, case: &Case, rows: usize, k: usize) -> Result<(usize, usize, u32, usize)> {
+/// How a call runs (`call`): by the kernel a call of so few rows takes, by the one that reads the list, by the one for many rows, whose threads each make eight shares of a sum; and, planted, by the one
+/// that reads the list with a sum shared out over half as many threads.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Few,
+    Read,
+    Eights,
+    Halved,
+}
+
+/// One call of a list on random rows, a sum shared out over `threads` (None: as its layers do), by the kernels `ways`: (the values the two differ in, the values otherwise than the host's by the first of
+/// them, the most places of bf16 between those past what the GPU's library may be off by, the values). None: the kernel for many rows does not take it.
+fn call(
+    dev: &Dev,
+    kern: &RowKern,
+    rng: &mut Rng,
+    case: &Case,
+    (rows, k): (usize, usize),
+    threads: Option<u32>,
+    ways: [Way; 2],
+) -> Result<Option<(usize, usize, u32, usize)>> {
     let (steps, wide, groups) = (case.list.steps(), case.wide, case.groups);
     let used = named(steps);
     let held: Vec<Vec<f32>> = (0..8)
@@ -305,11 +323,11 @@ fn call(dev: &Dev, kern: &RowKern, rng: &mut Rng, case: &Case, rows: usize, k: u
             }
         })
         .collect();
-    let threads = if groups > 1 { 256 } else { (k as u32).div_ceil(32).min(32) as usize * 32 };
-    let c = Call { k, threads, eps: 1e-6, num: [6.0, 1.7, 0.0, 0.0], held, slots };
+    let summed = threads.unwrap_or(if groups > 1 { 256 } else { (k as u32).div_ceil(32).min(32) * 32 }) as usize;
+    let c = Call { k, threads: summed, eps: 1e-6, num: [6.0, 1.7, 0.0, 0.0], held, slots };
     let bits = |v: &[f32]| v.iter().map(|&x| round_bits(x)).collect::<Vec<u16>>();
     let mut got: Vec<Vec<Vec<u16>>> = Vec::new();
-    for read in [false, true] {
+    for way in ways {
         let bufs: Vec<Option<Buf>> = c
             .held
             .iter()
@@ -332,6 +350,9 @@ fn call(dev: &Dev, kern: &RowKern, rng: &mut Rng, case: &Case, rows: usize, k: u
         if groups > 1 {
             r = r.groups(groups as u32);
         }
+        if let Some(threads) = threads {
+            r = r.threads(threads);
+        }
         for (i, b) in bufs.iter().enumerate() {
             if let Some(b) = b {
                 let (row, group) = case.of[i].strides(groups, k);
@@ -339,14 +360,18 @@ fn call(dev: &Dev, kern: &RowKern, rng: &mut Rng, case: &Case, rows: usize, k: u
             }
         }
         // SAFETY: each slot's buffer holds the call's rows.
-        unsafe {
-            if read {
-                kern.run_reading(dev.stream, &r)?
-            } else {
-                kern.run(dev.stream, &r)?
+        let ran = unsafe {
+            match way {
+                Way::Few => kern.run(dev.stream, &r).map(|()| true)?,
+                Way::Read => kern.run_reading(dev.stream, &r).map(|()| true)?,
+                Way::Eights => kern.run_as(dev.stream, &r, true)?,
+                Way::Halved => kern.run_reading(dev.stream, &r.threads(summed as u32 / 2)).map(|()| true)?,
             }
         };
         dev.sync()?;
+        if !ran {
+            return Ok(None);
+        }
         got.push(
             bufs.iter()
                 .zip(&c.slots)
@@ -373,7 +398,49 @@ fn call(dev: &Dev, kern: &RowKern, rng: &mut Rng, case: &Case, rows: usize, k: u
             (apart, off, most, n) = (apart + (a != b) as usize, off + (d > 0) as usize, most.max(beyond), n + 1);
         }
     }
-    Ok((apart, off, most, n))
+    Ok(Some((apart, off, most, n)))
+}
+
+/// The lists' kernels for many rows (`Way::Eights`) held to the bits of the ones a call of few rows takes: every list with a sum, or on rows of groups, at the widths layers have, a sum shared out over 1,024,
+/// 512 and 256 threads. And that this sees a sum added in another order: planted (`Way::Halved`), it is to change a value of each list with a sum, which is what a share given to the wrong thread would do.
+fn eights(dev: &Dev, kern: &RowKern, rng: &mut Rng, all: &[Case]) -> Result<bool> {
+    let mut ok = true;
+    for case in all {
+        let summed = case.list.steps().iter().any(|s| matches!(s, Step::Rms | Step::RmsRoot | Step::RmsInTurn | Step::Center));
+        let (mut apart, mut n, mut calls) = (0, 0, 0);
+        for k in [256, 512, 1000, 1024, 1032, 2048, 2560, 3840, 4096, 6656, 8192] {
+            for rows in [1, 3, 17, 40] {
+                for threads in [None, Some(512), Some(256)].into_iter().filter(|t| t.is_none_or(|t| k >= t as usize)) {
+                    let Some(r) = call(dev, kern, rng, case, (rows, k), threads, [Way::Eights, Way::Read])? else { continue };
+                    (apart, n, calls) = (apart + r.0, n + r.3, calls + 1);
+                }
+            }
+        }
+        if calls > 0 {
+            ok &= apart == 0;
+            println!(
+                "{} {}, eight shares a thread: {calls} calls, {apart} of {n} values not the bits of a share a thread",
+                if apart == 0 { "ok  " } else { "FAIL" },
+                case.name
+            );
+        } else if summed && kern.compiled(&case.list) {
+            ok = false;
+            println!("FAIL {}: no kernel of eight shares a thread took it", case.name);
+        }
+        if calls > 0 && summed {
+            // (most sums of bf16 values' squares are the same in every order, and a factor's last bit moves a value of bf16 in some hundred thousand)
+            let mut seen = 0;
+            for _ in 0..600 {
+                seen += call(dev, kern, rng, case, (64, 8192), None, [Way::Eights, Way::Halved])?.unwrap_or_default().0;
+                if seen > 0 {
+                    break;
+                }
+            }
+            ok &= seen > 0;
+            println!("{} {}, planted: a sum shared out over half as many threads", if seen > 0 { "seen" } else { "FAIL NOT SEEN" }, case.name);
+        }
+    }
+    Ok(ok)
 }
 
 /// The development command `rowcheck`.
@@ -389,7 +456,7 @@ pub fn run() -> Result<bool> {
         let (mut apart, mut off, mut most, mut n) = (0, 0, 0, 0);
         for k in [1, 7, 32, 33, 100, 256, 1000, 1024, 1025, 2048, 2560, 4095, 4096, 8192] {
             for rows in [1, 2, 3, 4, 5, 8, 16, 17] {
-                let r = call(&dev, &kern, &mut rng, case, rows, k)?;
+                let r = call(&dev, &kern, &mut rng, case, (rows, k), None, [Way::Few, Way::Read])?.unwrap_or_default();
                 (apart, off, most, n) = (apart + r.0, off + r.1, most.max(r.2), n + r.3);
                 calls += 1;
             }
@@ -400,6 +467,7 @@ pub fn run() -> Result<bool> {
         let how = if kern.compiled(list) { "compiled, the bits of the list read" } else { "read" };
         println!("{} {name}: {how} ({apart} apart); {off} of {n} values not the host's, at most {most} places of bf16", if good { "ok  " } else { "FAIL" });
     }
+    ok &= eights(&dev, &kern, &mut rng, &all)?;
     println!("{}: {calls} calls of {} lists, {values} values", if ok { "the row kernels: ok" } else { "the row kernels: FAIL" }, all.len());
     Ok(ok)
 }
@@ -439,6 +507,15 @@ impl Ring {
     }
 }
 
+/// What keeps the stream busy while the host queues a timing's runs (`us`): a buffer, and how many times it is filled for 16 ms, longer than the queueing takes.
+fn held(dev: &Dev, t: &Timer) -> Result<(Buf, usize)> {
+    let big = Buf::new(256 << 20)?;
+    t.start(dev.stream)?;
+    (0..4).try_for_each(|_| big.fill_async(0, dev.stream))?;
+    let one = (t.stop(dev.stream)? as f64 / 4.0).max(0.01);
+    Ok((big, (16.0 / one).ceil() as usize))
+}
+
 /// The microseconds of one `run` among many queued one after another, the least of three: the stream is kept busy by `hold` until they are all queued, so that the GPU
 /// never waits for the host.
 fn us(dev: &Dev, t: &Timer, hold: &(Buf, usize), run: impl Fn() -> Result<()>) -> Result<f64> {
@@ -466,12 +543,34 @@ pub fn speed() -> Result<()> {
     println!("{} (sm_{}{}), {} multiprocessors; microseconds a launch", dev.name, dev.cc.0, dev.cc.1, dev.sms);
     let s = dev.stream;
     let ring = Ring::new(&dev, &mut Rng(0x9e37_79b9_7f4a_7c15))?;
-    // (16 ms of filling: longer than the host takes to queue the runs)
-    let big = Buf::new(256 << 20)?;
-    t.start(s)?;
-    (0..4).try_for_each(|_| big.fill_async(0, s))?;
-    let one = (t.stop(s)? as f64 / 4.0).max(0.01);
-    let hold = (big, (16.0 / one).ceil() as usize);
+    let hold = held(&dev, &t)?;
+
+    println!("\nthe norms of many rows, in the L2 and out of it: a share of a row's sum a thread, and eight (*: what the engine takes); rows: for each multiprocessor");
+    println!("{:<18} {:>6} {:>5} {:>6} | {:>8} {:>8} | {:>8} {:>8}", "list", "width", "rows", "rows", "one", "eight", "one", "eight");
+    for (name, list) in [("norm", lists::NORM), ("add, norm", lists::ADD_NORM), ("sandwich", lists::SANDWICH)] {
+        for k in [2560usize, 3840, 6656] {
+            let sms = dev.sms as usize;
+            for rows in [16, 32, 64, 128, sms, 2 * sms, 3 * sms, 512, 1024, 2048] {
+                let used = named(list.steps());
+                let weight = |i: usize| i < 4 && LISTS.iter().any(|&(_, l, one)| l == list && one >> i & 1 == 1);
+                let bytes: [usize; 8] = std::array::from_fn(|i| if used >> i & 1 == 0 { 0 } else { 2 * k * if weight(i) { 1 } else { rows } });
+                let call = |at: [u64; 8]| {
+                    let r = Rows::new(list, rows as u32, k as i32).eps(1e-6);
+                    (0..8).filter(|i| used >> i & 1 == 1).fold(r, |r, i| r.slot(i, at[i], if weight(i) { 0 } else { k as i32 }))
+                };
+                let mut line = format!("{name:<18} {k:>6} {rows:>5} {:>6.1}", rows as f64 / sms as f64);
+                for cold in [0, u32::MAX] {
+                    let at = ring.places(bytes, cold);
+                    let takes = rows_of.takes_eights(&call(at()))?;
+                    // SAFETY: each slot's place holds the call's rows.
+                    let of = |eights| us(&dev, &t, &hold, || unsafe { rows_of.run_as(s, &call(at()), eights).map(|_| ()) });
+                    let (a, b) = (of(false)?, of(true)?);
+                    line += &format!(" | {a:>7.2}{} {b:>7.2}{}", if takes { ' ' } else { '*' }, if takes { '*' } else { ' ' });
+                }
+                println!("{line}");
+            }
+        }
+    }
 
     println!("\nthe short lists, in the L2 and out of it: a value a thread by the kernel for it, the same by the kernel for every call, 8 values a thread (*: what the engine takes);");
     println!("blocks: of a value a thread, for each multiprocessor");
