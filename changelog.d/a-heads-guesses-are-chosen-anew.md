@@ -1,0 +1,1 @@
+- A server whose model guesses ahead with its own draft head chooses the number of guesses anew once it is no longer busy. Before, a server that had been busy stayed at the number it had chosen for many users, and gave one user fewer guesses than would have paid.

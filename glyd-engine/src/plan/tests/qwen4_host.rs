@@ -8,7 +8,7 @@ use crate::runtime::config::mc;
 /// and its embedding, 41,978,036,224 bytes as stored, as its penguin and hummingbird levels do: among its weights and not the GPU's, `lockable_bytes` what
 /// a load maps and `lock` locks (a load under a limit of 64 KiB refused a lock of exactly these bytes), in the page cache where they are not locked. Under
 /// `--load-mode lock` the plan's memory check counts them: on the 16 GB card's machine (56 GiB free) wren is refused, its 39.1 GiB of tables beside its
-/// 16.9 GiB of experts, where without the mode it loads; on an H100's machine they are locked. Before, a block level's plan had no tables: 0 lockable.
+/// 16.9 GiB of experts, where without the mode it loads; on an H100's machine the n-gram table is locked, the embedding being on the GPU there. Before, a block level's plan had no tables: 0 lockable.
 #[test]
 fn a_block_level_of_qwen4_counts_its_tables_on_the_host() {
     let (config, table) = recorded_release("Qwen4-35B-A3B");
@@ -41,7 +41,10 @@ fn a_block_level_of_qwen4_counts_its_tables_on_the_host() {
     assert!(said.contains("with --load-mode lock locks its 39.1 GiB of tables read by rows") && said.contains("56.0 GiB free"), "{said}");
     let f = fit("wren", "h100", &["--load-mode", "lock"]).unwrap();
     assert!(f.refusal.is_none(), "{:?}", f.refusal.map(|r| r.what));
-    assert_eq!((f.json["load"]["locked_bytes"].as_u64(), f.json["load"]["lockable_bytes"].as_u64()), (Some(tables), Some(tables)), "{}", f.text);
+    // (there the plan has room for the token embedding on the GPU, so the n-gram table alone is read, and locked, on the host)
+    let grams = 40_960_917_504;
+    assert_eq!((f.json["load"]["locked_bytes"].as_u64(), f.json["load"]["lockable_bytes"].as_u64()), (Some(grams), Some(grams)), "{}", f.text);
+    assert!(f.json["tables_bytes"].as_u64() == Some(grams) && f.json["embedding_on_gpu_bytes"].as_u64().is_some_and(|b| b < tables - grams), "{}", f.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 

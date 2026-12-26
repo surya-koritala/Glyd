@@ -1,0 +1,1 @@
+- Prompts of models whose attention reads the tokens that an indexer picks (Qwen): on an H100 the rows that still read every token before them take the attention that other models' prompts take there. A greedy reply can be worded differently on this card, because the last bits of its scores differ from before; `--exact-replies` computes them as before.

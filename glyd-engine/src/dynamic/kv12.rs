@@ -521,7 +521,7 @@ pub fn cmd(a: &crate::args::Args) -> Result<()> {
     let dir = Path::new(a.flag("dir").ok_or_else(|| Error("--dir DIR: the model".into()))?);
     let (case, level) = (a.flag("case").unwrap_or("gemma4"), a.flag("level").unwrap_or("penguin"));
     let (positions, prompts) = (a.num("positions", 2048usize)?, a.num("prompts", 8usize)?);
-    let o = super::Opts { ctx: positions + 64, chunk: 256, graph: true, device: 0, layout: crate::logits::level_layout(level)? };
+    let o = super::Opts { ctx: positions + 64, chunk: 256, part: 0, graph: true, device: 0, layout: crate::logits::level_layout(level)? };
     let mut e = crate::logits::load_dyn(case, dir, &o, level)?;
     let tok = crate::tok::Tok::load(dir)?;
     let docs = crate::calib::corpus_docs(&tok, None)?;

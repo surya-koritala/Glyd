@@ -91,8 +91,8 @@ pub enum Family {
     /// the same loader (src/dynamic/qwen4x.rs). Penguin on the dynamic route, every expert on the GPUs (one, or its layers cut over several); the lossy
     /// levels on one GPU, from the release, the experts in the computer's memory at the level's block layout and places of them on the GPU where the
     /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`), the experts packed once into the cache at the first start
-    /// at a level and read from there at every later one (src/store.rs `save_experts`: no save of the whole model is made, its n-gram table being read
-    /// by rows from the release's files). Hummingbird on the dynamic route from its hummingbird directory (src/hb_pack.rs), which the first run at that
+    /// at a level and read from there at every later one (src/store.rs `save_experts`: a run makes no save of the whole model, its n-gram table being read
+    /// by rows from the release's files; `glyd-engine pack` makes one where it is asked to, `Saves::asked`). Hummingbird on the dynamic route from its hummingbird directory (src/hb_pack.rs), which the first run at that
     /// level makes from the release (src/store.rs `hummingbird`: the corpus pass at a block level, then the pack; `Support::hummingbird_made_here`) or the
     /// two commands of a development build pack ahead (`calibrate-experts`, then `pack --layout hummingbird --usage`), its experts on the GPUs or in the
     /// expert cache of every family's hummingbird directory (src/hbg_store.rs, `dynamic::qwen4x::load_stage_hb`); no such directory is published.
@@ -253,9 +253,6 @@ pub struct Lossy {
     /// The GPU bytes kept for a draft model of its own, loaded beside it where one is found or comes with the download (src/cli.rs `draft_dir`, src/levels.rs
     /// `draft_repo`); 0: it drafts with none.
     pub draft: u64,
-    /// The layout its loader packs a matrix in at a level (the matrix by its save's key, `Pack35::key`), where it is not always the level's (None): src/nemotron.rs
-    /// `pack_layout`, the Nemotron-H layout's loader holding its matrices besides the routed experts at six bits at wren.
-    pub pack: Option<fn(Layout, &str) -> Layout>,
     /// Its config read as its family's reader reads it before a plan is made: the reader's words where the engine does not run the model (Ok where the
     /// description and its lowering are the whole reading: `described`).
     pub reads: fn(&ModelConfig, Option<&str>) -> crate::ffi::Result<()>,
@@ -288,7 +285,7 @@ fn gemma4_reads(c: &ModelConfig, generation: Option<&str>) -> crate::ffi::Result
 /// How `glyd-engine pack` saves a family at a lossy level (and at penguin where it says so): one plan for every family, made from the model's description
 /// (src/pack.rs `plan`). The plain form: each layer's matrices packed in the order its weight map names them, every pack before every tensor kept, a
 /// tensor the checkpoint holds as F32 cast to bf16 (but a router's choice bias, F32 in every save: src/pack.rs `kept_wide`), a layer's matrices the library does not pack kept beside their own block's tensors, every matrix in the
-/// level's layout but the routed experts' second matrices where their activation is relu squared (the row layout, src/moe_rows.rs). Where a family's
+/// level's layout, or its part's where the level is split (src/parts.rs), but the routed experts' second matrices where their activation is relu squared (the row layout, src/moe_rows.rs). Where a family's
 /// published saves differ from that, its row says how: they are read back by those bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saves {
@@ -300,8 +297,6 @@ pub struct Saves {
     pub f32_kept: bool,
     /// A layer's matrices the library does not pack kept after the tensors of all its blocks, not each after its own block's.
     pub parts_last: bool,
-    /// The layout of every matrix but the routed experts' at wren and hummingbird (Nemotron 3: six-bit codes, its routed experts alone at the level's).
-    pub rest_at_wren: Option<crate::weights::Layout>,
     /// The model's draft head of the joined form too, where the release holds one (`Described::joined_head`): its matrices packed as the model's are at the
     /// level, after the model's, and its small tensors after the model's. The loader reads it where a run drafts with it, and a save made before, which holds
     /// none, as a model without one.
@@ -310,10 +305,14 @@ pub struct Saves {
     /// compact layouts), made from the description, where its loader reads them as its source (the dense loader's: `pack::tests::
     /// a_dense_loaders_save_loads_as_its_source`); else they are refused.
     pub plain: bool,
+    /// Made by `pack` alone, where someone asks for it: the first run at a lossy level reads the release as stored, packs each matrix as it loads and keeps the routed experts it packed
+    /// (`store::save_experts`). A release that is mostly a table read by rows is not written a second time for a run (Qwen4's n-gram table); a save takes the table's files over as they
+    /// are (glyd-gpu's `save_with`).
+    pub asked: bool,
 }
 
 /// The plain form (`Saves`).
-const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, rest_at_wren: None, heads: false, plain: false };
+const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, heads: false, plain: false, asked: false };
 
 /// What a family's loader takes, as the planner reads it: every branch of `plan::sizing` that differs between families reads a field here, so a
 /// family of the same layer kinds is a row, not an edit there.
@@ -444,7 +443,7 @@ pub static TABLE: [Support; 18] = [
         // the one-GPU reply, its logits not to the bit)
         route: Route { bf16_twelve: true, expert_cache: ExpertCache::Release, dense_in_ram: true, across: Across::Asked, ..ONE_GPU },
         saves: Some(Saves { heads: true, ..SAVED }),
-        lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: false }),
+        lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, reads: described, lossless_experts: false }),
     },
     Support {
         family: Family::NemotronH,
@@ -457,16 +456,8 @@ pub static TABLE: [Support; 18] = [
         experts_in_ram_levels: &["kestrel", "linnet", "wren", "hummingbird"],
         drafts: false,
         route: ONE_GPU,
-        saves: Some(Saves { rest_at_wren: Some(crate::weights::Layout::Int6), heads: true, ..SAVED }),
-        lossy: Some(Lossy {
-            kind: Kind::NemotronH,
-            chunk: LOSSY_CHUNK,
-            page: 1,
-            draft: 0,
-            pack: Some(crate::nemotron::pack_layout),
-            reads: nemotron_reads,
-            lossless_experts: false,
-        }),
+        saves: Some(Saves { heads: true, ..SAVED }),
+        lossy: Some(Lossy { kind: Kind::NemotronH, chunk: LOSSY_CHUNK, page: 1, draft: 0, reads: nemotron_reads, lossless_experts: false }),
     },
     Support {
         family: Family::Gemma4,
@@ -480,15 +471,7 @@ pub static TABLE: [Support; 18] = [
         drafts: false,
         route: ONE_GPU,
         saves: Some(Saves { penguin: true, by_layer: true, ..SAVED }),
-        lossy: Some(Lossy {
-            kind: Kind::Gemma4,
-            chunk: GEMMA_CHUNK,
-            page: 16,
-            draft: GEMMA_DRAFT_BYTES,
-            pack: None,
-            reads: gemma4_reads,
-            lossless_experts: false,
-        }),
+        lossy: Some(Lossy { kind: Kind::Gemma4, chunk: GEMMA_CHUNK, page: 16, draft: GEMMA_DRAFT_BYTES, reads: gemma4_reads, lossless_experts: false }),
     },
     Support {
         family: Family::Kimi,
@@ -640,8 +623,9 @@ pub static TABLE: [Support; 18] = [
         experts_in_ram_levels: &["kestrel", "linnet", "wren", "hummingbird"],
         drafts: false,
         route: ONE_GPU,
-        saves: None,
-        lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: qwen4_reads, lossless_experts: false }),
+        // (its save takes the n-gram table's files over as they are; a run packs the matrices as they load)
+        saves: Some(Saves { heads: true, asked: true, ..SAVED }),
+        lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, reads: qwen4_reads, lossless_experts: false }),
     },
     Support {
         family: Family::Layers,
@@ -665,7 +649,7 @@ pub static TABLE: [Support; 18] = [
         route: Route { dense_in_ram: true, penguin_one_gpu: true, ..ONE_GPU },
         saves: Some(Saves { plain: true, ..SAVED }),
         // (nothing of its own: the description and the dense lowering are the whole reading, the dense loader the engine)
-        lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: true }),
+        lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, reads: described, lossless_experts: true }),
     },
     Support {
         family: Family::Ernie,
@@ -1334,7 +1318,7 @@ mod tests {
         assert!(q.hummingbird_dynamic() && !q.hummingbird_one_gpu() && !row(Family::NemotronH).hummingbird_dynamic());
         // (its hummingbird directory made by the first run at that level; the dynamic route's own rows packed ahead, Qwen3.8-Flash-Next's codes pack downloaded)
         assert!(q.hummingbird_made_here() && !row(Family::Kimi).hummingbird_made_here() && !row(Family::FlashNext).hummingbird_made_here());
-        assert!(q.lossy.is_some_and(|l| l.kind == Kind::Qwen35 && !l.lossless_experts) && q.saves.is_none() && !q.drafts);
+        assert!(q.lossy.is_some_and(|l| l.kind == Kind::Qwen35 && !l.lossless_experts) && q.saves.is_some_and(|s| s.asked && s.heads) && !q.drafts);
         assert_eq!(crate::dynamic::split::family(q4), Some("Qwen4"), "its penguin opened by the dynamic route from its release's directory");
         let g = fixture("gemma4_12b_config.json");
         assert!(check(&g, "google/gemma-4-12B-it", "gemma-4-12B-it", "wren").is_ok(), "a QAT checkpoint's wren runs in every build");
@@ -1573,8 +1557,8 @@ mod tests {
     }
 
     /// What the one-GPU route's lossy levels read of a row besides the description is the row's (`Lossy`): the rows sized on one GPU have it and no other row;
-    /// Gemma 4's engine runs prompts in chunks of 512 tokens, cuts its contexts to pages of 16 and drafts with a draft model of 640 MiB; the Nemotron-H layout's
-    /// loader packs some matrices in layouts of its own, the others' every matrix at the level; and only Nemotron-H's hummingbird level is the one-GPU route's.
+    /// Gemma 4's engine runs prompts in chunks of 512 tokens, cuts its contexts to pages of 16 and drafts with a draft model of 640 MiB; and only Nemotron-H's hummingbird
+    /// level is the one-GPU route's.
     #[test]
     fn a_row_says_what_the_lossy_levels_take_beside_the_description() {
         for r in &TABLE {
@@ -1585,10 +1569,6 @@ mod tests {
         assert_eq!((g.kind, g.chunk, g.page, g.draft), (Kind::Gemma4, 512, 16, 640 << 20));
         assert_eq!((n.kind, n.chunk, n.page, n.draft), (Kind::NemotronH, 2048, 1, 0));
         assert_eq!((q.kind, q.chunk, q.page, q.draft), (Kind::Qwen35, 2048, 1, 0));
-        assert!(n.pack.is_some() && g.pack.is_none() && q.pack.is_none());
-        let pack = n.pack.unwrap();
-        assert_eq!(pack(Layout::Int4, "backbone.layers.1.mixer.in_proj"), Layout::Int6, "its matrices besides the routed experts six-bit at wren");
-        assert_eq!(pack(Layout::Int4, "backbone.layers.1.mixer.experts.0.up_proj"), Layout::Int4);
         assert_eq!(TABLE.iter().filter(|r| r.hummingbird_one_gpu()).map(|r| r.family).collect::<Vec<_>>(), [Family::NemotronH]);
         // (a family's reader refuses in its words what the engine does not run: Nemotron-H's convolution without its bias)
         let nh = fixture("nemotron_h_config.json").replace("\"use_conv_bias\": true", "\"use_conv_bias\": false");

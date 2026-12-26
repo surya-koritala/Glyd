@@ -505,10 +505,10 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
-    // (a lossy level of a row the packer saves no level of and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
+    // (a lossy level of a row the packer saves only where it is asked to and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
     // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
     let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
-    if row.saves.is_none() && row.lossy.is_some() && layout != Layout::Hummingbird {
+    if row.saves.is_none_or(|s| s.asked) && row.lossy.is_some() && layout != Layout::Hummingbird {
         // (its routed experts at a block level saved once into the cache, which every later start reads in place of packing them again (`store::save_experts`):
         // the rest of it packed as it loads, from the release's files)
         if let (true, Ok(source)) = (saves_experts(&*model_config(model)?, layout), Source::find(model)) {
@@ -2448,7 +2448,7 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
     let content = format!("{}{prompt}", crate::tools::image_place().repeat(images.len()));
     let messages = vec![Message::new("user", &content)];
     let mut request = Request { params: defaults.clone(), thinking, max_new: bounds.max_new, ..Request::default() };
-    request.params.seed = sampler::fresh_seed();
+    request.params.seeded(None);
     let mut split = talk.splitter(&messages, &request);
     // (the part shown last, and whether its line has ended)
     let (mut thought, mut answered, mut last) = (false, false, None::<(Part, bool)>);
@@ -2597,7 +2597,7 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         sig::INTERRUPT.store(false, Ordering::Relaxed);
         sig::BUSY.store(true, Ordering::Relaxed);
         let mut request = Request { params: defaults.clone(), thinking, ..Request::default() };
-        request.params.seed = sampler::fresh_seed();
+        request.params.seeded(None);
         if tx.send(Job::Term { messages: messages.clone(), request, out: otx, abort: abort.clone() }).is_err() {
             break;
         }
@@ -2672,12 +2672,23 @@ pub(crate) fn draft_dir(a: &Args, dir: Option<&Path>) -> Option<PathBuf> {
 /// Whether the draft model in `d` is a row's own draft kind, which its family's loader loads beside the model (Gemma 4's "-assistant": src/dynamic/split.rs
 /// `OneGpu::drafts`); else it is a model of any family the executor loads, drafting from a cache of its own (`dynamic::DraftModel`, `draft_model`).
 pub(crate) fn own_draft_kind(d: &Path) -> bool {
-    ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
+    ModelConfig::load(d)
+        .is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant") || crate::runtime::drafter::is_block_drafter(&c))
+}
+
+/// Whether the draft model in `d` guesses a block of tokens in one pass from what the served model leaves after some of its layers (`runtime::drafter`):
+/// loaded beside the model, as a row's own draft kind is, by the loaders that take one (`split::OneGpu::blocks`).
+pub(crate) fn block_draft_kind(d: &Path) -> bool {
+    ModelConfig::load(d).is_ok_and(|c| crate::runtime::drafter::is_block_drafter(&c))
 }
 
 /// The draft model in `d`, beside the model in `dir`, by its name: `--draft`'s directory or the named folder's, else the repo published beside the release that `dir` was packed from,
 /// which its glyd.json names (a pre-packed repo's own name is a shorter one, and beside it no draft model is published); never a folder of the cache.
 fn drafter_said(d: &Path, dir: &Path) -> String {
+    // (one stored quantized is loaded from the cache's 16-bit copy of it: by the name it was given)
+    if let Some(given) = crate::plan::given_for(&d.display().to_string()) {
+        return dir_said(Path::new(&given));
+    }
     if !d.starts_with(dir) {
         return dir_said(d);
     }
@@ -2686,15 +2697,16 @@ fn drafter_said(d: &Path, dir: &Path) -> String {
 }
 
 /// What a server of several users says of a draft model of the row's own kind that lies in `dir`, or that `--draft` names, and that its plan leaves out
-/// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none.
-pub(crate) fn draft_left(a: &Args, dir: &Path) -> Option<String> {
+/// (`sizing::own_draft_for`: the one rule), and how it is loaded. None where the plan holds it, or there is none, or it is a block draft model, whose plan says itself why it is left out.
+/// `every`: the GPU takes every guess of a head (`dynamic::takes_every_guess`), for more users.
+pub(crate) fn draft_left(a: &Args, dir: &Path, every: bool) -> Option<String> {
     use crate::plan::sizing::{own_draft_for, users_asked};
-    let users = users_asked(a).ok().filter(|&n| !own_draft_for(n))?;
-    let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d))?;
+    let users = users_asked(a).ok().filter(|&n| !own_draft_for(n, every))?;
+    let d = draft_dir(a, Some(dir)).filter(|d| own_draft_kind(d) && !block_draft_kind(d))?;
     let drafter = drafter_said(&d, dir);
     Some(format!(
         "Not loaded for {users} users: {drafter}, which guesses for {most} at once and no more. With --users {most} it is loaded, and further requests wait in order.",
-        most = crate::plan::DRAFT_USERS
+        most = crate::plan::sizing::draft_users(every)
     ))
 }
 
@@ -2725,7 +2737,8 @@ fn draft_model(
     let dd = crate::runtime::describe::describe_config(&dc).map_err(|e| words(e.msg))?;
     let one = crate::dynamic::split::one_gpu(&dd).map_err(|e| words(e.msg))?;
     let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
-    let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, head: None, experts: None, saved: None };
+    let load =
+        OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, head: None, experts: None, saved: None, embed: false };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
     crate::dynamic::DraftModel::new(e, &said, vocab, most).map_err(words)
 }
@@ -2932,9 +2945,9 @@ fn load_lossy(
         Some(sp) => gpus.iter().filter(|g| sp.devices.contains(&g.ordinal)).collect(),
         None => vec![&gpu],
     };
-    // (a row whose loader packs some matrices in another layout than the level's: the bits a weight are what its bytes come to)
-    let own = crate::support::row_named(plan.family).and_then(|r| r.lossy).is_some_and(|l| l.pack.is_some());
-    let bits = if own { plan.weights as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
+    // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
+    let split = crate::parts::said(Some(&dir), &c, layout).map(|s| format!("not lossless: {s}"));
+    let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(&model));
@@ -2957,6 +2970,7 @@ fn load_lossy(
         Layout::Tiered if rounded.is_some() => rounded.as_deref().unwrap_or_default(),
         Layout::Tiered => "lossless: every weight is the original's",
         Layout::Int4H => "the QAT checkpoint's weights bit for bit",
+        _ if split.is_some() => split.as_deref().unwrap_or_default(),
         _ => "not lossless",
     };
     ui.borrow_mut().line(&format!(
@@ -3467,7 +3481,14 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
 /// its layers at the level on its GPU by the description's loader, the residual handed over between them, each stage's places of the experts where the plan has
 /// them. `m`: the directory's config.json, parsed once (the plan's).
 fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu, name: &str, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, usize, usize)> {
-    let o = crate::dynamic::Opts { ctx: plan.context, chunk: plan.chunk, graph: true, device: gpu.ordinal, layout: Some(plan.layout) };
+    let o = crate::dynamic::Opts {
+        ctx: plan.context,
+        chunk: plan.pass.max(plan.chunk),
+        part: plan.chunk,
+        graph: true,
+        device: gpu.ordinal,
+        layout: Some(plan.layout),
+    };
     let oom = |e: crate::ffi::Error| {
         if e.out_of_memory() {
             Refusal::unsupported(
@@ -3501,15 +3522,39 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
-    // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`)
-    let beside = plan.head.held().filter(|_| one.drafts);
-    let most = beside.map_or(8, |h| h.guesses);
-    let draft = draft_dir(a, Some(dir))
-        .filter(|d| one.drafts && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
+    let named = draft_dir(a, Some(dir));
+    let block = named.as_deref().filter(|d| block_draft_kind(d));
+    if let Some(d) = block.filter(|_| !one.blocks) {
+        return Err(Refusal::unsupported(
+            format!("{} guesses a block of tokens at once, and {name} has layers that are not run with such a draft model yet", drafter_said(d, dir)),
+            "Run without it: --no-draft",
+        ));
+    }
+    // (one that guesses beside a model that the GPU holds whole alone: the pass that checks a round's guesses takes every expert and every layer there. A server's plan has left it out and says so)
+    let apart = block.filter(|_| plan.experts.is_some() || dense_only.is_some());
+    if let Some(d) = apart.filter(|_| !matches!(plan.head, Head::Left(_))) {
+        ui.borrow_mut().line(&format!(
+            "Not loaded: {}, which guesses beside a model that the GPU holds whole. Part of {name} is in the computer's memory.",
+            drafter_said(d, dir)
+        ));
+    }
+    // (nor beside a model that a reply alone is not guessed for: `plan::sizing::level_of`)
+    let served_only = block.filter(|_| apart.is_none() && plan.draft == 0 && plan.head == Head::None && a.pos.first().is_some_and(|c| c == "run"));
+    if let Some(d) = served_only {
+        ui.borrow_mut().line(&format!("Not loaded: {}, whose guesses beside {name} are made by a server: glyd serve.", drafter_said(d, dir)));
+    }
+    // (beside several users it follows them all, and guesses what rides in their steps: `Dyn::head_follows`; a block draft model beside one user too)
+    let beside = plan.head.held().filter(|h| one.drafts || h.block);
+    // (a block draft model's guesses a round: its whole block's, where no number is asked)
+    let whole = || block.and_then(|d| ModelConfig::load(d).ok()).and_then(|c| crate::runtime::drafter::guesses_of(&c)).unwrap_or(8);
+    let most = beside.map_or_else(whole, |h| h.guesses);
+    let draft = named
+        .clone()
+        .filter(|d| apart.is_none() && (one.drafts || block.is_some()) && (plan.draft > 0 || beside.is_some()) && own_draft_kind(d))
         .map(|d| (d, a.num("draft-tokens", most).unwrap_or(most).clamp(1, if beside.is_some() { most } else { plan.chunk - 1 })));
     // (one made for another model is named before anything is loaded: where --draft asks for it the start ends here, and one that lies beside the model is left out. Several users' plan has left that one
     // out already, and says so itself)
-    let found = draft_dir(a, Some(dir)).filter(|d| one.drafts && own_draft_kind(d));
+    let found = named.clone().filter(|d| one.drafts && block.is_none() && own_draft_kind(d));
     let misfit = found.and_then(|at| Some((drafter_said(&at, dir), crate::dynamic::split::described_draft(&d, &at, m)?.err()?.msg)));
     if let Some((by, why)) = &misfit {
         let what = format!("{by} is not a draft model of {name}: {why}");
@@ -3522,9 +3567,9 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     let draft = draft.filter(|_| misfit.is_none());
     // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
-    let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
+    let other = named.clone().filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     // (a release's folder without the draft model its download would bring: planned for, and not there)
-    if draft.is_none() && misfit.is_none() && other.is_none() && (plan.draft > 0 || beside.is_some()) {
+    if draft.is_none() && misfit.is_none() && other.is_none() && apart.is_none() && (plan.draft > 0 || beside.is_some()) {
         ui.borrow_mut()
             .line(&format!("No draft model lies beside {name}, though the plan has room for one: --draft DIR names it, --no-draft plans without one."));
     }
@@ -3532,7 +3577,16 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let drafter = draft.as_ref().map(|(d, _)| drafter_said(d, dir));
     if let (Some(by), Some((_, k)), None) = (&drafter, &draft, beside) {
         ui.borrow_mut().line(&format!("Drafting with {by} ({k} tokens a round; --no-draft runs without it)."));
-    } else if let Some(left) = draft_left(a, dir).filter(|_| one.drafts) {
+    } else if let Some(d) = block.filter(|_| draft.is_none() && plan.head.held().is_some()) {
+        let by = drafter_said(d, dir);
+        ui.borrow_mut().line(&format!(
+            "Not loaded for {} users: {by}, which guesses for one at a time beside {name}. The model's own draft head guesses for them all.",
+            plan.users
+        ));
+    } else if let Some(left) =
+        draft_left(a, dir, crate::dynamic::takes_every_guess(crate::fold::gpu_code((crate::vendor::here().like)(gpu.cc), &gpu.name), gpu.sms))
+            .filter(|_| one.drafts)
+    {
         ui.borrow_mut().line(&left);
     }
     let store = ExpertStore::new();
@@ -3587,10 +3641,9 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         None => None,
     };
     // (the model's own draft head, which the plan kept room for, where this directory holds it: a plan made before a download could not ask; and not for an embedding model, which writes no reply)
-    let head = plan
-        .head
-        .held()
-        .filter(|_| one.heads && crate::runtime::describe::holds_head_in(dir, &d) && crate::runtime::context::Context::current().embedding.get().is_none());
+    let head = plan.head.held().filter(|h| {
+        !h.block && one.heads && crate::runtime::describe::holds_head_in(dir, &d) && crate::runtime::context::Context::current().embedding.get().is_none()
+    });
     let load = OneGpuLoad {
         o: o.clone(),
         level: plan.layout,
@@ -3598,12 +3651,20 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         head: head.map(|h| h.guesses),
         experts,
         saved: saved.as_ref(),
+        embed: plan.embed > 0,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
-    if e.drafts_with_head() && !(head.is_some() && e.head_follows()) {
+    // (the copies of its smaller matrices that the plan has room for, before anything is captured that reads them)
+    if plan.copies > 0 {
+        e.unpack_small(plan.copies).map_err(oom)?;
+    }
+    if e.drafts_with_head() && !((head.is_some() || beside.is_some()) && e.head_follows()) {
         // (the head's rounds are checked and gone back in in the same room. One that follows a server's sequences needs none: its guesses ride in the steps, and one that is not kept is left with the
         // row or the place its states are in)
         e.make_guess_room().map_err(oom)?;
+    }
+    if let Some(h) = beside.filter(|h| h.block && draft.is_some()) {
+        e.take_guesses(h.places, plan.notes > 0);
     }
     if let Some(h) = head {
         e.take_guesses(h.places, plan.notes > 0);
@@ -3613,7 +3674,8 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         e.say_drafter(format!("with {by}"), *k);
     } else if draft.is_none() {
         if let Head::Left(why) = &plan.head {
-            ui.borrow_mut().line(&format!("The model's own {} is not loaded: {why}.", plan.drafter()));
+            let what = block.map_or_else(|| format!("The model's own {}", plan.drafter()), |d| drafter_said(d, dir));
+            ui.borrow_mut().line(&format!("{what} is not loaded: {why}."));
         }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)
@@ -4134,7 +4196,10 @@ fn load_dynamic(
     }
     // (prompt lookup is turned on for the block levels alone, in `open_lossy`)
     if !e.drafts() && !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
-        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet.", plan.level));
+        // (a block draft model that was named is said to be left out: src/dynamic/split.rs's loaders of this route take none)
+        let named = draft_dir(a, Some(&dir)).filter(|d| block_draft_kind(d));
+        let left = named.map_or(String::new(), |d| format!(", so {} is not loaded", drafter_said(&d, &dir)));
+        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet{left}.", plan.level));
     }
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;
@@ -4498,6 +4563,58 @@ pub fn prepare_cmd(a: &Args) -> i32 {
     }
 }
 
+/// `glyd pack MODEL OUT --level LEVEL [--calibrate [--texts FILE]] [--devices N] [--threads N]`: the release of MODEL (downloaded where it is not here) saved in OUT at a lossy level, its codes the
+/// nearest ones, or with `--calibrate` those the model's own inputs choose (src/calibrate.rs).
+pub fn pack_cmd(a: &Args) -> i32 {
+    use crate::ffi::err;
+    let packed = || -> crate::ffi::Result<()> {
+        let (model, out) = (a.need(1, "MODEL")?, Path::new(a.need(2, "OUT")?));
+        let asked = a.flag("level").unwrap_or_default();
+        let layout = match asked {
+            "kestrel" => Layout::Int6,
+            "linnet" => Layout::Int5,
+            "wren" => Layout::Int4,
+            _ => return err(format!("--level {asked}: kestrel, linnet or wren, the levels the release is packed at")),
+        };
+        // (`MODEL:wren` says the level a second time: the same one, or it is not this pack that is meant)
+        let name = match levels::split_tag(model) {
+            (name, Some(tag)) if !Path::new(model).exists() && tag == asked => name,
+            (_, Some(tag)) if !Path::new(model).exists() => return err(format!("{model}: the level {tag} in the model's name beside --level {asked}")),
+            _ => model,
+        };
+        let texts = a.flag("texts").map(PathBuf::from);
+        if texts.is_some() && !a.has("calibrate") {
+            return err("--texts: the texts of --calibrate, which is not asked for");
+        }
+        let device = match a.flag("devices").map(|d| (d, d.trim().parse::<i32>())) {
+            None => 0,
+            Some((_, Ok(n))) => n,
+            Some((d, Err(_))) => return err(format!("--devices {d}: a pack is made on one GPU, by its number")),
+        };
+        let threads = a.num("threads", 16usize)?;
+        let here = store::held(name).map_err(|r| crate::ffi::Error(r.what))?;
+        if here.is_none() && fetch(&Args::from(["fetch".to_string(), name.to_string()])) != 0 {
+            return err(format!("{name} is not on this computer"));
+        }
+        let say = |l: &str| eprintln!("glyd pack: {l}");
+        if a.has("calibrate") {
+            crate::calibrate::pack(name, out, threads, layout, &crate::calibrate::Opts { device, texts }, &say)?;
+        } else {
+            crate::pack::run(name, out, threads, layout)?;
+        }
+        crate::chunks::write(out, threads)?;
+        println!("{}", out.display());
+        Ok(())
+    };
+    match packed() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("glyd pack: {e}");
+            1
+        }
+    }
+}
+
 /// MODEL's files downloaded into the Hub cache, no GPU needed (what `run` does first).
 pub fn fetch(a: &Args) -> i32 {
     let ui = RefCell::new(Ui::new());
@@ -4597,6 +4714,12 @@ pub fn verify(a: &Args) -> i32 {
                     format!("level {level}: the save is intact (its weights are rounded from {source}'s, as the level says)")
                 }
             );
+            // (what becomes of the matrices such a save keeps in 16 bits is the loader's to say; a save it cannot tell of is as intact)
+            match crate::parts::kept_words(&dir) {
+                Ok(Some(words)) => println!("{words}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("glyd verify: at what levels its matrices kept in 16 bits are loaded could not be told: {e}"),
+            }
             for k in &v.skipped {
                 eprintln!("glyd verify: {k:?}: a key of a newer glyd's save than this one ({VERSION}), skipped");
             }
@@ -6550,7 +6673,10 @@ mod tests {
         };
         let (one, two, many) = (served("1"), served("2"), served("8"));
         let (c1, c8) = (one.experts.expect("a cache"), many.experts.expect("a cache"));
-        assert!((one.users, many.users) == (1, 8) && many.kv == one.kv + 7 * (two.kv - one.kv) && c8.slots < c1.slots, "{one:?} {many:?}");
+        // (beside them, where what the cache leaves has the room, the rows held beside the states: `with_notes`)
+        let own = |p: &LoadPlan| p.kv - p.notes;
+        assert!((one.users, many.users) == (1, 8) && own(&many) == own(&one) + 7 * (own(&two) - own(&one)) && c8.slots < c1.slots, "{one:?} {two:?} {many:?}");
+        assert!(one.notes == 0 && two.notes > 0, "{one:?} {two:?}");
         assert!(many.gpu_total() <= 23 << 30, "{}", many.text());
     }
 

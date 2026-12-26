@@ -87,7 +87,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: seed | 1,
+                scope: seed | 1,
                 pin: 0,
                 priority: 0,
                 key: 0,

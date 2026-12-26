@@ -1,0 +1,147 @@
+Models: the list has every model of this computer that calls tools, with those in memory marked; choosing one has Glyd load it, with what is loading on the
+screen, and the context window it got is the one the history is kept to.
+
+diff --git a/packages/core/src/plugin/internal.ts b/packages/core/src/plugin/internal.ts
+index a1463dfa..ac2354fa 100644
+--- a/packages/core/src/plugin/internal.ts
++++ b/packages/core/src/plugin/internal.ts
+@@ -125,6 +125,7 @@ import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
+ import { ProviderPlugins } from "./provider.js"
+ import { ProviderRefresh } from "./provider/refresh.js"
+ import { GatewayDiscoveryPlugin } from "./provider/discovery.js"
++import { GlydPlugin } from "./provider/glyd.js"
+ import { DynamicProviderPlugin } from "./provider/dynamic.js"
+ import { OpencodePlugin } from "./provider/opencode.js"
+ import { ClaudeWebSearch } from "./provider/claude-agent/claude/websearch.js"
+@@ -294,6 +295,8 @@ const post = [
+   ConfigProviderPlugin.Plugin,
+   // After config's plugin, so the providers it discovers for already carry their configured settings and headers.
+   GatewayDiscoveryPlugin,
++  // (after it too: what Glyd says of a model it has in memory wins over what the settings expected)
++  GlydPlugin,
+   // Run the dynamic npm SDK loader after SDK, instance, and external plugins register their `sdk` hooks.
+   DynamicProviderPlugin,
+   ConfigObservers.websearch,
+diff --git a/packages/tui/src/component/dialog-model.tsx b/packages/tui/src/component/dialog-model.tsx
+index 2d862c7c..67369813 100644
+--- a/packages/tui/src/component/dialog-model.tsx
++++ b/packages/tui/src/component/dialog-model.tsx
+@@ -1,10 +1,9 @@
+ import type { ModelInfo } from "@opencode/client"
+ import { useRenderer } from "@opentui/solid"
+-import { createMemo, createSignal, onCleanup, Show } from "solid-js"
++import { createMemo, createResource, createSignal, onCleanup } from "solid-js"
+ import { useLocal } from "../context/local"
+ import { DialogSelect } from "../ui/dialog-select"
+ import { DIALOG_LIST_INSET, useDialog } from "../ui/dialog"
+-import { DialogIntegration } from "./dialog-integration"
+ import { DialogVariant } from "./dialog-variant"
+ import * as fuzzysort from "fuzzysort"
+ import { useConnected } from "./use-connected"
+@@ -12,9 +11,10 @@ import { useData } from "../context/data"
+ import { modelPreferenceKey } from "../model-preference"
+ import { useLocation } from "../context/location"
+ import { useNewDesigns } from "../config"
+-import { DialogFreeModels } from "./dialog-model-free"
+ import { FavoriteMarker, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
+ import { Spinner } from "./spinner"
++import { DialogGlydLoad } from "./dialog-glyd-load"
++import { ask, models as glydModels, where } from "../util/glyd"
+ 
+ const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-helium", variant: "high" }]])
+ 
+@@ -38,10 +38,28 @@ export function openAfterSignIn(
+ export function DialogModel(props: { integrationID?: string }) {
+   const local = useLocal()
+   const dialog = useDialog()
+-  const newDesigns = useNewDesigns()
+-  const connected = useConnected()
++  const data = useData()
++  const location = useLocation()
+ 
+-  function select(providerID: string, modelID: string) {
++  // A model of this computer that is not in memory is loaded before it is taken.
++  async function select(providerID: string, modelID: string) {
++    const model = () =>
++      data.location.model.list(location.ref)?.find((item) => item.providerID === providerID && item.id === modelID)
++    const at =
++      providerID === "glyd"
++        ? where(
++            data.location.provider.list(location.ref)?.find((item) => item.id === providerID)?.settings,
++            model()?.modelID ?? modelID,
++          )
++        : undefined
++    const said = at && (await ask(at))
++    if (!at || (said?.state === "ready" && said.window === model()?.limit.context)) return take(providerID, modelID)
++    dialog.replace(() => (
++      <DialogGlydLoad at={at} window={model()?.limit.context} onReady={() => take(providerID, modelID)} />
++    ))
++  }
++
++  function take(providerID: string, modelID: string) {
+     local.model.set({ providerID, modelID }, { recent: true })
+     const list = local.model.variant.list()
+     const cur = local.model.variant.current()
+@@ -56,27 +74,13 @@ export function DialogModel(props: { integrationID?: string }) {
+     dialog.clear()
+   }
+ 
+-  function connect() {
+-    dialog.replace(() => (
+-      <DialogIntegration onConnected={(integrationID) => openAfterSignIn(local, dialog, integrationID)} />
+-    ))
+-  }
+-
+-  return (
+-    <Show
+-      when={newDesigns() && !connected() && !props.integrationID}
+-      fallback={<DialogConnectedModels integrationID={props.integrationID} onSelect={select} onConnect={connect} />}
+-    >
+-      <DialogFreeModels onSelect={select} onConnect={connect} />
+-    </Show>
+-  )
++  return <DialogConnectedModels integrationID={props.integrationID} onSelect={select} />
+ }
+ 
+ function DialogConnectedModels(props: {
+   // Lists only the models of this integration's providers, such as OpenCode's workspace and OpenCode Go.
+   integrationID?: string
+   onSelect: (providerID: string, modelID: string) => void
+-  onConnect: () => void
+ }) {
+   const local = useLocal()
+   const newDesigns = useNewDesigns()
+@@ -90,7 +94,14 @@ function DialogConnectedModels(props: {
+     value !== undefined &&
+     local.model.favorite().some((item) => item.providerID === value.providerID && item.modelID === value.modelID)
+   // Under new designs the detail row shows the price, so the trailing slot only marks favorites.
++  const [glyd] = createResource(() => {
++    const at = where(data.location.provider.list(location.ref)?.find((item) => item.id === "glyd")?.settings, "")
++    return at && glydModels(at).catch(() => undefined)
++  })
+   const trailing = (model: ModelInfo, favorite: boolean) => {
++    const status = model.providerID === "glyd" ? glyd()?.get(model.modelID) : undefined
++    if (status === "loaded") return "in memory"
++    if (status === "loading") return "loading"
+     if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
+     return isFreeModel(model) ? "Free" : undefined
+   }
+@@ -242,18 +253,6 @@ function DialogConnectedModels(props: {
+       titlePlaceholder="Search models"
+       options={options()}
+       actions={[
+-        {
+-          command: "model.dialog.provider",
+-          title: newDesigns()
+-            ? connected()
+-              ? "connect integration"
+-              : "view all integrations"
+-            : connected()
+-              ? "Connect an integration"
+-              : "View all integrations",
+-          selection: "none",
+-          onTrigger: props.onConnect,
+-        },
+         {
+           command: "model.dialog.favorite",
+           title: newDesigns() ? (option) => (isFavorite(option?.value) ? "unfavorite" : "favorite") : "Favorite",

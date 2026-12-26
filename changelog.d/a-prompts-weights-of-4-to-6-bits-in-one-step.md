@@ -1,0 +1,1 @@
+- On an H100 the products of a prompt's pass make a weight of 4, 5 or 6 bits in one step instead of three. Replies do not change.

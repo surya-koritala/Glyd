@@ -50,8 +50,9 @@ pub(super) fn graph_remade(case: &str, level: &str, tokens: usize) -> Result<()>
     crate::dev::REFUSE_NEXT.set(None);
     s.resize_cache(1.0)?;
     let (after, second) = run(&mut *s)?;
-    // (a graph replayed is counted where its step is run to its end; of a step launched before it is read, what is left to launch one by one is, which is no more)
-    let graphs = before[1].1 as usize == tokens && before[0].0 <= before[1].0;
+    // (a graph replayed is counted where its step is run to its end; of a step launched before it is read, what is left to launch one by one is: what a step run to its end launches beside its graph,
+    // and one kernel more, which takes the row's token from the step before)
+    let graphs = before[1].1 as usize == tokens && before[0].0 <= before[1].0 + tokens as u32;
     let ok = refused && graphs && before == after && first == second;
     let say =
         |c: &[Launches; 2]| c.map(|(own, graphs, nodes)| format!("{own} kernels one by one and {graphs} graphs of {nodes} in all")).join("; run to their end ");

@@ -1330,7 +1330,7 @@ fn case(
     // (--chain: the logits cases' options, a context of 1,024 and the GPU's layout at the lossless level)
     // (--ctx N, --chunk N: a longer prompt than the 64 rows of one pass, for an attention that reads past a window: a sparse one's remote blocks)
     let (ctx, chunk) = (sizes.0.unwrap_or(if chain { 1024 } else { 256 }), sizes.1.unwrap_or(64));
-    let o = Opts { ctx, chunk, graph: false, device: 0, layout: if chain { None } else { Some(Layout::Tiered) } };
+    let o = Opts { ctx, chunk, part: 0, graph: false, device: 0, layout: if chain { None } else { Some(Layout::Tiered) } };
     let mut dy = match id {
         // (its logits case runs the experts lossy; here the lossless level's)
         "glm" => super::glm::load(dir, &o, Layout::Tiered)?,

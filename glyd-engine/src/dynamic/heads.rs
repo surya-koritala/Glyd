@@ -57,11 +57,15 @@ fn cut(a: &AttnOp, t: &Slicer, block: usize) -> Option<(AttnOp, Parts)> {
         prompt_kept,
         dash,
         two_sided: _,
+        in_order,
+        keys_alone,
         spread,
     } = *a;
-    // (a small tensor of a value a head or a channel of every head, a mask or a pick made for the layer, another layer's keys: as they are, whole)
+    // (a small tensor of a value a head or a channel of every head, a mask or a pick made for the layer, another layer's keys, a block draft model's: as they are, whole)
     if !writes
         || picked
+        || in_order
+        || keys_alone
         || shards != 1
         || spread != 1
         || [sinks, gate_bias, kept, q_chan, sink_col, prompt_kept].iter().any(Option::is_some)

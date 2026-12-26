@@ -91,6 +91,12 @@ impl F8Mat {
         Ok(F8Mat { h, core, heads, var, scale, n, k, bytes, tp_rows: 0, heads_of: 0, place: None })
     }
 
+    /// The arrays of the matrix where it is held whole on this GPU in layout H, in its own order: the patches' codes, their heads, their literals and the blocks' scales. None: a slice of its rows, the expert
+    /// cache's places, or the other layout.
+    pub(crate) fn held(&self) -> Option<[u64; 4]> {
+        (self.h && self.place.is_none() && self.tp_rows == 0 && self.heads_of == 0).then_some([self.core.ptr, self.heads.ptr, self.var.ptr, self.scale.ptr])
+    }
+
     /// The experts' product: this matrix the stack of `experts` matrices [n / experts, k], each pair of `plan` (pairs `t k`, `t` tokens of `k` choices, t at most 64) times its expert's into its row of
     /// y [pairs, n / experts] in the plan's order; x's row of a pair its token's (`gather`: x [t, k]) or its own (x [pairs, k], the plan's order).
     ///

@@ -1,0 +1,7 @@
+# Whether Glyd's releases have Glyd Code's files: the first word below, no or yes; after a yes, the day and who said it.
+#
+# It says no until the licences of its parts are decided: the parts under the LGPL (LGPL.txt) and the ones whose licence is not in allowed.txt (exceptions.tsv).
+# While it says no, release.yml builds, signs and attaches none of them and stops where it finds one, and `glyd code` opens the OpenCode that is installed.
+# The job alone (`-f task=glyd-code`) builds and tries Glyd Code all the same, and keeps the files as that run's own.
+# The change that says yes puts Glyd Code into README.md's table of tools and docs/verify-releases.md, and takes out the guide's line that no release has it.
+no

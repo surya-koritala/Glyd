@@ -1,0 +1,1 @@
+- Models with gated residual streams (Qwen), packed at four, five or six bits, multiply by the small matrices of that mix as the release has them on an H100, in 16 bits: they were rounded to the level's codes as the model was loaded. A greedy reply can be worded differently there, because its scores are made with other values than before; with `--exact-replies` nothing changes.

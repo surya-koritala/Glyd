@@ -1,0 +1,1 @@
+- On an H100 the largest products of a prompt's pass of more than 176 tokens read the pass once for twice the outputs. A greedy reply can be worded differently there, because the last bits of a long prompt's sums differ from before.

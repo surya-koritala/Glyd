@@ -930,7 +930,7 @@ mod drafters {
         assert_eq!(m.width(Slot::Blk), targets.len() * m.hidden);
         for (k, &l) in targets.iter().enumerate() {
             let at = m.layers[l].iter().position(|op| matches!(op, Op::Tap { .. })).unwrap();
-            assert!(matches!(m.layers[l][at], Op::Tap { at: a, of } if a == k && of == targets.len()));
+            assert!(matches!(m.layers[l][at], Op::Tap { at: a, of, mixed: false } if a == k && of == targets.len()));
             assert!(matches!(m.layers[l][at + 1], Op::StreamsPre { .. }), "layer {l}");
             assert!(
                 m.layers[l][..at]

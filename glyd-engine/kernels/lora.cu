@@ -7,6 +7,7 @@
 
 // t [n, rank] fp32: a block a (j, row), its threads over the input's columns, then summed (block_sum).
 extern "C" __global__ void __launch_bounds__(256) lora_shrink(const bf16* x, int xs, const bf16* a, const int* ids, const float* scale, float* t, int rank, int in) {
+    waits_first();
     const int j = blockIdx.x, r = blockIdx.y;
     const int k = ids[r];
     if (k < 0) return;
@@ -22,6 +23,7 @@ extern "C" __global__ void __launch_bounds__(256) lora_shrink(const bf16* x, int
 
 // y [n, ys] bf16, its columns col .. col + out: a thread an output column of a row, the rank's terms in order.
 extern "C" __global__ void __launch_bounds__(256) lora_expand(const float* t, const bf16* b, const int* ids, const float* scale, bf16* y, int ys, int col, int rank, int out) {
+    waits_first();
     const int o = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (o >= out) return;
     const int k = ids[r];

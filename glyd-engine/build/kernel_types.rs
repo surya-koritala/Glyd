@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 /// The C types of the kernels' arguments that are not pointers, and the Rust type passed for each.
-const TYPES: [(&str, &str); 30] = [
+const TYPES: [(&str, &str); 31] = [
     ("int", "i32"),
     ("int32_t", "i32"),
     ("unsigned", "u32"),
@@ -26,6 +26,7 @@ const TYPES: [(&str, &str); 30] = [
     ("bool", "bool"),
     ("RowArgs", "crate::kern::steps::RowArgs"),
     ("C2Segs", "crate::cb2_prefill::Segs"),
+    ("Prompts", "crate::kern::prompts::Prompts"),
     ("AttnArgs", "crate::dynamic::attn::AttnArgs"),
     ("glib::kvc::AttnParams", "crate::fold::KvAttnParams"),
     ("glib::kvc::PrefillParams", "crate::fold::KvPrefillParams"),
@@ -137,8 +138,20 @@ fn rust_type(decl: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the C type {ty:?} (of {decl:?}) has no Rust type in build/kernel_types.rs"))
 }
 
-/// A kernel's name, its arguments' Rust types and its `__launch_bounds__`'s first argument (its most threads a block), where it has one.
-type Found = (String, Vec<String>, Option<String>);
+/// A kernel as its text gives it.
+struct Found {
+    name: String,
+    /// Its arguments' Rust types.
+    types: Vec<String>,
+    /// Its `__launch_bounds__`'s first argument (its most threads a block), where it has one.
+    bound: Option<String>,
+    /// Whether its first statement is `WAIT`.
+    waits: bool,
+}
+
+/// The statement by which a kernel waits for the launch before it, and so may be launched before that one has ended (kernels/engine.cu). It stands first of all in a kernel or nowhere: what a kernel does before its wait,
+/// the launch before it may still be writing or reading.
+const WAIT: &str = "waits_first();";
 
 /// The text before the first comma outside parentheses.
 fn first_arg(s: &str) -> &str {
@@ -154,11 +167,11 @@ fn first_arg(s: &str) -> &str {
     s.trim()
 }
 
-/// Each `extern "C" __global__ void` kernel of `code`: its name, its arguments' Rust types and its bound.
+/// Each `extern "C" __global__ void` kernel of `code`. An error where a wait (`WAIT`) stands anywhere but first in one of them.
 fn kernels_in(code: &str, out: &mut Vec<Found>) -> Result<(), String> {
     const HEAD: &str = "extern \"C\" __global__ void";
     let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut at = 0;
+    let (mut at, before) = (0, out.len());
     while let Some(k) = flat[at..].find(HEAD) {
         let mut i = at + k + HEAD.len();
         let rest = flat[i..].trim_start();
@@ -182,8 +195,13 @@ fn kernels_in(code: &str, out: &mut Vec<Found>) -> Result<(), String> {
         } else {
             args.split(',').map(rust_type).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{name}: {e}"))?
         };
-        out.push((name, types, bound));
+        let waits = flat[next..].trim_start().strip_prefix('{').is_some_and(|body| body.trim_start().starts_with(WAIT));
+        out.push(Found { name, types, bound, waits });
         at = next;
+    }
+    let (said, first) = (flat.matches(WAIT).count(), out[before..].iter().filter(|k| k.waits).count());
+    if said != first {
+        return Err(format!("{said} of `{WAIT}`, {first} of them the first statement of a kernel: it stands there or nowhere (kernels/engine.cu)"));
     }
     Ok(())
 }
@@ -204,6 +222,8 @@ fn kernels_of(src: &str) -> Result<Vec<Found>, String> {
                 let (params, end) = balanced(def, name.len() + 1).ok_or_else(|| format!("#define {name}: an unclosed parameters' list"))?;
                 let params = params.split(',').map(|p| p.trim().to_string()).collect();
                 macros.insert(name, (params, def[end..].to_string()));
+            } else if def.contains(WAIT) {
+                return Err(format!("#define {name}: `{WAIT}` in a macro that makes no kernel (kernels/engine.cu)"));
             }
             continue;
         }
@@ -229,21 +249,21 @@ fn kernels_of(src: &str) -> Result<Vec<Found>, String> {
 
 /// The Rust source of `crate::kt`: for each kernel of `sources` (file name, text), a type that holds it and says its arguments' types.
 pub fn generate(sources: &[(String, String)]) -> Result<String, String> {
-    let mut all: BTreeMap<String, (Vec<String>, String, Option<String>)> = BTreeMap::new();
+    let mut all: BTreeMap<String, (Found, String)> = BTreeMap::new();
     for (file, src) in sources {
-        for (name, types, bound) in kernels_of(src).map_err(|e| format!("{file}: {e}"))? {
-            if let Some((_, other, _)) = all.get(&name) {
-                return Err(format!("the kernel {name} is in {other} and in {file}"));
+        for k in kernels_of(src).map_err(|e| format!("{file}: {e}"))? {
+            if let Some((_, other)) = all.get(&k.name) {
+                return Err(format!("the kernel {} is in {other} and in {file}", k.name));
             }
-            all.insert(name, (types, file.clone(), bound));
+            all.insert(k.name.clone(), (k, file.clone()));
         }
     }
     let mut out = String::from(
         "// Made by build.rs (build/kernel_types.rs) from kernels/*.cu: one type a kernel, with its arguments' types. Not edited by hand.\n\
          use crate::dev::{Kernel, Launch, Sig, Typed};\n\n",
     );
-    for (name, (types, file, _)) in &all {
-        let args = if types.is_empty() { "()".to_string() } else { format!("({},)", types.join(", ")) };
+    for (name, (k, file)) in &all {
+        let args = if k.types.is_empty() { "()".to_string() } else { format!("({},)", k.types.join(", ")) };
         out.push_str(&format!(
             "/// The kernel `{name}` of kernels/{file}.\n#[allow(non_camel_case_types)]\npub(crate) struct {name}(Kernel);\n\
              impl Typed for {name} {{\n    const NAME: &'static str = \"{name}\";\n    type Args = {args};\n    fn of(k: Kernel) -> Self {{\n        Self(k)\n    }}\n    fn kernel(&self) -> &Kernel {{\n        &self.0\n    }}\n}}\n\
@@ -256,14 +276,20 @@ pub fn generate(sources: &[(String, String)]) -> Result<String, String> {
     out.push_str(&format!("/// The kernels: {}.\npub const COUNT: usize = {};\n", all.len(), all.len()));
     // (each kernel with its file: a check's census of what it launched says which of a file's kernels it did not)
     out.push_str("/// Each kernel's name and its file of kernels/.\npub const NAMES: &[(&str, &str)] = &[\n");
-    for (name, (_, file, _)) in &all {
+    for (name, (_, file)) in &all {
         out.push_str(&format!("    (\"{name}\", \"{file}\"),\n"));
+    }
+    out.push_str("];\n");
+    // (in the order of their names, by which src/dev.rs looks one up)
+    out.push_str("/// The kernels whose first statement is their wait for the launch before them (kernels/engine.cu `waits_first`), by name.\npub const WAITS: &[&str] = &[\n");
+    for name in all.iter().filter(|(_, (k, _))| k.waits).map(|(name, _)| name) {
+        out.push_str(&format!("    \"{name}\",\n"));
     }
     out.push_str("];\n");
     // (a launch's block is at most its kernel's bound: src/fold.rs's tests hold the prompt kernels' to it)
     out.push_str("/// Each kernel's `__launch_bounds__` as its source gives the most threads a block (a macro's arguments put in), where it has one.\npub const BOUNDS: &[(&str, &str)] = &[\n");
-    for (name, (_, _, bound)) in &all {
-        if let Some(b) = bound {
+    for (name, (k, _)) in &all {
+        if let Some(b) = &k.bound {
             out.push_str(&format!("    (\"{name}\", {b:?}),\n"));
         }
     }

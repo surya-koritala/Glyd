@@ -1,0 +1,1 @@
+- Beside a draft head a request with an open tool call, a JSON schema, a bias or a list of allowed tokens is guessed for as the others are. Its reply is the same as before.

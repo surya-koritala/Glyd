@@ -1,0 +1,1 @@
+- An H100 has what GeForce RTX 40 cards, the L4 and the L40S alone had: a layer's gated experts run in one launch for up to 16 tokens at a time, and a long prompt's short convolutions run side by side over its tokens. The gated delta rule of Qwen models reads a prompt in two passes there, by which a greedy reply can be worded differently, but not with `--exact-replies`.

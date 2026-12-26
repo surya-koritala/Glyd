@@ -45,7 +45,7 @@ pub(super) fn users_cut_back(case: &str, level: &str, users: usize) -> Result<()
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: *scope,
+                    scope: *scope,
                     pin: 0,
                     priority: 0,
                     key: 0,

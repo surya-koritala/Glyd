@@ -55,7 +55,7 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: S
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: None,
@@ -70,7 +70,7 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: S
             })
             .collect()
     };
-    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };
     Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing)
 }
 
@@ -184,7 +184,7 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: Some(&stored),
@@ -210,7 +210,8 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
             .collect()
     };
     let spec = head.zip(draft).map(|(h, k)| super::DraftSpec { dir, desc: h, k, experts: Some(&head_experts) });
-    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(run.layers.0, run.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    let placing =
+        Placing { across: true, ram: crate::dense_ram::Placer::last(run.layers.0, run.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };
     Dyn::new_placed(dir, m, d, spec, run, o, &experts, &placing)
 }
 

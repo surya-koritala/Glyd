@@ -1,0 +1,1 @@
+- On an H100 the shared expert of a mixture-of-experts model (Nemotron, Qwen and others) is computed by the kernels that its other matrices have there, in prompts and in replies. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

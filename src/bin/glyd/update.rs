@@ -71,6 +71,13 @@ impl Version {
         };
         Some(Version { nums, pre, text: t.to_string() })
     }
+
+    /// The same version as a release's tag and files spell it: `0.44.0-rc.1`, as Cargo has it, is `0.44.0rc1` (release.yml).
+    fn as_tagged(&self) -> Version {
+        let [x, y, z] = self.nums;
+        let pre = self.pre.as_ref().map(|(l, n)| format!("{}{n}", if l == "rc" { "rc" } else { &l[..1] })).unwrap_or_default();
+        Version { text: format!("{x}.{y}.{z}{pre}"), ..self.clone() }
+    }
 }
 
 impl Ord for Version {
@@ -235,6 +242,30 @@ pub fn assets(v: &Version, os: &str, arch: &str, engine: bool) -> Result<Vec<Ass
             ))
         }
     })
+}
+
+/// Glyd Code's archive of release `v` for this system, the agent `glyd code` opens. It is signed and listed with the release's own files.
+pub fn code_asset(v: &Version, os: &str, arch: &str) -> Result<Asset, String> {
+    let (plat, ext) = match (os, arch) {
+        ("macos", "aarch64") => ("macos-arm64", "tar.gz"),
+        ("linux", "x86_64") => ("linux-x86_64", "tar.gz"),
+        ("linux", "aarch64") => ("linux-aarch64", "tar.gz"),
+        ("windows", "x86_64") => ("windows-x86_64", "zip"),
+        _ => return Err(format!("there is no Glyd Code for {os} on {arch}")),
+    };
+    Ok(Asset { name: format!("glyd-code-v{}-{plat}.{ext}", v.text), sums: "SHA256SUMS", workflow: "release.yml" })
+}
+
+/// Whether the releases have Glyd Code's files: the first word of `code/released.txt`, which the release's own job reads too.
+pub fn code_released() -> bool {
+    include_str!("../../../code/released.txt").lines().find(|l| !l.starts_with('#')).and_then(|l| l.split_whitespace().next()) == Some("yes")
+}
+
+/// Where Glyd Code's programs are kept, one folder for each version: `programs` in Glyd's cache (the engine's `store::cache_root`, by the same rule).
+pub fn programs_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let cache = env("GLYD_CACHE").map(PathBuf::from).or_else(|| env("XDG_CACHE_HOME").map(|c| PathBuf::from(c).join("glyd")));
+    let home = || PathBuf::from(env("HOME").filter(|h| !h.is_empty()).or_else(|| env("USERPROFILE")).unwrap_or_default());
+    cache.unwrap_or_else(|| home().join(".cache").join("glyd")).join("programs")
 }
 
 /// The engine's bundle `a` without its GPU kernels (`glyd-core-*` for `glyd-engine-*`), which a release from 0.42.0 on has beside it; None for another file.
@@ -413,12 +444,12 @@ pub fn swap_unix(dir: &Path, new: &Path, cut: Cut) -> Result<(), String> {
 }
 
 /// The build install.ps1 installed in `dir` kept as `previous_of(dir)` before the swap of Windows (`swap_files`), as copies of its files: glyd.exe,
-/// glyd-engine.exe, glyd-tray.exe (the icon), LICENSE-engine and the GPU libraries, those it has.
+/// glyd-engine.exe, glyd-tray.exe (the icon), LICENSE-engine, NOTICE-engine and the GPU libraries, those it has.
 pub fn keep_windows(dir: &Path) -> Result<(), String> {
     let (previous, tmp) = (previous_of(dir), dir.with_file_name(format!("{}.previous.tmp", base_of(dir))));
     remove_any(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    for f in ["glyd.exe", "glyd-engine.exe", "glyd-tray.exe", "LICENSE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
+    for f in ["glyd.exe", "glyd-engine.exe", "glyd-tray.exe", "LICENSE-engine", "NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
         if dir.join(f).is_file() {
             std::fs::copy(dir.join(f), tmp.join(f)).map_err(|e| format!("could not keep {} ({e}): nothing was changed", dir.join(f).display()))?;
         }
@@ -756,6 +787,8 @@ mod online {
         Check,
         Download,
         Install,
+        /// Glyd Code of this program's own version, and nothing of the install (`glyd_code`).
+        GlydCode,
     }
 
     /// The staging folder, held by one `glyd update` at a time (a lock on its file `lock`, which the system lets go of when the process ends, however it ends).
@@ -970,6 +1003,64 @@ mod online {
         Ok(0)
     }
 
+    /// `glyd update --glyd-code`: Glyd Code of release `v`, this program's own, in `programs/glyd-code-VERSION`: downloaded beside it, going on from where a
+    /// download stopped, checked as a release's other files are, started once, and moved there in one step; the versions before it are removed. A copy that
+    /// is there already is left as it is.
+    pub fn glyd_code(v: &Version, programs: &Path, set: &Settings, fetch: &dyn Fetch, src: &Source, sys: (&str, &str)) -> Result<(), String> {
+        let exe = if sys.0 == "windows" { "glyd-code.exe" } else { "glyd-code" };
+        let tag = v.as_tagged();
+        let mut files = [code_asset(&tag, sys.0, sys.1)?];
+        // (the folder under Cargo's spelling, by which the program that looks for it knows itself: the engine's code.rs)
+        let to = programs.join(format!("glyd-code-{}", v.text));
+        if code_version(&to.join(exe)).as_ref() == Some(v) {
+            say(&format!("Glyd Code {} is here already: {}", v.text, to.display()));
+            return Ok(());
+        }
+        if let Some(why) = set.offline.filter(|_| !src.mirror.as_deref().is_some_and(|u| u.starts_with("file://"))) {
+            return Err(format!("{why} is set, so nothing is asked of the network and Glyd Code cannot be downloaded: run it again without"));
+        }
+        let w = programs.join(".glyd-code.update");
+        let held = hold(&w)?;
+        let at = download(&mut files, &tag, set, fetch, src, &w, sys)?;
+        let x = at.join("x");
+        remove_any(&x);
+        let top = unpack(&at, &files[0].name, &x)?;
+        let program = top.join(exe);
+        #[cfg(unix)]
+        if program.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+        let wrong = match code_version(&program) {
+            Some(said) if said == *v => None,
+            Some(said) => Some(format!("the release's Glyd Code says it is {}, not {}: nothing was changed", said.text, v.text)),
+            None => Some(format!("the Glyd Code of release {} does not start on this computer ({exe} --version): nothing was changed", v.text)),
+        };
+        if let Some(why) = wrong {
+            // (the next run asks the release again, and does not take this file for the one it wants)
+            remove_any(&at);
+            return Err(why);
+        }
+        remove_any(&to);
+        std::fs::rename(&top, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        drop(held);
+        remove_any(&w);
+        // (an older one that is open now is left on Windows, which removes no running program, and goes at the next update)
+        for old in std::fs::read_dir(programs).into_iter().flatten().flatten() {
+            if old.path() != to && old.file_name().to_string_lossy().strip_prefix("glyd-code-").is_some_and(|n| Version::parse(n).is_some()) {
+                remove_any(&old.path());
+            }
+        }
+        say(&format!("Glyd Code {} is in {}", v.text, to.display()));
+        Ok(())
+    }
+
+    /// The version a Glyd Code program says it is (`Glyd Code 0.44.0`, the first line of its `--version`).
+    fn code_version(exe: &Path) -> Option<Version> {
+        let line = first_line(exe)?;
+        Version::parse(line.strip_prefix("Glyd Code ")?.split_whitespace().next()?)
+    }
+
     /// The staging folder `w` holding release `v` alone: another release's files, and the `staged` file, removed (one release is staged at a time).
     fn only(w: &Path, v: &Version) {
         let mine = format!("v{}", v.text);
@@ -981,17 +1072,14 @@ mod online {
         }
     }
 
-    /// Release `v`'s files for this install in the staging folder `w` (its `vVERSION` folder): each downloaded, going on from where a download of it was cut
-    /// off (a file there already whose sha256 the release lists is taken as it is), checked against the release's sums and its signature, and the install's new
-    /// folder laid out from them in `vVERSION/new` and started once; then `new.list` names its files and the folder's `staged` file names the release. A file that
-    /// fails a check is removed, so that the next run downloads it again.
-    #[allow(clippy::too_many_arguments)]
-    fn stage(files: &[Asset], v: &Version, set: &Settings, fetch: &dyn Fetch, src: &Source, w: &Path, exe: &str, sys: (&str, &str)) -> Result<(), String> {
+    /// Release `v`'s `files` in the staging folder `w` (its `vVERSION` folder, which is returned): each downloaded, going on from where a download of it was cut
+    /// off (a file there already whose sha256 the release lists is taken as it is), and checked against the release's sums and its signature. A file that fails
+    /// a check is removed, so that the next run downloads it again.
+    fn download(files: &mut [Asset], v: &Version, set: &Settings, fetch: &dyn Fetch, src: &Source, w: &Path, sys: (&str, &str)) -> Result<PathBuf, String> {
         only(w, v);
         let at = w.join(format!("v{}", v.text));
         std::fs::create_dir_all(&at).map_err(|e| format!("could not make {}: {e}", at.display()))?;
         let mut sums: Vec<(&str, String)> = Vec::new();
-        let mut files = files.to_vec();
         for a in files.iter_mut() {
             let list_at = at.join(a.sums);
             if !sums.iter().any(|(n, _)| *n == a.sums) {
@@ -1032,6 +1120,15 @@ mod online {
             }
             signature(fetch, src, v, &file, a, set, &at, sys).inspect_err(|_| remove_any(&file))?;
         }
+        Ok(at)
+    }
+
+    /// Release `v`'s files for this install in the staging folder `w` (`download`), and the install's new folder laid out from them in `vVERSION/new` and started
+    /// once; then `new.list` names its files and the folder's `staged` file names the release.
+    #[allow(clippy::too_many_arguments)]
+    fn stage(files: &[Asset], v: &Version, set: &Settings, fetch: &dyn Fetch, src: &Source, w: &Path, exe: &str, sys: (&str, &str)) -> Result<(), String> {
+        let mut files = files.to_vec();
+        let at = download(&mut files, v, set, fetch, src, w, sys)?;
         // the new build, laid out in full and started once, before anything of the install is changed
         let new = at.join("new");
         remove_any(&new);
@@ -1168,7 +1265,8 @@ mod online {
 
     /// The install's new folder in `stage`, as install.sh lays it out (install.ps1 on Windows): the compression program's glyd, glyd-store and LICENSE; where the
     /// engine's bundle is installed, its glyd (the engine linked) over it, its LICENSE as LICENSE-engine, glyd-engine (a link to glyd; a copy on Windows) and the
-    /// GPU libraries an earlier bundle had.
+    /// GPU libraries an earlier bundle had. NOTICE, the credits of others' work, goes where the licence it stands beside goes (NOTICE, NOTICE-engine), from a
+    /// release that has it.
     fn lay_out(w: &Path, files: &[Asset], stage: &Path, exe: &str) -> Result<(), String> {
         for (i, a) in files.iter().enumerate() {
             let top = unpack(w, &a.name, &w.join(format!("x{i}")))?;
@@ -1180,10 +1278,13 @@ mod online {
                     Err(format!("{} has no {f}: nothing was changed", a.name))
                 }
             };
+            // (an earlier release has none, and is installed as it is)
+            let credits = |to: &str| if top.join("NOTICE").is_file() { copy(&top.join("NOTICE"), &stage.join(to)) } else { Ok(()) };
             if a.sums == "SHA256SUMS" {
                 for f in ["glyd", "glyd-store", "LICENSE"] {
                     copy(&need(f)?, &stage.join(f))?;
                 }
+                credits("NOTICE")?;
             }
             // (the icon's program, glyd tray: in the Mac's tarball and the engine's, from 0.42.0)
             let tray = if exe == "glyd.exe" { "glyd-tray.exe" } else { "glyd-tray" };
@@ -1195,6 +1296,7 @@ mod online {
             }
             copy(&need(exe)?, &stage.join(exe))?;
             copy(&need("LICENSE")?, &stage.join("LICENSE-engine"))?;
+            credits("NOTICE-engine")?;
             for lib in ["libglyd_gpu_cuda13.so", "libglyd_gpu_cuda12.so", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
                 if top.join(lib).is_file() {
                     copy(&top.join(lib), &stage.join(lib))?;
@@ -1217,10 +1319,16 @@ mod online {
         Ok(())
     }
 
-    /// The version a glyd program says it is (`glyd --version`'s first line). A program file just written can be busy for a moment (ETXTBSY: another
-    /// thread of this process started a program while the file was open for writing, and the child holds it until its own exec): it is tried again,
-    /// for up to a second, before the program is taken not to start.
+    /// The version a glyd program says it is (`glyd --version`'s first line).
     pub fn version_of(exe: &Path) -> Option<Version> {
+        let line = first_line(exe)?;
+        Version::parse(line.strip_prefix("glyd ")?.split_whitespace().next()?)
+    }
+
+    /// The first line `exe --version` says. A program file just written can be busy for a moment (ETXTBSY: another thread of this process started a program
+    /// while the file was open for writing, and the child holds it until its own exec): it is tried again, for up to a second, before the program is taken
+    /// not to start.
+    fn first_line(exe: &Path) -> Option<String> {
         let mut tries = 0;
         let out = loop {
             match Command::new(exe).arg("--version").output() {
@@ -1231,13 +1339,12 @@ mod online {
                 r => break r.ok().filter(|o| o.status.success())?,
             }
         };
-        let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
-        Version::parse(line.strip_prefix("glyd ")?.split_whitespace().next()?)
+        Some(String::from_utf8_lossy(&out.stdout).lines().next()?.to_string())
     }
 
     /// install.ps1's swap, file by file in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed):
-    /// each file of `stage` is put in place with the one it replaces renamed `NAME.old` first; where one fails, those done are undone. The GPU libraries the
-    /// new build has none of are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next update).
+    /// each file of `stage` is put in place with the one it replaces renamed `NAME.old` first; where one fails, those done are undone. The GPU libraries and
+    /// NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next update).
     pub fn swap_files(dir: &Path, stage: &Path) -> Result<(), String> {
         let mut names: Vec<String> =
             std::fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -1270,9 +1377,9 @@ mod online {
             }
             done.push((dest, moved));
         }
-        for lib in ["libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
-            if !names.iter().any(|n| n == lib) {
-                let _ = std::fs::remove_file(dir.join(lib));
+        for f in ["NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
+            if !names.iter().any(|n| n == f) {
+                let _ = std::fs::remove_file(dir.join(f));
             }
         }
         for (_, old) in &done {
@@ -1328,10 +1435,14 @@ mod online {
         let (mut to, mut mode, mut offline) = (None, Mode::Install, false);
         for a in args {
             match a.as_str() {
-                f @ ("--check" | "--download") => {
-                    let m = if f == "--check" { Mode::Check } else { Mode::Download };
+                f @ ("--check" | "--download" | "--glyd-code") => {
+                    let m = match f {
+                        "--check" => Mode::Check,
+                        "--download" => Mode::Download,
+                        _ => Mode::GlydCode,
+                    };
                     if mode != Mode::Install && mode != m {
-                        return Err("--check or --download: one of them".to_string());
+                        return Err("--check, --download or --glyd-code: one of them".to_string());
                     }
                     mode = m;
                 }
@@ -1348,6 +1459,9 @@ mod online {
                 v => return Err(format!("one version at most: {v} is a second")),
             }
         }
+        if mode == Mode::GlydCode && to.is_some() {
+            return Err("--glyd-code takes no version: Glyd Code is the one of this glyd's own release".to_string());
+        }
         Ok((to, mode, offline))
     }
 
@@ -1361,6 +1475,29 @@ mod online {
             }
         };
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let set = Settings {
+            skip_verify: var("GLYD_SKIP_VERIFY").as_deref() == Some("1"),
+            identity: var("GLYD_VERIFY_IDENTITY"),
+            mirror: var("GLYD_RELEASE_URL"),
+            offline: net::offline_by(offline, &|k: &str| std::env::var(k).ok()),
+            service: true,
+        };
+        let src = Source { repo: REPO.to_string(), mirror: set.mirror.clone() };
+        let sys = (std::env::consts::OS, std::env::consts::ARCH);
+        if mode == Mode::GlydCode {
+            if !code_released() {
+                eprintln!("glyd update --glyd-code: Glyd Code is in none of Glyd's releases yet; glyd code opens the OpenCode that is installed");
+                return 1;
+            }
+            let own = Version::parse(env!("CARGO_PKG_VERSION")).expect("this program's version");
+            return match glyd_code(&own, &programs_dir(&|k| std::env::var_os(k)), &set, &Web::new(false), &src, sys) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("glyd update --glyd-code: {e}");
+                    1
+                }
+            };
+        }
         // GLYD_UPDATE_DIR: the folder of an install to update in place of this program's own (an install's program before glyd update came, from a newer one)
         let (exe, installed) = match var("GLYD_UPDATE_DIR") {
             Some(d) => {
@@ -1383,15 +1520,7 @@ mod online {
         if let Some(code) = not_ours(&m, &installed, to.as_ref(), mode == Mode::Check) {
             return code;
         }
-        let set = Settings {
-            skip_verify: var("GLYD_SKIP_VERIFY").as_deref() == Some("1"),
-            identity: var("GLYD_VERIFY_IDENTITY"),
-            mirror: var("GLYD_RELEASE_URL"),
-            offline: net::offline_by(offline, &|k: &str| std::env::var(k).ok()),
-            service: true,
-        };
-        let src = Source { repo: REPO.to_string(), mirror: set.mirror.clone() };
-        match update(&m, &installed, to.as_ref(), mode, &set, &Web::new(false), &src, (std::env::consts::OS, std::env::consts::ARCH)) {
+        match update(&m, &installed, to.as_ref(), mode, &set, &Web::new(false), &src, sys) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("glyd update: {e}");
@@ -1577,13 +1706,13 @@ mod tests {
         }
     }
 
-    /// The build an update replaces is kept whole on Windows, the icon's program with it: `glyd update OLD` puts back every file of it.
+    /// The build an update replaces is kept whole on Windows, the icon's program and the credits with it: `glyd update OLD` puts back every file of it.
     #[test]
     fn the_build_kept_on_windows_has_the_icons_program() {
         let root = std::env::temp_dir().join(format!("glyd-update-keep-{}", std::process::id()));
         let dir = root.join("Glyd");
         std::fs::create_dir_all(&dir).unwrap();
-        let files = ["LICENSE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
+        let files = ["LICENSE-engine", "NOTICE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
         files.iter().for_each(|f| std::fs::write(dir.join(f), f).unwrap());
         keep_windows(&dir).unwrap();
         let mut kept: Vec<String> = std::fs::read_dir(previous_of(&dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -1929,6 +2058,9 @@ mod tests {
             let t = Tmp::new("move");
             let w = t.0.join("release");
             std::fs::create_dir_all(&w).unwrap();
+            // (0.36.2 stands for a release with the credits of others' work in its tarball, 0.36.1 for one from before)
+            std::fs::create_dir_all(w.join("glyd-v0.36.2-macos-arm64")).unwrap();
+            std::fs::write(w.join("glyd-v0.36.2-macos-arm64/NOTICE"), "notice").unwrap();
             let (n1, b1) = tarball(&w, "0.36.1", "macos-arm64");
             let (n2, b2) = tarball(&w, "0.36.2", "macos-arm64");
             let good = |n: &str, b: &[u8], tag: &str| {
@@ -1957,12 +2089,14 @@ mod tests {
             assert_eq!(update(&m, &v("0.36.1"), None, Mode::Install, &set, &web, &src, sys), Ok(0));
             assert_eq!(at(), "0.36.2");
             assert!(cli.join("glyd-store").is_file() && cli.join("LICENSE").is_file());
+            assert_eq!(std::fs::read_to_string(cli.join("NOTICE")).unwrap(), "notice");
             // the build it replaced is kept, and going back to it downloads nothing (a server with no files)
             let previous = previous_of(&cli);
             assert_eq!(version_of(&previous.join("glyd")).unwrap().text, "0.36.1");
             let none = Source { repo: server(vec![]), mirror: None };
             assert_eq!(update(&m, &v("0.36.2"), Some(&v("0.36.1")), Mode::Install, &set, &web, &none, sys), Ok(0));
             assert_eq!(at(), "0.36.1");
+            assert!(!cli.join("NOTICE").exists(), "a release without it installs, and the later one's does not stay");
             assert_eq!(version_of(&previous.join("glyd")).unwrap().text, "0.36.2", "and the build it replaced is kept in its turn");
             assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.1")), Mode::Install, &set, &web, &src, sys), Ok(0), "the one installed: nothing to do");
             assert_eq!(folders(&cli), ["cli", "cli.previous"], "no staging folder is left");
@@ -2021,6 +2155,9 @@ mod tests {
                 std::fs::write(d.join("glyd"), body).unwrap();
                 std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
                 std::fs::write(d.join("LICENSE"), "license").unwrap();
+                if version == "0.42.0" {
+                    std::fs::write(d.join("NOTICE"), "notice").unwrap();
+                }
                 let file = format!("{name}.tar.gz");
                 assert!(std::process::Command::new("tar").arg("-czf").arg(w.join(&file)).arg("-C").arg(&w).arg(&name).status().unwrap().success());
                 (file.clone(), std::fs::read(w.join(&file)).unwrap())
@@ -2044,6 +2181,7 @@ mod tests {
             let to = |from: &str, v2: &str| update(&m, &v(from), Some(&v(v2)), Mode::Install, &set, &Web::new(true), &src, ("linux", "x86_64"));
             assert_eq!(to("0.41.0", "0.42.0"), Ok(0));
             assert_eq!(says(&asked), "core 0.42.0\n", "the new program was asked for this GPU's kernels, once");
+            assert_eq!(std::fs::read_to_string(cli.join("NOTICE-engine")).unwrap(), "notice", "the engine's credits beside its licence");
             assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.42.0");
             let paths: Vec<String> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
             assert!(
@@ -2057,6 +2195,7 @@ mod tests {
             std::fs::remove_dir_all(previous_of(&cli)).unwrap();
             assert_eq!(to("0.42.0", "0.41.0"), Ok(0));
             assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.41.0");
+            assert!(cli.join("LICENSE-engine").is_file() && !cli.join("NOTICE-engine").exists());
             assert_eq!(says(&asked), "core 0.42.0\ncore 0.43.0\n");
         }
 
@@ -2234,14 +2373,14 @@ mod tests {
             }
         }
 
-        /// install.ps1's swap, file by file: the files replaced, a GPU library the new build has none of removed, no `.old` left where none is running.
+        /// install.ps1's swap, file by file: the files replaced, a GPU library and the credits the new build has none of removed, no `.old` left where none is running.
         #[test]
         fn the_windows_swap_replaces_file_by_file() {
             let t = Tmp::new("swap");
             let (dir, stage) = (t.0.join("Glyd"), t.0.join("new"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::create_dir_all(&stage).unwrap();
-            for (f, s) in [("glyd.exe", "old"), ("glyd-engine.exe", "old"), ("libglyd_gpu_cuda13.dll", "old"), ("keep.txt", "mine")] {
+            for (f, s) in [("glyd.exe", "old"), ("glyd-engine.exe", "old"), ("libglyd_gpu_cuda13.dll", "old"), ("NOTICE-engine", "old"), ("keep.txt", "mine")] {
                 std::fs::write(dir.join(f), s).unwrap();
             }
             for f in ["glyd.exe", "glyd-engine.exe", "LICENSE-engine"] {
@@ -2253,6 +2392,95 @@ mod tests {
             assert_eq!(names, ["LICENSE-engine", "glyd-engine.exe", "glyd.exe", "keep.txt"]);
             assert_eq!(std::fs::read_to_string(dir.join("glyd.exe")).unwrap(), "new");
             assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "mine");
+            // (and a new build that has them puts them down)
+            std::fs::write(stage.join("NOTICE-engine"), "new").unwrap();
+            swap_files(&dir, &stage).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("NOTICE-engine")).unwrap(), "new");
+        }
+
+        #[test]
+        fn glyd_codes_archive_is_named_for_each_system_and_kept_in_the_cache() {
+            let name = |os, arch| code_asset(&v("0.44.0"), os, arch).map(|a| (a.name, a.sums, a.workflow));
+            let is = |plat: &str| Ok((format!("glyd-code-v0.44.0-{plat}"), "SHA256SUMS", "release.yml"));
+            assert_eq!(name("linux", "x86_64"), is("linux-x86_64.tar.gz"));
+            assert_eq!(name("linux", "aarch64"), is("linux-aarch64.tar.gz"));
+            assert_eq!(name("macos", "aarch64"), is("macos-arm64.tar.gz"));
+            assert_eq!(name("windows", "x86_64"), is("windows-x86_64.zip"));
+            assert!(name("freebsd", "x86_64").is_err());
+            // (a version before a release, as Cargo spells it and as its files do)
+            for (cargo, tag) in [("0.44.0-rc.2", "0.44.0rc2"), ("0.44.0-beta.1", "0.44.0b1"), ("0.44.0-alpha.3", "0.44.0a3"), ("0.44.0", "0.44.0")] {
+                assert_eq!(v(cargo).as_tagged().text, tag);
+            }
+            let at = |set: &[(&str, &str)]| programs_dir(&|k| set.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into()));
+            assert_eq!(at(&[("HOME", "/h")]), Path::new("/h/.cache/glyd/programs"));
+            assert_eq!(at(&[("HOME", "/h"), ("XDG_CACHE_HOME", "/c")]), Path::new("/c/glyd/programs"));
+            assert_eq!(at(&[("HOME", "/h"), ("XDG_CACHE_HOME", "/c"), ("GLYD_CACHE", "/g")]), Path::new("/g/programs"));
+        }
+
+        /// Glyd Code's archive as a release has it: a folder of the archive's name with a program that says `version`.
+        #[cfg(unix)]
+        fn code_archive(w: &Path, name: &str, said: &str) -> Vec<u8> {
+            use std::os::unix::fs::PermissionsExt;
+            let (d, file) = (w.join(name), w.join(format!("{name}.tar.gz")));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("glyd-code"), format!("#!/bin/sh\necho 'Glyd Code {said}'\necho 'Based on OpenCode 2.6.7'\n")).unwrap();
+            std::fs::set_permissions(d.join("glyd-code"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(d.join("LICENSES.txt"), "theirs").unwrap();
+            assert!(std::process::Command::new("tar").arg("-czf").arg(&file).arg("-C").arg(w).arg(name).status().unwrap().success());
+            std::fs::read(file).unwrap()
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn glyd_code_is_downloaded_checked_and_put_in_place_of_the_one_before() {
+            let dir = Tmp::new("glyd-code");
+            let w = &dir.0;
+            let programs = w.join("cache").join("programs");
+            for old in ["glyd-code-0.43.0", "glyd-code-0.44.0"] {
+                std::fs::create_dir_all(programs.join(old)).unwrap();
+            }
+            std::fs::write(programs.join("another"), "mine").unwrap();
+            let held = || {
+                let mut n: Vec<String> = std::fs::read_dir(&programs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                n.sort();
+                n
+            };
+            let name = "glyd-code-v0.44.0-linux-x86_64";
+            let file = format!("{name}.tar.gz");
+            let good = code_archive(w, name, "0.44.0");
+            let release = |list: Vec<u8>, body: &[u8]| Source {
+                repo: server(vec![
+                    ("/releases/download/v0.44.0/SHA256SUMS".into(), 200, list),
+                    (format!("/releases/download/v0.44.0/{file}"), 200, body.to_vec()),
+                ]),
+                mirror: None,
+            };
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let get = |set: &Settings, src: &Source| glyd_code(&v("0.44.0"), &programs, set, &Web::new(true), src, ("linux", "x86_64"));
+
+            // what is not the release's file, is not signed, or is another version's changes nothing
+            let src = release(sums(&[(&file, b"another")]), &good);
+            assert!(get(&set, &src).unwrap_err().contains("is not the file the release lists"));
+            let src = release(sums(&[(&file, &good)]), &good);
+            assert!(get(&Settings::default(), &src).unwrap_err().contains("has no signature for"));
+            // (the list of a release is kept for the next run, which goes on from it: this release is another one)
+            remove_any(&programs.join(".glyd-code.update").join("v0.44.0"));
+            let other = code_archive(&w.join("other"), name, "0.43.0");
+            let e = get(&set, &release(sums(&[(&file, &other)]), &other)).unwrap_err();
+            assert!(e.contains("says it is 0.43.0, not 0.44.0"), "{e}");
+            let off = Settings { skip_verify: true, offline: Some("GLYD_OFFLINE"), ..Settings::default() };
+            assert!(get(&off, &src).unwrap_err().contains("GLYD_OFFLINE is set"));
+            assert_eq!(held(), [".glyd-code.update", "another", "glyd-code-0.43.0", "glyd-code-0.44.0"]);
+            assert!(!programs.join("glyd-code-0.44.0").join("glyd-code").exists());
+
+            // the release's own, right after the one that said it was another (nothing of that is taken again): in place whole, the version before it removed,
+            // nothing else touched
+            assert_eq!(get(&set, &src), Ok(()));
+            assert_eq!(held(), ["another", "glyd-code-0.44.0"]);
+            assert!(programs.join("glyd-code-0.44.0").join("LICENSES.txt").is_file());
+            // and once there nothing is asked of the network, offline or not
+            let none = Source { repo: "https://example.invalid".into(), mirror: None };
+            assert_eq!(get(&off, &none), Ok(()));
         }
 
         #[test]
@@ -2263,6 +2491,9 @@ mod tests {
             assert_eq!((to.unwrap().text, mode, off), ("0.36.1".to_string(), Mode::Check, true));
             assert_eq!(a(&["--download"]).unwrap().1, Mode::Download);
             assert!(a(&["--check", "--download"]).unwrap_err().contains("one of them"));
+            assert_eq!(a(&["--glyd-code"]).unwrap().1, Mode::GlydCode);
+            assert!(a(&["--glyd-code", "--check"]).unwrap_err().contains("one of them"));
+            assert!(a(&["--glyd-code", "0.44.0"]).unwrap_err().contains("takes no version"));
             assert!(a(&["--force"]).unwrap_err().starts_with("--force is not a flag of this command"));
             // (a flag another command takes names it, as `glyd run --port` does; and `--flag=value` is the flag)
             let users = a(&["--users", "2"]).unwrap_err();

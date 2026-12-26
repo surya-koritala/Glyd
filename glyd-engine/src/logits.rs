@@ -14,24 +14,32 @@
 
 mod agreeing;
 mod assistant;
+pub mod at_once;
+mod block_end;
 mod busy;
+pub mod early;
 mod exact;
 mod follow_alone;
+mod follow_behind;
 mod guess_room;
 mod guesses;
 mod head_parts;
 mod judge;
+pub mod launched;
 mod parted;
+pub mod pass_rows;
 mod priced;
 mod promptlp;
+pub mod read_rows;
 mod remade;
+pub mod sums;
 mod written;
 
 use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
 use crate::weights::Layout;
-use guesses::{users_looked_up, By, HEAD_CASES};
+use guesses::{users_looked_up, By, BLOCK_CASES, HEAD_CASES};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -510,6 +518,9 @@ pub trait Run {
     fn whole_rows(&self) -> Option<usize> {
         None
     }
+    /// Every pass from here on runs all its rows to the last layer's end, as the engine did whose own bits a pin holds: a prompt's last layer runs for the rows that are read alone
+    /// (`dynamic::read_rows`), by the kernels of a few rows, whose last bits are others. `readrowscheck` holds that way to this one.
+    fn every_row(&mut self) {}
 }
 
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
@@ -685,6 +696,9 @@ impl Run for Dyn {
     fn whole_rows(&self) -> Option<usize> {
         self.whole_took()
     }
+    fn every_row(&mut self) {
+        self.few.way.set(crate::dynamic::read_rows::Way::Whole);
+    }
     fn reset(&mut self) -> Result<()> {
         Dyn::reset(self)
     }
@@ -814,7 +828,7 @@ pub(crate) fn standard_tokens(vocab: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 }
 
 fn dyn_opts(layout: Option<Layout>) -> DynOpts {
-    DynOpts { ctx: 1024, chunk: 64, graph: true, device: 0, layout }
+    DynOpts { ctx: 1024, chunk: 64, part: 0, graph: true, device: 0, layout }
 }
 
 fn boxed<T: Run + 'static>(r: Result<T>) -> Result<Box<dyn Run>> {
@@ -918,7 +932,7 @@ fn dsv4_drive_with(dir: &Path, fx: &Fixture, take: Option<&Choices>, picks: Opti
 }
 
 /// A model directory's description (`runtime::describe`) on the CPU reference of the layer kinds: its weights read as they are stored (bf16 or f32).
-fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
+pub(crate) fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
     ref_model_with(d, |_| {})
 }
 
@@ -1670,6 +1684,7 @@ pub(crate) fn engine_at(case: &str, dir: &Path, level: &str, layout: Layout) -> 
         "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
         "dense" => boxed(crate::dynamic::dense::load(dir, &o)),
         "nemotron-h" => nemotron_at(dir, Some(layout)),
+        "qwen4" => boxed(crate::dynamic::qwen4x::load(dir, &o)),
         other => err(format!("{other}: no saved format of this case is checked (packcheck::SAVED)")),
     }
 }
@@ -1840,7 +1855,7 @@ fn gemma4_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
 
 fn gemma4_at(dir: &Path, layout: Option<Layout>) -> Result<Box<dyn Run>> {
     let c = crate::gemma4::ConfigG4::load(dir)?;
-    let o = DynOpts { ctx: 1024, chunk: 64, graph: false, device: 0, layout };
+    let o = DynOpts { ctx: 1024, chunk: 64, part: 0, graph: false, device: 0, layout };
     boxed(crate::dynamic::gemma4::lowered(dir, &c).and_then(|d| Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, d, None, &o)))
 }
 
@@ -2705,39 +2720,112 @@ pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::ref
     Ok((embed, head, RefDSpark::load(&desc, &src)?))
 }
 
+/// The block draft model of a checkpoint of its own in `drafter` on the CPU reference of the kinds (`RefDSpark::apart`), and the embedding and LM head of the model
+/// in `dir` it drafts for, as `ref_dspark` gives a head's: each matrix of the two as the lossy level `layout` holds it where one is given (`ref_head_at`). The embedding's rows that the drafter's own
+/// files hold otherwise than the model's are theirs, read from there.
+#[cfg(feature = "dev")]
+pub fn ref_drafter(dir: &Path, drafter: &Path, layout: Option<Layout>) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
+    use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
+    let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
+    let desc = described_from(&cfg, dir)?;
+    let target = drafted_for(dir, &desc)?;
+    let layers = target.layers;
+    let d = crate::runtime::drafter::drafter_in(drafter, target)?;
+    let (ck, own) = (io(glyd_gpu::safetensors::Checkpoint::open(dir))?, io(glyd_gpu::safetensors::Checkpoint::open(drafter))?);
+    let src = described_source(&ck, &desc);
+    let (of, own_of) = match layout {
+        None => Default::default(),
+        Some(l) => (crate::pack::packed_layouts(dir, l)?, crate::dynamic::block::packed_at(drafter, &d, (&desc, layers), l)?),
+    };
+    let held = |n: &str, (shape, v): (Vec<usize>, Vec<f32>), at: &std::collections::BTreeMap<String, Layout>| match at.get(n) {
+        Some(&l) => as_held(&v, shape[0], *shape.get(1)?, l).map(|v| (shape, v)),
+        None => Some((shape, v)),
+    };
+    let t = |n: &str| src(n).and_then(|x| held(n, x, &of)).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
+    let (mut embed, head) = (t(&desc.embed)?, t(desc.head.as_deref().unwrap_or(&desc.embed))?);
+    if let Some((_, t)) = own.get("embed_tokens.weight") {
+        let (mut theirs, wide) = (vec![0u16; t.shape.iter().product::<u64>() as usize], desc.desc.hidden);
+        io(own.read_bf16("embed_tokens.weight", &mut theirs))?;
+        let (_, models) = src(&desc.embed).ok_or_else(|| Error(format!("the checkpoint has no tensor {}", desc.embed)))?;
+        for ((row, theirs), models) in embed.chunks_exact_mut(wide).zip(theirs.chunks_exact(wide)).zip(models.chunks_exact(wide)) {
+            let theirs: Vec<f32> = theirs.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect();
+            if theirs[..] != models[..] {
+                row.copy_from_slice(&theirs);
+            }
+        }
+    }
+    // (the drafter's tensors are the bf16 its file holds)
+    let read = |n: &str| {
+        let shape: Vec<usize> = own.get(n)?.1.shape.iter().map(|&x| x as usize).collect();
+        let mut v = vec![0u16; shape.iter().product()];
+        own.read_bf16(n, &mut v).ok()?;
+        held(n, (shape, v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>()), &own_of)
+    };
+    Ok((embed, head, RefDSpark::apart(&d, &read)?))
+}
+
 /// The CPU reference of the kinds on the model in `dir` over `tokens` (one sequence from position 0): each position's taps for its DSpark drafter
 /// (`kinds::DSpark::targets`), the mean of the streams each target layer's attention reads (after an n-gram block before it), or of the streams the
 /// layer leaves where the drafter reads its targets after them (`DSpark::after`: the next layer's input, the model's last streams after the last
 /// layer), the targets' side by side.
 pub fn ref_taps(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-    let mut m = ref_model(dir)?;
+    let m = ref_model(dir)?;
     let ds = m.desc.mtp.first().and_then(|h| h.dspark.clone()).ok_or_else(|| Error("the description has no DSpark drafter".into()))?;
-    // (the block of each target layer's attention: a layer's mixer the l-th of the blocks')
-    let mixers: Vec<usize> =
-        m.desc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.body, crate::runtime::kinds::Body::Mixer(_))).map(|(i, _)| i).collect();
+    let (mixers, blocks) = (mixers_of(&m), m.desc.blocks.len());
+    let at = ds.targets.iter().map(|&t| {
+        let own = mixers.get(t).copied().ok_or_else(|| Error(format!("target layer {t} of {}", mixers.len())))?;
+        Ok(if ds.after { mixers.get(t + 1).copied().unwrap_or(blocks) } else { own })
+    });
+    let at = at.collect::<Result<Vec<usize>>>()?;
+    ref_taps_of(m, tokens, &at, false)
+}
+
+/// The blocks of the model `m` that are mixers: each layer's first, where a layer is a mixer and its feed-forward.
+fn mixers_of(m: &crate::runtime::reference::model::RefModel) -> Vec<usize> {
+    m.desc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.body, crate::runtime::kinds::Body::Mixer(_))).map(|(i, _)| i).collect()
+}
+
+/// `ref_taps` of the model in `dir` for a block draft model of a checkpoint of its own (`form`): what each of its target layers leaves, as the config counts them, a mixer and its feed-forward each or one
+/// block. Of several residual streams their mean there, or (`DFlash::mixed`) the one row that the next layer's mixer makes of them, after the last layer the model's final mixer.
+#[cfg(feature = "dev")]
+pub fn ref_taps_beside(dir: &Path, tokens: &[u32], form: &crate::runtime::kinds::DSpark) -> Result<Vec<Vec<f32>>> {
+    let m = ref_model(dir)?;
     let blocks = m.desc.blocks.len();
-    let at: Vec<usize> = ds
-        .targets
-        .iter()
-        .map(|&t| match (mixers.get(t), ds.after) {
-            (Some(&a), false) => Ok(a),
-            (Some(_), true) => Ok(mixers.get(t + 1).copied().unwrap_or(blocks)),
-            (None, _) => err(format!("target layer {t} of {}", mixers.len())),
-        })
-        .collect::<Result<_>>()?;
+    // (a layer's first block and the one after its last)
+    let one = crate::runtime::config::ModelConfig::load(dir)?.layers() == Some(blocks);
+    let layers: Vec<(usize, usize)> = if one { (0..blocks).map(|b| (b, b + 1)).collect() } else { mixers_of(&m).into_iter().map(|b| (b, b + 2)).collect() };
+    let mixed = m.desc.embed.streams > 1 && form.flash.as_ref().is_some_and(|f| f.mixed);
+    let at = form.targets.iter().map(|&t| {
+        let (_, end) = layers.get(t).ok_or_else(|| Error(format!("target layer {t} of {}", layers.len())))?;
+        Ok(if mixed { layers.get(t + 1).map_or(blocks, |next| next.0) } else { *end })
+    });
+    let at = at.collect::<Result<Vec<usize>>>()?;
+    ref_taps_of(m, tokens, &at, mixed)
+}
+
+/// The residual of the model `m` before each of its blocks `at` (its count of blocks: after the last) over `tokens`, one row a token, theirs side by side: of several streams the mean, or the one row
+/// (`mixed`) that the block's own rule makes of them, or the head's after the last.
+fn ref_taps_of(mut m: crate::runtime::reference::model::RefModel, tokens: &[u32], at: &[usize], mixed: bool) -> Result<Vec<Vec<f32>>> {
     let (n, d) = (m.desc.embed.streams.max(1), m.desc.hidden);
-    let mut out = vec![vec![0f32; at.len() * d]; tokens.len()];
+    let mut kept = vec![Vec::new(); at.len()];
     let mut b = 0usize;
     m.forward_seen(tokens, 0, &mut |x| {
-        for (k, _) in at.iter().enumerate().filter(|(_, &a)| a == b) {
-            for (t, xt) in x.chunks(n * d).enumerate() {
-                for c in 0..d {
-                    out[t][k * d + c] = (0..n).map(|s| xt[s * d + c]).sum::<f32>() / n as f32;
-                }
-            }
-        }
+        at.iter().zip(&mut kept).filter(|(&a, _)| a == b).for_each(|(_, k)| *k = x.to_vec());
         b += 1;
     })?;
+    let row = |a: usize, xt: &[f32]| -> Result<Vec<f32>> {
+        match m.layers.get(a) {
+            _ if !mixed => Ok((0..d).map(|c| (0..n).map(|s| xt[s * d + c]).sum::<f32>() / n as f32).collect()),
+            Some(block) => Ok(block.pre(xt)?.0),
+            None => m.final_h(xt, None),
+        }
+    };
+    let mut out = vec![Vec::with_capacity(at.len() * d); tokens.len()];
+    for (&a, x) in at.iter().zip(&kept) {
+        for (o, xt) in out.iter_mut().zip(x.chunks(n * d)) {
+            o.extend(row(a, xt)?);
+        }
+    }
     Ok(out)
 }
 
@@ -2750,6 +2838,110 @@ pub fn deepseek_v4_dspark_random(out: &Path) -> Result<()> {
 /// queries and keys, a vocabulary of 4096): the kind's case, no release's.
 pub fn dense_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/dense_tiny_manifest.json"), out, 0x2026_1120_0000_0006, true, "plain dense model")
+}
+
+/// A small DFlash2 drafter for the model in `of` (any whose config is described), written to `out`: a block of 16 tokens over three of the model's layers,
+/// its first, a middle one and its last; two layers of 8 query and 4 key-value heads of 128 windowed to 40 positions, each row of the block reading the rows
+/// after it; convolutions of two taps in groups of 16; the choice among pairs of 16 candidates at rank 64. Its tensors are those its description names. No
+/// release's.
+pub fn block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    block_drafter(of, out, |c, _| c)
+}
+
+/// `block_drafter_random`'s drafter in DFlash's first form: without the convolutions and the choice among pairs, every row guessing the token after its own, its
+/// first layer windowed and causal inside the block and its second neither, the embedding and the logits times factors of its own and the logits capped.
+pub fn plain_block_drafter_random(of: &Path, out: &Path) -> Result<()> {
+    block_drafter(of, out, plain_block)
+}
+
+/// The config of `plain_block_drafter_random`, from `block_drafter_random`'s.
+fn plain_block(mut c: Value, layers: &[usize]) -> Value {
+    c["architectures"] = json!(["DFlashDraftModel"]);
+    c["layer_types"] = json!(["sliding_attention", "full_attention"]);
+    c.as_object_mut().expect("a config").remove("is_causal");
+    c["dflash_config"] = json!({"block_size": 16, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers,
+        "sample_from_anchor": true, "input_embedding_scale": 1.5, "output_multiplier": 0.5, "final_logit_softcapping": 20.0});
+    c
+}
+
+/// The same drafter reading the mean of the model's residual streams (`kinds::DFlash::mixed` false).
+fn mean_block(c: Value, layers: &[usize]) -> Value {
+    let mut c = plain_block(c, layers);
+    c["aux_hidden_state"] = json!("hc_mean");
+    c
+}
+
+/// A drafter in DSpark's form, from `block_drafter_random`'s config: both its layers windowed and causal inside the block, a sink a head, a block of eight whose first row guesses nothing, and a
+/// Markov head of a rank so small that its part is large enough to change the choice often.
+fn spark_block(mut c: Value, layers: &[usize]) -> Value {
+    c["architectures"] = json!(["Qwen3DSparkModel"]);
+    c.as_object_mut().expect("a config").remove("is_causal");
+    (c["attention_sink_bias"], c["markov_rank"], c["markov_head_type"]) = (json!(true), json!(8), json!("vanilla"));
+    c["dflash_config"] = json!({"block_size": 8, "mask_token_id": c["vocab_size"].as_u64().unwrap_or(1) - 1, "target_layer_ids": layers, "sample_from_anchor": false,
+        "causal": true});
+    c
+}
+
+/// `spark_block`'s drafter in the shapes a release has and the small ones have not: queries wider than the model, sixteen query heads to a key-value head, the taps of every layer of the model (six at
+/// most) side by side, and a scaled rotary, whose tables turn and scale otherwise than the plain one's.
+fn wide_block(c: Value, layers: &[usize]) -> Value {
+    let mut c = spark_block(c, layers);
+    (c["num_attention_heads"], c["num_key_value_heads"]) = (json!(32), json!(2));
+    c["rope_parameters"] = json!({"rope_type": "yarn", "rope_theta": 10000.0, "factor": 128.0, "original_max_position_embeddings": 8192});
+    c["dflash_config"]["target_layer_ids"] = json!((0..c["num_target_layers"].as_u64().unwrap_or(1).min(6)).collect::<Vec<u64>>());
+    c
+}
+
+/// Gives the small drafter in `drafter` an embedding of its own: the table of the model in `of`, but for the row of the mask token, which is another token's backwards. Its config says that it holds one
+/// and that it did not train it, as the releases' whose mask token's row is theirs do.
+fn own_mask_row(of: &Path, drafter: &Path) -> Result<()> {
+    use glyd_gpu::safetensors::Checkpoint;
+    let (d, _) = crate::runtime::describe::describe_dir(of)?;
+    let at = drafter.join("config.json");
+    let mut c: Value = serde_json::from_str(&io(std::fs::read_to_string(&at))?).map_err(|e| Error(e.to_string()))?;
+    let noise = c["dflash_config"]["mask_token_id"].as_u64().ok_or_else(|| Error("a small drafter with no mask token".into()))? as usize;
+    (c["has_embed_tokens"], c["train_embed_tokens"]) = (json!(true), json!(false));
+    io(std::fs::write(&at, serde_json::to_string_pretty(&c).unwrap_or_default()))?;
+    let (model, own) = (io(Checkpoint::open(of))?, io(Checkpoint::open(drafter))?);
+    let hidden = d.desc.hidden;
+    let mut table = vec![0u16; d.desc.vocab * hidden];
+    io(model.read_rows_bf16(&d.embed, 0, d.desc.vocab, &mut table))?;
+    let mut other = table[7 * hidden..8 * hidden].to_vec();
+    other.reverse();
+    table[noise * hidden..(noise + 1) * hidden].copy_from_slice(&other);
+    let table: Vec<u8> = table.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let names: Vec<&str> = own.names().collect();
+    let held = names.iter().map(|n| io(own.read(n))).collect::<Result<Vec<_>>>()?;
+    let mut all = Vec::with_capacity(names.len() + 1);
+    for (n, bytes) in names.iter().zip(&held) {
+        let t = own.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?.1;
+        all.push((*n, t.dtype.as_str(), t.shape.clone(), &bytes[..]));
+    }
+    all.push(("embed_tokens.weight", "BF16", vec![d.desc.vocab as u64, hidden as u64], &table[..]));
+    crate::pack::write_safetensors(&drafter.join("model.safetensors"), &[], &all)
+}
+
+/// The drafter of `block_drafter_random`, its config through `edit` (given the model's layers it reads).
+fn block_drafter(of: &Path, out: &Path, edit: BlockForm) -> Result<()> {
+    use crate::runtime::{config::ModelConfig, drafter};
+    let (d, _) = crate::runtime::describe::describe_dir(of)?;
+    let target = drafted_for(of, &d)?;
+    let mut layers = vec![0, target.layers / 2, target.layers.saturating_sub(1)];
+    layers.dedup();
+    let config = json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": target.hidden, "intermediate_size": 2 * target.hidden,
+        "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 128, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "vocab_size": target.vocab, "max_position_embeddings": 40960,
+        "attention_bias": false, "tie_word_embeddings": false, "is_causal": false, "num_target_layers": target.layers,
+        "sliding_window": 40, "use_sliding_window": true, "max_window_layers": 2, "layer_types": ["sliding_attention", "sliding_attention"],
+        "dflash_config": {"block_size": 16, "mask_token_id": target.vocab - 1, "target_layer_ids": layers, "conv_kernel_size": 2, "conv_group_size": 16,
+            "selector_rank": 64, "selector_top_k": 16},
+    });
+    let config = edit(config, &layers);
+    let shapes = drafter::describe_drafter(&ModelConfig::from_value(&config)?, target, None)?.shapes;
+    let tensors: Vec<Value> = shapes.iter().map(|(n, s)| json!([n, "BF16", s])).collect();
+    let manifest = json!({"config": serde_json::to_string_pretty(&config).unwrap_or_default(), "tensors": tensors});
+    manifest_random(&manifest.to_string(), out, 0x2026_1225_0000_0016, true, "block draft model")
 }
 
 /// Domyn Edge's small model (the plain dense kind with a norm after each block as well as before it, queries normed with no weight and keys with one: four
@@ -4119,8 +4311,41 @@ fn qwen35moe_draw(text: &str, out: &Path, head: f64) -> Result<()> {
 pub fn case_of_form(case: &str) -> &str {
     match case {
         "qwen35moe-st" => "qwen35moe",
-        other => other,
+        other => block_beside(other).unwrap_or(other),
     }
+}
+
+/// The case of `CASE+block`: its model with a small random block draft model of a checkpoint of its own beside it, CASE a model that has more than the dense kinds' layers:
+/// experts, recurrent states, a scalar after a layer's add, several residual streams.
+pub fn block_beside(case: &str) -> Option<&str> {
+    BLOCK_FORMS.iter().find_map(|(end, _)| case.strip_suffix(end))
+}
+
+/// What makes a small drafter's config from `block_drafter_random`'s, given the model's layers it reads.
+type BlockForm = fn(Value, &[usize]) -> Value;
+
+/// What ends the name of such a case, and its drafter's form.
+const BLOCK_FORMS: [(&str, BlockForm); 5] =
+    [("+block", plain_block), ("+block-mean", mean_block), ("+spark", spark_block), ("+wide", wide_block), (OWN_ROW, spark_block)];
+
+/// The one of them whose files hold an embedding too: the model's but for the row of its mask token (`own_mask_row`), as released ones are.
+const OWN_ROW: &str = "+own";
+
+/// The model in `dir` with the draft model in `beside`, or where None with its own draft head, guessing `k` tokens a round, by the loader that a user's start takes (`split::one_gpu`).
+fn load_beside(dir: &Path, beside: Option<&Path>, o: &DynOpts, k: usize) -> Result<Dyn> {
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let one = crate::dynamic::split::one_gpu(&crate::runtime::describe::describe_dir_of(dir, &m)?.0)?;
+    let level = o.layout.unwrap_or(Layout::Tiered);
+    let (draft, head) = (beside.map(|d| (d, k)), beside.is_none().then_some(k));
+    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft, head, experts: None, saved: None, embed: false };
+    (one.load)(dir, &m, &load)
+}
+
+/// The model in `dir`, described by `d`, as a block draft model is described for it: its layers as its config counts them, whether a layer is one block of the description or a mixer's and its
+/// feed-forward's.
+fn drafted_for(dir: &Path, d: &crate::runtime::describe::Described) -> Result<crate::runtime::drafter::Target> {
+    let layers = crate::runtime::config::ModelConfig::load(dir)?.layers().ok_or_else(|| Error(format!("{}: a config that counts no layers", dir.display())))?;
+    Ok(crate::runtime::drafter::Target { hidden: d.desc.hidden, vocab: d.desc.vocab, layers })
 }
 
 /// GLM-5.3's layout as a small random model (tests/fixtures/glm_moe_dsa_toy_config.json, `glm_moe_dsa`: four layers 256 wide of the latent attention, two heads
@@ -4869,6 +5094,14 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..n).map(|_| (u01() * 15.0 + 1.0).ln() as f32).collect()
         } else if name.ends_with("dt_bias") {
             (0..n).map(|_| (gauss(&mut u01) + dt_bias) as f32).collect()
+        } else if name.ends_with("_conv.base_kernel") {
+            // (a block drafter's convolutions, [their two sides, taps, channels]: a row's own tap about 1, so that its values lead, and the rows' before it a
+            // quarter)
+            let taps = shape[1] as usize;
+            (0..n).map(|i| (gauss(&mut u01) * 0.25 + if (i / cols) % taps == 0 { 1.0 } else { 0.0 }) as f32).collect()
+        } else if name.ends_with("_conv.kernel_projection.weight") {
+            // (and what a row's own input adds to its taps, a quarter too)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25 / (cols as f64).sqrt()) as f32).collect()
         } else if name.contains("conv1d") || name.ends_with(".conv.conv.weight") || name.ends_with(".conv.spatial_conv.weight") {
             // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's, a vision tower's over its grid)
             (0..n).map(|_| (gauss(&mut u01) * 0.4) as f32).collect()
@@ -6364,6 +6597,9 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
                     }
                 };
                 let load = t0.elapsed().as_secs_f64();
+                if fx.gpu.is_some() {
+                    run.every_row();
+                }
                 let got = drive(run.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
                 let v = compare(&fx, &lb.bound, &got);
                 ran += 1;
@@ -6452,6 +6688,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     }
     failed.extend(tally.failed());
     println!("{ran} comparisons in {:.1} s against {}: {}", t_all.elapsed().as_secs_f64(), fixtures.display(), tally.summary());
+    if let Some(why) = crate::experts_core::asked_and_never_ran() {
+        println!("FAIL {why}");
+        failed.push(why.into());
+    }
+    println!("calls that took a layer's experts in one launch: {}", crate::experts_core::taken());
     if failed.is_empty() {
         println!("every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)");
         Ok(())
@@ -7125,6 +7366,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     if a.has("sidecar") {
         codes_sidecar(dir)?;
     }
+    // (`--drafter`: a small random block draft model for it, a checkpoint of its own in DIR/drafter: what `--draft DIR/drafter` reads)
+    if a.has("drafter") {
+        plain_block_drafter_random(dir, &dir.join("drafter"))?;
+    }
     // (`--servable`: the files a server needs besides the weights, for a client to talk to it: a tokenizer, the chat template and the end token; the
     // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases (Qwen3.8-2.4T-A95B's own for its
     // layout's), GLM-5.3-Flash's for its case and GLM-5.3's own for its layout's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases,
@@ -7670,6 +7915,7 @@ pub fn record(a: &crate::args::Args) -> Result<()> {
         o => return err(format!("--from {o}: cpu or engine")),
     };
     let t0 = std::time::Instant::now();
+    run.every_row();
     let got = drive(run.as_mut(), &prompt, &decode, &long)?;
     let rows = got.iter().map(|l| Row::from_logits(l)).collect::<Result<Vec<_>>>()?;
     let level = if from == "cpu" { "penguin" } else { a.flag("level").unwrap_or("penguin") };
@@ -9677,7 +9923,8 @@ mod tests {
         }
         assert_eq!(by_key[&rtx], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin", "qwen35@penguin"]);
         assert_eq!(by_key[&l4], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin"]);
-        assert_eq!(by_key[&a10], ["gemma4@penguin"]);
+        // (none of an A10: the one recorded there held Gemma 4 with its attention's scores in bf16, and no other is until that class is visited again)
+        assert!(!by_key.contains_key(&a10), "{:?}", by_key.get(&a10));
         assert_eq!(fixture_name("nemotron-h", Some(&l4), "kestrel"), "nemotron-h.sm89-l4-58sm.kestrel.json.gz");
         assert_eq!(fixture_name("qwen35", None, "penguin"), "qwen35.json.gz");
         for key in [&rtx, &l4] {
@@ -9965,7 +10212,7 @@ mod tests {
                         resumed: Default::default(),
                         cached: Default::default(),
                         created: Default::default(),
-                        salt: 0,
+                        scope: 0,
                         pin: 0,
                         priority: 0,
                         key: 0,
@@ -10279,8 +10526,8 @@ mod tests {
             // 2026-12-05: so does the reference of its Gated DeltaNet, and its case's draw is that day's, `QWEN35_HEAD` 0.6)
             ("dense", 0xe762_52be_e332_9938),
             ("qwen35", 0xda16_52d0_d72e_17d7),
-            // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
-            ("gemma4", 0xcfee_5ba0_5909_0f81),
+            // (Gemma 4's since 2026-12-25: its attention's scores stay f32, as the release's class has them by itself)
+            ("gemma4", 0x8064_74e1_4fc2_4c53),
         ];
         assert_eq!(got, want.iter().map(|(n, h)| (n.to_string(), *h)).collect::<Vec<_>>());
     }
@@ -11333,7 +11580,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
 }
 
 /// The draft heads' cases' random models with their heads (`draftcheck`'s): the case's model to the bit and its MTP layer or DSpark drafter.
-fn draft_model(case: &str, dir: &Path) -> Result<()> {
+pub(crate) fn draft_model(case: &str, dir: &Path) -> Result<()> {
     match case {
         "qwen4x" => qwen4x_mtp_random(dir),
         "qwen4" => qwen4_mtp_random(dir),
@@ -11344,14 +11591,28 @@ fn draft_model(case: &str, dir: &Path) -> Result<()> {
         "qwen35" => qwen35_mtp_random(dir),
         "nemotron-h" => crate::kcheck_nh::random_mtp(dir),
         "gemma4" => assistant::random(dir, true),
-        other => {
-            err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4"))
+        // (a block draft model of a checkpoint of its own beside the model: DFlash2's, with convolutions and a choice among pairs, and DFlash's, plain)
+        "dense" => dense_random(dir).and_then(|()| block_drafter_random(dir, &dir.join("drafter"))),
+        "muse-glimmer" => muse_glimmer_random(dir).and_then(|()| plain_block_drafter_random(dir, &dir.join("drafter"))),
+        other if block_beside(other).is_some() => {
+            random_model_of(case_of_form(other), dir)?;
+            let form = BLOCK_FORMS.iter().find(|(end, _)| other.ends_with(end)).map_or(plain_block as BlockForm, |f| f.1);
+            block_drafter(dir, &dir.join("drafter"), form)?;
+            match other.ends_with(OWN_ROW) {
+                true => own_mask_row(dir, &dir.join("drafter")),
+                false => Ok(()),
+            }
         }
+        other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
 
+/// The cases of `draft_model`, in words.
+const DRAFT_CASES: &str =
+    "qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4, and with a block draft model dense, muse-glimmer, CASE+block, CASE+spark, CASE+wide and CASE+own (the model of the case CASE)";
+
 /// The model of a draft head's case in `dir` drafting with its head `k` tokens a round, by its family's loader.
-fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
+pub(crate) fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dyn> {
     match case {
         "qwen4x" | "qwen4" => crate::dynamic::qwen4x::load_drafting(dir, o, crate::dynamic::qwen4x::experts_at(o.layout), k),
         "glm-dsa" | "glm-dsa-f8" => crate::dynamic::glm::load_plain_drafting(dir, o, k),
@@ -11359,9 +11620,12 @@ fn load_drafting_dyn(case: &str, dir: &Path, o: &DynOpts, k: usize) -> Result<Dy
         "qwen35" => crate::dynamic::qwen35::load_drafting(dir, o, k),
         "nemotron-h" => crate::dynamic::nemotron::load_drafting(dir, o, o.layout.unwrap_or(Layout::Tiered), k),
         "gemma4" => assistant::load(dir, o, k),
-        other => {
-            err(format!("{other}: the draft heads' cases are qwen4x, qwen4, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35, nemotron-h and gemma4"))
+        "dense" | "muse-glimmer" => {
+            let m = crate::runtime::config::ModelConfig::load(dir)?;
+            crate::dynamic::dense::load_drafting(dir, &m, o, &dir.join("drafter"), k)
         }
+        other if block_beside(other).is_some() => load_beside(dir, Some(&dir.join("drafter")), o, k),
+        other => err(format!("{other}: the draft heads' cases are {}", DRAFT_CASES)),
     }
 }
 
@@ -11375,8 +11639,10 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("glyd-usercheck-draft-{case}-{}", std::process::id()));
     let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
-    let r: Result<(Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>)> = (|| {
+    let r: Result<(usize, (Vec<Vec<u32>>, Dyn, Option<Routers>, Vec<Vec<u32>>))> = (|| {
         draft_model(case, &dir)?;
+        // (a head that guesses in blocks, to the end of the longest context of its model)
+        let ends = if case.starts_with("deepseek-v4") { block_end::to_the_last_place(case, level, &dir, &o, (1, k), [true; 2])? } else { 0 };
         let vocab = crate::runtime::describe::describe_dir(&dir)?.0.desc.vocab as u32;
         let prompts: Vec<Vec<u32>> = (0..users).map(|u| (0..5 + 29 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect()).collect();
         let reply = Reply {
@@ -11394,10 +11660,10 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         drop(plain);
         let e = load_drafting_dyn(case, &dir, &o, k)?;
         let routers = routers_of(&dir, &e)?;
-        Ok((want, e, routers, prompts))
+        Ok((ends, (want, e, routers, prompts)))
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (want, mut e, routers, prompts) = r?;
+    let (ends, (want, mut e, routers, prompts)) = r?;
     let reply = Reply {
         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
         max_new: tokens,
@@ -11411,7 +11677,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         "{case} at {level}: drafting {k} tokens a round with its draft head, {users} prompts of {:?} tokens, {tokens} tokens each",
         prompts.iter().map(Vec::len).collect::<Vec<_>>()
     );
-    let mut fails = 0usize;
+    let mut fails = ends;
     for (i, p) in prompts.iter().enumerate() {
         let got = e.reply(p, &reply, &mut |_| true)?.0;
         let ok = got == want[i];
@@ -11436,7 +11702,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -11487,6 +11753,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     if fails > 0 {
         return err(format!("usercheck {case} --draft {k}: {fails} replies not the model's own"));
     }
+    // (the last line of a whole run, which exits with 0; dense+block has 23 at penguin with 4 users and `--draft 15`, more or fewer with the replies that part)
     println!("PASS usercheck {case} --draft {k}");
     Ok(())
 }
@@ -11635,7 +11902,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
             Ok(())
         };
         let mut rx = Vec::new();
-        for (salt, prompt, n) in asked {
+        for (scope, prompt, n) in asked {
             let (tx, r) = std::sync::mpsc::channel();
             let cached = Arc::new(AtomicU32::new(0));
             sched.submit(Submit {
@@ -11646,7 +11913,7 @@ fn users_from_host(case: &str, level: &str, users: usize, tokens: usize, kv12: b
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: Default::default(),
-                salt: *salt,
+                scope: *scope,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -12381,7 +12648,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -12719,7 +12986,7 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
     Ok((l, hist(s, slot, start + t.len() - 1)))
 }
 
-/// `roundcheck CASE [--level L] [--tokens T] [--users N] [--dir MODEL --ctx N --chunk N [--random-tokens]] [--kl BOUND]` (gemma4, qwen35, muse, kimi, glm; R4a's round that is one step): what a sequence's logits are by
+/// `roundcheck CASE [--level L] [--tokens T] [--users N] [--ctx N] [--chunk N] [--dir MODEL [--random-tokens]] [--kl BOUND]` (gemma4, qwen35, muse, kimi, glm; R4a's round that is one step): what a sequence's logits are by
 /// what its step holds beside it. The case's random model (or the model in MODEL, a real one) as a scheduler's step, and one sequence whose tokens are given, not sampled, so that every way
 /// runs the same tokens: its row alone in a step (the reference: a reply alone), with other sequences' rows (decode steps of 2 to 64 rows), and with another sequence's prompt chunk in the
 /// same step (`ModelStep::round`), the step 8, 16, 32, 64 rows and on to a chunk's. For each size:
@@ -12732,7 +12999,8 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 ///     the prompt alone (every bit where the pass is 16 rows or fewer); and the first prompt beside other prompts of the same lengths: where a step's rows are held to the bit not one may differ.
 ///
 /// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`), every logit is the reference's, bit for bit; in steps of 17 rows that decode and more, to as many as the engine says
-/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit;
+/// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit; with --users 128, where such steps are run in 80, 96, 112 or 128 rows (`Dyn::steps_between`), those of 65 to 128 rows are
+/// every one that of the step of 65, bit for bit (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's, plants a fault that they have to show);
 /// in a larger one every row within the kind's bound (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer took a near tie the other way: such rows are run
 /// again with their choices kept, and the first choice made apart is printed, its layer, what each run chose and by how little (the cases of `OPEN_PAST_16` part further, each held to a bound of its own, and their
 /// lines say OPEN); the other sequence's content changes nothing where a step's rows are held to the bit. With
@@ -12752,15 +13020,20 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
     let bound: Option<f64> = a.flag("kl").map(|b| b.parse().map_err(|_| Error(format!("--kl {b}: a number")))).transpose()?;
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             let e = load_dyn(case, Path::new(dir), &o, level)?;
             let r = routers_of(Path::new(dir), &e)?;
             (e, r)
         }
-        None => random_dyn_routed(case, level, level_layout(level)?, "roundcheck", None)?,
+        None => random_dyn_with(
+            case,
+            level,
+            "roundcheck",
+            &DynOpts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 64usize)?, ..dyn_opts(level_layout(level)?) },
+        )?,
     };
     let (vocab, exact, experts, host, most) = (e.desc().vocab as u32, e.rows_exact(), e.has_experts(), host_experts(&e), e.exact_rows_most());
-    let same = e.same_rows_most();
+    let (same, between) = (e.same_rows_most(), e.steps_between());
     // (a real model's sequence is a text's tokens, the tokens given after the prompt the text's own next ones: what a reply looks like; the bench's passage, begun again where it ends)
     let text: Option<Vec<u32>> = match a.flag("dir").filter(|_| !a.has("random-tokens")) {
         Some(dir) => {
@@ -12777,9 +13050,20 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
         }
         None => None,
     };
-    let Some((k, s)) = e.as_step(a.num("users", 64usize)?)? else { return err(format!("{case}: no scheduler's step")) };
+    // (more sequences than a server holds, a row each: its own steps are of more than 64 rows only by the guesses beside them. Asked for, and not come to, is said, for a check that leaves such rows out says nothing of them)
+    let users: usize = a.num("users", 64usize)?;
+    if users > 64 && between {
+        e.seqs_to(users);
+    }
+    let Some((k, s)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < 2 {
         return err(format!("{case}: {k} sequences"));
+    }
+    if users > 64 && (!between || k <= 64) {
+        return err(format!(
+            "{case}: steps of more than 64 rows are not compared here: {k} sequences for {users}, and steps of 80, 96 and 112 rows are {} on this GPU and pack",
+            if between { "on" } else { "off" }
+        ));
     }
     // (GLYD_ENGINE_BATCH_PREFILL=0: the round is two passes and every reply is to be the reply alone, so only the steps of rows that decode are run, and at every size not a bit may differ)
     let strict = !s.one_step();
@@ -12941,6 +13225,19 @@ pub fn round_check(a: &crate::args::Args) -> Result<()> {
             } else {
                 past = Some((n, got));
             }
+        }
+    }
+    // (past 64 rows, where a step is run in 80, 96, 112 or 128 of them: one set of bits again, whichever of the graphs runs it)
+    if between && k > 64 {
+        let (first, first_ch) = among(s, 65)?;
+        let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&first).map(|(w, g)| (&w[..], &g[..])).collect();
+        report(s, "65 rows a step, the row with 64 other sequences' rows, against alone", Hold::Bound, &pairs, &paired(&ref_ch, &first_ch), &|s| {
+            Ok(traced(alone(s)?, among(s, 65)?))
+        })?;
+        for n in [80usize, 81, 96, 97, 112, 113, 128].into_iter().filter(|&n| n <= k) {
+            let (got, _) = among(s, n)?;
+            let pairs: Vec<(&[f32], &[f32])> = first.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
+            report(s, &format!("{n} rows a step, the row with {} other sequences' rows, against the step of 65", n - 1), Hold::Bits, &pairs, &[], &never)?;
         }
     }
     if strict {
@@ -13143,7 +13440,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     let level = a.flag("level").unwrap_or("penguin");
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             let e = load_dyn(case, Path::new(dir), &o, level)?;
             let r = routers_of(Path::new(dir), &e)?;
             (e, r)
@@ -13571,7 +13868,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -13764,7 +14061,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     let level = a.flag("level").unwrap_or("penguin");
     let mut e: Dyn = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? };
             load_dyn(case, Path::new(dir), &o, level)?
         }
         None => random_dyn_routed(case, level, level_layout(level)?, "keepcheck", None)?.0,
@@ -13813,7 +14110,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         progress: false,
         adapter: 0,
     };
-    let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, salt: u64| -> Result<(Vec<u32>, usize)> {
+    let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, scope: u64| -> Result<(Vec<u32>, usize)> {
         let (tx, rx) = std::sync::mpsc::channel();
         let cached = Arc::new(AtomicU32::new(0));
         sched.submit(Submit {
@@ -13824,7 +14121,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt,
+            scope,
             pin: 0,
             priority: 0,
             key: 0,
@@ -14081,7 +14378,9 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
 /// document against its schema, no row read on the host at once or alone, and each request at once against its run alone: token for token, and its log-probabilities to the bit,
 /// where a step's rows are each their own pass's bits (prompts one a pass,
 /// GLYD_ENGINE_BATCH_PREFILL=0, as `usercheck` holds them, and 16 users or fewer: the rows a pass keeps the bits of; more are counted here), else counted (a prompt run beside others
-/// rounds its rows' values otherwise, #528, and a drawn token may then differ). Then the host's time a step both ways, on this model and for 8 and 64 rows of a vocabulary of V (262,144 by default: the rows of
+/// rounds its rows' values otherwise, #528, and a drawn token may then differ). Then the same requests at once, with no log-probabilities, their tokens chosen by the steps, launched ahead of
+/// each other, what each request changes put on its row there (`sched::ModelStep::lay`, `choose`): the host's replies, most of the changed rows' tokens chosen once the step before had landed, and as a
+/// fault other replies with the changes left off. Then the host's time a step both ways, on this model and for 8 and 64 rows of a vocabulary of V (262,144 by default: the rows of
 /// requests with the penalties, a bias and a top-k, half of them an allowed list of half the tokens) read and drawn on the host, or made on the GPU and drawn from their candidates.
 pub fn sample_check(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
@@ -14153,23 +14452,35 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         adapter: 0,
     };
     type Got = (Vec<u32>, Vec<Lp>, Finish);
-    // the requests `which` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
-    let run = |e: &mut Dyn, which: &[usize]| -> Result<(Vec<Got>, crate::sched::Stats)> {
+    /// Who chooses the tokens: as the engine does it by itself; the host, or the steps launched ahead of each other, of every request; and so with what the requests change left off their rows (the fault).
+    #[derive(Clone, Copy, PartialEq)]
+    enum By {
+        Own,
+        Host,
+        Steps,
+        Fault,
+    }
+    // the requests `asks` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
+    let serve = |e: &mut Dyn, asks: &[(usize, Reply)], by: By| -> Result<(Vec<Got>, crate::sched::Stats)> {
         let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
         let mut s = Sched::new(step, k).keeping(false);
-        let rxs: Vec<_> = which
+        if by != By::Own {
+            s = s.overlapping(by != By::Host).laying(by != By::Host);
+            s.lay_nothing(by == By::Fault);
+        }
+        let rxs: Vec<_> = asks
             .iter()
-            .map(|&u| {
+            .map(|(u, reply)| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 s.submit(Submit {
-                    prompt: prompts[u].clone(),
-                    reply: reply(u),
+                    prompt: prompts[*u].clone(),
+                    reply: reply.clone(),
                     out: tx,
                     abort: Default::default(),
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: 0,
+                    scope: 0,
                     pin: 0,
                     priority: 0,
                     key: 0,
@@ -14196,6 +14507,9 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
             })
             .collect::<Result<Vec<Got>>>()?;
         Ok((got, s.stats))
+    };
+    let run = |e: &mut Dyn, which: &[usize]| -> Result<(Vec<Got>, crate::sched::Stats)> {
+        serve(e, &which.iter().map(|&u| (u, reply(u))).collect::<Vec<_>>(), By::Own)
     };
     let all: Vec<usize> = (0..users).collect();
     e.host_sampling = false;
@@ -14294,6 +14608,38 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         println!("FAIL {} rows read on the host with the rows made on the GPU (none is to be)", st_gpu.row_reads);
         fails += 1;
     }
+    // (the tokens of every request chosen by the steps, each launched ahead of the landing of the one before it: with no log-probabilities, which are the host's to make)
+    let quiet: Vec<(usize, Reply)> = (0..users).map(|u| (u, Reply { logprobs: None, ..reply(u) })).collect();
+    let changed: Vec<bool> = quiet.iter().map(|(_, r)| r.params.changes_rows()).collect();
+    let lays = e.as_step(users)?.is_some_and(|(_, step)| step.overlaps() && step.lays_rows());
+    if !lays {
+        println!("NOT CHECKED {case}: its steps are not launched ahead, or do not choose the tokens of rows that requests change");
+    } else {
+        let ((host, _), (steps, st), (fault, _)) = (serve(&mut e, &quiet, By::Host)?, serve(&mut e, &quiet, By::Steps)?, serve(&mut e, &quiet, By::Fault)?);
+        let apart = |got: &[Got], of: bool| (0..users).filter(|&u| changed[u] == of && got[u].0 != host[u].0).collect::<Vec<_>>();
+        let (off, plain) = (apart(&steps, true), apart(&steps, false));
+        let (seen, others) = (apart(&fault, true).len(), apart(&fault, false).len());
+        let n = changed.iter().filter(|&&c| c).count();
+        // (chosen late, the most of them: the steps were launched ahead with such requests among them)
+        let late = st.laid[1] > st.laid[0] && st.laid[1] > 0;
+        let same = off.is_empty() && plain.is_empty();
+        let word = match late && 2 * seen > n && (others == 0 || !strict) {
+            false => "FAIL",
+            true if same => "PASS",
+            true if strict => "FAIL",
+            true => "COUNTED",
+        };
+        fails += (word == "FAIL") as usize;
+        println!(
+            "{word} {n} requests that change their rows and {} that do not, their tokens chosen by the steps, launched ahead: {} replies not the host's{}; {} tokens of changed rows chosen with the step, {} \
+             once the step before had landed; with the changes left off, a fault: {seen} of the {n} and {others} of the others are other replies",
+            users - n,
+            off.len() + plain.len(),
+            if same { String::new() } else { format!(" (requests {off:?} and {plain:?})") },
+            st.laid[0],
+            st.laid[1]
+        );
+    }
     // (--split CUT [--devices A,B] or --tp A,B: the same requests on the model cut into stages or across GPUs, each against one GPU's reply alone, to the bit)
     let (cuts, devices) = crate::dynamic::split::split_args(a)?;
     let tp = crate::dynamic::split::tp_args(a)?;
@@ -14352,7 +14698,7 @@ fn sample_routes(
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -14590,8 +14936,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     }
     if let Some(k) = a.flag("draft") {
         let k = k.parse().map_err(|_| Error(format!("--draft {k}: not a number")))?;
-        // (a joined head follows every sequence of the steps; the others draft one sequence alone)
-        if case == "all" || HEAD_CASES.contains(&case) {
+        // (a joined head and a block draft model follow every sequence of the steps; the others draft one sequence alone)
+        if case == "all" || HEAD_CASES.contains(&case) || BLOCK_CASES.contains(&case) {
             return users_looked_up(case, level, users, a.num("tokens", 48usize)?, By::Head(k), a.flag("dir").map(Path::new));
         }
         return users_drafted(case, level, users, tokens, k);
@@ -14694,7 +15040,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (`--places N`: the model in DIR with its experts in the expert cache, N places a layer and every expert in the computer's memory (src/offload.rs; `--mode`, copy by default, `--device-plan`: the
         // decode calls planned on the GPU, src/devplan.rs): a model larger than the GPU, its replies alone against its replies at once)
         (Some(d), places) if places > 0 => {
-            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, part: 0, graph: true, device: 0, layout };
             let offload = crate::offload::Offload { mode, device: a.has("device-plan"), ..Default::default() };
             let caching = crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 };
             match crate::dynamic::split::open_cached(Path::new(d), &o, &[], &[0], vec![caching])? {
@@ -14716,7 +15062,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         }
         // (--ref: the model in DIR on one GPU at the level, as `run` opens it: by its description's loader on the dynamic route, else by its family's)
         (Some(d), _) if refd => {
-            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, part: 0, graph: true, device: 0, layout };
             let dir = Path::new(d);
             if crate::dynamic::split::family(&io(std::fs::read_to_string(dir.join("config.json")))?).is_none() {
                 (load_dyn(case, dir, &o, level)?, None)
@@ -14728,7 +15074,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
             }
         }
         (Some(d), _) => {
-            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: (len(users - 1) + tokens + 64).next_multiple_of(256), chunk: 256, part: 0, graph: true, device: 0, layout };
             // (--pack P [--precise]: Ibis's experts from its pack of codebook rows in the expert cache)
             let e = match a.flag("pack") {
                 Some(p) if case == "qwen4x" => crate::dynamic::qwen4x::load_pack(Path::new(d), Path::new(p), a.has("precise"), users, &o)?,
@@ -14741,8 +15087,12 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (--ctx plan: as the plan says, its sequences' bytes the plan's)
         (None, _) if plan.is_some() => {
             let lp = plan.as_ref().expect("a plan");
-            let (mut e, r) =
-                random_dyn_with(case, level, "usercheck", &DynOpts { ctx: lp.context, chunk: lp.chunk, graph: true, device: gpu, layout: Some(lp.layout) })?;
+            let (mut e, r) = random_dyn_with(
+                case,
+                level,
+                "usercheck",
+                &DynOpts { ctx: lp.context, chunk: lp.chunk, part: 0, graph: true, device: gpu, layout: Some(lp.layout) },
+            )?;
             if own_plan {
                 e.take_plan(lp.users, lp.kv);
             }
@@ -14856,7 +15206,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,
@@ -15013,7 +15363,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                     resumed: Default::default(),
                     cached: Default::default(),
                     created: Default::default(),
-                    salt: 0,
+                    scope: 0,
                     pin: 0,
                     priority: 0,
                     key: 0,
@@ -15999,7 +16349,7 @@ pub(crate) fn served_at_once(
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,

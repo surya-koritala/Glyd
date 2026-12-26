@@ -18,8 +18,8 @@ previous installation if activation fails.
 `scripts/build-starlings-linux.sh OUT_DIR` builds starlings against glibc 2.28 in a Rocky Linux 8
 container, as the engine release is built. `scripts/package-beta.sh STARLINGS ENGINE_DIR OUT_DIR`
 builds the download from that and the engine release: ENGINE_DIR is an unpacked
-`glyd-engine-vX.Y.Z-linux-x86_64` bundle of release-gpu.yml, of which it takes `glyd-engine` and
-`LICENSE` (never a hand build). The engine loads no GPU library in a CUDA build, so the download
+`glyd-engine-vX.Y.Z-linux-x86_64` bundle of release-gpu.yml, of which it takes `glyd-engine`,
+`LICENSE` and `NOTICE` (never a hand build). The engine loads no GPU library in a CUDA build, so the download
 holds none.
 
 One machine, both stages (on GPU 0 and 1, or both on GPU 0):

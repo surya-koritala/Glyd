@@ -324,7 +324,7 @@ fn serve(e: &mut crate::dynamic::Dyn, prompts: &[Vec<u32>], adapter: &dyn Fn(usi
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -360,7 +360,7 @@ fn serve(e: &mut crate::dynamic::Dyn, prompts: &[Vec<u32>], adapter: &dyn Fn(usi
 }
 
 /// KL(p || q) of two rows of logits (f64), and whether their best tokens are one.
-fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
+pub(crate) fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
     let lse = |l: &[f32]| {
         let m = l.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
         m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
@@ -386,7 +386,7 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     }
     let adapters = random_adapters(&base, dir, ADAPTERS)?;
     let layout = crate::logits::level_layout(level)?;
-    let o = DynOpts { ctx: 512, chunk: 128, graph: true, device: 0, layout };
+    let o = DynOpts { ctx: 512, chunk: 128, part: 0, graph: true, device: 0, layout };
     let m = crate::runtime::config::ModelConfig::load(&base)?;
     let which = |j: usize| (j % (ADAPTERS + 1)) as u32;
     // (the base model served with every adapter: 64 requests at once, request j with adapter j mod 9, prompts of 8 to 20 tokens of its vocabulary)

@@ -38,10 +38,10 @@ __device__ __forceinline__ void conv_silu_of(const bf16* x, int xs, const W* w, 
 }
 
 // (grid C / 256 by the pass's runs)
-extern "C" __global__ void conv_silu(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
+extern "C" __global__ void conv_silu(const bf16* x, int xs, const bf16* w, bf16* st, bf16* y, int n, int C, int cut) { waits_first(); conv_silu_of(x, xs, w, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
 
 // conv_silu with fp32 weights (Kimi-K3 releases them so; each tap as it is).
-extern "C" __global__ void conv_silu_w32(const bf16* x, int xs, const float* w, bf16* st, bf16* y, int n, int C, int cut) { conv_silu_of(x, xs, w, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
+extern "C" __global__ void conv_silu_w32(const bf16* x, int xs, const float* w, bf16* st, bf16* y, int n, int C, int cut) { waits_first(); conv_silu_of(x, xs, w, st, KeepLast<bf16>{st}, y, blockIdx.y, cut, n, C); }
 
 // conv_silu of a step's rows that decode, a sequence's token and the tokens guessed to follow it (grid C / 256 by rows): the rows' states by the table sts (causal_conv.h
 // `RowStates`; a padding row's output is zeroed), row r's input row r of x, its output row r of y. A sequence's rows run in its first one's blocks, their arithmetic
@@ -60,10 +60,10 @@ __device__ __forceinline__ void conv_silu_rows_of(const bf16* x, int xs, const W
     conv_silu_of(x + (size_t)r * xs, xs, w, reinterpret_cast<const bf16*>(s.from(r)), KeepEach<bf16>{s, r}, y + (size_t)r * C, 0, n, n, C);
 }
 
-extern "C" __global__ void conv_silu_rows(const bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, bf16* y, int C) { conv_silu_rows_of(x, xs, w, sts, ss, y, C); }
+extern "C" __global__ void conv_silu_rows(const bf16* x, int xs, const bf16* w, const unsigned long long* sts, int ss, bf16* y, int C) { waits_first(); conv_silu_rows_of(x, xs, w, sts, ss, y, C); }
 
 // conv_silu_rows with fp32 weights (conv_silu_w32's: Kimi delta attention's convolution).
-extern "C" __global__ void conv_silu_w32_rows(const bf16* x, int xs, const float* w, const unsigned long long* sts, int ss, bf16* y, int C) { conv_silu_rows_of(x, xs, w, sts, ss, y, C); }
+extern "C" __global__ void conv_silu_w32_rows(const bf16* x, int xs, const float* w, const unsigned long long* sts, int ss, bf16* y, int C) { waits_first(); conv_silu_rows_of(x, xs, w, sts, ss, y, C); }
 
 __device__ __forceinline__ float softplus_f(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 
@@ -139,6 +139,7 @@ __device__ __forceinline__ void gdn_recurrent_of(int h, const bf16* xc, int C, c
 
 extern "C" __global__ void __launch_bounds__(128, 1) gdn_recurrent(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, float* state, bf16* core, int n, int nk,
                                                                    int nv) {
+    waits_first();
     gdn_recurrent_of(blockIdx.x, xc, C, ba, sba, A_log, dt_bias, state, KeepLast<float>{state}, core, n, nk, nv);
 }
 
@@ -146,6 +147,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) gdn_recurrent(const bf16* x
 // row's output is zeroed), row r's rows of xc, ba and core at r C, r sba and r nv 128. A sequence's rows run in its first one's blocks, their arithmetic gdn_recurrent's.
 extern "C" __global__ void __launch_bounds__(128, 1) gdn_recurrent_rows(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias,
                                                                         const unsigned long long* sts, int ss, bf16* core, int nk, int nv) {
+    waits_first();
     const int r = blockIdx.y;
     const RowStates s{sts, ss};
     bf16* out = core + (size_t)r * nv * 128;
@@ -169,6 +171,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) gdn_recurrent_rows(const bf
 // Dynamic shared memory: (2 GC GKS + GC GC + GC GBV + 128 GBV + 2 GC) * 4 bytes (99,328).
 extern "C" __global__ void __launch_bounds__(256, 1) gdn_chunk(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, float* state, bf16* core, int n, int nk,
                                                                int nv) {
+    waits_first();
     extern __shared__ float smf[];
     uint32_t* Qs = reinterpret_cast<uint32_t*>(smf);
     uint32_t* Ks = Qs + GC * GKS;
@@ -384,6 +387,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_chunk(const bf16* xc, i
 // The gated norm, in place: core [n, nv 128] (a value head's 128 outputs) = rmsnorm(o) * w * silu(z), w [128] (not centered on zero; bf16 values held as fp32: the loader rounds the
 // checkpoint's fp32 as vLLM loads it), z at z[t * zs + h * 128 ..]; fp32, one rounding (vLLM's RMSNormGated, the norm before the gate). Block (row, value head), 128 threads.
 extern "C" __global__ void gated_norm(bf16* core, const bf16* z, int zs, const float* w, int nv, float eps) {
+    waits_first();
     const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
     bf16* o = core + ((size_t)t * nv + h) * 128;
     const float x = b2f(o[j]);

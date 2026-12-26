@@ -182,7 +182,7 @@ pub fn tensor_map(base: u64, (cols, rows, row_bytes): (u64, u64, u64), (box_cols
 pub unsafe fn max_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32) -> Result<i32> {
     let h = hopper()?;
     let mut attr = LaunchAttribute { id: 0, _pad: 0, value: [0; 16] };
-    let cfg = cluster_config(grid, threads, smem, cluster, Stream(std::ptr::null_mut()), &mut attr);
+    let cfg = cluster_config(grid, threads, smem, cluster, Stream(std::ptr::null_mut()), std::slice::from_mut(&mut attr));
     let mut n = 0;
     // SAFETY: a function of a loaded module (the caller's contract); the configuration and its attribute live for the call; a host out-pointer.
     unsafe { cu("cuOccupancyMaxActiveClusters", (h.cuOccupancyMaxActiveClusters)(&mut n, f, &cfg as *const LaunchConfig as *const c_void))? };
@@ -193,16 +193,36 @@ pub unsafe fn max_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cl
 ///
 /// # Safety
 /// As there.
-pub unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32, early: bool, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
     let h = hopper()?;
-    let mut attr = LaunchAttribute { id: 0, _pad: 0, value: [0; 16] };
-    let cfg = cluster_config(grid, threads, smem, cluster, s, &mut attr);
+    let mut attrs = [LaunchAttribute { id: 0, _pad: 0, value: [0; 16] }, early_attribute()];
+    let cfg = cluster_config(grid, threads, smem, cluster, s, &mut attrs[..1 + early as usize]);
+    // SAFETY: the caller's arguments (its contract); the configuration and its attributes live for the call.
+    unsafe { cu("cuLaunchKernelEx", (h.cuLaunchKernelEx)(&cfg as *const LaunchConfig as *const c_void, f, args.as_mut_ptr(), std::ptr::null_mut())) }
+}
+
+/// `Device::launch_early`, where the launch before it on the stream is a kernel's.
+///
+/// # Safety
+/// As there.
+pub unsafe fn launch_early(f: CuFunction, grid: [u32; 3], block: [u32; 3], smem: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
+    let h = hopper()?;
+    let attr = early_attribute();
+    let cfg = LaunchConfig { grid, block, smem, stream: s, attrs: &attr, num_attrs: 1 };
     // SAFETY: the caller's arguments (its contract); the configuration and its attribute live for the call.
     unsafe { cu("cuLaunchKernelEx", (h.cuLaunchKernelEx)(&cfg as *const LaunchConfig as *const c_void, f, args.as_mut_ptr(), std::ptr::null_mut())) }
 }
 
-/// cuda.h's CUlaunchConfig and CUlaunchAttribute (one: the cluster's dimension, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION 4), as cuLaunchKernelEx and
-/// cuOccupancyMaxActiveClusters take them.
+/// CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION (6) with its value, the int programmaticStreamSerializationAllowed, at 1.
+fn early_attribute() -> LaunchAttribute {
+    let mut attr = LaunchAttribute { id: 6, _pad: 0, value: [0; 16] };
+    attr.value[0] = 1;
+    attr
+}
+
+/// cuda.h's CUlaunchConfig and CUlaunchAttribute (the cluster's dimension, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION 4, `early_attribute`, or both), as cuLaunchKernelEx
+/// and cuOccupancyMaxActiveClusters take them.
 #[repr(C)]
 struct LaunchConfig {
     grid: [u32; 3],
@@ -220,10 +240,11 @@ struct LaunchAttribute {
     value: [u32; 16],
 }
 
-fn cluster_config(grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, attr: &mut LaunchAttribute) -> LaunchConfig {
-    *attr = LaunchAttribute { id: 4, _pad: 0, value: [0; 16] };
-    attr.value[..3].copy_from_slice(&[cluster, 1, 1]);
-    LaunchConfig { grid: [grid, 1, 1], block: [threads, 1, 1], smem, stream: s, attrs: attr, num_attrs: 1 }
+/// The launch of `grid` blocks in clusters, with `attrs`: the cluster's dimension is written to the first of them, the others are as they come.
+fn cluster_config(grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, attrs: &mut [LaunchAttribute]) -> LaunchConfig {
+    attrs[0] = LaunchAttribute { id: 4, _pad: 0, value: [0; 16] };
+    attrs[0].value[..3].copy_from_slice(&[cluster, 1, 1]);
+    LaunchConfig { grid: [grid, 1, 1], block: [threads, 1, 1], smem, stream: s, attrs: attrs.as_ptr(), num_attrs: attrs.len() as u32 }
 }
 
 /// (Where the driver shares no memory between processes, `SHARES`: nothing asks.)
@@ -244,5 +265,14 @@ mod tests {
     fn a_launch_configuration_is_cudas() {
         assert_eq!((std::mem::size_of::<super::LaunchConfig>(), std::mem::size_of::<super::LaunchAttribute>()), (56, 72));
         assert_eq!((std::mem::offset_of!(super::LaunchConfig, stream), std::mem::offset_of!(super::LaunchConfig, num_attrs)), (32, 48));
+        // (the early launch's: the attribute's number, and its int behind the 8 bytes before the values)
+        let early = super::early_attribute();
+        assert_eq!((early.id, early.value[0], std::mem::offset_of!(super::LaunchAttribute, value)), (6, 1, 8));
+        assert!(early.value[1..].iter().all(|&v| v == 0));
+        // (a launch in clusters that begins early has both, the cluster's dimension first)
+        let mut both = [super::early_attribute(), early];
+        let cfg = super::cluster_config(48, 160, 0, 8, super::Stream(std::ptr::null_mut()), &mut both);
+        assert_eq!((cfg.num_attrs, cfg.attrs), (2, both.as_ptr()));
+        assert_eq!((both[0].id, &both[0].value[..4], both[1].id, both[1].value[0]), (4, &[8, 1, 1, 0][..], 6, 1));
     }
 }

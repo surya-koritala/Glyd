@@ -336,7 +336,7 @@ pub trait GpuOps {
 
     /// `kv_decode_from`'s attention with the keys and values in a bf16 cache `kc`, `vc` [places, H, D] (glyd_gpu.h's `glyd_gpu_kv_decode_bf16`): token p of sequence b at
     /// `block_table[b bt_stride + p / 16] * 16 + p % 16` (0: p modulo `cap`); `b` sequences of `g` query heads a kv head, their lengths and first tokens on the device.
-    /// The same kernel, plan and merge: with the same splits and floor, `kv_decode_from`'s bits where the cache holds what the pages hold.
+    /// The same kernel, plan and merge: with the same splits and floor, `kv_decode_from`'s bits where the cache holds what the pages hold. A cache that does not begin on a 16-byte line is refused.
     ///
     /// # Safety
     /// As `kv_decode_from`.

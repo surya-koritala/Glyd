@@ -434,6 +434,16 @@ class Settings:
         return self.per * self.per + rows * (cols + 1)
 
 
+def twice(said_of):
+    """What `said_of(salt)` says (its tokens first, their log-probabilities last) of one request read whole twice, each time under a cache salt of its own: the same reply, the log-probabilities apart.
+    Asked once more under the second salt, most of the prompt comes from the prefix cache and its last tokens are read by themselves, by the kernels for few rows: these small random models hold every token about as
+    likely as the next, so the words may be others there, but the first token has to be as likely as it was."""
+    said = [said_of("first"), said_of("second"), said_of("second")]
+    assert said[0][:-1] == said[1][:-1], said
+    assert abs(said[2][-1][0] - said[1][-1][0]) < 0.05, said
+    return said
+
+
 def post(url, path, body, headers=None):
     """The status and the reply's JSON (an error's body too)."""
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **(headers or {})})
@@ -530,16 +540,15 @@ def see(url, directory):
     @check
     def the_same_request_twice_is_the_same_reply():
         # (the tokens themselves: their log-probabilities name each one written)
-        def said_of(name):
-            d = ask([{"role": "user", "content": [image_part(name), text_part("What is in the picture?")]}], logprobs=True, ignore_eos=True)
+        def said_of(name, salt):
+            d = ask([{"role": "user", "content": [image_part(name), text_part("What is in the picture?")]}], logprobs=True, ignore_eos=True, cache_salt=salt)
             written = d["choices"][0]["logprobs"]["content"]
             assert len(written) == 8, d
             return [t["token"] for t in written], d["choices"][0]["message"]["content"], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
 
-        said = [said_of("wide"), said_of("wide")]
-        assert said[0][:3] == said[1][:3], said
+        said = twice(lambda salt: said_of("wide", salt))
         # (a picture of the same size and other colours is the same count of tokens and another prompt to the model: its rows reach the text)
-        other = said_of("other")
+        other = said_of("other", "other")
         assert other[2] - said[0][2] == count["other"] - count["wide"] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
         # (and another picture in its place is another prompt)
         other = ask([{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}], ignore_eos=True)
@@ -725,16 +734,15 @@ def hear(url, directory):
 
     @check
     def the_same_clip_twice_is_the_same_reply_and_another_clip_another():
-        def said_of(name):
-            d = ask([{"role": "user", "content": [clip_part(name), text_part("What is said in the clip?")]}], logprobs=True, ignore_eos=True)
+        def said_of(name, salt):
+            d = ask([{"role": "user", "content": [clip_part(name), text_part("What is said in the clip?")]}], logprobs=True, ignore_eos=True, cache_salt=salt)
             written = d["choices"][0]["logprobs"]["content"]
             assert len(written) == 8, d
             return [t["token"] for t in written], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
 
-        said = [said_of("tone"), said_of("tone")]
-        assert said[0][:2] == said[1][:2], said
+        said = twice(lambda salt: said_of("tone", salt))
         # (a clip of the same length and another sound: the same count of tokens and another prompt to the model: its rows reach the text)
-        other = said_of("hum")
+        other = said_of("hum", "other")
         assert other[1] == said[0][1] and (other[0], other[2]) != (said[0][0], said[0][2]), (other, said[0])
 
     @check

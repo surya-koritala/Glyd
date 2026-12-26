@@ -51,6 +51,12 @@ impl Places {
         Places { bufs: Vec::new(), n, at: vec![None; slots], rows: vec![Vec::new(); slots], refused: false }
     }
 
+    /// A sequence goes on from the states after the first guess that it did not keep from now on, or from its own: for checks.
+    #[cfg(feature = "dev")]
+    pub fn plant_refused(&mut self, on: bool) {
+        self.refused = on;
+    }
+
     /// The guessed rows a step may have.
     pub fn len(&self) -> usize {
         self.n

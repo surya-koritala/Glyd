@@ -1,0 +1,1 @@
+- On an H100 a step of up to 16 tokens reads a conversation's keys in up to 32 parts beside one another, where it read them in 16. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.
