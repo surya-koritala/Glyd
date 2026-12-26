@@ -1800,6 +1800,10 @@ pub const PASS_ROWS: usize = 8192;
 /// little beside themselves. That still holds two long prompts' chunks, or three prompts of a thousand tokens.
 pub const PASSES: [usize; 2] = [PASS_ROWS, PASS_ROWS / 2];
 
+/// The most tokens of one prompt in such a pass where its family's own chunk is shorter (`sizing::longer_part`), the most first. A sliding layer keeps its window and a prompt's part for every user, so a longer
+/// part is more memory for each; a prompt in fewer parts reads the window before it fewer times, and is in fewer passes.
+pub const PARTS: [usize; 2] = [LOSSY_CHUNK, LOSSY_CHUNK / 2];
+
 /// The prompt tokens that take a whole Hopper GPU as long as what a pass takes whatever its tokens, until the passes that ran say it (`ahead::Ahead::fixed`): on an H100, passes of one, two and four prompts
 /// of about 1,100 tokens lie on a line whose tokens take the time of its fixed part at about a thousand.
 pub const PASS_FIXED: usize = 1024;
@@ -2999,6 +3003,9 @@ impl LoadPlan {
             self.gpu,
             gb(self.free),
         );
+        if self.pass > 0 {
+            s += &format!("; several prompts a pass, up to {} tokens of each", self.chunk);
+        }
         if let Some(sp) = &self.spread {
             s += &if sp.across {
                 format!("; every layer across GPUs {:?}", sp.devices)
@@ -7333,8 +7340,8 @@ pub mod sizing {
     /// The level description (`LevelOf`) of the model `c` at `layout`: one reader for every row whose levels the one-GPU route's lossy levels take (`Support::lossy`),
     /// by the model's description (`describe_config`) lowered whole as its loader lowers it (`split::lowered_described`): what a level's save holds of it
     /// (`pack::described`: every matrix in the layout its part has at the level, `parts::Parts`, a glyd-v7 directory's own bytes where `packed` is
-    /// one; the tensors kept as they are), a sequence's states, its rings' keys and values (a sliding window's fixed at the context asked, else LOSSY_CTX, not
-    /// below LOSSY_MIN_CTX: `ring_bytes`), its longest context, its row's prompt chunk and page, its row's draft model where one is found or comes with the
+    /// one; the tensors kept as they are), a sequence's states, its rings' keys and values (a sliding window's fixed at the context asked, else LOSSY_CTX:
+    /// `ring_bytes`), its longest context, its row's prompt chunk and page, its row's draft model where one is found or comes with the
     /// download, the smaller download a penguin refusal names (`qat_wren`), its experts where its feed-forwards are the Moe kind's (`experts_of`), and each
     /// layer's bytes for its stages. Refused in the table's words for a level its row does not run (`support::check_in`), in its family's reader's for a config
     /// the engine does not run (`Lossy::reads`), and in its experts' for a level they are not held at.
@@ -7382,6 +7389,22 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
     ) -> Done<LevelOf> {
+        level_at(a, model, name, layout, c, gen, packed, asked, 0)
+    }
+
+    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter.
+    #[allow(clippy::too_many_arguments)]
+    fn level_at(
+        a: &Args,
+        model: &str,
+        name: &str,
+        layout: Layout,
+        c: &ModelConfig,
+        gen: Option<&str>,
+        packed: Option<&Path>,
+        asked: Option<usize>,
+        part: usize,
+    ) -> Done<LevelOf> {
         let tag = level_name(layout);
         let row = crate::support::row(crate::support::family_in(c, name)?);
         let Some(lossy) = row.lossy else {
@@ -7391,6 +7414,7 @@ pub mod sizing {
                 format!("Run it lossless: glyd run {model}"),
             ));
         };
+        let lossy = crate::support::Lossy { chunk: lossy.chunk.max(part), ..lossy };
         crate::support::check_in(c, model, name, tag)?;
         let refuse = |e: crate::ffi::Error| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix());
         (lossy.reads)(c, gen).map_err(refuse)?;
@@ -7547,7 +7571,7 @@ pub mod sizing {
             Some(_) => None,
             None => (lossy.draft > 0 && (own.is_some() || draft_to_come)).then_some(lossy.draft),
         };
-        let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX));
+        let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX));
         // (a head's keys and values: a token's bytes, those of the last tokens alone, and block 0)
         let keys = |h: &crate::dynamic::ModelDesc| {
             let bytes: Vec<u64> = h.rings.iter().map(|r| r.token_bytes() as u64).collect();
@@ -7798,13 +7822,22 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         let name = crate::levels::short_name(model);
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
-        let mut lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
-        lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
-        lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
+        let level = |part: usize| -> Done<LevelOf> {
+            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part)?;
+            lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
+            lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
+            Ok(lv)
+        };
+        let lv = level(0)?;
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let plan = |lv: &LevelOf| lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, lv);
         let p = plan(&lv)?;
         let (lv, p) = pass_for_several(a, lv, p, devs, plan);
+        let (lv, p) = longer_part(lv, p, |part| {
+            let lv = level(part)?;
+            let p = plan(&lv)?;
+            Ok(pass_for_several(a, lv, p, devs, plan))
+        });
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
         let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
@@ -7877,6 +7910,22 @@ pub mod sizing {
             }
         }
         (LevelOf { wider: 0, ..lv }, p)
+    }
+
+    /// The plan `p` of the level `lv` with the longest part of a prompt in a pass (`PARTS`) that costs no user anything, where its passes hold several whole prompts (`LoadPlan::pass`) and the family's own chunk is
+    /// shorter: as many users, the same guesses, as many rows a pass and no shorter context. Else `p` as it is. `plan` makes the plan of a part, whose needs count what it takes more of every user's
+    /// memory before the context is given out.
+    fn longer_part(lv: LevelOf, p: LoadPlan, plan: impl Fn(usize) -> Done<(LevelOf, LoadPlan)>) -> (LevelOf, LoadPlan) {
+        // (GLYD_ENGINE_SEQ_PART=N, a development build's: a part of N tokens alone is asked for, and of none more than the family's chunk where N is no more)
+        let asked = crate::tune!("GLYD_ENGINE_SEQ_PART").and_then(|v| v.parse::<usize>().ok());
+        let guesses = |x: &LoadPlan| x.head.held().map(|h| h.places);
+        for part in asked.map_or(crate::plan::PARTS.to_vec(), |n| vec![n]).into_iter().filter(|&n| p.pass > 0 && n > p.chunk) {
+            let Ok((l, w)) = plan(part) else { continue };
+            if w.pass >= p.pass && w.users >= p.users && w.context >= p.context && guesses(&w) == guesses(&p) && whole_on_one(&w) {
+                return (l, w);
+            }
+        }
+        (lv, p)
     }
 
     /// Under `--load-mode lock` (#970), the computer's memory the plan `p` of the model `name` takes with the tables it reads by rows locked there: those, the
@@ -11306,7 +11355,8 @@ mod tests {
     /// and for the served plans on an H100, whose passes hold several whole prompts (`LoadPlan::pass`) and whose steps have room
     /// for every guess (`HeadOf::every_guess`), and for the room of the lists that a draft head's passes are queued with, and its guesses for sampled replies drawn from.
     /// Written anew 2026-12-26 for the room of a row's parts, 33 places for each of up to 16 rows (`StepRoom::parts`), for the lists of all of a draft head's passes,
-    /// and for the mixes of gated residual streams that are held as plain matrices (`StepRoom::mixes`).
+    /// and for the mixes of gated residual streams that are held as plain matrices (`StepRoom::mixes`); and for gemma-4-12B's plans on an H100 for 4 users and for 16, whose passes
+    /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

@@ -22,12 +22,12 @@ pub(super) fn stands_aside(way: Way) -> bool {
     }
 }
 
-/// Whether a pass of `n` rows may have launches on the second stream. More rows than these have the tiles of 65 and more (`dense_hopper::fed_take`), whose blocks wait for one another: a shared expert's too, which so never meets
-/// them there.
+/// Whether a pass of `n` rows may have launches on the second stream. More rows than these have tiles whose blocks wait for one another (`dense_hopper::fed_take`) for a shared expert's products too, which so
+/// never meet the experts' there; at so few it has the tile of 64 rows, whose blocks wait for none (`Dyn::keeps_the_tile`).
 pub(super) fn few_enough(n: usize) -> bool {
     (1..=ROWS).contains(&n)
 }
-const _: () = assert!(ROWS < crate::dense_hopper::FROM, "the tiles of 65 rows and more would be asked for beside a second stream");
+const _: () = assert!(ROWS < crate::dense_hopper::FROM, "the tiles that a thread feeds would be asked for beside a second stream");
 
 /// Whether the kernels of `way` are launched to begin before the launch before them has ended (`skinny::Begins`), where the engine has them do so.
 fn begins_early(way: Way) -> bool {
