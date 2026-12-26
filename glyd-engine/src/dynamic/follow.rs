@@ -167,11 +167,10 @@ fn says_chances(h: &ModelDesc) -> bool {
     (pairs || h.vocab.is_multiple_of(8)) && crate::tune!("GLYD_ENGINE_HEAD_SURE").as_deref() != Some("0")
 }
 
-/// The bytes of `Follows` that a row of a step takes beside its states, for a draft head or draft model `h` that makes up to `each` guesses a sequence: the sum its guess's chance is made of and the draw
-/// the step makes itself; and of all but a block drafter its place among the rows asked and in the lists the passes are queued with. (A block has its rows' places counted by the pass, and none of its
-/// passes is queued behind a step: `Dyn::follow_room`.)
+/// The bytes of `Follows` that a row of a step takes beside its states, for a draft head or draft model `h` that makes up to `each` guesses a sequence: the sum its guess's chance is made of, the draw
+/// the step makes itself and the lists the passes are queued with; and of all but a block drafter its place among the rows asked. (A block has its rows' places counted by the pass.)
 pub(super) fn row_bytes(h: &ModelDesc, each: usize) -> usize {
-    8 + DRAW + if super::block::front(h).is_some() { 0 } else { 8 + super::behind::row_bytes(each) }
+    8 + DRAW + if super::block::front(h).is_some() { 0 } else { 8 } + super::behind::row_bytes(each)
 }
 
 impl Follows {

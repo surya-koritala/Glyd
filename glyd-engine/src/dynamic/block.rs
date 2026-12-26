@@ -382,9 +382,14 @@ pub(crate) fn guesses_beside(d: &ModelDesc, h: &ModelDesc) -> usize {
     }
 }
 
-/// The bytes a guessing row of the drafter `h` takes beside its logits: its choice among pairs (`BlockRun::room`).
+/// The bytes a guessing row of the drafter `h` takes beside its logits: its choice among pairs (`BlockRun::room`), and what the lists of the passes after a step have for it (`BlockRun::listed`).
 pub(super) fn row_bytes(h: &ModelDesc) -> usize {
-    front(h).and_then(|f| f.3).map_or(0, |p| 4 * (2 * TOPK + p.pick.top))
+    front(h).map_or(0, |f| listed_row(h) + f.3.map_or(0, |p| 4 * (2 * TOPK + p.pick.top)))
+}
+
+/// Of those bytes the lists' (`BlockRun::listed`).
+fn listed_row(h: &ModelDesc) -> usize {
+    4 * (6 + 2 * guesses(h))
 }
 
 /// What drafts beside a model that its family's loader loads whole on one GPU, and the tokens it guesses a round: the model's own draft head, or the block draft model in a directory of its own.
@@ -594,7 +599,7 @@ impl BlockRun {
     /// The bytes of the lists of all passes after a step whose rows and whose guesses of a sequence are `rows` at most: the context's rows, and of each pass its guessing rows' places, the sequences' rows among them
     /// and their last tokens, each pass's from a multiple of 8 bytes on.
     fn listed(h: &ModelDesc, rows: usize) -> usize {
-        4 * rows.max(1) * (6 + 2 * guesses(h))
+        rows.max(1) * listed_row(h)
     }
 
     /// The passes that read the lists have run: their room is free.
@@ -658,7 +663,7 @@ impl BlockRun {
     /// The bytes of that room.
     #[cfg(feature = "dev")]
     pub(super) fn bytes(&self) -> usize {
-        self.cand.bytes + self.val.bytes + self.scores.bytes
+        self.cand.bytes + self.val.bytes + self.scores.bytes + self.lists.bytes
     }
 
     /// The same, for a pass's blocks of several sequences, `rows` guessing rows in all.
