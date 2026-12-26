@@ -21,6 +21,7 @@ __device__ __forceinline__ float hc_rs(float mean, float eps, int single) { retu
 // ---- the streams -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // x [n, ns, D] <- e [n, D] ns times: every stream starts as the token's embedding. Block (row, 256 columns).
 extern "C" __global__ void hc_streams(const bf16* e, bf16* x, int D, int ns) {
+    waits_first();
     const int d = blockIdx.y * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const bf16 v = e[(size_t)blockIdx.x * D + d];
@@ -30,6 +31,7 @@ extern "C" __global__ void hc_streams(const bf16* e, bf16* x, int D, int ns) {
 // A block draft head's tap of a layer's input (`Op::Tap`, kinds::DSpark's target layers): the mean of the row's ns streams x [n, ns, D] (summed in order in fp32, then a
 // quarter for four: the power of two's exact division), rounded, into its place `at` of a row of `of` places: out [n, of, D]. Block (row, 256 columns).
 extern "C" __global__ void hc_tap(const bf16* x, bf16* out, int D, int ns, int at, int of) {
+    waits_first();
     const int d = blockIdx.y * blockDim.x + threadIdx.x;
     if (d >= D) return;
     float acc = 0.f;
@@ -157,6 +159,7 @@ __device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const
 // blocks do not divide (src/dynamic/residual.rs `split`: the layer's shape, never the call's rows, so a row's sums are its own pass's); every other width, bf16 or fp32, takes hc_proj_* and hc_fin (another
 // order of the sums).
 extern "C" __global__ void __launch_bounds__(512) hc_mix(const bf16* x, const bf16* fn, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int D, float eps, float hc_eps, int iters, int single, float apart) {
+    waits_first();
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nwarps = blockDim.x >> 5;
     const int K = HC_N * D;
     const bf16* xr = x + (size_t)t * K;
@@ -243,12 +246,13 @@ __device__ __forceinline__ void hc_proj_of(const bf16* x, const W* fn, float* pa
     __syncthreads();
     if (tid <= HC_NP) part[((size_t)t * KS + s) * (HC_NP + 1) + tid] = (red[tid][0] + red[tid][1]) + (red[tid][2] + red[tid][3]);
 }
-extern "C" __global__ void __launch_bounds__(128) hc_proj_f32(const bf16* x, const float* fn, float* part, int D, int NP) { hc_proj_of<float, HC_CPB_F32>(x, fn, part, D, NP); }
-extern "C" __global__ void __launch_bounds__(128) hc_proj_bf16(const bf16* x, const bf16* fn, float* part, int D, int NP) { hc_proj_of<bf16, HC_CPB_BF16>(x, fn, part, D, NP); }
+extern "C" __global__ void __launch_bounds__(128) hc_proj_f32(const bf16* x, const float* fn, float* part, int D, int NP) { waits_first(); hc_proj_of<float, HC_CPB_F32>(x, fn, part, D, NP); }
+extern "C" __global__ void __launch_bounds__(128) hc_proj_bf16(const bf16* x, const bf16* fn, float* part, int D, int NP) { waits_first(); hc_proj_of<bf16, HC_CPB_BF16>(x, fn, part, D, NP); }
 
 // The rest of hc_mix for rows whose partial sums hc_proj_* wrote (KS of them a row): arguments as hc_mix's. The parts are added by warps (`warps`: a warp a sum, its lanes a part apiece, then the warp's sum; an fp32
 // projection's 4D / 256 parts) or in order by one thread a sum. A block a row, 512 threads.
 extern "C" __global__ void __launch_bounds__(512) hc_fin(const bf16* x, const float* part, int KS, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int D, float eps, float hc_eps, int iters, int warps, int single, float apart) {
+    waits_first();
     const int t = blockIdx.x, tid = threadIdx.x;
     __shared__ float tot[HC_NP + 1];
     __shared__ float pp[HC_NP];
@@ -274,6 +278,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_fin(const bf16* x, const fl
 // which is given (injl, bf16 [n, ns]) or made here from W [ns, ns D] (bf16), by small_linear's sums; neither: no weights (the last mix of a model). Block (row, 256 columns), then
 // where W is given (row, 8 outputs): the product reads what the mix reads, and is no launch of its own.
 extern "C" __global__ void hc_gated(const bf16* gw, const bf16* xn, const bf16* injl, const bf16* W, bf16* h, float* inj, int D, int ns) {
+    waits_first();
     const int t = blockIdx.x, cols = (D + blockDim.x - 1) / blockDim.x, K = ns * D;
     const auto r = [](float x) { return b2f(f2b(x)); };
     const auto weight = [&](float p) { return 2.f * r(hc_sig(r(p / (float)ns))); };
@@ -297,7 +302,7 @@ extern "C" __global__ void hc_gated(const bf16* gw, const bf16* xn, const bf16* 
 // x [n, 4, D] in place: stream i of a row from the block's output o [n, D] and the old streams, by post and comb (hcp [n, 24]'s, fp32). `bf16r`: as transformers computes it in bf16
 // (post.to(dtype) * out + comb.to(dtype)^T @ residual): bf16(bf16(post_i o) + bf16(sum over j of comb[j][i] x_j)), post and comb rounded to bf16 first; else the release's, bf16(post_i o + sum over j of comb[j][i] x_j)
 // in fp32. A thread a column of a row, all four streams.
-extern "C" __global__ void hc_post(bf16* __restrict__ x, const bf16* __restrict__ o, const float* __restrict__ hcp, int D, int bf16r) {  // (restrict: the weights loaded once, not again after each stream's store)
+extern "C" __global__ void hc_post(bf16* __restrict__ x, const bf16* __restrict__ o, const float* __restrict__ hcp, int D, int bf16r) { waits_first();  // (restrict: the weights loaded once, not again after each stream's store)
     const int t = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const float* p = hcp + (size_t)t * HC_NP;
@@ -330,6 +335,7 @@ extern "C" __global__ void hc_post(bf16* __restrict__ x, const bf16* __restrict_
 // for rows whose partial sums hc_proj_* wrote with the head's 4 rows (KS a row, added in order): pre = sigmoid(m scale + base) + hc_eps, the weighted sum rounded to bf16; else the mean (the sum in fp32 over four, rounded
 // to bf16 as torch's mean of a bf16 tensor is; part, base and scale unread). A block a row, 512 threads.
 extern "C" __global__ void __launch_bounds__(512) hc_head(const bf16* x, const float* part, int KS, const float* base, const float* scale, const bf16* nw, bf16* out, int D, float eps, float hc_eps, int weighted, int single) {
+    waits_first();
     const int t = blockIdx.x, tid = threadIdx.x;
     __shared__ float tot[HC_NP + 1];
     __shared__ float pre[HC_N];
@@ -380,6 +386,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_head(const bf16* x, const f
 // h [n, D]; then, where `keep`, lag takes this block's own input weights, the first 4 of hcp [n, 24] (hc_fin's, hc_mix's). With `keep` 0 it is the head's collapse (`Collapse::LastPre`) and
 // the final norm. A block a row, 512 threads.
 extern "C" __global__ void __launch_bounds__(512) hc_lag(const bf16* x, float* lag, const float* hcp, const bf16* nw, bf16* h, int D, float eps, int first, int keep, int single) {
+    waits_first();
     const int t = blockIdx.x, tid = threadIdx.x;
     __shared__ float w[HC_N];
     if (tid < HC_N) w[tid] = first ? (tid == 0 ? 1.f : 0.f) : lag[(size_t)t * HC_N + tid];
@@ -450,6 +457,7 @@ __device__ __forceinline__ void dm_store(bf16* r, int t, int D, int j, const flo
 #define DM_ROWS 4
 extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, long long rs, int nb, bf16* x, const bf16* o, const bf16* wn, const bf16* wp, bf16* push, const bf16* w, bf16* y, int ys, int D, float eps,
                                                               int plus1, int mode) {
+    waits_first();
     const size_t i = blockIdx.x;
     const int tid = threadIdx.x, wi = tid >> 5, lane = tid & 31;
     const int normed = mode & 1;
@@ -602,6 +610,7 @@ extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, lo
 #define MG_RANK 128
 extern "C" __global__ void __launch_bounds__(DM_T) msg_gate(const bf16* h, int hs, const bf16* m, int ms, const bf16* down, const bf16* forget, const bf16* gain, const bf16* w, bf16* y, int ys, int D, int rank,
                                                              float eps) {
+    waits_first();
     const size_t i = blockIdx.x;
     const int tid = threadIdx.x, wi = tid >> 5, lane = tid & 31;
     __shared__ float red[DM_T / 32][MG_RANK];

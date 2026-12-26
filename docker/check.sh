@@ -8,6 +8,8 @@
 #                     lays them out here, their signatures and sha256 checked, and the image's fetch stage is that layout (a named build context)
 #   GLYD_VERIFY_REF   with GLYD_RELEASE_DIR: the ref the release workflow that signed them ran for (default refs/tags/vVERSION)
 #   GLYD_FETCHED      a folder laid out as fetch.sh does (out/rocm), in place of a release's files: the AMD build, which no release has yet
+#   GLYD_NOTICE       the repository's NOTICE (a whole path): the image must hold it, byte for byte, beside each licence. Not set, nothing is asked: the images
+#                     of the releases before it was packed hold none
 set -euo pipefail
 target=${1:?gpu, gpu-cuda13, cpu or rocm}
 v=${2:?the release version, e.g. 0.37.0}
@@ -28,6 +30,13 @@ else
 fi
 docker image ls "$tag"
 
+if [ -n "${GLYD_NOTICE:-}" ]; then
+  # (the engine's images are made of two tarballs, each with its own; the AMD build is one)
+  case "$target" in gpu*) held='NOTICE NOTICE-engine' ;; *) held=NOTICE ;; esac
+  for f in $held; do
+    docker run --rm --entrypoint cat "$tag" "/usr/local/lib/glyd/$f" | cmp - "$GLYD_NOTICE" || fail "the $target image's $f is not there or is not the repository's NOTICE"
+  done
+fi
 docker run --rm "$tag" --version
 [ "$(docker run --rm "$tag" --version | head -n 1)" = "glyd $sv" ] || fail "the image's glyd --version is not glyd $sv"
 docker run --rm --entrypoint sh "$tag" -c 'printf "glyd image check %.0s" $(seq 1 300) > /tmp/a && glyd --max /tmp/a -o /tmp/a.glyd && glyd -d /tmp/a.glyd -o /tmp/b && cmp /tmp/a /tmp/b' \

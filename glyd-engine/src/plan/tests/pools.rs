@@ -73,6 +73,39 @@ fn a_steps_buffers_are_counted_as_they_were_measured() {
     }
 }
 
+/// What a prompt's Mamba-2 scan keeps between its launches where a GPU scans the chunks beside one another (`kern::ScanParts`: a head's state before each 128 tokens, 32 KiB, and its sum) is in the plan of
+/// such a GPU, on top of the figure its path was measured at: Nemotron 3 Super's 128 heads and a prompt's chunk of 2,048 tokens. None of it on another GPU, where replies are exact, or for a model with no such layers.
+#[test]
+fn a_prompts_scan_by_chunks_is_in_the_plan() {
+    let scan = 16 * 128 * ((32 << 10) + 4);
+    let of = |text: &str| crate::dynamic::StepRoom::of(&sizing::lowered("m", &mc(text), 32_768).unwrap_or_else(|r| panic!("{}", r.what)), LOSSY_CHUNK);
+    let work = |text: &str, cc: (i32, i32), exact: bool| work_with(LOSSY_WORK, &of(text).on_gpus([cc].into_iter(), exact), 1, false, 4096, false);
+    let nemotron = fixture("nemotron_h_config.json");
+    let least = work_with(LOSSY_WORK, &of(&nemotron), 1, false, 4096, false);
+    assert_eq!(work(&nemotron, (9, 0), false), least + scan);
+    for (cc, exact) in [((9, 0), true), ((8, 0), false), ((8, 9), false), ((10, 0), false), ((12, 0), false)] {
+        assert_eq!(work(&nemotron, cc, exact), least, "{cc:?} {exact}");
+    }
+    assert_eq!(of(&fixture("gemma4_12b_config.json")).on_gpus([(9, 0)].into_iter(), false).kept_bytes(), 0);
+    let dir = model_dir("scan-parts", "Nemotron-H", &nemotron);
+    let planned = |machine: &str, more: &[&str]| {
+        let model = format!("{}:wren", dir.display());
+        let words = [&["fit", &model, "--machine", machine, "--context", "4096"], more].concat();
+        fit_report(&args(&words)).unwrap_or_else(|r| panic!("{}", r.what)).json["work_bytes"].as_u64().unwrap()
+    };
+    assert_eq!(planned("h100", &[]), planned("h100", &["--exact-replies"]) + scan);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The gated mixes' matrices in plain bf16 as a plan counts them: of 48 layers of four streams of 2,560 values at a rank of 320, two mixes a layer, the last one, which weighs no block, and as many as its draft head has.
+/// None of a model without such mixes.
+#[test]
+fn a_models_mixes_in_bf16_are_counted() {
+    let of = |f: &str| crate::dynamic::StepRoom::mixes(&sizing::lowered("m", &mc(&fixture(f)), 32_768).unwrap_or_else(|r| panic!("{}", r.what)));
+    assert_eq!(of("qwen4x_config.json"), 99 * 13_189_120 + 13_107_200);
+    assert_eq!(of("gemma4_12b_config.json"), 0);
+}
+
 /// The planner's keys and values a token (`Shape::kv_full`, `kv_sliding`) against what the executor's pools take a token (each ring's `token_bytes`, bf16), for a random case of each
 /// attention kind: plain and sliding attention (Gemma 4's), the gated attention beside recurrent layers (Qwen3.5's layout), latent attention with its indexer's sparse keys
 /// (GLM-5.3-Flash's toy case, as glmrandom makes it), compressed entries beside a window and an indexer (DeepSeek-V4's small random case). The same bytes, exactly.
@@ -462,6 +495,35 @@ fn a_served_lossy_levels_pools_hold_a_compressed_rings_context() {
     }
 }
 
+/// A model with sliding and full layers at a context that lies inside a window and a prompt's part, and at longer ones: the pools made of the bytes a plan counts for its sequences hold
+/// one sequence's window or context in every group, for one user and for more that share one context.
+#[test]
+fn a_served_plans_pools_hold_a_context_inside_a_sliding_window() {
+    let case: serde_json::Value = serde_json::from_str(&fixture("mellum_tiny_manifest.json")).unwrap();
+    let c = mc(&case["config"].as_str().map(String::from).unwrap_or_else(|| case["config"].to_string()));
+    let mut inside = 0;
+    for layout in [crate::weights::Layout::Tiered, crate::weights::Layout::Int4] {
+        for (users, ctx) in [1usize, 2, 4].into_iter().flat_map(|u| [256usize, 512, 1024, 2048, 4096, 8192].map(|c| (u, c))) {
+            let a = args(&["serve", "m", "--context", &ctx.to_string(), "--users", &users.to_string()]);
+            let lv = sizing::level_of(&a, "m", "m", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+            let kv = lv.needs(layout, users, false, true, 0).kv_shared(users as u64, ctx);
+            let low = crate::dynamic::split::lowered_of(&c, ctx + lv.chunk + 16).unwrap();
+            let windows: Vec<usize> = low.rings.iter().map(|r| r.window).collect();
+            assert!(windows.contains(&0) && windows.iter().any(|&w| w > 0), "{windows:?}");
+            let sr = crate::dynamic::SeqRoom::of(&low, ctx, lv.chunk);
+            let most: Vec<usize> = sr.least.iter().map(|l| l * users).collect();
+            let blocks = crate::dynamic::pool_blocks(sr.pool_budget(users, kv, 0), &sr.per, &sr.covers, &sr.keep, &most, &sr.least);
+            let need: Vec<usize> = (0..blocks.len()).map(|g| if sr.keep[g].is_some() { sr.least[g] } else { ctx.div_ceil(sr.covers[g]) }).collect();
+            assert!(
+                blocks.iter().zip(&need).all(|(b, n)| b >= n),
+                "{layout:?}, {users} users of {ctx}: the pools hold {blocks:?} blocks, a sequence takes {need:?}"
+            );
+            inside += (ctx < lv.chunk) as usize;
+        }
+    }
+    assert!(inside > 0);
+}
+
 /// The pools a served plan's keys, values and states make by the executor's rule (src/dynamic/rows.rs `page`: the plan's bytes less every user's states and
 /// their copies, `SeqRoom::pool_budget`, then `rows::pool_blocks`), as the loader lowers the model for the context (`qwen4x::stage_held`): whether they hold
 /// one sequence's `ctx` tokens in every group. None where a ring has a window of its own (the case below has none).
@@ -711,11 +773,12 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
             [vec![], vec!["--no-draft"]].map(|x| plan(&[&["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4"][..], &x].concat())).into();
         let head = with.head.held().unwrap_or_else(|| panic!("{machine}: {}", with.text()));
         assert!(head.places >= users && with.context >= PREFERRED_CTX, "{machine}: {}", with.text());
-        // (the context it says every user has without the head is that of a server that guesses by prompt lookup, whose steps take more room than those of one that guesses nothing)
-        let (other, token) = (head.instead_of.unwrap_or(with.context), users as u64 * n.per_token);
-        let fewer = without.context.checked_sub(other).unwrap_or_else(|| panic!("{machine}: {}", with.text())) as u64 * token;
-        assert!(fewer <= with.work - without.work + n.grain.max(n.page) as u64 * token, "{machine}: {}, and {}", with.text(), without.text());
-        assert!(head.instead_of.is_some() || fewer == 0, "{machine}: {}", with.text());
+        // (the context it says every user has without the head is one that a server without it has, named: left to itself such a server may give a little of it to longer passes)
+        let other = head.instead_of.unwrap_or(with.context);
+        let words = ["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4", "--no-draft", "--context", &other.to_string()].map(String::from);
+        let named = plan(&words.each_ref().map(|w| w.as_str()));
+        assert_eq!((named.context, named.users, named.level), (other, users, with.level), "{machine}: {}, and {}", with.text(), named.text());
+        assert!(head.instead_of.is_some() || without.context == with.context, "{machine}: {}", with.text());
         // (its guesses ride beside held rows, and a card the model just fits gives up tokens of context that nobody asked for, not guesses)
         assert_eq!((head.place, head.places), (0, h.places(users)), "{machine}: {}", with.text());
     }
@@ -776,9 +839,11 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
         assert!(seen[0] > 0 && seen[1] > 0 && (seen[2] > 0) == !rings && before == most, "{seen:?}, {before} places on the largest, rings {rings}");
     }
     // (every guess of as many sequences as a step has rows for: all of them of few users, some of many)
-    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64)), [3, 12, 24, 36, 48, 48, 48]);
-    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48)), [3, 12, 24, 36, 36, 36]);
-    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16)), [3, 12, 12, 12]);
+    assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64, 3)), [3, 12, 24, 36, 48, 48, 48]);
+    assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48, 3)), [3, 12, 24, 36, 36, 36]);
+    assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16, 3)), [3, 12, 12, 12]);
+    // (a block drafter's fifteen: one user's whole block, then the step's rows shared)
+    assert_eq!([1, 2, 4, 8, 16, 64].map(|u| head_places(u, 64, 15)), [15, 30, 60, 60, 60, 60]);
     // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
     let off = sizing::level_of(&args(&["serve", "q", "--no-draft"]), "q", "q", level, &mc(&text), None, None, Some(ctx)).unwrap();
     assert!(off.head.is_none());
@@ -789,11 +854,160 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!(served.head.held().map(|h| (h.guesses, h.places)), Some((HEAD_GUESSES, most)), "{served:?}");
     assert!(served.text().contains("its draft head") && served.json(m).contains("\"draft_head\""), "{}", served.text());
     assert_eq!(plan(&["run", &format!("{m}:wren"), "--machine", "h100", "--context", "8192"]).head, Head::None);
-    // (exact replies are not drafted: such a server is planned as one with --no-draft is, and the plan says why it has no head)
-    let six = |flag: &str| plan(&["serve", &format!("{m}:wren"), "--machine", "h100", "--users", "6", "--context", "8192", flag]);
+    // (exact replies are not drafted: such a server is planned as one with --no-draft is, and the plan says why it has no head. On a GPU whose passes hold one prompt's chunk whatever the replies: on a whole
+    // Hopper GPU the one with --no-draft has room for longer ones, `a_servers_plan_on_hopper_has_room_for_several_whole_prompts_in_a_pass`)
+    let six = |flag: &str| plan(&["serve", &format!("{m}:wren"), "--machine", "a100-80g", "--users", "6", "--context", "8192", flag]);
     let exact = six("--exact-replies");
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")), "{exact:?}");
     assert_eq!(LoadPlan { head: Head::None, ..exact }, six("--no-draft"));
+}
+
+/// A server on a whole Hopper GPU has room for passes of several whole prompts, and its conversations lose a small part of theirs for it at most; on a GPU of another class, for exact replies, for one
+/// reply (`run`), and where the room would cost the conversations more, its passes are one prompt's chunk and its plan is what it was.
+#[test]
+fn a_servers_plan_on_hopper_has_room_for_several_whole_prompts_in_a_pass() {
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let text = all["Qwen/Qwen3.8-27B"].to_string();
+    let dir = model_dir("several-prompts", "Qwen3.8-27B", &text);
+    let m = format!("{}:wren", dir.to_str().unwrap());
+    let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    let served =
+        |machine: &str, users: &str, flags: &[&str]| plan(&[&["serve", &m, "--machine", machine, "--users", users, "--context", "8192"], flags].concat());
+    let p = served("h100", "16", &[]);
+    assert_eq!((p.pass, p.chunk), (PASS_ROWS, LOSSY_CHUNK), "{p:?}");
+    assert!(p.gpu_total() <= p.free && p.head.held().is_some());
+    for (other, what) in [
+        (served("a100-80g", "16", &[]), "another class"),
+        (served("h100", "16", &["--exact-replies"]), "exact replies"),
+        (served("h100", "1", &[]), "one user"),
+        (plan(&["run", &m, "--machine", "h100", "--context", "8192"]), "one reply"),
+    ] {
+        assert_eq!((other.pass, other.chunk), (0, LOSSY_CHUNK), "{what}: {other:?}");
+    }
+    // (what the longer pass takes is in the plan's work: the engine's buffers of so many rows, and its draft head's)
+    let c = mc(&text);
+    let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", crate::weights::Layout::Int4, &c, None, None, Some(8192)).unwrap();
+    let [(model, head), half] = lv.longer.expect("no operation of it keeps a pass short");
+    assert!(half.0 > 0 && half.0 < model && half.1 > 0 && half.1 < head, "{half:?} of {model} and {head}");
+    assert!(model > 0 && head > 0 && model + head < 8 << 30, "{model} and {head}");
+    assert_eq!(p.work, sizing::LevelOf { wider: 0, ..lv }.needs(crate::weights::Layout::Int4, 16, false, true, 0).chunks[0].1 + model + head);
+}
+
+/// Recurrent states, experts, an indexer's picks and a draft model of either form keep no pass short: the families served most, each with the draft its release has, have room for several whole prompts in a
+/// pass at every number of users above one, and every user keeps the context asked for. A prompt's own part of a pass is the family's chunk, as before: Gemma's 512 tokens, the others' 2,048.
+#[test]
+fn the_families_served_most_read_several_whole_prompts_in_a_pass() {
+    let plan = |name: &str, words: &[&str]| {
+        let p = planned(&args(words)).unwrap();
+        p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{name}, {words:?}: {:?}", p.refusal.map(|r| (r.what, r.fix))))
+    };
+    let cases = [
+        ("Qwen4-35B-A3B", recorded_release("Qwen4-35B-A3B").0, None, LOSSY_CHUNK),
+        ("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", recorded_release("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16").0, None, LOSSY_CHUNK),
+        ("gemma-4-12B-it", fixture("gemma4_12b_config.json"), Some(assistant_config()), LOSSY_CHUNK),
+        ("Muse-Glimmer-30B", recorded_release("Muse-Glimmer-30B").0, Some(crate::runtime::drafter::assistant_config().to_string()), LOSSY_CHUNK),
+    ];
+    for (name, text, draft, chunk) in cases {
+        let dir = model_dir("served-most", name, &text);
+        let own = dir.join("draft");
+        if let Some(d) = &draft {
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join("config.json"), d).unwrap();
+            // (a block draft model's size is read from its file's header)
+            if crate::cli::block_draft_kind(&own) {
+                let of = crate::runtime::describe::describe_config(&mc(&text)).unwrap().desc;
+                let target = crate::runtime::drafter::Target { hidden: of.hidden, vocab: of.vocab, layers: of.blocks.len() / 2 };
+                let shapes = crate::runtime::drafter::describe_drafter(&mc(d), target, None).unwrap().shapes;
+                let tensors: serde_json::Map<String, serde_json::Value> = shapes.iter().map(|(n, s)| (n.to_string(), serde_json::json!(["BF16", s]))).collect();
+                header_only_checkpoint(&own, &serde_json::json!({ "tensors": tensors }).to_string());
+            }
+        }
+        let m = format!("{}:wren", dir.display());
+        for users in ["2", "4", "8", "16", "32"] {
+            let mut words = vec!["serve", &m, "--machine", "h100", "--users", users, "--context", "8192"];
+            words.extend(draft.iter().flat_map(|_| ["--draft", own.to_str().unwrap()]));
+            let p = plan(name, &words);
+            assert_eq!((p.pass, p.chunk, p.draft), (PASS_ROWS, chunk, 0), "{name}, {users} users: {p:?}");
+            assert!(p.head.held().is_some() && p.gpu_total() <= p.free, "{name}, {users} users: {p:?}");
+            assert_eq!((p.users.to_string().as_str(), p.context), (users, 8192), "{name}: {p:?}");
+        }
+        // (and with no context named, where the conversations have all the memory that is left: a pass of half the rows at least, for an eighth of theirs at most)
+        for users in ["4", "8", "16"] {
+            let mut words = vec!["serve", &m, "--machine", "h100", "--users", users];
+            words.extend(draft.iter().flat_map(|_| ["--draft", own.to_str().unwrap()]));
+            let p = plan(name, &words);
+            assert!(PASSES.contains(&p.pass) && p.head.held().is_some() && p.gpu_total() <= p.free, "{name}, {users} users: {p:?}");
+        }
+    }
+}
+
+/// Where a pass holds several whole prompts, a prompt's part of it is as long as costs no user anything: the plan counts what a sliding layer then keeps for every user before the context is given out, and takes the
+/// longest part that leaves the users, the guesses and the context as they are. On a GPU with less memory free that is a shorter one, or the family's own; on a GPU of another class the family's own.
+#[test]
+fn a_prompts_part_of_a_pass_is_as_long_as_costs_no_user_anything() {
+    let text = fixture("gemma4_12b_config.json");
+    let dir = model_dir("longer-part", "gemma-4-12B-it", &text);
+    let own = dir.join("draft");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.json"), assistant_config()).unwrap();
+    let m = dir.to_str().unwrap();
+    let plan = |name: &str, cc: (i32, i32), free: u64, users: usize, context: Option<usize>| {
+        let gpu = Target { ordinal: 0, name: name.into(), cc, total: 80 << 30, free: free << 30, host: None, cublas: Some(true), rate: 0.0, own_host: None };
+        let (users, context) = (users.to_string(), context.map(|c| c.to_string()));
+        let mut words = vec!["serve", m, "--users", &users, "--draft", own.to_str().unwrap()];
+        words.extend(context.iter().flat_map(|c| ["--context", c.as_str()]));
+        let level = crate::weights::Layout::Int4;
+        sizing::lossy_plan_inner(&args(&words), m, level, &mc(&text), None, free << 30, name, None, None, std::slice::from_ref(&gpu))
+            .unwrap_or_else(|e| panic!("{}", e.what))
+    };
+    // (the bytes a token has in the model's 40 sliding layers, each of which keeps its window and a part for every user)
+    let token = 40 * 2 * 2048 * 2u64;
+    for (free, users, context, part) in [
+        (80, 32, Some(2048), 2048),
+        (80, 32, Some(8192), 2048),
+        (80, 32, None, 2048),
+        (40, 32, Some(8192), 1024),
+        (32, 32, Some(8192), GEMMA_CHUNK),
+        (24, 16, Some(8192), 1024),
+        (24, 16, None, GEMMA_CHUNK),
+        (20, 16, Some(8192), GEMMA_CHUNK),
+        (16, 4, Some(8192), 2048),
+        (16, 4, None, 2048),
+        (12, 4, Some(8192), GEMMA_CHUNK),
+    ] {
+        let (p, own) = (plan("NVIDIA H100 PCIe", (9, 0), free, users, context), plan("NVIDIA A100 80GB PCIe", (8, 0), free, users, context));
+        let what = format!("{free} GiB, {users} users, context {context:?}: {p:?}");
+        assert_eq!((p.chunk, own.chunk), (part, GEMMA_CHUNK), "{what}");
+        assert!(p.users == users && context.is_none_or(|c| p.context == c) && p.gpu_total() <= p.free, "{what}");
+        // (counted, where the context is the one asked for: the rings of every user are longer by what the part is)
+        if context == Some(8192) {
+            assert_eq!(p.kv - own.kv, users as u64 * (part - GEMMA_CHUNK) as u64 * token, "{what}, {own:?}");
+        }
+        // (and said by `glyd fit` and the server's start)
+        assert!(p.text().contains(&format!("up to {part} tokens of each")), "{what}: {}", p.text());
+    }
+}
+
+/// The same of the lossless level on the route that plans by the release's tensors: each prompt is read in that route's chunks as before, those of several users in one pass, and the plan's work has the
+/// room of it. On a GPU of another class, for exact replies and for one user the plan is what it was.
+#[test]
+fn a_lossless_servers_plan_on_hopper_has_room_for_several_prompts_in_a_pass() {
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let dir = model_dir("several-lossless", "Qwen3.8-27B", &all["Qwen/Qwen3.8-27B"].to_string());
+    header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.8-27B").unwrap());
+    let m = format!("{}:penguin", dir.to_str().unwrap());
+    let served = |machine: &str, users: &str, flags: &[&str]| {
+        let words = [&["serve", &m, "--machine", machine, "--users", users, "--context", "8192"], flags].concat();
+        planned(&args(&words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+    };
+    let (p, exact) = (served("h100", "16", &[]), served("h100", "16", &["--exact-replies"]));
+    assert_eq!((p.kind, p.pass, p.chunk), (Kind::Dynamic, PASS_ROWS, sizing::DYN_CHUNK), "{p:?}");
+    assert!(p.gpu_total() <= p.free && p.work > exact.work, "{p:?} against {exact:?}");
+    assert_eq!((p.users, p.context, p.weights), (exact.users, exact.context, exact.weights));
+    assert!(exact.kv - p.kv <= exact.kv / crate::dynamic::GUESS_SHARE as u64, "{} and {} bytes for the conversations", p.kv, exact.kv);
+    for (other, what) in [(exact, "exact replies"), (served("a100-80g", "16", &[]), "another class"), (served("h100", "1", &[]), "one user")] {
+        assert_eq!((other.pass, other.chunk), (0, sizing::DYN_CHUNK), "{what}: {other:?}");
+    }
 }
 
 /// The config of the 12B Gemma 4's draft model: 1,024 wide, four layers, the model's heads, window and vocabulary.
@@ -820,18 +1034,27 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     std::fs::create_dir_all(&own).unwrap();
     std::fs::write(own.join("config.json"), assistant_config()).unwrap();
     let m = format!("{}:wren", dir.to_str().unwrap());
-    let plan =
-        |words: &[&str]| planned(&args(&[&["serve", &m, "--machine", "h100"], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-    for users in ["2", "4", "16"] {
-        let named = plan(&["--users", users, "--context", "8192", "--draft", own.to_str().unwrap()]);
-        let (with, without) = (named, plan(&["--users", users, "--context", "8192", "--no-draft"]));
+    let on = |machine: &str, words: &[&str]| {
+        planned(&args(&[&["serve", &m, "--machine", machine], words].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+    };
+    let plan = |words: &[&str]| on("h100", words);
+    // (the rows of a step with guesses: as many as a model without experts takes as few, and on a GPU that takes every guess as many as have their logits read)
+    let machines = [("a100-80g", crate::skinny::MOST_ROWS), ("h100", crate::dynamic::BLOCK_ROWS)];
+    let cases = machines.iter().flat_map(|m| ["2", "4", "16"].map(|users| (*m, users))).chain([(machines[1], "32")]);
+    for ((machine, rows), users) in cases {
+        let named = on(machine, &["--users", users, "--context", "8192", "--draft", own.to_str().unwrap()]);
+        let (with, without) = (named, on(machine, &["--users", users, "--context", "8192", "--no-draft"]));
         let h = with.head.held().unwrap_or_else(|| panic!("{with:?}"));
         assert_eq!((h.guesses, h.place, with.draft, with.notes), (HEAD_GUESSES, 0, 0, 0), "{with:?}");
-        assert!(h.bytes > 300 << 20 && h.bytes < 640 << 20, "{} bytes", h.bytes);
+        // (on Hopper its passes hold several whole prompts)
+        let pass = if machine == "h100" { PASS_ROWS } else { 0 };
+        assert_eq!((with.pass, without.pass), (pass, pass), "{machine}, {users} users: {with:?}");
+        // (128 rows of a step of 32 users have twice the room of the 64 of 16)
+        assert!(h.bytes > 300 << 20 && h.bytes < if users == "32" { 800 } else { 640 } << 20, "{machine}, {users} users: {} bytes", h.bytes);
         assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
         assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
-        // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, as many as a model without experts takes, and names no memory for them)
-        assert_eq!(h.places, head_places(with.users, crate::skinny::MOST_ROWS), "{with:?}");
+        // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, and names no memory for them)
+        assert_eq!(h.places, head_places(with.users, rows, HEAD_GUESSES), "{with:?}");
         assert!(
             with.text().contains(&format!(", with room for up to {} guesses a step", h.places)) && !with.text().contains("in the notes"),
             "{}",
@@ -840,7 +1063,11 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
         assert!(with.json(&m).contains("\"draft_model\"") && !with.json(&m).contains("draft_head"), "{}", with.json(&m));
     }
     let one = plan(&["--users", "1", "--context", "8192"]);
-    assert_eq!((one.draft, &one.head), (GEMMA_DRAFT_BYTES, &Head::None), "{one:?}");
+    assert_eq!((one.draft, &one.head, one.pass), (GEMMA_DRAFT_BYTES, &Head::None, 0), "{one:?}");
+    // (the states that the rows of such a pass leave for the draft model are counted beside the model's own room)
+    let a = args(&["serve", &m, "--users", "16", "--draft", own.to_str().unwrap()]);
+    let lv = sizing::level_of(&a, &m, "gemma-4-12B-it", crate::weights::Layout::Int4, &mc(&fixture("gemma4_12b_config.json")), None, None, Some(8192)).unwrap();
+    assert!(matches!(lv.longer, Some([(model, head), _]) if model > 0 && head > 0), "{:?}", lv.longer);
     // (one in the named folder is found there, though a level runs from a packed copy elsewhere; without it, the release comes as its saved level with one: planned at the most that can be)
     let named = plan(&["--users", "4", "--context", "8192", "--draft", own.to_str().unwrap()]);
     assert_eq!(plan(&["--users", "4", "--context", "8192"]), named);
@@ -851,7 +1078,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     let sixteen = |p: LoadPlan| p.head.held().map(|h| h.places);
     let come = sixteen(plan(&["--users", "16", "--context", "8192"]));
     std::fs::rename(dir.join("elsewhere"), &own).unwrap();
-    assert_eq!((come, sixteen(plan(&["--users", "16", "--context", "8192"]))), (Some(36), Some(36)));
+    assert_eq!((come, sixteen(plan(&["--users", "16", "--context", "8192"]))), (Some(48), Some(48)));
     let exact = plan(&["--users", "4", "--context", "8192", "--exact-replies"]);
     assert!(matches!(&exact.head, Head::Left(why) if why.contains("--exact-replies")) && exact.text().contains("without its draft model"), "{exact:?}");
     // (one that is still to come with the download is planned at the most it can be)
@@ -869,7 +1096,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     .unwrap();
     let h = lv.beside.expect("a draft model").expect("its bytes");
     assert_eq!((h.weights, h.bytes(16, 8192, 16), h.per_token), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0));
-    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS));
+    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS, HEAD_GUESSES));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
@@ -881,19 +1108,28 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
     let m = format!("{}:wren", dir.display());
     let own = model_dir("draftleft", "assistant", &assistant_config());
     let own = own.to_str().unwrap();
-    let of = |words: &[&str]| {
-        let a = args(&[words, &["--machine", "h100", "--context", "2048"][..]].concat());
+    let on = |machine: &str, words: &[&str]| {
+        let a = args(&[words, &["--machine", machine, "--context", "2048"][..]].concat());
         let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
-        (p.users, p.draft > 0 || p.head.held().is_some(), crate::cli::draft_left(&a, &dir))
+        (p.users, p.draft > 0 || p.head.held().is_some(), crate::cli::draft_left(&a, &dir, machine == "h100"))
     };
-    // (with no number of users a server takes four)
-    for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("16"), 16), (Some("17"), 17), (Some("64"), 64)] {
-        let mut words = vec!["serve", &m, "--draft", own];
-        words.extend(users.iter().flat_map(|u| ["--users", u]));
-        let (planned, held, said) = of(&words);
-        assert_eq!((planned, held), (n, n <= DRAFT_USERS));
-        assert_eq!(held, said.is_none(), "{n} users: {said:?}");
-        assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {DRAFT_USERS} "))));
+    let of = |words: &[&str]| on("h100", words);
+    // (with no number of users a server takes four; a GPU that takes every guess has them for as many users as its steps have rows for)
+    for (machine, most) in [("a100-80g", DRAFT_USERS), ("h100", DRAFT_USERS_EVERY)] {
+        for (users, n) in [(None, 4), (Some("1"), 1), (Some("2"), 2), (Some("16"), 16), (Some("17"), 17), (Some("64"), 64)] {
+            let mut words = vec!["serve", &m, "--draft", own];
+            words.extend(users.iter().flat_map(|u| ["--users", u]));
+            let (planned, held, said) = on(machine, &words);
+            assert_eq!((planned, held), (n, n <= most), "{machine}");
+            assert_eq!(held, said.is_none(), "{machine}, {n} users: {said:?}");
+            assert!(said.is_none_or(|s| s.contains(&format!("for {n} users")) && s.contains(&format!("--users {most} "))));
+        }
+    }
+    // (three guesses for each of 16 and 32 users there)
+    for (users, places) in [("16", 48), ("32", 96)] {
+        let a = args(&["serve", &m, "--draft", own, "--machine", "h100", "--context", "2048", "--users", users]);
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        assert_eq!(p.head.held().map(|h| (h.guesses, h.places)), Some((HEAD_GUESSES, places)), "{users} users");
     }
     assert_eq!(of(&["serve", &m, "--users", "32", "--no-draft"]), (32, false, None));
     // (one whose config describes no draft model, or that of a model of another width, is left out of a server's plan, and the plan says why)
@@ -913,8 +1149,97 @@ fn a_server_says_that_its_plan_leaves_the_draft_model_out() {
         .unwrap();
     std::fs::create_dir_all(packed.join("draft")).unwrap();
     std::fs::write(packed.join("draft/config.json"), r#"{"model_type": "gemma4_unified_assistant"}"#).unwrap();
-    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap(), "--users", "32"]), &packed).unwrap();
+    let said = crate::cli::draft_left(&args(&["serve", packed.to_str().unwrap(), "--users", "32"]), &packed, false).unwrap();
     assert!(said.contains(" google/gemma-4-12B-it-qat-assistant,"), "{said}");
+}
+
+/// A block draft model of its own checkpoint is planned as a draft head is where it guesses for every user of a server (`dynamic::follows_in`): its keys and values in the pools of each, and places
+/// for a whole block of guesses of as many users as a step has rows for. `run`, and a server of exact replies for one user, hold it for their one sequence; such a server of more leaves it out and says so.
+#[cfg(feature = "dev")]
+#[test]
+fn a_block_draft_model_is_planned_for_every_user() {
+    let dir = std::env::temp_dir().join(format!("glyd-plan-blocks-{}", std::process::id()));
+    crate::logits::muse_glimmer_random(&dir).unwrap();
+    crate::logits::plain_block_drafter_random(&dir, &dir.join("drafter")).unwrap();
+    let (m, own) = (format!("{}:wren", dir.display()), dir.join("drafter").display().to_string());
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--draft", &own, "--machine", "h100", "--context", "256"][..]].concat());
+        let p = planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        let left = crate::cli::draft_left(&a, &dir, true);
+        (p, left)
+    };
+    // (this one's blocks guess from the token chosen last too, 16 of 16; and a step has rows for all of a block's guesses for each of 15 sequences, whatever a pass takes as few)
+    let rows = crate::dynamic::BLOCK_ROWS;
+    for (users, n) in [("1", 1), ("4", 4), ("16", 16)] {
+        let (p, left) = of(&["serve", &m, "--users", users]);
+        let h = *p.head.held().unwrap_or_else(|| panic!("{users} users: {p:?}"));
+        assert_eq!((h.block, h.guesses, h.places, h.place, p.draft, left), (true, 16, head_places(n, rows, 16), 0, 0, None), "{users} users");
+        assert_eq!(p.pass, if n > 1 { PASS_ROWS } else { 0 }, "{users} users: {p:?}");
+        let few = *of(&["serve", &m, "--users", users, "--draft-tokens", "2"]).0.head.held().unwrap();
+        assert_eq!((few.guesses, few.places), (2, head_places(n, rows, 2)), "{users} users, two guesses");
+        let plain = of(&["serve", &m, "--users", users, "--no-draft"]).0;
+        assert!(plain.head == Head::None && plain.kv < p.kv, "{users} users: {} bytes of keys and values with it, {} without", p.kv, plain.kv);
+    }
+    let alone = of(&["run", &m]);
+    assert!(alone.0.draft > 0 && alone.0.head == Head::None && alone.1.is_none(), "{alone:?}");
+    let exact = |users: &str| of(&["serve", &m, "--users", users, "--exact-replies"]);
+    let (one, four) = (exact("1"), exact("4"));
+    assert!(one.0.draft > 0 && one.1.is_none(), "{one:?}");
+    assert!(four.0.draft == 0 && four.1.is_none() && matches!(&four.0.head, Head::Left(why) if why.contains("--exact-replies")), "{:?}", four.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The plan of the plain dense kind counts no draft model at any level: a block draft model named beside such a model, or lying in its folder, is left out by a plan that says so, `run`'s and a server's,
+/// and is that of the model alone in everything else. With `--no-draft` nothing is said.
+#[test]
+fn a_plain_dense_models_plan_says_that_it_leaves_a_block_draft_model_out() {
+    let dir = model_dir("dense-drafter", "dense-64l", &with_rope(DENSE_64L));
+    let own = dir.join("elsewhere");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.json"), crate::runtime::drafter::assistant_config().to_string()).unwrap();
+    let named = ["--draft", own.to_str().unwrap()];
+    for level in ["penguin", "kestrel", "wren"] {
+        let m = format!("{}:{level}", dir.display());
+        for words in [&["run", &m][..], &["serve", &m, "--users", "1"], &["serve", &m, "--users", "4"]] {
+            let plan = |more: &[&str]| {
+                planned(&args(&[words, &["--machine", "h100", "--context", "8192"], more].concat())).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+            };
+            let (with, alone) = (plan(&named), plan(&[]));
+            assert!(matches!(&with.head, Head::Left(why) if why.contains("plain dense")), "{words:?}: {:?}", with.head);
+            assert!(with.text().contains("without its draft model: a model of the plain dense kind"), "{}", with.text());
+            assert!(with.json(&m).contains("\"draft_model\""), "{}", with.json(&m));
+            assert_eq!(LoadPlan { head: Head::None, ..with }, alone, "{words:?}");
+            assert_eq!(plan(&[&named[..], &["--no-draft"]].concat()).head, Head::None, "{words:?}");
+        }
+    }
+    std::fs::rename(&own, dir.join("draft")).unwrap();
+    let m = dir.display().to_string();
+    let beside = planned(&args(&["serve", &m, "--machine", "h100"])).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    assert!(matches!(beside.head, Head::Left(_)), "{beside:?}");
+}
+
+/// A block draft model named beside a model with recurrent states that has a draft head of its own: it is planned in that head's place, for one sequence of `run` and for every user of a server,
+/// with as many guesses for each as the rows its states are held for; without it the model's own head is planned.
+#[cfg(feature = "dev")]
+#[test]
+fn a_block_draft_model_takes_the_place_of_the_models_own_head() {
+    let dir = std::env::temp_dir().join(format!("glyd-plan-block-head-{}", std::process::id()));
+    crate::logits::qwen35_mtp_random(&dir).unwrap();
+    crate::logits::plain_block_drafter_random(&dir, &dir.join("drafter")).unwrap();
+    let (m, own) = (format!("{}:wren", dir.display()), dir.join("drafter").display().to_string());
+    let of = |words: &[&str]| {
+        let a = args(&[words, &["--machine", "h100", "--context", "256"][..]].concat());
+        planned(&a).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+    };
+    for users in ["1", "4", "16"] {
+        let (with, without) = (of(&["serve", &m, "--users", users, "--draft", &own]), of(&["serve", &m, "--users", users]));
+        let h = *with.head.held().unwrap_or_else(|| panic!("{users} users: {with:?}"));
+        assert_eq!((h.block, h.guesses, with.draft), (true, crate::dynamic::VERIFY_ROWS - 1, 0), "{users} users");
+        assert!(without.head.held().is_some_and(|h| !h.block), "{users} users: {without:?}");
+    }
+    let alone = of(&["run", &m, "--draft", &own]);
+    assert!(alone.draft > 0 && alone.head == Head::None, "{alone:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The room of a round of guesses (`dynamic::guess_room`), which a model with recurrent states needs once for the whole engine: in the plan's work, the same whatever the users, and none where
@@ -954,6 +1279,9 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     header_only_checkpoint(&headless, &tensors.to_string());
     let alone = format!("{}:wren", headless.to_str().unwrap());
     let mut with = Vec::new();
+    // (what the passes of several whole prompts take more of the draft head, on this GPU for more users than one)
+    let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", crate::weights::Layout::Int4, &mc(&text), None, None, None).unwrap();
+    let [(model_longer, head_longer), _] = lv.longer.expect("no operation of it keeps a pass short");
     for users in ["1", "4", "16"] {
         let (g, p) = (load(&alone, "h100", &["--users", users]), load(&alone, "h100", &["--users", users, "--no-draft"]));
         let n = users.parse::<usize>().unwrap();
@@ -961,12 +1289,14 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
         // (several users have notes beside their states, which take room of their own: with guesses in the steps those of the guessed rows too, 16 rows a user in place of 9)
         assert_eq!((g.users, g.context, g.kv - g.notes), (p.users, p.context, p.kv - p.notes), "{users} users: the card has the room beside them");
         assert_eq!((g.notes * 9, p.notes > 0), (p.notes * 16, users != "1"), "{users} users");
-        with.push(g.work - more(n, g.context));
+        with.push(g.work - more(n, g.context) - if n > 1 { model_longer } else { 0 });
         // (its own draft head follows the sequences: a guess not kept is left with the place its states are in, or, where several sequences' rows are held beside their states, with the
         // sequence's length, so the plan has places or the rows' room and no room for a round. Never both)
         let (h, p) = (load(&wren, "h100", &["--users", users]), load(&wren, "h100", &["--users", users, "--no-draft"]));
         let head = h.head.held().unwrap_or_else(|| panic!("{users} users: {}", h.text()));
-        assert_eq!((h.guesses, h.work, p.guesses), (0, p.work + more(n, h.context), 0), "{users} users");
+        assert_eq!((h.pass, p.pass), if n > 1 { (PASS_ROWS, PASS_ROWS) } else { (0, 0) }, "{users} users");
+        let longer = if n > 1 { head_longer } else { 0 };
+        assert_eq!((h.guesses, h.work, p.guesses), (0, p.work + more(n, h.context) + longer, 0), "{users} users");
         let (n, state) = (n as u64, 153_944_064);
         assert_eq!(head.place, if n == 1 { state } else { 0 }, "{users} users");
         assert_eq!(h.notes, g.notes, "{users} users: the same rows held, whoever guesses: {head:?}");
@@ -1044,7 +1374,7 @@ fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
         {
             let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, asked).unwrap_or_else(|r| panic!("{name}: {}", r.what));
             let h = lv.head.clone().expect("a model with a head").expect("its bytes");
-            let rows = (1..=64).find(|&r| head_places(users, r) == users).expect("the rows of a step with one guess a user");
+            let rows = (1..=64).find(|&r| head_places(users, r, HEAD_GUESSES) == users).expect("the rows of a step with one guess a user");
             let one = sizing::HeadOf { room: h.room.as_ref().map(|r| r.of_rows(rows)), ..h.clone() };
             let n = lv.needs(level, users, false, true, 0);
             for (gpu, free) in [(0, 56..=64u64), (1, 84..=96), (2, 168..=184)].into_iter().flat_map(|(g, r)| r.map(move |q| (g, q << 28))) {

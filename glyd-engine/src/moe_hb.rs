@@ -30,7 +30,7 @@ use crate::ffi::{err, Error, Lib, Result, Stream};
 use crate::gpu_ops::GpuOps;
 use crate::kern35::Mat;
 use crate::launch;
-use crate::moe::{add_shared_with, route_with, shared_add_with, shared_mlp_with, MoeCfg, MoeScratch, Shape, Shared};
+use crate::moe::{add_shared_with, route_with, shared_add_with, shared_mlp_with, DenseBy, MoeCfg, MoeScratch, Shape, Shared};
 use crate::moe_rows::ROWS_MAX_INTER;
 use crate::offload::{Call, DiskIn, ExpertStore, Groups, GroupsCall, HostHalf, PackIn, Reader, Stage, CPU_TOKENS};
 use crate::runtime::describe::Source;
@@ -961,8 +961,8 @@ impl HbMoe {
     /// # Safety
     /// Live device buffers of the sizes the kernels read and write; the stream is the one the layer's other calls are on.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn experts(&self, dev: &Dev, lib: &Lib, sc: &MoeScratch, hs: &HbScratch, h: u64, z: u64, t: usize, y: u64) -> Result<bool> {
-        let (c, s) = (&self.cfg, dev.stream);
+    unsafe fn experts(&self, dev: &Dev, by: &dyn DenseBy, sc: &MoeScratch, hs: &HbScratch, h: u64, z: u64, t: usize, y: u64) -> Result<bool> {
+        let (c, lib, s) = (&self.cfg, by.lib(), dev.stream);
         let (k, pairs) = (c.router.top_k, t * c.router.top_k);
         if sc.part.bytes < pairs * c.hidden * 4 {
             return err(format!(
@@ -1002,7 +1002,7 @@ impl HbMoe {
                 Stage::Products => {
                     // (after the wait, so that the shared expert runs on the GPU while the host computes its pairs)
                     if !std::mem::replace(&mut queued, true) {
-                        shared_mlp_with(c, Some(&self.shared), lib, sc, s, h, t)?;
+                        shared_mlp_with(c, Some(&self.shared), by, sc, (s, sc.room()), h, t)?;
                     }
                     if hy.gpu {
                         self.products(lib, sc, hs, g, hs.ways[g].ptr, pairs, s)?;
@@ -1013,7 +1013,7 @@ impl HbMoe {
             })?;
             return Ok(queued);
         }
-        shared_mlp_with(c, Some(&self.shared), lib, sc, s, h, t)?;
+        shared_mlp_with(c, Some(&self.shared), by, sc, (s, sc.room()), h, t)?;
         for (g, layer) in layers.iter().enumerate().filter_map(|(g, l)| l.map(|l| (g, l))) {
             hs.kern.group_ids(s, sc.ids.ptr, self.group_of.ptr, self.local_of.ptr, g, hs.gids.ptr, pairs, c.experts)?;
             let call = Call { ids: hs.gids.ptr, wts: sc.wts.ptr, z, way: sc.way.ptr, part: sc.cpu.ptr, rows: 0, tokens: t, pairs };
@@ -1043,13 +1043,17 @@ impl MoeBlock for HbMoe {
         let (sc, hs) = self.scratch(e)?;
         e.lin(&self.fc1, h, n, e.mix().ptr)?;
         route_with(c, &self.router, self.bias.as_ref(), None, sc, s, h, c.router_hidden, n)?;
-        let queued = self.experts(e.dev(), e.lib(), sc, hs, h, e.mix().ptr, n, e.xc().ptr)?;
+        let queued = self.experts(e.dev(), e.dense_by(), sc, hs, h, e.mix().ptr, n, e.xc().ptr)?;
         e.lin(&self.fc2, e.xc().ptr, n, out)?;
         if queued {
             shared_add_with(Some(&self.shared), sc, s, n, out)
         } else {
-            add_shared_with(c, Some(&self.shared), e.lib(), sc, s, h, n, out)
+            add_shared_with(c, Some(&self.shared), e.dense_by(), sc, s, h, n, out)
         }
+    }
+
+    fn shared(&self) -> Option<&Shared> {
+        Some(&self.shared)
     }
 
     fn graphable(&self) -> bool {

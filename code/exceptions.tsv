@@ -1,0 +1,14 @@
+# Parts that go into Glyd Code though their licence is not in allowed.txt: name, licence, why. Each is a decision; none covers another part.
+Bun	MIT AND LGPL-2.1-only	the runtime every program of this kind is built on: its JavaScript engine is WebKit's (LGPL); unchanged, and its text says where the source is and how to link anew
+@opentui/core	MIT AND LGPL-2.1-or-later	the terminal library: a shared library with FFmpeg's decoders in it (LGPL); unchanged, its FFMPEG-SOURCE.md says where the source is
+common-ancestor-path	BlueOak-1.0.0	permissive; of the npm library that installs a plugin a person adds
+glob	BlueOak-1.0.0	permissive; of the npm library
+isexe	BlueOak-1.0.0	permissive; of the npm library
+lru-cache	BlueOak-1.0.0	permissive; of the npm library
+minimatch	BlueOak-1.0.0	permissive; of the npm library
+minipass	BlueOak-1.0.0	permissive; of the npm library
+minipass-flush	BlueOak-1.0.0	permissive; of the npm library
+tar	BlueOak-1.0.0	permissive; of the npm library
+spdx-exceptions	CC-BY-3.0	a list of names, unchanged; of the npm library
+spdx-license-ids	CC0-1.0	a list of names, in the public domain; of the npm library
+caniuse-lite	CC-BY-4.0	a table of browsers, unchanged; of the library that compiles a plugin's screen parts

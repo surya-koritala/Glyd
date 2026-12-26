@@ -214,7 +214,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
     Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the dense models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
-    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
+    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
     Flag::new("embed-batch-wait", "MS", "the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once").model("0").on(&["serve", "service"]),
@@ -638,7 +638,7 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "update",
-        args: "[VERSION] [--check | --download]",
+        args: "[VERSION] [--check | --download | --glyd-code]",
         summary: "move this glyd to the latest release, or to the one named (to go back)",
         detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a \
                  download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, \
@@ -649,11 +649,13 @@ pub const CMDS: &[Cmd] = &[
                  (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run \
                  and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update --download in \
                  the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, \
-                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.",
+                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged. --glyd-code moves nothing \
+                 of the install: it downloads Glyd Code, the coding agent that glyd code opens, of this glyd's own version, checked as the other files are.",
         flags: &[],
         own: &[
             Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
             Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
+            Flag::new("glyd-code", "", "download Glyd Code, the coding agent glyd code opens, of this version"),
         ],
     },
     Cmd {
@@ -841,17 +843,20 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "code",
-        args: "[MODEL] [-- WORDS]",
-        summary: "OpenCode, a coding agent, opened on a model that runs on this computer",
-        detail: "OpenCode (https://opencode.ai) is a project of its own and is installed from there; Glyd gives it the model and changes none of its files. A server or \
-                 the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as OpenCode is \
-                 open. The other providers you have set up in OpenCode stay in its list of models. WORDS go to OpenCode as they are (--auto, --prompt TEXT, \
-                 run TASK), but for those that would replace the model, the server or the folder; -- --session ID goes on with a conversation, and the line to do \
-                 so is printed when OpenCode ends.",
+        args: "[MODEL] [-- WORDS] | --remove",
+        summary: "a coding agent in this folder, on a model that runs on this computer",
+        detail: "The agent is Glyd Code: Glyd's own build of OpenCode (https://opencode.ai, MIT), a project of its own that neither makes it nor stands behind it. It is \
+                 downloaded once, on a yes, and checked as Glyd's other files are; it asks nothing of the network by itself, and keeps its settings and conversations \
+                 in folders of its own. An OpenCode that is installed here is opened where Glyd Code is not wanted (say no) or where nobody is there to ask, with the \
+                 model given to it and none of its files changed. A server or the background service that runs here already is used, once it has proved that it is \
+                 this account's; else MODEL is served for as long as the agent is open. Glyd Code lists every model of this computer that calls tools, and choosing \
+                 one loads it. WORDS go to the agent as they are (--auto, --prompt TEXT, run TASK), but for those that would replace the model, the server or the \
+                 folder; -- --session ID goes on with a conversation, and the line to do so is printed when it ends.",
         flags: &[],
         own: &[
             Flag::new("dir", "FOLDER", "the folder to work in (this one)"),
-            Flag::new("web", "", "OpenCode's page in the browser in place of its screen in this terminal"),
+            Flag::new("remove", "", "take Glyd Code's program away again; its settings and conversations stay"),
+            Flag::new("web", "", "the page in the browser of an OpenCode that is installed here, in place of the screen in this terminal"),
         ],
     },
     Cmd {
@@ -865,11 +870,21 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "pack",
-        args: "MODEL OUT",
-        summary: "a model's weights for Glyd's GPU layouts, packed on the CPU (glyd-gpu's)",
-        detail: "The glyd-gpu program's command, which the release's install does not include: cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).",
+        args: "MODEL OUT --level LEVEL",
+        summary: "a model saved in the folder OUT at a lossy level, by --calibrate with codes chosen for the model's own inputs",
+        detail: "OUT is a folder that glyd run, serve and verify take as MODEL. With --calibrate the model first reads some texts on the GPU, and each matrix's \
+                 codes are chosen so that its products of what it was given change least; the pack has the size of a plain one. The \
+                 embedding, the output layer, a draft head, the experts of a model that narrows their input (Nemotron 3 Super) and any expert \
+                 that no token of the texts chose keep the nearest codes, and the command says which. Without --level the command is the glyd-gpu \
+                 program's, which the release's install does not include (cargo install --git \
+                 https://github.com/surya-koritala/Glyd glyd-gpu). glyd run packs a model for this computer's GPU by itself.",
         flags: &[],
-        own: &[],
+        own: &[
+            Flag::new("calibrate", "", "choose the codes by what the model's matrices are given as it reads some texts (on the GPU; off unless asked for)"),
+            Flag::new("level", "LEVEL", "the level of the save: kestrel (six bits a weight), linnet (five) or wren (four)"),
+            Flag::new("texts", "FILE", "the texts of --calibrate: a JSON list of lists of the model's token ids, in place of the ones glyd has"),
+            Flag::new("threads", "N", "the processor's threads that pack (16)"),
+        ],
     },
     Cmd {
         name: "cluster",
@@ -916,6 +931,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("after"),
     DevFlag::value("b"),
     DevFlag::switch("bar").but(&["quality"]),
+    DevFlag::value("before"),
     DevFlag::switch("best"),
     DevFlag::value("bf16-pct"),
     DevFlag::value("block"),
@@ -926,7 +942,8 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("buf"),
     DevFlag::value("busy"),
     DevFlag::switch("by-layers"),
-    DevFlag::value("calibrate"),
+    DevFlag::switch("calibrate").but(&["ceiling"]),
+    DevFlag::switch("calibrated"),
     DevFlag::switch("card"),
     DevFlag::value("case"),
     DevFlag::switch("cb2"),
@@ -945,15 +962,18 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("cpu-ref"),
     DevFlag::value("cut"),
     DevFlag::switch("cut-back"),
-    DevFlag::value("cuts"),
+    DevFlag::value("cuts").but(&["skinnybench"]),
     DevFlag::value("date"),
     DevFlag::switch("decode"),
     DevFlag::switch("decoded"),
     DevFlag::value("dense"),
     DevFlag::value("depth"),
+    DevFlag::value("dims"),
     DevFlag::value("dirs"),
     DevFlag::switch("draft-head"),
     DevFlag::switch("draft-model"),
+    DevFlag::switch("drafter"),
+    DevFlag::value("draws"),
     DevFlag::value("dump"),
     DevFlag::value("eff"),
     DevFlag::switch("encode"),
@@ -962,6 +982,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("errors"),
     DevFlag::value("evals"),
     DevFlag::value("evals-script"),
+    DevFlag::value("every-token"),
     DevFlag::switch("exact"),
     DevFlag::value("exchange-us"),
     DevFlag::switch("expect-apart"),
@@ -981,6 +1002,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("gap-us"),
     DevFlag::value("gathers"),
     DevFlag::value("gib"),
+    DevFlag::value("given"),
     DevFlag::switch("glm"),
     DevFlag::value("glyd"),
     DevFlag::switch("gpu"),
@@ -1014,7 +1036,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("least"),
     DevFlag::value("lengths"),
     DevFlag::value("lens"),
-    DevFlag::value("level"),
     DevFlag::value("levels"),
     DevFlag::switch("list-cases"),
     DevFlag::switch("load").but(&["stackcheck"]),
@@ -1047,6 +1068,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("no-weights"),
     DevFlag::value("none"),
     DevFlag::value("note"),
+    DevFlag::value("of"),
     DevFlag::switch("one"),
     DevFlag::value("only"),
     DevFlag::value("ops"),
@@ -1103,6 +1125,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("rows"),
     DevFlag::switch("same"),
     DevFlag::switch("samples"),
+    DevFlag::value("scan"),
     DevFlag::switch("score").but(&["dsv4gen"]),
     DevFlag::value("scratch"),
     DevFlag::value("seed"),
@@ -1130,24 +1153,29 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("table"),
     DevFlag::switch("tables"),
     DevFlag::value("tasks"),
-    DevFlag::value("threads"),
     DevFlag::switch("ties"),
     DevFlag::value("tiles"),
     DevFlag::switch("time"),
     DevFlag::value("times"),
+    DevFlag::value("together"),
     DevFlag::value("tokens"),
     DevFlag::value("top"),
     DevFlag::value("tp"),
+    DevFlag::value("tries"),
     DevFlag::value("truth"),
+    DevFlag::value("units"),
     DevFlag::value("url"),
     DevFlag::value("usage"),
     DevFlag::value("value"),
+    DevFlag::switch("values"),
     DevFlag::switch("verbose"),
     DevFlag::switch("version"),
     DevFlag::value("vocab"),
     DevFlag::value("wait"),
     DevFlag::value("warm"),
+    DevFlag::value("ways"),
     DevFlag::switch("whole"),
+    DevFlag::switch("whole-rows"),
     DevFlag::value("widths"),
     DevFlag::value("worker-exe"),
     DevFlag::switch("workers"),

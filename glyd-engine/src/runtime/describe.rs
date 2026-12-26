@@ -187,6 +187,23 @@ impl Described {
         s
     }
 
+    /// What each matrix it reads is a part of (`parts::Part`), by its tensor's name: a block's by its kind and the role, the draft heads' blocks' too; the embedding and the LM head.
+    pub fn parts(&self) -> BTreeMap<String, crate::parts::Part> {
+        use crate::parts::Part;
+        let heads = self.desc.mtp.iter().zip(&self.mtp).flat_map(|(h, (roles, _))| h.blocks.iter().zip(roles));
+        let mut parts: BTreeMap<String, Part> = self
+            .desc
+            .blocks
+            .iter()
+            .zip(&self.blocks)
+            .chain(heads)
+            .flat_map(|(b, roles)| roles.iter().flat_map(move |(r, src)| src.names().into_iter().map(move |n| (n, Part::of(b, r)))))
+            .collect();
+        parts.insert(self.embed.clone(), Part::Embedding);
+        parts.extend(self.head.iter().map(|h| (h.clone(), Part::Head)));
+        parts
+    }
+
     /// The routed experts' tensors it reads (the Moe kind's `experts_*` roles, the draft heads' too).
     pub fn routed_experts(&self) -> BTreeSet<String> {
         let heads = self.mtp.iter().flat_map(|(blocks, _)| blocks.iter());
@@ -313,26 +330,25 @@ impl Described {
 
     /// The description of a save of this model (a directory the packer wrote at a level, `pack::plan`): a block of experts whose routed experts the
     /// checkpoint stacks in one tensor a layer (`stack_members`) reads them a pack an expert, each expert's matrix named by where its rows are in the
-    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's); every other
-    /// role as it is (the experts every token takes, `sink_*`, the stacks the save keeps as they are).
+    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's), and so do the
+    /// draft heads' blocks, whose experts the packer saves the same way (`pack::head_groups`); every other role as it is (the experts every token takes,
+    /// `sink_*`, the stacks the save keeps as they are).
     pub fn as_saved(&self) -> Result<Described> {
         let mut out = self.clone();
-        for (b, (blk, roles)) in self.desc.blocks.iter().zip(&self.blocks).enumerate() {
+        let shape = |n: &str| self.shapes.get(n).cloned();
+        let Described { blocks, mtp, shapes, .. } = &mut out;
+        let heads = self.desc.mtp.iter().zip(mtp.iter_mut()).flat_map(|(h, (roles, _))| h.blocks.iter().zip(roles.iter_mut()));
+        for (blk, roles) in self.desc.blocks.iter().zip(blocks.iter_mut()).chain(heads) {
             let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
-            for (i, (r, s)) in roles.iter().enumerate() {
-                if !r.starts_with("experts_") {
-                    continue;
-                }
-                let Some(each) = stack_members(s, &|n: &str| self.shapes.get(n).cloned(), m.experts)? else { continue };
-                for v in &each {
-                    for x in v {
-                        let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
-                        if let Some((rows, cols)) = crate::weights::member_shape(inner, &|n: &str| self.shapes.get(n).cloned()) {
-                            out.shapes.insert(inner.to_string(), vec![rows, cols]);
-                        }
+            for (_, s) in roles.iter_mut().filter(|(r, _)| r.starts_with("experts_")) {
+                let Some(each) = stack_members(s, &shape, m.experts)? else { continue };
+                for x in each.iter().flatten() {
+                    let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
+                    if let Some((rows, cols)) = crate::weights::member_shape(inner, &shape) {
+                        shapes.insert(inner.to_string(), vec![rows, cols]);
                     }
                 }
-                out.blocks[b][i].1 = Source::Experts(each);
+                *s = Source::Experts(each);
             }
         }
         Ok(out)
@@ -641,7 +657,7 @@ impl<'a> Keys<'a> {
         self.raw(k).map(|v| v.as_str().ok_or_else(|| Error(format!("{}: {k} is not a string", self.what)))).transpose()
     }
     /// The key must be absent, null, or `want` (a setting the builder does not support otherwise).
-    fn expect(&self, k: &str, want: &Value) -> Result<()> {
+    pub(crate) fn expect(&self, k: &str, want: &Value) -> Result<()> {
         match self.raw(k) {
             Some(v) if v != want => err(format!("{}: {k} = {v} is not supported (only {want})", self.what)),
             _ => Ok(()),
@@ -1015,13 +1031,9 @@ fn text_alone(c: &ModelConfig, have: Option<&BTreeSet<String>>, refusal: Error) 
 /// `describe_config_in`, by the config's type, its draft head as the config counts it.
 fn described_as(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (tc, prefix) = (&c.text, c.prefix());
-    // (a DSpark draft model released apart from the model it drafts for, whatever type its layers are (Ergo-dspark's `qwen3`): refused by name)
-    if c.arch == "DSparkDraftModel" {
-        return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
-    }
-    // (a DFlash draft model released apart from the model it drafts for (Nanbeige4.3-3B-Dflash2's, its config of the `qwen3` type): refused by name)
-    if c.arch == "DFlash2DraftModel" {
-        return err(format!("{}: {DFLASH_DRAFTER_NOT_DESCRIBED}", c.model_type));
+    // (a block draft model released apart from the model it drafts for, whatever type its config names: refused by its class)
+    if super::drafter::is_block_drafter(c) {
+        return err(block_drafter_alone(&c.model_type, &c.arch));
     }
     // (the Kimi-K3 layout by its text model's, not the wrapper's release name: Kimi-K3's wrapper is `kimi_k3`, Kimi-K3.1's `kimi_k31`)
     if c.nested && c.text_type == "kimi_linear" {
@@ -1234,7 +1246,7 @@ fn own_class(tc: &Map<String, Value>) -> Option<&str> {
     mapped.then_some(class)
 }
 
-fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+pub(crate) fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     llama_in(tc, prefix, mt, tied_top, &names::HF)
 }
 
@@ -2113,24 +2125,15 @@ pub const NEOMME_ENCODER_NOT_DESCRIBED: &str = "NeoMME is an encoder, not a mode
      holds yet: a block's input mixed with the first layer's input by two learned weights (`lambdas`), each head's output less tanh(`alpha`) of its \
      projection on its own unit value, and an embedding table of `embedding_rank` values a token under a projection to the hidden width";
 
-/// The refusal of a DSpark draft model released as a checkpoint of its own (`DSparkDraftModel`: Amazon-FMR/Ergo-dspark, Ergo's, its config of the `qwen3`
-/// type): its layers are kinds the engine has (Qwen3's attention with its queries and keys normed a head, over a window, and a gated MLP) and its form is
-/// DSpark's (`kinds::DSpark`: blocks of tokens drafted from the layers of the model it drafts for, a Markov head, a confidence head), which a description
-/// holds as the draft head of the model it drafts for, inside that model's checkpoint (DeepSeek-V4-Flash-0731's). A checkpoint of the drafter alone holds
-/// no embedding and no head; no description takes it apart from the model it drafts for yet.
-pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released apart from the model it drafts for (DSparkDraftModel): its layers draft \
-     blocks of `block_size` tokens from that model's layers' outputs (`target_layer_ids`), with a Markov head and a confidence head, and it holds no \
-     embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
-     checkpoint (DeepSeek-V4's), and none apart from it yet";
-
-/// The refusal of a DFlash draft model released as a checkpoint of its own (`DFlash2DraftModel`: Nanbeige4.3-3B-Dflash2, its config of the `qwen3` type):
-/// llama.cpp runs one only beside the model it drafts for (`draft-dflash`, `draft-dflash2`), denoising a block of `block_size` positions at once with
-/// attention that is not causal, from that model's hidden states at the layers `dflash_config.target_layer_ids` (its `fc` reads them side by side) and
-/// that model's embedding and head, of which it holds neither.
-pub const DFLASH_DRAFTER_NOT_DESCRIBED: &str = "a DFlash draft model released apart from the model it drafts for (DFlash2DraftModel): it drafts a block \
-     of `block_size` tokens at once from that model's hidden states at the layers `dflash_config.target_layer_ids`, with attention that is not causal, \
-     and holds no embedding and no head of its own; it runs only beside the model it drafts for, as speculative decoding, which no description \
-     holds yet: run the model it drafts for";
+/// The refusal of a block draft model asked to run alone (`runtime::drafter::CLASSES`, `arch` its class, `model_type` its config's): it drafts a block of
+/// `block_size` positions at once from its model's hidden states at the layers `target_layer_ids`, side by side, and reads that model's embedding and head.
+pub fn block_drafter_alone(model_type: &str, arch: &str) -> String {
+    format!(
+        "{model_type}: a block draft model released apart from the model it drafts for ({arch}): it drafts a block of `block_size` tokens at once from that \
+         model's hidden states, and reads that model's embedding and head; it runs only beside the model it drafts for, not alone: run the model it drafts \
+         for, and name this one with --draft DIR"
+    )
+}
 
 /// DASH sparse attention's settings (`sparse_attention_config` of Unlimited OCR's second release) for a model of `layers` layers of heads of `hd`: the
 /// attention's rotary, each layer's router (`kinds::Dash`) and the local window in positions. Read as the family's two readers read them (vLLM's
@@ -10709,7 +10712,8 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             scale: 1.0,
             k_eq_v: kev,
             indexer: None,
-            rounding: AttnRounding::Eager,
+            // (the release's class takes torch's scaled-dot-product attention where nothing else is asked for: its scores stay f32)
+            rounding: AttnRounding::Sdpa,
             kv_from,
             v_scale: 1.0,
             q_pos_scale: None,
@@ -14827,8 +14831,15 @@ fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residu
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
         .ok_or_else(|| Error("dspark_target_layer_ids: a list of layers".into()))?;
-    let dspark =
-        DSpark { block, noise: k.usize("dspark_noise_token_id")? as u32, targets, markov_rank: k.usize("dspark_markov_rank")?, confidence: true, after: false };
+    let dspark = DSpark {
+        block,
+        noise: k.usize("dspark_noise_token_id")? as u32,
+        targets,
+        markov_rank: k.usize("dspark_markov_rank")?,
+        confidence: true,
+        after: false,
+        flash: None,
+    };
     let b = |body: Body| Block { norm_in: norm, body, norm_out: None, residual: residual.clone() };
     let blocks = (0..layers).flat_map(|_| [b(Body::Mixer(Mixer::Compressed(window.clone()))), b(Body::Ffn(Ffn::Moe(moe.clone())))]).collect();
     Ok(Some(MtpHead { blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined }))

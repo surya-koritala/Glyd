@@ -1,0 +1,1 @@
+- On an H100 the scores of a step of 17 to 64 tokens are computed by the kernel that the layers' products have there, by every model packed at four, five or six bits. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

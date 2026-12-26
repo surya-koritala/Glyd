@@ -1,0 +1,1 @@
+- Where a model with an indexer (Qwen) guesses with its own draft head, the head chooses the tokens it attends to once a step: its second and third guess read the choice made for the first. A guess is still checked by the model, so replies stay what they were; how many guesses are kept may change a little in long contexts.

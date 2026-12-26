@@ -44,12 +44,25 @@ pub const L40S: i64 = 4000;
 pub const PCIE: i64 = 5000;
 pub const GH200: i64 = 6000;
 pub const H100: i64 = 7000;
+/// The generations of a GPU's code (`generation`) that a table of measured classes names.
+pub const ADA: i64 = 89;
+pub const HOPPER: i64 = 90;
 /// A flag in a GPU's code: its routes with SPLIT, which the caller runs (opt-in; the engine never sets it).
 pub const WITH_SPLIT: i64 = 1 << 20;
 
 /// The library's status for an argument it refuses (cudaErrorInvalidValue), with the library's words for it.
 fn invalid(call: &str) -> Error {
     Error::of(Kind::of_status(1), format!("{call}: invalid argument (1)"))
+}
+
+/// The decode attention over a bf16 cache reads its keys and values 16 bytes a lane: a cache that does not begin on a 16-byte line is refused before anything is launched.
+pub(crate) fn bf16_cache_on_a_line(kc: u64, vc: u64) -> Result<()> {
+    for (what, at) in [("keys", kc), ("values", vc)] {
+        if at % 16 != 0 {
+            return Err(Error::of(Kind::of_status(1), format!("kv_decode_bf16: the cache's {what} begin {} bytes past a 16-byte line; the decode attention reads them 16 bytes at a time, so they must begin on one", at % 16)));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `word` is in `name` between characters that are not letters, digits or '_' (Python's `\bword\b` in ASCII).
@@ -114,6 +127,26 @@ pub fn kernel_set(cc: (i32, i32), name: &str, sms: i32) -> String {
 /// A GPU's code as the routes take it: its compute capability, major * 10 + minor, plus its class by name.
 pub fn gpu_code(cc: (i32, i32), name: &str) -> i64 {
     (cc.0 * 10 + cc.1) as i64 + gpu_class(name)
+}
+
+/// The compute capability in a GPU's code, whatever its class by name.
+pub(crate) fn generation(code: i64) -> i64 {
+    code % 1000
+}
+
+/// Whether a GPU of this code and so many processors is a whole Hopper GPU: an H100 PCIe, the one of them that was measured, has 114, and a slice of a GPU has fewer.
+pub(crate) fn whole_hopper(code: i64, sms: i64) -> bool {
+    generation(code) == HOPPER && sms >= 114
+}
+
+/// Whether a GPU of this code and so many processors is a large GeForce card of the Ada generation: from an RTX 4080 SUPER's 80, the one that was measured, on.
+pub(crate) fn large_geforce_ada(code: i64, sms: i64) -> bool {
+    code == GEFORCE + ADA && sms >= 80
+}
+
+/// Whether the current context's GPU is one that `class` says yes to, by its code and its processors.
+pub(crate) fn here_is(class: impl Fn(i64, i64) -> bool) -> bool {
+    this_gpu().and_then(|code| Ok(class(code, sm_count()?))).unwrap_or(false)
 }
 
 /// The current context's GPU, and the compute capability whose kernels and launches it takes: its own on NVIDIA's, on AMD's the generation they are built like
@@ -776,6 +809,11 @@ fn step_launches(u: Unpacker, k: i64, m: i64, small: bool) -> Option<(i64, StepK
     Some((one, step_plan(u, k, one)?))
 }
 
+/// `step_launches`, by the kernel for `like` tokens where that is more than there are: a row's bits are then the same at every number of tokens up to `like` (the blocks' shares are a matter of the kernel and the matrix alone).
+fn step_launches_like(u: Unpacker, k: i64, m: i64, like: i64, small: bool) -> Option<(i64, StepK)> {
+    Some((step_launches(u, k, m, small)?.0, step_launches(u, k, m.max(like), small)?.1))
+}
+
 /// The workspace the step product takes for `m` tokens (`step_grid`'s bytes for its first launch, which has the most tokens); None: no kernel of the layout here.
 fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<usize>> {
     let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(None) };
@@ -862,7 +900,7 @@ pub fn linear_workspace(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<u
 /// As `GpuOps::linear`; a context with the engine's module is current.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
-    linear_to(w, x, m, y, false, (ws, ws_bytes, done), cs)
+    linear_to(w, x, m, (y, false, 0), (ws, ws_bytes, done), cs)
 }
 
 /// The rows a launch of `linear_wide` takes at most: the step products', whose kernels alone write their sums as they are.
@@ -877,10 +915,23 @@ pub unsafe fn linear_wide(w: &Pack, x: u64, m: i64, y: u64, ws: (u64, usize, u64
     if !on() || m > WIDE_ROWS {
         return Ok(false);
     }
-    linear_to(w, x, m, y, true, ws, cs)
+    linear_to(w, x, m, (y, true, 0), ws, cs)
 }
 
-unsafe fn linear_to(w: &Pack, x: u64, m: i64, y: u64, wide: bool, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+/// `linear_wide` by the step kernel for `WIDE_ROWS` rows, however few there are, so that a row's bits are the same at every number of them. Its blocks are no more than those of the kernel for so few, so that a
+/// workspace `linear_workspace` asked for them holds its sums. False too where so many rows are not the step product's (the 12-bit layout's own route, whose tile is a matter of their number).
+///
+/// # Safety
+/// As `linear`.
+pub unsafe fn linear_wide_alike(w: &Pack, x: u64, m: i64, y: u64, ws: (u64, usize, u64), cs: Stream) -> Result<bool> {
+    if !on() || m > WIDE_ROWS {
+        return Ok(false);
+    }
+    linear_to(w, x, m, (y, true, WIDE_ROWS), ws, cs)
+}
+
+/// `linear`, Y of floats where `wide`, the step product by the kernel for `like` rows at least.
+unsafe fn linear_to(w: &Pack, x: u64, m: i64, (y, wide, like): (u64, bool, i64), (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
     let (o, k) = (w.rows, w.cols);
     let u = match unpacker(w) {
         Ok(Unpacker::V1) | Err(_) => return Ok(false),
@@ -889,10 +940,11 @@ unsafe fn linear_to(w: &Pack, x: u64, m: i64, y: u64, wide: bool, (ws, ws_bytes,
     let twelve = w.is_twelve();
     let Some(r) = this_route(twelve, o, k, m)? else { return Ok(false) };
     match way(u, r, o, k, m) {
-        Some(Way::Step) => step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Step) => step_linear(u, w, x, (m, like), (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Mid | Way::Wg) if like > 0 => Ok(false),
         Some(Way::Mid) => mid12_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), cs),
         Some(Way::Wg) => wg_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), cs),
-        Some(Way::Prompt) if wide => step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs),
+        Some(Way::Prompt) if wide => step_linear(u, w, x, (m, like), (y, wide), (ws, ws_bytes, done), None, cs),
         Some(Way::Prompt) => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         // (what the library refuses: its own error)
         None => Ok(false),
@@ -909,7 +961,7 @@ fn out_bytes(wide: bool) -> i64 {
 }
 
 /// The step product (mma_gemm_run, the route GEMM: 1 to 64 tokens) by the engine's kernels at the library's default plan, or with K cut alike in every row
-/// block of the whole matrix (`even`: its rows; `step_grid`). `wide`: Y of floats, the sums as they are.
+/// block of the whole matrix (`even`: its rows; `step_grid`). `wide`: Y of floats, the sums as they are. `like`: the kernel for so many tokens at least (`step_launches_like`).
 ///
 /// # Safety
 /// As `linear`.
@@ -918,7 +970,7 @@ unsafe fn step_linear(
     u: Unpacker,
     w: &Pack,
     x: u64,
-    m: i64,
+    (m, like): (i64, i64),
     (y, wide): (u64, bool),
     (ws, ws_bytes, done): (u64, usize, u64),
     even: Option<i64>,
@@ -928,11 +980,30 @@ unsafe fn step_linear(
     if !step_ok(o, k, m) {
         return Ok(false);
     }
-    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some((one, p)) = step_launches_like(u, k, m, like, crate::dev::smem64()) else { return Ok(false) };
     let Some(first) = step_grid(u, p, o, k, one, even)? else { return Ok(false) };
     if done == 0 || (first.4 > 0 && (ws == 0 || ws_bytes < first.4)) {
         return Ok(false);
     }
+    step_runs(u, w, x, m, (y, wide), (ws, done), (one, p, first), cs)
+}
+
+/// `step_linear`'s launches, `one` token count a launch by kernel `p` on the blocks and workspace of `first`.
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_runs(
+    u: Unpacker,
+    w: &Pack,
+    x: u64,
+    m: i64,
+    (y, wide): (u64, bool),
+    (ws, done): (u64, u64),
+    (one, p, first): (i64, StepK, StepGrid),
+    cs: Stream,
+) -> Result<bool> {
+    let (o, k) = (w.rows, w.cols);
     // (more than one run in the stream's order, one after the other in the same workspace; their blocks are the first's: of the kernel and W's shape)
     let mut at = 0;
     loop {
@@ -946,6 +1017,27 @@ unsafe fn step_linear(
             return Ok(true);
         }
     }
+}
+
+/// (a development build's) `linear`'s step product of up to 64 tokens in three quarters of its blocks: the same kernel and as exact, but a row's sum is cut in other parts, so that its last bits are others. Not a candidate
+/// for anything: it is the control of a reading of replies, which must not tell this product from the other. False where `linear` is not the step product.
+///
+/// # Safety
+/// As `linear`.
+#[cfg(feature = "dev")]
+pub unsafe fn linear_in_fewer_blocks(w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+    let (o, k) = (w.rows, w.cols);
+    let Some(u) = unpacker(w).ok().filter(|u| *u != Unpacker::V1) else { return Ok(false) };
+    let Some(r) = this_route(w.is_twelve(), o, k, m)? else { return Ok(false) };
+    if !on() || way(u, r, o, k, m) != Some(Way::Step) {
+        return Ok(false);
+    }
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some((name, threads, smem, blocks, bytes)) = step_grid(u, p, o, k, one, None)? else { return Ok(false) };
+    if done == 0 || ws == 0 || ws_bytes < bytes {
+        return Ok(false);
+    }
+    step_runs(u, w, x, m, (y, false), (ws, done), (one, p, (name, threads, smem, (blocks * 3 / 4).max(1), bytes)), cs)
 }
 
 /// One launch of `step_linear` for `m` tokens: the kernel and its blocks (`step_grid`'s, whose workspace the caller has seen to).
@@ -1084,7 +1176,6 @@ const WIDE: i32 = 3;
 /// every sum is added in the same order and the bits are the same: a matter of time alone, and a class may join this list without a reply changing. A GeForce card's
 /// stream-K blocks were faster (an RTX 4080 SUPER). The layouts of four to six bits, which decode faster, gained nothing by it at most shapes.
 fn wide_class(gpu: i64, u: Unpacker) -> bool {
-    const ADA: i64 = 89;
     [L4 + ADA, L40S + ADA].contains(&gpu) && matches!(u, Unpacker::Tiered)
 }
 
@@ -1345,7 +1436,7 @@ pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, (y, wide): (u64
         return Ok(false);
     }
     let Ok(u) = unpacker(w) else { return Ok(false) };
-    step_linear(u, w, x, m, (y, wide), ws, Some(whole as i64), cs)
+    step_linear(u, w, x, (m, 0), (y, wide), ws, Some(whole as i64), cs)
 }
 
 /// Y [m, rows] = X [m, cols] W^T with every sum cut as the whole matrix's (`whole` rows) is on this GPU (`even_parts`): the first `dec` rows, and all of them where W has no prompt
@@ -1474,7 +1565,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, b
 }
 
 /// Whether this GPU takes Hopper's kernels (compute capability 9.0: the fatbin's sm_90a code; wg_device).
-fn hopper_gpu() -> Result<bool> {
+pub(crate) fn hopper_gpu() -> Result<bool> {
     Ok(current_cc()?.1 == (9, 0))
 }
 
@@ -1663,7 +1754,7 @@ unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, (y, wide): (u64, bool
                 return Ok(false);
             }
             if x % 16 != 0 {
-                return step_linear(u, w, x, m, (y, wide), (ws, ws_bytes, done), None, cs);
+                return step_linear(u, w, x, (m, 0), (y, wide), (ws, ws_bytes, done), None, cs);
             }
             let Some(r) = r else { return Ok(true) };
             let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
@@ -1737,6 +1828,7 @@ pub struct KvAttnParams {
     pub kc: u64,
     pub vc: u64,
     pub cap: i32,
+    pub led: u64,
 }
 
 /// The decode attention's CTA: kvc::NW warps.
@@ -1748,7 +1840,7 @@ fn atoi(v: Option<String>) -> Option<i32> {
 }
 
 /// The plan's least pages a CTA (GLYD_KV_PPC_MIN: 4 to 64, else 16), read at each call.
-fn kv_ppc_min() -> i32 {
+pub(crate) fn kv_ppc_min() -> i32 {
     atoi(crate::tune!("GLYD_KV_PPC_MIN")).filter(|v| (KV_NW as i32..=64).contains(v)).unwrap_or(4 * KV_NW as i32)
 }
 
@@ -1779,8 +1871,13 @@ fn kv_floor(b: i64, h: i64, sms: i64) -> i32 {
     }
 }
 
+/// `kv_floor` of a decode call of `b` sequences and `h` kv heads on the current GPU.
+pub(crate) fn decode_floor(b: usize, h: usize) -> Result<i64> {
+    Ok(kv_floor(b as i64, h as i64, sm_count()?) as i64)
+}
+
 /// The GPU's SMs (the library's sm_count).
-fn sm_count() -> Result<i64> {
+pub(crate) fn sm_count() -> Result<i64> {
     Ok((D::attribute(D::current_device()?, Attr::Sms)? as i64).max(1))
 }
 
@@ -1848,6 +1945,7 @@ pub unsafe fn kv_decode(
     scale: f64,
     (out, out_stride): (u64, i64),
     (ws, ws_bytes): (u64, usize),
+    joined: Joined,
     cs: Stream,
 ) -> Result<bool> {
     let (h, d, a) = (g.heads, g.dim, g.arena);
@@ -1908,9 +2006,10 @@ pub unsafe fn kv_decode(
         out_stride,
         first,
         round: round as i32,
+        led: joined.led,
         ..KvAttnParams::default()
     };
-    kv_attn(p, b, d, splits, cs)?;
+    kv_attn(p, b, d, splits, joined.tiles, cs)?;
     Ok(true)
 }
 
@@ -1927,6 +2026,7 @@ pub unsafe fn kv_decode_bf16(
     (scale, round): (f64, bool),
     (out, out_stride): (u64, i64),
     (ws, ws_bytes): (u64, usize),
+    joined: Joined,
     cs: Stream,
 ) -> Result<bool> {
     if kv_variant() || d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || !(0..=65535).contains(&b) {
@@ -1948,11 +2048,10 @@ pub unsafe fn kv_decode_bf16(
         || out_stride < w
         || q_stride % 2 != 0
         || q % 4 != 0
-        || kc % 4 != 0
-        || vc % 4 != 0
     {
         return Ok(false);
     }
+    bf16_cache_on_a_line(kc, vc)?;
     let ws_ml = ws + KV_CNT_BYTES as u64;
     let p = KvAttnParams {
         q,
@@ -1977,25 +2076,110 @@ pub unsafe fn kv_decode_bf16(
         kc,
         vc,
         cap: cap.min(i32::MAX as i64) as i32,
+        led: joined.led,
         ..KvAttnParams::default()
     };
-    kv_attn(p, b, d, splits, cs)?;
+    kv_attn(p, b, d, splits, joined.tiles, cs)?;
     Ok(true)
 }
 
-/// kv_attn_launch's default kernel (the merge in it, no page ahead): grid (H, B, splits), 4 warps, by the head's width and the cache's kind.
-unsafe fn kv_attn(p: KvAttnParams, b: i64, d: i64, splits: i64, cs: Stream) -> Result<()> {
+/// The sequences of a decode attention call that one CTA takes together, their keys and values read once for all of them (AttnParams `led`, made by `kv_joined`; 0: each sequence by itself),
+/// and the tiles of 8 query heads a CTA scores against each page (1 or 2), which `kv_joined` made `led` for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Joined {
+    pub led: u64,
+    pub tiles: usize,
+}
+
+/// The tiles of 8 columns the CTAs of a call of `seqs` sequences take, `group` query heads of each to a kv head: two from 256 columns (128 rows of 2 heads, 16 of 16). Measured at five shapes of kv
+/// heads on an RTX 4080 SUPER and an L40S: from there two are the faster on both, and below it one, unless a few conversations have all of the rows.
+pub fn joined_tiles(group: usize, seqs: usize) -> usize {
+    1 + (group * seqs >= 256) as usize
+}
+
+/// The sequences of `group` query heads a kv head that a CTA of `tiles` tiles can take.
+pub fn joined_most(group: usize, tiles: usize) -> usize {
+    (8 * tiles / group.max(1)).max(1)
+}
+
+/// Whether a call's partials are merged by a launch of its own, not by the last CTA of a (sequence, kv head) to write its own: that CTA holds its place for as long as the
+/// merge takes, alone, which more than 4 query heads of a kv head or a second tile make longer than a launch.
+fn merged_apart(group: usize, tiles: usize) -> bool {
+    group > 4 || tiles > 1
+}
+
+/// The sequences the CTAs of a decode attention call take together (`Joined::led`, int32 [n parts]), by the fold_kv_joined kernel: of `n` rows of the conversations `slot`
+/// (int32 each, negative for a padding row), a row's query heads in `parts` sequences whose lengths and first tokens are `lens` and `first`, for one call of them all over `heads` kv heads and
+/// `splits` splits, at most `most` sequences together. The kernel takes a block's sequences to have shares of as many pages, so their plan here is the call's own, its floor with it.
+///
+/// # Safety
+/// Live buffers of those sizes; a context with the engine's module is current.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn kv_joined(
+    slot: u64,
+    (n, parts, heads): (usize, usize, usize),
+    (lens, first): (u64, u64),
+    splits: i64,
+    most: usize,
+    led: u64,
+    cs: Stream,
+) -> Result<()> {
+    use crate::dev::here;
+    use crate::kt;
+    use crate::launch;
+    let g = [((n * parts) as u32).div_ceil(256), 1, 1];
+    let floor = decode_floor(n * parts, heads)? as i32;
+    launch!(here::<kt::fold_kv_joined>()?, g, [256, 1, 1], cs; slot, n as i32, parts as i32, lens, first, splits as i32, kv_ppc_min(), floor, most as i32, led)
+}
+
+/// The decode attention's kernels of one call (no page loaded ahead): grid (H, B, splits), 4 warps, by the head's width, the cache's kind, the tiles a CTA scores (`Joined`) and where the partials are
+/// merged (`merged_apart`: then the merge's launch after it, a block a (sequence, kv head)).
+unsafe fn kv_attn(p: KvAttnParams, b: i64, d: i64, splits: i64, tiles: usize, cs: Stream) -> Result<()> {
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
     let (g, blk) = ([p.h as u32, b as u32, splits as u32], [32 * KV_NW as u32, 1, 1]);
-    match (p.kc != 0, d / KV_D) {
-        (false, 1) => launch!(here::<kt::fold_kv_attn_1>()?, g, blk, cs; p),
-        (false, 2) => launch!(here::<kt::fold_kv_attn_2>()?, g, blk, cs; p),
-        (false, _) => launch!(here::<kt::fold_kv_attn_4>()?, g, blk, cs; p),
-        (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_1>()?, g, blk, cs; p),
-        (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_2>()?, g, blk, cs; p),
-        (true, _) => launch!(here::<kt::fold_kv_attn_bf16_4>()?, g, blk, cs; p),
+    let (kind, group) = ((p.kc != 0, d / KV_D), p.g as usize);
+    if !merged_apart(group, tiles) {
+        return match kind {
+            (false, 1) => launch!(here::<kt::fold_kv_attn_1>()?, g, blk, cs; p),
+            (false, 2) => launch!(here::<kt::fold_kv_attn_2>()?, g, blk, cs; p),
+            (false, _) => launch!(here::<kt::fold_kv_attn_4>()?, g, blk, cs; p),
+            (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_1>()?, g, blk, cs; p),
+            (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_2>()?, g, blk, cs; p),
+            (true, _) => launch!(here::<kt::fold_kv_attn_bf16_4>()?, g, blk, cs; p),
+        };
+    }
+    if tiles > 1 {
+        match kind {
+            (false, 1) => launch!(here::<kt::fold_kv_attn_two_1>()?, g, blk, cs; p),
+            (false, 2) => launch!(here::<kt::fold_kv_attn_two_2>()?, g, blk, cs; p),
+            (false, _) => launch!(here::<kt::fold_kv_attn_two_4>()?, g, blk, cs; p),
+            (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_two_1>()?, g, blk, cs; p),
+            (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_two_2>()?, g, blk, cs; p),
+            (true, _) => launch!(here::<kt::fold_kv_attn_bf16_two_4>()?, g, blk, cs; p),
+        }?;
+    } else {
+        match kind {
+            (false, 1) => launch!(here::<kt::fold_kv_attn_own_1>()?, g, blk, cs; p),
+            (false, 2) => launch!(here::<kt::fold_kv_attn_own_2>()?, g, blk, cs; p),
+            (false, _) => launch!(here::<kt::fold_kv_attn_own_4>()?, g, blk, cs; p),
+            (true, 1) => launch!(here::<kt::fold_kv_attn_bf16_own_1>()?, g, blk, cs; p),
+            (true, 2) => launch!(here::<kt::fold_kv_attn_bf16_own_2>()?, g, blk, cs; p),
+            (true, _) => launch!(here::<kt::fold_kv_attn_bf16_own_4>()?, g, blk, cs; p),
+        }?;
+    }
+    let g = [(b * p.h as i64) as u32, 1, 1];
+    match d / KV_D {
+        1 => {
+            launch!(here::<kt::fold_kv_merge_1>()?, g, [256, 1, 1], cs; p.ws_ml, p.ws_o, p.out, p.out_stride, p.h, p.g, p.splits, p.ppc_min, p.pfloor, p.slen, p.first)
+        }
+        2 => {
+            launch!(here::<kt::fold_kv_merge_2>()?, g, [256, 1, 1], cs; p.ws_ml, p.ws_o, p.out, p.out_stride, p.h, p.g, p.splits, p.ppc_min, p.pfloor, p.slen, p.first)
+        }
+        _ => {
+            launch!(here::<kt::fold_kv_merge_4>()?, g, [256, 1, 1], cs; p.ws_ml, p.ws_o, p.out, p.out_stride, p.h, p.g, p.splits, p.ppc_min, p.pfloor, p.slen, p.first)
+        }
     }
 }
 
@@ -2693,11 +2877,17 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
     MOE_PROMPT_FORCE.store(prompt.map_or(0, |p| 1 + p as i32), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a GPU of this code (`gpu_code`) and so many processors takes the experts' prompt kernel by itself: every Ada one, and a whole Hopper GPU.
+pub(crate) fn prompt_kernel_on(code: i64, sms: i64) -> bool {
+    generation(code) == ADA || whole_hopper(code, sms)
+}
+
 /// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
 /// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
 /// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
-/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build,
-/// the 64 KiB mode and an expert cache's places (the caller's).
+/// the GPUs where it was measured (`prompt_kernel_on`): Ada's, and whole Hopper ones by an H100 PCIe (the first product of 128 experts of 1856 by 2688: the step products at 48 pairs
+/// an expert, this one at 96). A layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build, the 64 KiB mode and
+/// an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
     if crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
         return Ok(None);
@@ -2709,7 +2899,7 @@ fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bo
     if force == 1 || (force == 0 && (from < 0 || p < from * experts)) {
         return Ok(None);
     }
-    if force == 0 && current_cc()?.1 != (8, 9) {
+    if force == 0 && !here_is(prompt_kernel_on) {
         return Ok(None);
     }
     // (a tile a block along x, and every tiles-th on by the same block while the expert has pairs: twice the average expert's tiles, so that few blocks find
@@ -3835,6 +4025,8 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
     };
     let ms = [1usize, 2, 7, 8, 9, 15, 16, 17, 24, 32, 33, 48, 64];
     let mut without = Vec::new();
+    // (a head's rows by one kernel: the comparisons, and those that differ)
+    let (mut by_one, mut apart) = (0, Vec::new());
     for (rows, cols) in [(256usize, 1024usize), (128, 4096)] {
         let x: Vec<u16> = (0..64 * cols).map(|_| (((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).to_bits() >> 16) as u16).collect();
         let xb = Buf::new(x.len() * 2)?;
@@ -3846,6 +4038,7 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
             let room = ms.iter().map(|&m| lib.linear_workspace(w.is_twelve(), w.rows, w.cols, m as i64)).collect::<Result<Vec<_>>>()?;
             let ws = Buf::new(room.into_iter().max().unwrap_or(0).max(even_room(rows, cols)).max(16))?;
             let at = (ws.ptr, ws.bytes, done.ptr);
+            let (one, mut alike) = (Buf::new(64 * rows * 4)?, Vec::new());
             for &m in &ms {
                 let what = |by: &str| format!("{by}, {name} {rows} x {cols}, {m} rows");
                 // SAFETY: the pack, X [64, cols], Y [m, rows] of 16 bits and of 32, the workspace the products ask and zeroed counters; one stream.
@@ -3854,6 +4047,14 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
                 })?;
                 if !took && !without.contains(&name) {
                     without.push(name);
+                }
+                if m > ROW_MOST as usize {
+                    // SAFETY: as above.
+                    let took = unsafe { linear_wide_alike(w, xb.ptr, m as i64, one.ptr, at, dev.stream)? };
+                    let mut got = vec![0f32; m * rows];
+                    dev.sync()?;
+                    one.read(0, &mut got)?;
+                    alike.push((m, if took { got } else { Vec::new() }));
                 }
                 if m <= ROW_MOST as usize {
                     // SAFETY: as above.
@@ -3873,6 +4074,20 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
                     })?;
                 }
             }
+            // (a head's 17 to 64 rows by one kernel: each row's floats are those it has among 64)
+            match alike.pop() {
+                Some((_, all)) if !all.is_empty() => {
+                    for (m, got) in &alike {
+                        by_one += 1;
+                        let differ = got.iter().zip(&all).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                        if got.len() != m * rows || differ > 0 {
+                            apart.push(format!("the step product by one kernel, {name} {rows} x {cols}: {differ} floats of {m} rows are not those among 64"));
+                        }
+                    }
+                }
+                _ if !w.is_twelve() && !without.contains(&name) => apart.push(format!("the step product by one kernel, {name} {rows} x {cols}: not taken")),
+                _ => {}
+            }
         }
         // (FP8 as released: any byte but the two that are not numbers, fp32 scales of 128 x 128 blocks)
         let q: Vec<u8> = (0..rows * cols).map(|_| next() as u8).map(|b| if b & 0x7f == 0x7f { b ^ 1 } else { b }).collect();
@@ -3890,7 +4105,8 @@ pub fn floats_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usi
     if !without.is_empty() {
         println!("  (the engine's kernels do not take these layouts on this GPU: {})", without.join(", "));
     }
-    Ok((n, bad))
+    bad.extend(apart);
+    Ok((n + by_one, bad))
 }
 
 /// `foldcheck`'s 12-bit route MID given (the library's product takes a route; the engine's is `mid12_linear`), 1 to 200 tokens: every tile of the route on
@@ -4155,7 +4371,10 @@ fn kv_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec<
                         let heads = (h as i64, g as i64, d as i64);
                         let ra = lib.library_kv_decode_bf16(qb.ptr, w, cache, seqs, heads, (0.0883883, round), oa.ptr, w, (wa.ptr, ws_bytes), dev.stream);
                         synced(dev, || format!("the library's decode attention, {what}"))?;
-                        (ra, kv_decode_bf16((qb.ptr, w), cache, seqs, heads, (0.0883883, round), (ob.ptr, w), (wb.ptr, ws_bytes), dev.stream))
+                        (
+                            ra,
+                            kv_decode_bf16((qb.ptr, w), cache, seqs, heads, (0.0883883, round), (ob.ptr, w), (wb.ptr, ws_bytes), Joined::default(), dev.stream),
+                        )
                     } else {
                         let ra = lib.library_kv_decode_from(
                             &geom,
@@ -4194,6 +4413,7 @@ fn kv_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec<
                                 0.0883883,
                                 (ob.ptr, w),
                                 (wb.ptr, ws_bytes),
+                                Joined::default(),
                                 dev.stream,
                             ),
                         )
@@ -5205,6 +5425,12 @@ mod tests {
             for m in 0..=32 {
                 assert_eq!(step_launches(u, 4096, m, true), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
             }
+            // (a head's rows by one kernel at every number of them, and never by one for fewer than there are)
+            for m in 1..=64 {
+                assert_eq!(step_launches_like(u, 4096, m, 64, false), Some((m, StepK::Mt(4))), "{u:?}, {m} tokens");
+                assert_eq!(step_launches_like(u, 4096, m, 64, true), Some((m.min(32), StepK::Mt(2))), "{u:?}, {m} tokens");
+                assert_eq!(step_launches_like(u, 4096, m, 0, false), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
+            }
         }
     }
 
@@ -5332,6 +5558,32 @@ mod tests {
         }
     }
 
+    /// The decode attention's blocks take a second tile where a step's rows fill it, and never more columns than their tiles have.
+    #[test]
+    fn a_blocks_tiles_follow_the_calls_shape_and_sequences() {
+        assert_eq!([1, 16, 64, 127, 128].map(|seqs| joined_tiles(2, seqs)), [1, 1, 1, 1, 2]);
+        assert_eq!([1, 16, 31, 32, 128].map(|seqs| joined_tiles(8, seqs)), [1, 1, 1, 2, 2]);
+        for (group, tiles) in (1..=8).flat_map(|g| [(g, 1), (g, 2)]) {
+            let most = joined_most(group, tiles);
+            assert!(most >= 1 && most * group <= 8 * tiles && (most + 1) * group > 8 * tiles, "{group} {tiles}: {most}");
+        }
+        assert!(!merged_apart(4, 1) && merged_apart(8, 1) && merged_apart(2, 2));
+    }
+
+    /// A bf16 cache that begins inside a 16-byte line is refused in words that say which half and by how much.
+    #[test]
+    fn a_bf16_cache_off_a_16_byte_line_is_refused_in_words() {
+        assert!(bf16_cache_on_a_line(0x1000, 0x2010).is_ok());
+        for (kc, vc, words) in [
+            (0x1004, 0x2000, "keys begin 4 bytes past a 16-byte line"),
+            (0x1000, 0x2008, "values begin 8 bytes past a 16-byte line"),
+            (0x100e, 0x2002, "keys begin 14 bytes"),
+        ] {
+            let said = bf16_cache_on_a_line(kc, vc).unwrap_err().to_string();
+            assert!(said.contains(words), "{said}");
+        }
+    }
+
     /// The KV cache's sizes by glyd_gpu.cu's formulas: a page is its header (16 bytes a head-page, the used word, 16 chunk words and the arena,
     /// to 128 bytes) and 6,144 bytes a head-page (3,072 for one stream); the pools' bitmaps and owners in 16-byte rows; the decode's counters
     /// (1 MiB) and its splits' partials.
@@ -5419,7 +5671,7 @@ mod tests {
         use std::mem::{offset_of, size_of};
         assert_eq!(size_of::<KvRawPool>(), 40);
         assert_eq!((offset_of!(KvRawPool, ns), offset_of!(KvRawPool, plane)), (24, 32));
-        assert_eq!(size_of::<KvAttnParams>(), 248);
+        assert_eq!(size_of::<KvAttnParams>(), 256);
         let at = [
             offset_of!(KvAttnParams, nc),
             offset_of!(KvAttnParams, raw),
@@ -5430,8 +5682,9 @@ mod tests {
             offset_of!(KvAttnParams, round),
             offset_of!(KvAttnParams, kc),
             offset_of!(KvAttnParams, cap),
+            offset_of!(KvAttnParams, led),
         ];
-        assert_eq!(at, [80, 88, 128, 144, 176, 184, 216, 224, 240]);
+        assert_eq!(at, [80, 88, 128, 144, 176, 184, 216, 224, 240, 248]);
         assert_eq!(size_of::<KvPrefillParams>(), 232);
         let pf = [
             offset_of!(KvPrefillParams, nc),

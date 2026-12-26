@@ -240,6 +240,12 @@ impl Dev {
         Dev::open(ordinal, true, Some(m))
     }
 
+    /// (Tests) GPU `ordinal` as `new` opens it, in the context every `new` shares, with the kernels of package `m` whatever this program was built with.
+    #[cfg(test)]
+    pub(crate) fn new_of(ordinal: i32, m: &'static crate::backend::Made) -> Result<Dev> {
+        Dev::open(ordinal, false, Some(m))
+    }
+
     /// GPU `ordinal` as its package of kernels is chosen for it: what the driver says of it, with no context made on it.
     pub fn seen(ordinal: i32) -> Result<crate::backend::On> {
         let dev = D::device(ordinal)?;
@@ -434,14 +440,26 @@ unsafe fn function_in(module: CuModule, name: &str) -> Result<Kernel> {
         .lock()
         .map_err(|_| crate::ffi::Error("the kernel census is poisoned".into()))?
         .entry(f as usize)
-        .or_insert_with(|| (name.to_string(), 0, 0.0));
-    Ok(Kernel(f))
+        .or_insert_with(|| (name.to_string(), 0, 0.0, 0));
+    // SAFETY: the function just found.
+    let early = crate::kt::WAITS.binary_search(&name).is_ok() && !AS_EVER.iter().any(|n| name.starts_with(n)) && !kept_back(name) && unsafe { D::waits(f)? };
+    Ok(Kernel(f, early))
+}
+
+/// Kernels, each by the beginning of its name, that are launched when everything before them has ended, though they wait by themselves: what they read is written long before them, so that `earlycheck --plant` could not
+/// show that it would see one of them without its wait. They run once a step or once a pass of the draft head: the rows' ids, tables and embeddings, and what becomes of its choices.
+const AS_EVER: [&str; 6] = ["copy_rows", "fold_rows_", "g4_draft_in", "row_chances", "row_tables", "step_ids"];
+
+/// Whether kernel `name` begins after the launch before it, though it waits by itself: GLYD_ENGINE_EARLY_NOT=NAME,NAME (a development build's), each the beginning of a kernel's name. What tells which kind of launch gains
+/// by beginning early, and which loses.
+fn kept_back(name: &str) -> bool {
+    crate::tune!("GLYD_ENGINE_EARLY_NOT").is_some_and(|not| not.split(',').any(|n| !n.is_empty() && name.starts_with(n)))
 }
 
 /// The engine's modules by context, as the Devs loaded them (a module is kept for the process, but a Dev let go: `Dev::let_go`).
 static MODULES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
-type Found = std::sync::Mutex<std::collections::HashMap<(usize, &'static str), usize>>;
+type Found = std::sync::Mutex<std::collections::HashMap<(usize, &'static str), (usize, bool)>>;
 
 /// The kernels `here` looked up, by context and name.
 static FOUND: std::sync::OnceLock<Found> = std::sync::OnceLock::new();
@@ -456,20 +474,20 @@ pub fn here<T: Typed>() -> Result<T> {
 pub fn here_named(name: &'static str) -> Result<Kernel> {
     let ctx = current_ctx()?;
     let found = FOUND.get_or_init(Default::default);
-    if let Some(&f) = found.lock().unwrap_or_else(|e| e.into_inner()).get(&(ctx, name)) {
-        return Ok(Kernel(f as CuFunction));
+    if let Some(&(f, early)) = found.lock().unwrap_or_else(|e| e.into_inner()).get(&(ctx, name)) {
+        return Ok(Kernel(f as CuFunction, early));
     }
     let module = MODULES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.0 == ctx).map(|m| m.1);
     let Some(module) = module else { return err(format!("{name}: no engine module in this context (no Dev opened it, or a build without kernels)")) };
     // SAFETY: a module a Dev loaded in this context, kept for the process.
     let k = unsafe { function_in(module as CuModule, name)? };
-    found.lock().unwrap_or_else(|e| e.into_inner()).insert((ctx, name), k.0 as usize);
+    found.lock().unwrap_or_else(|e| e.into_inner()).insert((ctx, name), (k.0 as usize, k.1));
     Ok(k)
 }
 
-/// A kernel of the engine's module.
+/// A kernel of the engine's module, and whether each launch of it may begin before the one just before it on the stream has ended: it waits for that one first of all (`crate::kt::WAITS`).
 #[derive(Clone, Copy)]
-pub struct Kernel(CuFunction);
+pub struct Kernel(CuFunction, bool);
 
 impl Kernel {
     /// # Safety
@@ -483,12 +501,41 @@ impl Kernel {
     /// # Safety
     /// As `launch`.
     pub unsafe fn launch_smem(&self, grid: [u32; 3], block: [u32; 3], smem: u32, stream: Stream, args: &mut [*mut c_void]) -> Result<()> {
+        // SAFETY: the caller's arguments (its contract).
+        unsafe { self.launch_as(false, 1, grid, block, smem, stream, args) }
+    }
+
+    /// `launch_smem` of a kernel that may begin before the launch just before it on the stream has ended, and waits for it itself (Hopper's; `Device::launch_early`).
+    ///
+    /// # Safety
+    /// As `launch`; and what the kernel reads before its wait, the launch just before it on the stream does not write.
+    pub unsafe fn launch_early(&self, grid: [u32; 3], block: [u32; 3], smem: u32, stream: Stream, args: &mut [*mut c_void]) -> Result<()> {
+        // SAFETY: the caller's arguments (its contract).
+        unsafe { self.launch_as(true, 1, grid, block, smem, stream, args) }
+    }
+
+    /// A launch, in clusters of `cluster` blocks along x where that is more than one.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_as(&self, early: bool, cluster: u32, grid: [u32; 3], block: [u32; 3], smem: u32, stream: Stream, args: &mut [*mut c_void]) -> Result<()> {
+        let early = early || self.1;
+        // SAFETY: the caller's arguments (its contract), on the stream a check asks for.
+        let once = |early: bool, s: Stream, args: &mut [*mut c_void]| unsafe {
+            match (cluster, early) {
+                (1, true) => D::launch_early(self.0, grid, block, smem, s, args),
+                (1, false) => D::launch(self.0, grid, block, smem, s, args),
+                _ => D::launch_clusters(self.0, grid[0], block[0], smem, cluster, early, s, args),
+            }
+        };
         let mut go = || {
-            let r = D::launch(self.0, grid, block, smem, stream, args);
+            #[cfg(feature = "dev")]
+            if crate::early::watched() {
+                return crate::early::launch(self.0 as usize, early, stream, &mut |early, s| once(early, s, args));
+            }
+            let r = once(early, stream, args);
             // (a development build names the kernel and its launch where it fails)
             if cfg!(feature = "dev") {
                 if let Err(e) = r {
-                    let name = kprof_table().lock().ok().and_then(|t| t.get(&(self.0 as usize)).map(|v| v.0.clone())).unwrap_or_default();
+                    let name = kernel_name(self.0 as usize);
                     return Err(crate::ffi::Error(format!("{} ({name}: grid {grid:?}, block {block:?}, smem {smem})", e.msg)));
                 }
             }
@@ -498,6 +545,8 @@ impl Kernel {
         if watch == 0 {
             return go();
         }
+        #[cfg(feature = "dev")]
+        self.note(watch);
         if watch & W_COUNTED != 0 {
             crate::launches::launched();
         }
@@ -516,9 +565,18 @@ impl Kernel {
             if let Some(x) = kprof_table().lock().ok().as_mut().and_then(|m| m.get_mut(&(self.0 as usize))) {
                 x.1 += 1;
                 x.2 += ms as f64 * 1e3;
+                x.3 = grid.iter().product();
             }
             Ok(())
         })
+    }
+
+    /// This launch kept for `launched_in`, where this thread asks for it.
+    #[cfg(feature = "dev")]
+    fn note(&self, watch: u8) {
+        if watch & W_NAMED != 0 {
+            NOTED.with(|n| n.borrow_mut().iter_mut().for_each(|n| n.push(self.0 as usize)));
+        }
     }
 
     /// The blocks of `threads` threads with `smem` bytes of dynamic shared memory an SM holds at once of this kernel, its shared memory allowed first (at
@@ -535,24 +593,13 @@ impl Kernel {
         Ok(unsafe { D::max_clusters(self.0, grid, threads, smem, cluster)? }.max(1) as i64)
     }
 
-    /// A launch of `grid` blocks in clusters of `cluster` along x (Hopper's).
+    /// A launch of `grid` blocks in clusters of `cluster` (two or more) along x (Hopper's). It begins early as any other launch of a kernel that waits first of all.
     ///
     /// # Safety
     /// As `launch`.
     pub unsafe fn launch_clusters(&self, grid: u32, threads: u32, smem: u32, cluster: u32, stream: Stream, args: &mut [*mut c_void]) -> Result<()> {
         // SAFETY: the caller's arguments (its contract).
-        unsafe { D::launch_clusters(self.0, grid, threads, smem, cluster, stream, args)? };
-        let watch = WATCH.load(std::sync::atomic::Ordering::Relaxed);
-        if watch & W_COUNTED != 0 {
-            crate::launches::launched();
-        }
-        // (the census counts it; it is not timed)
-        if watch & W_TIMED != 0 {
-            if let Some(x) = kprof_table().lock().ok().as_mut().and_then(|m| m.get_mut(&(self.0 as usize))) {
-                x.1 += 1;
-            }
-        }
-        Ok(())
+        unsafe { self.launch_as(false, cluster, [grid, 1, 1], [threads, 1, 1], smem, stream, args) }
     }
 
     /// `blocks_per_sm` where the kernel's shared memory is already allowed (`allow_smem`) to `smem` bytes or more.
@@ -705,7 +752,8 @@ impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N
 impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18, T 19, U 20, V 21, W 22, X 23, Y 24, Z 25);
 
 /// `launch!(kernel, [gx, gy, gz], [bx, by, bz], stream; a, b, c)`: the arguments are held in a tuple of their own types
-/// for the call (each exactly the kernel's parameter type: `0i32`, not `0`).
+/// for the call (each exactly the kernel's parameter type: `0i32`, not `0`). `smem N` before the stream: with N bytes of dynamic shared memory; `early B` after it: by
+/// `Kernel::launch_early` where B.
 #[macro_export]
 macro_rules! launch {
     ($k:expr, $grid:expr, $block:expr, $s:expr; $($a:expr),+ $(,)?) => {{
@@ -714,6 +762,17 @@ macro_rules! launch {
         let k = $crate::dev::kernel_for(held, &vals);
         let mut ptrs = $crate::dev::KernelArgs::ptrs(&mut vals);
         k.launch($grid, $block, $s, &mut ptrs)
+    }};
+    ($k:expr, $grid:expr, $block:expr, smem $smem:expr, early $early:expr, $s:expr; $($a:expr),+ $(,)?) => {{
+        let mut vals = ($($a,)+);
+        let held = &$k;
+        let k = $crate::dev::kernel_for(held, &vals);
+        let mut ptrs = $crate::dev::KernelArgs::ptrs(&mut vals);
+        if $early {
+            k.launch_early($grid, $block, $smem, $s, &mut ptrs)
+        } else {
+            k.launch_smem($grid, $block, $smem, $s, &mut ptrs)
+        }
     }};
     ($k:expr, $grid:expr, $block:expr, smem $smem:expr, $s:expr; $($a:expr),+ $(,)?) => {{
         let mut vals = ($($a,)+);
@@ -963,8 +1022,13 @@ impl Buf {
     }
 
     pub fn zeroed(bytes: usize) -> Result<Buf> {
+        Buf::filled(bytes, 0)
+    }
+
+    /// `bytes` bytes, each `v`, complete when this returns.
+    pub fn filled(bytes: usize, v: u8) -> Result<Buf> {
         let b = Buf::new(bytes)?;
-        b.zero()?;
+        b.fill(v)?;
         Ok(b)
     }
 
@@ -1054,12 +1118,17 @@ impl Buf {
 
     /// The buffer's bytes set to zero, complete when this returns.
     pub fn zero(&self) -> Result<()> {
+        self.fill(0)
+    }
+
+    /// The buffer's bytes set to `v`, complete when this returns.
+    fn fill(&self, v: u8) -> Result<()> {
         if self.at == 0 {
             return Ok(());
         }
         in_ctx(self.ctx, || {
             // SAFETY: the buffer's own bytes (at least the one byte allocated), in its context.
-            unsafe { D::memset(self.at, 0, self.len.max(1))? };
+            unsafe { D::memset(self.at, v, self.len.max(1))? };
             settle()
         })
     }
@@ -1190,13 +1259,21 @@ pub unsafe fn memset_async(dst: u64, v: u8, bytes: usize, s: Stream) -> Result<(
 static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const W_TIMED: u8 = 1;
 const W_COUNTED: u8 = 2;
+#[cfg(feature = "dev")]
+const W_NAMED: u8 = 4;
 thread_local!(static KTIMER: std::cell::OnceCell<Timer> = const { std::cell::OnceCell::new() });
 
-type KTable = std::sync::Mutex<std::collections::HashMap<usize, (String, u64, f64)>>;
+/// By kernel: its name, its launches, their microseconds in all, and the blocks of the last one.
+type KTable = std::sync::Mutex<std::collections::HashMap<usize, (String, u64, f64, u32)>>;
 
 fn kprof_table() -> &'static KTable {
     static T: std::sync::OnceLock<KTable> = std::sync::OnceLock::new();
     T.get_or_init(Default::default)
+}
+
+/// The name of the kernel that the driver calls `f`, where one of the engine's.
+pub(crate) fn kernel_name(f: usize) -> String {
+    kprof_table().lock().ok().and_then(|t| t.get(&f).map(|v| v.0.clone())).unwrap_or_default()
 }
 
 /// The census begun (counts zeroed); a graph may not be captured while it runs (its launches wait for the stream).
@@ -1219,9 +1296,49 @@ pub fn count_launches() {
 /// The census ended: (kernel, launches, microseconds in all), the most time first.
 pub fn kprof_stop() -> Vec<(String, u64, f64)> {
     WATCH.fetch_and(!W_TIMED, std::sync::atomic::Ordering::Relaxed);
-    let mut v: Vec<(String, u64, f64)> = kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).cloned().collect()).unwrap_or_default();
+    let mut v: Vec<(String, u64, f64)> =
+        kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).map(|x| (x.0.clone(), x.1, x.2)).collect()).unwrap_or_default();
     v.sort_by(|a, b| b.2.total_cmp(&a.2));
     v
+}
+
+/// The kernels of the census that ended last, and the blocks of each one's last launch (`sumcheck`).
+#[cfg(feature = "dev")]
+pub fn kprof_blocks() -> Vec<(String, u32)> {
+    kprof_table().lock().map(|m| m.values().filter(|x| x.1 > 0).map(|x| (x.0.clone(), x.3)).collect()).unwrap_or_default()
+}
+
+#[cfg(feature = "dev")]
+thread_local! {
+    /// The kernels this thread has launched since `launched_in` began (None: nobody asks).
+    static NOTED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What `f` gave, and the names of the kernels it launched from this thread, those captured into a graph too, each once, by name. A call within another's `f`: the outer one's are its launches too.
+#[cfg(feature = "dev")]
+pub fn launched_in<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    launched_by(f, true)
+}
+
+/// `launched_in` of a part of another's `f` whose launches are to be this one's alone.
+#[cfg(feature = "dev")]
+pub fn launched_apart<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    launched_by(f, false)
+}
+
+#[cfg(feature = "dev")]
+fn launched_by<R>(f: impl FnOnce() -> R, outer_too: bool) -> (R, Vec<String>) {
+    WATCH.fetch_or(W_NAMED, std::sync::atomic::Ordering::Relaxed);
+    let outer = NOTED.with(|n| n.borrow_mut().replace(Vec::new()));
+    let r = f();
+    let noted = NOTED.with(|n| std::mem::replace(&mut *n.borrow_mut(), outer)).unwrap_or_default();
+    if outer_too {
+        NOTED.with(|n| n.borrow_mut().iter_mut().for_each(|o| o.extend(&noted)));
+    }
+    let mut names: Vec<String> = kprof_table().lock().map(|t| noted.iter().filter_map(|k| t.get(k).map(|v| v.0.clone())).collect()).unwrap_or_default();
+    names.sort();
+    names.dedup();
+    (r, names)
 }
 
 /// An instantiated CUDA graph.

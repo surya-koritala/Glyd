@@ -1508,10 +1508,13 @@ mod tests {
     /// that calls itself without end is one too; and what the templates of models give their namespaces is given as it was.
     #[test]
     fn a_template_without_end_is_refused() {
+        // (half the stack that a server's thread has. Code that is not optimized takes five times the stack a level of a macro, and has more than such a thread's: with 1 MiB this test ended the whole run wherever the system had no larger
+        // stack of an ended thread to give it.)
+        let stack = if cfg!(debug_assertions) { 4 << 20 } else { 1 << 20 };
         let on_half = |src: &str| {
             let c = Chat::from_template(src).unwrap();
             let run = move || c.render(&[Message::new("user", "hi")], false, None).map_err(|e| e.to_string());
-            std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap()
+            std::thread::Builder::new().stack_size(stack).spawn(run).unwrap().join().unwrap()
         };
         for (value, print) in
             [("ns", "{{ ns }}"), ("(ns,)", "{{ ns }}"), ("[{'a': ns}]", "{{ ns ~ '' }}"), ("1, ns", "{{ ns | string }}"), ("[ns] if ns else 2", "{{ [ns] }}")]

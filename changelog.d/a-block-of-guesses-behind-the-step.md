@@ -1,0 +1,1 @@
+- On an H100 a server with a block draft model (`--draft DIR`) no longer waits for a step to end before it starts the next guesses, and makes those of all its users together: a step's tokens are sent while the next guesses are still being made. The replies and the guesses are the same as before, except that a reply stops guessing a few tokens sooner before the end of its context.

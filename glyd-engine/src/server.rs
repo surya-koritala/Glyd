@@ -9,7 +9,7 @@ use crate::conn::Conn;
 use crate::constrain::{Hold, Spec};
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
-use crate::sampler::{fresh_seed, Dry, Lp, Params};
+use crate::sampler::{Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
@@ -1393,10 +1393,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     if let Some(x) = num(v, "repetition_penalty") {
         p.repetition_penalty = x as f32;
     }
-    p.seed = fresh_seed();
-    if let Some(x) = num(v, "seed").filter(|&x| x != -1.0) {
-        p.seed = x as i64 as u64;
-    }
+    p.seeded(num(v, "seed").filter(|&x| x != -1.0).map(|x| x as i64 as u64));
     p.logit_bias = logit_bias_of(v, usize::MAX).unwrap_or_default();
     if let Some(b) = v.get("ignore_eos").and_then(Value::as_bool) {
         r.ignore_eos = b;
@@ -2506,7 +2503,9 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         }
         let mut ids = match segmented {
             Some(ids) => ids,
-            None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
+            // (the turns of the conversation that were read for a request before it are not read again)
+            None if !api.add_special.unwrap_or(false) => sh.tok.encode_turns(&text, salt_of(v))?,
+            None => sh.tok.encode_with(&text, true)?,
         };
         // (the images and clips read here, on the request's thread, each within the budget of memory for decoding media (`media::read`): each one's place
         // made as long as its tokens; the media in the order of their places)
@@ -2856,7 +2855,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         }
     }
     text.push_str(&prefix);
-    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o));
+    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o, salt_of(v)));
     Ok((text, in_thinking, prefix, urls, ids))
 }
 
@@ -6218,9 +6217,9 @@ impl Remote {
         self.start_in(prompt, images, o, (0, 0, 0))
     }
 
-    /// `start_with` in the cache scope `salt` (`sched::Submit::salt`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
+    /// `start_with` in the cache scope `scope` (`sched::Submit::scope`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
     /// (`sched::Submit::priority`; 0: none named).
-    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (salt, pin, priority): (u64, u32, i32)) -> Result<Handle> {
+    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (scope, pin, priority): (u64, u32, i32)) -> Result<Handle> {
         if prompt.is_empty() {
             return err("an empty prompt");
         }
@@ -6241,7 +6240,7 @@ impl Remote {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: created.clone(),
-                salt,
+                scope,
                 pin,
                 priority,
                 key: caller(),
@@ -6534,8 +6533,8 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     Job::Kv(k) => {
                         let _timed = rt.watch.round();
                         match k {
-                            kvfile::KvJob::Save { tokens, salt, out } => {
-                                let _ = out.send(sched.kv_save(&tokens, salt));
+                            kvfile::KvJob::Save { tokens, scope, out } => {
+                                let _ = out.send(sched.kv_save(&tokens, scope));
                             }
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));

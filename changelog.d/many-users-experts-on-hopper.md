@@ -1,0 +1,1 @@
+- Models whose layers choose among experts, for many users at once on an H100: a step of up to 255 tokens runs a layer's experts in one launch, with a gate or without one, at four, five and six bits. A reply may be worded differently from one made in a step of another size; `--exact-replies` keeps the sums as they were.

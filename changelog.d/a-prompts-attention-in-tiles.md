@@ -1,0 +1,1 @@
+- Prompts are read faster on an L40S: a prompt's attention copies its next tile of keys while it multiplies the one before. An H100 has that attention too. A greedy reply can be worded differently on these cards, because the last bits of its scores differ from before; on an H100 `--exact-replies` computes them as before.

@@ -12,7 +12,8 @@
 //! A model split across GPUs (src/dynamic/split.rs) drafts with the head on its last stage, which holds the model's last state, its LM head and the embedding
 //! the head reads: the same steps, a round's in its parts (`stage_chunk`, `stage_drafts`, every stage's verify pass and rewind, `stage_head_again`).
 
-use super::{copy_d2d_async, copy_d2h_async, Draft, Dyn, HeadLast, IdxKeys, IdxPick, ModelDesc, MtpFront, Op, Slot, VERIFY_ROWS};
+use super::drawn::Guess;
+use super::{copy_d2d_async, copy_d2h_async, Draft, Dyn, HeadLast, IdxKeys, IdxPick, ModelDesc, MtpFront, Op, Slot};
 use crate::ffi::{err, Error, Result};
 
 /// One pass of the head as `Dyn::trace_head` keeps it: the position of its first row, each row's token (the one after the model's row it continues), the
@@ -35,11 +36,12 @@ pub struct HeadPass {
 
 /// A block draft head's pass as `Dyn::trace_block` keeps it (`MtpFront::Block`, DSpark's): its context of rows the model kept (their first position, tokens and
 /// taps, bf16 [rows, the taps' width]), or a block (the anchor's position and token, its drafts, each draft's logits with the Markov head's, and
-/// each of its blocks of experts' choices of the block's rows: (its layer, [rows, k])).
+/// each of its blocks of experts' choices of the block's rows: (its layer, [rows, k]); of a block draft model of its own checkpoint, its rows' logits by the model's
+/// head alone, and each row's candidates with their scores after the token before them, where it chooses among pairs).
 #[derive(Clone, Debug)]
 pub enum BlockTrace {
     Context { pos: usize, tokens: Vec<u32>, taps: Vec<u16> },
-    Block { pos: usize, anchor: u32, drafts: Vec<u32>, logits: Vec<Vec<f32>>, routes: Vec<(usize, Vec<i64>)> },
+    Block { pos: usize, anchor: u32, drafts: Vec<u32>, logits: Vec<Vec<f32>>, scores: Vec<Vec<(u32, f32)>>, routes: Vec<(usize, Vec<i64>)> },
 }
 
 /// A block draft head's front (`MtpFront::Block`): its block, noise token, Markov matrices and rank; None for another head.
@@ -50,10 +52,17 @@ fn block_of(h: &ModelDesc) -> Option<(usize, u32, (usize, usize), usize)> {
     }
 }
 
+/// Whether a draft head drafts a block of tokens in one pass: DSpark's (`block_of`), or a block draft model's of its own checkpoint (src/dynamic/block.rs).
+pub(super) fn by_blocks(h: &ModelDesc) -> bool {
+    block_of(h).is_some() || super::block::front(h).is_some()
+}
+
 /// The slot of the state a draft head's row continues, the model's and the head's own alike: the residual streams (a head of the model's streams), or the
-/// final normed hidden state (a joined head: its final norm's output, which the LM head reads). Of a draft model that reads the model's rings (`reads_rings`) the model's: the normed state.
+/// final normed hidden state (a joined head: its final norm's output, which the LM head reads). Of a block draft model of its own checkpoint, what the model
+/// leaves for its context (`Op::Tap`). Of a draft model that reads the model's rings (`reads_rings`) the model's: the normed state.
 pub(super) fn state(h: &ModelDesc) -> Slot {
     match h.first {
+        _ if super::block::front(h).is_some() => Slot::Blk,
         Op::DraftIn { .. } => Slot::H,
         _ if joined(h) => Slot::H,
         _ => Slot::S,
@@ -80,6 +89,13 @@ pub(super) fn left(h: &ModelDesc, rows: usize, ask: &[usize], brief: bool) -> (S
 pub(crate) fn reads_rings(h: &ModelDesc) -> bool {
     let reads = |op: &Op| super::op_rides(op) && op.states().is_empty() && if let Op::Attn(a) = op { !a.writes && !a.two_sided } else { true };
     matches!(h.first, Op::DraftIn { .. }) && h.rings.is_empty() && h.layers.iter().flatten().all(reads)
+}
+
+/// Whether an operation of the head or draft model `h` reads rows the host stages for a pass from its tokens (an n-gram embedding's, `Dyn::ngram_last`, `Dyn::ngram_gather`). None of a head that
+/// follows a server's sequences does: such an operation keeps the last tokens of a sequence, and a head with a state of its own follows none (`Dyn::head_follows`). So a pass of one that does not is
+/// given its tokens' embeddings and nothing else (`Dyn::embed_head`).
+pub(super) fn reads_staged(h: &ModelDesc) -> bool {
+    h.layers.iter().flatten().chain([&h.first]).any(|op| matches!(op, Op::NgramRows(_)))
 }
 
 /// Whether a draft head's description is of the joined form (`MtpFront::Joined`).
@@ -113,19 +129,20 @@ pub(super) fn alone(mut h: ModelDesc) -> Result<ModelDesc> {
     h.widths[Slot::Blk as usize] = 2 * h.hidden;
     h.first = Op::RmsNorm { x: Slot::X, w: norm_embed, y: Slot::X, weight, eps };
     let front = [
-        Op::Tap { at: 0, of: 2 },
+        Op::Tap { at: 0, of: 2, mixed: false },
         Op::RmsNorm { x: Slot::Hid, w: norm_hidden, y: Slot::X, weight, eps },
-        Op::Tap { at: 1, of: 2 },
+        Op::Tap { at: 1, of: 2, mixed: false },
         Op::Linear { w: eh, x: Slot::Blk, y: Slot::X, name: "draft head: input" },
     ];
     h.layers.first_mut().ok_or_else(|| Error("a draft head of no layers".into()))?.splice(0..0, front);
     Ok(h)
 }
 
-/// Whether a draft head's description `h` runs beside the model's `big`: the model's width, vocabulary and streams, its rotary tables the model's (it names
-/// them by index), no per-sequence state (its caches are rings), every ring an operation of it names one it holds.
+/// Whether a draft head's description `h` runs beside the model's `big`: the model's width, vocabulary and streams (a block draft model of its own checkpoint has one, whatever the model's: its
+/// context is one row of them, `Op::Tap`), its rotary tables the model's (it names them by index), no per-sequence state (its caches are rings), every ring an operation of it names one it holds.
 pub(super) fn fits(big: &ModelDesc, h: &ModelDesc) -> Result<()> {
-    if (h.hidden, h.vocab, h.streams()) != (big.hidden, big.vocab, big.streams()) {
+    let streams = if super::block::front(h).is_some() { 1 } else { big.streams() };
+    if (h.hidden, h.vocab, h.streams()) != (big.hidden, big.vocab, streams) {
         return err(format!(
             "{}: a width of {}, a vocabulary of {} and {} streams beside a model of {}, {} and {}",
             h.family,
@@ -134,8 +151,12 @@ pub(super) fn fits(big: &ModelDesc, h: &ModelDesc) -> Result<()> {
             h.streams(),
             big.hidden,
             big.vocab,
-            big.streams()
+            streams
         ));
+    }
+    // (a block draft model of its own checkpoint: its rotary tables are after the model's, `block::shift_ropes`)
+    if super::block::front(h).is_some() && h.states.is_empty() {
+        return Ok(());
     }
     if !h.states.is_empty() || h.ropes.len() > big.ropes.len() || h.ropes.iter().zip(&big.ropes).any(|(a, b)| format!("{a:?}") != format!("{b:?}")) {
         return err(format!("{}: per-sequence states, or rotary tables that are not the model's", h.family));
@@ -192,7 +213,7 @@ pub(super) fn tap(d: &mut ModelDesc, kinds: &crate::runtime::describe::Described
             .iter()
             .position(|op| matches!(op, Op::StreamsPre { .. }))
             .ok_or_else(|| Error(format!("{}: layer {l}'s input is no streams' mix", d.family)))?;
-        ops.insert(i, Op::Tap { at, of });
+        ops.insert(i, Op::Tap { at, of, mixed: false });
     }
     d.widths[Slot::Blk as usize] = of * d.hidden;
     Ok(())
@@ -219,7 +240,7 @@ impl Dyn {
             return Ok(());
         }
         // (a block head: its context of the chunk's rows, every one's next token known or not)
-        if block_of(&dr.p.d).is_some() {
+        if by_blocks(&dr.p.d) {
             return self.head_context(dr, start, tokens);
         }
         let (s, w, at) = (self.dev.stream, dr.p.d.width(Slot::Hid) * 2, self.big.slot(state(&dr.p.d)));
@@ -281,6 +302,9 @@ impl Dyn {
         let run = self.forward(&dr.p, m, (pp, pp), 1);
         let picks = others.map_or(Vec::new(), |o| self.pick_trace.replace(o).unwrap_or_default());
         run?;
+        // (the first guess is of the token after the next one)
+        let token = pos + m + 1;
+        self.draw_guesses(dr, &[Guess { slot: self.seq, token, row: 0, nth: Some(token.saturating_sub(self.n + 1)), many: 1 }], 0)?;
         copy_d2h_async(self.host.ptr, dr.p.tok.ptr, 4, s)?;
         self.dev.sync()?;
         let draft = *(self.host.ptr as *const i32) as u32;
@@ -356,14 +380,25 @@ impl Dyn {
     /// before it (`last`, then the draft before) by the Markov head's product added to its logits, the draft their largest. The first `k` of the block's.
     fn block_drafts(&self, dr: &Draft, last: u32, k: usize) -> Result<Vec<u32>> {
         let hs = dr.head.as_ref().ok_or_else(|| Error("a block head's drafts from a draft model".into()))?;
-        let (block, noise, (me, mh), rank) = block_of(&dr.p.d).ok_or_else(|| Error("a block's drafts of a head of no block".into()))?;
+        let own = super::block::front(&dr.p.d);
+        let block = own.map(|f| f.0).or_else(|| block_of(&dr.p.d).map(|b| b.0)).ok_or_else(|| Error("a block's drafts of a head of no block".into()))?;
         let (n0, s, vocab) = (self.n, self.dev.stream, dr.p.d.vocab);
         if hs.ctx.get() != n0 {
             return err(format!("a block draft head's context holds {} positions, where the sequence holds {n0} (a pass the head did not see?)", hs.ctx.get()));
         }
-        if n0 + block > self.ctx + self.chunk {
-            return err(format!("a block of {block} at {n0}, past the context of {}", self.ctx));
+        if k == 0 {
+            return Ok(Vec::new());
         }
+        self.block_within(n0, block)?;
+        if own.is_some() {
+            let mut seen = hs.blocks.borrow().is_some().then(super::block::Seen::default);
+            let drafts = self.flash_drafts(dr, last, k, seen.as_mut())?;
+            if let (Some(t), Some(super::block::Seen { logits, scores })) = (hs.blocks.borrow_mut().as_mut(), seen) {
+                t.push(BlockTrace::Block { pos: n0, anchor: last, drafts: drafts.clone(), logits, scores, routes: Vec::new() });
+            }
+            return Ok(drafts);
+        }
+        let (block, noise, (me, mh), rank) = block_of(&dr.p.d).ok_or_else(|| Error("a block's drafts of a head of no block".into()))?;
         let toks: Vec<u32> = std::iter::once(last).chain(std::iter::repeat_n(noise, block - 1)).collect();
         self.dev.sync()?;
         self.pos.write(0, &(n0..n0 + block).map(|x| x as i32).collect::<Vec<i32>>())?;
@@ -398,9 +433,10 @@ impl Dyn {
             // SAFETY: the table's row `prev` (prev below the vocabulary: a token), the head's slots and its logits' rows (block + 1 of them); synchronized below.
             unsafe {
                 copy_d2d_async(dr.p.slot(Slot::Proj), table.ptr + (prev as usize * rank * 2) as u64, rank * 2, s)?;
-                self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias)?;
+                self.lin_wide(markov, dr.p.slot(Slot::Proj), 1, bias, true)?;
                 self.kern.logits_add(s, row, bias, vocab)?;
                 self.kern.argmax_rows(s, row, vocab as i32, 1, dr.p.tok.ptr + (j * 4) as u64, dr.p.val.ptr + (j * 4) as u64)?;
+                self.draw_guesses(dr, &[Guess { slot: self.seq, token: n0 + 1 + j, row: 0, nth: Some(j), many: 1 }], j)?;
                 copy_d2h_async(self.host.ptr, dr.p.tok.ptr + (j * 4) as u64, 4, s)?;
             }
             self.dev.sync()?;
@@ -417,7 +453,7 @@ impl Dyn {
             }
         }
         if let Some(t) = hs.blocks.borrow_mut().as_mut() {
-            t.push(BlockTrace::Block { pos: n0, anchor: last, drafts: drafts.clone(), logits, routes });
+            t.push(BlockTrace::Block { pos: n0, anchor: last, drafts: drafts.clone(), logits, scores: Vec::new(), routes });
         }
         Ok(drafts)
     }
@@ -443,15 +479,30 @@ impl Dyn {
         if n0 == 0 {
             return err("spec_round before a prompt");
         }
-        let k = dr.k.min(VERIFY_ROWS - 1).min(self.ctx.saturating_sub(n0 + 1));
-        let drafts = self.head_drafts(dr, last, k)?;
-        self.verify_drafts(dr, last, &drafts, sampler)
+        let k = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(n0 + 1));
+        let k = self.guesses_that_fit(dr, k)?;
+        self.tell_round(sampler.as_deref(), n0 + 1, k);
+        let drafts = self.head_drafts(dr, last, k);
+        self.tell_round(None, 0, 0);
+        self.verify_drafts(dr, last, &drafts?, sampler)
+    }
+
+    /// How many of `k` guesses the head may make after the tokens the selected sequence holds, in a round of its own: all of them, but none where it guesses in blocks and has no room for a whole one
+    /// (`Dyn::block_fits`). The round then runs the model's own row alone.
+    fn guesses_that_fit(&mut self, dr: &Draft, k: usize) -> Result<usize> {
+        let block = super::block::front(&dr.p.d).map(|f| f.0).or_else(|| block_of(&dr.p.d).map(|b| b.0));
+        let Some(block) = block.filter(|_| k > 0) else { return Ok(k) };
+        // (outside the scheduler's steps: what the pass before promised, then what the host tier is owed of the blocks taken, as `hold_blocks` has it)
+        self.kv12_stepped();
+        let fits = self.block_fits(self.seq, self.n, block)?;
+        self.host_out()?;
+        Ok(if fits { k } else { 0 })
     }
 
     /// The head's k drafts after `last`: its first from its waiting row given `last` (a prompt's last row), or the one it made after `last` at the end of the round
     /// before; each next from its own streams of the draft before, at the next position.
     fn head_drafts(&self, dr: &Draft, last: u32, k: usize) -> Result<Vec<u32>> {
-        if block_of(&dr.p.d).is_some() {
+        if by_blocks(&dr.p.d) {
             return self.block_drafts(dr, last, k);
         }
         let hs = dr.head.as_ref().ok_or_else(|| Error("a head's drafts from a draft model".into()))?;
@@ -497,16 +548,24 @@ impl Dyn {
         let (rows, _) = self.head_out(n, false)?;
         let big: Vec<u32> = rows.iter().map(|r| r.0).collect();
         // (each draft's check made of its row of the pass's head rows on the GPU: `verify_rows` marked them)
-        let (out, kept) = super::accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
+        let mut sampler = sampler;
+        let (out, kept) = match self.round_tokens(&seq, sampler.as_deref_mut())? {
+            Some(made) => made,
+            None => super::accept(&seq, &big, &mut crate::sched::Step(self), sampler.as_deref_mut())?,
+        };
         self.rewind(kept + 1)?;
         self.count_round(n - 1, kept);
-        if block_of(&dr.p.d).is_some() {
+        if by_blocks(&dr.p.d) {
             // (a block head: its context of the kept rows, the round's last token and the kept drafts)
             // SAFETY: the model's Blk holds the verify pass's rows (`rewind` writes other buffers).
             unsafe { self.head_context(dr, n0, &seq[..=kept])? };
         } else {
             let next: Vec<u32> = seq[1..=kept].iter().copied().chain(out.last().copied()).collect();
-            self.head_again(dr, n0, kept, &next)?;
+            // (its last row's draft is the first of the round to come)
+            self.tell_round(sampler.as_deref(), n0 + kept + 2, 1);
+            let again = self.head_again(dr, n0, kept, &next);
+            self.tell_round(None, 0, 0);
+            again?;
         }
         self.prof_pass(n, 0)?;
         Ok(out)
@@ -516,7 +575,7 @@ impl Dyn {
     /// after it (`next`), its rows there in place of its drafts', its last row's draft the next round's first. Not a block head's (its context of the kept rows
     /// is `verify_drafts`').
     fn head_again(&self, dr: &Draft, n0: usize, kept: usize, next: &[u32]) -> Result<()> {
-        if block_of(&dr.p.d).is_some() {
+        if by_blocks(&dr.p.d) {
             return err(format!("a block draft head's rows again at {n0} ({kept} kept): its context is the verify pass's rows (`verify_drafts`), on one GPU"));
         }
         let (s, w) = (self.dev.stream, dr.p.d.width(Slot::Hid) * 2);
@@ -544,8 +603,9 @@ impl Dyn {
     /// `spec_round` drafts them on one GPU; or `given`, after the head's own first pass all the same (`spec_round_given`'s way to every count kept).
     pub fn stage_drafts(&mut self, last: u32, given: Option<&[u32]>) -> Result<Vec<u32>> {
         let Some(dr) = self.draft.take() else { return err("drafts asked of a stage that does not draft") };
-        let most = dr.k.min(VERIFY_ROWS - 1).min(self.ctx.saturating_sub(self.n + 1));
+        let most = dr.k.min(self.checked - 1).min(self.ctx.saturating_sub(self.n + 1));
         let r = match (&dr.head, given) {
+            _ if by_blocks(&dr.p.d) => err("a block draft head's round across GPUs"),
             (None, _) => err("drafts across GPUs are a draft head's of the model (a draft model's are not split)"),
             _ if self.n == 0 => err("a drafting round before a prompt"),
             (Some(_), None) => self.head_drafts(&dr, last, most),
@@ -571,10 +631,10 @@ impl Dyn {
         let Some(dr) = self.draft.take() else { return err("no draft model") };
         let r = match &dr.head {
             None => err("drafts given to a round of a draft model: a draft head's round takes them"),
-            Some(_) if self.n == 0 || drafts.len() > dr.k.min(VERIFY_ROWS - 1) => {
-                err(format!("{} drafts given after {} tokens: 1 to {} after a prompt", drafts.len(), self.n, dr.k.min(VERIFY_ROWS - 1)))
+            Some(_) if self.n == 0 || drafts.len() > dr.k.min(self.checked - 1) => {
+                err(format!("{} drafts given after {} tokens: 1 to {} after a prompt", drafts.len(), self.n, dr.k.min(self.checked - 1)))
             }
-            Some(_) => self.head_drafts(&dr, last, 1).and_then(|_| self.verify_drafts(&dr, last, drafts, None)),
+            Some(_) => self.guesses_that_fit(&dr, 1).and_then(|k| self.head_drafts(&dr, last, k)).and_then(|_| self.verify_drafts(&dr, last, drafts, None)),
         };
         self.draft = Some(dr);
         r
@@ -589,8 +649,10 @@ impl Dyn {
         let at = self.n;
         let s = self.step(token)?;
         let Some((dr, hs)) = self.draft.as_ref().and_then(|d| d.head.as_ref().map(|h| (d, h))) else { return err("a step followed by no draft head") };
-        if block_of(&dr.p.d).is_some() {
-            return err("a step followed by a block head: its context is a pass's rows (`head_context`)");
+        if by_blocks(&dr.p.d) {
+            // SAFETY: the step's one row left its taps in Blk's first row, and has run (its sample was read).
+            unsafe { self.head_context(dr, at, &[token])? };
+            return Ok(s);
         }
         let w = dr.p.d.width(Slot::Hid) * 2;
         // SAFETY: the step's row is the first of the model's state slot (its pass ran on the engine's stream); the head's Hid holds a row at least.
@@ -604,7 +666,7 @@ impl Dyn {
     pub fn head_guesses(&mut self, last: u32, k: usize) -> Result<Vec<u32>> {
         let Some(dr) = self.draft.take() else { return err("guesses asked of an engine without a draft head") };
         let most = k.min(self.ctx.saturating_sub(self.n + 1));
-        let r = self.head_drafts(&dr, last, most);
+        let r = self.guesses_that_fit(&dr, most).and_then(|k| self.head_drafts(&dr, last, k));
         self.draft = Some(dr);
         r
     }
@@ -664,8 +726,68 @@ impl Kept {
     }
 }
 
-/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N]` (development): how many of its draft head's guesses the
-/// model in DIR keeps. PROMPTS.json: a list of {"kind", "text"} (a user's message each, through the model's chat template; "thinking": the template's own way
+/// The model in `dir` with the block draft model in `at` beside it making `k` guesses after each of its steps, none of them checked (`block::checks_its_guesses`): its experts in the expert cache of
+/// `places` a layer, those not there in the computer's memory; all on the GPU where None.
+#[cfg(feature = "dev")]
+fn load_unchecked(dir: &std::path::Path, at: &std::path::Path, o: &super::Opts, k: usize, places: Option<usize>) -> Result<Dyn> {
+    use super::split::{Kept as Apart, KeptIn, OneGpuLoad};
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let one = super::split::one_gpu(&crate::runtime::describe::describe_dir_of(dir, &m)?.0)?;
+    let (level, store) = (o.layout.unwrap_or(super::Layout::Tiered), crate::offload::ExpertStore::new());
+    let experts = match (places, one.kept) {
+        (None, _) => None,
+        (Some(places), KeptIn::Cache) => Some(Apart::Cache(crate::hbg_store::HbCaching { places, ram: None, offload: Default::default(), dense: 0 })),
+        (Some(places), KeptIn::Store) => Some(Apart::Store(places, &store)),
+        (Some(_), KeptIn::Gpu) => return err("--places: this model's loader keeps every expert on the GPU"),
+    };
+    super::block::UNCHECKED.with(|u| u.set(true));
+    let load = OneGpuLoad { o: super::Opts { layout: Some(level), ..o.clone() }, level, draft: Some((at, k)), head: None, experts, saved: None, embed: false };
+    let e = (one.load)(dir, &m, &load);
+    super::block::UNCHECKED.with(|u| u.set(false));
+    e
+}
+
+/// The Markov head of a block draft model of a checkpoint of its own, both tables (tokens x rank) read from it: its choice among the whole vocabulary, which the engine makes among the largest
+/// logits of a row (`runtime::drafter`).
+#[cfg(feature = "dev")]
+struct Markov {
+    before: Vec<f32>,
+    after: Vec<f32>,
+    rank: usize,
+    /// The rows looked at, and those whose choice among the whole vocabulary was the engine's.
+    of: usize,
+    same: usize,
+}
+
+#[cfg(feature = "dev")]
+impl Markov {
+    fn of(at: &std::path::Path) -> Result<Option<Markov>> {
+        let c = crate::runtime::config::ModelConfig::load(at)?;
+        let Some(rank) = c.num("markov_rank").filter(|&r| r > 0) else { return Ok(None) };
+        let ck = glyd_gpu::safetensors::Checkpoint::open(at).map_err(|e| Error(format!("{}: {e}", at.display())))?;
+        let read = |n: usize| crate::hb_pack::read_f32(&ck, &format!("markov_head.markov_w{n}.weight"), &Default::default()).map(|x| x.0);
+        Ok(Some(Markov { before: read(1)?, after: read(2)?, rank, of: 0, same: 0 }))
+    }
+
+    /// The rows of a block whose guesses after `anchor` were `drafts`, from their `logits`: each row's largest sum of its logit and the Markov head's part after the token before it.
+    fn add(&mut self, anchor: u32, drafts: &[u32], logits: &[Vec<f32>]) {
+        let r = self.rank;
+        for (j, (&chosen, z)) in drafts.iter().zip(logits).enumerate() {
+            let last = if j == 0 { anchor } else { drafts[j - 1] } as usize;
+            let p = &self.before[last * r..(last + 1) * r];
+            let score = |t: usize| z[t] + self.after[t * r..(t + 1) * r].iter().zip(p).map(|(a, b)| a * b).sum::<f32>();
+            let best = (0..z.len()).map(|t| (t, score(t))).fold((0, f32::NEG_INFINITY), |b, x| if x.1 > b.1 { x } else { b });
+            self.of += 1;
+            self.same += (best.0 == chosen as usize || best.1 == score(chosen as usize)) as usize;
+        }
+    }
+}
+
+/// `glyd-engine headkeep DIR PROMPTS.json [--k 3] [--tokens 256] [--temperature 0,0.7] [--ctx N] [--draft DIR [--places N] [--every-token N] [--against RELEASE]]` (development): how many of its draft head's guesses the
+/// model in DIR keeps. `--draft`: a block draft model's in the head's place, beside experts in an expert cache of `--places` a layer too; and of the first `--every-token` places of each reply, how often a
+/// Markov head's choice among the row's largest logits is the one among the whole vocabulary. `--against`: the first greedy replies' blocks held to the CPU reference on the draft model's own weights, its own
+/// embedding among them where it holds one, with the head (and else the embedding) of the model's release in RELEASE, and the guesses of other readings of its config (`apart`); `--plant mask`: the engine
+/// reads the model's row of the mask token in the place of the draft model's own, which those blocks have to show. PROMPTS.json: a list of {"kind", "text"}, or of texts alone (a user's message each, through the model's chat template; "thinking": the template's own way
 /// where it is absent). For each prompt and temperature the model writes a reply by its plain steps, and before each step its head guesses the next k tokens from the
 /// state a drafting round would give it (`head_guesses`): a guess is kept where it and every guess before it is the token the model then writes, greedy or drawn, which is
 /// a drafting round's own rule (`accept`). The counts by prompt as each reply ends, then by kind and temperature.
@@ -684,21 +806,42 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
         .split(',')
         .map(|x| x.trim().parse().map_err(|_| Error(format!("--temperature {x}: a number"))))
         .collect::<Result<_>>()?;
-    let o = super::Opts { ctx: a.num("ctx", 8192usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout: a.layout()? };
+    let o = super::Opts { ctx: a.num("ctx", 8192usize)?, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: a.layout()? };
     let tok = crate::tok::Tok::load(dir)?;
     let chat = crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?;
-    let mut e = load_joined(dir, &o, k)?;
+    // (one stored quantized is read as its 16-bit copy, as a user's start reads it)
+    let named = a.flag("draft").map(|d| crate::quantized::resolve(d, &|s: &str| println!("{s}"), false).map(|r| r.unwrap_or_else(|| d.to_string())));
+    let named = named.transpose().map_err(|r| Error(r.what))?;
+    let beside = named.as_deref().map(std::path::Path::new);
+    let whole: usize = a.num("every-token", 0usize)?;
+    let mut markov = beside.filter(|_| whole > 0).map(Markov::of).transpose()?.flatten();
+    let mut e = match beside {
+        Some(at) => load_unchecked(dir, at, &o, k, a.flag("places").map(|_| a.num("places", 0usize)).transpose()?)?,
+        None => load_joined(dir, &o, k)?,
+    };
     println!("{}: loaded in {:.1} s", dir.display(), t0.elapsed().as_secs_f64());
+    let mut against = match (beside, a.flag("against")) {
+        (Some(at), Some(release)) => Some(super::apart::Against::of(dir, at, std::path::Path::new(release))?),
+        (None, Some(_)) => return err("--against: of a block draft model beside the model (--draft DIR)"),
+        _ => None,
+    };
+    match (a.flag("plant"), &e.kblock) {
+        (None, _) => {}
+        (Some("mask"), Some(b)) if against.is_some() && b.has_own_rows() => b.astray.set(Some(super::block::Astray::Mask)),
+        (Some(x), _) => return err(format!("headkeep --plant {x}: mask, beside --against, of a draft model with a row of the embedding of its own")),
+    }
     let eos = e.big.d.eos.clone();
     let mut by: std::collections::BTreeMap<(String, String), Kept> = std::collections::BTreeMap::new();
     for (i, p) in asked.iter().enumerate() {
-        let (kind, text) = (p["kind"].as_str().unwrap_or("text").to_string(), p["text"].as_str().unwrap_or_default());
+        let (kind, text) = (p["kind"].as_str().unwrap_or("text").to_string(), p["text"].as_str().or(p.as_str()).unwrap_or_default());
         let ids = tok.encode_with(&chat.render(&[crate::chat::Message::new("user", text)], true, p["thinking"].as_bool())?, false)?;
         for &t in &temperatures {
             e.reset()?;
             let mut sampler = Sampler::new(Params { temperature: t, seed: 1 + i as u64, ..Params::default() }, &ids);
             let draw = |e: &mut Dyn, s: &mut Sampler| crate::sched::draw_row(&mut crate::sched::Step(e), 0, s).map(|x| x.0);
             e.row_procs = vec![sampler.proc()];
+            let mut read = against.as_mut().filter(|x| t == 0.0 && x.reads(0));
+            e.trace_head(read.is_some());
             let mut s = e.prefill(&ids)?;
             let (mut out, mut guesses) = (Vec::new(), Vec::new());
             while out.len() < tokens && e.n + k + 1 < e.ctx {
@@ -707,20 +850,50 @@ pub fn keep(a: &crate::args::Args) -> Result<()> {
                 if eos.contains(&(next as i64)) {
                     break;
                 }
+                // (the contexts of the prompt and of the step before)
+                let reads = read.as_ref().is_some_and(|x| x.reads(out.len()));
+                if let Some(x) = read.as_mut().filter(|_| reads) {
+                    x.add(e.trace_block(), out.len())?;
+                }
+                let marks = markov.is_some() && guesses.len() < whole;
+                e.trace_head(reads || marks);
                 guesses.push(e.head_guesses(next, k)?);
+                let blocks = e.trace_block();
+                if let (Some(m), true) = (markov.as_mut(), marks) {
+                    for b in &blocks {
+                        if let BlockTrace::Block { anchor, drafts, logits, .. } = b {
+                            m.add(*anchor, drafts, logits);
+                        }
+                    }
+                }
+                if let Some(x) = read.as_mut().filter(|_| reads) {
+                    x.add(blocks, out.len())?;
+                }
+                e.trace_head(reads);
                 e.row_procs = vec![sampler.proc()];
                 s = e.step_followed(next)?;
             }
             let c = Kept::of(&out, &guesses, k);
             println!("{kind} [{i}] of {} tokens at temperature {t}, {} written: {}", ids.len(), out.len(), c.line());
+            if let Some(x) = read {
+                e.trace_head(false);
+                x.end(&out)?;
+            }
             by.entry((kind.clone(), format!("{t}"))).or_default().add(&c);
         }
     }
     for ((kind, t), c) in &by {
         println!("KEPT {kind}, temperature {t}: {}", c.line());
     }
+    if let Some(m) = markov {
+        println!("WHOLE the Markov head's choice among a row's largest logits is the one among the vocabulary in {} of {} rows", m.same, m.of);
+    }
+    let held = against.is_none_or(|x| x.say());
     println!("done in {:.1} s", t0.elapsed().as_secs_f64());
-    Ok(())
+    match held {
+        true => Ok(()),
+        false => err("the draft model's rows are not the reference's"),
+    }
 }
 
 /// A sequence as the draft head read it: each row's token and the model's state there, and the head's guess after the rows a pass ended at.
@@ -752,7 +925,7 @@ pub fn cost(a: &crate::args::Args) -> Result<()> {
         .map(|x| x.trim().parse().map_err(|_| Error(format!("--users {x}: a number"))))
         .collect::<Result<_>>()?;
     let (most, steps) = (users.iter().copied().max().unwrap_or(1).max(1), a.num("steps", 64usize)?);
-    let o = super::Opts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: a.layout()? };
+    let o = super::Opts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 256usize)?, part: 0, graph: true, device: 0, layout: a.layout()? };
     let (tok, chat) = (crate::tok::Tok::load(dir)?, crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?);
     let prompts: Vec<Vec<u32>> = asked
         .iter()
@@ -938,11 +1111,14 @@ pub(super) fn load_of(dir: &std::path::Path, o: &super::Opts, k: Option<usize>) 
 /// whose passes begin at positions 0, 3 and 7. Those rows are held to the same rows read by their picks too, and such a run that holds none of them fails. With `--split` (the `qwen4x` case), (1) again with the model's
 /// layers in stages (src/dynamic/split.rs; GPU 0 for each where `--devices` is not given), its head on the last: the tokens and rows the model's alone, and
 /// each round's tokens the one-GPU drafted engine's (the head drafts there as on one GPU). `CASE+q4`: the case's model with its tables on the host stored
-/// at 4 bits (the reference reads the values they decode to). An error where any fails.
+/// at 4 bits (the reference reads the values they decode to). `CASE+block`, `+block-mean`, `+spark` and `+wide` (`logits::block_beside`): a small random block draft model beside the case's model in
+/// the head's place, plain, reading the mean of several residual streams, causal with a Markov head and sinks, and that one in a release's shapes; `CASE+own`: the causal one with an embedding in its own
+/// files whose row of the mask token is not the model's. `--plant` (`block::Astray`): a mistake in what such a draft model reads or chooses among, which has to be seen. An error where any fails.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     // (CASE+q4: its tables on the host stored at 4 bits, `logits::tables_at_4_bits`)
     let (case, q4) = crate::logits::q4_case(a.need(1, "CASE")?);
+    let beside = crate::logits::block_beside(case).is_some();
     let make: fn(&std::path::Path) -> Result<()> = match case {
         "qwen4x" => crate::logits::qwen4x_mtp_random,
         "glm-dsa" => |d| crate::logits::glm_dsa_mtp_random(d, false),
@@ -951,9 +1127,13 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         "deepseek-v41" => crate::logits::deepseek_v41_random,
         "qwen35" => crate::logits::qwen35_mtp_random,
         "nemotron-h" => crate::kcheck_nh::random_mtp,
+        "dense" => |d| crate::logits::dense_random(d).and_then(|_| crate::logits::block_drafter_random(d, &d.join(DRAFTER))),
+        "muse-glimmer" => |d| crate::logits::muse_glimmer_random(d).and_then(|_| crate::logits::plain_block_drafter_random(d, &d.join(DRAFTER))),
+        // (CASE+block: the case's model and a block draft model beside it, made below)
+        _ if beside => |_| Ok(()),
         _ => {
             return err(format!(
-                "draftcheck {case}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h (each family's random model with its MTP layer or DSpark drafter)"
+                "draftcheck {case}: the draft heads' cases are qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41, qwen35 and nemotron-h (each family's random model with its MTP layer or DSpark drafter), dense and muse-glimmer (with a block draft model of its own), and CASE+block (the model of the logits case CASE with one)"
             ))
         }
     };
@@ -962,15 +1142,32 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let chunk: usize = a.num("chunk", 64usize)?;
     let split = super::split::split_args(a)?;
     let sim = a.has("sim");
+    let plant = match a.flag("plant") {
+        None => None,
+        Some("candidates") => Some(super::block::Astray::Candidates),
+        Some("scores") => Some(super::block::Astray::Scores),
+        Some("taps") => Some(super::block::Astray::Taps),
+        Some("mask") => Some(super::block::Astray::Mask),
+        Some("cut") => Some(super::block::Astray::Cut),
+        Some(x) => {
+            return err(format!(
+                "draftcheck --plant {x}: candidates (each row's best token left out of them), scores (the two tables of pairs changed about), taps (each read before its layer's output is added), mask (the \
+                 model's row of the mask token in the place of the draft model's own) or cut (a block whose rows read each other in both directions cut to the guesses asked)"
+            ))
+        }
+    };
     if sim && !["deepseek-v4", "deepseek-v41"].contains(&case) {
         return err(format!("draftcheck {case} --sim: the release's simulated quantizations are the compressed attention's (deepseek-v4, deepseek-v41)"));
     }
     let dir = std::env::temp_dir().join(format!("glyd-draftcheck-{}", std::process::id()));
     make(&dir)?;
+    if beside {
+        crate::logits::draft_model(case, &dir)?;
+    }
     if q4 {
         crate::logits::tables_at_4_bits(&dir, &|_| true)?;
     }
-    let r = check_on(case, &dir, level, (k, tokens, chunk), &split, sim);
+    let r = check_on(case, &dir, level, (k, tokens, chunk), &split, sim, plant);
     std::fs::remove_dir_all(&dir).ok();
     let (bits_ok, held_ok) = r?;
     if !(bits_ok && held_ok) {
@@ -1101,6 +1298,14 @@ fn sampled_drafts(drafted: &mut Dyn, staged: Option<&mut super::split::Split>, p
     Ok(ok_all)
 }
 
+/// How far a row that the model leaves a block draft model may be from the reference model's own, a share of its size, in the middle one of a run's rows.
+#[cfg(feature = "dev")]
+const TAPS_OFF: f64 = 0.1;
+
+/// Where a case's block draft model of its own checkpoint is, in the case's directory (`draftcheck`'s `dense`, `muse-glimmer`).
+#[cfg(feature = "dev")]
+const DRAFTER: &str = "drafter";
+
 /// The model of `case` in `dir` alone, and drafting with its head `k` tokens a round, each by its family's loader (`sim`: the compressed attention's model
 /// with the release's simulated quantizations, else without).
 #[cfg(feature = "dev")]
@@ -1116,6 +1321,20 @@ fn engines(case: &str, dir: &std::path::Path, o: &super::Opts, k: usize, sim: bo
             let level = o.layout.unwrap_or(super::Layout::Tiered);
             (super::nemotron::load(dir, o, level)?, super::nemotron::load_drafting(dir, o, level, k)?)
         }
+        "dense" | "muse-glimmer" => {
+            let m = crate::runtime::config::ModelConfig::load(dir)?;
+            (super::dense::load_of(dir, &m, o)?, super::dense::load_drafting(dir, &m, o, &dir.join(DRAFTER), k)?)
+        }
+        // (at the level the options hold: `load_dyn` asks a name for the families whose experts have one of their own)
+        _ if crate::logits::block_beside(case).is_some() => {
+            let level = match o.layout {
+                Some(super::Layout::Int6) => "kestrel",
+                Some(super::Layout::Int5) => "linnet",
+                Some(super::Layout::Int4) => "wren",
+                _ => "penguin",
+            };
+            (crate::logits::load_dyn(case, dir, o, level)?, crate::logits::load_drafting_dyn(case, dir, o, k)?)
+        }
         _ => (super::glm::load_plain(dir, o)?, super::glm::load_plain_drafting(dir, o, k)?),
     })
 }
@@ -1130,18 +1349,45 @@ fn check_on(
     (k, tokens, chunk): (usize, usize, usize),
     split: &(Vec<usize>, Vec<i32>),
     sim: bool,
+    plant: Option<super::block::Astray>,
 ) -> Result<(bool, bool)> {
     use crate::logits::{compare, level_layout, Bound, Fixture, HeadRef, HeadRow, Row};
     let layout = level_layout(level)?;
-    let o = super::Opts { ctx: 1024, chunk, graph: true, device: 0, layout };
-    let fx = Fixture::read(&crate::packcheck::source_dir().join(format!("tests/logits/{case}.json.gz")))?;
+    let o = super::Opts { ctx: 1024, chunk, part: 0, graph: true, device: 0, layout };
+    let fx = Fixture::read(&crate::packcheck::source_dir().join(format!("tests/logits/{}.json.gz", crate::logits::case_of_form(case))))?;
     let bound = fx.bounds.first().map(|b| b.bound.clone()).ok_or_else(|| Error(format!("the {case} fixture has no bound")))?;
     let (mut plain, mut drafted) = engines(case, dir, &o, k, sim)?;
+    // (a head that goes on from every row's state has a prompt's pass run all its rows to the end: the model alone does too, else its last row is made by the kernels of a few rows, whose last bits are others)
+    if !drafted.reads_few() {
+        plain.few.way.set(super::read_rows::Way::Whole);
+    }
     // (a block head drafts at most its block a round)
     let own_k = match drafted.draft.as_ref().map(|x| &x.p.d) {
-        Some(h) => block_of(h).map_or(k, |b| k.min(b.0)),
+        Some(h) => block_of(h).map(|b| b.0).or(super::block::front(h).map(|(b, _, first, _)| b - first)).map_or(k, |b| k.min(b)),
         None => k,
     };
+    if plant == Some(super::block::Astray::Taps) {
+        if !dir.join(DRAFTER).is_dir() {
+            return err(format!("draftcheck {case} --plant taps: the taps of a block draft model of a checkpoint of its own"));
+        }
+        super::block::taps_before_the_add(&mut drafted.big.d);
+    } else if plant == Some(super::block::Astray::Mask) {
+        match &drafted.kblock {
+            Some(b) if b.has_own_rows() => b.astray.set(plant),
+            _ => return err(format!("draftcheck {case} --plant mask: its draft model has no row of the embedding of its own (CASE+own's has)")),
+        }
+    } else if plant == Some(super::block::Astray::Cut) {
+        let front = drafted.draft.as_ref().and_then(|x| super::block::front(&x.p.d).map(|f| (f.0 - f.2, super::block::cuts(&x.p.d))));
+        match (&drafted.kblock, front) {
+            (Some(b), Some((guesses, false))) if own_k < guesses => b.astray.set(plant),
+            _ => return err(format!("draftcheck {case} --plant cut: a drafter whose rows read each other in both directions (CASE+block's do) and fewer guesses than its block makes")),
+        }
+    } else if plant.is_some() {
+        match &drafted.kblock {
+            Some(b) if drafted.draft.as_ref().and_then(|x| super::block::front(&x.p.d)).is_some_and(|f| f.3.is_some()) => b.astray.set(plant),
+            _ => return err(format!("draftcheck {case} --plant: its drafter chooses among no pairs (the dense case's does)")),
+        }
+    }
     let vocab = plain.big.d.vocab;
     let mut staged = match split {
         (cuts, _) if cuts.is_empty() => None,
@@ -1288,7 +1534,8 @@ fn check_on(
         bits_ok &= sampled_drafts(&mut drafted, staged.as_mut(), &[&short, &long], tokens)?;
     }
     if !blocks.is_empty() {
-        held_ok &= blocks_held(dir, &blocks, &fx, &bound, sim)?;
+        held_ok &=
+            blocks_held(dir, &blocks, &fx, &bound, sim, layout.filter(|l| matches!(l, super::Layout::Int6 | super::Layout::Int5 | super::Layout::Int4)))?;
         return Ok((bits_ok, held_ok));
     }
     let w = passes.first().map_or(0, |p| p.streams.len() / p.tokens.len().max(1));
@@ -1451,13 +1698,28 @@ fn first_apart(plain: &mut Dyn, drafted: &mut Dyn, prompt: &[u32]) -> Result<Opt
 /// are not simulated: `sim` says the figures alone, as logitscheck's third part); the figures on the reference's own choices said beside them, and the model's
 /// taps against the reference model's own of each sequence's tokens (`logits::ref_taps`: where the taps are) with the head on those.
 #[cfg(feature = "dev")]
-fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits::Fixture, bound: &crate::logits::Bound, sim: bool) -> Result<bool> {
+fn blocks_held(
+    dir: &std::path::Path,
+    blocks: &[BlockTrace],
+    fx: &crate::logits::Fixture,
+    bound: &crate::logits::Bound,
+    sim: bool,
+    lossy: Option<super::Layout>,
+) -> Result<bool> {
     use crate::logits::{compare, Bound, Fixture, Row};
-    let (embed, head, mut ds) = crate::logits::ref_dspark(dir)?;
+    use crate::runtime::kinds::{Body, Ffn};
+    // (a block draft model of its own checkpoint, `draftcheck`'s: the logits held are those of the model's head alone, `Drafted::base`)
+    let own_dir = Some(dir.join(DRAFTER)).filter(|d| d.is_dir());
+    let (embed, head, mut ds) = match &own_dir {
+        // (at a lossy level its matrices are the ones the engine holds, decoded, as `check_on` has a head's)
+        Some(x) => crate::logits::ref_drafter(dir, x, lossy)?,
+        None => crate::logits::ref_dspark(dir)?,
+    };
+    let form = ds.head.dspark.clone().ok_or_else(|| Error("a block head without its form".into()))?;
     let widen = |v: &[u16]| -> Vec<f32> { v.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect() };
     let block = ds.head.dspark.as_ref().map_or(1, |x| x.block).max(1);
     let width = ds.head.dspark.as_ref().map_or(0, |x| x.targets.len()) * ds.hidden;
-    let moe: Vec<usize> = (0..ds.blocks.len()).filter(|&b| matches!(ds.blocks[b].block.body, crate::runtime::kinds::Body::Ffn(_))).collect();
+    let moe: Vec<usize> = (0..ds.blocks.len()).filter(|&b| matches!(ds.blocks[b].block.body, Body::Ffn(Ffn::Moe(_)))).collect();
     // (each sequence: its tokens and the model's taps by position, and its blocks (the context they read, their trace))
     struct SeqOf<'a> {
         tokens: Vec<u32>,
@@ -1489,9 +1751,21 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
             }
         }
     }
+    #[derive(Default)]
+    struct PairsSeen {
+        rows: usize,
+        chosen: usize,
+        candidates: usize,
+        others: usize,
+        /// The largest difference of the reference's logits between a candidate only it has and one only the head has.
+        apart: f32,
+        most: f32,
+    }
+    let mut pairs = PairsSeen::default();
+    let mut rows_of = std::collections::BTreeSet::new();
     // (the head on a context: each draft's logits on the head's own choices, on the reference's own, and the counts apart; `take`: on the head's choices)
     let mut draft_on = |c: &[Vec<f32>], t: &BlockTrace, take: bool| -> Result<(Vec<Vec<f32>>, usize, usize, Vec<u32>)> {
-        let BlockTrace::Block { anchor, drafts, logits, routes, .. } = t else { unreachable!() };
+        let BlockTrace::Block { anchor, drafts, logits, scores, routes, .. } = t else { unreachable!() };
         if routes.len() != moe.len() {
             return err(format!("{} blocks of experts traced of the head's {}", routes.len(), moe.len()));
         }
@@ -1500,6 +1774,11 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
             ds.blocks[b].take = if take { ids.chunks(k).map(|r| r.iter().map(|&e| e as usize).collect()).collect() } else { Default::default() };
             ds.blocks[b].routed = Some(Vec::new());
         }
+        // (the reference's block is whole, so that one the engine cut has to be the first rows of it; where a drafter that reads both ways is cut by hand, the reference is cut with it)
+        if let Some(x) = ds.head.dspark.as_mut().filter(|_| own_dir.is_some() && super::block::cut_asked() == Some(2)) {
+            x.block = form.block - form.guesses() + logits.len();
+        }
+        rows_of.insert(logits.len());
         let r = ds.draft_taking(c, *anchor, &embed, &head, if take { drafts } else { &[] })?;
         let (mut rows, mut apart) = (0, 0);
         for &b in &moe {
@@ -1508,20 +1787,50 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
             apart += rt.iter().filter(|x| x.own.iter().collect::<std::collections::BTreeSet<_>>() != x.ids.iter().collect()).count();
             ds.blocks[b].take.clear();
         }
-        let m = logits.len().min(r.logits.len());
-        Ok((r.logits[..m].to_vec(), rows, apart, r.tokens))
+        // (a choice among pairs: the engine's candidates and their scores after its own token before them against the reference's; its token its best one's)
+        for (j, s) in scores.iter().enumerate().take(if take { drafts.len() } else { 0 }) {
+            let best = s.iter().fold(None, |b: Option<&(u32, f32)>, x| if b.is_none_or(|b| x.1 > b.1) { Some(x) } else { b });
+            pairs.rows += 1;
+            pairs.chosen += (best.map(|b| b.0) == Some(drafts[j])) as usize;
+            let own: std::collections::BTreeSet<usize> = s.iter().map(|x| x.0 as usize).collect();
+            let only =
+                r.logits[j].iter().enumerate().filter(|x| x.1.is_finite() && !own.contains(&x.0)).map(|x| r.base[j][x.0]).fold(f32::NEG_INFINITY, f32::max);
+            for &(c, z) in s {
+                match r.logits[j].get(c as usize) {
+                    Some(w) if w.is_finite() => pairs.most = pairs.most.max((z - w).abs()),
+                    _ => {
+                        pairs.others += 1;
+                        pairs.apart = pairs.apart.max(only - r.base[j].get(c as usize).copied().unwrap_or(f32::NEG_INFINITY));
+                    }
+                }
+            }
+            pairs.candidates += s.len();
+        }
+        let r_logits = if own_dir.is_some() { r.base } else { r.logits };
+        let m = logits.len().min(r_logits.len());
+        Ok((r_logits[..m].to_vec(), rows, apart, r.tokens))
     };
     let (mut engine, mut on_choices, mut own, mut on_ref) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // (a long run's blocks: about 64 of them, evenly spread over the run)
+    let every = (seqs.iter().map(|s| s.blocks.len()).sum::<usize>() / 64).max(1);
+    let mut of_run = 0;
     let (mut passes, mut routes_apart, mut routed, mut tokens_apart, mut taps_rel) = (0, 0, 0, 0, Vec::new());
     for s in &seqs {
         // (the reference model's own taps of the sequence's tokens: each row's difference from the model's relative to its size, L2)
-        let want = crate::logits::ref_taps(dir, &s.tokens)?;
+        let want = match &own_dir {
+            Some(_) => crate::logits::ref_taps_beside(dir, &s.tokens, &form)?,
+            None => crate::logits::ref_taps(dir, &s.tokens)?,
+        };
         for (a, b) in s.taps.iter().zip(&want) {
             let (d, n) = a.iter().zip(b).fold((0f64, 0f64), |(d, n), (x, y)| (d + ((x - y) as f64).powi(2), n + (*y as f64).powi(2)));
             taps_rel.push((d / n.max(1e-30)).sqrt());
         }
         for (c, t) in &s.blocks {
             let BlockTrace::Block { pos, drafts, logits, .. } = t else { unreachable!() };
+            of_run += 1;
+            if of_run % every != 0 {
+                continue;
+            }
             passes += 1;
             let (r, rows, apart, _) = draft_on(c, t, true)?;
             (routed, routes_apart) = (routed + rows, routes_apart + apart);
@@ -1543,8 +1852,9 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
         Bound::Bits => "bits".into(),
     };
     println!(
-        "{} the DSpark head against the CPU reference on its own choices, {passes} blocks ({} drafts): KL mean {:.2e} max {:.2e}, best token {}/{}, largest logit difference {:.4}; bound {bound_s}{}{}",
+        "{} the {} against the CPU reference on its own choices, {passes} blocks ({} drafts): KL mean {:.2e} max {:.2e}, best token {}/{}, largest logit difference {:.4}; bound {bound_s}{}{}",
         if sim { "SAID" } else if v.ok { "PASS" } else { "FAIL" },
+        if own_dir.is_some() { "block draft model" } else { "DSpark head" },
         engine.len(),
         v.mean_kl,
         v.max_kl,
@@ -1554,6 +1864,7 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
         if sim { " (the release's quantizations simulated: not judged)" } else { "" },
         if v.notes.is_empty() { String::new() } else { format!(" ({})", v.notes.join("; ")) }
     );
+    println!("     the rows of a block that guess: {rows_of:?} of {}", form.guesses());
     println!(
         "     on the reference's own choices: KL mean {:.2e} max {:.2e}, best token {}/{}; its experts apart from the head's at {routes_apart} of {routed} rows, its drafts at {tokens_apart} of {}",
         raw.mean_kl,
@@ -1576,7 +1887,34 @@ fn blocks_held(dir: &std::path::Path, blocks: &[BlockTrace], fx: &crate::logits:
         taps.top1.0,
         taps.top1.1
     );
-    Ok(sim || v.ok)
+    // (a block draft model's taps are placed in the model's own operations, whatever its layers are (`block::taps`): where the model's matrices are the release's they are held to the reference's)
+    let taps_ok = own_dir.is_none() || lossy.is_some() || !taps_rel.is_empty() && at(0.5) <= TAPS_OFF;
+    if own_dir.is_some() && lossy.is_none() {
+        println!(
+            "{} the model's taps are the reference model's: a row's median difference {:.2e} of its size, of {TAPS_OFF} at most",
+            if taps_ok { "PASS" } else { "FAIL" },
+            at(0.5)
+        );
+    }
+    // (a score is a logit and a product of rank values: its difference is held to the logits' own largest, a product's beside it. Of two
+    // tokens that the head and the reference rank the other way about, the logits lie no farther apart than both differ from the reference's together: twice it)
+    let pairs_ok = pairs.chosen == pairs.rows && pairs.apart <= 2.0 * v.max_dlogit && pairs.most <= 4.0 * v.max_dlogit.max(0.01);
+    if form.flash.as_ref().is_some_and(|f| f.pairs.is_some()) {
+        println!(
+            "{} the choice among pairs on its own choices: {} rows, the token its best candidate's in {}; {} of {} candidates not the reference's, the farthest {:.4} apart from one it has in its place (at most {:.4}), the largest difference of a score {:.4} (at most {:.4})",
+            if pairs_ok && pairs.rows > 0 { "PASS" } else { "FAIL" },
+            pairs.rows,
+            pairs.chosen,
+            pairs.others,
+            pairs.candidates,
+            pairs.apart,
+            2.0 * v.max_dlogit,
+            pairs.most,
+            4.0 * v.max_dlogit.max(0.01)
+        );
+        return Ok(v.ok && pairs_ok && pairs.rows > 0 && taps_ok);
+    }
+    Ok(sim || v.ok && taps_ok)
 }
 
 /// The head's rows of each sequence (a row at position 0 begins one), and where each pass's last row is among them.

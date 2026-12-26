@@ -59,7 +59,7 @@ fn a_dense_model_larger_than_the_gpu_keeps_its_last_layers_in_the_computers_memo
     let sl = s.plan.chosen.as_ref().and_then(|c| c.load.as_ref()).expect("served, it loads");
     let ss = sl.spread.as_ref().unwrap();
     assert!(sl.users == 4 && ss.dense_only() && ss.dense > layers && sl.gpu_total() <= sl.free, "{sl:?}");
-    assert_eq!((ss.dense, ss.dense_bytes, sl.context, sl.kv), (18, 3_871_290_123, 4096, 2_014_758_915));
+    assert_eq!((ss.dense, ss.dense_bytes, sl.context, sl.kv), (18, 3_871_290_123, 4096, 2_005_842_435));
     assert!(sl.reserve + sl.guesses >= reserve_of(sl.free) + (512 << 20), "{sl:?}");
     // a card that holds a level whole: as before, nothing in the computer's memory
     let g = fit(model, "rtx4090");
@@ -109,6 +109,11 @@ fn the_server_command_fit_prints_is_of_a_servers_plan() {
     assert_eq!((command(&run, "serve"), command(&run, "helm")), (command(&server, "serve"), command(&server, "helm")));
     assert!(command(&run, "serve").unwrap().contains(":wren --context "), "{}", run.text);
     assert!(run.text.contains("  on this computer: glyd run ") && run.text.contains("  as a server, which keeps more for each user"), "{}", run.text);
+    // (a release on this computer at a level `glyd pack` saves: what the save takes on the disk, its weights' bytes)
+    let (pack, weights) = (&run.json["pack"], run.json["weights_bytes"].as_u64().unwrap());
+    assert_eq!((pack["level"].as_str(), pack["shared_bytes"].as_u64()), (Some("linnet"), Some(0)), "{}", run.text);
+    assert!(pack["disk_bytes"].as_u64().unwrap().abs_diff(weights) * 50 <= weights, "{pack} where the weights are {weights} bytes");
+    assert!(run.text.contains("note: a pack of it at linnet (glyd pack "), "{}", run.text);
     // (a server's plan has the server's command alone, as before)
     assert!(command(&server, "run").is_none() && server.text.contains("  on this computer: glyd serve "), "{}", server.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());

@@ -106,6 +106,11 @@ impl Config {
         self.layers as u64 * self.layer_matrix_bytes() + 2 * self.vocab as u64 * self.hidden as u64 * if self.tie { 1 } else { 2 }
     }
 
+    /// What one layer's feed-forward takes in bf16: its gate, up and down.
+    pub fn mlp_bytes(&self) -> u64 {
+        2 * 3 * self.inter as u64 * self.hidden as u64
+    }
+
     /// What one layer's matrices take in bf16: its attention's q, k, v and o and its MLP's gate, up and down.
     pub fn layer_matrix_bytes(&self) -> u64 {
         let (h, d, i, kv) = (self.hidden as u64, self.head_dim as u64, self.inter as u64, self.kv_heads as u64);
@@ -160,6 +165,10 @@ pub struct PackBuf {
     /// The whole matrix's rows where this pack is this GPU's heads' rows of an attention's projection (src/dynamic/heads.rs: nothing is gathered after its
     /// product); 0: not so.
     pub heads_of: usize,
+    /// Whether it is a draft model's own: its products make guesses, each of which the model checks, so that their last bits part no reply from the one without them (`Dyn::drafts_tile_takes`).
+    pub guesses: bool,
+    /// The same matrix in bf16, where the plan has room for it (`LoadPlan::copies`): what its products of a few rows read in the codes' place (`SkinnyKern::whole`). None of `bytes`, which are the pack's.
+    pub unpacked: std::sync::OnceLock<Buf>,
     _bufs: [Buf; 3],
 }
 
@@ -1024,6 +1033,8 @@ impl PackBuf {
             bytes: bufs.iter().map(|b| b.bytes).sum(),
             tp_rows: 0,
             heads_of: 0,
+            guesses: false,
+            unpacked: Default::default(),
             _bufs: bufs,
         }
     }
@@ -1062,9 +1073,22 @@ impl PackBuf {
         }
     }
 
+    /// Whether its bytes are its own, there from the start and as long as it is: not a `view`, whose bytes come and go, nor a `shape_only`.
+    pub(crate) fn holds_its_bytes(&self) -> bool {
+        self.bytes as i64 * 8 >= self.pack.rows * self.pack.cols
+    }
+
     /// A matrix whose bytes are elsewhere on the GPU (src/dense_ram.rs: the slot a layer in the computer's memory is copied into before it runs): its pack, no buffers of its own, no bytes counted.
     pub(crate) fn view(pack: Pack) -> Result<PackBuf> {
-        Ok(PackBuf { pack, bytes: 0, tp_rows: 0, heads_of: 0, _bufs: [Buf::new(16)?, Buf::new(16)?, Buf::new(16)?] })
+        Ok(PackBuf {
+            pack,
+            bytes: 0,
+            tp_rows: 0,
+            heads_of: 0,
+            guesses: false,
+            unpacked: Default::default(),
+            _bufs: [Buf::new(16)?, Buf::new(16)?, Buf::new(16)?],
+        })
     }
 
     /// A matrix's shape and no weights (a matrix held in another format beside it, as `MoeLayer::shared8` holds the shared expert's): never multiplied by.
@@ -1080,6 +1104,8 @@ impl PackBuf {
             bytes: 0,
             tp_rows: 0,
             heads_of: 0,
+            guesses: false,
+            unpacked: Default::default(),
             _bufs: bufs,
         })
     }

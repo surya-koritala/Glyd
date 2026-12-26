@@ -1,0 +1,1 @@
+- A prompt's norms take less time on every NVIDIA GPU: a thread makes eight values of a row where it made one, so a processor has many rows in work at once where it had room for two. Replies keep every bit.

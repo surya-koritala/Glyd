@@ -13,8 +13,11 @@
 //! The arithmetic is fp32 with the roundings of vLLM's fused MoE: the router in fp32 (the logits of a bf16 gate rounded to bf16, as its Linear does), the first product stored in bf16 when the activation is not fused
 //! into it (a clamp, relu squared) and the activation rounded once, each pair's down sums times its weight added in fp32 and rounded once.
 
+use crate::aside::{Aside, Place, Room};
 use crate::dev::{Buf, Dev};
 use crate::experts_core::{self, ExpertsCore};
+use crate::experts_hopper::{self, ExpertsHopper};
+use crate::experts_tile::{self, ExpertsTile};
 use crate::ffi::{err, Lib, Pack, Result, Stream, Words};
 use crate::gpu_ops::GpuOps;
 use crate::kern::steps::{lists, RowKern, Rows, StepList, OUT};
@@ -174,6 +177,14 @@ impl Act {
     /// Whether the first matrix holds a gate and an up (twice the intermediate size in rows).
     pub fn gated(&self) -> bool {
         !matches!(self, Act::Relu2)
+    }
+
+    /// The call that makes out [rows, inter] the activation of gu [rows, 2 inter] (gate then up), or of gu [rows, inter] where there is no gate.
+    pub(crate) fn call(&self, gu: u64, out: u64, rows: usize, inter: usize) -> Rows {
+        let (list, first, second) = self.steps();
+        let (n, k) = (rows as u32, inter as i32);
+        let call = if self.gated() { Rows::gate(list, gu, out, n, k) } else { Rows::new(list, n, k).slot(0, gu, k).slot(OUT, out, k) };
+        call.num(0, first).num(1, second)
     }
 
     /// The activation's list of steps and the list's two numbers (the limit; situ's two).
@@ -948,10 +959,16 @@ pub(crate) struct JoinDiff {
 
 /// The layer's kernels (kernels/moe.cu) with typed launches. Device addresses are `u64`.
 pub struct MoeKern {
+    /// Whether a router's logits may have the bits of a pass of many rows (`MoeScratch::may_tile`)
+    many: std::cell::Cell<bool>,
     logits: crate::kt::moe_logits,
     // the same bits for a pass of many tokens (`LOGITS_MANY`)
     logits_many: crate::kt::moe_logits_many,
-    select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4],
+    // in an order of sums of its own, where a pass takes Hopper's products of many rows (`experts_hopper::many`)
+    logits_tiles: crate::kt::moe_logits_tiles,
+    select: Selects,
+    /// The same choice, bit for bit, by the warp's own reductions, where it is taken: on Hopper GPUs. GLYD_ENGINE_CHOICE=1 and =0 (a development build's): on every GPU, on none.
+    choose: Option<Selects>,
     // the activations between the experts' products, and the sums added a value at a time
     rows: RowKern,
     add: crate::kt::moe_add,
@@ -986,7 +1003,7 @@ const LOGITS_MANY: usize = 64;
 pub const OUT_NORM_WIDTH: usize = 8192;
 
 /// The select kernel for `experts` (8, 16, 32 or 80 registers a lane: 256, 512, 1,024 or 2,560 experts).
-fn select_index(experts: usize) -> Result<usize> {
+pub(crate) fn select_index(experts: usize) -> Result<usize> {
     match experts {
         1..=256 => Ok(0),
         257..=512 => Ok(1),
@@ -1003,17 +1020,65 @@ fn aligned(p: u64, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A router's choice by 8, 16, 32 and 80 registers a lane (`select_index`).
+pub(crate) type Selects = [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4];
+
+/// The kernels of a router's choice: those that find each choice by the warp's own reductions (`by_warp`), or by exchanges between its lanes.
+pub(crate) fn selects(dev: &Dev, by_warp: bool) -> Result<Selects> {
+    Ok(if by_warp {
+        [
+            dev.by_args::<crate::kt::moe_choose8>()?,
+            dev.by_args::<crate::kt::moe_choose16>()?,
+            dev.by_args::<crate::kt::moe_choose32>()?,
+            dev.by_args::<crate::kt::moe_choose80>()?,
+        ]
+    } else {
+        [
+            dev.by_args::<crate::kt::moe_select8>()?,
+            dev.by_args::<crate::kt::moe_select16>()?,
+            dev.by_args::<crate::kt::moe_select32>()?,
+            dev.by_args::<crate::kt::moe_select80>()?,
+        ]
+    })
+}
+
+/// (development) What a check has every router's choice be from here on (`choose_by`).
+#[cfg(feature = "dev")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Choice {
+    /// the one this engine takes
+    Taken,
+    /// by exchanges between the lanes, as with GLYD_ENGINE_CHOICE=0
+    Exchanges,
+    /// a planted fault: the one it takes, every weight times a scale one bit too large
+    Planted,
+}
+
+#[cfg(feature = "dev")]
+static CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Choice::Taken as u8);
+
+/// (development) A graph keeps the choice it was captured with.
+#[cfg(feature = "dev")]
+pub(crate) fn choose_by(what: Choice) {
+    CHOICE.store(what as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl MoeKern {
     pub fn load(dev: &Dev) -> Result<MoeKern> {
         Ok(MoeKern {
+            many: Default::default(),
             logits: dev.typed()?,
             logits_many: dev.typed()?,
-            select: [
-                dev.by_args::<crate::kt::moe_select8>()?,
-                dev.by_args::<crate::kt::moe_select16>()?,
-                dev.by_args::<crate::kt::moe_select32>()?,
-                dev.by_args::<crate::kt::moe_select80>()?,
-            ],
+            logits_tiles: dev.typed()?,
+            select: selects(dev, false)?,
+            choose: match crate::tune!("GLYD_ENGINE_CHOICE").as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => crate::fold::hopper_gpu()?,
+            }
+            .then(|| selects(dev, true))
+            .transpose()?,
             rows: RowKern::load(dev)?,
             add: dev.typed()?,
             sum_host: dev.typed()?,
@@ -1047,6 +1112,9 @@ impl MoeKern {
         if t == 0 || e == 0 {
             return Ok(());
         }
+        if e >= 8 && h.is_multiple_of(16) && experts_hopper::many(t, self.many.get())? {
+            return launch!(self.logits_tiles, [(e as u32).div_ceil(32), (t as u32).div_ceil(64), 1], [128, 1, 1], smem 4 * 64 * 32 * 4, s; x, xs as i32, w, logits, t as i32, e as i32, h as i32);
+        }
         if t >= LOGITS_MANY && e >= 8 && crate::experts_core::measured()? {
             return launch!(self.logits_many, [(e as u32).div_ceil(4), (t as u32).div_ceil(8), 1], [128, 1, 1], s; x, xs as i32, w, logits, t as i32, e as i32, h as i32);
         }
@@ -1059,7 +1127,14 @@ impl MoeKern {
     /// As `logits`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn select(&self, s: Stream, logits: u64, bias: u64, escale: u64, ids: u64, wts: u64, t: usize, e: usize, k: usize, r: &Router) -> Result<()> {
-        let kern = &self.select[select_index(e)?];
+        let by = self.choose.as_ref();
+        #[cfg(feature = "dev")]
+        let by = by.filter(|_| CHOICE.load(std::sync::atomic::Ordering::Relaxed) != Choice::Exchanges as u8);
+        let kern = &by.unwrap_or(&self.select)[select_index(e)?];
+        #[cfg(feature = "dev")]
+        let planted = Router { scale: f32::from_bits(r.scale.to_bits() + 1), ..*r };
+        #[cfg(feature = "dev")]
+        let r = if CHOICE.load(std::sync::atomic::Ordering::Relaxed) == Choice::Planted as u8 { &planted } else { r };
         if k == 0 || k > MAX_TOPK || k > e {
             return err(format!("{k} experts a token of {e}"));
         }
@@ -1157,10 +1232,7 @@ impl MoeKern {
         if rows == 0 {
             return Ok(());
         }
-        let (list, first, second) = a.steps();
-        let (n, k) = (rows as u32, inter as i32);
-        let call = if a.gated() { Rows::gate(list, gu, out, n, k) } else { Rows::new(list, n, k).slot(0, gu, k).slot(OUT, out, k) };
-        self.rows.run(s, &call.num(0, first).num(1, second).plan(plan, e))
+        self.rows.run(s, &a.call(gu, out, rows, inter).plan(plan, e))
     }
 
     /// out [rows, inter] = the xIELU of x [rows, inter] by its four numbers `p` (bf16 [4]: alpha_p, alpha_n, beta, eps, a small tensor of the model's: `kinds::Act::Xielu`).
@@ -1428,17 +1500,17 @@ impl MoeLayer {
     /// # Safety
     /// As `route`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn shared_lin(&self, lib: &Lib, sc: &MoeScratch, s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
-        self.shared_lin_in(lib, (&sc.ws, &sc.done), s, up, x, t, y)
+    unsafe fn shared_lin(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
+        self.shared_lin_in(by, (&sc.ws, &sc.done), s, up, x, t, y)
     }
 
     /// `shared_lin` with the library's workspace and counters `wd` (the scratch's, or `Beside`'s for the products on its stream).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn shared_lin_in(&self, lib: &Lib, wd: (&Buf, &Buf), s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
+    unsafe fn shared_lin_in(&self, by: &dyn DenseBy, wd: (&Buf, &Buf), s: Stream, up: bool, x: u64, t: usize, y: u64) -> Result<()> {
         let (ws, done) = wd;
         match (&self.shared8, &self.shared) {
-            (Some((u, d)), _) => (if up { u } else { d }).linear(lib, x, t, y, ws.ptr, ws.bytes, done.ptr, s),
-            (None, Some(sx)) => linear_tp(lib, if up { &sx.up } else { &sx.down }, x, t, y, ws, done, s),
+            (Some((u, d)), _) => (if up { u } else { d }).linear(by.lib(), x, t, y, ws.ptr, ws.bytes, done.ptr, s),
+            (None, Some(sx)) => by.dense(if up { &sx.up } else { &sx.down }, x, t, y, wd, s),
             (None, None) => err("no shared expert"),
         }
     }
@@ -2196,6 +2268,86 @@ impl MoeLayer {
         Ok(())
     }
 
+    /// (a check's) The plan of the scratch's choices and the first product alone, as `experts_products` queues them: its rows in the scratch's `a`, no activation applied but a fused one.
+    ///
+    /// # Safety
+    /// As `experts_via`.
+    #[cfg(feature = "dev")]
+    pub(crate) unsafe fn first_product(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+        lib.moe_way(sc.ids.ptr, (t * self.cfg.router.top_k) as i64, self.cfg.experts as i64, sc.plan.ptr, s)?;
+        match self.hopper(sc, t, None, 1, self.cfg.fused(), false)? {
+            Some(call) => sc.hopper.up(s, &call, x),
+            None => {
+                let (c, k) = (&self.cfg, self.cfg.router.top_k);
+                moe_tp(lib, &self.w.up, c.experts as i64, x, t as i64, k as i64, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, t * k, sc, sc.up_ws(), s)
+            }
+        }
+    }
+
+    /// (a check's) The second product of a block layout and the tokens' sums into y [t, hidden], as `experts_products` queues them where no launch has them beside the first: of the plan and the activation's rows that the
+    /// call before left in the scratch.
+    ///
+    /// # Safety
+    /// As `experts_via`.
+    #[cfg(feature = "dev")]
+    pub(crate) unsafe fn second_product(&self, lib: &Lib, sc: &MoeScratch, s: Stream, t: usize, y: u64) -> Result<()> {
+        let Down::Block(d) = &self.w.down else { return err("a second matrix by rows has no product with the sums in it") };
+        let (e, k) = (self.cfg.experts as i64, self.cfg.router.top_k as i64);
+        moe_tp(lib, d, e, self.rows(sc).ptr, t as i64, k, false, sc.plan.ptr, 0, sc.wts.ptr, sc.ids.ptr, y, t, sc, &sc.ws, s)
+    }
+
+    /// The call of `t` tokens where both its products are Hopper's own (`ExpertsHopper::choice`), the first with the activation `act` in it: a pass of many rows of a layer whose experts are all on this GPU, whole.
+    /// Not where the pass is to give a row the bits it has alone (`MoeScratch::may_tile`: an embedding's), but where a check asks for these kernels.
+    /// `own`: the second product leaves the pairs' own rows (`ExpertsHopper::own`: experts whose outputs are normed), not their weighted sums.
+    fn hopper<'a>(&'a self, sc: &'a MoeScratch, t: usize, way: Option<u64>, calls: usize, act: i64, own: bool) -> Result<Option<experts_hopper::Call<'a>>> {
+        use experts_hopper::{First, Second};
+        let (c, k, whole) = (&self.cfg, self.cfg.router.top_k, |st: &ExpertStack| st.tp_rows == 0 && st.placed == 0);
+        if way.is_some() || calls > 1 || self.cache.is_some() || self.hb.is_some() {
+            return Ok(None);
+        }
+        // (the sum of its pairs' own rows, `pairs_sum`: experts that are the identity are not in it, and it takes the workspace's room)
+        let sums = c.router.zero == 0 && c.hidden.is_multiple_of(4) && (own || sc.ws.bytes >= t * k * c.hidden * 4);
+        let (up, down) = match (&self.f8, &self.w.down) {
+            (Some(f), _) if sums => (First::Fp8(&f.up), Second::Fp8(&f.down)),
+            (None, Down::Rows(d)) if whole(&self.w.up) && !own => (First::Block(&self.w.up.pack), Second::Rows(d)),
+            (None, Down::Block(d)) if whole(&self.w.up) && whole(d) && sums => (First::Block(&self.w.up.pack), Second::Block(&d.pack)),
+            _ => return Ok(None),
+        };
+        let shape = sc.hopper.choice(up, down, c.experts, act, t, sc.tile.get())?;
+        Ok(shape.map(|shape| experts_hopper::Call { up, down, shape, t, k, plan: sc.plan.ptr, tiles: &sc.tiles, a: &sc.a }))
+    }
+
+    /// The call of `t` tokens where a round of replies takes its experts in one launch on Hopper (`experts_tile`): both products and the tokens' sums into y, or the first product alone where the second matrix is by rows.
+    /// None: another way is the faster, or the pass is to give a row the bits it has alone (`MoeScratch::may_tile`).
+    fn tile<'a>(&'a self, sc: &MoeScratch, x: u64, t: usize, y: u64) -> Result<Option<experts_tile::Call<'a>>> {
+        let (c, k, whole) = (&self.cfg, self.cfg.router.top_k, |st: &ExpertStack| st.tp_rows == 0 && st.placed == 0);
+        let down = match &self.w.down {
+            Down::Block(d) if whole(d) && sc.ws.bytes >= t * k * c.hidden * 4 => Some(&d.pack),
+            Down::Rows(_) => None,
+            _ => return Ok(None),
+        };
+        let up = &self.w.up.pack;
+        if !whole(&self.w.up) || sc.board.bytes < experts_core::board_ints(t, k, c.hidden) * 4 {
+            return Ok(None);
+        }
+        let Some(layer) = experts_tile::layer(up, down, c.experts, c.inter, &c.act) else { return Ok(None) };
+        if !experts_tile::choice(&layer, (t, k), sc.tile.get())? {
+            return Ok(None);
+        }
+        let (ids, wts, plan, board, a, slots) = (sc.ids.ptr, sc.wts.ptr, sc.plan.ptr, sc.board.ptr, self.rows(sc).ptr, sc.ws.ptr);
+        Ok(Some(experts_tile::Call { up, down, layer, act: c.act, t, k, x, ids, wts, plan, board, a, slots, y }))
+    }
+
+    /// The second product of a call on Hopper by a matrix that leaves each pair's weighted row (every layout but the one by rows), and their sum: `rows` the activation's, `wts` the pairs' weights by their places,
+    /// y [t, hidden].
+    ///
+    /// # Safety
+    /// As `experts_via`.
+    unsafe fn hopper_sums(&self, sc: &MoeScratch, s: Stream, call: &experts_hopper::Call, rows: &Buf, wts: u64, y: u64) -> Result<()> {
+        sc.hopper.down(s, call, rows, wts, &sc.ws)?;
+        self.pairs_sum(sc, s, call.t, y, sc.ids.ptr)
+    }
+
     /// `experts_via` up to the second product: the plan, the first product, the activation, and the second (a block layout's, which writes y, its weighted sum; a row layout's parts, which `experts_sum` adds up). A
     /// pair whose place in `way` is -1 is in no part of this call: the experts the host computes are, for the cache, pairs with no place.
     ///
@@ -2209,6 +2361,14 @@ impl MoeLayer {
         }
         let (c, e, k, tt) = (&self.cfg, self.cfg.experts as i64, self.cfg.router.top_k as i64, t as i64);
         let pairs = t * c.router.top_k;
+        if experts_hopper::recording() {
+            let (mut xs, mut ids, mut wts) = (vec![0u16; t * c.hidden], vec![0i64; pairs], vec![0f32; pairs]);
+            crate::dev::sync_stream(s)?;
+            crate::dev::read_dev(x, &mut xs)?;
+            sc.ids.read(0, &mut ids)?;
+            sc.wts.read(0, &mut wts)?;
+            experts_hopper::keep(experts_hopper::Given { t, x: xs, ids, wts });
+        }
         if let Some(hb) = &self.hb {
             // (the experts all on the GPU: no cache's places, no waves; the parts of every pair are `experts_sum`'s, as a row layout's; a layer in the expert cache is `hb_cached`, its products and sum one call)
             if way.is_some() || calls > 1 || self.hb_cache.is_some() {
@@ -2219,7 +2379,9 @@ impl MoeLayer {
             let rows = self.hb_act(sc, s, pairs)?;
             return self.hb_down(hb, sc, s, rows, t, sc.ids.ptr);
         }
-        if let Some(f) = &self.f8 {
+        self.check_room(sc, t)?;
+        let hopper = self.hopper(sc, t, way, calls, c.fused(), false)?;
+        if let (Some(f), None) = (&self.f8, &hopper) {
             // (in parts of up to 64 tokens: the plan, the first product of each pair's token, the activation, the second product of each pair's own row into `a`, free after the activation, the weighted sum)
             let (kk, ee) = (c.router.top_k, c.experts);
             for t0 in (0..t).step_by(crate::f8::MOE_TOKENS) {
@@ -2232,13 +2394,21 @@ impl MoeLayer {
             }
             return Ok(());
         }
-        self.check_room(sc, t)?;
-        // (the experts in one launch, the same bits, where that was measured to be the faster: `ExpertsCore::choice`)
-        if let (None, true, Down::Block(down)) = (way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
+        if let (None, None, true) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0) {
+            if let Some(call) = self.tile(sc, x, t, y)? {
+                sc.tiled.run(s, &call)?;
+                return match &self.w.down {
+                    Down::Block(_) => Ok(()),
+                    Down::Rows(r) => sc.rk.down(s, c, r, call.a, sc.plan.ptr, sc.ids.ptr, sc.part.ptr, sc.part.bytes, t),
+                };
+            }
+        }
+        // (the experts in one launch where that was measured to be the faster: `ExpertsCore::choice`. The same bits)
+        if let (None, None, true, Down::Block(down)) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
             let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
             let (kk, act) = (c.router.top_k, c.fused());
             let room = sc.ws.bytes >= pairs * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, kk, c.hidden) * 4;
-            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, t, kk)?.is_some() {
+            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, (t, kk))?.is_some() {
                 let call = experts_core::Call {
                     up: &self.w.up.pack,
                     down: &down.pack,
@@ -2260,7 +2430,10 @@ impl MoeLayer {
         }
         self.waves_keep(lib, sc, t, calls, c.fused())?;
         lib.moe_way(way.unwrap_or(sc.ids.ptr), pairs as i64, e, sc.plan.ptr, s)?;
-        moe_tp(lib, &self.w.up, e, x, tt, k, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, pairs, sc, sc.up_ws(), s)?;
+        match &hopper {
+            Some(call) => sc.hopper.up(s, call, x)?,
+            None => moe_tp(lib, &self.w.up, e, x, tt, k, true, sc.plan.ptr, c.fused(), 0, 0, sc.a.ptr, pairs, sc, sc.up_ws(), s)?,
+        }
         let rows = if c.fused() != 0 {
             sc.a.ptr
         } else if self.separate_h() {
@@ -2270,6 +2443,13 @@ impl MoeLayer {
             sc.k.act_of(s, sc.a.ptr, sc.a.ptr, sc.plan.ptr, e as usize, pairs, c.inter, &c.act)?;
             sc.a.ptr
         };
+        if let Some(call) = &hopper {
+            let from = self.rows(sc);
+            return match call.down {
+                experts_hopper::Second::Rows(_) => sc.hopper.down(s, call, from, sc.wts.ptr, &sc.part),
+                _ => self.hopper_sums(sc, s, call, from, sc.wts.ptr, y),
+            };
+        }
         match &self.w.down {
             // (the sum's pairs by their places where the store gives them in one call: a pair the host computes or leaves out, -1, is left out of it; over
             // several calls, the waves, by the router's choices: each call sums the rows of the earlier ones too)
@@ -2349,11 +2529,16 @@ impl MoeLayer {
     /// As `experts_via`; the workspace holds the rows of every pair `ids` names.
     pub unsafe fn rows_sum(&self, sc: &MoeScratch, s: Stream, t: usize, y: u64, ids: u64) -> Result<()> {
         self.check_tokens(sc, t)?;
-        let (o, k) = self.rows_shape(sc, t)?;
+        self.rows_shape(sc, t)?;
+        self.pairs_sum(sc, s, t, y, if ids == 0 { sc.ids.ptr } else { ids })
+    }
+
+    /// `rows_sum`'s launch, the pairs' rows in the workspace whoever put them there.
+    unsafe fn pairs_sum(&self, sc: &MoeScratch, s: Stream, t: usize, y: u64, ids: u64) -> Result<()> {
+        let (o, k) = (self.cfg.hidden, self.cfg.router.top_k);
         if t == 0 {
             return Ok(());
         }
-        let ids = if ids == 0 { sc.ids.ptr } else { ids };
         launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, ids, self.cfg.experts as i32, t as i64, k as i64, o as i64, 0u64, 0u64, 0u64, y)
     }
 
@@ -2518,8 +2703,8 @@ impl MoeLayer {
     ///
     /// # Safety
     /// As `route`.
-    pub unsafe fn add_shared(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
-        self.shared_mlp(lib, sc, s, x, t)?;
+    pub unsafe fn add_shared(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+        self.shared_mlp(by, sc, s, x, t)?;
         self.shared_add(sc, s, t, y)
     }
 
@@ -2600,10 +2785,17 @@ impl MoeLayer {
             launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
             return launch!(sc.k.norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.hb_rows.ptr, inv, sc.ids.ptr, sc.wts.ptr, post_w, y, k as i32, c.hidden as i32, eps);
         }
-        moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        let hopper = self.hopper(sc, t, None, 1, 0, true)?;
+        match &hopper {
+            Some(call) => sc.hopper.up(s, call, x)?,
+            None => moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         sc.k.act_rounded(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, e, pairs, c.inter)?;
         // (the second product unweighted, the pairs' rows in the plan's order: into `a`, free after the activation)
-        moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        match &hopper {
+            Some(call) => sc.hopper.own(s, call, &sc.h, &sc.a)?,
+            None => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
         launch!(sc.k.norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.a.ptr, inv, sc.ids.ptr, sc.wts.ptr, post_w, y, k as i32, c.hidden as i32, eps)
     }
@@ -2644,10 +2836,17 @@ impl MoeLayer {
         sc.k.select(s, sc.logits.ptr, self.w.bias.as_ref().map_or(0, |b| b.ptr), 0, sc.ids.ptr, sc.wts.ptr, t, e, k, &c.router)?;
         let (ei, tt, ki, pairs) = (e as i64, t as i64, k as i64, t * k);
         lib.moe_way(sc.ids.ptr, pairs as i64, ei, sc.plan.ptr, s)?;
-        moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        let hopper = self.hopper(sc, t, None, 1, 0, true)?;
+        match &hopper {
+            Some(call) => sc.hopper.up(s, call, x)?,
+            None => moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         sc.k.act_of(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, e, pairs, c.inter, &c.act)?;
         // (the second product unweighted, the pairs' rows in the plan's order: into `a`, free after the activation)
-        moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        match &hopper {
+            Some(call) => sc.hopper.own(s, call, &sc.h, &sc.a)?,
+            None => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+        }
         launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
         launch!(sc.k.out_norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.a.ptr, inv, sc.ids.ptr, sc.wts.ptr, norm_w, y, k as i32, c.hidden as i32, e as i32, eps)
     }
@@ -2662,7 +2861,7 @@ impl MoeLayer {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_weighed(
         &self,
-        lib: &Lib,
+        by: &dyn DenseBy,
         sc: &MoeScratch,
         s: Stream,
         h: u64,
@@ -2673,6 +2872,7 @@ impl MoeLayer {
         ones: u64,
         fp8: usize,
     ) -> Result<()> {
+        let lib = by.lib();
         self.check_tokens(sc, t)?;
         if t == 0 {
             return Ok(());
@@ -2723,20 +2923,24 @@ impl MoeLayer {
             let (ei, tt, ki, pairs) = (e as i64, t as i64, k as i64, t * k);
             lib.moe_way(sc.ids.ptr, pairs as i64, ei, sc.plan.ptr, s)?;
             crate::tmark!(s, "moe: plan");
-            match &self.hb {
-                Some(hb) => self.hb_up(hb, sc, s, hq, t, sc.ids.ptr)?,
-                None => moe_tp(lib, &self.w.up, ei, hq, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
+            // (a pass of many rows on Hopper: the first product with no activation in it, for the weights go into the activation)
+            let hopper = if c.fused() == 0 { self.hopper(sc, t, None, 1, 0, false)? } else { None };
+            match (&self.hb, &hopper) {
+                (Some(hb), _) => self.hb_up(hb, sc, s, hq, t, sc.ids.ptr)?,
+                (_, Some(call)) => sc.hopper.up(s, call, hq)?,
+                _ => moe_tp(lib, &self.w.up, ei, hq, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?,
             }
             crate::tmark!(s, "moe: up");
             launch!(sc.k.act_w, [pairs as u32, (c.inter as u32 / 128).div_ceil(4), 1], [128, 1, 1], s; sc.a.ptr, sc.h.ptr, sc.plan.ptr, sc.wts.ptr, e as i32, c.inter as i32, lim, fp8 as i32)?;
             crate::tmark!(s, "moe: act");
-            match &self.hb {
+            match (&self.hb, &hopper) {
                 // (the weights are in the activation: the sum of a token's parts is with weights of one, R^T once)
-                Some(hb) => {
+                (Some(hb), _) => {
                     self.hb_down(hb, sc, s, sc.h.ptr, t, sc.ids.ptr)?;
                     self.hb_sum(hb, sc, s, t, y, sc.ids.ptr, ones, 0)?;
                 }
-                None => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, ones, sc.ids.ptr, y, t, sc, &sc.ws, s)?,
+                (_, Some(call)) => self.hopper_sums(sc, s, call, &sc.h, ones, y)?,
+                _ => moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, ones, sc.ids.ptr, y, t, sc, &sc.ws, s)?,
             }
         }
         crate::tmark!(s, "moe: down");
@@ -2748,11 +2952,11 @@ impl MoeLayer {
             return Ok(());
         }
         let Some(sx) = &self.shared else { return Ok(()) };
-        self.shared_lin(lib, sc, s, true, hq, t, sc.sg.ptr)?;
+        self.shared_lin(by, sc, s, true, hq, t, sc.sg.ptr)?;
         crate::tmark!(s, "moe: shared up");
         launch!(sc.k.act_w, [t as u32, (sx.inter as u32 / 128).div_ceil(4), 1], [128, 1, 1], s; sc.sg.ptr, sc.sh.ptr, 0u64, 0u64, 0i32, sx.inter as i32, lim, fp8 as i32)?;
         crate::tmark!(s, "moe: shared act");
-        self.shared_lin(lib, sc, s, false, sc.sh.ptr, t, sc.so.ptr)?;
+        self.shared_lin(by, sc, s, false, sc.sh.ptr, t, sc.so.ptr)?;
         crate::tmark!(s, "moe: shared down");
         sc.k.add(s, y, sc.so.ptr, 0, sx.scale, t, c.hidden)?;
         crate::tmark!(s, "moe: add");
@@ -2765,29 +2969,86 @@ impl MoeLayer {
     ///
     /// # Safety
     /// As `route`; gu a live device buffer of that size.
-    pub unsafe fn shared_from(&self, lib: &Lib, sc: &MoeScratch, s: Stream, gu: u64, t: usize) -> Result<()> {
+    pub unsafe fn shared_from(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, gu: u64, t: usize) -> Result<()> {
+        self.shared_from_in(by, sc, (s, sc.room()), gu, t)
+    }
+
+    /// `shared_from` with the library's workspace and counts given, for its launches on a second stream.
+    unsafe fn shared_from_in(&self, by: &dyn DenseBy, sc: &MoeScratch, (s, room): (Stream, Room), gu: u64, t: usize) -> Result<()> {
         self.check_tokens(sc, t)?;
         let Some(sx) = self.shared.as_ref().filter(|_| t > 0) else { return Ok(()) };
         if !self.cfg.act.gated() || sx.gate.is_some() || self.shared8.is_some() {
             return err("a shared expert's first product given apart: one of a gated activation, no gate of its own, packed");
         }
         sc.k.act(s, gu, sc.sh.ptr, t, sx.inter, &sx.act_of(self.cfg.act))?;
-        linear_tp(lib, &sx.down, sc.sh.ptr, t, sc.so.ptr, &sc.ws, &sc.done, s)
+        by.dense(&sx.down, sc.sh.ptr, t, sc.so.ptr, room, s)
+    }
+
+    /// The shared expert where all of its launches may go beside the routed experts' (`Aside::beside`): not one of FP8 matrices, and none beside experts in the expert cache, whose calls wait for the host.
+    fn shared_apart(&self) -> Option<&Shared> {
+        self.shared.as_ref().filter(|_| self.shared8.is_none() && self.cache.is_none() && self.hb_cache.is_none())
+    }
+
+    /// `main`, which makes the routed experts' part of y [t, out], and the shared expert's output for x [t, in] added into y: the shared expert beside `main` where `by` has a second stream for it, else after.
+    ///
+    /// # Safety
+    /// As `route`; `main` writes neither x nor what the shared expert has in the scratch (`sg`, `sh`, `so`, `gate`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn with_shared(
+        &self,
+        by: &dyn DenseBy,
+        sc: &MoeScratch,
+        s: Stream,
+        x: u64,
+        t: usize,
+        y: u64,
+        main: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let a = self.shared_apart().and_then(|sx| by.aside_for(&[&sx.up, &sx.down], t));
+        Aside::beside(a, Place::SharedExpert, (s, sc.room()), &mut |s, room| self.shared_mlp_in(by, sc, (s, room), x, t), main, &mut || {
+            self.shared_add(sc, s, t, y)
+        })
+    }
+
+    /// `with_shared` where the shared expert's first product is made already (`shared_from`: gu, which `main` does not write).
+    ///
+    /// # Safety
+    /// As `with_shared`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn with_shared_from(
+        &self,
+        by: &dyn DenseBy,
+        sc: &MoeScratch,
+        s: Stream,
+        gu: u64,
+        t: usize,
+        y: u64,
+        main: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let a = self.shared_apart().and_then(|sx| by.aside_for(&[&sx.down], t));
+        Aside::beside(a, Place::SharedExpert, (s, sc.room()), &mut |s, room| self.shared_from_in(by, sc, (s, room), gu, t), main, &mut || {
+            self.shared_add(sc, s, t, y)
+        })
     }
 
     /// The shared expert's output for x [t, in] into the scratch (`so`, and its gate's logits where it has one): `add_shared` up to the add, which does not depend on the routed experts and can be queued before them.
     ///
     /// # Safety
     /// As `route`.
-    pub unsafe fn shared_mlp(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
-        let (Some(_), Some(sx)) = (&self.shared8, &self.shared) else { return shared_mlp_with(&self.cfg, self.shared.as_ref(), lib, sc, s, x, t) };
+    pub unsafe fn shared_mlp(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+        self.shared_mlp_in(by, sc, (s, sc.room()), x, t)
+    }
+
+    /// `shared_mlp` with the library's workspace and counts given, for its launches on a second stream.
+    unsafe fn shared_mlp_in(&self, by: &dyn DenseBy, sc: &MoeScratch, (s, room): (Stream, Room), x: u64, t: usize) -> Result<()> {
+        let (Some(_), Some(sx)) = (&self.shared8, &self.shared) else { return shared_mlp_with(&self.cfg, self.shared.as_ref(), by, sc, (s, room), x, t) };
         // (shared_mlp_with's steps, the products the FP8 format's)
         self.check_tokens(sc, t)?;
         if t == 0 {
             return Ok(());
         }
         let (c, act) = (&self.cfg, sx.act_of(self.cfg.act));
-        self.shared_lin(lib, sc, s, true, x, t, sc.sg.ptr)?;
+        self.shared_lin_in(by, room, s, true, x, t, sc.sg.ptr)?;
         let h = if c.act.gated() {
             sc.k.act(s, sc.sg.ptr, sc.sh.ptr, t, sx.inter, &act)?;
             sc.sh.ptr
@@ -2795,7 +3056,7 @@ impl MoeLayer {
             sc.k.act(s, sc.sg.ptr, sc.sg.ptr, t, sx.inter, &act)?;
             sc.sg.ptr
         };
-        self.shared_lin(lib, sc, s, false, h, t, sc.so.ptr)?;
+        self.shared_lin_in(by, room, s, false, h, t, sc.so.ptr)?;
         if let Some(g) = &sx.gate {
             let inp = sx.up.pack.cols as usize;
             sc.k.logits(s, x, inp, g.ptr, sc.gate.ptr, t, 1, inp)?;
@@ -2817,13 +3078,40 @@ impl MoeLayer {
     ///
     /// # Safety
     /// As `route`.
-    pub unsafe fn forward(&self, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+    pub unsafe fn forward(&self, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
         if self.cfg.router_hidden != self.cfg.hidden {
             return err("a layer whose router and experts read different widths: its router, experts and shared expert are three calls");
         }
-        self.route(sc, s, x, self.cfg.hidden, t)?;
-        self.experts(lib, sc, s, x, t, y)?;
-        self.add_shared(lib, sc, s, x, t, y)
+        self.with_shared(by, sc, s, x, t, y, &mut || {
+            self.route(sc, s, x, self.cfg.hidden, t)?;
+            self.experts(by.lib(), sc, s, x, t, y)
+        })
+    }
+}
+
+/// Who makes a shared expert's two products: the library (`Lib`), or an engine by the kernels it takes for its own matrices of that shape (src/dynamic/shared.rs).
+pub trait DenseBy {
+    fn lib(&self) -> &Lib;
+
+    /// y [t, rows] = x [t, cols] by `p`, on `s`; `room`: the library's workspace and counters for it.
+    ///
+    /// # Safety
+    /// As `MoeLayer::route`.
+    unsafe fn dense(&self, p: &PackBuf, x: u64, t: usize, y: u64, room: (&Buf, &Buf), s: Stream) -> Result<()>;
+
+    /// The second stream on which a shared expert's launches of `t` rows, `packs` its matrices, go beside the routed experts'; None: they have none here, and come after them.
+    fn aside_for(&self, _packs: &[&PackBuf], _t: usize) -> Option<&Aside> {
+        None
+    }
+}
+
+impl DenseBy for Lib {
+    fn lib(&self) -> &Lib {
+        self
+    }
+
+    unsafe fn dense(&self, p: &PackBuf, x: u64, t: usize, y: u64, room: (&Buf, &Buf), s: Stream) -> Result<()> {
+        linear_tp(self, p, x, t, y, room.0, room.1, s)
     }
 }
 
@@ -2941,17 +3229,25 @@ pub unsafe fn select_with(c: &MoeCfg, bias: Option<&Buf>, sc: &MoeScratch, s: St
 /// # Safety
 /// As `MoeLayer::route`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn add_shared_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
-    shared_mlp_with(c, shared, lib, sc, s, x, t)?;
+pub unsafe fn add_shared_with(c: &MoeCfg, shared: Option<&Shared>, by: &dyn DenseBy, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+    shared_mlp_with(c, shared, by, sc, (s, sc.room()), x, t)?;
     shared_add_with(shared, sc, s, t, y)
 }
 
-/// `MoeLayer::shared_mlp` for a shared expert given apart from its experts: its output for x [t, in] into the scratch (`so`, and its gate's logits where it has one).
+/// `MoeLayer::shared_mlp` for a shared expert given apart from its experts: its output for x [t, in] into the scratch (`so`, and its gate's logits where it has one), on `s` with the library's workspace and
+/// counts `room` (the scratch's, `MoeScratch::room`, on the engine's stream).
 ///
 /// # Safety
 /// As `MoeLayer::route`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+pub unsafe fn shared_mlp_with(
+    c: &MoeCfg,
+    shared: Option<&Shared>,
+    by: &dyn DenseBy,
+    sc: &MoeScratch,
+    (s, room): (Stream, Room),
+    x: u64,
+    t: usize,
+) -> Result<()> {
     if t > sc.max_tokens {
         return err(format!("{t} tokens, where the scratch is made for {}", sc.max_tokens));
     }
@@ -2960,7 +3256,7 @@ pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc
         return Ok(());
     }
     let (inp, act) = (sx.up.pack.cols as usize, sx.act_of(c.act));
-    linear_tp(lib, &sx.up, x, t, sc.sg.ptr, &sc.ws, &sc.done, s)?;
+    by.dense(&sx.up, x, t, sc.sg.ptr, room, s)?;
     let h = if c.act.gated() {
         sc.k.act(s, sc.sg.ptr, sc.sh.ptr, t, sx.inter, &act)?;
         sc.sh.ptr
@@ -2968,7 +3264,7 @@ pub unsafe fn shared_mlp_with(c: &MoeCfg, shared: Option<&Shared>, lib: &Lib, sc
         sc.k.act(s, sc.sg.ptr, sc.sg.ptr, t, sx.inter, &act)?;
         sc.sg.ptr
     };
-    linear_tp(lib, &sx.down, h, t, sc.so.ptr, &sc.ws, &sc.done, s)?;
+    by.dense(&sx.down, h, t, sc.so.ptr, room, s)?;
     if let Some(g) = &sx.gate {
         sc.k.logits(s, x, inp, g.ptr, sc.gate.ptr, t, 1, inp)?;
     }
@@ -3015,6 +3311,12 @@ pub struct MoeScratch {
     /// The experts in one launch, and the board it takes its work from (`experts_core::board_ints`)
     core: ExpertsCore,
     board: Buf,
+    /// The experts of a round of replies in one launch on Hopper (which takes its work from `board` too), and whether the calls from now on may have its bits (`may_tile`)
+    tiled: ExpertsTile,
+    tile: std::cell::Cell<bool>,
+    /// The experts of a pass of many rows on Hopper, and the tiles they take a plan's pairs in (`experts_hopper::tile_bytes`)
+    hopper: ExpertsHopper,
+    tiles: Buf,
     /// The first products' workspace where a layer's experts are in the expert cache (`MoeLayer::cache`, a second matrix in a block layout): a call computed in waves keeps the sums of its earlier waves in `ws` (the
     /// weighted second product's rows, fp32), where a first product whose K is split over blocks (a call of few pairs: a decode step's) would write its parts.
     ws1: Option<Buf>,
@@ -3094,6 +3396,8 @@ pub struct Sizes {
     pub units: usize,
     /// the board of the experts in one launch (`experts_core::board_ints`)
     pub board: usize,
+    /// the tiles of the experts on Hopper (`experts_hopper::tile_bytes`)
+    pub tiles: usize,
     /// (twelve, experts, rows, cols, k, act, weighted) of the grouped products; (twelve, rows, cols) of the dense ones
     pub grouped: Vec<[i64; 7]>,
     pub dense: Vec<[i64; 3]>,
@@ -3141,11 +3445,16 @@ impl Sizes {
             z.plan = z.plan.max((2 + 2 * c.experts + pairs) * 4);
             let (a, h) = pair_bytes(sh);
             (z.a, z.h) = (z.a.max(pairs * a), z.h.max(pairs * h));
-            if fused != 0 && !sh.sparse && sh.slice <= 1 {
-                z.board = z.board.max(experts_core::board_ints(max_tokens, c.router.top_k, c.hidden) * 4);
+            // (any count of tokens where the experts have a launch for it, else the counts a round of replies has: `experts_tile`)
+            if !hb && !sh.f8 && sh.slice <= 1 {
+                let most = if fused != 0 && !sh.sparse { max_tokens } else { max_tokens.min(experts_tile::MOST) };
+                z.board = z.board.max(experts_core::board_ints(most, c.router.top_k, c.hidden) * 4);
             }
             if sh.sparse {
                 z.part = z.part.max(RowsKern::part_bytes(pairs, c.hidden));
+            }
+            if !hb && sh.slice <= 1 {
+                z.tiles = z.tiles.max(experts_hopper::tile_bytes(c.experts, pairs));
             }
             if hb {
                 z.hb_xr = z.hb_xr.max(crate::moe_hbg::xr_bytes(max_tokens, sh.hb));
@@ -3189,6 +3498,24 @@ impl Sizes {
 }
 
 impl MoeScratch {
+    /// Whether the calls from now on may give a row other bits by how many rows come beside it: the one launch of a round of replies on Hopper (`experts_tile`) and the products of a pass of many rows on Hopper
+    /// (`experts_hopper::many`), the router's logits too. Not until this is said, and never where every row is to have the bits it has alone.
+    pub fn may_tile(&self, on: bool) {
+        self.tile.set(on);
+        self.k.many.set(on);
+    }
+
+    /// Where a second product in a block layout leaves the pairs' weighted sums, a pair at its place among the rows' choices (`MoeLayer::rows_sum` adds them up).
+    #[cfg(feature = "dev")]
+    pub(crate) fn weighted(&self) -> &Buf {
+        &self.ws
+    }
+
+    /// The library's workspace and counts on the engine's own stream.
+    pub(crate) fn room(&self) -> Room<'_> {
+        (&self.ws, &self.done)
+    }
+
     /// The workspace a first product takes: its own where the scratch has one (`ws1`: a layer in the expert cache), else the scratch's.
     fn up_ws(&self) -> &Buf {
         self.ws1.as_ref().unwrap_or(&self.ws)
@@ -3310,6 +3637,10 @@ impl MoeScratch {
             done: Buf::zeroed(z.units * 4)?,
             core: ExpertsCore::load()?,
             board: Buf::new(z.board.max(16))?,
+            tiled: ExpertsTile::load(dev)?,
+            tile: Default::default(),
+            hopper: ExpertsHopper::load(dev)?,
+            tiles: Buf::new(z.tiles.max(16))?,
             rk: RowsKern::load(dev)?,
             part: Buf::new(z.part.max(16))?,
             cpu: Buf::new(z.cpu.max(16))?,
@@ -3348,6 +3679,10 @@ impl MoeScratch {
             done: Buf::zeroed(16)?,
             core: ExpertsCore::load()?,
             board: Buf::new(16)?,
+            tiled: ExpertsTile::load(dev)?,
+            tile: Default::default(),
+            hopper: ExpertsHopper::load(dev)?,
+            tiles: Buf::new(16)?,
             rk: RowsKern::load(dev)?,
             part: Buf::new(16)?,
             cpu: Buf::new(max_tokens.min(CPU_TOKENS) * hidden * 4)?,
@@ -3377,6 +3712,7 @@ impl MoeScratch {
             &self.ws,
             &self.done,
             &self.board,
+            &self.tiles,
             &self.part,
             &self.cpu,
             &self.hb_xr,
@@ -3460,6 +3796,7 @@ mod tests {
             let most = (1..=MAX_EXPERTS).rev().find(|&e| select_index(e).ok() == Some(i)).unwrap();
             assert_eq!(most, 32 * n, "moe_select{n}");
             assert!(SRC.contains(&format!("moe_select{n}(")) && SRC.contains(&format!("moe_select_t<{n}>(")), "moe_select{n} in kernels/moe.cu");
+            assert!(SRC.contains(&format!("moe_choose{n}(")) && SRC.contains(&format!("moe_select_t<{n}, true>(")), "moe_choose{n} in kernels/moe.cu");
         }
     }
 
@@ -3563,7 +3900,7 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_add", "moe_sum_host"] {
+        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_choose8", "moe_choose80", "moe_add", "moe_sum_host"] {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"
