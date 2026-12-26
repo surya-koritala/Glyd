@@ -1,6 +1,8 @@
-//! The check that prompts which share a launch of a recurrent layer's kernels are read as each by itself: `glyd-engine promptscheck [CASE[:LEVEL] ...]` (src/dynamic/at_once.rs). One pass of rows that
-//! decode and of long and short prompts, then a step of all of them, on an engine that runs it both ways: the same pass, so every score has to be the same, bit for bit. A development build's
-//! GLYD_ENGINE_PROMPTS_AT_ONCE=astray plants a mistake, two prompts of a launch with a wrong state, which every case has to say FAIL of.
+//! The check of what a pass over several prompts does side by side: `glyd-engine promptscheck [CASE[:LEVEL] ...]`. One pass of rows that decode and of long and short prompts, then a step of all of them,
+//! on an engine that runs it both ways: the same pass, so every score has to be the same, bit for bit. Prompts that share a launch of a recurrent layer's kernels against a launch each
+//! (src/dynamic/at_once.rs); and, where a model reads rows of an n-gram table on the host, those gathered while the GPU runs the operations before them against those gathered before the pass
+//! (src/dynamic/tables.rs). A development build's GLYD_ENGINE_PROMPTS_AT_ONCE=astray plants a mistake, two prompts of a launch with a wrong state, which every case has to say FAIL of, and
+//! GLYD_ENGINE_GATHER_LATE=unread another, the rows of the pass before, which every case with such a table has to.
 
 use super::*;
 use crate::sched::{ModelStep, PrefillJob, Row};
@@ -24,10 +26,10 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         if e.serve_rows(users)?.is_none_or(|n| n < users) {
             return err(format!("{case}: no scheduler's step for {users} sequences"));
         }
-        let (alone, none) = read(&mut e, true)?;
+        let (alone, none, early) = read(&mut e, true, true)?;
         // (the control: the same pass again, or a difference says nothing of the launches)
-        let (again, _) = read(&mut e, true)?;
-        let (got, taken) = read(&mut e, false)?;
+        let (again, ..) = read(&mut e, true, true)?;
+        let (got, taken, _) = read(&mut e, false, true)?;
         let differ = |other: &[Vec<f32>]| -> usize {
             alone.iter().zip(other).map(|(x, y)| x.iter().zip(y).filter(|(x, y)| x.to_bits() != y.to_bits()).count() + x.len().abs_diff(y.len())).sum()
         };
@@ -48,23 +50,37 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
             alone.iter().map(Vec::len).sum::<usize>(),
         );
         fails += !ok as usize;
+        let Some(early) = early else { continue };
+        // (at the least the two rows' own prompts and the pass, each block once a pass)
+        let (got, _, late) = read(&mut e, true, false)?;
+        let (off, late) = (differ(&got), late.unwrap_or(0));
+        let ok = early == 0 && late > DECODING.len() && got.len() == alone.len() && control == 0 && off == 0;
+        println!(
+            "{} {case} at {level}: the same, the rows of its n-gram tables gathered {late} times while the GPU runs the operations before them, against before each pass ({early} times then): \
+             {off} of {} scores differ",
+            if ok { "PASS" } else { "FAIL" },
+            alone.iter().map(Vec::len).sum::<usize>(),
+        );
+        fails += !ok as usize;
     }
     match fails {
         0 => Ok(()),
-        n => err(format!("promptscheck: {n} of {} cases failed", cases.len())),
+        n => err(format!("promptscheck: {n} lines of {} cases failed", cases.len())),
     }
 }
 
-/// The scores of the pass's rows and of a step of all of them after it, each prompt `apart` or as they are taken, and the operations whose prompts shared launches.
-fn read(e: &mut Dyn, apart: bool) -> Result<(Vec<Vec<f32>>, [usize; 2])> {
+/// The scores of the pass's rows and of a step of all of them after it, each prompt `apart` or as they are taken, and the rows of tables on the host gathered `first` or as they are; with the operations
+/// whose prompts shared launches, and how often a block's rows were gathered by its operation (None: no such table).
+fn read(e: &mut Dyn, apart: bool, first: bool) -> Result<(Vec<Vec<f32>>, [usize; 2], Option<usize>)> {
+    e.gather_first(first);
     e.at_once.apart.set(apart);
     e.at_once.taken.set([0; 2]);
     let vocab = e.desc().vocab as u32;
     let lens: Vec<usize> = DECODING.iter().chain(&PROMPTS).copied().collect();
     let texts: Vec<Vec<u32>> = lens.iter().enumerate().map(|(u, &n)| user_prompt(u, n + 2, vocab)).collect();
     let slots: Vec<[i32; 1]> = (0..lens.len() as i32).map(|u| [u]).collect();
-    let first = DECODING.len();
-    for u in 0..first {
+    let decoding = DECODING.len();
+    for u in 0..decoding {
         room(e, slots[u][0], lens[u] + 1)?;
         ModelStep::prefill(e, &slots[u], 0, &texts[u][..lens[u]], true)?;
     }
@@ -72,15 +88,15 @@ fn read(e: &mut Dyn, apart: bool) -> Result<(Vec<Vec<f32>>, [usize; 2])> {
     // (the rows that decode go on by a token in the pass, so the step after it is their second)
     let row = |u: usize, t: usize| Row::new(texts[u][lens[u] + t], lens[u] + t, &slots[u]);
     for u in 0..lens.len() {
-        room(e, slots[u][0], lens[u] + 1 + (u < first) as usize)?;
+        room(e, slots[u][0], lens[u] + 1 + (u < decoding) as usize)?;
     }
-    let rows: Vec<Row> = (0..first).map(|u| row(u, 0)).collect();
-    let jobs: Vec<PrefillJob> = (first..lens.len()).map(|u| PrefillJob { pages: &slots[u], start: 0, tokens: &texts[u][..lens[u]], last: true }).collect();
+    let rows: Vec<Row> = (0..decoding).map(|u| row(u, 0)).collect();
+    let jobs: Vec<PrefillJob> = (decoding..lens.len()).map(|u| PrefillJob { pages: &slots[u], start: 0, tokens: &texts[u][..lens[u]], last: true }).collect();
     e.round(&rows, &jobs)?;
     for r in 0..lens.len() {
         out.push(ModelStep::logits(e, r)?);
     }
-    let after: Vec<Row> = (0..lens.len()).map(|u| row(u, (u < first) as usize)).collect();
+    let after: Vec<Row> = (0..lens.len()).map(|u| row(u, (u < decoding) as usize)).collect();
     for u in 0..lens.len() {
         room(e, slots[u][0], lens[u] + 2)?;
     }
@@ -92,5 +108,6 @@ fn read(e: &mut Dyn, apart: bool) -> Result<(Vec<Vec<f32>>, [usize; 2])> {
         ModelStep::release(e, s)?;
     }
     e.at_once.apart.set(false);
-    Ok((out, e.at_once.taken.get()))
+    let late = e.gather_first(false);
+    Ok((out, e.at_once.taken.get(), late))
 }

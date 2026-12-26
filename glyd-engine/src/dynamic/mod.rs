@@ -124,6 +124,7 @@ mod whole_hopper;
 
 use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;
+use self::tables::Gather;
 use crate::dense_hopper::Steps;
 use crate::dev::{copy_d2d_async, copy_d2h_async, copy_h2d_async, Buf, Dev, Ev, Graph, Pinned};
 use crate::dynamic::experts::MoeBlock;
@@ -4852,17 +4853,25 @@ impl Dyn {
 
     /// The tokens' raw embedding rows into the big model's X.
     unsafe fn embed(&self, tokens: &[u32]) -> Result<()> {
-        self.embed_for(tokens, true)
+        self.embed_for(tokens, Gather::First)
+    }
+
+    /// `embed` for a pass that `forward` launches next, an operation after another or in pieces: the rows of its n-gram blocks' tables on the host are gathered while the GPU runs the operations
+    /// before the blocks.
+    unsafe fn embed_ahead(&self, tokens: &[u32]) -> Result<()> {
+        self.embed_for(tokens, Gather::AtItsOperation)
     }
 
     /// `embed` for a pass of a draft head (`h`) that follows a server's sequences: without the rows the host stages from the tokens for the model's own operations, where none of the head's reads them
     /// (`head::reads_staged`) and all of its passes are queued behind the steps (`follow::queues_behind`).
     unsafe fn embed_head(&self, h: &ModelDesc, tokens: &[u32]) -> Result<()> {
-        self.embed_for(tokens, head::reads_staged(h) || !self.follows.as_ref().is_some_and(|f| f.bare))
+        let bare = !head::reads_staged(h) && self.follows.as_ref().is_some_and(|f| f.bare);
+        self.embed_for(tokens, if bare { Gather::Never } else { Gather::First })
     }
 
-    /// `embed`, with what the host stages for the pass from its tokens where `staged`. Without it nothing here waits for the stream: the pass before was waited for (`Dyn::launch_pass`).
-    unsafe fn embed_for(&self, tokens: &[u32], staged: bool) -> Result<()> {
+    /// `embed`, with what the host stages for the pass from its tokens gathered as `rows` says. Where they are not, nothing here waits for the stream: the pass before was waited for
+    /// (`Dyn::launch_pass`).
+    unsafe fn embed_for(&self, tokens: &[u32], rows: Gather) -> Result<()> {
         tp::pass_begun();
         // (the pass's rows' adapters, where the engine serves adapters: every adapted product of the pass reads them)
         self.lora_rows(tokens.len())?;
@@ -4878,14 +4887,17 @@ impl Dyn {
             v.write(0, &tokens.iter().map(|&t| t as i32).collect::<Vec<i32>>())?;
         }
         // (the pass's rows of the tables on the host: the n-gram blocks' staged, the embedding's copied into X; src/dynamic/tables.rs. The copies of blocks to the host's
-        // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered)
-        if staged {
+        // cache are queued once nothing of that waits for the stream any more, and run while the rows are gathered, as the pass's first operations do where the rows are left to the blocks')
+        if rows != Gather::Never {
             self.ngram_last(tokens)?;
             self.host_beside()?;
-            self.ngram_gather(tokens)?;
+            match rows {
+                Gather::AtItsOperation => self.ngram_leave(tokens)?,
+                _ => self.ngram_gather(tokens)?,
+            }
         }
         #[cfg(feature = "dev")]
-        if let Some(f) = self.follows.as_ref().filter(|_| !staged) {
+        if let Some(f) = self.follows.as_ref().filter(|_| rows == Gather::Never) {
             f.spoil(self);
         }
         if self.embed_host(tokens)? {
@@ -6861,7 +6873,7 @@ impl Dyn {
             let pp = self.pos.ptr;
             self.start.set(self.n);
             // SAFETY: live buffers of the engine, sized for a chunk.
-            unsafe { self.embed(&tokens[at..at + n])? };
+            unsafe { self.embed_ahead(&tokens[at..at + n])? };
             self.stage_images(&[(self.seq, 0, self.n, n)])?;
             // SAFETY: as above.
             self.dec.set(0);

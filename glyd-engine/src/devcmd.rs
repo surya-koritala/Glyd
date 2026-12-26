@@ -54,7 +54,8 @@
 //!   glyd-engine readrowscheck [CASE[:LEVEL] ...] [--plant row|keys]   a prompt's scores, and those of the steps after it, from passes that end for the rows that are read, held to the same engine's whose every
 //!                                                             row runs to the end, on small random models (src/logits/read_rows.rs)
 //!   glyd-engine promptscheck [CASE[:LEVEL] ...]   the scores of prompts that share a launch of the gated delta rule's kernels and of the convolution before it, held to the bit to the same pass with a launch
-//!                                                             each, on small random models (src/logits/at_once.rs)
+//!                                                             each, and those with an n-gram table's rows gathered while the GPU works to those gathered first, on small random models
+//!                                                             (src/logits/at_once.rs)
 //!   glyd-engine launchcheck CASE[:LEVEL] ... | CASE --dir DIR [--level L] [--rows 100,700] [--users 1,8,16,17,32,64]   the kernels a prompt's pass and a step launch, and which of them are the older
 //!                                                             ones: with a release's own widths on a whole Hopper GPU one that should not be there fails (src/logits/launched.rs)
 //!   glyd-engine turnscheck MODEL [--plant word|space]   conversations of the tokenizer in MODEL, a turn longer each time, made into ids with the pieces of the turns before and whole: the same ids (src/tok/turns.rs)

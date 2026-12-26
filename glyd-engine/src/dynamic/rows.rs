@@ -3115,7 +3115,7 @@ impl Dyn {
         let pp = self.pos.ptr;
         self.start.set(self.n);
         // SAFETY: live buffers of the engine, sized for a chunk.
-        unsafe { self.embed(tokens)? };
+        unsafe { self.embed_ahead(tokens)? };
         self.stage_images(&[(slot, 0, self.n, n)])?;
         // SAFETY: as above.
         self.dec.set(0);
@@ -3322,7 +3322,15 @@ impl Dyn {
         if let Some(f) = &self.follows {
             f.waited(1);
         }
-        let r = unsafe { self.embed(&tokens) }.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
+        // (a graph copies the rows of tables on the host up by a node of its own: they are gathered before it is launched)
+        let embedded = unsafe {
+            if graph.is_some() {
+                self.embed(&tokens)
+            } else {
+                self.embed_ahead(&tokens)
+            }
+        };
+        let r = embedded.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
             match graph {
                 Some(k) => self.rows_replay(k, false),
                 None if pieces => self.pieces_pass(n, (pp, pp), asked),
