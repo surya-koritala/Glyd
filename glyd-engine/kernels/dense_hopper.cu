@@ -24,12 +24,13 @@ namespace dh {
 // them read from global memory) and behind them the five bounds that say which are whose step's. A thread a row block fetches them, beside the one that feeds the rest, and a warp has 256 bytes, zero between two steps, that
 // its lanes hand each other the exceptions in.
 // WIDE, a head's: the sums go out as they are, a float each.
-// TALL: a warpgroup's two sets of sums are of the same 64 outputs over 2 ROWS rows, not of 128 outputs over ROWS. The tensor cores do the same work; the weights a warp makes for it are half as many, for each serves twice
-// the rows, and so are the bytes of the matrix a stage holds, beside twice the rows' values. A commit then holds two pieces of 16 columns (PAIR), one after the other to the same sums.
+// TALL: a warpgroup's two sets of sums are of the same 64 outputs over 2 ROWS rows, not of 128 outputs over ROWS, and one instruction adds to both. The tensor cores do the same work; the weights a warp makes for it are half
+// as many, for each serves twice the rows, and so are the bytes of the matrix a stage holds, beside twice the rows' values. A commit then holds two pieces of 16 columns (PAIR), one after the other to the same sums. In a cluster
+// (CL 2) each block copies half of the rows to both.
 template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ = false, bool WIDE_ = false, bool TALL_ = false> struct Form {
     static constexpr bool EXACT = EXACT_, WIDE = WIDE_, TALL = TALL_;
     static_assert(!WIDE_ || !TOGETHER_);
-    static_assert(!TALL_ || (CL_ == 1 && BITS_ != 12 && !TOGETHER_ && !WIDE_), "no such tile is launched");
+    static_assert(!TALL_ || (CL_ <= 2 && BITS_ != 12 && !TOGETHER_ && !WIDE_), "no such tile is launched");
     static constexpr int SETS = TALL ? 1 : 2, HALVES = 2 / SETS;  // (row blocks of 64 outputs a warpgroup, and how many times ROWS rows each is multiplied by)
     static constexpr bool FEW = ROWS_ <= 64;  // (a step's rows: blocks that share a tile hand over the sums of the rows there are, not of all the tile has)
     static constexpr int BITS = BITS_, HIGH = 128 * (BITS - 4);  // (a step's bytes of the bits above a code's low four, which come before those)
@@ -57,6 +58,8 @@ __device__ __forceinline__ bool has_room(uint32_t scale) { return (scale & 0x7FF
 #define DH_DC "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79])
 #define DH_RD "%80, %81, %82, %83, %84, %85, %86, %87"
 #define DH_DD "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87])
+#define DH_RH "%64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127"
+#define DH_DH "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
 #define DH_RS "%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15"
 #define DH_DS "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
 #define DH_WGMMA(ROWS, REGS, OUTS, A0, A1, A2, A3, AT, ACC) \
@@ -70,6 +73,7 @@ DH_WGMMA(64, DH_RA, DH_DA, "%32", "%33", "%34", "%35", "%36", "%37")
 DH_WGMMA(128, DH_RA ", " DH_RB, DH_DA DH_COMMA DH_DB, "%64", "%65", "%66", "%67", "%68", "%69")
 DH_WGMMA(160, DH_RA ", " DH_RB ", " DH_RC, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC, "%80", "%81", "%82", "%83", "%84", "%85")
 DH_WGMMA(176, DH_RA ", " DH_RB ", " DH_RC ", " DH_RD, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC DH_COMMA DH_DD, "%88", "%89", "%90", "%91", "%92", "%93")
+DH_WGMMA(256, DH_RA ", " DH_RB ", " DH_RH, DH_DA DH_COMMA DH_DB DH_COMMA DH_DH, "%128", "%129", "%130", "%131", "%132", "%133")
 
 typedef __nv_bfloat162 bf2;
 __device__ __forceinline__ bf2 as_bf2(uint32_t v) { return *reinterpret_cast<const bf2*>(&v); }
@@ -339,7 +343,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             const uint32_t to = base + sl * C::SLOT, bar = full + 8 * sl;
             if (j >= NS) glib::mbar_wait(empty + 8 * sl, (j / NS - 1) & 1);
             glib::mbar_expect_tx(bar, C::XB + C::BLOCKS * (C::LOSSLESS ? 4 * C::STEP : C::BLOCK));
-            if constexpr (CL > 1) glib::tma_2d_mc(to + rank * (C::XB / CL), &xmap, s * 64, t * NT + rank * (NT / CL), bar, (uint16_t)((1 << CL) - 1));
+            if constexpr (CL > 1) glib::tma_2d_mc(to + rank * (C::XB / CL), &xmap, s * 64, t * TILE + rank * (TILE / CL), bar, (uint16_t)((1 << CL) - 1));
             else
 #pragma unroll
                 for (int h = 0; h < C::HALVES; h++) glib::tma_2d(to + h * NT * 128, &xmap, s * 64, t * TILE + h * NT, bar);
@@ -439,7 +443,11 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 keep_d(), keep_a(A[kk & 1]);
                 glib::wg_fence();
 #pragma unroll
-                for (int i = 0; i < 2 * R; i++) wgmma(d[i / R], A[kk & 1][i % R][i / R % C::SETS], desc + 2 * (kk * R + i % R) + (C::TALL ? i / R * NT * 8 : 0), j != begin || kk > 0 || i % R > 0);  // (a descriptor counts in 16 bytes)
+                for (int i = 0; i < C::SETS * R; i++) {  // (a descriptor counts in 16 bytes)
+                    const int k = kk * R + i % R, add = j != begin || k > 0;
+                    if constexpr (C::TALL) wgmma(reinterpret_cast<float (&)[2 * F]>(d), A[kk & 1][i][0], desc + 2 * k, add);
+                    else wgmma(d[i / R], A[kk & 1][i % R][i / R], desc + 2 * k, add);
+                }
                 asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
                 const bool more = kk < KS - 1 || j + 1 < end;
                 if (kk == KS - 1 && more) glib::mbar_wait(full + 8 * ((j + 1) % NS), ((j + 1) / NS) & 1);
@@ -579,18 +587,22 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 MANY_ROWS(128l4, false, 4, 128, 1, 5, false, 194816)
 MANY_ROWS(160l4, false, 4, 160, 1, 4, false, 201984)
 MANY_ROWS(176l4, false, 4, 176, 2, 4, false, 218368)
-// (tall ones, 256 rows by 128 outputs a block)
-#define TALL_ROWS(NAME, EXACT, BITS, SHARED_BYTES) \
+// (tall ones, 256 rows by 128 outputs a block, and by two blocks that read the rows together)
+#define TALL_ROWS(NAME, EXACT, BITS, CL, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
         unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
-        using Tall = dh::Form<EXACT, BITS, 128, 1, 4, false, false, true>; \
+        using Tall = dh::Form<EXACT, BITS, 128, CL, 4, false, false, true>; \
         static_assert(Tall::SHARED == SHARED_BYTES && Tall::THREADS == 384 && Tall::NS == 4, "src/dense_hopper.rs `SHARED`"); \
         dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
-TALL_ROWS(256l4, false, 4, 218368)
-TALL_ROWS(256l5, false, 5, 222464)
-TALL_ROWS(256l6, false, 6, 226560)
-TALL_ROWS(256l4h, true, 4, 218368)
+TALL_ROWS(256l4, false, 4, 1, 218368)
+TALL_ROWS(256l5, false, 5, 1, 222464)
+TALL_ROWS(256l6, false, 6, 1, 226560)
+TALL_ROWS(256l4h, true, 4, 1, 218368)
+TALL_ROWS(256pl4, false, 4, 2, 218368)
+TALL_ROWS(256pl5, false, 5, 2, 222464)
+TALL_ROWS(256pl6, false, 6, 2, 226560)
+TALL_ROWS(256pl4h, true, 4, 2, 218368)
 MANY_ROWS(128l5, false, 5, 128, 1, 5, false, 205056)
 MANY_ROWS(160l5, false, 5, 160, 1, 4, false, 210176)
 MANY_ROWS(176l5, false, 5, 176, 2, 4, false, 226560)
