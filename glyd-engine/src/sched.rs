@@ -6865,6 +6865,8 @@ impl<B: ModelStep> Sched<B> {
         // (the rows a draft head follows: each sequence's first position in the step)
         let mut ran: Vec<(u64, usize)> = Vec::new();
         let (mut row, mut made) = (0, 0);
+        // (and what they would have made with a draft model's shorter blocks: `Lengths::count`)
+        let mut counted = [0; crate::draft::LENGTHS];
         for r in &f.rows {
             let first = row;
             row += 1 + r.run;
@@ -6919,6 +6921,7 @@ impl<B: ModelStep> Sched<B> {
                 }
             }
             self.active[i].starts.saw(asked, kept);
+            self.lengths.count(&mut counted, self.active[i].done - base, r.guess.len > 0);
             // (a reply that ended among its guesses says nothing of those after its end)
             let goes_on = ended.last().is_none_or(|e| e.0 != r.id);
             for (g, (_, seen, right)) in guesses.into_iter().zip(held).filter_map(|(g, h)| Some((g.filter(|g| goes_on && !g.sure.is_empty())?, h))) {
@@ -6980,7 +6983,7 @@ impl<B: ModelStep> Sched<B> {
                 let ns = priced.map_or(ns, |t| t as u64);
                 let kind = match plain {
                     true => crate::draft::Round::Kept,
-                    false => self.lengths.saw(n_rows, self.drafted(&f.rows), block, ns, made, &self.pace, self.worth.plain(n_rows, &self.pace)),
+                    false => self.lengths.saw(n_rows, self.drafted(&f.rows), block, ns, (made, counted), &self.pace, self.worth.plain(n_rows, &self.pace)),
                 };
                 self.weigh(&f.rows, ns, plain, made, kind);
             }

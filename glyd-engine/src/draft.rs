@@ -688,6 +688,10 @@ pub const LENGTHS: usize = 4;
 ///
 /// How much is kept of a guess goes with the text, and texts stay alike for hundreds of rounds: some rounds of one length and then some of another say more of the two texts than of the two lengths. So a try goes by
 /// turns with the length that is kept, a few rounds of one and a few of the other, and each turn is held to the one beside it.
+///
+/// What a shorter length would have made can be counted from the rounds of the one kept, but for how its own guesses differ: of a drafter whose rows read each other in both directions, as many of the first three were kept
+/// of blocks of 7 as of blocks of 3, to within 4% of the tokens (1.30 to 1.22 a round of one user, and 1.24 to 1.22 of the rounds beside each other alone). So the count does not choose between two lengths that are near to each other. A length that
+/// it puts further behind than that has no try, or one that ends as soon as the time of its rounds is known, which no count says.
 #[derive(Clone, Debug, Default)]
 pub struct Lengths {
     /// The guesses of a block of each length, the shortest first. Fewer than two: there is nothing to choose, and nothing here changes anything.
@@ -710,7 +714,8 @@ struct OfSize {
 }
 
 /// The rounds of the length that is kept: the tokens each made a sequence that is drafted and its time (`Pace::seen`'s unit), their means, and the rounds they stand for. Of the others the rounds since their last
-/// try, and those the next one waits for (0: there was none yet); and whether it had one, or was the length kept, since the head was tried last (`Lengths::anew`).
+/// try, and those the next one waits for (0: there was none yet); and whether it had one, or was the length kept, since the head was tried last (`Lengths::anew`). `time`: that of its rounds when it ran last (0.0: it never
+/// did).
 #[derive(Clone, Copy, Debug, Default)]
 struct OfLength {
     rounds: f32,
@@ -719,6 +724,39 @@ struct OfLength {
     since: u32,
     wait: u32,
     known: bool,
+    time: f32,
+    count: Count,
+}
+
+/// What the rounds of the length kept would have made a sequence with a shorter one, as counted from the guesses they kept, beside what they made: the two means, how far the rounds are from them (their squares and their
+/// product), and the rounds they stand for.
+#[derive(Clone, Copy, Debug, Default)]
+struct Count {
+    rounds: f32,
+    short: f32,
+    made: f32,
+    off: [f32; 3],
+}
+
+impl Count {
+    fn add(&mut self, short: f32, made: f32) {
+        self.rounds = (self.rounds + 1.0).min(Lengths::LATE);
+        let (s, m) = (short - self.short, made - self.made);
+        (self.short, self.made) = (self.short + s / self.rounds, self.made + m / self.rounds);
+        let (s2, m2) = (short - self.short, made - self.made);
+        for (off, x) in self.off.iter_mut().zip([s * s2, m * m2, s * m2]) {
+            *off += (x - *off) / self.rounds;
+        }
+    }
+
+    /// Whether the shorter length, a round of which takes `time` of one of the length kept, is behind it by more than the two may differ from the count (`Lengths::NEAR`) and the count's own doubt. `least`: `Sum::doubt`'s.
+    fn behind(&self, time: f32, least: f32) -> bool {
+        // (a shorter block takes no longer)
+        let time = time.min(1.0);
+        let each = self.off[0] + time * time * self.off[1] - 2.0 * time * self.off[2];
+        let doubt = (each.max(least * least) / self.rounds.max(1.0)).sqrt();
+        time > 0.0 && self.rounds >= Lengths::LEAST && self.short - time * self.made + doubt < -Lengths::NEAR * self.made
+    }
 }
 
 /// The rounds of a length that is tried, how many they are, their tokens a sequence and their times: by how many tokens they were ahead of what the length kept makes in their time (each turn against the one beside it, or
@@ -729,6 +767,10 @@ struct Try {
     rounds: f32,
     made: f32,
     took: f32,
+    /// A round's time by the quickest of its turns: a round that met something else on the machine does not make the length slow.
+    quick: Option<f32>,
+    /// What its own rounds would have made with the lengths shorter than this one: known from the first round on if it is the one kept.
+    counts: [Count; LENGTHS],
     ahead: Sum,
     behind: Sum,
     /// It began because the head is on its way to be left, or that came while it went on: it is over as soon as it is clear that this length would not keep it.
@@ -751,12 +793,13 @@ struct Turn {
     kept: bool,
     rounds: u32,
     ahead: f32,
+    took: f32,
 }
 
 impl Turn {
     /// The turn of the length that is kept, or of the one that is tried.
     fn of(kept: bool) -> Turn {
-        Turn { kept, rounds: 0, ahead: 0.0 }
+        Turn { kept, rounds: 0, ahead: 0.0, took: 0.0 }
     }
 }
 
@@ -809,6 +852,8 @@ impl Lengths {
     const MORE: f32 = 0.01;
     /// How many times its doubt a later try by turns is to be ahead for its length to be kept: the one it is held to has won before.
     const LATER: f32 = 0.5;
+    /// The part of its tokens by which a shorter length is to be behind the one kept by the count alone (`Count`): more than what is counted of a length was from what its own rounds kept.
+    const NEAR: f32 = 0.05;
     /// The rounds to the next try of a length that lost, twice as many each time up to the last.
     const WAIT: u32 = 2048;
     const LONGEST: u32 = 8192;
@@ -883,6 +928,14 @@ impl Lengths {
             // (a try that began while the head gained is held to plain steps from now on too, and has no more turns)
             z.trying.iter_mut().for_each(|t| (t.slips, t.turn) = (true, None));
         }
+        let (kept, least) = (z.at, Self::DIFFER / (followed as f32).sqrt());
+        if z.trying.is_none() && !slips && !self.on_end {
+            // (the shorter lengths whose next try is due, and which are behind by the count: it is looked at again when as many rounds have gone by)
+            let took = z.of[kept].took;
+            for o in z.of[..kept].iter_mut().filter(|o| o.since >= o.wait && o.count.behind(o.time / took, least)) {
+                (o.since, o.wait, o.known) = (0, Self::WAIT, true);
+            }
+        }
         if z.trying.is_none() && (z.of[z.at].rounds >= if slips { Self::LEAST } else { Self::rounds(users, true).0 } || slips && z.idle >= Self::LEAST) {
             // (those never tried first, of these the nearest to the one kept)
             let near = |l: usize| if slips { l } else { l.abs_diff(z.at) };
@@ -894,10 +947,26 @@ impl Lengths {
         self.guesses[z.trying.filter(|t| !t.rests()).map_or(z.at, |t| t.at)]
     }
 
-    /// A round of `users` sequences, `followed` of them drafted, whose guesses came of blocks of `block`, took `ns` with its pass and made `made` tokens; `plain`: what a plain step of as many takes
-    /// (`HeadWorth::plain`).
+    /// A sequence made `made` tokens in a round: what it would have made with blocks of each length, added to `counted`. `own`: its guesses came from its own text and not of a block.
+    pub fn count(&self, counted: &mut [usize; LENGTHS], made: usize, own: bool) {
+        for (c, &g) in counted.iter_mut().zip(&self.guesses) {
+            *c += if own { made } else { made.min(g + 1) };
+        }
+    }
+
+    /// A round of `users` sequences, `followed` of them drafted, whose guesses came of blocks of `block`, took `ns` with its pass and made `made` tokens, of which `counted` (`Lengths::count`) had been made with
+    /// blocks of each length up to this one; `plain`: what a plain step of as many takes (`HeadWorth::plain`).
     #[allow(clippy::too_many_arguments)]
-    pub fn saw(&mut self, users: usize, followed: usize, block: usize, ns: u64, made: usize, pace: &Pace, plain: Option<f32>) -> Round {
+    pub fn saw(
+        &mut self,
+        users: usize,
+        followed: usize,
+        block: usize,
+        ns: u64,
+        (made, counted): (usize, [usize; LENGTHS]),
+        pace: &Pace,
+        plain: Option<f32>,
+    ) -> Round {
         let (n, z) = (self.guesses.len(), &mut self.sizes[Pace::size(users)]);
         // (with few of them drafted a round says little of its pass, and which of them are changes from round to round)
         if n < 2 || !z.ran || 2 * followed <= users {
@@ -914,7 +983,8 @@ impl Lengths {
         };
         z.idle = 0.0;
         z.of.iter_mut().for_each(|o| o.since = o.since.saturating_add(1));
-        let (per, took, kept) = (1.0 + (made as f32 - users as f32) / followed as f32, ns as f32 / pace.now, z.of[z.at]);
+        let each = |made: usize| 1.0 + (made as f32 - users as f32) / followed as f32;
+        let (per, took, kept) = (each(made), ns as f32 / pace.now, z.of[z.at]);
         // (a round that met something else on the machine is not a length's time)
         let took = if kept.rounds >= Self::LEAST { took.min(4.0 * kept.took) } else { took };
         if l == z.at {
@@ -922,6 +992,8 @@ impl Lengths {
             o.rounds = (o.rounds + 1.0).min(Self::LATE);
             o.made += (per - o.made) / o.rounds;
             o.took += (took - o.took) / o.rounds;
+            o.time = o.took;
+            z.of[..l].iter_mut().zip(counted).for_each(|(o, c)| o.count.add(each(c), per));
             let Some(t) = z.trying.as_mut() else { return Round::Kept };
             if let Some(turn) = t.turn.as_mut().filter(|t| t.kept) {
                 (turn.ahead, turn.rounds) = (turn.ahead - (per - took * kept.made / kept.took), turn.rounds + 1);
@@ -935,6 +1007,7 @@ impl Lengths {
         // (the round after a change has the guesses of the blocks before it)
         let Some(t) = z.trying.as_mut().filter(|t| t.at == l && !t.rests()) else { return Round::Tried };
         (t.rounds, t.made, t.took) = (t.rounds + 1.0, t.made + per, t.took + took);
+        t.counts[..l].iter_mut().zip(counted).for_each(|(o, c)| o.add(each(c), per));
         // (what plain steps make in that time; it stands for the length kept too where that had no round yet)
         let steps = plain.map_or(per, |p| took * pace.now / p);
         let ahead = per - if kept.rounds > 0.0 { took * kept.made / kept.took } else { steps };
@@ -942,10 +1015,12 @@ impl Lengths {
         let (rounds, least) = (t.rounds, Self::DIFFER / (followed as f32).sqrt());
         // (a sum by turns has the rounds of both lengths in it; without them the means it is held to are of some rounds as well)
         let doubt = if let Some(turn) = &mut t.turn {
-            (turn.ahead, turn.rounds) = (turn.ahead + ahead, turn.rounds + 1);
+            (turn.ahead, turn.rounds, turn.took) = (turn.ahead + ahead, turn.rounds + 1, turn.took + took);
             if turn.rounds < Self::TURN {
                 return Round::Tried;
             }
+            let took = turn.took / Self::TURN as f32;
+            t.quick = Some(t.quick.map_or(took, |q| q.min(took)));
             t.ahead.add(turn.ahead);
             *turn = Turn::of(true);
             t.ahead.doubt(least * (2.0 * Self::TURN as f32).sqrt())
@@ -958,20 +1033,27 @@ impl Lengths {
         let hopeless = t.slips && rounds >= Self::FEW && t.behind.all > Self::SURE * t.behind.doubt(least);
         // (and one of which nothing is kept needs no clock to lose)
         let vain = rounds >= Self::LEAST && t.made <= rounds;
+        // (nor does a shorter one that is behind by the count, now that its time is known)
+        let behind = l < z.at && rounds >= Self::LEAST && t.quick.is_some_and(|q| t.turn.is_some() && z.of[l].count.behind(q / kept.took, least));
         let first = z.of[l].wait == 0;
-        if !(sure || hopeless || vain || rounds >= Self::rounds(users, first && !self.on_end).1) {
+        if !(sure || hopeless || vain || behind || rounds >= Self::rounds(users, first && !self.on_end).1) {
             return Round::Tried;
         }
         let t = z.trying.take().expect("the try that goes on");
         let least = if t.turn.is_some() && !first { Self::LATER * doubt } else { 0.0 };
-        let (better, wait) = (!vain && t.ahead.all > least.max(Self::MORE * kept.made * rounds), (2 * z.of[l].wait).clamp(Self::WAIT, Self::LONGEST));
+        let time = t.quick.unwrap_or(t.took / rounds);
+        z.of[l].time = time;
+        let (better, wait) =
+            (!vain && !behind && t.ahead.all > least.max(Self::MORE * kept.made * rounds), (2 * z.of[l].wait).clamp(Self::WAIT, Self::LONGEST));
         let lost = &mut z.of[if better { z.at } else { l }];
         (lost.since, lost.wait, lost.known) = (0, wait, true);
         if !better {
             return Round::Tried;
         }
         z.at = l;
-        z.of[l] = OfLength { rounds: rounds.min(Self::LATE), made: t.made / rounds, took: t.took / rounds, ..Default::default() };
+        // (what was counted for the length before was of its rounds)
+        z.of.iter_mut().zip(t.counts).for_each(|(o, c)| o.count = c);
+        z.of[l] = OfLength { rounds: rounds.min(Self::LATE), made: t.made / rounds, took: t.took / rounds, time, ..Default::default() };
         Round::Changed
     }
 
@@ -2283,6 +2365,20 @@ mod tests {
     /// Rounds of `users` sequences with blocks of each of three lengths, chosen by what they make (`Lengths`), as `Sched::heads_ask` and `Sched::land` go by it: the blocks of each round, and whether they were of a
     /// length that is tried. A round with blocks of `g` guesses takes `time(g)` steps, by some hundredths more or less, and a guess behind others that were kept is kept with the chance `kept(g)`.
     fn blocks(l: &mut Lengths, users: usize, rounds: usize, seed: u64, time: impl Fn(usize) -> f32, kept: impl Fn(usize) -> f32) -> Vec<(usize, bool)> {
+        blocks_by(l, users, rounds, seed, time, |g, _| kept(g), true)
+    }
+
+    /// `blocks` with the chance `kept(g, j)` for the guess behind `j` that were kept. `counting`: whether the rounds say what shorter blocks would have made; else they say as much as was made, as the control, and none is
+    /// ruled out by it.
+    fn blocks_by(
+        l: &mut Lengths,
+        users: usize,
+        rounds: usize,
+        seed: u64,
+        time: impl Fn(usize) -> f32,
+        kept: impl Fn(usize, usize) -> f32,
+        counting: bool,
+    ) -> Vec<(usize, bool)> {
         let (pace, mut state) = (Pace::still(|_| 1e6), seed);
         // (splitmix64)
         let mut chance = || {
@@ -2295,8 +2391,16 @@ mod tests {
         for _ in 0..rounds {
             let g = l.pick(users, users, false);
             let tried = l.sizes[Pace::size(users)].trying.is_some_and(|t| !t.rests());
-            let made: usize = (0..users).map(|_| 1 + (0..g).take_while(|_| chance() < kept(g)).count()).sum();
-            l.saw(users, users, g, (time(g) * (0.97 + 0.06 * chance()) * 1e6) as u64, made, &pace, None);
+            let mut counted = [0; LENGTHS];
+            let made: usize = (0..users)
+                .map(|_| {
+                    let made = 1 + (0..g).take_while(|&j| chance() < kept(g, j)).count();
+                    l.count(&mut counted, made, false);
+                    made
+                })
+                .sum();
+            let counted = if counting { counted } else { [made; LENGTHS] };
+            l.saw(users, users, g, (time(g) * (0.97 + 0.06 * chance()) * 1e6) as u64, (made, counted), &pace, None);
             ran.push((g, tried));
         }
         ran
@@ -2314,17 +2418,18 @@ mod tests {
             assert!([3, 7, 15].iter().all(|&g| g == want || rate(g, time(g), p) < 0.93 * best), "{p}: {:?}", [3, 7, 15].map(|g| rate(g, time(g), p)));
             for users in [1, 4, 8, 16, 32] {
                 let (mut wrong, mut made) = (0, 0.0);
-                for (seed, first) in (0..30).zip([3, 7, 15].into_iter().cycle()) {
+                for (seed, first) in (0..120).zip([3, 7, 15].into_iter().cycle()) {
                     let mut l = Lengths::new(vec![3, 7, 15]);
                     l.begin(users, first);
                     let ran = blocks(&mut l, users, 3000, 977 * seed + users as u64, time, |_| p);
                     wrong += (l.kept(users) != Some(want)) as usize;
-                    made += ran.iter().map(|x| rate(x.0, time(x.0), p) * time(x.0)).sum::<f32>() / ran.iter().map(|x| time(x.0)).sum::<f32>() / best / 30.0;
+                    made += ran.iter().map(|x| rate(x.0, time(x.0), p) * time(x.0)).sum::<f32>() / ran.iter().map(|x| time(x.0)).sum::<f32>() / best / 120.0;
                 }
-                // (one user's rounds say so little that a length a tenth behind is now and then taken for the best one)
+                println!("{users} users, {p}: {wrong} of 120 ended with another length, {made:.3} of the most tokens");
+                // (one user's rounds say so little that a length a tenth behind is now and then taken for the best one: in one run of twenty)
                 assert!(
-                    wrong <= if users == 1 { 2 } else { 1 } && made > 0.93,
-                    "{users} users, {p}: {wrong} of 30 ended with another length, {made} of the most tokens"
+                    wrong <= if users == 1 { 8 } else { 4 } && made > 0.93,
+                    "{users} users, {p}: {wrong} of 120 ended with another length, {made} of the most tokens"
                 );
             }
         }
@@ -2335,6 +2440,85 @@ mod tests {
                 blocks(&mut l, users, 12_000, 31 + k as u64, time, |_| p);
                 assert_eq!(l.kept(users), Some(want), "{users} users, texts {k}");
             }
+        }
+    }
+
+    /// One user's rounds as a server had them: how often so many guesses were kept of blocks of 3, 7 and 15, and what a round took. The blocks of 3 are an eighth behind those of 7, which the rounds of those say as well: they
+    /// have the few rounds that say what their time is and hardly more, where a try had some two hundred and fifty. The length that is kept is as often the best one, and the longer one has its tries.
+    #[test]
+    fn a_shorter_length_that_is_counted_far_behind_has_few_rounds() {
+        let had: [(f32, &[u32]); 3] = [
+            (14.52, &[156, 126, 71, 92]),
+            (14.87, &[821, 652, 377, 223, 119, 72, 54, 113]),
+            (15.13, &[306, 237, 142, 89, 42, 28, 18, 15, 6, 6, 5, 4, 4, 6, 3, 5]),
+        ];
+        let at = |g: usize| [3, 7, 15].iter().position(|&x| x == g).unwrap();
+        // (the chance that one more is kept behind so many)
+        let on = |g: usize, j: usize| had[at(g)].1[j + 1..].iter().sum::<u32>() as f32 / had[at(g)].1[j..].iter().sum::<u32>() as f32;
+        let of = |counting: bool| {
+            let (mut short, mut kept, mut made, mut took) = (0, 0, 0.0, 0.0);
+            for seed in 0..40 {
+                let mut l = Lengths::new(vec![3, 7, 15]);
+                for (g, _) in blocks_by(&mut l, 1, 3300, 977 * seed + 3, |g| had[at(g)].0 / 14.87, on, counting) {
+                    short += (g == 3) as usize;
+                    let all = had[at(g)].1;
+                    made += 1.0 + all.iter().enumerate().map(|(k, &n)| (k as u32 * n) as f32).sum::<f32>() / all.iter().sum::<u32>() as f32;
+                    took += had[at(g)].0;
+                }
+                kept += (l.kept(1) != Some(3)) as usize;
+            }
+            (short / 40, kept, made / took)
+        };
+        let ((short, kept, rate), (alone, _, before)) = (of(true), of(false));
+        println!("of 3300 rounds {short} with blocks of 3, and {alone} without the count; {:.2}% more tokens in the same time", 100.0 * (rate / before - 1.0));
+        assert!(short < 30 && alone > 150 && kept >= 39 && rate > 1.01 * before, "{short} {alone} {kept} {rate} {before}");
+    }
+
+    /// The count keeps no length from being chosen that is the better one: one a twentieth ahead of the others is kept in as many runs with the count as without it, and as soon. Nor is a length that is ruled out kept from its
+    /// tries for good: once the texts are others, by which it is far ahead, its next look comes by the clock of the tries.
+    #[test]
+    fn a_shorter_length_that_is_better_wins_beside_the_count() {
+        let at = |g: usize| [3, 7, 15].iter().position(|&x| x == g).unwrap();
+        let time = |g: usize| [1.0, 1.15, 1.4][at(g)];
+        for users in [1, 4, 16] {
+            // (the rounds until the blocks of 3 are kept, in turns of 64; as many as `most` where they never are)
+            let until = |l: &mut Lengths, seed: u64, most: u64, on: &dyn Fn(usize, usize) -> f32, counting: bool| {
+                (1..most).find(|&k| {
+                    blocks_by(l, users, 64, seed + 7 * k, time, on, counting);
+                    l.kept(users) == Some(3)
+                })
+            };
+            // (its own guesses are kept a little more often than the first of the longer blocks, as a drafter's may be that reads its rows in both directions)
+            let near = |counting: bool| {
+                let on = |g: usize, _: usize| [0.62, 0.60, 0.60][at(g)];
+                let mut after: Vec<u64> = (0..40).filter_map(|seed| until(&mut Lengths::new(vec![3, 7, 15]), 977 * seed + 5, 80, &on, counting)).collect();
+                after.sort_unstable();
+                (after.len(), 64 * after[after.len() / 2])
+            };
+            let (with, without) = (near(true), near(false));
+            // (texts of which much is kept: the short blocks are far behind by the count and have no try; then texts of which little is)
+            let turned = |counting: bool| {
+                let (mut out, mut later) = (0, Vec::new());
+                for seed in 0..20 {
+                    let mut l = Lengths::new(vec![3, 7, 15]);
+                    blocks_by(&mut l, users, 3000, 31 * seed + 9, time, |_, _| 0.85, counting);
+                    let tried = blocks_by(&mut l, users, 3000, 31 * seed + 10, time, |_, _| 0.85, counting).iter().any(|x| x.0 == 3);
+                    out += (!tried && l.kept(users) != Some(3)) as usize;
+                    later.push(64 * until(&mut l, 977 * seed + 6, 400, &|_, _| 0.45, counting).unwrap_or(400));
+                }
+                later.sort_unstable();
+                (out, later[10], later[19])
+            };
+            let (others, before) = (turned(true), turned(false));
+            println!(
+                "{users} users: a shorter one that is better is kept in {} of 40 runs, after {} rounds in the middle, and without the count in {} after {}; ruled out in {} of 20, and kept once the texts are others after {} \
+                 rounds in the middle and {} at the most, without the count after {} and {}",
+                with.0, with.1, without.0, without.1, others.0, others.1, others.2, before.1, before.2
+            );
+            assert!(with.0 + 2 >= without.0 && with.1 <= without.1 + 256 && with.0 >= if users == 1 { 30 } else { 38 }, "{users} users: {with:?} {without:?}");
+            // (at its first look, or at the second where the first try met rounds that said otherwise; a try by turns takes 512 rounds at the most)
+            let looks = [Lengths::WAIT as u64 + 512, 3 * Lengths::WAIT as u64 + 1024];
+            assert!(others.0 >= 18 && others.1 <= looks[0] && others.2 <= looks[1], "{users} users: {others:?} {before:?}");
         }
     }
 
@@ -2373,7 +2557,7 @@ mod tests {
         let ran = |l: &mut Lengths, rounds: usize| blocks(l, 16, rounds, 9, |_| 1.0, |_| 0.6).iter().map(|x| x.0).collect::<Vec<_>>();
         assert_eq!((ran(&mut l, 16), ran(&mut l, 10)), (vec![7; 16], vec![7, 7, 3, 3, 7, 7, 3, 3, 7, 7]));
         assert_eq!(
-            (0..4).map(|_| (l.pick(16, 16, true), l.saw(16, 16, 3, 1_000_000, 32, &Pace::still(|_| 1e6), Some(1e6)))).collect::<Vec<_>>(),
+            (0..4).map(|_| (l.pick(16, 16, true), l.saw(16, 16, 3, 1_000_000, (32, [32; LENGTHS]), &Pace::still(|_| 1e6), Some(1e6)))).collect::<Vec<_>>(),
             [(3, Round::Tried); 4]
         );
         // (a round of the length kept says between which rounds it is, for what a try made is counted by itself until it is over)
@@ -2382,7 +2566,7 @@ mod tests {
         let mut kinds = Vec::new();
         for _ in 0..24 {
             let g = l.pick(16, 16, false);
-            kinds.push(l.saw(16, 16, g, 1_000_000, 40, &Pace::still(|_| 1e6), None));
+            kinds.push(l.saw(16, 16, g, 1_000_000, (40, [40; LENGTHS]), &Pace::still(|_| 1e6), None));
         }
         assert!(kinds[..18].iter().all(|&k| k == Round::Kept), "{kinds:?}");
         assert_eq!(kinds[18..], [Round::Tried, Round::Tried, Round::Between, Round::Between, Round::Tried, Round::Tried]);
@@ -2455,9 +2639,16 @@ mod tests {
                         continue;
                     }
                     let g = l.pick(users, users, w.slips(users)).min(whole);
-                    let kept: usize = (0..users).map(|_| (0..g).take_while(|_| chance() < p(g)).count()).sum();
+                    let mut counted = [0; LENGTHS];
+                    let kept: usize = (0..users)
+                        .map(|_| {
+                            let kept = (0..g).take_while(|_| chance() < p(g)).count();
+                            l.count(&mut counted, 1 + kept, false);
+                            kept
+                        })
+                        .sum();
                     let (ns, made) = ((time(g) * (0.97 + 0.06 * chance()) * 1e6) as u64, users + kept);
-                    let round = l.saw(users, users, g, ns, made, &pace, w.plain(users, &pace));
+                    let round = l.saw(users, users, g, ns, (made, counted), &pace, w.plain(users, &pace));
                     followed = !w.saw_blocks(users, users, ns, made, &pace, round, l.open(users));
                     left += !followed as usize;
                     vain += users * g - kept;
@@ -2590,7 +2781,7 @@ mod tests {
                 }
                 let block = l.pick(16, 16, w.slips(16));
                 ran.push(block);
-                let kind = l.saw(16, 16, if asked { block } else { 0 }, (round * 1e6) as u64, 16, &pace, w.plain(16, &pace));
+                let kind = l.saw(16, 16, if asked { block } else { 0 }, (round * 1e6) as u64, (16, [16; LENGTHS]), &pace, w.plain(16, &pace));
                 left = w.saw_blocks(16, 16, (round * 1e6) as u64, 16, &pace, kind, l.open(16));
                 rounds += 1;
             }
@@ -2606,7 +2797,7 @@ mod tests {
             let (mut l, pace) = (Lengths::new(vec![3, 7, 15]), Pace::still(|_| 1e6));
             for round in 1..=60 {
                 l.pick(32, 32, true);
-                l.saw(32, 32, 0, 1_200_000, 32, &pace, Some(1e6));
+                l.saw(32, 32, 0, 1_200_000, (32, [32; LENGTHS]), &pace, Some(1e6));
                 if round % every == 0 {
                     l.with_prompts();
                 }
@@ -2661,10 +2852,13 @@ mod tests {
         l.begin(16, 7);
         blocks(&mut l, 16, 16 + Lengths::TURN as usize, 9, many, |_| 0.7);
         assert_eq!([4, 16, 8].map(|followed| l.pick(16, followed, false)), [7, 3, 7]);
-        assert_eq!(l.saw(16, 8, 7, 1_000_000, 20, &Pace::even(), None), Round::Kept);
+        assert_eq!(l.saw(16, 8, 7, 1_000_000, (20, [20; LENGTHS]), &Pace::even(), None), Round::Kept);
         for lengths in [vec![], vec![15]] {
             let mut l = Lengths::new(lengths);
-            assert_eq!((l.pick(4, 4, false), l.kept(4), l.saw(4, 4, 15, 1000, 9, &Pace::even(), None), l.open(4)), (usize::MAX, None, Round::Kept, false));
+            assert_eq!(
+                (l.pick(4, 4, false), l.kept(4), l.saw(4, 4, 15, 1000, (9, [9; LENGTHS]), &Pace::even(), None), l.open(4)),
+                (usize::MAX, None, Round::Kept, false)
+            );
         }
     }
 
@@ -2678,7 +2872,7 @@ mod tests {
                 for round in 0..3000 {
                     assert_eq!(l.pick(users, users, round % 7 == 0), held, "{users} users, round {round}");
                     let ns = (many(held) * 1e6) as u64;
-                    assert_eq!(l.saw(users, users, held, ns, users + users / 2, &Pace::even(), Some(1e6)), Round::Kept);
+                    assert_eq!(l.saw(users, users, held, ns, (users + users / 2, [users; LENGTHS]), &Pace::even(), Some(1e6)), Round::Kept);
                 }
                 assert_eq!((l.kept(users), l.open(users)), (Some(held), false));
             }
