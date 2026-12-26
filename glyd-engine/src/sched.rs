@@ -6998,7 +6998,12 @@ impl<B: ModelStep> Sched<B> {
     /// the sequences any more, nor those that come until it is tried again.
     fn weigh(&mut self, rows: &[Riding], ns: u64, plain: bool, made: usize) {
         if plain {
-            if self.worth.saw_plain(rows.len(), ns, &mut self.pace) {
+            // (a round in which guesses from the replies' own texts rode is no plain one by its time)
+            let again = match heads(rows) == rows.len() {
+                true => self.worth.saw_plain(rows.len(), ns, &mut self.pace),
+                false => self.worth.passed(rows.len()),
+            };
+            if again {
                 self.heads_kept = Default::default();
             }
             return;
@@ -9280,6 +9285,33 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Once the head was left, guesses from the replies' own texts ride in the steps without it. Such a step has their rows and takes longer: it says nothing of a plain round's time, which stays the one
+    /// that was taken with no guess in it.
+    #[test]
+    fn a_step_with_copies_after_a_head_was_left_is_not_a_plain_rounds_time() {
+        let mut f = riding(4, 1024, 64, 48);
+        (f.head, f.own_text) = (3, true);
+        let mut s = Sched::new(f, 4);
+        // (each row beside the first a tenth of its step, and beside a step with the head four times its time: it is left)
+        (s.pace, s.heads_pace) = (crate::draft::Pace::still(|rows| 1e6 * (1.0 + 0.1 * rows as f32)), crate::draft::HeadPace::still(0.0));
+        s.heads_price = Some(|_| 4.0);
+        let one = s.pace.of(4);
+        let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 31, 14 + 5 * k as usize)).collect();
+        let rx: Vec<_> = ps.iter().map(|p| add(&mut s, p.clone(), 400).0).collect();
+        let mut rode = 0;
+        while !s.idle() {
+            let (left, steps) = (!s.worth.on(4), s.be.carried.len());
+            s.tick().unwrap();
+            rode += (left && s.be.carried[steps..].iter().any(|&n| n > 0)) as usize;
+            let plain = s.worth.plain(4, &s.pace);
+            assert!(!left || plain.is_some_and(|t| (t / one - 1.0).abs() < 1e-3), "after {steps} steps: {plain:?}, a plain step takes {one}");
+        }
+        for (k, r) in rx.iter().enumerate() {
+            assert_eq!(collect(r), (echoed(&ps[k], 400), Finish::Length), "request {k}");
+        }
+        assert!(rode > 20, "copies rode in {rode} steps after the head was left");
     }
 
     /// The scheduler `s` run to its end with a trial of plain steps (`Sched::trial`) again and again, whatever a made-up model's times say; `at` is called once, at a trial some of whose rows the head

@@ -844,7 +844,13 @@ impl HeadWorth {
             pace.at(ns / p.time);
         }
         self.asked = 0;
-        if on {
+        self.passed(users)
+    }
+
+    /// A round of `users` sequences without the head has passed. Where guesses from the replies' own texts rode in it, this is all it says (`saw_plain` takes its time too): it had more rows than a plain
+    /// round, and its time would make those out to be slower, or the clock lower, than they are. Whether the head is to be tried again from now on.
+    pub fn passed(&mut self, users: usize) -> bool {
+        if self.on(users) {
             return false;
         }
         self.left = self.left.saturating_sub(1);
@@ -1624,6 +1630,22 @@ mod tests {
         assert!(w.plain(4, &p).is_some_and(|t| (t - 1500.0).abs() < 1.0), "they show what the clock does: {:?}", w.plain(4, &p));
         let first = (1..100).find(|_| !w.saw(4, 4, 1600, 7, &p) && w.trial(4));
         assert_eq!(first, Some(HeadWorth::FIRST));
+    }
+
+    /// A round without the head in which guesses from the replies' own texts rode counts among those after which the head is tried again, as a plain one does, and says nothing of a plain round's time.
+    #[test]
+    fn a_round_with_copies_counts_and_is_not_timed() {
+        let after = |copies: bool| {
+            let (mut w, mut p) = (HeadWorth::default(), Pace::of_heads());
+            (0..HeadWorth::TIMED).for_each(|_| assert!(!w.saw_plain(4, 1000, &mut p)));
+            assert!((0..1000).any(|_| w.trial(4) && w.saw_plain(4, 1000, &mut p) || w.saw(4, 4, 2000, 4, &p)) && !w.on(4));
+            // (three in four of them with copies, in half as much time again)
+            let again = (1..100_000).find(|n| if copies && n % 4 > 0 { w.passed(4) } else { w.saw_plain(4, 1000, &mut p) });
+            assert!(w.on(4) && !w.passed(4));
+            (again, w.plain(4, &p), p.now)
+        };
+        assert_eq!(after(true), after(false));
+        assert!(after(true).0.is_some());
     }
 
     /// A few rounds of bad luck are no reason to leave a head that gains: it is left once its rounds of late lose too.
