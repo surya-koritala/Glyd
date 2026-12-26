@@ -1050,10 +1050,11 @@ mod tests {
                     if t < m[k].next {
                         continue;
                     }
+                    let mut r = m[k].route;
                     if m[k].missed {
-                        m[k].route = (m[k].choice).next(m[k].route, holders, now);
+                        r = m[k].choice.next(r, holders, now);
+                        m[k].route = r;
                     }
-                    let r = m[k].route;
                     let silent = Duration::from_secs(m[k].silent);
                     let promised = m[k].promised.map(|p| p.number);
                     let given = m[k].choice.word((r, holders), silent, promised, now);
