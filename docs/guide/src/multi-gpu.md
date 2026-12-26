@@ -175,7 +175,8 @@ How another machine joins:
   connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
   and so has one that starts its part again for a new plan.
   Where the network reaches no more than half of the machines, it is rather the network than so many machines at once:
-  `up` says `HOLDING` and moves no layers for three minutes. The time for which the first machine itself slept or stood
+  `up` says `HOLDING` and moves no layers for three minutes. In a cluster of two machines that is so for the other machine
+  alone: one that the network does not reach has the three minutes there. The time for which the first machine itself slept or stood
   still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
 - A machine may come back under another address (a router gives it a new one after a restart, or it moves from Wi-Fi to a
   cable). It says `MOVED`, tells the first machine, and is planned with where it is now. Nothing is asked and no code is
