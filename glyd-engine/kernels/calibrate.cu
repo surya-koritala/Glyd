@@ -90,24 +90,24 @@ __device__ __forceinline__ void cal_tiles(const A& a, const B& b, float* C, size
 }
 
 // H [c, c] += X^T X on and above its diagonal's tiles, for X [n, c] (bf16): grid (ceil(c / 128), ceil(c / 128)), blocks (32, 16).
-extern "C" __global__ void cal_gram(const bf16* X, int n, int c, float* H) {
+extern "C" __global__ void __launch_bounds__(512) cal_gram(const bf16* X, int n, int c, float* H) {
     const CalByColumn<bf16> x = {X, (size_t)c};
     // (rows past the last whole four are zeros the caller wrote: the sum's terms come by fours only in the other form)
     cal_tiles(x, x, H, c, c, c, n, 1.f, true, true);
 }
 // S [r, c] at its columns j0 on += D V: D [r, K] fp32 rows `c` apart, V [K, n] fp32 rows `c` apart (a step's or several's rows of the factor).
-extern "C" __global__ void cal_carry(const float* D, const float* V, int r, int n, int K, int c, float* S) {
+extern "C" __global__ void __launch_bounds__(512) cal_carry(const float* D, const float* V, int r, int n, int K, int c, float* S) {
     const CalByRow<float> d = {D, (size_t)c};
     const CalByColumn<float> v = {V, (size_t)c};
     cal_tiles(d, v, S, c, r, n, K, 1.f, true, false);
 }
 // C [m, n] -= P Q^T, for P [m, K] and Q [n, K] of the factor (rows `c` apart): `upper` for the square before a step, all of the tiles for a step's own columns.
-extern "C" __global__ void cal_downdate(const float* P, const float* Q, int m, int n, int K, int c, float* C, int upper) {
+extern "C" __global__ void __launch_bounds__(512) cal_downdate(const float* P, const float* Q, int m, int n, int K, int c, float* C, int upper) {
     const CalByRow<float> p = {P, (size_t)c}, q = {Q, (size_t)c};
     cal_tiles(p, q, C, c, m, n, K, -1.f, true, upper != 0);
 }
 // Y [t, r] = X W^T (fp32) for X [t, c] and W [r, c] in bf16: an expert's first products, whose activations its second matrix's inputs are.
-extern "C" __global__ void cal_products(const bf16* X, const bf16* W, int t, int r, int c, float* Y) {
+extern "C" __global__ void __launch_bounds__(512) cal_products(const bf16* X, const bf16* W, int t, int r, int c, float* Y) {
     const CalByRow<bf16> x = {X, (size_t)c}, w = {W, (size_t)c};
     cal_tiles(x, w, Y, r, t, r, c, 1.f, false, false);
 }
@@ -155,7 +155,7 @@ extern "C" __global__ void cal_swap(float* H, int c, int a, int b, int columns) 
 
 // The step's own block of H at b0 (CAL_STEP square, its upper half read) factored from its last column, a = v v^T, in fp64; v written in its place and u = v^-1 into U [CAL_STEP][CAL_STEP], both with zeros
 // under the diagonal. `bad` counts the columns whose square was not positive. One block, CAL_STEP threads: a thread a row of a, and a column of u.
-extern "C" __global__ void cal_diag(float* H, int c, int b0, float* U, int* bad) {
+extern "C" __global__ void __launch_bounds__(64) cal_diag(float* H, int c, int b0, float* U, int* bad) {
     __shared__ double a[CAL_STEP][CAL_STEP];
     const int t = threadIdx.x;
     for (int j = 0; j < CAL_STEP; j++) a[t][j] = j >= t ? (double)H[(size_t)(b0 + t) * c + b0 + j] : 0.0;
