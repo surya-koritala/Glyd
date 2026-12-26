@@ -59,12 +59,13 @@ pub const FED_TILES: [usize; 2] = [96, 128];
 const FED_SHARED: [[u32; 2]; 4] = [[98_048, 101_632], [103_168, 105_728], [108_288, 109_824], [98_048, 101_632]];
 const FED_OUTPUTS: usize = 128;
 
-/// The matrices whose products are those tiles': of so many weights at least, and of at most so much work, in weights by a tile's rows. Of nine shapes of 4 to 266 million weights at 65 to 128 rows, some by each layout, those
-/// below the upper border had their products sooner by these tiles than by the library's or the product of many rows, and the two largest had their 128 rows sooner by the latter; near that border both take about as long, and one
-/// shape there, 6,656 outputs of 19,968 inputs, was not timed at 65 to 96 rows (H100 PCIe, 2026-12-26). The lower border leaves the library's product to the matrices of a shared expert, of 10 million weights at most: they may be
-/// multiplied beside the other experts' on a second stream, where no kernel goes whose blocks wait for one another (`aside::stands_aside`).
+/// The matrices whose products are those tiles': of so many weights at least, and of at most so much work, in weights by a tile's rows. Of eight shapes of 16 to 266 million weights at 65, 80, 96, 97, 112 and 128 rows (H100 PCIe,
+/// 2026-12-26), every product of up to 25.5 thousand million of work was the faster one by these tiles than by the product of many rows or the library's, or as fast; the one above, 39,936 outputs of 6,656 inputs at 97 to 128
+/// rows, was as fast by either and keeps the product of many rows. Those were tiles that began their sums anew every 512 inputs; at 2,048 (`fed_run`) they have less to do, so that border is on the safe side. The lower border
+/// leaves the library's product to the matrices of a shared expert, of 10 million weights at most: they may be multiplied beside the other experts' on a second stream, where no kernel goes whose blocks wait for one another
+/// (`aside::stands_aside`).
 const FED_LEAST: usize = 11_000_000;
-const FED_MOST: usize = 14_000_000_000;
+const FED_MOST: usize = 26_000_000_000;
 
 /// Which kernels make the products of 17 to `STEP_ROWS` rows on a whole Hopper GPU, a step's and those of a prompt's pass of so few: `Tiles`, the faster ones for every shape timed (eight of 512 to 30,720 rows, four bits with
 /// exact scales and with bf16 ones, 17 to 64 rows; H100 PCIe, 2026-12-26). The others are a development build's, to read them. (A head's rows, and the products that only make guesses where the model's are the library's, have `Anew`'s
@@ -815,9 +816,10 @@ mod tests {
             ((3840, 4096), Some(128)),
             ((3840, 15360), Some(128)),
             ((8704, 6656), Some(128)),
-            ((30720, 3840), Some(96)),
-            ((6656, 19968), Some(96)),
-            ((39936, 6656), None),
+            ((30720, 3840), Some(128)),
+            ((6656, 19968), Some(128)),
+            ((39936, 6656), Some(96)),
+            ((248_320, 2560), None),
         ] {
             assert_eq!(rows_of(rows, cols, false), most.map(|m| (65, m)), "{rows} x {cols}");
             assert_eq!(rows_of(rows, cols, true), Some((65, 128)), "{rows} x {cols}");
