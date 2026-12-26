@@ -5220,6 +5220,12 @@ impl ModelStep for Dyn {
     fn steps_between(&self) -> bool {
         Dyn::steps_between(self)
     }
+    fn graph_of(&self, rows: usize) -> Option<usize> {
+        if rows == 1 {
+            return self.one_graph().map(|_| 1);
+        }
+        self.rows_bucket(rows)
+    }
     /// A draft head that follows every sequence of the step (`Dyn::head_follows`).
     fn head_most(&self) -> usize {
         self.follows.as_ref().map_or(0, |_| self.head_guesses_most())
