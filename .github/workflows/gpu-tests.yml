@@ -209,6 +209,9 @@ jobs:
           # case's reference in tests/logits where one bounds the level; the Hummingbird level to the digest of this GPU's kernel set in tests/packs, which fails where none is recorded)
           # (no --scratch: the packs are made by this run, in a folder of its own that goes with it. A folder kept between jobs holds another commit's packs)
           "$E" packcheck --engine
+          # (the packs whose codes their model's own inputs chose are held there to the plain packs over many rows; codes made by other matrices' inputs have to be seen)
+          GLYD_ENGINE_CALIBRATE=astray "$E" packcheck --calibrated dense > "$RUNNER_TEMP/astray.log" 2>&1 && { cat "$RUNNER_TEMP/astray.log"; echo "codes made by other matrices' inputs were not seen"; exit 1; }
+          cat "$RUNNER_TEMP/astray.log"; grep -q "^FAIL dense-i4 by its inputs" "$RUNNER_TEMP/astray.log"
       - name: MoE kernel checks (blocking; the peak GPU memory is printed and held under 12,000 MiB)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |
