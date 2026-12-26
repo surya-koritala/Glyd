@@ -1073,6 +1073,11 @@ impl PackBuf {
         }
     }
 
+    /// Whether its bytes are its own, there from the start and as long as it is: not a `view`, whose bytes come and go, nor a `shape_only`.
+    pub(crate) fn holds_its_bytes(&self) -> bool {
+        self.bytes as i64 * 8 >= self.pack.rows * self.pack.cols
+    }
+
     /// A matrix whose bytes are elsewhere on the GPU (src/dense_ram.rs: the slot a layer in the computer's memory is copied into before it runs): its pack, no buffers of its own, no bytes counted.
     pub(crate) fn view(pack: Pack) -> Result<PackBuf> {
         Ok(PackBuf {
