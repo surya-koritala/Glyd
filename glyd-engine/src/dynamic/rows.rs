@@ -652,11 +652,14 @@ pub(crate) fn seq_blocks(keep: Option<usize>, ctx: usize, covers: usize) -> usiz
 /// always fits, as long as the plan's context, which is sized for one where the users share the pools), then every group as many tokens' blocks again (a block of group g
 /// is `covers[g]` tokens of each of its rings, `per[g]` bytes a token), none more than `most[g]`; what the groups capped there leave goes to the full groups (`keep[g]`
 /// None), as many tokens' again. (As many tokens' blocks alone gave a sliding group, whose bytes a token are most of a model's, as many tokens as the full group
-/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.) The bytes are counted in 64 bits: the planner runs in a browser's 32 too.
+/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.) Where the budget is a block short of that, a full group begins with the blocks
+/// of the context alone: the one more in `least` is the block a window straddles (`seq_blocks`), and a plan counts a full group by its context. The bytes are counted in 64 bits: the planner
+/// runs in a browser's 32 too.
 pub(crate) fn pool_blocks(budget: u64, per: &[usize], covers: &[usize], keep: &[Option<usize>], most: &[usize], least: &[usize]) -> Vec<usize> {
     let bytes = |b: &[usize]| (0..per.len()).map(|g| b[g] as u64 * (covers[g] * per[g]) as u64).sum::<u64>();
     let one: Vec<usize> = (0..per.len()).map(|g| least[g].min(most[g])).collect();
-    let base = if bytes(&one) <= budget { one } else { vec![0; per.len()] };
+    let context: Vec<usize> = (0..per.len()).map(|g| one[g].saturating_sub(keep[g].is_none() as usize)).collect();
+    let base = [one, context].into_iter().find(|b| bytes(b) <= budget).unwrap_or_else(|| vec![0; per.len()]);
     let even = ((budget - bytes(&base)) / per.iter().sum::<usize>().max(1) as u64) as usize;
     let mut blocks: Vec<usize> = (0..per.len()).map(|g| (base[g] + even / covers[g]).min(most[g])).collect();
     let left = budget - bytes(&blocks);
@@ -713,7 +716,7 @@ pub(crate) struct SeqRoom {
     pub least: Vec<usize>,
     pub block: Vec<u64>,
     /// A sliding group's window and a chunk (None: a full group), and the context.
-    keep: Vec<Option<usize>>,
+    pub keep: Vec<Option<usize>>,
     ctx: usize,
     /// What the pools spend once whatever the sequences where their keys and values are in 12-bit pages (`kv12::once_bytes` of the rings the pages take:
     /// `SeqRoom::pages`); none in bf16.
@@ -6064,6 +6067,12 @@ mod tests {
         assert!(b[0] >= 257 && b[1] >= 97 && (b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1]) as u64 <= budget, "{b:?}");
         // (a budget that holds no sequence: as many tokens' blocks, as before)
         assert_eq!(pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &one), pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]));
+        // (a context of 1,024 tokens inside the window, for one user: a sliding group's 65 blocks and a full group's 64, which is what a plan counts, are held by exactly their bytes)
+        let (per, keep, one) = ([2048, 1024], [None, Some(4096)], [seq_blocks(None, 1024, BLOCK), seq_blocks(Some(4096), 1024, BLOCK)]);
+        assert_eq!(one, [65, 65]);
+        let budget = (BLOCK * (64 * per[0] + 65 * per[1])) as u64;
+        assert_eq!(pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &one, &one), [64, 65]);
+        assert_eq!(pool_blocks(budget + (BLOCK * per[0]) as u64, &per, &[BLOCK, BLOCK], &keep, &one, &one), [65, 65]);
     }
 }
 
