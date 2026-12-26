@@ -246,7 +246,6 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
 /// those at temperature 0 with no guess, whatever the numbers are: a guess checked by another row than its own, or a token drawn from one, would part them. To the last token where `held` (alone, at once),
 /// else counted. How many of these failed.
 fn checked_beside_a_head(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], k: usize, like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
-    use crate::conv::Gen;
     use crate::sampler::Params;
     use crate::sched::{Reply, Sched};
     let kinds = drawing_requests(e.desc().vocab, &e.desc().eos, like)?;
@@ -259,8 +258,10 @@ fn checked_beside_a_head(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u
     );
     let mut run = |asks: &[(Vec<u32>, Reply)], once: bool, astray: bool| -> Result<(Vec<Vec<u32>>, [u64; 2], (u64, u64))> {
         let before = e.lookup_stats();
+        // (counted once the engine has made its room: one of a single sequence makes it anew each time it is asked for a scheduler's step, and what was to be counted would go with the room before)
+        let Some(slots) = e.serve_rows(users)? else { return err(format!("{case}: no scheduler's step")) };
         e.count_checks(true, astray);
-        let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+        let step: &mut dyn crate::sched::ModelStep = &mut *e;
         let mut s = Sched::new(step, slots).keeping(false);
         s.heads_most(Some(k));
         let got = match once {

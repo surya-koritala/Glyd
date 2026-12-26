@@ -15,11 +15,21 @@ pub(super) fn head_parts(case: &str, level: &str, dir: &Path, o: &DynOpts, k: us
     let prompt: Vec<u32> = (0..23).map(|i| 3 + (i * 7919 + 104_729) % (vocab - 3)).collect();
     // (the scheduler's room, with the head's)
     drop(sched(&mut e, 2)?);
-    let later = read_later(case, &mut e, &prompt, k)? + own_text(case, &mut e, one_exact)?;
-    drop(e);
+    let later = read_later(case, &mut e, &prompt, k)?;
+    // (two sequences with their guesses in one step: as many of these as leave every row the bits of its own pass)
+    let fit = k.min(e.exact_rows_most() / 2 - 1);
+    let own = if fit < k {
+        past_own_bits(case, &mut e, k)?;
+        drop(e);
+        own_text(case, &mut load_drafting_dyn(case, dir, o, fit)?, one_exact)?
+    } else {
+        let failed = own_text(case, &mut e, one_exact)?;
+        drop(e);
+        failed
+    };
     // (`agreeing` makes a head of the model's own directory agree with it: a block drafter is a model beside it, whose kept guesses are given it, `Sched::knowing`)
     let agreed = if super::BLOCK_CASES.contains(&case) { 0 } else { agreed(case, level, k, one_exact)? };
-    Ok(later + head_is_named(case, level, dir, o, k)? + agreed)
+    Ok(later + own + head_is_named(case, level, dir, o, k)? + agreed)
 }
 
 /// The different tokens a reply holds more than, for its guesses to be some kept and some not.
@@ -83,36 +93,56 @@ fn read_later(case: &str, e: &mut Dyn, prompt: &[u32], k: usize) -> Result<usize
     Ok(!good as usize)
 }
 
-/// Two sequences whose prompts say one line three times over, at once, with the draft head and with what a lookup in their own texts finds, whichever is worth more: some of both have to ride, and the
-/// replies are the model's own (`exact`; else they are counted). The first is offered its own reply as if its text held it, one token in five another (`Sched::offering`), for a random model's text need
-/// not offer a thing: of these some have to be kept and some not. The most rows of such a step are sixteen, which have the bits they have alone. A row beside which a prompt is
-/// read has other ones, and others again where guesses ride there too: so one pass reads both prompts, and a run that read one beside a row says nothing and fails. How many failed.
-fn own_text(case: &str, e: &mut Dyn, exact: bool) -> Result<usize> {
-    let vocab = e.desc().vocab as u32;
+/// What the two sequences of `own_text` are guessed for by: nothing, the draft head alone, or the head and what a lookup in their own texts finds, with the texts that are said to follow there too
+/// (`Sched::offering`).
+enum By {
+    Nothing,
+    Head,
+    Both(Vec<Vec<u32>>),
+}
+
+/// The two requests of `own_text`: a prompt each that says one line three times over, a greedy reply to each.
+fn said_thrice(vocab: u32) -> Vec<(Vec<u32>, Reply)> {
     let params = crate::sampler::Params { temperature: 0.0, ..Default::default() };
     let like = Reply { params, max_new: 160, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     let line = |u: u32| (0..8 + 3 * u).map(move |i| 3 + (i * 7919 + u * 104_729) % (vocab - 3));
-    let asks: Vec<(Vec<u32>, Reply)> = (0..2).map(|u| ((0..3).flat_map(|_| line(u)).collect(), like.clone())).collect();
-    let mut run = |copies: bool, offered: Vec<Vec<u32>>| -> Result<(Vec<Vec<u32>>, crate::sched::Stats)> {
-        let mut s = sched(e, 2)?;
-        s.offering(offered);
-        // (none: neither the head's nor the text's)
-        s.heads_most((!copies).then_some(0));
-        // (a random model's head is sure of nothing it says)
-        s.heads_by_place();
-        s.heads_cost_nothing();
-        let got = replies_of(&mut s, &asks, 0, 0)?;
-        Ok((got, s.stats))
-    };
-    let (want, none) = run(false, Vec::new())?;
-    let (got, stats) = run(true, vec![[&asks[0].0[..], &want[0]].concat()])?;
+    (0..2).map(|u| ((0..3).flat_map(|_| line(u)).collect(), like.clone())).collect()
+}
+
+/// `asks`, two of them, answered at once: the replies, what the scheduler counted, and the rows of the largest step that read no prompt.
+fn two_at_once(e: &mut Dyn, asks: &[(Vec<u32>, Reply)], by: By) -> Result<(Vec<Vec<u32>>, crate::sched::Stats, usize)> {
+    let mut s = sched(e, 2)?;
+    s.steps = Some(Vec::new());
+    match by {
+        By::Nothing => s.heads_most(Some(0)),
+        By::Head => s.heads_alone(),
+        By::Both(offered) => s.offering(offered),
+    }
+    // (a random model's head is sure of nothing it says)
+    s.heads_by_place();
+    s.heads_cost_nothing();
+    let got = replies_of(&mut s, asks, 0, 0)?;
+    let widest = s.steps.iter().flatten().filter(|m| m.jobs.is_empty()).map(super::follow_behind::rows_of).max().unwrap_or(0);
+    Ok((got, s.stats, widest))
+}
+
+/// Two sequences whose prompts say one line three times over, at once, with the draft head and with what a lookup in their own texts finds, whichever is worth more: some of both have to ride, and the
+/// replies are the model's own (`exact`; else they are counted). The first is offered its own reply as if its text held it, one token in five another (`Sched::offering`), for a random model's text need
+/// not offer a thing: of these some have to be kept and some not. That holds of steps whose rows each have the bits of their own pass (`Dyn::exact_rows_most`), so the head is to make no more guesses than
+/// two sequences have rows for there (`past_own_bits`: what more of them do). A row beside which a prompt is read has other bits, and others again where guesses ride there too: so one pass reads both
+/// prompts. A run that had a larger step, or read a prompt beside a row, says nothing and fails. How many failed.
+fn own_text(case: &str, e: &mut Dyn, exact: bool) -> Result<usize> {
+    let (asks, most) = (said_thrice(e.desc().vocab as u32), e.exact_rows_most());
+    let (want, none, _) = two_at_once(e, &asks, By::Nothing)?;
+    let (got, stats, widest) = two_at_once(e, &asks, By::Both(vec![[&asks[0].0[..], &want[0]].concat()]))?;
     let (all, own, beside) = (stats.drafts, stats.copies, none.both + stats.both);
     let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
     let on = crate::tune!("GLYD_ENGINE_HEAD_COPIES").as_deref() != Some("0");
     let rode = if on { own[2] > 0 && own[1] > own[2] } else { own[1] == 0 };
-    let good = (same == want.len() || !exact) && none.drafts[1] == 0 && stats.follow_lost == 0 && all[0] > own[0] && rode && beside == 0;
+    let said = beside == 0 && widest <= most;
+    let good = (same == want.len() || !exact) && none.drafts[1] == 0 && stats.follow_lost == 0 && all[0] > own[0] && rode && said;
     println!(
-        "{} {case}: two sequences at once with a draft head's guesses and what is looked up in their own texts: {same} of {} replies the model's own{}; of the head's {} guesses {} kept, of the texts' {} {} kept{}",
+        "{} {case}: two sequences at once with a draft head's guesses and what is looked up in their own texts: {same} of {} replies the model's own{}; of the head's {} guesses {} kept, of the texts' {} {} kept, in steps of up to {widest} rows{}",
         if good { "PASS" } else { "FAIL" },
         want.len(),
         if exact { "" } else { " (counted)" },
@@ -120,9 +150,26 @@ fn own_text(case: &str, e: &mut Dyn, exact: bool) -> Result<usize> {
         all[2] - own[2],
         own[1],
         own[2],
-        if beside == 0 { String::new() } else { format!("; nothing is said by it: {beside} steps read a prompt beside a row") }
+        if said { String::new() } else { format!("; nothing is said by it: {beside} steps read a prompt beside a row, and a row has its own pass's bits in steps of up to {most}") }
     );
     Ok(!good as usize)
+}
+
+/// Why `own_text` is not asked of a head that makes `k` guesses each where the two sequences' steps are then of more rows than leave each the bits of its own pass: the same two sequences with the head's
+/// guesses alone, nothing looked up. Their replies part from the model's own there too, by the rows and not by what the texts offered. Counted: where they part is the random model's own.
+fn past_own_bits(case: &str, e: &mut Dyn, k: usize) -> Result<()> {
+    let (asks, most) = (said_thrice(e.desc().vocab as u32), e.exact_rows_most());
+    let want = two_at_once(e, &asks, By::Nothing)?.0;
+    let (got, stats, widest) = two_at_once(e, &asks, By::Head)?;
+    println!(
+        "COUNTED {case}: the same two with the draft head's guesses alone, {k} each, in steps of up to {widest} rows, where up to {most} have the bits of their own passes: {} of {} replies the model's own; of {} guesses {} kept, {} of them looked up",
+        got.iter().zip(&want).filter(|(a, b)| a == b).count(),
+        want.len(),
+        stats.drafts[1],
+        stats.drafts[2],
+        stats.copies[1]
+    );
+    Ok(())
 }
 
 /// The case's random model with a draft head that often agrees with it (`agreeing`), so that the head's own guesses are kept, some and not all, and go on after a trial: the replies with as many guesses

@@ -362,7 +362,7 @@ impl Served {
 }
 
 /// A pass's rows: the sequences', those of their guesses and the prompts'.
-fn rows_of(s: &StepMade) -> usize {
+pub(super) fn rows_of(s: &StepMade) -> usize {
     s.rows.len() + s.guesses.iter().sum::<usize>() + s.jobs.iter().map(|j| j.2).sum::<usize>()
 }
 
