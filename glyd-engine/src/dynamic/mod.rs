@@ -2641,6 +2641,9 @@ pub struct Dyn {
     /// The products of packed matrices are made in another order of their sums (`Dyn::round_otherwise`), by its number, and how many have been: a check's.
     #[cfg(feature = "dev")]
     other_order: std::cell::Cell<Option<(u32, u32)>>,
+    /// The most rows of a launch of `Dyn::lin_streams` in the passes of each number of tokens up to `EXACT_ROWS`: a check's (`Dyn::stream_launches`).
+    #[cfg(feature = "dev")]
+    stream_most: std::cell::Cell<[u16; rows::EXACT_ROWS + 1]>,
     exact_ws: std::cell::OnceCell<Option<Buf>>,
     /// The most rows that decode of a pass that is one of few rows (`Dyn::few_rows_most`), found at the first ask.
     exact_most: std::cell::OnceCell<usize>,
@@ -4222,6 +4225,8 @@ impl Dyn {
             exact_pass: std::cell::Cell::new(false),
             #[cfg(feature = "dev")]
             other_order: Default::default(),
+            #[cfg(feature = "dev")]
+            stream_most: Default::default(),
             exact_ws: std::cell::OnceCell::new(),
             exact_most: std::cell::OnceCell::new(),
             #[cfg(feature = "dev")]
@@ -4557,6 +4562,28 @@ impl Dyn {
             return c.gather(s, t, m, sl, y, p.tp_rows);
         }
         own(y)
+    }
+
+    /// `lin` of `n` tokens of `streams` rows each, x and y of rows `d` wide (a draft head's input of the model's streams). A pass whose tokens each have the bits they have alone has this product in launches of
+    /// no more rows than have theirs (`choice::stream_rows`): it has several rows a token, so that a few tokens beside each other would be past that number, and a guess would turn on how many there are.
+    /// GLYD_ENGINE_HEAD_STREAMS=0 in a development build: all of a pass's rows at once, as before (`usercheck` of a model with streams has to find such launches; where more rows have other bits it finds other chances of the head's guesses too).
+    unsafe fn lin_streams(&self, w: &Mat, x: u64, (n, streams): (usize, usize), y: u64, d: usize) -> Result<()> {
+        let rows = n * streams;
+        let own = self.exact_rows_most();
+        let most = match crate::tune!("GLYD_ENGINE_HEAD_STREAMS").as_deref() {
+            Some("0") => rows,
+            _ => choice::stream_rows(n, streams, self.dec.get() >= n, own),
+        };
+        #[cfg(feature = "dev")]
+        if n <= rows::EXACT_ROWS {
+            let mut seen = self.stream_most.get();
+            seen[n] = seen[n].max(most.min(rows) as u16);
+            self.stream_most.set(seen);
+        }
+        (0..rows).step_by(most.max(1)).try_for_each(|at| {
+            let by = (at * d * 2) as u64;
+            self.lin(w, x + by, most.min(rows - at), y + by)
+        })
     }
 
     /// `lin` of a head, y [m, rows] of floats: the same products with their sums as they are, not rounded to 16 bits, at which one or two in fifty rows' best token is not the exact
@@ -5134,7 +5161,7 @@ impl Dyn {
                 self.k35.rmsnorm(s, self.big.slot(Slot::X), p.small[norm_embed].ptr, p.slot(Slot::H), nu, hid, eps)?;
                 self.lin(&p.mats[embed], p.slot(Slot::H), n, p.slot(Slot::O))?;
                 k.hc_norm(s, p.slot(Slot::Hid), p.small[norm_hidden].ptr, p.slot(Slot::Hq), n, d, eps, hc)?;
-                self.lin(&p.mats[hidden], p.slot(Slot::Hq), hc * n, p.slot(Slot::S))?;
+                self.lin_streams(&p.mats[hidden], p.slot(Slot::Hq), (n, hc), p.slot(Slot::S), d)?;
                 self.kern.rows.run(s, &Rows::stream_update(p.slot(Slot::S), p.slot(Slot::O), ones.ptr, nu, hid, hc as u32))?;
                 self.mark("draft head: input")
             }

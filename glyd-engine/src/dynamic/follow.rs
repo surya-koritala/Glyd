@@ -505,6 +505,14 @@ impl Dyn {
         }
     }
 
+    /// Of a draft head that multiplies several rows a token (`Dyn::lin_streams`): how many, and for each number of tokens up to `EXACT_ROWS` the most rows a launch of that product had in the passes so far.
+    #[cfg(feature = "dev")]
+    pub(crate) fn stream_launches(&self) -> Option<(usize, Vec<usize>)> {
+        let d = &self.draft.as_ref()?.p.d;
+        let several = matches!(d.first, super::Op::MtpIn { front: super::MtpFront::Streams { .. }, .. });
+        several.then(|| (d.streams(), self.stream_most.get().iter().map(|&most| most as usize).collect()))
+    }
+
     /// The rows the host staged for a step are written over with noise before each pass of the head from now on, or left again: the bytes written since this was called last.
     #[cfg(feature = "dev")]
     pub(crate) fn head_noise(&self, on: bool) -> usize {

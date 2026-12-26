@@ -70,6 +70,16 @@ pub(super) fn way(m: usize, dec: usize, takes: impl Fn(Ask) -> Result<bool>) -> 
     })
 }
 
+/// The most rows of a launch of a product that has `streams` rows for each of a pass's `n` tokens, which all decode or not (`decode`): where every token of so many has the bits of its own pass (16 of any
+/// kind, or `own` that decode: `Dyn::exact_rows_most`), as many rows as have theirs; else all at once.
+pub(super) fn stream_rows(n: usize, streams: usize, decode: bool, own: usize) -> usize {
+    match n {
+        _ if decode && n <= own => own,
+        _ if n <= EXACT_ROWS => EXACT_ROWS,
+        _ => n * streams,
+    }
+}
+
 /// Whether a head's rows of a launch are by the tile of 1 to 16 rows where it takes the matrix (`first`): by the one that a head's sums may have (`SkinnyKern::heads_take`), or where a development build asks for it (`head_at_once`).
 pub(super) fn head_by_tile(first: bool, heads: bool) -> bool {
     first && heads
@@ -338,6 +348,24 @@ mod tests {
         assert_eq!([65, 128, 256].map(|m| launches(m, &none)), [vec![64, 1], vec![64, 64], vec![64; 4]]);
         // (a matrix too small for it up to a hundred rows)
         assert_eq!(launches(228, &|n| n > 100), [128, 64, 36]);
+    }
+
+    /// A pass of up to 16 tokens, or of as many as have their own bits where all decode, has a product of several rows a token in launches of no more rows than have theirs; one token has its one launch.
+    #[test]
+    fn a_product_of_several_rows_a_token_keeps_each_tokens_bits() {
+        for streams in [1, 2, 4] {
+            for own in [EXACT_ROWS, skinny::MOST_ROWS] {
+                for n in 1..=80 {
+                    for decode in [true, false] {
+                        let most = stream_rows(n, streams, decode, own);
+                        let held = if decode { own } else { EXACT_ROWS };
+                        assert_eq!(most, if n <= held { held } else { n * streams }, "{n} x {streams}, {decode}, {own}");
+                        assert!(n > held || most <= held);
+                    }
+                }
+            }
+        }
+        assert!(stream_rows(4, 4, true, EXACT_ROWS) >= 16, "a user with three guesses has one launch");
     }
 
     /// A layer of experts as Hopper's one launch of a round takes it, and the choices of a row.
