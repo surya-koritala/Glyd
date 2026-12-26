@@ -194,9 +194,9 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize),
     if let Some(by) = kernel.strip_prefix("steptile").and_then(number) {
         return Some((64 * run(256, 128, if by <= 64 { blocks / 2 } else { blocks }.max(1))).min(64 * crate::dense_hopper::HEAD_RUN as usize));
     }
-    // (kernels/fed_hopper.cu: tiles of 128 outputs)
-    if kernel.starts_with("fedtile") {
-        let anew = crate::dense_hopper::fed_run(anew)?;
+    // (kernels/fed_hopper.cu: tiles of 128 outputs; `fedtile64l4h`: of 64 rows, the exact layout)
+    if let Some(by) = kernel.strip_prefix("fedtile").and_then(number) {
+        let anew = crate::dense_hopper::fed_run(anew, by, kernel.ends_with('h'))?;
         return Some((64 * run(128, 128, blocks)).min(if anew == 0 { usize::MAX } else { 64 * anew as usize }));
     }
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
@@ -795,6 +795,7 @@ mod tests {
         assert_eq!((in_a_row("steprowsl4h", 114, up), in_a_row("steprowsl4", 114, down)), (Some(2048), Some(64 * 32)));
         assert_eq!((in_a_row("steptile64l4h", 228, up), in_a_row("steptile128l4", 114, down)), (Some(512), Some(512)));
         assert_eq!((in_a_row("fedtile96l4h", 228, up), in_a_row("fedtile128l4", 32, (2048, 1024, 128))), (Some(2048), Some(512)));
+        assert_eq!(["fedtile64l4h", "fedtile64l4", "fedtile32l6", "fedtile96l6"].map(|k| in_a_row(k, 228, up)), [2048, 1024, 1024, 2048].map(Some));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
         assert_eq!(["manyrows256l4h", "manyrows256pl4h"].map(|k| in_a_row(k, 114, (3840, 4096, 256))), [Some(64 * 17); 2]);

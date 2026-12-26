@@ -226,6 +226,9 @@ template <bool TRAP = true> __device__ __forceinline__ void arrived(const int* p
     }
 }
 
+// `f` of 0, 1 and so on, each a constant of its own type, for as long as it says yes: a loop written out by the types. (`#pragma unroll` on a loop over stages with a way out of its middle was left a loop by nvcc 13.0.88, and said nothing.)
+template <class F, int... U> __device__ __forceinline__ bool in_turn(const F& f, std::integer_sequence<int, U...>) { return (f(std::integral_constant<int, U>()) && ...); }
+
 // The sums of the pieces from..to of a tile that blocks `first` to `fin` share, by `write`(place, sum): the blocks' parts added in the blocks' order. A lane has one float4 of a piece in a part. P pieces and B blocks are
 // asked for at once, so that a wait for the memory serves them all.
 template <int P, int B, class Part, class Write> __device__ __forceinline__ void add_parts(int from, int to, int64_t first, int64_t fin, const Part& part, const Write& write) {

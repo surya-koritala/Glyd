@@ -1171,7 +1171,7 @@ mod tests {
             }
         }
         // (kernels/engine.cu `waits_first`, and the kernels that bring their weights before they wait: the two tiles of 1 to 16 rows, the products of whole rows, the two of the mix, the tiles of 17 to 128 rows and
-        // those of 65 to 128 that a thread feeds)
+        // those that a thread feeds)
         assert_eq!(places, 8, "the places where a kernel lets the next begin");
         assert!(crate::kt::WAITS.windows(2).all(|w| w[0] < w[1]));
         assert!(
