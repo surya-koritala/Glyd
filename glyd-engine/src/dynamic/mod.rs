@@ -1156,6 +1156,33 @@ impl ModelDesc {
         self.widths[s as usize]
     }
 
+    /// The first slot an operation needs wider than the description has it (the operation, the slot, its width, and what the operation reads or writes a row there): a kernel would write past the slot's
+    /// rows into those of another. Of the operations whose rows' widths the description says: the products by its own matrices, the attentions, the feed-forwards and what moves columns.
+    pub(crate) fn narrow_slot(&self) -> Option<String> {
+        for op in std::iter::once(&self.first).chain(self.layers.iter().flatten()).chain(&self.context) {
+            let rows = |w: usize| self.mats.get(w).map_or(0, |m| m.rows);
+            let cols = |w: usize| self.mats.get(w).map_or(0, |m| m.cols);
+            let needs: Vec<(Slot, usize)> = match op {
+                Op::Linear { w, x, y, .. } => vec![(*x, cols(*w)), (*y, rows(*w))],
+                Op::LinearAt { w, y, .. } => vec![(*y, rows(*w))],
+                Op::GateUpSilu { w, inter } => vec![(Slot::Gu, rows(*w).max(2 * inter)), (Slot::M, *inter)],
+                Op::GeluMul { inter } => vec![(Slot::Gu, 2 * inter), (Slot::M, *inter)],
+                Op::GatedAct { inter, act } => vec![(Slot::Gu, inter * (1 + act.gated() as usize)), (Slot::M, *inter)],
+                Op::Attn(a) if a.keys_alone => vec![(a.src, a.stride)],
+                Op::Attn(a) => vec![(a.src, a.stride), (Slot::Qo, a.nq * a.d), (Slot::Att, a.nq * a.dv)],
+                Op::GatherHeads { whole, .. } => vec![(Slot::Att, *whole)],
+                Op::Rows { x, from, y, to, .. } => vec![(*x, *from), (*y, *to)],
+                Op::Cols { from, from_row, to, to_row, .. } => vec![(*from, *from_row), (*to, *to_row)],
+                Op::Blend { x, y, width, .. } => vec![(*x, *width), (*y, *width)],
+                _ => continue,
+            };
+            if let Some((s, n)) = needs.into_iter().find(|&(s, n)| self.width(s) < n) {
+                return Some(format!("{op:?}: {n} values a row in {s:?}, which is {} wide", self.width(s)));
+            }
+        }
+        None
+    }
+
     /// The most query heads, and the widest head, of any attention.
     fn heads(&self) -> (usize, usize) {
         let mut hd = (0, 0);
@@ -6366,12 +6393,15 @@ impl Dyn {
         if !steps.none() {
             self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;
         }
+        // (a draft head that chooses among pairs finds its rows' largest logits itself, writes its tokens where this one's would go, and says how sure it is of them: `Dyn::block_pairs`)
+        let pairs = !std::ptr::eq(p, &self.big) && block::front(&p.d).is_some_and(|f| f.3.is_some());
+        if pairs && self.kblock.as_ref().is_some_and(|b| b.best) {
+            return Ok(());
+        }
         self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)?;
-        // (a draft head that follows a server's sequences says how sure it is of each token, where it chooses the largest logit: among pairs their kernel does)
+        // (a draft head that follows a server's sequences says how sure it is of each token, where it chooses the largest logit)
         match self.sums_at(0, head) {
-            sums if sums != 0 && !std::ptr::eq(p, &self.big) && block::front(&p.d).is_none_or(|f| f.3.is_none()) => {
-                self.kern.exp_sum_rows(s, logits, p.d.vocab as i32, head as u32, val, 1.0, sums)
-            }
+            sums if sums != 0 && !std::ptr::eq(p, &self.big) && !pairs => self.kern.exp_sum_rows(s, logits, p.d.vocab as i32, head as u32, val, 1.0, sums),
             _ => Ok(()),
         }
     }

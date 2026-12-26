@@ -7,6 +7,7 @@
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Result};
+use crate::kern::block_draft::best_takes;
 use crate::kern::{Kern, KernBlockDraft, TOPK};
 use crate::runtime::kinds::{BlockConv, PairPick};
 use crate::runtime::reference::mtp::{block_conv, pair_scores};
@@ -103,6 +104,17 @@ fn at(b: &Buf, n: usize) -> (u64, u64, u64) {
     (b.ptr, b.ptr + 8 * n as u64, b.ptr + 12 * n as u64)
 }
 
+/// The `top` candidates of each of `rows` rows of `vocab` logits, by the kernel that a drafter's pass has them by (`Dyn::block_pairs`).
+///
+/// # Safety
+/// Live device buffers of the sizes said.
+unsafe fn candidates(dev: &Dev, kern: &Kern, k: &KernBlockDraft, (logits, vocab, rows): (u64, usize, usize), top: usize, to: (u64, u64)) -> Result<()> {
+    match best_takes(vocab, top) {
+        true => k.best(dev.stream, logits, vocab, rows, top, to),
+        false => kern.topk_rows(dev.stream, logits, vocab as i32, rows as u32, to.0, to.1),
+    }
+}
+
 /// One form of the choice among pairs over `rows` rows of `vocab` logits, of several sequences in one launch: the largest relative difference of a score, whether every token is the reference's,
 /// in how many rows it is not the row's largest logit, and the largest relative difference of a row's sum over its candidates. `plant`: the walk's fault; `short`: the sum's, a candidate left out;
 /// `beside`: the sequences', each with a wrong token before its rows.
@@ -134,7 +146,7 @@ fn pairs(
     let (out, scores, sums) = (Buf::zeroed(4 * rows)?, Buf::zeroed(4 * rows * p.top)?, Buf::zeroed(8 * rows)?);
     // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
     unsafe {
-        kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
+        candidates(dev, kern, k, (gl.ptr, vocab, rows), p.top, (cand.ptr, val.ptr))?;
         let state = if p.state { gh.ptr } else { 0 };
         let (tables, to) = ((gb.ptr, ga.ptr, vocab), (out.ptr, scores.ptr, sums.ptr));
         k.pairs(dev.stream, &p, (cand.ptr, val.ptr), state, tables, at(&told, of.len()), of.len(), to, (0, 0, 0), 0)?;
@@ -215,7 +227,7 @@ fn drawn(dev: &Dev, kern: &Kern, k: &KernBlockDraft, r: &mut Values, p: PairPick
         places.write(0, &(0..of.len()).map(|i| (FROM - 2 + skip(i)) as i32).collect::<Vec<i32>>())?;
         // SAFETY: live buffers of the sizes the kernels read and write; the stream is synchronized before they are read.
         unsafe {
-            kern.topk_rows(dev.stream, gl.ptr, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
+            candidates(dev, kern, k, (gl.ptr, vocab, rows), p.top, (cand.ptr, val.ptr))?;
             let state = if p.state { gh.ptr } else { 0 };
             let (tables, to) = ((gb.ptr, ga.ptr, vocab), (out.ptr, scores.ptr, sums.ptr));
             let (drawn, pos) = ((asks.ptr, points.ptr, kept.ptr), if turn % 2 == 0 { 0 } else { places.ptr });

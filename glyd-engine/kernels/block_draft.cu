@@ -73,6 +73,69 @@ extern "C" __global__ void __launch_bounds__(256) bd_own_rows(const long long* i
     for (int i = threadIdx.x; i < K / 8; i += blockDim.x) d[i] = s[i];
 }
 
+// The largest of the numbers that the block's 1,024 threads hold, by way of w [32], a number a warp.
+__device__ __forceinline__ unsigned long long bd_most(unsigned long long mine, unsigned long long* w, unsigned long long* out) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mine = max(mine, __shfl_xor_sync(0xffffffffu, mine, o));
+    if (lane == 0) w[warp] = mine;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long t = w[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) t = max(t, __shfl_xor_sync(0xffffffffu, t, o));
+        if (lane == 0) *out = t;
+    }
+    __syncthreads();
+    return *out;
+}
+
+#define BD_BEST 17  // the most that bd_best finds
+
+// A row's `top` largest, of rows of V floats x [., V]: row r's, the largest first, equal values by the smaller index (-0 and +0 equal), into cand and val at r cs: the first `top` of what topk64_f32 gives.
+// A row is read once: each thread keeps the largest of its own 16-byte pairs of loads, eight values each, every 1,024th of the row's. A value of the row's `top` largest lies with one of the `top` threads
+// whose own largest are the largest, so theirs alone are read again, eight values a thread. V a multiple of 8, of 8 top at least and of 8,192 (1,024 / top) at the most; top at most BD_BEST. A block a row.
+extern "C" __global__ void __launch_bounds__(1024) bd_best(const float* x, int V, int top, int cs, int* cand, float* val) {
+    waits_first();
+    __shared__ unsigned long long w[32], best[BD_BEST];
+    const uint4* row = reinterpret_cast<const uint4*>(x + (size_t)blockIdx.x * V);
+    const int nch = V / 8, t = threadIdx.x;
+    if (top > BD_BEST) return;
+    const auto eight = [&](int c, unsigned long long k[8]) {
+        const uint4 a = row[2 * c], b = row[2 * c + 1];
+        const unsigned u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int i = 0; i < 8; i++) k[i] = draw_key(__uint_as_float(u[i]), 8 * c + i);
+    };
+    unsigned long long k[8], mine = 0;
+    for (int c = t; c < nch; c += 1024) {
+        eight(c, k);
+#pragma unroll
+        for (int i = 0; i < 8; i++) mine = max(mine, k[i]);
+    }
+    for (int j = 0; j < top; j++)
+        if (bd_most(mine, w, best + j) == mine) mine = 0;
+    // (the thread that had the j-th of them read the words th, th + 1,024, ...: thread t takes one of them)
+    const int each = (nch + 1023) / 1024, j = t / each;
+    const int c = j < top ? (int)((0xFFFFFFFFu - (unsigned)best[j]) / 8u % 1024u) + t % each * 1024 : nch;
+#pragma unroll
+    for (int i = 0; i < 8; i++) k[i] = 0;
+    if (c < nch) eight(c, k);
+    __syncthreads();
+    unsigned long long last = ~0ull;
+    for (int n = 0; n < top; n++) {
+        mine = 0;
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            if (k[i] < last) mine = max(mine, k[i]);
+        last = bd_most(mine, w, best + n);
+    }
+    if (t < top) {
+        cand[(size_t)blockIdx.x * cs + t] = (int)(0xFFFFFFFFu - (unsigned)best[t]);
+        val[(size_t)blockIdx.x * cs + t] = f32_of_key((unsigned)(best[t] >> 32));
+    }
+}
+
 // The tokens of the guessing rows of the drafted blocks of several sequences, the launch's block b sequence b's: its spans[2 b + 1] rows from row spans[2 b] on, one after another. A row's candidates are
 // the first `top` of its `cs` in cand and val [., cs] (tokens below `vocab` and their logits, the largest first), and its token the first of the largest val + sum over r of h[row][r] before[p][r]
 // after[c][r], p the token chosen for the row before; for the sequence's first row last[b], or where that is below 0 the token the step chose at its row -1 - last[b] (tok); one past the vocabulary takes

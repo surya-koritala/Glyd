@@ -62,6 +62,10 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a, const TileRows& a
     const int n = at_rows.n, t0 = at_rows.t0, r0 = at_rows.r0, nq = a.nq, nk = a.nk, G = nq / nk, W = a.window, nr = n * G, cap = a.cap;
     const int* const tab = at_rows.tab;
     const int* const kpos = a.kpos + t0;
+    // (a step's rows whose window reaches as far after their position as before it, `AttnArgs::two`: it lies about the row's own position, and a row's last key is the window's last or the last there is)
+    const bool both = PARTS && a.two && W > 0;
+    const auto own = [&](int i) { return both ? a.qpos[t0 + i] : kpos[i]; };
+    const auto last_of = [&](int i) { return both ? min(kpos[i], a.qpos[t0 + i] + W - 1) : kpos[i]; };
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, m8 = lane >> 3;
     const int rg = warp / HV, hf = warp % HV;
     // warp h of the group's largest score (at the end its sum) of the group's row r: 4 of them in the 16 bytes past a row of the first tile
@@ -69,16 +73,16 @@ __device__ __forceinline__ void attn_tile_t(const AttnArgs& a, const TileRows& a
     [[maybe_unused]] const auto Ms = [&](int h, int r) -> float& { return reinterpret_cast<float*>(tiles + (((rg * HV + h) * 4 + (r >> 2)) * KS + D))[r & 3]; };
     const int kvh = blockIdx.y;
     // the block's keys lo (its first row's first) .. hi (past its last row's), and in0 .. in1, those that every row of it takes: a row's last key is at or after the row before's
-    const int pf = kpos[min(r0 / G, n - 1)], pl = kpos[min((r0 + BM - 1) / G, n - 1)];
+    const int tf = min(r0 / G, n - 1), tl = min((r0 + BM - 1) / G, n - 1), pf = last_of(tf), pl = last_of(tl);
     // (a position past the bits of the rows' masks is none that they read)
     const int past = MASK ? min(at_rows.to, a.pwords * 32 * a.pblock) : at_rows.to;
-    const int lo = max(at_rows.from, W > 0 ? pf - W + 1 : 0), hi = min(past, pl + 1), in0 = W > 0 ? max(0, pl - W + 1) : 0, in1 = pf + 1;
-    // the warp's rows ra (g) and rb (g + 8): their tokens, query heads, positions and windows' first keys
+    const int lo = max(at_rows.from, W > 0 ? own(tf) - W + 1 : 0), hi = min(past, pl + 1), in0 = W > 0 ? max(0, own(tl) - W + 1) : 0, in1 = pf + 1;
+    // the warp's rows ra (g) and rb (g + 8): their tokens, query heads, last keys and windows' first ones
     const int ra = r0 + rg * 16 + g, rb = ra + 8;
     const bool ia = ra < nr, ib = rb < nr;
     const int wa = ia ? ra / G : 0, wb = ib ? rb / G : 0, ta = t0 + wa, tb = t0 + wb, ha = kvh * G + ra % G, hb = kvh * G + rb % G;
-    const int pa = ia ? kpos[wa] : -1, pb = ib ? kpos[wb] : -1;
-    const int la = W > 0 ? pa - W + 1 : 0, lb = W > 0 ? pb - W + 1 : 0;
+    const int pa = ia ? last_of(wa) : -1, pb = ib ? last_of(wb) : -1;
+    const int la = W > 0 ? (ia ? own(wa) : -1) - W + 1 : 0, lb = W > 0 ? (ib ? own(wb) : -1) - W + 1 : 0;
     // a score is its dot product times sl, in log2 units, or at_score's where it is capped. (Scores that an attention rounds to bf16 are not for this kernel: a dot product that lies near the middle
     // of two values goes to one or the other by its last bits, which the order of the channels' sum decides, and the row is then a sixteenth of a score off)
     const bool capped = BIAS || a.softcap > 0.f;

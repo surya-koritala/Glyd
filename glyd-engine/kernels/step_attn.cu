@@ -18,6 +18,10 @@ __device__ __forceinline__ int sa_unit(int p, int unit) {
     return unit < 0 ? max(64, next >> 5) : max(256, next >> 4);
 }
 
+// The first key of row t's window, and the last key the row reads.
+__device__ __forceinline__ int sa_first(const AttnArgs& a, int t) { return max(0, (a.two ? a.qpos : a.kpos)[t] - a.window + 1); }
+__device__ __forceinline__ int sa_last(const AttnArgs& a, int t) { return a.two && a.window > 0 ? min(a.kpos[t], a.qpos[t] + a.window - 1) : a.kpos[t]; }
+
 // How many of the 32 lanes from the first on say `yes`, without one between that does not.
 __device__ __forceinline__ int sa_run(bool yes) {
     const unsigned no = __ballot_sync(0xffffffffu, !yes);
@@ -29,6 +33,8 @@ __device__ __forceinline__ int sa_run(bool yes) {
 // are one sequence's, tab its table. A block takes the part of the keys that has the place blockIdx.z where the parts are counted round, so that the few parts of a window have places of their own
 // wherever it lies. Rows at the position `below` or past it are another launch's (`attn_picks`, picks.cu: rows for which an indexer picks among their keys, where a row before that position reads every one), and
 // this one leaves them; a row's position alone says whose it is, so that a graph holds both launches and a row has the same sums whatever rows are beside it.
+// A window that reaches as far after a row as before it (`AttnArgs::two`) lies about the row's own position, a.qpos; its last key is a.kpos or before it: the last of the rows it stands with, as a block
+// draft model's rows read each other. The keys after a row are so many as its run has rows at the most, and a part of a window is never shorter: the places are enough for them.
 template <int D, int HV, int RG, int KT, bool QS, bool MASK = false, bool BIAS = false>
 __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots, int unit, int below) {
     const int t = blockIdx.x, places = gridDim.z, most = 16 * RG / (a.nq / a.nk), lane = threadIdx.x & 31;
@@ -41,8 +47,8 @@ __device__ __forceinline__ void attn_step_t(const AttnArgs& a, const int* slots,
     if (before % most) return;
     for (int m = 32; m == 32 && n < most; n += m) m = sa_run(ours(t + n + lane));
     n = min(n, most);
-    const int s0 = a.window > 0 ? max(0, p - a.window + 1) / u : 0, s = s0 + (blockIdx.z + places - s0 % places) % places;
-    if (s > a.kpos[t + n - 1] / u) return;
+    const int s0 = a.window > 0 ? sa_first(a, t) / u : 0, s = s0 + (blockIdx.z + places - s0 % places) % places;
+    if (s > sa_last(a, t + n - 1) / u) return;
     attn_tile_t<D, HV, RG, KT, QS, true, MASK, BIAS>(a, {n, t, 0, a.tab ? a.tab + (size_t)slot * a.tstride : nullptr, s * u, (s + 1) * u, (int)blockIdx.z});
 }
 
@@ -72,7 +78,7 @@ template <int MOST> __device__ __forceinline__ void attn_step_merge_t(const Attn
     if (d >= DV) return;
     const float* parts = a.part + ((size_t)t * a.nq + h) * a.S * (D + 2);
     const bool whole = p < below;
-    const int s0 = p >= 0 && whole && a.window > 0 ? max(0, p - a.window + 1) / u : 0, n = p < 0 ? 0 : whole ? p / u - s0 + 1 : others;
+    const int s0 = p >= 0 && whole && a.window > 0 ? sa_first(a, t) / u : 0, n = p < 0 ? 0 : whole ? sa_last(a, t) / u - s0 + 1 : others;
     float v[MOST];
     float2 ms[MOST];
     // (every part's numbers asked for before the first is used)

@@ -10,6 +10,7 @@ use crate::runtime::kinds::{BlockConv, PairPick};
 pub struct KernBlockDraft {
     conv: crate::kt::bd_conv,
     pairs: crate::kt::bd_pairs,
+    best: crate::kt::bd_best,
     rows: crate::kt::bd_rows,
     own_rows: crate::kt::bd_own_rows,
 }
@@ -28,9 +29,18 @@ pub fn pairs_refused(p: &PairPick) -> Option<String> {
     (!fits).then(|| format!("a choice among {} candidates at rank {}: 1 to {} candidates and a rank of 1 to 1,024", p.top, p.rank, crate::kern::TOPK))
 }
 
+/// The most of a row's largest that `KernBlockDraft::best` finds (kernels/block_draft.cu `BD_BEST`): the candidates of the releases, and one more for a check's planted fault.
+pub const BEST: usize = 17;
+
+/// Whether `KernBlockDraft::best` finds the `top` largest of rows of `v` logits: each of the `top` threads whose own largest are the largest has at most `v` / 8,192 loads to be read again, one a thread of the
+/// block's 1,024. What it does not take, `Kern::topk_rows` does.
+pub fn best_takes(v: usize, top: usize) -> bool {
+    (1..=BEST).contains(&top) && v.is_multiple_of(8) && v >= 8 * top && top * v.div_ceil(8192) <= 1024
+}
+
 impl KernBlockDraft {
     pub fn load(dev: &Dev) -> Result<KernBlockDraft> {
-        Ok(KernBlockDraft { conv: dev.typed()?, pairs: dev.typed()?, rows: dev.typed()?, own_rows: dev.typed()? })
+        Ok(KernBlockDraft { conv: dev.typed()?, pairs: dev.typed()?, best: dev.typed()?, rows: dev.typed()?, own_rows: dev.typed()? })
     }
 
     /// The rows of the blocks of `n` sequences, `each` a block, behind a step of which the GPU finds the rows kept: of sequence b the slot, the place of its last row kept and that row, as
@@ -54,6 +64,21 @@ impl KernBlockDraft {
             return Ok(());
         }
         launch!(self.rows, [(rows as u32).div_ceil(256), 1, 1], [256, 1, 1], s; slots, pos, from, tok, noise as i32, n as i32, each as i32, out, ids, ids32)
+    }
+
+    /// The `top` largest of each of `rows` rows of `v` logits (f32), the largest first and equal ones by the smaller token: the first `top` of what `Kern::topk_rows` gives, into the same places (`TOPK` apart).
+    /// A row is read once, where that reads it several times over.
+    ///
+    /// # Safety
+    /// Live device buffers of the sizes said, the logits at a multiple of 16 bytes.
+    pub unsafe fn best(&self, s: Stream, logits: u64, v: usize, rows: usize, top: usize, (cand, val): (u64, u64)) -> Result<()> {
+        if !best_takes(v, top) {
+            return err(format!("the {top} largest of rows of {v} logits in one reading"));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        launch!(self.best, [rows as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, top as i32, crate::kern::TOPK as i32, cand, val)
     }
 
     /// Row i of x [n, k], for the token `ids[i]` (int64), the row of `own` [count, k] of that token where it is one of the `count` in `tokens` (int32, each once, the smallest first), and as it is where it is none.

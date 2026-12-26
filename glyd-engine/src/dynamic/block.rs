@@ -17,7 +17,7 @@ use super::lower::{item, role, Shape};
 use super::{copy_d2h_async, Draft, Dyn, ModelDesc, MtpFront, NormW, Op, Pairs, Ring, Rope, Slot, SmallForm, EXACT_ROWS, SLOTS, VERIFY_ROWS};
 use crate::dev::{Buf, Dev, Pinned};
 use crate::ffi::{err, Error, Result};
-use crate::kern::block_draft::{conv_refused, pairs_refused, KernBlockDraft};
+use crate::kern::block_draft::{best_takes, conv_refused, pairs_refused, KernBlockDraft};
 use crate::kern::TOPK;
 use crate::runtime::describe::Source;
 use crate::runtime::drafter::Drafter;
@@ -29,9 +29,17 @@ const WHAT: &str = "a block draft model";
 /// The description of the drafter `d` for the model `big` it drafts for (`runtime::drafter::Target` is its width, vocabulary and layers).
 ///
 /// A layer is an attention block and an MLP block. Each block's normed input goes through its first convolution, then the block's body, then its output
-/// through its second, where the drafter has them (`kinds::BlockConv`): both sides' weights are one product of the normed input. The queries' product is
-/// apart from the keys' and values', which the context runs alone (`ModelDesc::context`).
+/// through its second, where the drafter has them (`kinds::BlockConv`): both sides' weights are one product of the normed input. The context, whose rows make
+/// keys and values alone (`ModelDesc::context`), has a product of its own (`lower_as`).
 pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
+    lower_as(d, big, crate::tune!("GLYD_ENGINE_BLOCK_JOINED").is_none_or(|v| v != "0"))
+}
+
+/// `lower`, with a layer's queries, keys and values made by one product and the keys and values of the context for every layer by another (`joined`), or each by its own.
+///
+/// The context's product holds the layers' key and value matrices a second time, one layer's rows after another's: a pass then launches one product for all of them, and each layer's keys are read where it
+/// left them. GLYD_ENGINE_BLOCK_JOINED=0 (a development build's): each by its own, to read what that is worth.
+fn lower_as(d: &Drafter, big: &ModelDesc, joined: bool) -> Result<ModelDesc> {
     let (form, h) = (d.form(), &d.head);
     let flash = form.flash.as_ref().ok_or_else(|| Error(format!("{WHAT}: a drafter with none of DFlash's parts")))?;
     if d.hidden != big.hidden || d.vocab > big.vocab {
@@ -75,7 +83,10 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         Op::RmsNorm { x: Slot::X, w: main_norm, y: Slot::H, weight: NormW::Plain, eps: h.norm_hidden.eps },
     ];
     let (mut rings, mut ropes, mut layers) = (Vec::new(), Vec::<Rope>::new(), Vec::new());
-    let (mut qw, mut kvw, mut proj, mut att, mut inter_w, mut cw) = (0, 0, 0, 0, 0, 0);
+    // (`qo`: the prepared queries, which every attention writes; `qw` and `kvw`: the products of the queries alone, and of the keys and values alone)
+    let (mut qw, mut kvw, mut qo, mut proj, mut att, mut inter_w, mut cw) = (0, 0, 0, 0, 0, 0, 0);
+    // (the context's keys and values where one product makes them: its matrix's members and rows, and each layer's attention that stores its part)
+    let (mut kept, mut kept_rows, mut stored) = (Vec::new(), 0, Vec::<AttnOp>::new());
     let scale = flash.embed_scale;
     for (l, (pair, roles)) in h.blocks.chunks(2).zip(d.blocks.chunks(2)).enumerate() {
         let ([ab, fb], [ar, fr]) = (pair, roles) else { return err(format!("{WHAT}: layer {l} is not an attention block and an MLP block")) };
@@ -125,8 +136,19 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         let n_in = name(one(ar, "norm_in")?);
         let base = conv(&mut ops, n_in, ar, &mut mat, &mut name)?;
         let (q, kv) = (a.heads * a.head_dim, a.kv_heads * (a.head_dim + a.v_head_dim));
-        let wq = mat(vec![one(ar, "q")?], (q, hidden))?;
-        let wkv = mat(vec![one(ar, "k")?, one(ar, "v")?], (kv, hidden))?;
+        let products = if joined {
+            let w = mat(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?], (q + kv, hidden))?;
+            vec![Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" }]
+        } else {
+            let wq = mat(vec![one(ar, "q")?], (q, hidden))?;
+            let wkv = mat(vec![one(ar, "k")?, one(ar, "v")?], (kv, hidden))?;
+            vec![
+                Op::Linear { w: wq, x: Slot::H, y: Slot::Qr, name: "attention: q product" },
+                Op::Rows { x: Slot::Qr, from: q, y: Slot::Proj, to: q + kv, at: 0, width: q },
+                Op::Linear { w: wkv, x: Slot::H, y: Slot::Kv, name: "attention: k and v product" },
+                Op::Rows { x: Slot::Kv, from: kv, y: Slot::Proj, to: q + kv, at: q, width: kv },
+            ]
+        };
         let o = mat(vec![one(ar, "o")?], (hidden, a.heads * a.v_head_dim))?;
         let table = match &a.rope {
             None => None,
@@ -157,15 +179,18 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         }
         attn.in_order = flash.causal.contains(&l);
         rings.push(Ring::kv(a.head_dim, a.kv_heads, a.window.unwrap_or(0)));
-        let keys = [
-            Op::Linear { w: wkv, x: Slot::H, y: Slot::Kv, name: "attention: k and v product" },
-            Op::Rows { x: Slot::Kv, from: kv, y: Slot::Proj, to: q + kv, at: q, width: kv },
-        ];
-        context.extend(keys.clone());
-        context.push(Op::Attn(AttnOp { keys_alone: true, ..attn.clone() }));
-        ops.push(Op::Linear { w: wq, x: Slot::H, y: Slot::Qr, name: "attention: q product" });
-        ops.push(Op::Rows { x: Slot::Qr, from: q, y: Slot::Proj, to: q + kv, at: 0, width: q });
-        ops.extend(keys);
+        let keys = AttnOp { keys_alone: true, ..attn.clone() };
+        if joined {
+            // (its row is as long as every layer's keys and values, which is known after the last one)
+            stored.push(AttnOp { k_off: kept_rows, v_off: attn.v_off.map(|v| v - q + kept_rows), ..keys });
+            kept.extend([one(ar, "k")?, one(ar, "v")?]);
+            kept_rows += kv;
+        } else {
+            context.extend_from_slice(&products[2..]);
+            context.push(Op::Attn(keys));
+            (qw, kvw) = (qw.max(q), kvw.max(kv));
+        }
+        ops.extend(products);
         ops.push(Op::Attn(attn));
         ops.push(Op::Linear { w: o, x: Slot::Att, y: Slot::O, name: "attention: o product" });
         add(&mut ops, base, Slot::O);
@@ -177,7 +202,13 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         ops.extend([Op::GateUpSilu { w: gate_up, inter: up }, Op::Linear { w: down, x: Slot::M, y: Slot::D, name: "MLP: down product" }]);
         add(&mut ops, base, Slot::D);
         layers.push(ops);
-        (qw, kvw, proj, att, inter_w) = (qw.max(q), kvw.max(kv), proj.max(q + kv), att.max(a.heads * a.v_head_dim), inter_w.max(up));
+        (qo, proj, att, inter_w) = (qo.max(q), proj.max(q + kv), att.max(a.heads * a.v_head_dim), inter_w.max(up));
+    }
+    if joined {
+        let w = mat(kept, (kept_rows, hidden))?;
+        context.push(Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "draft head: the context's keys and values" });
+        context.extend(stored.into_iter().map(|a| Op::Attn(AttnOp { stride: kept_rows, ..a })));
+        proj = proj.max(kept_rows);
     }
     let final_norm = name(one(&d.own, "final_norm")?);
     let last = layers.last_mut().ok_or_else(|| Error(format!("{WHAT}: no layers")))?;
@@ -209,7 +240,7 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         (Slot::Qr, qw),
         (Slot::Kv, kvw),
         (Slot::Proj, proj),
-        (Slot::Qo, qw),
+        (Slot::Qo, qo),
         (Slot::Att, att),
         (Slot::O, hidden),
         (Slot::Gu, 2 * inter_w),
@@ -229,7 +260,7 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         (Some((from, to)), true) if from as usize >= d.vocab && to as usize == big.vocab => Some((d.vocab as u32, to)),
         (Some(m), true) => return err(format!("{WHAT}: a vocabulary of {} beside entries {m:?} the model never writes: two ranges of them", d.vocab)),
     };
-    Ok(ModelDesc {
+    let desc = ModelDesc {
         family: WHAT,
         hidden,
         vocab: big.vocab,
@@ -265,7 +296,11 @@ pub fn lower(d: &Drafter, big: &ModelDesc) -> Result<ModelDesc> {
         correction: None,
         logit_chan: None,
         masked,
-    })
+    };
+    match desc.narrow_slot() {
+        Some(why) => err(format!("{WHAT}: {why}")),
+        None => Ok(desc),
+    }
 }
 
 /// The model `d`'s taps for a block drafter of its own checkpoint: the residual after each of the layers `targets`, the k-th in its place of Blk
@@ -490,6 +525,9 @@ pub(super) struct BlockRun {
     /// Where the list is of the guessing rows of the pass that runs, each its place among them and its row (`Dyn::move_listed`); 0: they are moved each by itself, or stand where they are read.
     moves: std::cell::Cell<u64>,
     how: Launched,
+    /// Whether the candidates are found in one reading of a row (`KernBlockDraft::best`) where that takes so many of them, and the largest logit of each row, which nothing reads beside a choice among pairs,
+    /// is not looked for (`Dyn::head_at`). A development build's GLYD_ENGINE_BLOCK_BEST=0: neither.
+    pub best: bool,
     /// A check's planted fault in the choice among pairs, or in those rows (`Astray`).
     pub astray: std::cell::Cell<Option<Astray>>,
 }
@@ -595,6 +633,7 @@ impl BlockRun {
             laid: Default::default(),
             moves: Default::default(),
             how: launched(),
+            best: crate::tune!("GLYD_ENGINE_BLOCK_BEST").as_deref() != Some("0"),
             astray: Default::default(),
         }))
     }
@@ -1055,7 +1094,13 @@ impl Dyn {
         for (j, some) in spans.chunks(n).enumerate().map(|(i, some)| (i * n, some)) {
             let (out, rows) = (some[0].0, some.iter().map(|x| x.1).sum::<usize>());
             let of_row = |b: &Buf| b.ptr + (4 * out * TOPK) as u64;
-            self.kern.topk_rows(s, dr.p.logits.at(out, rows)?, dr.p.d.vocab as i32, rows as u32, of_row(&kb.cand), of_row(&kb.val))?;
+            // (one more than the choice reads where a check leaves the best of them out)
+            let (logits, vocab, found, to) = (dr.p.logits.at(out, rows)?, dr.p.d.vocab, p.pick.top + left_out(kb), (of_row(&kb.cand), of_row(&kb.val)));
+            if kb.best && best_takes(vocab, found) {
+                kb.kern.best(s, logits, vocab, rows, found, to)?;
+            } else {
+                self.kern.topk_rows(s, logits, vocab as i32, rows as u32, to.0, to.1)?;
+            }
             let states = p.hidden.map(|w| (w, dr.p.slot(Slot::In)));
             if let Some((w, h)) = states {
                 let from = dr.p.slot(Slot::H) + ((at + out) * dr.p.d.hidden * 2) as u64;
@@ -1546,6 +1591,68 @@ mod tests {
         assert!(at(2048, 16.0) - at(2048, 4.53) > (sixteen - four) * 99 / 100);
         assert!(at(2048, 4.53) > at(512, 4.53));
         assert_eq!(super::planned(&big, 32_768, 2048, 4.53), 0);
+    }
+
+    /// The products of a drafter's attentions joined: a layer's queries, keys and values are one matrix's, and the context's keys and values for every layer another's, whose row holds one layer's after
+    /// another's: the tensors of the products that each makes by its own, the keys' and values' held twice.
+    #[test]
+    fn a_drafters_products_are_joined() {
+        let (kinds, big) = lowered("Muse-Glimmer-30B");
+        let c = crate::runtime::config::ModelConfig::from_value(&crate::runtime::drafter::assistant_config()).unwrap();
+        let target = crate::runtime::drafter::Target { hidden: big.hidden, vocab: kinds.desc.vocab, layers: big.layers.len() };
+        let x = crate::runtime::drafter::describe_drafter(&c, target, None).unwrap();
+        let [one, each] = [true, false].map(|joined| super::lower_as(&x, &big, joined).unwrap());
+        let linear = |ops: &[Op]| ops.iter().filter(|op| matches!(op, Op::Linear { .. })).count();
+        let moves = |d: &super::ModelDesc| d.layers.iter().flatten().chain(&d.context).filter(|op| matches!(op, Op::Rows { .. })).count();
+        let layers = each.layers.len();
+        assert_eq!((one.layers.len(), linear(&one.context), linear(&each.context)), (layers, 2, 1 + layers));
+        assert!(one.layers.iter().zip(&each.layers).all(|(a, b)| linear(a) + 1 == linear(b)));
+        assert_eq!((moves(&one), moves(&each)), (0, 3 * layers));
+        let attn = |ops: &[Op]| ops.iter().filter_map(|op| if let Op::Attn(a) = op { Some(a.clone()) } else { None }).collect::<Vec<_>>();
+        let Some(Op::Linear { w, y: Slot::Proj, .. }) = one.context.iter().rfind(|op| matches!(op, Op::Linear { .. })) else { panic!("{:?}", one.context) };
+        let (all, stored, mut at) = (&one.mats[*w], attn(&one.context), 0);
+        assert_eq!(stored.len(), layers);
+        for (l, keys) in stored.iter().enumerate() {
+            let own = attn(&one.layers[l]).remove(0);
+            let Some(Op::Linear { w, y: Slot::Proj, .. }) = one.layers[l].iter().find(|op| matches!(op, Op::Linear { y: Slot::Proj, .. })) else {
+                panic!("layer {l}")
+            };
+            let (m, kv) = (&one.mats[*w], own.stride - own.k_off);
+            assert_eq!((m.rows, m.members.len(), &m.members[1..]), (own.stride, 3, &all.members[2 * l..2 * l + 2]), "layer {l}");
+            assert!(keys.keys_alone && !own.keys_alone && (keys.ring, keys.src) == (own.ring, own.src));
+            assert_eq!((keys.k_off, keys.v_off, keys.stride), (at, own.v_off.map(|v| v - own.k_off + at), all.rows), "layer {l}");
+            at += kv;
+        }
+        assert_eq!((at, one.width(Slot::Proj)), (all.rows, all.rows.max(attn(&one.layers[0])[0].stride)));
+        assert_eq!((one.width(Slot::Qr), one.width(Slot::Kv)), (0, 0));
+        // (the prepared queries and the attention's heads have their room whichever products made them)
+        for s in [Slot::Qo, Slot::Att, Slot::H, Slot::O] {
+            assert_eq!(one.width(s), each.width(s), "{s:?}");
+        }
+        assert!(one.layers.iter().flat_map(|ops| attn(ops)).all(|a| one.width(Slot::Qo) >= a.nq * a.d && one.width(Slot::Att) >= a.nq * a.dv));
+    }
+
+    /// A row that an operation writes fits its slot, of every release's config that is lowered: what does not would be written over the rows of the slot behind it, and be read as they are.
+    #[test]
+    fn every_slot_is_as_wide_as_what_is_written_to_it() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+        let (mut held, mut narrow) = (0, Vec::new());
+        for f in std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+            let name = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let Some(c) = h["config"].as_str().and_then(|c| serde_json::from_str(c).ok()) else { continue };
+            let Ok(kinds) = crate::runtime::describe::describe(&c) else { continue };
+            let Some(layers) = crate::runtime::config::ModelConfig::from_value(&c).ok().and_then(|c| c.layers()) else { continue };
+            let Ok(d) = super::super::split::lowered_described(&kinds, layers, 4096) else { continue };
+            held += 1;
+            narrow.extend(d.narrow_slot().map(|why| format!("{name}: {why}")));
+        }
+        assert!(narrow.is_empty(), "of {held}:\n{}", narrow.join("\n"));
+        assert!(held > 20, "{held}");
+        // (and a slot made too narrow by hand is named)
+        let mut d = lowered("Muse-Glimmer-30B").1;
+        d.widths[Slot::Qo as usize] -= 1;
+        assert!(d.narrow_slot().is_some_and(|why| why.contains("Qo")));
     }
 
     /// Which releases' blocks are cut to the guesses asked: those whose every layer reads in order, and the rows of a cut one are the first row, which guesses nothing, and one a guess. One whose rows
