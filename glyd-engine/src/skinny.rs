@@ -1288,6 +1288,16 @@ mod bench {
         ("h100 down", 2688, 4096),
     ];
 
+    /// The matrices that `--shapes` asks for, a list of words: the ones of `SHAPES` whose names begin with a word, and any other by its size, as 39936x6656 (rows by columns). `all`: `SHAPES`.
+    fn asked(list: &str) -> Vec<(&str, usize, usize)> {
+        let sized = |w: &str| -> Option<(usize, usize)> {
+            let (rows, cols) = w.split_once('x')?;
+            Some((rows.parse().ok()?, cols.parse().ok()?))
+        };
+        let named = SHAPES.iter().copied().filter(|s| list == "all" || list.split(',').any(|w| s.0.starts_with(w)));
+        named.chain(list.split(',').filter_map(|w| sized(w).map(|(rows, cols)| (w, rows, cols)))).collect()
+    }
+
     /// A pack on the device: the bytes of `t`, or of random codes under valid scales of the shape (rows, cols) at `bits` (13: the exact four-bit layout, `INT4H`).
     #[allow(dead_code)] // (the buffers are held for the pack's addresses)
     struct Dev1 {
@@ -1421,7 +1431,7 @@ mod bench {
         let mut r = Rng(0x0E44_0125_0F41_1511);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let mut bad = 0;
-        for &(name, rows, cols) in SHAPES.iter().filter(|s| shapes == "all" || shapes.split(',').any(|w| s.0.starts_with(w))) {
+        for (name, rows, cols) in asked(shapes) {
             for bits in [4u32, 5, 6, INT4H] {
                 let t = random_pack(bits, rows, cols, &mut r);
                 let d = upload(&t)?;
@@ -1500,12 +1510,11 @@ mod bench {
             a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
         };
         let (bits, ms, cycle) = (list("bits", "4,13,5,6")?, list("m", "17,24,32,48,64")?, a.num("mb", 1024usize)? << 20);
-        let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
         let mut r = Rng(0xFEED_0000_0000_0004);
         let t = Timer::new()?;
         let (mut compared, mut bad) = (0, 0);
         println!("{:<15} {:>6} x {:<6} {:>4} {:>3} | {:>8} {:>8} {:>8} (us)", "matrix", "rows", "cols", "bits", "M", "library", "engine", "tile");
-        for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
+        for (name, rows, cols) in asked(a.flag("shapes").unwrap_or("all")) {
             for &b in &bits {
                 let tier = random_pack(b as u32, rows, cols, &mut r);
                 let bytes = tier.data.len() + tier.blocks.len();
@@ -1615,12 +1624,11 @@ mod bench {
             a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
         };
         let (bits, ms, cycle) = (list("bits", "4,13,5,6")?, list("m", "1,2,4,8,16")?, a.num("mb", 1024usize)? << 20);
-        let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
         let mut r = Rng(0xFEED_0000_0000_0006);
         let t = Timer::new()?;
         let (mut compared, mut bad) = (0, 0);
         println!("{:<15} {:>6} x {:<6} {:>4} {:>3} | {:>8} {:>8} {:>8} {:>8} (us)", "matrix", "rows", "cols", "bits", "M", "library", "tile", "codes", "copy");
-        for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
+        for (name, rows, cols) in asked(a.flag("shapes").unwrap_or("all")) {
             for &b in &bits {
                 let tier = random_pack(b as u32, rows, cols, &mut r);
                 let copies = (cycle / (tier.data.len() + tier.blocks.len())).clamp(1, 1024);
@@ -2296,11 +2304,10 @@ mod bench {
             let mlist: Vec<usize> =
                 spec.split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--prefill {x}: not a number")))).collect::<Result<_>>()?;
             let bits: Vec<u32> = a.flag("bits").unwrap_or("5").split(',').map(|x| x.trim().parse().unwrap_or(5)).collect();
-            let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
             let mut r = Rng(0xFEED_0000_0000_0002);
             let t = Timer::new()?;
             println!("{:<15} {:>7} {:>7} {:>3} {:>6} | {:>7} {:>9} {:>8} {:>6}", "matrix", "rows", "cols", "bits", "M", "ws MiB", "lib us", "TFLOPS", "of 104");
-            for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
+            for (name, rows, cols) in asked(a.flag("shapes").unwrap_or("all")) {
                 for &b in &bits {
                     // (12: the lossless layout)
                     let exact = (b == 12).then(|| random_lossless(rows, cols, &mut r));
@@ -2532,7 +2539,6 @@ mod bench {
             a.flag(name).unwrap_or(default).split(',').map(|x| x.trim().parse().map_err(|_| Error(format!("--{name} {x}: not a number")))).collect()
         };
         let (bits, ms) = (list("bits", "4,5,6")?, list("m", "1,2,4,8")?);
-        let want: Vec<&str> = a.flag("shapes").filter(|s| *s != "all").map(|s| s.split(',').collect()).unwrap_or_default();
         let cycle = a.num("mb", 1024usize)? << 20;
         let mut r = Rng(0xFEED_0000_0000_0001);
         let t = Timer::new()?;
@@ -2541,7 +2547,7 @@ mod bench {
             "matrix", "rows", "cols", "MB", "M", "loads us", "asks us", "split us", "mine us", "GB/s", "of 736", "lib us", "GB/s", "of 736", "x"
         );
         let pick = kern.pick;
-        for &(name, rows, cols) in SHAPES.iter().filter(|s| want.is_empty() || want.iter().any(|w| s.0.starts_with(w))) {
+        for (name, rows, cols) in asked(a.flag("shapes").unwrap_or("all")) {
             for &b in &bits {
                 let tier = random_pack(b as u32, rows, cols, &mut r);
                 let bytes = tier.data.len() + tier.blocks.len();
