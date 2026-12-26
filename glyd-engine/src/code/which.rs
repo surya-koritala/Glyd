@@ -83,6 +83,19 @@ impl Fits {
     }
 }
 
+/// `name` as an agent has it on this computer, by `plan`: what `glyd fit` says with a context, or with none named. Where the person names none, the context that an
+/// agent needs is asked for first, at the highest level that has room for it on the graphics card: with none named a plan keeps a higher level and is content with a
+/// context too short for an agent.
+fn for_agent(name: &str, context: Option<usize>, plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>) -> Result<Option<Fits>, Stop> {
+    let mut with = |n: Option<usize>| Ok::<_, Stop>(plan(n)?.and_then(|v| Fits::of(name, &v)));
+    if context.is_none() {
+        if let Some(f) = with(Some(TIGHT))?.filter(|f| f.grade() == 2) {
+            return Ok(Some(f));
+        }
+    }
+    with(context)
+}
+
 /// `name` with `level`, which a name at the lossless level goes without.
 fn at_level(name: &str, level: &str) -> String {
     match crate::levels::split_tag(name).1 {
@@ -198,9 +211,7 @@ pub(super) fn on_the_hub(repo: &str, level: &str) -> Result<Option<u64>, String>
 pub(super) fn ranked(manifest: &Manifest, context: Option<usize>, room: Option<u64>) -> Result<Vec<(Fits, &Entry)>, Stop> {
     let mut fits = Vec::new();
     for (name, e) in may_be_offered(manifest, &crate::models::today()) {
-        if let Some(f) = agents_plan(&name, context, false, room)?.and_then(|v| Fits::of(&name, &v)) {
-            fits.push((f, e));
-        }
+        fits.extend(for_agent(&name, context, &mut |n| agents_plan(&name, n, false, room))?.map(|f| (f, e)));
     }
     let best = best_first(fits.iter().map(|(f, _)| f.clone()).collect());
     Ok(best.into_iter().filter_map(|f| fits.iter().find(|(g, _)| *g == f).map(|(_, e)| (f, *e))).collect())
@@ -265,7 +276,7 @@ pub(super) fn one(cache: &Path, context: Option<usize>, note: &mut dyn FnMut(Str
         note("looking at what this computer runs of the models that are here".into());
     }
     for name in &here {
-        fits.extend(agents_plan(name, context, true, None)?.and_then(|v| Fits::of(name, &v)));
+        fits.extend(for_agent(name, context, &mut |n| agents_plan(name, n, true, None))?);
     }
     let fits = best_first(fits);
     match fits.first() {
@@ -344,6 +355,28 @@ mod tests {
         // nothing loads
         assert_eq!(Fits::of("fam:8b", &json!({"plan": null, "degrade": {"loads": false}})), None);
         assert_eq!((at_level("a:8b", "penguin"), at_level("o/m:wren", "wren")), ("a:8b".into(), "o/m:wren".into()));
+    }
+
+    #[test]
+    fn a_model_is_looked_at_with_the_context_an_agent_needs_first() {
+        let says = |level: &str, context: usize, kind: &str, steps: Value| json!({"level": level, "context": context, "parameters": 8e9, "placement": {"kind": kind}, "tokens_per_second": 60.0, "degrade": {"loads": true, "steps": steps}});
+        let short = says("penguin", 8192, "gpu", json!([]));
+        let look = |context: Option<usize>, long: Value| {
+            let mut asked = Vec::new();
+            let f = for_agent("fam:8b", context, &mut |n| {
+                asked.push(n);
+                Ok(Some(if n == Some(TIGHT) { long.clone() } else { short.clone() }))
+            });
+            (f.ok().flatten().map(|f| (f.name, f.context)), asked)
+        };
+        // a lower level with room for an agent's history is before the lossless one without; its name has the level, so that this is what is loaded
+        let kestrel = says("kestrel", TIGHT, "gpu", json!([]));
+        assert_eq!(look(None, kestrel.clone()), (Some(("fam:8b:kestrel".into(), TIGHT)), vec![Some(TIGHT)]));
+        // where that context has no room on the card, the plan is as it is with none named
+        let aside = says("wren", TIGHT, "dense_in_ram", json!([{"kind": "dense_in_ram", "confirm": true}]));
+        assert_eq!(look(None, aside), (Some(("fam:8b".into(), 8192)), vec![Some(TIGHT), None]));
+        // a context that the person names is the one that is asked for
+        assert_eq!(look(Some(16_384), kestrel), (Some(("fam:8b".into(), 8192)), vec![Some(16_384)]));
     }
 
     fn catalog() -> Manifest {
