@@ -495,6 +495,35 @@ fn a_served_lossy_levels_pools_hold_a_compressed_rings_context() {
     }
 }
 
+/// A model with sliding and full layers at a context that lies inside a window and a prompt's part, and at longer ones: the pools made of the bytes a plan counts for its sequences hold
+/// one sequence's window or context in every group, for one user and for more that share one context.
+#[test]
+fn a_served_plans_pools_hold_a_context_inside_a_sliding_window() {
+    let case: serde_json::Value = serde_json::from_str(&fixture("mellum_tiny_manifest.json")).unwrap();
+    let c = mc(&case["config"].as_str().map(String::from).unwrap_or_else(|| case["config"].to_string()));
+    let mut inside = 0;
+    for layout in [crate::weights::Layout::Tiered, crate::weights::Layout::Int4] {
+        for (users, ctx) in [1usize, 2, 4].into_iter().flat_map(|u| [256usize, 512, 1024, 2048, 4096, 8192].map(|c| (u, c))) {
+            let a = args(&["serve", "m", "--context", &ctx.to_string(), "--users", &users.to_string()]);
+            let lv = sizing::level_of(&a, "m", "m", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+            let kv = lv.needs(layout, users, false, true, 0).kv_shared(users as u64, ctx);
+            let low = crate::dynamic::split::lowered_of(&c, ctx + lv.chunk + 16).unwrap();
+            let windows: Vec<usize> = low.rings.iter().map(|r| r.window).collect();
+            assert!(windows.contains(&0) && windows.iter().any(|&w| w > 0), "{windows:?}");
+            let sr = crate::dynamic::SeqRoom::of(&low, ctx, lv.chunk);
+            let most: Vec<usize> = sr.least.iter().map(|l| l * users).collect();
+            let blocks = crate::dynamic::pool_blocks(sr.pool_budget(users, kv, 0), &sr.per, &sr.covers, &sr.keep, &most, &sr.least);
+            let need: Vec<usize> = (0..blocks.len()).map(|g| if sr.keep[g].is_some() { sr.least[g] } else { ctx.div_ceil(sr.covers[g]) }).collect();
+            assert!(
+                blocks.iter().zip(&need).all(|(b, n)| b >= n),
+                "{layout:?}, {users} users of {ctx}: the pools hold {blocks:?} blocks, a sequence takes {need:?}"
+            );
+            inside += (ctx < lv.chunk) as usize;
+        }
+    }
+    assert!(inside > 0);
+}
+
 /// The pools a served plan's keys, values and states make by the executor's rule (src/dynamic/rows.rs `page`: the plan's bytes less every user's states and
 /// their copies, `SeqRoom::pool_budget`, then `rows::pool_blocks`), as the loader lowers the model for the context (`qwen4x::stage_held`): whether they hold
 /// one sequence's `ctx` tokens in every group. None where a ring has a window of its own (the case below has none).
