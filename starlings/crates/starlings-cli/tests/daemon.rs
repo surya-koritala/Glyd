@@ -3008,6 +3008,94 @@ fn wait_node(daemon: &Daemon, node: &str, status: &str) {
         thread::sleep(Duration::from_millis(150));
     }
 }
+/// What a coordinator says of a machine, each a process of its own, whose program is stopped for a
+/// while (busy: it is waited for longer, and is there again at once), killed (its system closed
+/// the connection), started again (back once it has stayed) and ended in order (it said so); and
+/// of a machine that was there all the time while the coordinator itself stood still.
+#[cfg(unix)]
+#[test]
+fn a_busy_a_killed_and_a_stopped_machine_are_told_apart_and_a_standstill_blames_nobody() {
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (coordinator, device) = (root.join("coordinator"), root.join("worker"));
+    ok(
+        &coordinator,
+        &["cluster", "init", "--listen", "127.0.0.1:0"],
+    );
+    let mut command = Command::new(BIN);
+    // (14 s for a machine that is away, 24 for a busy one)
+    command.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+    let daemon = Daemon::launch(&coordinator, command);
+    let invite = coordinator.join("worker.json");
+    invitation_once(&daemon.state, "worker", &invite);
+    let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
+    let node = value(&prepared, "node=");
+    let fingerprint = value(&prepared, "fingerprint=");
+    daemon.admin(&["cluster", "approve", &node, &fingerprint]);
+    ok(&device, &["cluster", "join", invite.to_str().unwrap()]);
+    let presence = || -> starlings_security::Presence {
+        let reply = daemon.admin(&["cluster", "nodes"]);
+        let nodes: serde_json::Value =
+            serde_json::from_str(reply.trim().strip_prefix("NODES: ").unwrap()).unwrap();
+        serde_json::from_value(nodes[0]["presence"].clone()).unwrap()
+    };
+    // (`state why` within `most` seconds, and how long it took)
+    let becomes = |state: &str, most: u64| {
+        let began = Instant::now();
+        loop {
+            let p = presence();
+            let why = p.why.map(|w| format!(" {w:?}")).unwrap_or_default();
+            let now = format!("{:?}{why}", p.state).to_lowercase();
+            if now == state {
+                return began.elapsed().as_secs();
+            }
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(most), "{state}, not {now}");
+        }
+    };
+    let signal = |name: &str, child: &Child| {
+        let sent = Command::new("kill")
+            .args([name, &child.id().to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+    };
+    becomes("quiet unheard", 5);
+    let worker = Daemon::start(&device);
+    becomes("here", 20);
+
+    signal("-STOP", &worker.child);
+    becomes("quiet busy", 12);
+    // (another program that is not heard is gone by now)
+    thread::sleep(Duration::from_secs(9));
+    becomes("quiet busy", 1);
+    signal("-CONT", &worker.child);
+    becomes("here", 10);
+    // (long enough for that to be forgotten)
+    thread::sleep(Duration::from_secs(9));
+
+    signal("-KILL", &worker.child);
+    drop(worker);
+    becomes("quiet ended", 12);
+    becomes("gone ended", 15);
+    let mut worker = Daemon::start(&device);
+    becomes("returning", 10);
+    becomes("here", 20);
+
+    // The coordinator stands still for longer than any machine may be silent.
+    signal("-STOP", &daemon.child);
+    thread::sleep(Duration::from_secs(12));
+    signal("-CONT", &daemon.child);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) {
+        let p = presence();
+        assert_eq!(p.state, starlings_security::PresenceState::Here, "{p:?}");
+    }
+
+    signal("-TERM", &worker.child);
+    worker.wait();
+    becomes("quiet left", 5);
+    becomes("gone left", 20);
+}
 #[test]
 fn registry_process_restart_partition_drain_and_revocation() {
     let temp = crate::private_tempdir().unwrap();
@@ -6856,6 +6944,10 @@ fn pipeline_fake_engine_a_standby_coordinates_where_the_first_machine_is_lost() 
 /// Kills, at once, every process whose command line names `dir` as its state directory.
 #[cfg(all(feature = "test-backend", unix))]
 fn kill_all_of(dir: &Path) {
+    signal_all_of(dir, "-KILL");
+}
+#[cfg(all(feature = "test-backend", unix))]
+fn signal_all_of(dir: &Path, signal: &str) {
     let listed = Command::new("ps")
         .args(["-eo", "pid=,args="])
         .output()
@@ -6863,7 +6955,7 @@ fn kill_all_of(dir: &Path) {
     for line in String::from_utf8_lossy(&listed.stdout).lines() {
         let (pid, words) = line.trim().split_once(' ').unwrap_or_default();
         if words.split(' ').any(|w| Path::new(w).starts_with(dir)) {
-            let _ = Command::new("kill").args(["-KILL", pid]).output();
+            let _ = Command::new("kill").args([signal, pid]).output();
         }
     }
 }
@@ -6915,6 +7007,18 @@ fn lose_a_machine<P>(
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
         saved["places"].clone()
     };
+    // Machine 2's worker says nothing for longer than any lost machine is waited for, over a
+    // connection that is open: it is busy, and nothing is planned again.
+    signal_all_of(&lost.join("stage"), "-STOP");
+    thread::sleep(Duration::from_secs(17));
+    signal_all_of(&lost.join("stage"), "-CONT");
+    let log = log_text(up_log);
+    assert!(
+        !log.contains("PLANNING AGAIN") && log.contains("the machine is there, and busy or stuck"),
+        "FAIL a-busy-machine-keeps-its-layers: {log}"
+    );
+    said(up_log, "BACK: machine 2 ", 1);
+    assert_eq!(sse_text(&ask()), "ffffffff", "a busy one is back");
     // A request that streams as the machine is lost: the machine's engine stops at the answer's
     // eighth token, and is killed there. Its client gets the rest from the two left, the whole
     // answer the same as without the loss (each token of the stand-in's "REPEAT" answer follows
@@ -6944,6 +7048,12 @@ fn lose_a_machine<P>(
     assert!(log.contains("PIPELINE_WAITS reason="), "{log}");
     assert!(log.contains("\"resumed\":1"), "{log}");
     said(up_log, "PLANNING AGAIN with this machine, machine 3 ", 1);
+    let log = log_text(up_log);
+    let why = log.lines().find(|l| l.starts_with("LOST: machine 2 "));
+    assert!(
+        why.unwrap_or(&log).contains(": its program ended, "),
+        "{log}"
+    );
     said(up_log, "READY again.", 1);
     assert_eq!(places(), serde_json::json!([0, 2]));
     assert_eq!(sse_text(&ask()), "ffffffff", "two machines left");
@@ -6953,7 +7063,8 @@ fn lose_a_machine<P>(
     said(&log, "This machine is not in the cluster's plan now", 1);
     said(up_log, "PLANNING AGAIN with this machine, machine 2 ", 1);
     said(up_log, "READY again.", 2);
-    assert_eq!(places(), serde_json::json!([0, 1, 2]));
+    let log = log_text(up_log);
+    assert_eq!(places(), serde_json::json!([0, 1, 2]), "{log}");
     assert_eq!(sse_text(&ask()), "ffffffff", "three again");
     kill_all_of(&state.join("coordinator"));
     said(up_log, "The coordinator in ", 1);

@@ -20,7 +20,7 @@ use crate::{
 use base64::Engine as _;
 use starlings_adapters::partial::glyd;
 use starlings_protocol::{Digest, Version};
-use starlings_security::{Invitation, PrivateDir};
+use starlings_security::{Invitation, Presence, PresenceState, PrivateDir, Why};
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
@@ -1128,7 +1128,7 @@ impl Daemons {
     fn end(&mut self, dir: &Path) {
         if let Some(i) = self.running.iter().position(|(d, ..)| d == dir) {
             let (_, _, child) = self.running.remove(i);
-            Self::stop_one(dir, child);
+            Self::stop_one(dir, child, true);
         }
     }
     /// Another approved launch for the daemon in `dir`, started in place of the one that runs.
@@ -1143,9 +1143,11 @@ impl Daemons {
             d.1 = args;
         }
     }
-    fn stop_one(state: &Path, mut child: Child) {
+    /// `again`: it is started again at once, and its last word says so.
+    fn stop_one(state: &Path, mut child: Child, again: bool) {
         if child.try_wait().ok().flatten().is_none() {
-            let _ = cli(state, &["cluster", "stop"]);
+            let args = ["cluster", "stop", "--again"];
+            let _ = cli(state, if again { &args } else { &args[..2] });
             let deadline = Instant::now() + Duration::from_secs(20);
             while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(100));
@@ -1156,7 +1158,7 @@ impl Daemons {
     }
     fn stop(&mut self) {
         for (state, _, child) in self.running.drain(..).rev() {
-            Self::stop_one(&state, child);
+            Self::stop_one(&state, child, false);
         }
     }
     /// Until a stop (false), or until `until` says so (true, asked five times a second). A daemon
@@ -1207,7 +1209,7 @@ impl Daemons {
                     dir.display()
                 );
                 let ui = args.iter().any(|a| a == "--ui");
-                Self::stop_one(&dir, child);
+                Self::stop_one(&dir, child, true);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 self.start(&dir, &args)?;
                 if ui {
@@ -3419,9 +3421,10 @@ impl Cluster {
     fn missing(&self) -> bool {
         !self.saved.roster.is_empty()
             && standing(&self.coordinator()).is_some_and(|view| {
-                self.saved.nodes[..self.stages()]
-                    .iter()
-                    .any(|n| !view.get(n).is_some_and(|s| s.online))
+                self.saved.nodes[..self.stages()].iter().any(|n| {
+                    let there = view.get(n).and_then(|s| s.presence);
+                    there.is_none_or(|p| p.state != PresenceState::Here)
+                })
             })
     }
     /// Said once, when the cluster first serves: where, and a one-hour token for API clients on
@@ -3576,9 +3579,9 @@ impl Cluster {
         }
         self.hand_over()?;
         self.start_stages(&records, daemons)?;
-        let mut roll = Roll::new(self.saved.roster.len(), Instant::now());
+        let mut roll = Roll::new(Instant::now());
         let done = if lost.is_some() {
-            self.settled(&records, &mut roll, stop)
+            self.settled(&records, stop)
         } else {
             self.ready(&records, stop, || self.other())
         };
@@ -3591,11 +3594,11 @@ impl Cluster {
                 if lost.is_some() || (saved && !stop.load(Ordering::Relaxed) && self.missing()) =>
             {
                 println!("NOT READY: {e}");
-                return self.watch(daemons, stop, false, roll);
+                return self.watch(daemons, stop, false, &mut roll);
             }
             Err(e) => return Err(e),
         }
-        self.watch(daemons, stop, true, roll)
+        self.watch(daemons, stop, true, &mut roll)
     }
     fn other(&self) -> Option<String> {
         self.replaced()
@@ -3603,7 +3606,7 @@ impl Cluster {
     }
     /// `ready`, given up where a machine of the plan is lost meanwhile (it is planned without in
     /// its turn), or where another machine coordinates.
-    fn settled(&self, records: &Records, roll: &mut Roll, stop: &AtomicBool) -> Result<()> {
+    fn settled(&self, records: &Records, stop: &AtomicBool) -> Result<()> {
         let mut asked = Instant::now();
         self.ready(records, stop, || {
             if asked.elapsed() < HEALTH_EVERY {
@@ -3614,10 +3617,29 @@ impl Cluster {
                 return Some(other);
             }
             let view = standing(&self.coordinator())?;
-            roll.seen(&online(&view, &self.saved.roster), asked);
-            let lost = roll.lost(&self.serving(), asked)?;
-            Some(format!("machine {} stopped answering", lost + 1))
+            let seen = self.seen(&view);
+            let gone = |m: &usize| matches!(seen.get(*m), Some(p) if lost(p));
+            let one = self.serving().into_iter().find(gone)?;
+            let why = seen[one].as_ref().map(away_words).unwrap_or_default();
+            Some(format!("machine {} stopped answering: {why}", one + 1))
         })
+    }
+    /// The machines of the roster as `view` has them. This one is here, whatever its own worker's
+    /// daemon does (it is not, while `up` itself starts it again).
+    fn seen(&self, view: &BTreeMap<String, Standing>) -> Vec<Option<Presence>> {
+        let me = self.saved.me as usize;
+        let here = Presence {
+            state: PresenceState::Here,
+            why: None,
+            away_ms: starlings_protocol::Decimal(0),
+            steady_ms: starlings_protocol::Decimal(u64::MAX),
+            split: false,
+        };
+        let one = |(m, machine): (usize, &Machine)| match m == me {
+            true => Some(here),
+            false => view.get(&machine.node)?.presence,
+        };
+        self.saved.roster.iter().enumerate().map(one).collect()
     }
     /// The machines of `set` as they are named to the operator.
     fn words(&self, set: &[usize]) -> String {
@@ -3687,12 +3709,12 @@ impl Cluster {
         daemons: &mut Daemons,
         stop: &AtomicBool,
         ready: bool,
-        mut roll: Roll,
+        roll: &mut Roll,
     ) -> Result<bool> {
         let coordinator = self.coordinator();
         let (mut announced, mut serves) = (ready, ready);
         let mut health = Health::new(self.stages());
-        let mut holds = false;
+        let (mut holds, mut split) = (false, false);
         loop {
             let next = Instant::now() + HEALTH_EVERY;
             if !daemons.supervise(stop, || Instant::now() >= next)? {
@@ -3710,10 +3732,18 @@ impl Cluster {
                 .iter()
                 .map(|n| view.get(n).is_some_and(|s| s.schedulable))
                 .collect();
+            let seen = self.seen(&view);
+            let serving = self.serving();
             let places: Vec<String> = (0..self.stages())
                 .map(|k| {
                     let [a, b] = self.saved.ranges[k];
-                    format!("{}, layers {a}..{b}", self.place_of(k))
+                    let away = serving
+                        .get(k)
+                        .and_then(|&m| seen.get(m)?.as_ref())
+                        .filter(|p| p.state != PresenceState::Here)
+                        .map(|p| format!(" ({})", away_words(p)));
+                    let away = away.unwrap_or_default();
+                    format!("{}, layers {a}..{b}{away}", self.place_of(k))
                 })
                 .collect();
             for line in health.heard(&up, &places, now) {
@@ -3728,8 +3758,16 @@ impl Cluster {
                     announced = true;
                 }
             }
-            roll.seen(&online(&view, &self.saved.roster), now);
-            let Some(set) = roll.next(&self.serving(), now) else {
+            let cut = seen.iter().flatten().any(|p| p.split);
+            if cut && !split {
+                println!(
+                    "HOLDING: the network does not reach half of the machines or more, which is \
+                     rather the network than the machines. Their layers stay where they are for \
+                     three minutes; then the machines left are planned again."
+                );
+            }
+            split = cut;
+            let Some(set) = roll.next(&serving, &seen, now) else {
                 continue;
             };
             // (#582: the others may be with the standby by now, which plans then)
@@ -3743,6 +3781,10 @@ impl Cluster {
                 continue;
             }
             holds = false;
+            for &m in serving.iter().filter(|m| !set.contains(m)) {
+                let why = seen[m].as_ref().map(away_words).unwrap_or_default();
+                println!("LOST: {}: {why}.", self.words(&[m]));
+            }
             println!("PLANNING AGAIN with {}.", self.words(&set));
             let (planned, records) = match self.planned_for(&set) {
                 Ok(planned) => planned,
@@ -3756,7 +3798,7 @@ impl Cluster {
             self.adopt(&records, daemons, stop)?;
             roll.planned(Instant::now());
             health = Health::new(self.stages());
-            let done = self.settled(&records, &mut roll, stop);
+            let done = self.settled(&records, stop);
             if stop.load(Ordering::Relaxed) {
                 println!("Stopping.");
                 return Ok(false);
@@ -3794,8 +3836,9 @@ fn machine_words(place: u32, host: IpAddr) -> String {
 /// A worker's standing with the coordinator's registry, as `cluster nodes` says it.
 #[derive(Clone, Copy, Debug)]
 struct Standing {
-    online: bool,
     schedulable: bool,
+    /// Whether its machine is there (None: it is no member any more).
+    presence: Option<Presence>,
 }
 fn standing(coordinator: &Path) -> Option<BTreeMap<String, Standing>> {
     standing_in(&cli(coordinator, &["cluster", "nodes"]).ok()?)
@@ -3811,94 +3854,104 @@ fn standing_in(said: &str) -> Option<BTreeMap<String, Standing>> {
             Some((
                 n["node"].as_str()?.to_owned(),
                 Standing {
-                    online: n["status"] == "online",
                     schedulable: n["schedulable"] == true,
+                    presence: serde_json::from_value(n["presence"].clone()).ok(),
                 },
             ))
         })
         .collect()
 }
-fn online(view: &BTreeMap<String, Standing>, roster: &[Machine]) -> Vec<bool> {
-    roster
-        .iter()
-        .map(|m| view.get(&m.node).is_some_and(|s| s.online))
-        .collect()
+/// Whether a machine is lost to the plan it is in: it is gone, or was and is not back for long.
+fn lost(seen: &Option<Presence>) -> bool {
+    seen.is_none_or(|p| matches!(p.state, PresenceState::Gone | PresenceState::Returning))
+}
+/// Why a machine is not heard, for the operator.
+fn away_words(p: &Presence) -> String {
+    let s = p.away_ms.0 / 1000;
+    match (p.state, p.why) {
+        (PresenceState::Returning, _) => format!("it is back since {} s", p.steady_ms.0 / 1000),
+        (_, Some(Why::Left)) => format!("it was stopped there, {s} s ago"),
+        (_, Some(Why::Restarts)) => format!("it starts again there, since {s} s"),
+        (_, Some(Why::Busy)) => format!(
+            "its connection is open, and nothing has come over it for {s} s: the machine is there, \
+             and busy or stuck"
+        ),
+        (_, Some(Why::Ended)) => format!("its program ended, {s} s ago"),
+        (_, Some(Why::Unreachable)) => format!("the network does not reach it, for {s} s"),
+        (_, Some(Why::Unheard)) => format!("it has not been heard yet, for {s} s"),
+        (_, None) => "it is there".into(),
+    }
 }
 
-/// A machine out this long is lost: the ones left are planned again without it. A stage that is
-/// loading, or whose engine is started again, still answers (its daemon's heartbeats go on).
-const LOST_AFTER: Duration = Duration::from_secs(30);
 /// A lost machine that answers again this long is planned with again, at most this often: every
-/// stage loads other layers for it, and nothing serves meanwhile.
+/// stage loads other layers for it, and nothing serves meanwhile. (When one is lost, the registry
+/// says: `starlings_security::Patience`.)
 const BACK_AFTER: Duration = Duration::from_secs(60);
 const PLAN_EVERY: Duration = Duration::from_secs(600);
-/// (a test's own times, all three the same)
+/// A test's own time for all that is waited for here and in the registry.
+#[cfg(any(debug_assertions, feature = "test-backend"))]
+pub fn test_pace() -> Option<Duration> {
+    let seconds = std::env::var("STARLINGS_TEST_REPLAN_SECONDS").ok()?;
+    seconds.parse().ok().map(Duration::from_secs)
+}
 fn paced(time: Duration) -> Duration {
     #[cfg(any(debug_assertions, feature = "test-backend"))]
-    if let Some(seconds) = std::env::var("STARLINGS_TEST_REPLAN_SECONDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        return Duration::from_secs(seconds);
+    if let Some(all) = test_pace() {
+        return all;
     }
     time
 }
 
-/// Which machines of the roster answer, over the registry's views, and when the cluster is
-/// planned again (#200).
+/// When the cluster is planned again, by what the registry says of its machines (#200).
 struct Roll {
-    /// Whether each machine answered in the last view, and since when.
-    since: Vec<(bool, Instant)>,
     planned: Instant,
     /// The machines the planner gave no plan for: not asked again until the set is another.
     refused: Option<Vec<usize>>,
 }
 impl Roll {
-    fn new(machines: usize, now: Instant) -> Self {
+    fn new(now: Instant) -> Self {
         Self {
-            since: vec![(true, now); machines],
             planned: now,
             refused: None,
-        }
-    }
-    fn seen(&mut self, online: &[bool], now: Instant) {
-        for (since, &up) in self.since.iter_mut().zip(online) {
-            if since.0 != up {
-                *since = (up, now);
-            }
         }
     }
     fn planned(&mut self, now: Instant) {
         self.planned = now;
         self.refused = None;
     }
-    fn been(&self, machine: usize, up: bool, long: Duration, now: Instant) -> bool {
-        self.since
-            .get(machine)
-            .is_some_and(|&(is, at)| is == up && now.saturating_duration_since(at) >= paced(long))
-    }
-    /// The first machine of `serving` that is lost.
-    fn lost(&self, serving: &[usize], now: Instant) -> Option<usize> {
-        let mut all = serving.iter().copied();
-        all.find(|&m| self.been(m, false, LOST_AFTER, now))
-    }
-    /// The machines to plan with now, where they are not those of `serving`: without one that is
-    /// lost (and with any other that answers, since every stage loads again anyway), or with one
-    /// that has been back a while.
-    fn next(&mut self, serving: &[usize], now: Instant) -> Option<Vec<usize>> {
+    /// The machines to plan with now, where they are not those of `serving`: without the lost
+    /// ones (and with any other that is here, since every stage loads again anyway), or with one
+    /// that has been here a while. Where one is lost and another of the plan is still waited for,
+    /// that one's wait is over first: a plan with it could not load.
+    fn next(
+        &mut self,
+        serving: &[usize],
+        seen: &[Option<Presence>],
+        now: Instant,
+    ) -> Option<Vec<usize>> {
         // (one machine, or a setup saved before its machines were kept)
-        if self.since.is_empty() {
+        if seen.is_empty() {
             return None;
         }
-        let lost = self.lost(serving, now).is_some();
-        let set: Vec<usize> = (0..self.since.len())
-            .filter(|&m| match (serving.contains(&m), lost) {
-                (true, _) => !self.been(m, false, LOST_AFTER, now),
-                (false, true) => self.since[m].0,
-                (false, false) => {
-                    self.been(m, true, BACK_AFTER, now)
-                        && now.saturating_duration_since(self.planned) >= paced(PLAN_EVERY)
-                }
+        let state = |m: usize| seen.get(m).copied().flatten().map(|p| p.state);
+        let without = serving.iter().any(|&m| seen.get(m).is_none_or(lost));
+        if without
+            && serving
+                .iter()
+                .any(|&m| state(m) == Some(PresenceState::Quiet))
+        {
+            return None;
+        }
+        let again = now.saturating_duration_since(self.planned) >= paced(PLAN_EVERY);
+        let steady = |m: usize| {
+            let ms = seen[m].map_or(0, |p| p.steady_ms.0);
+            Duration::from_millis(ms) >= paced(BACK_AFTER)
+        };
+        let set: Vec<usize> = (0..seen.len())
+            .filter(|&m| match (serving.contains(&m), without) {
+                (true, _) => !lost(&seen[m]),
+                (false, true) => state(m) == Some(PresenceState::Here),
+                (false, false) => state(m) == Some(PresenceState::Here) && steady(m) && again,
             })
             .collect();
         if set == serving {
@@ -4760,6 +4813,10 @@ impl Joined {
                 daemons.end(&self.worker);
                 let plan;
                 (revision, plan) = kept_plan(&self.worker)?;
+                // (its worker goes on answering while the plan is worked out here: a machine that
+                // is not heard for so long is counted as lost)
+                set_routes(&self.worker, &plan.coordinators)?;
+                daemons.start(&self.worker, &[])?;
                 match self.placed(revision, &plan)? {
                     Some(next) => {
                         saved = next;
@@ -4861,10 +4918,15 @@ mod tests {
     /// comes beside it is no part of that list.
     #[test]
     fn the_nodes_are_read_with_other_lines_beside_them() {
-        let list = r#"NODES: [{"node":"a","status":"online","schedulable":true},{"node":"b","status":"offline","schedulable":false}]"#;
+        let list = r#"NODES: [{"node":"a","status":"online","schedulable":true,"presence":{"state":"here","away_ms":"0","steady_ms":"60000"}},{"node":"b","status":"offline","schedulable":false,"presence":{"state":"quiet","why":"ended","away_ms":"7000","steady_ms":"0"}}]"#;
         for beside in ["", "\n", "\na warning of the program\n"] {
             let view = super::standing_in(&format!("{list}{beside}")).expect(beside);
-            assert!(view["a"].online && view["a"].schedulable && !view["b"].online);
+            assert!(view["a"].schedulable && !view["b"].schedulable);
+            assert_eq!(
+                view["a"].presence.unwrap().state,
+                super::PresenceState::Here
+            );
+            assert_eq!(view["b"].presence.unwrap().why, Some(super::Why::Ended));
             assert_eq!(view.len(), 2);
         }
         for no_list in ["", "STATUS: none\n", "NODES: \n", "NODES: [{}]\n"] {
@@ -4944,45 +5006,64 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
-    /// #200: when the machines are planned again, and with which: without one that has been out
-    /// long enough, and with any lost before that answers again; with one that is back, once it
-    /// has been a while and the last plan is old enough; never the same refused set twice.
+    /// #200: when the machines are planned again, and with which: without one that is gone, once
+    /// no other of the plan is still waited for, and with any other that is here; with one that is
+    /// back, once it has stayed a while and the last plan is old enough; never the same refused
+    /// set twice.
     #[test]
     fn a_lost_machine_is_planned_without_and_one_that_is_back_with() {
+        use PresenceState::{Gone, Here, Quiet, Returning};
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
-        let mut r = Roll::new(4, t0);
+        let see = |states: &[(PresenceState, u64)]| -> Vec<Option<Presence>> {
+            let one = |&(state, steady): &(PresenceState, u64)| {
+                Some(Presence {
+                    state,
+                    why: matches!(state, Quiet | Gone).then_some(Why::Ended),
+                    away_ms: starlings_protocol::Decimal(31_000),
+                    steady_ms: starlings_protocol::Decimal(steady * 1000),
+                    split: false,
+                })
+            };
+            states.iter().map(one).collect()
+        };
+        let (here, quiet, gone) = ((Here, 90), (Quiet, 0), (Gone, 0));
+        let mut r = Roll::new(t0);
         let all = [0, 1, 2, 3];
-        r.seen(&[true; 4], at(5));
-        assert_eq!(r.next(&all, at(5)), None);
-        // (out for less than the time is not lost, and a view with it again starts over)
-        r.seen(&[true, false, true, true], at(10));
-        assert_eq!(r.next(&all, at(39)), None);
-        r.seen(&[true; 4], at(39));
-        r.seen(&[true, false, true, true], at(45));
-        assert_eq!((r.lost(&all, at(74)), r.next(&all, at(74))), (None, None));
-        assert_eq!(r.lost(&all, at(75)), Some(1));
-        assert_eq!(r.next(&all, at(75)), Some(vec![0, 2, 3]));
+        assert_eq!(r.next(&all, &see(&[here; 4]), at(900)), None);
+        assert_eq!(r.next(&all, &see(&[here, quiet, here, here]), at(39)), None);
+        let without_one = see(&[here, gone, here, here]);
+        assert_eq!(r.next(&all, &without_one, at(75)), Some(vec![0, 2, 3]));
         // (the planner gave none: asked again only with another set)
         r.refused = Some(vec![0, 2, 3]);
-        assert_eq!(r.next(&all, at(80)), None);
-        r.seen(&[true, false, true, false], at(80));
-        assert_eq!(r.next(&all, at(111)), Some(vec![0, 2]));
+        assert_eq!(r.next(&all, &without_one, at(80)), None);
+        // (a second one is quiet: what becomes of it is waited for)
+        assert_eq!(r.next(&all, &see(&[here, gone, here, quiet]), at(85)), None);
+        let two_gone = see(&[here, gone, here, gone]);
+        assert_eq!(r.next(&all, &two_gone, at(111)), Some(vec![0, 2]));
+        // (one that was gone and is back is not counted on before it has stayed)
+        let comes_and_goes = see(&[here, (Returning, 5), here, here]);
+        let without = Roll::new(t0).next(&all, &comes_and_goes, at(111));
+        assert_eq!(without, Some(vec![0, 2, 3]));
+        // (nor asked about again where there is no plan without it: the old plan may yet serve)
+        assert_eq!(r.next(&all, &comes_and_goes, at(111)), None);
         r.planned(at(111));
         let left = [0, 2];
-        assert_eq!(r.next(&left, at(115)), None);
-        // (machine 2 is back: with it after a minute, and ten since the last plan)
-        r.seen(&[true, true, true, false], at(120));
-        assert_eq!(r.next(&left, at(200)), None);
-        assert_eq!(r.next(&left, at(711)), Some(vec![0, 1, 2]));
+        assert_eq!(r.next(&left, &two_gone, at(115)), None);
+        // (machine 2 is back: with it once it has been here for a minute, and ten since the plan)
+        let back = |s: u64| see(&[here, (Here, s), here, gone]);
+        assert_eq!(r.next(&left, &back(80), at(200)), None);
+        assert_eq!(r.next(&left, &back(59), at(711)), None);
+        assert_eq!(r.next(&left, &back(60), at(711)), Some(vec![0, 1, 2]));
         // (one more lost before then: every stage loads again anyway, so with it at once)
-        r.seen(&[true, true, false, false], at(130));
-        assert_eq!(r.next(&left, at(160)), Some(vec![0, 1]));
-        // (the first machine alone is a set too: the planner refuses it, once)
-        assert_eq!(Roll::new(0, t0).next(&[0, 1], at(900)), None);
-        let mut two = Roll::new(2, t0);
-        two.seen(&[true, false], at(1));
-        assert_eq!(two.next(&[0, 1], at(31)), Some(vec![0]));
+        let one_more = see(&[here, (Here, 5), gone, gone]);
+        assert_eq!(r.next(&left, &one_more, at(160)), Some(vec![0, 1]));
+        // (a machine that is no member any more is lost as well)
+        let mut revoked = see(&[here, here]);
+        revoked[1] = None;
+        assert_eq!(r.next(&[0, 1], &revoked, at(161)), Some(vec![0]));
+        // (one machine alone, or an older setup, has no roster)
+        assert_eq!(Roll::new(t0).next(&[0, 1], &[], at(900)), None);
     }
     /// #200: a stage out of one view is not said to be out (a heartbeat between epochs); out of
     /// three in a row it is, once; back, it is said to be back with the time it was out.

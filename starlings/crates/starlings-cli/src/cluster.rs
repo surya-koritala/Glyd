@@ -234,6 +234,8 @@ pub enum Command {
     Standing,
     Drain,
     Stop,
+    /// `Stop`, for a daemon that is started again at once.
+    Restart,
     Leave,
     Invite {
         role: Role,
@@ -598,6 +600,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         [cmd] if cmd == "drain" => Command::Drain,
         [cmd] if cmd == "stop" => Command::Stop,
+        [cmd, again] if cmd == "stop" && again == "--again" => Command::Restart,
         [cmd] if cmd == "leave" => Command::Leave,
         [cmd, file] if cmd == "invite-status" => Command::InviteStatus {
             file: PathBuf::from(file),

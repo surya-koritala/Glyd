@@ -174,7 +174,9 @@ restart every 6 seconds), which withdraws every other stage's standing until its
 
 The first machine reads every machine's standing every 5 seconds. A machine whose daemon has not
 answered for 30 seconds is lost (a stage that loads, or whose engine is started again, still
-answers). `up` then asks its engine for a plan of the machines left, at the level it was started
+answers); one whose connection is still open has 90 seconds, and where the network reaches no more
+than half of the machines (one of two is half), those it does not reach have three minutes.
+`up` then asks its engine for a plan of the machines left, at the level it was started
 with (or the best they hold, where none was named), from the GPUs they reported as they joined:
 
 - With a plan, it is given to every machine left over the cluster's channel as the next revision.

@@ -632,7 +632,21 @@ impl State {
         if let Some(registry) = &mut self.registry
             && registry.standby.is_some()
         {
-            registry.machines = crate::standby::machines(&self.database)?;
+            registry.machines = crate::standby::machines(&self.database)?.len();
+        }
+        Ok(())
+    }
+    /// The time that went by is counted for every machine (`presence`). A standby that waits is
+    /// asked in passing only, so it counts from the moment it goes on.
+    pub(crate) fn pass(&mut self, now: std::time::Instant) -> Result<()> {
+        let Some(registry) = &mut self.registry else {
+            return Ok(());
+        };
+        let went = now.saturating_duration_since(std::mem::replace(&mut registry.passed, now));
+        if registry.waiting.is_none() {
+            let machines = crate::standby::machines(&self.database)?;
+            registry.presences.only(machines);
+            registry.presences.pass(went);
         }
         Ok(())
     }
@@ -951,6 +965,7 @@ impl Authority {
         self.access.checkpoint(false)?;
         let mut state = self.access.lock()?;
         state.reconcile()?;
+        state.pass(std::time::Instant::now())?;
         for runtime in state.workers.iter().filter_map(Weak::upgrade) {
             runtime
                 .lock()

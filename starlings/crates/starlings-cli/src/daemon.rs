@@ -509,17 +509,22 @@ impl Runtime {
                     ),
                 )
             }
-            Command::Drain | Command::Stop => {
+            Command::Drain | Command::Stop | Command::Restart => {
                 if let Some(service) = &self.service {
                     service.drain();
                 }
                 if let Some(stage) = &self.stage {
                     stage.drain();
                 }
-                self.stopping |= matches!(cmd, Command::Stop);
+                let again = matches!(cmd, Command::Restart);
+                self.stopping |= again || matches!(cmd, Command::Stop);
                 self.draining = true;
                 if let Some(fence) = &self.fence {
-                    fence.drain().map_err(security)?;
+                    if again {
+                        fence.restart().map_err(security)?;
+                    } else {
+                        fence.drain().map_err(security)?;
+                    }
                 }
                 self.approvals.clear();
                 let reserved = self
@@ -896,6 +901,18 @@ fn serve(
             standby.turn(authority, lock.directory())?;
         } else {
             authority.start_registry().map_err(security)?;
+        }
+        #[cfg(any(debug_assertions, feature = "test-backend"))]
+        if let Some(all) = crate::up::test_pace() {
+            authority
+                .be_patient(starlings_security::Patience {
+                    ended: all + starlings_security::REGISTRY_TTL,
+                    busy: all * 3,
+                    split: all * 2,
+                    steady: all,
+                    ..Default::default()
+                })
+                .map_err(security)?;
         }
         authority.maintain(0).map_err(security)?;
     }
