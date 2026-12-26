@@ -62,6 +62,10 @@ const SEAT: u32 = 26;
 /// 2^32 terms after 60 years, at as many standbys as there can be. No machine has a share that is
 /// used up: a standby cannot tell what a machine began from what it only carries.
 const RAISES: Duration = PATIENCE;
+/// The most addresses asked one after the other out of their turn: enough to look again at the
+/// standby a machine is for, take its word back, give it to another, and once more for a number that
+/// was raised meanwhile. The coordinator is heard again where its address has its turn.
+const MOST_APART: u8 = 4;
 /// The most machines that hold a copy.
 pub const MOST_HOLDERS: usize = 1 << (TERM - SEAT);
 const _: () = assert!((RAISES.as_secs() << (64 - TERM)) / MOST_HOLDERS as u64 > 60 * 365 * 86400);
@@ -274,13 +278,17 @@ pub(crate) fn most(some: usize, all: usize) -> bool {
 /// A machine's side: what the standbys offered, and which has its word.
 ///
 /// All go where the most words are, and to the first of those where several have as many: machines
-/// that chose apart, since one of them did not know of a standby yet, meet there. A standby that
-/// answered it no longer counts this machine's word gives it back at once; one that does not
-/// answer keeps it for as long as it could count it.
+/// that chose apart, since one of them did not know of a standby yet, meet there. A machine leaves
+/// the one it is for only on what that one says last: with an older count of it two machines may
+/// each go where the other just came from. A standby that answered it no longer counts this
+/// machine's word gives it back at once; one that does not answer keeps it for as long as it could
+/// count it.
 #[derive(Debug, Default)]
 pub(crate) struct Choice {
     /// By the place of its address among those asked.
     offers: BTreeMap<usize, Offer>,
+    /// The standby that answered the last question.
+    said_last: Option<usize>,
     /// The standby this machine is for, and since when.
     to: Option<(usize, Instant)>,
     /// The word that a standby may count, whomever this machine is for by now.
@@ -290,6 +298,9 @@ pub(crate) struct Choice {
     /// What this machine's patience is longer than `PATIENCE`: those that wait at two standbys for
     /// nothing do not all turn to another at once, and miss one another again.
     longer: Duration,
+    /// The address that was asked last in its turn, and how many were asked since out of theirs.
+    turn: usize,
+    apart: u8,
 }
 #[derive(Clone, Copy, Debug)]
 struct Out {
@@ -323,10 +334,12 @@ impl Choice {
     /// The standby at `route` is asked now: until it answers as one, nobody does there.
     pub(crate) fn asks(&mut self, route: usize) {
         self.offers.remove(&route);
+        self.said_last = None;
     }
     /// What it answered. `given`: whether it was given this machine's word with the question.
     pub(crate) fn offered(&mut self, route: usize, offer: Offer, given: bool) {
         self.offers.insert(route, offer);
+        self.said_last = Some(route);
         if let Some(out) = self.out.as_mut().filter(|out| out.to == route) {
             if given && offer.fit {
                 out.answered = true;
@@ -354,6 +367,13 @@ impl Choice {
             self.passed.insert(to);
         }
         let (mut stays, mut to) = (self.to, self.where_most_are());
+        let is = self
+            .to
+            .map(|to| to.0)
+            .filter(|is| to != Some(*is) && self.offer(*is).is_some() && !self.passed.contains(is));
+        if is.is_some() && is != self.said_last {
+            return is;
+        }
         if to.is_none() {
             // (each had its time: they are asked again, as at the start)
             self.passed.clear();
@@ -403,7 +423,7 @@ impl Choice {
     /// The address to ask next in place of the one whose turn it is: where a standby has this
     /// machine's word that it is to give back, or is to be told that it has it, or for another
     /// number.
-    pub(crate) fn wants(&self) -> Option<usize> {
+    fn wants(&self) -> Option<usize> {
         let (to, _) = self.to?;
         let offer = self.offer(to)?;
         match self.out {
@@ -411,6 +431,28 @@ impl Choice {
             Some(out) if out.to != to => (out.answered && !out.lost).then_some(out.to),
             Some(out) => (out.number != offer.next.number).then_some(to),
         }
+    }
+    /// The address to ask after the one at `asked`, of `routes`, did not answer as the coordinator.
+    /// Each has its turn. Between two of them the standby this machine is for is asked, so that it
+    /// has this machine's word for its newest number within an exchange or two: a round of all
+    /// takes long where some are gone.
+    pub(crate) fn next(&mut self, asked: usize, routes: usize, now: Instant) -> usize {
+        if self.apart == 0 {
+            self.turn = asked;
+        }
+        let to = self.to.and_then(|_| self.choose(now));
+        let between = to.filter(|to| self.apart == 0 && *to != asked);
+        if let Some(route) = self.wants().or(between).filter(|_| self.apart < MOST_APART) {
+            self.apart += 1;
+            return route;
+        }
+        let after = |route: usize| (route + 1) % routes;
+        self.turn = after(self.turn);
+        if self.apart > 0 && to == Some(self.turn) {
+            self.turn = after(self.turn);
+        }
+        self.apart = 0;
+        self.turn
     }
 }
 
@@ -718,6 +760,61 @@ mod tests {
         }
     }
 
+    /// An older count of the standby a machine is for is no reason to leave it: that one is asked
+    /// first, and has the machine's word until it answered.
+    #[test]
+    fn a_machine_leaves_a_standby_only_on_what_that_one_says_last() {
+        let from = Instant::now();
+        let at = |s: u64| from + Duration::from_secs(s);
+        let long = Duration::from_secs(60);
+        for (says, goes) in [(2, 2), (1, 1)] {
+            let mut c = Choice::new(0);
+            c.offered(2, offer(12, true, 0), false);
+            assert_eq!(c.word((2, 4), long, None, at(0)), Some(offered(12)));
+            c.asks(2);
+            c.offered(2, offer(12, true, 1), true);
+            c.asks(1);
+            c.offered(1, offer(11, true, 1), false);
+            assert_eq!(c.next(1, 4, at(1)), 2, "it is asked first");
+            assert_eq!(c.word((2, 4), long, None, at(1)), Some(offered(12)));
+            c.asks(2);
+            c.offered(2, offer(12, true, says), true);
+            c.next(2, 4, at(2));
+            assert_eq!(c.to.map(|to| to.0), Some(goes), "{says} words");
+        }
+    }
+
+    /// Each address has its turn, that of the coordinator too, also where a standby has another
+    /// number each time; and the standby a machine is for is asked in between.
+    #[test]
+    fn each_address_has_its_turn_between_the_questions_to_one_standby() {
+        const ROUTES: usize = 5;
+        let from = Instant::now();
+        let long = Duration::from_secs(60);
+        for raised in [false, true] {
+            let mut c = Choice::new(0);
+            let (mut asked, mut route) = (Vec::new(), 0);
+            for t in 0..400u64 {
+                let now = from + Duration::from_secs(t);
+                let given = c.word((route, ROUTES), long, None, now).is_some();
+                c.asks(route);
+                if route == 3 {
+                    let number = 11 + if raised { t } else { 0 };
+                    c.offered(3, offer(number, true, 1), given);
+                }
+                asked.push(route);
+                route = c.next(route, ROUTES, now);
+            }
+            let round = ROUTES * (1 + usize::from(MOST_APART));
+            for some in asked.windows(round) {
+                let there: BTreeSet<usize> = some.iter().copied().collect();
+                assert_eq!(there.len(), ROUTES, "{some:?}");
+            }
+            let of_one = asked[ROUTES..].windows(2).filter(|a| a.contains(&3));
+            assert!(of_one.count() > 380, "{asked:?}");
+        }
+    }
+
     /// The time from the loss of the coordinator to another's going on, in steps of a tenth of a
     /// second: five machines that each hold a copy, asked as the daemon asks them, whatever each
     /// was for before, whichever standbys were up first, and with a machine lost beside the first.
@@ -728,6 +825,8 @@ mod tests {
             promised: Option<Offered>,
             heard_at: u64,
             route: usize,
+            /// Whether the coordinator did not answer at the last question.
+            missed: bool,
             next: u64,
         }
         const HOLDERS: usize = 5;
@@ -746,6 +845,7 @@ mod tests {
                     promised: None,
                     heard_at: 0,
                     route: dice.below(HOLDERS),
+                    missed: false,
                     next: dice.below(20) as u64,
                 })
                 .collect();
@@ -764,7 +864,11 @@ mod tests {
                     if t < m.next || (t >= lost && k == also) {
                         continue;
                     }
+                    if m.missed {
+                        m.route = m.choice.next(m.route, HOLDERS, now);
+                    }
                     let r = m.route;
+                    m.missed = true;
                     let quick = 3 + dice.below(3) as u64;
                     let up = match r {
                         0 => (if k <= 2 { starts } else { 0 }..lost).contains(&t),
@@ -778,7 +882,8 @@ mod tests {
                     m.choice.asks(r);
                     if r == 0 && up {
                         m.choice.heard();
-                        (m.heard_at, m.next) = (t, t + 20 + dice.below(10) as u64);
+                        (m.heard_at, m.missed) = (t, false);
+                        m.next = t + 20 + dice.below(10) as u64;
                         continue;
                     }
                     // (a machine that is gone takes an exchange's time, a program that is not up
@@ -801,7 +906,6 @@ mod tests {
                             break 'time;
                         }
                     }
-                    m.route = m.choice.wants().unwrap_or((r + 1) % HOLDERS);
                 }
             }
             let kept = usize::from(also == early);
@@ -854,6 +958,8 @@ mod tests {
             gave: (u64, u64, Edition),
             silent: u64,
             route: usize,
+            /// Whether the coordinator did not answer at the last question.
+            missed: bool,
             next: u64,
         }
         struct Holder {
@@ -889,6 +995,7 @@ mod tests {
                     gave: Default::default(),
                     silent: 0,
                     route: 0,
+                    missed: false,
                     next: k as u64 % 3,
                 })
                 .collect();
@@ -943,13 +1050,16 @@ mod tests {
                     if t < m[k].next {
                         continue;
                     }
+                    if m[k].missed {
+                        m[k].route = (m[k].choice).next(m[k].route, holders, now);
+                    }
                     let r = m[k].route;
                     let silent = Duration::from_secs(m[k].silent);
                     let promised = m[k].promised.map(|p| p.number);
                     let given = m[k].choice.word((r, holders), silent, promised, now);
                     m[k].promised = given.or(m[k].promised);
                     m[k].choice.asks(r);
-                    (m[k].next, m[k].route) = (t + 2, (r + 1) % holders);
+                    (m[k].next, m[k].missed) = (t + 2, true);
                     if cut[k][r] {
                         m[k].next = t + 5;
                         // (what it says may arrive all the same, and only the answer not)
@@ -972,7 +1082,7 @@ mod tests {
                             }
                             continue;
                         }
-                        (m[k].heard, m[k].silent, m[k].route) = (acts, 0, r);
+                        (m[k].heard, m[k].silent, m[k].missed) = (acts, 0, false);
                         m[k].choice.heard();
                         // (the machine of one that coordinated hears that another is above it)
                         let below = |own: u64| own < acts;
@@ -1008,7 +1118,6 @@ mod tests {
                     let offer = waiting.heard(node(k), said, own, now).unwrap();
                     if !cut[k][r] {
                         m[k].choice.offered(r, offer, given);
-                        m[k].route = m[k].choice.wants().unwrap_or(m[k].route);
                     }
                     let goes_on = waiting.goes_on(machines, now);
                     let counts = |w: &Waiting| {

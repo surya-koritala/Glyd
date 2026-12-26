@@ -1599,8 +1599,7 @@ impl RegistryClient {
         self.fence.lock()?.routes[index] = (summary, Some(started));
         if result.is_err() {
             self.stream = None;
-            let next = (index + 1) % self.routes.len();
-            self.next_route = self.choice.wants().unwrap_or(next);
+            self.next_route = (self.choice).next(index, self.routes.len(), Instant::now());
         }
         result
     }
