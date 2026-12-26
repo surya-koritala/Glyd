@@ -1,0 +1,1 @@
+- A draft model that guesses in blocks (`--draft DIR`) no longer runs a whole one after every step: `glyd serve` finds the length of block that makes the most tokens in its time from the rounds themselves, for each number of users, and tries the other lengths again now and then. Replies are the same as before, for every guess is checked by the model.
