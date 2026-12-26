@@ -2157,6 +2157,7 @@ pub fn check() -> Result<bool> {
     }
     ok &= crate::kern::prompt_attn::check(&dev, &mut k, &lib, &mut rnd)?;
     ok &= crate::kern::step_attn::check(&dev, &mut rnd)?;
+    ok &= crate::kern::picks::check_prepare(&dev, &k, &mut rnd)?;
     ok &= crate::kern::mla_tiles::check(&dev, &mut rnd)?;
     println!("{}", if ok { "all of the attention kind's kernels within their bounds" } else { "an attention kernel past its bound" });
     Ok(ok)

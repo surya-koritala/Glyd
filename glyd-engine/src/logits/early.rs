@@ -1,6 +1,6 @@
 //! `earlycheck`: a model's steps whose launches begin before the launch before them has ended, bit for bit against the same steps with every launch waiting for that end (src/device.rs `begins_early`).
 //!
-//! `earlycheck CASE [--dir MODEL] [--level L] [--ctx N] [--chunk N] [--k 3] [--rows 1,2,3] [--prompt N] [--plant all|border|NAME,NAME] [--of early|choice|beside] [--steps N]`: the model in --dir, or without one a random one of the case. As many
+//! `earlycheck CASE [--dir MODEL] [--level L] [--ctx N] [--chunk N] [--k 3] [--rows 1,2,3] [--prompt N] [--plant all|border|NAME,NAME] [--of early|choice|beside|prepare] [--steps N]`: the model in --dir, or without one a random one of the case. As many
 //! sequences as the most rows asked for (64) read a prompt each, the first one a whole pass's; then a step of every number of rows from 1 to 64 that decode, and with a draft head that follows them (--k, its most
 //! guesses) steps of a token and its guesses each, every one kept, with the head's passes behind each step. All tokens are given, so that every way reads the same. A number is made of all the bits of every row's
 //! logits, the head's too, and those with launches that begin early have to be those with none: without graphs, and again with every graph captured and replayed, several times each, since a launch that reads what the
@@ -18,6 +18,9 @@
 //! each has its plant (`shared-fork`, `shared-join`, `product-fork`, `product-join`): the second stream begun behind an earlier fork than its own, so that it reads an input that is not made yet, and the engine's
 //! own stream sent on before the second one has written what is read next.
 //!
+//! `--of prepare`: the same check of a step's rows prepared for an indexer and for the attention over its picks in one launch (src/kern/picks.rs `Picks::prepare`) against three, whose plant (`pool-norm`) is a pool
+//! normed by the queries' weights.
+//!
 //! `--steps N`: the time of a step, and of the head's passes behind it, at 1, 4, 16 and 64 rows, both ways by turns.
 
 use super::{draft_model, level_layout, load_drafting_dyn, load_dyn, random_dyn_routed, room, DynOpts};
@@ -28,6 +31,7 @@ use crate::dynamic::early::{told, TOLD};
 use crate::dynamic::Dyn;
 use crate::early::{Kind, Plant};
 use crate::ffi::{err, Error, Result};
+use crate::kern::picks::Prepared;
 use crate::moe::{choose_by, Choice};
 use crate::sched::{Followed, ModelStep, PrefillJob, Row};
 use std::io::BufRead;
@@ -58,14 +62,17 @@ enum Of {
     Choice,
     /// Launches on a second stream beside others.
     Beside,
+    /// An indexer's rows and their attention's prepared in one launch.
+    Prepare,
 }
 
-/// A planted fault: in the launches (`early::Plant`), in every router's choice, or in what goes beside something else.
+/// A planted fault: in the launches (`early::Plant`), in every router's choice, in what goes beside something else, or in the norm of an indexer's pools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     Launches(Plant),
     Choice,
     Beside(beside::Plant),
+    PoolNorm,
 }
 
 impl Of {
@@ -74,7 +81,8 @@ impl Of {
             "early" => Ok(Of::Early),
             "choice" => Ok(Of::Choice),
             "beside" => Ok(Of::Beside),
-            _ => err(format!("--of {name}: early, choice or beside")),
+            "prepare" => Ok(Of::Prepare),
+            _ => err(format!("--of {name}: early, choice, beside or prepare")),
         }
     }
 
@@ -84,6 +92,7 @@ impl Of {
             Of::Early => hold_early(out),
             Of::Choice => choose_by(if out { Choice::Exchanges } else { Choice::Taken }),
             Of::Beside => e.beside().into_iter().for_each(|a| a.leave_out(out)),
+            Of::Prepare => e.prepare_by(if out { Prepared::Apart } else { Prepared::Taken }).unwrap_or(()),
         }
     }
 
@@ -92,6 +101,7 @@ impl Of {
             Of::Early => "launches that begin early",
             Of::Choice => "the choice by reductions",
             Of::Beside => "launches beside others",
+            Of::Prepare => "an indexer's rows and their attention's prepared together",
         }
     }
 }
@@ -100,7 +110,7 @@ impl Of {
     /// What the kinds are that a run names.
     fn counted(self) -> &'static str {
         match self {
-            Of::Early | Of::Choice => "kernels",
+            Of::Early | Of::Choice | Of::Prepare => "kernels",
             Of::Beside => "kinds",
         }
     }
@@ -307,6 +317,9 @@ fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Re
     if fault == Some(Fault::Choice) {
         choose_by(Choice::Planted);
     }
+    if fault == Some(Fault::PoolNorm) {
+        e.prepare_by(Prepared::PoolNorm);
+    }
     if let Some(a) = e.beside() {
         a.plant(if let Some(Fault::Beside(p)) = fault { Some(p) } else { None })?;
         a.ran();
@@ -315,7 +328,7 @@ fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Re
     // (the names are asked for only where they are what is told: a launch that is noted is a little later)
     let (r, names) = match plan.of {
         Of::Early | Of::Beside => (passes(), Vec::new()),
-        Of::Choice => crate::dev::launched_in(passes),
+        Of::Choice | Of::Prepare => crate::dev::launched_in(passes),
     };
     if let Some(a) = e.beside() {
         a.plant(None)?;
@@ -323,10 +336,16 @@ fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Re
     if fault == Some(Fault::Choice) {
         choose_by(Choice::Taken);
     }
+    if fault == Some(Fault::PoolNorm) {
+        e.prepare_by(Prepared::Taken);
+    }
     let (told, early) = r?;
     Ok(match plan.of {
         Of::Early => (told, early),
-        Of::Choice => (told, names.into_iter().filter(|n| n.starts_with("moe_choose")).map(|name| Kind { kernel: 0, name, launches: 0 }).collect()),
+        Of::Choice | Of::Prepare => {
+            let of = if plan.of == Of::Choice { "moe_choose" } else { "attn_picks_prep" };
+            (told, names.into_iter().filter(|n| n.starts_with(of)).map(|name| Kind { kernel: 0, name, launches: 0 }).collect())
+        }
         Of::Beside => {
             let ran = e.beside().into_iter().flat_map(|a| a.ran()).filter(|r| r.1 > 0);
             (told, ran.map(|(place, launches)| Kind { kernel: place as usize, name: place.words().to_string(), launches }).collect())
@@ -427,6 +446,7 @@ fn planted(a: &Args, case: &str, e: &mut Dyn, plan: &Plan) -> Result<()> {
                 kernels.chain([(BORDER, Fault::Launches(Plant::Forced))]).collect()
             }
             Of::Choice => vec![("choice", Fault::Choice)],
+            Of::Prepare => vec![("pool-norm", Fault::PoolNorm)],
             // (the plants of the places that these steps have)
             Of::Beside => {
                 let had = |p: &beside::Plant| kinds.iter().any(|k| k.kernel == p.place as usize);

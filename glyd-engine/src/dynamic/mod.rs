@@ -2456,6 +2456,8 @@ pub struct Dyn {
     start: std::cell::Cell<usize>,
     /// In a pass over several sequences: the attention's preparation made for every row at once (its keys and values to 12-bit pages), its attention by sequence.
     prepped: std::cell::Cell<bool>,
+    /// The attention over an indexer's picks whose rows that indexer's launch has prepared with its own (`idx_mean_lead`): its ring, and how many rows.
+    picks_prepared: std::cell::Cell<Option<(usize, usize)>>,
     ws: Buf,
     done: Buf,
     /// The decoded-then-dense way for long chunks (ModelDesc::decoded): the library's or our own dense product, the decoded matrix's room, the GPU's code, and
@@ -4112,6 +4114,7 @@ impl Dyn {
             moe_sc,
             start: std::cell::Cell::new(0),
             prepped: std::cell::Cell::new(false),
+            picks_prepared: std::cell::Cell::new(None),
             ws,
             done,
             blas,
@@ -5708,7 +5711,7 @@ impl Dyn {
         match op {
             op if rows::rows_state(op) => self.state_lead(p, op, rows),
             Op::IdxMean { heads, dim, block, q_norm, k_norm, rope, keys, pools } => {
-                self.idx_mean_lead(p, (*heads, *dim, *block), (*q_norm, *k_norm, *rope), (*keys, *pools), rows.0, pos)
+                self.idx_mean_lead(p, l, (*heads, *dim, *block), (*q_norm, *k_norm, *rope), (*keys, *pools), rows.0, pos)
             }
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::Pools(_)) => self.pick_pools_lead(p, l, x, rows.0, pos),
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::BlockMax { .. }) => self.pick_max_lead(p, l, x, rows.0, pos),

@@ -30,7 +30,7 @@ use super::attn::{under_budget, AttnArgs, AttnOp, PromptSums};
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
-use crate::kern::picks::Ask;
+use crate::kern::picks::{Ask, Index};
 
 /// The indexer over closed regions (`runtime::kinds::IndexForm::Regions`, Step5's) as `Op::IdxRegions` runs it on the index product's rows in Qr (`row` wide:
 /// `heads` query heads of `dim`, the token's key, its gate, a weight a head, then the zero rows the product is padded with): each query head by the RMS norm at
@@ -749,11 +749,13 @@ impl Dyn {
     }
 
     /// `Op::IdxMean` on the pass's first `rows` rows, each a decode row of its own sequence (`Dyn::lead`), at positions `pos`: one launch of each kernel for all of them, each
-    /// row's raw key and pool through its own block tables (`rows::RowTabs`), each row's pool the one its token completes (a call of one row each).
+    /// row's raw key and pool through its own block tables (`rows::RowTabs`), each row's pool the one its token completes (a call of one row each). Where the attention over this indexer's picks follows in layer
+    /// `l`, whose product is there by now too, its rows are prepared in the same launch (`Picks::prepare`) and `attn_picked_lead` finds them so.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn idx_mean_lead(
         &self,
         p: &Part,
+        l: usize,
         (heads, dim, block): (usize, usize, usize),
         (q_norm, k_norm, rope): (usize, usize, usize),
         (keys, pools): (usize, usize),
@@ -766,6 +768,32 @@ impl Dyn {
         let half = p.d.ropes[rope].pairs;
         let (ik, pk) = (self.lead_ring(keys), self.lead_ring(pools));
         let r3 = self.rope3(p);
+        self.picks_prepared.set(None);
+        let next = p.d.layers.get(l).and_then(|ops| {
+            ops.windows(3).find_map(|w| match w {
+                [Op::IdxMean { keys: own, .. }, Op::IdxPick(_), Op::Attn(a)] if *own == keys && a.picked && k.picks.prepares(a.d, dim) => Some(a),
+                _ => None,
+            })
+        });
+        if let Some((a, of)) = next.and_then(|a| Some((a, self.row_slots(a.ring, rows)?))) {
+            let norms = (p.small[q_norm].ptr, p.small[k_norm].ptr);
+            let x = Index {
+                qk: p.slot(Slot::Qr),
+                norms,
+                rope: (cs, sn, half),
+                rope3: r3,
+                iq: p.slot(Slot::Iq),
+                keys: ik,
+                pools: pk,
+                slots: of.slots,
+                heads,
+                dim,
+                block,
+            };
+            k.picks.prepare(s, &self.picked_args(p, a, rows, pos), &x)?;
+            self.picks_prepared.set(Some((a.ring, rows)));
+            return self.mark("indexer: queries and pools, the attention's preparation with them");
+        }
         k.ix_prep_at(s, p.slot(Slot::Qr), p.small[q_norm].ptr, cs, sn, half, pos, r3, p.slot(Slot::Iq), ik, rows, heads, p.d.eps, dim)?;
         k.ix_cmp_at(s, ik, p.small[k_norm].ptr, cs, sn, half, pos, r3, pk, (1, rows), p.d.eps, dim, block)?;
         self.mark("indexer: queries and pools")
@@ -944,27 +972,38 @@ impl Dyn {
         let k = self.kqx.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its kernels".into()))?;
         let r = self.picks.as_ref().ok_or_else(|| Error("a sparse attention in a model loaded without its picks' room".into()))?;
         let s = self.dev.stream;
-        let (tab, t, dup) = self.row_tab(a.ring);
-        let (kc, vc) = self.cache(a.ring);
-        let mut x = a.args(rows, p.d.eps);
-        (x.kc, x.vc, x.cap, x.tab, x.tstride) = (kc, vc, self.ring_cap[a.ring] as i32, tab, (dup * t) as i64);
-        (x.src, x.qo, x.qpos) = (p.slot(a.src), p.slot(Slot::Qo), pos);
-        if let Some((q, kk)) = a.weights() {
-            (x.qw, x.kw) = (p.small[q].ptr, p.small[kk].ptr);
+        let x = self.picked_args(p, a, rows, pos);
+        let (tab, ts) = (x.tab, x.tstride as usize);
+        let (kc, vc) = (x.kc, x.vc);
+        // (the indexer's launch of the same rows may have made it)
+        if self.picks_prepared.take() != Some((a.ring, rows)) {
+            self.ka.prep(s, &x, a.nq + a.nk)?;
         }
-        if let Some(rp) = a.rope {
-            (x.cs, x.sn) = (self.ropes[rp.table].0.ptr, self.ropes[rp.table].1.ptr);
-            (x.rpos, x.rax) = self.rope3(p);
-        }
-        self.ka.prep(s, &x, a.nq + a.nk)?;
         let (out, w, gate) = (p.slot(Slot::Att), a.nq * a.d, p.slot(a.src));
         let (sel, cnt, part) = (r.sel.ptr, r.cnt.ptr, self.part.ptr);
-        let ask = Ask { q: x.qo, qs: w, gate, gs: a.stride, kc, vc, tab, ts: dup * t, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows };
+        let ask = Ask { q: x.qo, qs: w, gate, gs: a.stride, kc, vc, tab, ts, sel, cnt, tmax: r.sk, out, os: w, nq: a.nq, nk: a.nk, part, rows };
         let of = self.row_slots(a.ring, rows);
         if of.is_none() || !self.picked_step(a, &AttnArgs { kpos: pos, out, part, ..x }, &ask, of)? {
             k.picks.run(s, &ask)?;
         }
         self.mark("attention (the indexer's picks)")
+    }
+
+    /// What the preparation of `attn_picked_lead`'s rows takes, and its attention after it.
+    fn picked_args(&self, p: &Part, a: &AttnOp, rows: usize, pos: u64) -> AttnArgs {
+        let (tab, t, dup) = self.row_tab(a.ring);
+        let mut x = a.args(rows, p.d.eps);
+        (x.kc, x.vc) = self.cache(a.ring);
+        (x.cap, x.tab, x.tstride) = (self.ring_cap[a.ring] as i32, tab, (dup * t) as i64);
+        (x.src, x.qo, x.qpos) = (p.slot(a.src), p.slot(Slot::Qo), pos);
+        if let Some((q, k)) = a.weights() {
+            (x.qw, x.kw) = (p.small[q].ptr, p.small[k].ptr);
+        }
+        if let Some(rp) = a.rope {
+            (x.cs, x.sn) = (self.ropes[rp.table].0.ptr, self.ropes[rp.table].1.ptr);
+            (x.rpos, x.rax) = self.rope3(p);
+        }
+        x
     }
 
     /// The attention of a step's rows `x` over an indexer's picks (`ask`: the same rows), by each row's position: one that reads every token up to its own (`PickRun::whole`) is plain attention, which reads the

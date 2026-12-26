@@ -449,6 +449,22 @@ extern "C" __global__ void qx_ngram_norm(bf16* e, const float* w, int H, int row
 }
 
 // ---- the QSA indexer and attention --------------------------------------------------------------------------------------------------------------------------------------------------------
+// What the indexer makes of a query and of a pool's mean alike: v, thread i's value of a vector of ID, normed (the norm rounded, times 1 + w) and, where `turn`, its first 2 `half` values turned by the rotary (cos
+// and sin bf16 [max_pos, half]), pair k by the position at(k); the products and the sum each rounded. A block of up to MOST threads, those from ID on with no value: they get 0.
+template <int MOST, class At>
+__device__ __forceinline__ float qx_ix_turned(float v, const bf16* w, int i, int ID, float eps, const bf16* cs, const bf16* sn, int half, bool turn, const At& at) {
+    __shared__ float nrm[MOST];
+    const float s = rsqrtf(block_sum(v * v) / (float)ID + eps);
+    if (i < ID) nrm[i] = qx_r(v * s * (1.f + b2f(w[i])));
+    __syncthreads();
+    if (i >= ID) return 0.f;
+    const float o = nrm[i];
+    if (!turn || i >= 2 * half) return o;
+    const int k = i < half ? i : i - half, p = at(k);
+    const float c = b2f(cs[(size_t)p * half + k]), sv = b2f(sn[(size_t)p * half + k]);
+    return i < half ? qx_r(qx_r(o * c) - qx_r(nrm[i + half] * sv)) : qx_r(qx_r(o * c) + qx_r(nrm[i - half] * sv));
+}
+
 // The indexer's rows [n, (IH + 1) ID] (IH query heads of ID, then the token's key): each query head normed (1 + wq) and turned (the rotary on its first 2 half dims, cos and sin bf16 [max_pos, half]) into
 // iq [n, IH ID]; the key, raw, into the key cache ik [positions, ID] at the row's position (through its block table ktab where it has one: kernels/mla.cu's ml_place). The norm rounded, the rotary's products
 // and sum each rounded (the reference's bf16 ops). Block (row, head), ID threads (a multiple of 32, at most 1,024).
@@ -462,17 +478,7 @@ extern "C" __global__ void qx_ix_prep(const bf16* qk, const bf16* wq, const bf16
         if (p >= 0) ik[ml_place(ml_row_tab(ktab, ts, t), p) * ID + i] = x[i];
         return;
     }
-    __shared__ float nrm[1024];
-    const float a = b2f(x[i]);
-    const float s = rsqrtf(block_sum(a * a) / (float)ID + eps);
-    nrm[i] = qx_r(a * s * (1.f + b2f(wq[i])));
-    __syncthreads();
-    float o = nrm[i];
-    if (i < 2 * half && p >= 0) {
-        const int k = i < half ? i : i - half, pk = rpos ? rpos[6 * t + mrope_ax(rax, k)] : p;
-        const float c = b2f(cs[(size_t)pk * half + k]), sv = b2f(sn[(size_t)pk * half + k]);
-        o = i < half ? qx_r(qx_r(nrm[i] * c) - qx_r(nrm[i + half] * sv)) : qx_r(qx_r(nrm[i] * c) + qx_r(nrm[i - half] * sv));
-    }
+    const float o = qx_ix_turned<1024>(b2f(x[i]), wq, i, ID, eps, cs, sn, half, p >= 0, [&](int k) { return rpos ? rpos[6 * t + mrope_ax(rax, k)] : p; });
     iq[(size_t)t * IH * ID + (size_t)hh * ID + i] = f2b(o);
 }
 
@@ -494,18 +500,8 @@ extern "C" __global__ void qx_ix_cmp(const bf16* ik, const int* ktab, long long 
     const auto k = [&](int p) { return b2f(ik[ml_place(ktab, p) * ID + i]); };
     float sum = k(B * b);
     for (int j = 1; j < B; j++) sum += k(B * b + j);
-    const float m = qx_r(sum / (float)B);
-    const float s = rsqrtf(block_sum(m * m) / (float)ID + eps);
-    __shared__ float nrm[1024];
-    nrm[i] = qx_r(m * s * (1.f + b2f(wk[i])));
-    __syncthreads();
-    float o = nrm[i];
-    if (i < 2 * half) {
-        const int k = i < half ? i : i - half, p = rpos ? rpos[6 * (B * b + B - 1 - pos[0]) + 3 + mrope_ax(rax, k)] : B * b;
-        const float c = b2f(cs[(size_t)p * half + k]), sv = b2f(sn[(size_t)p * half + k]);
-        o = i < half ? qx_r(qx_r(nrm[i] * c) - qx_r(nrm[i + half] * sv)) : qx_r(qx_r(nrm[i] * c) + qx_r(nrm[i - half] * sv));
-    }
-    pk[ml_place(ptab, b) * ID + i] = f2b(o);
+    const auto at = [&](int k) { return rpos ? rpos[6 * (B * b + B - 1 - pos[0]) + 3 + mrope_ax(rax, k)] : B * b; };
+    pk[ml_place(ptab, b) * ID + i] = f2b(qx_ix_turned<1024>(qx_r(sum / (float)B), wk, i, ID, eps, cs, sn, half, true, at));
 }
 
 // The block-max indexer's pick (`IndexForm::Max`, MiniMax's sparse attention): for row t at position p = pos[t] and index head h, which blocks of B positions the query heads of

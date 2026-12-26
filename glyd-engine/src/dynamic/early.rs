@@ -40,6 +40,11 @@ impl Dyn {
         self.aside.as_ref()
     }
 
+    /// How the rows of an indexer's attention are prepared from here on; None: no such attention here.
+    pub(crate) fn prepare_by(&self, what: crate::kern::picks::Prepared) -> Option<()> {
+        self.kqx.as_ref().map(|k| k.picks.prepare_by(what))
+    }
+
     /// A number of all the bits of each of the first `n` rows of the last pass's logits.
     pub(crate) fn logits_told(&self, n: usize) -> Result<Vec<u64>> {
         rows_told(&self.big.logits, self.big.d.vocab, n)
