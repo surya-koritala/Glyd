@@ -119,7 +119,7 @@ fn submit(s: &mut Step, a: &Ask) -> Live {
         resumed: Default::default(),
         cached: cached.clone(),
         created: Default::default(),
-        salt: 0,
+        scope: 0,
         pin: 0,
         priority: 0,
         key: 0,
@@ -684,6 +684,10 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             rides && !exact
         }
     };
+    // (a planted fault that no line here runs into would end green)
+    if plant == "refused" && !rides {
+        return err(format!("heldcheck {case} --plant refused: no guess rides in this model's steps, so none is taken back there: --plant drop is the fault its held rows can have"));
+    }
     // (the plan's count of them where guesses ride in the steps: rings with room for the guessed rows too)
     if rides {
         let (e, with) = planned(true, true)?;

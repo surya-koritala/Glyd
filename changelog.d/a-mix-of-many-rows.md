@@ -1,0 +1,1 @@
+- Prompts of models with gated residual streams (Qwen) on an H100: from 65 tokens on, a layer's gates are no longer written to memory and read again, and the weights of its output are made on the way. A greedy reply can be worded differently there, because the last bits of its scores differ from before; with `--exact-replies` nothing changes.

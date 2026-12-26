@@ -255,6 +255,18 @@ macro_rules! table {
             #[allow(dead_code)]
             pub(crate) const DECLARED: &'static [(&'static str, &'static [&'static str], &'static str)] =
                 &[$((stringify!($f), &[$(stringify!($arg)),*], concat!("" $(, stringify!($ret))?)),)*];
+
+            /// (Tests) A table none of whose functions is to be called: each ends the process by its name. The few that a test plays are laid over it (`..refusing()`).
+            #[cfg(test)]
+            #[allow(dead_code, improper_ctypes_definitions)]
+            pub(crate) fn refusing() -> $name {
+                $name { $( $f: {
+                    unsafe extern "C" fn none($(_: $arg),*) $(-> $ret)? {
+                        panic!(concat!(stringify!($f), " is not a function this test plays"))
+                    }
+                    none
+                } ),* }
+            }
         }
     };
 }
@@ -317,16 +329,25 @@ table! {
         fn cuModuleGetFunction(*mut CuFunction, CuModule, *const c_char) -> c_int;
         fn cuModuleUnload(CuModule) -> c_int;
         fn cuFuncSetAttribute(CuFunction, c_int, c_int) -> c_int;
+        fn cuFuncGetAttribute(*mut c_int, c_int, CuFunction) -> c_int;
         fn cuOccupancyMaxActiveBlocksPerMultiprocessor(*mut c_int, CuFunction, c_int, usize) -> c_int;
         fn cuLaunchKernel(CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int;
         fn cuGetErrorString(c_int, *mut *const c_char) -> c_int;
     }
 }
 
+/// (Tests) The driver that a test plays in a process of its own, set there before the first call: the computer's is not looked for.
+#[cfg(test)]
+pub(crate) static PLAYED: OnceLock<fn() -> Driver> = OnceLock::new();
+
 /// The driver, loaded and initialized once.
 pub fn driver() -> Result<&'static Driver> {
     static D: OnceLock<std::result::Result<Driver, (Kind, String)>> = OnceLock::new();
     D.get_or_init(|| {
+        #[cfg(test)]
+        if let Some(played) = PLAYED.get() {
+            return Ok(played());
+        }
         let d = (crate::vendor::here().driver)().map_err(|e| (Kind::NoDriver, e))?;
         // SAFETY: no pointers.
         match unsafe { (d.cuInit)(0) } {
@@ -356,7 +377,7 @@ pub fn cu(call: &str, status: c_int) -> Result<()> {
 }
 
 /// The C API version this binding is written for (glyd_gpu.h's GLYD_GPU_API_VERSION).
-pub const API_VERSION: c_int = 26;
+pub const API_VERSION: c_int = 27;
 
 /// The name a library call goes by in an error: the function's own.
 macro_rules! call {
@@ -518,6 +539,7 @@ impl Blas {
 
 impl Gemm for Blas {
     unsafe fn gemm_nt(&self, s: Stream, w: u64, x: u64, y: u64, o: i32, k: i32, m: i32) -> Result<()> {
+        crate::device::queued_by_a_library();
         let (alpha, beta) = (1.0f32, 0.0f32);
         let r = (self.api.cublasSetStream_v2)(self.handle, s);
         if r != 0 {
@@ -618,7 +640,9 @@ impl Lib {
 
     /// The library's table; with none loaded, the library's refusal of the call (`call`, as `ck` names it: cudaErrorInvalidValue's words and
     /// status), which the engine's own kernels did not take: an argument they refuse, or a plan they do not have (a development build's variable's).
+    /// Every call that queues work of the library's goes through here, so that no launch of the engine's behind it begins before it has ended.
     fn api(&self, call: &str) -> Result<&Api> {
+        crate::device::queued_by_a_library();
         self.api.as_ref().ok_or_else(|| {
             let why = "the engine's own kernels do not take this call, and no GPU library is loaded (GLYD_GPU_LIB=PATH loads one)";
             Error::of(Kind::of_status(1), format!("{call}: invalid argument (1); {why}"))
@@ -1112,6 +1136,7 @@ impl Lib {
         (workspace, workspace_bytes): (u64, usize),
         cs: Stream,
     ) -> Result<()> {
+        crate::fold::bf16_cache_on_a_line(kc, vc)?;
         let r = (self.api(call!("kv_decode_bf16"))?.glyd_gpu_kv_decode_bf16)(
             q as *const u16,
             q_stride,
@@ -2082,7 +2107,20 @@ impl GpuOps for Lib {
         // (the engine's own kernel, from the library's source: R17's `fold`)
         let tables = (block_table, bt_stride, seq_lens, 0, false);
         if crate::fold::on()
-            && crate::fold::kv_decode(g, group, (pool, kbase, vbase), (q, q_stride), tables, b, splits, scale, (out, out_stride), (ws, ws_bytes), cs)?
+            && crate::fold::kv_decode(
+                g,
+                group,
+                (pool, kbase, vbase),
+                (q, q_stride),
+                tables,
+                b,
+                splits,
+                scale,
+                (out, out_stride),
+                (ws, ws_bytes),
+                Default::default(),
+                cs,
+            )?
         {
             return Ok(());
         }
@@ -2115,7 +2153,20 @@ impl GpuOps for Lib {
         // (the engine's own kernel, from the library's source: R17's `fold`)
         let tables = (block_table, bt_stride, seq_lens, first, round);
         if crate::fold::on()
-            && crate::fold::kv_decode(g, group, (pool, kbase, vbase), (q, q_stride), tables, b, splits, scale, (out, out_stride), (ws, ws_bytes), cs)?
+            && crate::fold::kv_decode(
+                g,
+                group,
+                (pool, kbase, vbase),
+                (q, q_stride),
+                tables,
+                b,
+                splits,
+                scale,
+                (out, out_stride),
+                (ws, ws_bytes),
+                Default::default(),
+                cs,
+            )?
         {
             return Ok(());
         }
@@ -2209,7 +2260,7 @@ impl GpuOps for Lib {
         cs: Stream,
     ) -> Result<()> {
         // (the engine's own kernel, from the library's source: R17's `fold`)
-        if crate::fold::on() && crate::fold::kv_decode_bf16((q, q_stride), cache, seqs, heads, scores, (out, out_stride), workspace, cs)? {
+        if crate::fold::on() && crate::fold::kv_decode_bf16((q, q_stride), cache, seqs, heads, scores, (out, out_stride), workspace, Default::default(), cs)? {
             return Ok(());
         }
         self.library_kv_decode_bf16(q, q_stride, cache, seqs, heads, scores, out, out_stride, workspace, cs)

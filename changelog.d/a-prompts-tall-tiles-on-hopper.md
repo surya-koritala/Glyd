@@ -1,0 +1,1 @@
+- On an H100 the products of a prompt's pass of more than 176 tokens make each weight once for twice the tokens where that is as good a cut of the pass, so the first token comes sooner. A greedy reply can be worded differently there, because the last bits of a long prompt's sums differ from before.

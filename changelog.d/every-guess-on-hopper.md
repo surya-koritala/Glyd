@@ -1,0 +1,1 @@
+- On an H100 a server with 9 to 64 requests at once has room for all three guesses of a release's draft head for each of them in every step, and makes fewer only where that writes clearly more tokens. Gemma's draft model guesses there for up to 64 requests at once instead of 16.

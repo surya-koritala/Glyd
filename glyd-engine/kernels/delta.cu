@@ -8,28 +8,54 @@
 // keeps about fp32's precision on bf16 tensor cores: S0, R, T' and U' as bf16 pairs (high, low: x - high), their products the three or two of the pairs' parts that matter (the keys are bf16 already); the
 // outputs' part takes S0's and R's high parts and M bf16, as the outputs are bf16. Scratch per chunk and value head: T''s two parts and M bf16 [64, 64], G fp32 [64]; per chunk and key head: the normed queries
 // and keys bf16 [64, 128].
+// Both have a second form that makes the same bits (src/kern/qwen35.rs `Forms` says which runs): gdn_prep_tri leaves out the products with the zeros of the triangular matrices and has no sum wait
+// for the one before it; gdn_scan_ahead has room for a third buffer of queries or keys, so that a chunk's are on their way while the chunk before is worked on.
+// One launch of each takes every prompt of a pass that is long enough (causal_conv.h `Prompts`): chunk c of the launch is a chunk of one of them, its rows counted from that prompt's first, and a
+// block of the pass over the chunks walks one prompt's with its state. So does the convolution before the rule (conv_silu_prompts).
 #define QG_C 64
 #define QG_KS 65  // a bf16 row of 128 in shared memory: 64 words and one more
 #define QG_LS 68  // a row of L, P or T': 64 floats and four more (16-byte rows: the substitution reads four at once)
 __device__ __forceinline__ size_t qg_at(int c, int h, int nv) { return ((size_t)c * nv + h) * QG_C * QG_C; }
 __device__ __forceinline__ size_t qg_kat(int c, int kh, int nk) { return ((size_t)c * nk + kh) * QG_C * 128; }
 
-// Dynamic shared memory: 2 * 64 * 128 bf16 + (3 * 64 * QG_LS + 192) floats (85,760 bytes). The chunk's raw q and k rows come by cp.async into L and P's space, all at once; K K^T and Q K^T on the tensor cores
-// (bf16 products, fp32 sums).
-extern "C" __global__ void __launch_bounds__(256, 1) gdn_prep(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, int n, int nk, int nv, bf16* Thg, bf16* Tlg, bf16* Mg,
-                                                                float* Gg, bf16* Kng, bf16* Qng) {
-    extern __shared__ __align__(128) float sgp[];
+// Steps FROM to TO of the substitution T = (I + L)^-1 on a column x, L by columns (L[u][t] is row t's entry u): x[u] is done once the rows before it have taken their parts from it, and its own part is
+// then taken from every row after it. A row's parts are taken in the order u = 0, 1, .. as they are a row at a time, so the bits are the same, and 63 - u rows at once wait for none of each other's sums.
+template <int FROM, int TO>
+__device__ __forceinline__ void qg_steps(const float* L, float* x) {
+#pragma unroll
+    for (int u = FROM; u < TO; u++) {
+        const float xu = x[u];
+#pragma unroll
+        for (int t = (u + 1) & ~3; t < QG_C; t += 4) {
+            const float4 l = *reinterpret_cast<const float4*>(L + u * QG_LS + t);
+            if (t > u) x[t] = fmaf(-l.x, xu, x[t]);
+            if (t + 1 > u) x[t + 1] = fmaf(-l.y, xu, x[t + 1]);
+            if (t + 2 > u) x[t + 2] = fmaf(-l.z, xu, x[t + 2]);
+            x[t + 3] = fmaf(-l.w, xu, x[t + 3]);
+        }
+    }
+}
+
+// Shared memory `sgp`: 2 * 64 * 128 bf16 + (3 * 64 * QG_LS + 192) floats (85,760 bytes); with TRI one matrix less (68,352: three blocks on a Hopper processor), T' lying where the normed queries and keys
+// were, which nothing reads once L and P are made. The chunk's raw q and k rows come by cp.async into L and P's space, all at once; K K^T and Q K^T on the tensor cores (bf16 products, fp32 sums).
+// TRI: L and T' lie by columns, so that a substitution's step and a column of T' are read four values at a time, and what is zero in L, P, T' and M whatever the inputs is neither made nor multiplied.
+// A sum has the same parts in the same order either way but for products with those zeros, which leave it as it is: the same bits.
+template <bool TRI>
+__device__ __forceinline__ void gdn_prep_of(float* sgp, const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, const Prompts& ps, int nk, int nv, bf16* Thg, bf16* Tlg, bf16* Mg,
+                                              float* Gg, bf16* Kng, bf16* Qng) {
     bf16* Kh = reinterpret_cast<bf16*>(sgp);  // the normed keys and queries [64][128] (swz)
     bf16* Qh = Kh + QG_C * 128;
     float* L = reinterpret_cast<float*>(Qh + QG_C * 128);
     float* P = L + QG_C * QG_LS;
-    float* Tp = P + QG_C * QG_LS;  // T'
-    float* Gc = Tp + QG_C * QG_LS;
+    float* Tp = TRI ? sgp : P + QG_C * QG_LS;  // T'
+    float* Gc = (TRI ? P : Tp) + QG_C * QG_LS;
     float* Bt = Gc + QG_C;
     const bf16* Rq = reinterpret_cast<const bf16*>(L);  // the raw rows [64][128], q then k
     const bf16* Rk = Rq + QG_C * 128;
     const int c = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int g3 = nv / nk, kh = h / g3, kd = nk * 128, t0 = c * QG_C, tc = min(QG_C, n - t0);
+    // (the chunk's first row is the pass's row t0; its prompt's rows end there or tc rows on)
+    const int who = ps.of(c), in = (c - ps.first[who]) * QG_C;
+    const int g3 = nv / nk, kh = h / g3, kd = nk * 128, t0 = ps.row[who] + in, tc = min(QG_C, ps.rows[who] - in);
     for (int e = tid; e < QG_C * 16; e += 256) {
         const int t = e >> 4, ch = e & 15;
         const bool ok = t < tc;
@@ -107,24 +133,50 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_prep(const bf16* xc, in
             }
         }
         float* D = isL ? L : P;
+        const bool turned = TRI && isL;
 #pragma unroll
         for (int hf = 0; hf < 2; hf++) {
             const int t = r0 + g4 + 8 * hf;
             const float gt = Gc[t], bt = isL ? Bt[t] : 1.f;
 #pragma unroll
-            for (int j = 0; j < 8; j++)
+            for (int j = 0; j < 8; j++) {
+                if (TRI && 8 * j > r0 + 15) break;  // (right of the warp's diagonal tile)
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
                     const int u = 8 * j + 2 * c4 + e;
                     const bool in = isL ? u < t : u <= t;
-                    D[t * QG_LS + u] = in ? bt * expf(gt - Gc[u]) * acc[j][2 * hf + e] : 0.f;
+                    D[turned ? u * QG_LS + t : t * QG_LS + u] = in ? bt * expf(gt - Gc[u]) * acc[j][2 * hf + e] : 0.f;
                 }
+            }
         }
     }
     __syncthreads();
     const int ty = tid >> 4, tx = tid & 15;
     // T = (I + L)^-1 by forward substitution, a thread a column j (threads 0-63): T[t][j] = [t == j] - sum over u < t of L[t][u] T[u][j]; T' = T diag(beta) into shared memory and, as two bf16 parts, the scratch
-    if (tid < QG_C) {
+    if (TRI && tid < QG_C) {
+        const int j = tid;
+        const size_t at = qg_at(c, h, nv) + j;
+        float x[QG_C];
+#pragma unroll
+        for (int t = 0; t < QG_C; t++) x[t] = t == j ? 1.f : 0.f;
+        // (above its row j a column is zeros: the second warp's take no part of the first 32 steps)
+        if (warp == 0) qg_steps<0, 32>(L, x);
+        qg_steps<32, 64>(L, x);
+        const float bj = Bt[j];
+#pragma unroll
+        for (int t = 0; t < QG_C; t += 4) {
+            const float4 tp = make_float4(x[t] * bj, x[t + 1] * bj, x[t + 2] * bj, x[t + 3] * bj);
+            *reinterpret_cast<float4*>(Tp + j * QG_LS + t) = tp;
+            const float v[4] = {tp.x, tp.y, tp.z, tp.w};
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const bf16 hi = f2b(v[e]);
+                Thg[at + (t + e) * QG_C] = hi;
+                Tlg[at + (t + e) * QG_C] = f2b(v[e] - b2f(hi));
+            }
+        }
+    }
+    if (!TRI && tid < QG_C) {
         const int j = tid;
         const size_t at = qg_at(c, h, nv) + j;
         float x[QG_C];
@@ -151,7 +203,29 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_prep(const bf16* xc, in
     // M = P T' (lower triangular as both), bf16
     {
         float m[4][4] = {};
-        for (int s2 = 0; s2 < QG_C; s2++) {
+        if (TRI) {
+            // (of the sums' 64 products a block b of 16 at a time: P has none for the rows above the block, T' none for the columns after it)
+#pragma unroll
+            for (int b = 0; b < 4; b++)
+#pragma unroll
+                for (int s2 = 16 * b; s2 < 16 * b + 16; s2 += 4) {
+                    float4 pa[4], tb[4];
+#pragma unroll
+                    for (int r = b; r < 4; r++) pa[r] = *reinterpret_cast<const float4*>(P + (ty + 16 * r) * QG_LS + s2);
+#pragma unroll
+                    for (int cc = 0; cc <= b; cc++) tb[cc] = *reinterpret_cast<const float4*>(Tp + (tx + 16 * cc) * QG_LS + s2);
+#pragma unroll
+                    for (int r = b; r < 4; r++)
+#pragma unroll
+                        for (int cc = 0; cc <= b; cc++) {
+                            m[r][cc] = fmaf(pa[r].x, tb[cc].x, m[r][cc]);
+                            m[r][cc] = fmaf(pa[r].y, tb[cc].y, m[r][cc]);
+                            m[r][cc] = fmaf(pa[r].z, tb[cc].z, m[r][cc]);
+                            m[r][cc] = fmaf(pa[r].w, tb[cc].w, m[r][cc]);
+                        }
+                }
+        }
+        for (int s2 = TRI ? QG_C : 0; s2 < QG_C; s2++) {
             float pa[4], tb[4];
 #pragma unroll
             for (int r = 0; r < 4; r++) {
@@ -171,12 +245,27 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_prep(const bf16* xc, in
     }
     if (tid < QG_C) Gg[((size_t)c * nv + h) * QG_C + tid] = Gc[tid];
 }
+extern "C" __global__ void __launch_bounds__(256, 1) gdn_prep(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, const __grid_constant__ Prompts ps, int nk, int nv, bf16* Thg, bf16* Tlg, bf16* Mg,
+                                                                float* Gg, bf16* Kng, bf16* Qng) {
+    waits_first();
+    extern __shared__ __align__(128) float sgp[];
+    gdn_prep_of<false>(sgp, xc, C, ba, sba, A_log, dt_bias, ps, nk, nv, Thg, Tlg, Mg, Gg, Kng, Qng);
+}
+// (registers for three blocks a processor, as many as its shared memory lets a Hopper processor hold)
+extern "C" __global__ void __launch_bounds__(256, 3) gdn_prep_tri(const bf16* xc, int C, const bf16* ba, int sba, const float* A_log, const bf16* dt_bias, const __grid_constant__ Prompts ps, int nk, int nv, bf16* Thg, bf16* Tlg, bf16* Mg,
+                                                                    float* Gg, bf16* Kng, bf16* Qng) {
+    waits_first();
+    extern __shared__ __align__(128) float sgpt[];
+    gdn_prep_of<true>(sgpt, xc, C, ba, sba, A_log, dt_bias, ps, nk, nv, Thg, Tlg, Mg, Gg, Kng, Qng);
+}
 
-// The pass over the chunks of the n rows on the tensor cores: a block a value head's 32 value columns (grid nv x 4), 8 warps, warp w a chunk's rows 16 (w % 4) by columns 16 (w / 4) in (a) and (b). A chunk:
+// The pass over the chunks of a prompt's n rows on the tensor cores: a block a value head's 32 value columns and a prompt (grid nv x 4 x prompts), 8 warps, warp w a chunk's rows 16 (w % 4) by columns 16 (w / 4) in (a) and (b). A chunk:
 // (a) K S0 and diag(exp G) Q S0, then the residual R = V - diag(exp G) K S0; (b) U = T' R, U' = diag(exp(G_last - G)) U and the outputs diag(exp G) Q S0 + M R (times 128^-0.5, bf16 into core [n, nv 128]);
 // (c) S0 = exp(G_last) S0 + K^T U' (a warp 16 of the state's 128 rows by the 32 columns). The state stays in the warps' accumulators, fp32, from the first chunk to the last; its bf16 pair
 // in shared memory is the products' B. A chunk's queries and keys share two buffers in turn (the next chunk's keys load into the queries' once (a) is done, its queries into the keys' once (c) is); T' and M load
-// during (c), V into registers. Dynamic shared memory GDN_SCAN_SMEM (90,368 bytes).
+// during (c), V into registers. Shared memory (`sgs2`) GDN_SCAN_SMEM (90,368 bytes).
+// With a third buffer (BUFS 3: 107,008 bytes, two blocks on a Hopper processor) the next chunk's queries and decays load from the chunk's first moment on, so that the walk waits for none of a chunk's loads
+// that was asked for only once the chunk before had ended; T' and M are waited for where they are first read, at (b). The arithmetic is the same.
 // the element offset of 16-byte chunk c of a 64-byte row r (four chunks) or a 128-byte row (eight): the chunks XORed so that ldmatrix's eight rows meet no bank twice
 __device__ __forceinline__ int sw32(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
 __device__ __forceinline__ int sw64(int r, int c) { return r * 64 + ((c ^ (r & 7)) << 3); }
@@ -185,11 +274,12 @@ __device__ __forceinline__ void split_bf16(float a, float b, uint32_t& hi, uint3
     const float2 h = bf2(hi);
     lo = pack_bf16(a - h.x, b - h.y);
 }
-extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, const bf16* Tlg, const bf16* Mg, const float* Gg, const bf16* Kng, const bf16* Qng, const bf16* xc, int C, float* state,
-                                                                bf16* core, int n, int nk, int nv) {
-    extern __shared__ __align__(128) bf16 sgs2[];
-    bf16* X = sgs2;                  // two buffers of [64][128] (swz): a chunk's queries in X[c & 1], its keys in the other
-    bf16* Th = X + 2 * QG_C * 128;   // T''s parts [64][64] each (sw64)
+template <int BUFS>
+__device__ __forceinline__ void gdn_scan_of(bf16* sgs2, const bf16* Thg, const bf16* Tlg, const bf16* Mg, const float* Gg, const bf16* Kng, const bf16* Qng, const bf16* xc, int C, bf16* core,
+                                              const Prompts& ps, int nk, int nv) {
+    const bool ahead = BUFS == 3;
+    bf16* X = sgs2;                    // buffers of [64][128] (swz): a chunk's queries in one, its keys in another (qb, kb)
+    bf16* Th = X + BUFS * QG_C * 128;  // T''s parts [64][64] each (sw64)
     bf16* Tl = Th + QG_C * QG_C;
     bf16* Mb = Tl + QG_C * QG_C;     // M [64][64] (sw64)
     bf16* Sh = Mb + QG_C * QG_C;     // S0's parts [128][32] each (sw32)
@@ -198,25 +288,34 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
     bf16* Rl = Rh + QG_C * 32;
     bf16* Uh = Rl + QG_C * 32;       // U''s parts [64][32] each (sw32)
     bf16* Ul = Uh + QG_C * 32;
-    float* Gs = reinterpret_cast<float*>(Ul + QG_C * 32);  // [64]
+    float* Gs = reinterpret_cast<float*>(Ul + QG_C * 32);  // the decays [64], with three buffers of two chunks in turn
+    // (three buffers: a chunk's keys lie where the queries before them did, and its queries where nothing was)
+    auto qb = [&](int c) { return X + (ahead ? 2 * c % 3 : c & 1) * QG_C * 128; };
+    auto kb = [&](int c) { return X + (ahead ? (2 * c + 1) % 3 : (c + 1) & 1) * QG_C * 128; };
+    auto gb = [&](int c) { return Gs + (ahead ? (c & 1) * QG_C : 0); };
     const int h = blockIdx.x, cb = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int kh = h / (nv / nk), kd = nk * 128, vd = nv * 128, mi = lane >> 3, r8 = lane & 7, g4 = lane >> 2, c4 = lane & 3;
     const float scale = rsqrtf(128.f);
-    const int chunks = (n + QG_C - 1) / QG_C;
+    // (the prompt's rows, its outputs and its first chunk's place in the scratch: from here on it is a pass of its own)
+    const int who = blockIdx.z, n = ps.rows[who], c0 = ps.first[who], chunks = ps.first[who + 1] - c0;
+    xc += (size_t)ps.row[who] * C;
+    core += (size_t)ps.row[who] * vd;
+    float* state = reinterpret_cast<float*>(ps.state[who]);
     const int r0 = (warp & 3) * 16, i0 = 16 * warp, nh = warp >> 2;
     auto load_q = [&](int c) {
-        const bf16* src = Qng + qg_kat(c, kh, nk);
-        bf16* dst = X + (c & 1) * QG_C * 128;
+        const bf16* src = Qng + qg_kat(c0 + c, kh, nk);
+        bf16* dst = qb(c);
+        float* g = gb(c);
         for (int e = tid; e < QG_C * 16; e += 256) cp16(s_addr(dst + swz(e >> 4, e & 15)), src + (e >> 4) * 128 + (e & 15) * 8, true);
-        if (tid < 16) cp16(s_addr(Gs + 4 * tid), Gg + ((size_t)c * nv + h) * QG_C + 4 * tid, true);
+        if (tid < 16) cp16(s_addr(g + 4 * tid), Gg + ((size_t)(c0 + c) * nv + h) * QG_C + 4 * tid, true);
     };
     auto load_k = [&](int c) {
-        const bf16* src = Kng + qg_kat(c, kh, nk);
-        bf16* dst = X + ((c + 1) & 1) * QG_C * 128;
+        const bf16* src = Kng + qg_kat(c0 + c, kh, nk);
+        bf16* dst = kb(c);
         for (int e = tid; e < QG_C * 16; e += 256) cp16(s_addr(dst + swz(e >> 4, e & 15)), src + (e >> 4) * 128 + (e & 15) * 8, true);
     };
     auto load_t = [&](int c) {
-        const size_t at = qg_at(c, h, nv);
+        const size_t at = qg_at(c0 + c, h, nv);
         for (int e = tid; e < QG_C * 8; e += 256) {
             const int r = e >> 3, ch = e & 7;
             cp16(s_addr(Th + sw64(r, ch)), Thg + at + r * QG_C + ch * 8, true);
@@ -264,12 +363,24 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
             sa[j][2 * hf + 1] = v.y;
         }
     put_s();
+    if (ahead) {
+        cp_wait<0>();
+        __syncthreads();
+    }
     for (int c = 0; c < chunks; c++) {
         const int t0 = c * QG_C, tc = min(QG_C, n - t0);
-        cp_wait<0>();
-        __syncthreads();  // (the chunk's loads and the state's pair are in)
-        const bf16* Qb = X + (c & 1) * QG_C * 128;
-        const bf16* Kb = X + ((c + 1) & 1) * QG_C * 128;
+        const bool more = c + 1 < chunks;
+        if (!ahead) {
+            cp_wait<0>();
+            __syncthreads();  // (the chunk's loads and the state's pair are in)
+        } else if (more) {
+            // (the chunk's queries, keys and decays and the state's pair are in since the barrier before; the third buffer is free)
+            load_q(c + 1);
+            cp_commit();
+        }
+        const bf16* Qb = qb(c);
+        const bf16* Kb = kb(c);
+        const float* G = gb(c);
         // (a) a warp's region of K S0 (S0's high and low parts) and of Q S0 (its high part)
         float ks_[2][4], qs[2][4];
 #pragma unroll
@@ -291,10 +402,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
             mma16816(qs[0], aq, bh[0], bh[1]);
             mma16816(qs[1], aq, bh[2], bh[3]);
         }
-        const float gl = Gs[QG_C - 1];
+        const float gl = G[QG_C - 1];
 #pragma unroll
         for (int hf = 0; hf < 2; hf++) {
-            const float e = expf(Gs[r0 + g4 + 8 * hf]);
+            const float e = expf(G[r0 + g4 + 8 * hf]);
 #pragma unroll
             for (int j = 0; j < 2; j++) {
                 const float2 v = bf2(vr[hf][j]);
@@ -307,8 +418,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
                 qs[j][2 * hf + 1] *= e;
             }
         }
+        if (ahead) {
+            // (T' and M: all that was asked for but the next queries, where there are any)
+            if (more)
+                cp_wait<1>();
+            else
+                cp_wait<0>();
+        }
         __syncthreads();  // (R is in; every warp is done with the queries)
-        if (c + 1 < chunks) {
+        if (more) {
             load_k(c + 1);
             cp_commit();
             load_v(c + 1);
@@ -338,7 +456,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
 #pragma unroll
         for (int hf = 0; hf < 2; hf++) {
             const int t = r0 + g4 + 8 * hf;
-            const float d = expf(gl - Gs[t]);
+            const float d = expf(gl - G[t]);
             if (t < tc) {
                 bf16* op = core + (size_t)(t0 + t) * vd + h * 128 + cb * 32 + 16 * nh + 2 * c4;
 #pragma unroll
@@ -354,7 +472,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
             }
         }
         __syncthreads();  // (U' is in; every warp is done with T', M and R)
-        if (c + 1 < chunks) {
+        if (more) {
             load_t(c + 1);
             cp_commit();
         }
@@ -381,14 +499,38 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, c
             }
         }
         put_s();
-        if (c + 1 < chunks) {
-            __syncthreads();  // (every warp is done with this chunk's keys and G)
-            load_q(c + 1);
-            cp_commit();
+        if (more) {
+            if (ahead) cp_wait<1>();  // (the next queries, decays and keys: all but T' and M)
+            __syncthreads();          // (every warp is done with this chunk's keys and G)
+            if (!ahead) {
+                load_q(c + 1);
+                cp_commit();
+            }
         }
     }
 #pragma unroll
     for (int j = 0; j < 4; j++)
 #pragma unroll
         for (int hf = 0; hf < 2; hf++) *reinterpret_cast<float2*>(st + (size_t)(i0 + g4 + 8 * hf) * 128 + 8 * j + 2 * c4) = make_float2(sa[j][2 * hf], sa[j][2 * hf + 1]);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan(const bf16* Thg, const bf16* Tlg, const bf16* Mg, const float* Gg, const bf16* Kng, const bf16* Qng, const bf16* xc, int C,
+                                                                bf16* core, const __grid_constant__ Prompts ps, int nk, int nv) {
+    waits_first();
+    extern __shared__ __align__(128) bf16 sgs2[];
+    gdn_scan_of<2>(sgs2, Thg, Tlg, Mg, Gg, Kng, Qng, xc, C, core, ps, nk, nv);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) gdn_scan_ahead(const bf16* Thg, const bf16* Tlg, const bf16* Mg, const float* Gg, const bf16* Kng, const bf16* Qng, const bf16* xc, int C,
+                                                                      bf16* core, const __grid_constant__ Prompts ps, int nk, int nv) {
+    waits_first();
+    extern __shared__ __align__(128) bf16 sgsa[];
+    gdn_scan_of<3>(sgsa, Thg, Tlg, Mg, Gg, Kng, Qng, xc, C, core, ps, nk, nv);
+}
+
+// The causal convolution and SiLU before the rule (conv_silu's) for every prompt of a pass in one launch: grid C / 256 by the runs of all of them, a run of one prompt's rows, which reads that prompt's
+// state before its first row and leaves it the last three.
+extern "C" __global__ void conv_silu_prompts(const bf16* x, int xs, const bf16* w, bf16* y, int C, int cut, const __grid_constant__ Prompts ps) {
+    waits_first();
+    const int who = ps.of(blockIdx.y);
+    bf16* st = reinterpret_cast<bf16*>(ps.state[who]);
+    conv_silu_of(x + (size_t)ps.row[who] * xs, xs, w, st, KeepLast<bf16>{st}, y + (size_t)ps.row[who] * C, blockIdx.y - ps.first[who], cut, ps.rows[who], C);
 }

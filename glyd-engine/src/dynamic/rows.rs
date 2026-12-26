@@ -26,6 +26,7 @@
 use super::pages::{Pages, BLOCK};
 use super::snaps;
 use super::{Dyn, Mat, Op};
+use crate::dense_hopper::Steps;
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Result};
 use crate::sched::{ModelStep, PrefillJob, Row, Sample, FUSED_ROWS, PROMPTS_TOGETHER};
@@ -66,6 +67,9 @@ pub(super) struct RowTabs {
     pub(super) held: bool,
     pub(super) rows: usize,
     pub(super) graphs: bool,
+    /// Where the slots are that the tables were made from last, on the GPU, and of how many rows (`Dyn::row_tables_of`): the pass's own list (`slot_at`), or that of rows a draft head's pass moved to
+    /// its first or of its blocks. A kernel that reads keys by a row's slot takes them from there (`Dyn::row_slots`).
+    pub(super) made: std::cell::Cell<(u64, usize)>,
 }
 
 impl RowTabs {
@@ -234,7 +238,7 @@ pub(super) fn row_dups(groups: usize, sp: impl Iterator<Item = (usize, usize)>) 
 }
 
 /// The rows a CUDA graph of a step of `n` rows that decode is captured for (`Dyn::rows_bucket`): the least power of two at or above n, or 24 or 48 (the few-row products' own
-/// sizes: src/skinny.rs, `Tiles`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
+/// sizes: src/skinny.rs, `Tiles`) or 192 (the products of many rows take them in groups of 64), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
 pub(super) fn bucket(n: usize, most: usize) -> Option<usize> {
     if n < 2 || n > most {
         return None;
@@ -242,6 +246,7 @@ pub(super) fn bucket(n: usize, most: usize) -> Option<usize> {
     let size = match n {
         17..=24 => 24,
         33..=48 => 48,
+        129..=192 => 192,
         _ => n.next_power_of_two(),
     };
     Some(size.min(most))
@@ -318,8 +323,9 @@ struct Lane {
     rgraph: Option<usize>,
     /// The head rows' tokens (int32) and largest logits (f32).
     outs: crate::dev::Pinned,
-    /// The draws the step makes itself, from which `Lanes::draws` is written.
+    /// The draws the step makes itself, from which `Lanes::draws` is written, and how many of them it was launched with: those of rows chosen later (`Dyn::choose_behind`) are behind them.
     draws: crate::dev::Pinned,
+    drew: usize,
     /// The block tables as this step's inputs have them ([slot][group][entry], int32), from which the entries a step changed are copied.
     tabs: crate::dev::Pinned,
     done: crate::dev::Ev,
@@ -357,6 +363,7 @@ impl Lanes {
                     rgraph: None,
                     outs: crate::dev::Pinned::new(8 * head)?,
                     draws: crate::dev::Pinned::new(DRAW_BYTES * head)?,
+                    drew: 0,
                     tabs: crate::dev::Pinned::new(4 * tab_words)?,
                     done: crate::dev::Ev::untimed()?,
                     rows: 0,
@@ -535,6 +542,12 @@ pub(super) struct Part {
     pub word: u64,
 }
 
+/// The sequences of a pass behind its first `lead` rows, the rows that decode: the prompts. A graph's step counts its padding rows in the lead (`Dyn::lead`), which are no sequence's and have no part, so that its lead may be
+/// more than the pass has parts (a step of three rows in the graph of four; the graphs' own first passes, of padding alone, before a server's first request): such a pass holds no prompt.
+pub(super) fn behind_lead<T>(parts: &[T], lead: usize) -> &[T] {
+    parts.get(lead..).unwrap_or_default()
+}
+
 /// Whether every operation of `ops` is capturable (`capturable`).
 pub(super) fn graphable_all<'a>(mut ops: impl Iterator<Item = &'a Op>) -> bool {
     ops.all(capturable)
@@ -639,11 +652,14 @@ pub(crate) fn seq_blocks(keep: Option<usize>, ctx: usize, covers: usize) -> usiz
 /// always fits, as long as the plan's context, which is sized for one where the users share the pools), then every group as many tokens' blocks again (a block of group g
 /// is `covers[g]` tokens of each of its rings, `per[g]` bytes a token), none more than `most[g]`; what the groups capped there leave goes to the full groups (`keep[g]`
 /// None), as many tokens' again. (As many tokens' blocks alone gave a sliding group, whose bytes a token are most of a model's, as many tokens as the full group
-/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.) The bytes are counted in 64 bits: the planner runs in a browser's 32 too.
+/// where the budget was short of every user's: one sequence then held less than the context the plan gave it.) Where the budget is a block short of that, a full group begins with the blocks
+/// of the context alone: the one more in `least` is the block a window straddles (`seq_blocks`), and a plan counts a full group by its context. The bytes are counted in 64 bits: the planner
+/// runs in a browser's 32 too.
 pub(crate) fn pool_blocks(budget: u64, per: &[usize], covers: &[usize], keep: &[Option<usize>], most: &[usize], least: &[usize]) -> Vec<usize> {
     let bytes = |b: &[usize]| (0..per.len()).map(|g| b[g] as u64 * (covers[g] * per[g]) as u64).sum::<u64>();
     let one: Vec<usize> = (0..per.len()).map(|g| least[g].min(most[g])).collect();
-    let base = if bytes(&one) <= budget { one } else { vec![0; per.len()] };
+    let context: Vec<usize> = (0..per.len()).map(|g| one[g].saturating_sub(keep[g].is_none() as usize)).collect();
+    let base = [one, context].into_iter().find(|b| bytes(b) <= budget).unwrap_or_else(|| vec![0; per.len()]);
     let even = ((budget - bytes(&base)) / per.iter().sum::<usize>().max(1) as u64) as usize;
     let mut blocks: Vec<usize> = (0..per.len()).map(|g| (base[g] + even / covers[g]).min(most[g])).collect();
     let left = budget - bytes(&blocks);
@@ -700,7 +716,7 @@ pub(crate) struct SeqRoom {
     pub least: Vec<usize>,
     pub block: Vec<u64>,
     /// A sliding group's window and a chunk (None: a full group), and the context.
-    keep: Vec<Option<usize>>,
+    pub keep: Vec<Option<usize>>,
     ctx: usize,
     /// What the pools spend once whatever the sequences where their keys and values are in 12-bit pages (`kv12::once_bytes` of the rings the pages take:
     /// `SeqRoom::pages`); none in bf16.
@@ -974,7 +990,7 @@ impl Dyn {
     /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass; and longer prompts cut at 32, 48 and 1,040. About two dozen passes; every slot is
     /// left empty. Held one a pass (`ExactWay::OneAPass`), where a prompt runs as it does alone and nothing is kept, the step alone and beside other rows only.
     pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
-        let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
+        let (vocab, chunk, window) = (self.big.d.vocab as u32, self.one, ModelStep::window(self));
         if window < 64 || chunk < 2 {
             return Ok(());
         }
@@ -1281,6 +1297,11 @@ pub(crate) struct StepRoom {
     score: u64,
     /// The memory a server's blocks are gathered in on their way to the computer's (`kvhost::GATHER`, the most it takes); 0 of an engine alone, which has no such tier.
     tier: u64,
+    /// The states before a prompt's chunks that a Mamba-2 scan keeps between its launches where it scans the chunks beside one another (`kern::ScanParts`), of a chunk's rows, and whether the GPU does so
+    /// (`on_gpus`).
+    scan: (u64, bool),
+    /// The gated mixes' matrices in plain bf16 beside their packs (`mix_parts::plain`), and whether the GPU's engine makes them.
+    mixes: (u64, bool),
     guesses: Guesses,
 }
 
@@ -1319,6 +1340,7 @@ const MOST_AT_ONCE: i64 = 2 * 192;
 impl StepRoom {
     pub(crate) fn of(d: &super::ModelDesc, chunk: usize) -> StepRoom {
         let attns = || d.layers.iter().flatten().filter_map(|op| if let super::Op::Attn(a) = op { Some(a) } else { None });
+        let scans = d.layers.iter().flatten().filter_map(|op| if let super::Op::MambaScan { nh, .. } = *op { Some(nh) } else { None }).max();
         let widest = d.mats.iter().enumerate().filter(|&(i, _)| d.decoded && i != d.lm && i != d.embed).map(|(_, m)| m.rows * m.cols * 2).max().unwrap_or(0);
         StepRoom {
             vocab: d.vocab,
@@ -1329,6 +1351,8 @@ impl StepRoom {
             round: StepRoom::parts(d.heads(), super::VERIFY_ROWS) as u64,
             score: super::score::most_bytes(d.vocab, d.hidden, chunk) as u64,
             tier: 0,
+            scan: (scans.map_or(0, |heads| super::ScanParts::room(heads, chunk).iter().sum::<usize>()) as u64, false),
+            mixes: (StepRoom::mixes(d), false),
             guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
         }
     }
@@ -1344,6 +1368,8 @@ impl StepRoom {
             round: StepRoom::parts((c.heads, c.head_dim), super::VERIFY_ROWS) as u64,
             score: super::score::most_bytes(c.vocab, c.hidden, crate::plan::LOSSY_CHUNK) as u64,
             tier: 0,
+            scan: (0, false),
+            mixes: (0, false),
             guesses: Guesses::InSteps { most: crate::skinny::MOST_ROWS, beside: usize::MAX },
         }
     }
@@ -1353,14 +1379,41 @@ impl StepRoom {
         StepRoom { tier: if served { super::kvhost::GATHER as u64 } else { 0 }, ..self }
     }
 
+    /// The same on GPUs of the compute capabilities `ccs`, one of which may scan a long prompt's chunks beside one another (`mamba2::beside_on`; `exact`: not where replies are exact). A plan has a GPU's compute
+    /// capability and not its processors: a slice of such a GPU keeps room that it does not use.
+    pub(crate) fn on_gpus(self, ccs: impl Iterator<Item = (i32, i32)>, exact: bool) -> StepRoom {
+        let (mut scan, mut mixes) = (false, false);
+        for cc in ccs.filter(|_| !exact) {
+            scan |= crate::kern::mamba2::beside_on(cc, i32::MAX);
+            mixes |= crate::mix_parts::plain::wanted() && crate::mix_parts::plain::plain_on(crate::fold::gpu_code(cc, ""), i64::MAX);
+        }
+        StepRoom { scan: (self.scan.0, scan), mixes: (self.mixes.0, mixes), ..self }
+    }
+
+    /// The bytes of the mixes of `d` in plain bf16, and of as many as a block of its own draft head has: one before each half of the block and the last (a model without such a head has them counted too).
+    pub(crate) fn mixes(d: &super::ModelDesc) -> u64 {
+        let one = |(down, _, inject): (usize, usize, Option<usize>)| {
+            let rank = d.mats[down].rows;
+            crate::mix_parts::plain::takes(d.hidden, d.streams(), rank).then(|| crate::mix_parts::plain::bytes(d.hidden, rank, inject.is_some()) as u64)
+        };
+        let each = || d.layers.iter().flatten().filter_map(super::Op::gated_mix).filter_map(one);
+        each().sum::<u64>() + 3 * each().max().unwrap_or(0)
+    }
+
+    /// What such a scan keeps between its launches, and the mixes in plain bf16; 0 on another GPU, or of a model without either. None of the figures a plan holds at the least has any of it (`plan::work_with`):
+    /// the engines they were measured on had no such buffers.
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        [self.scan, self.mixes].iter().filter(|x| x.1).map(|x| x.0).sum()
+    }
+
     /// The logits of `rows` rows, floats.
     pub(crate) fn logits(vocab: usize, rows: usize) -> usize {
         super::LogitRows::bytes_of(vocab, rows)
     }
 
-    /// The parts kernel's partial sums of `rows` rows of (heads, head width).
+    /// The partial sums of `rows` rows of (heads, head width), each of whose keys are read in parts.
     pub(crate) fn parts(heads: (usize, usize), rows: usize) -> usize {
-        rows * heads.0.max(1) * super::attn::SPLITS * (heads.1 + 2) * 4
+        crate::kern::step_attn::places_of(rows) * heads.0.max(1) * (heads.1 + 2) * 4
     }
 
     /// All of it for a server of `users` sequences of `ctx` tokens, whose replies' tokens are guessed by prompt lookup or not (`lookup`), the keys and values in 12-bit pages, which have a
@@ -1399,11 +1452,88 @@ pub(crate) struct HeadRoom {
     few: usize,
     vocab: usize,
     steps: StepRoom,
-    /// The most rows of a step with guesses (`guess_rows`).
+    /// The query heads and their width that the parts kernel's sums are made for: the head's where they are more than the model's, whose rows' attention takes the same room (`heads_beside`).
+    parts: (usize, usize),
+    /// The rows of a block of a block draft model, whose passes are of whole blocks (`block::pass_rows`); 0 for a head of another form.
+    block: usize,
+    /// The most rows of a step with guesses (`guess_rows`), and of one whose logits are read.
     most: usize,
+    heads: usize,
+    /// The bytes of a guessing row besides those, and the most guesses for a sequence that places are planned for.
+    row: usize,
+    each: usize,
+    /// The guesses a sequence has lists for: all that the head was loaded to make, also where those are more than places are planned for. And the bytes of `row` that each of them takes.
+    deep: usize,
+    guess: usize,
+    /// Those of `row` that are in the lists the passes are queued with, which a pass of a whole block has though the step has fewer rows.
+    queued: usize,
+    /// The tokens of a pass, which a step with guesses has no more rows than.
+    tokens: usize,
+}
+
+/// What a row of a pass takes of the experts' scratch (`moe::Sizes`), by a block's sizes: its experts and how many of them a token takes, their width inside and the one they read, whether they are
+/// gated, and the widest matrix of the expert every token takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ExpertRow {
+    pub experts: usize,
+    pub top_k: usize,
+    pub inter: usize,
+    pub width: usize,
+    pub gated: bool,
+    pub shared: usize,
+}
+
+impl ExpertRow {
+    fn bytes(&self) -> usize {
+        let first = self.inter * (1 + self.gated as usize);
+        // (a choice: its number twice, its weight, its places in the plan and the board, its rows of the two products and of the activation, and the second product's partial sums)
+        let choice = 56 + 2 * first.max(self.width) + 2 * self.inter + 4 * self.width;
+        8 * self.experts + self.top_k * choice + self.width / 16 + 8 * self.shared + 8
+    }
+}
+
+/// The GPU memory that passes of `pass` rows take more than those of `chunk` rows, for a model of the description `d` and the blocks of experts `moe`, beside what grows with a step's rows that decode
+/// (`StepRoom`). None: an operation of it takes a room for each row that grows with the context (an indexer's masks, a window that keeps the prompt) or is not counted (weighted picks, DeepSeek-V4's
+/// compressed attention), so that a long pass would cost its conversations their room.
+pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize, pass: usize) -> Option<u64> {
+    if d.v4.is_some() || super::keeps_prompt(d) {
+        return None;
+    }
+    // (the positions, the ids, the lists of the rows, a picture's rows beside; and the larger partial sums of the library's prompt products (`Dyn`'s workspace), which grow with the rows for every matrix that
+    // the product of many rows does not read: an expert's, a shared expert's, a lossless one. Nothing else counts those)
+    let mut row = 4096 + 8 * d.hidden;
+    let (mut mla, mut delta, mut pick) = (0, 0, 0);
+    for op in d.layers.iter().flatten() {
+        match op {
+            super::Op::IdxPick(x) => pick = pick.max(super::picked::PickRun::row_bytes(x)?),
+            super::Op::Mla(a) => mla = mla.max(super::mla::MlaRun::row_bytes(a)?),
+            // (`GdnWs`)
+            super::Op::GdnDelta { nk, nv, .. } => delta = delta.max(392 * nv + 512 * nk),
+            _ => {}
+        }
+    }
+    row += mla + delta + pick + moe.iter().map(ExpertRow::bytes).max().unwrap_or(0);
+    let steps = |rows: usize| StepRoom::of(d, rows).chunk + super::score::most_bytes(d.vocab, d.hidden, rows) as u64;
+    Some(steps(pass).saturating_sub(steps(chunk)) + (pass.saturating_sub(chunk) * row) as u64)
+}
+
+/// Whether prompts share a pass by what it costs (`ModelStep::pass_fixed`) on a GPU of this code (`fold::gpu_code`) and so many processors: a whole Hopper GPU. A server of 1 to 16 users on a large
+/// GeForce card of the Ada generation gained nothing by it. The other classes were not measured, and their recorded replies are of passes shared by `prefill_shared`.
+pub(super) fn shares_by_cost(code: i64, sms: i32) -> bool {
+    crate::fold::whole_hopper(code, sms.into())
+}
+
+/// A development build's GLYD_ENGINE_BY_COST: prompts share a pass by its cost on any GPU (1) or on none (0), for the times and the replies of a class before and after. None: as its class does.
+pub(crate) fn by_cost_asked() -> Option<bool> {
+    crate::tune!("GLYD_ENGINE_BY_COST").map(|v| v != "0")
 }
 
 impl HeadRoom {
+    /// What passes of `pass` rows take more of it than those of `chunk`, which it is counted for.
+    pub(crate) fn longer(&self, chunk: usize, pass: usize) -> u64 {
+        self.chunk / chunk.max(1) as u64 * pass.saturating_sub(chunk) as u64
+    }
+
     pub(crate) fn of(head: &super::ModelDesc, model: &super::ModelDesc, chunk: usize) -> HeadRoom {
         let every = match super::follow::last_keys(head) {
             // (a draft model that reads the model's rings has a row a sequence, or those of the step it is queued behind, and nothing of a chunk but the states)
@@ -1412,15 +1542,48 @@ impl HeadRoom {
             None => [true; super::SLOTS],
         };
         let width = |all: bool| head.widths.iter().zip(every).filter(|x| x.1 == all).map(|x| (*x.0).max(1)).sum::<usize>();
-        // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later)
-        let states = head.width(super::Slot::Hid) * (1 + (super::head::state(head) == super::Slot::H) as usize);
+        let blocks = super::block::front(head).is_some();
+        // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
+        let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
+        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES };
+        // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
+        let row = |each: usize| super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each);
         HeadRoom {
             chunk: ((width(true) + states) * chunk * 2) as u64,
             few: width(false),
             vocab: head.vocab,
             steps: StepRoom::of(model, chunk),
-            most: guess_rows(model),
+            parts: super::heads_beside(model, Some(head)),
+            block: super::block::pass_rows(head, 0),
+            most: guess_rows(model, blocks).min(chunk),
+            heads: head_rows(blocks),
+            row: row(each),
+            each,
+            deep: each,
+            guess: row(each + 1) - row(each),
+            queued: super::behind::row_bytes(each),
+            tokens: chunk,
         }
+    }
+
+    /// The same on a GPU that takes `every` guess of a head (`takes_every_guess`), or on another.
+    pub(crate) fn on(self, every: bool) -> HeadRoom {
+        if every {
+            HeadRoom { most: BLOCK_ROWS.min(self.tokens), heads: BLOCK_ROWS, ..self }
+        } else {
+            self
+        }
+    }
+
+    /// The same, for a head that is loaded to make up to `most` guesses a sequence: places for no more than those, and lists for all of them. A block draft model makes no more than its block has, whatever is asked.
+    pub(crate) fn of_guesses(self, most: usize) -> HeadRoom {
+        let deep = if self.block > 0 { most.min(self.each) } else { most };
+        HeadRoom { each: most.min(self.each), row: self.row + self.guess * deep.saturating_sub(self.deep), deep, ..self }
+    }
+
+    /// The most guesses for a sequence that places are planned for.
+    pub(crate) fn each(&self) -> usize {
+        self.each
     }
 
     /// The same, for steps of at most `rows` rows.
@@ -1431,16 +1594,35 @@ impl HeadRoom {
 
     /// The most guesses that ride in a step of a server of `users` sequences.
     pub(crate) fn places(&self, users: usize) -> usize {
-        crate::plan::head_places(users, self.most)
+        crate::plan::head_places(users, self.most, self.each)
+    }
+
+    /// The rows of a pass of whole blocks behind a step of `rows`; 0 for a head of another form.
+    fn pass(&self, rows: usize) -> usize {
+        if self.block > 0 {
+            (rows / self.block).max(1) * self.block
+        } else {
+            0
+        }
+    }
+
+    /// The lists of its guesses, for steps of up to `rows` rows of `users` sequences (of a pass of whole blocks each row's slot, position and last key too).
+    pub(super) fn lists(&self, rows: usize, users: usize) -> usize {
+        let pass = self.pass(rows);
+        self.row * rows + 12 * pass + self.queued * pass.saturating_sub(rows) + super::drawn::list_bytes(rows, self.deep, users)
     }
 
     /// For a server of `users` sequences of `ctx` tokens whose steps take up to `beside` guesses.
     pub(crate) fn bytes(&self, users: usize, ctx: usize, beside: usize) -> u64 {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
-        let (rows, counted) = (step_rows(users, Some(guesses)).min(HEAD_ROWS), step_rows(users, Some(self.steps.guesses)));
+        let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
-        // (and of each of those rows the slot and the position: `follow::Follows`)
-        self.chunk + ((self.few * 2 + 8) * rows) as u64 + StepRoom::logits(self.vocab, rows) as u64 + of(rows).saturating_sub(of(counted))
+        let pass = self.pass(rows);
+        let wider = StepRoom::parts(self.parts, rows.max(pass)).saturating_sub(StepRoom::parts(self.steps.heads, rows));
+        self.chunk
+            + (self.few * 2 * rows + wider + self.lists(rows, users)) as u64
+            + StepRoom::logits(self.vocab, rows) as u64
+            + of(rows).saturating_sub(of(counted))
     }
 }
 
@@ -1556,9 +1738,9 @@ impl Paged {
 }
 
 impl Dyn {
-    /// Bytes before the rows of the sequence an operation runs on now, in a slot of `width` values a row (0 outside a pass over several sequences).
+    /// Bytes before the rows of the sequence an operation runs on now, in a slot of `width` values a row (`row0`).
     pub(super) fn rows_before(&self, width: usize) -> u64 {
-        self.at.get().map_or(0, |k| (self.parts[k].row0 * width * 2) as u64)
+        (self.row0() * width * 2) as u64
     }
 
     /// Ring `ring` of the engine as part `p`'s description holds it: the model's rings, then a draft head's after them (`head::shift_rings`).
@@ -1610,20 +1792,36 @@ impl Dyn {
         (rt.tab[g].ptr, pg.tlen, rt.dup[g])
     }
 
+    /// The sequences of the pass's first `n` rows, for a kernel that reads ring `ring`'s keys by a row's slot: each row's slot, from the list the rows' tables were made from (`RowTabs::made`), and the
+    /// slots' own block tables. None where the tables are of fewer rows. (A graph holds the launch that makes the tables beside those that read the list, all with the address they were captured with.)
+    pub(super) fn row_slots(&self, ring: usize, n: usize) -> Option<crate::kern::step_attn::Slots> {
+        let pg = self.paged.as_ref()?;
+        let rt = pg.rows.as_ref()?;
+        let (slots, rows) = rt.made.get();
+        #[cfg(feature = "dev")]
+        let slots = if self.beside.borrow().as_ref().is_some_and(|b| b.first_slots) { rt.slot_at() } else { slots };
+        // (a draft head that follows the steps' sequences has guesses beside each one's token)
+        let several = self.follows.is_some();
+        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several })
+    }
+
     /// The tables of the pass's first `self.lead` rows, each its sequence's (`RowTabs`), from the slots written to `RowTabs::slot` and the rows' positions `pos`: a launch a
     /// group, on the GPU (a graph's replay makes them for the rows it is replayed with).
     pub(super) unsafe fn row_tables(&self, pos: u64) -> Result<()> {
         let slots = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).expect("a pass's decode rows have their tables").slot_at();
-        self.row_tables_of(slots, pos, self.lead.get())
+        self.row_tables_of(slots, pos, self.lead.get(), 0)
     }
 
-    /// `row_tables` of `n` rows whose slots are at `slots` and whose positions are at `pos`, on the GPU.
-    pub(super) unsafe fn row_tables_of(&self, slots: u64, pos: u64, n: usize) -> Result<()> {
+    /// `row_tables` of `n` rows whose slots are at `slots` and whose positions are at `pos`, on the GPU. `more`: the entries of so many positions before each row's window too (`pos` is then the last
+    /// key each reads, and the first is as many before the window of that).
+    pub(super) unsafe fn row_tables_of(&self, slots: u64, pos: u64, n: usize, more: usize) -> Result<()> {
         let pg = self.paged.as_ref().expect("a pass's decode rows are paged");
         let rt = pg.rows.as_ref().expect("a pass's decode rows have their tables");
         for (g, tab) in rt.tab.iter().enumerate().filter(|(g, _)| rt.dup[*g] > 0) {
-            self.kern.row_tables(self.dev.stream, pg.tabs[g].ptr, pg.tlen, slots, pos, n, rt.win[g], rt.dup[g], tab.ptr)?;
+            let window = if rt.win[g] > 0 { rt.win[g] + more } else { 0 };
+            self.kern.row_tables(self.dev.stream, pg.tabs[g].ptr, pg.tlen, slots, pos, n, window, rt.dup[g], tab.ptr)?;
         }
+        rt.made.set((slots, n));
         Ok(())
     }
 
@@ -1670,13 +1868,21 @@ impl Dyn {
             }
             Op::MambaConv { w, bias, state, cd, row, x_off } => {
                 let x = p.slot(Slot::Mix) + (x_off * 2) as u64;
-                self.kmamba.conv_rows(s, x, row as i32, p.small[w].ptr, p.small[bias].ptr, sts(state), ss, p.slot(Slot::Xc), ru, cd as i32)?;
+                let (row, w, y, cd) = (row as i32, (p.small[w].ptr, p.small[bias].ptr), p.slot(Slot::Xc), cd as i32);
+                match self.held_table(state) {
+                    Some(tab) => self.kmamba.conv_held(s, x, row, w, tab, y, ru, cd)?,
+                    None => self.kmamba.conv_rows(s, x, row, w.0, w.1, sts(state), ss, y, ru, cd)?,
+                }
                 self.mark("Mamba-2: convolution")
             }
             Op::MambaScan { dt_bias, a_log, d, state, cd, row, dt_off, nh, ng } => {
                 let (xc, dtr, core) = (p.slot(Slot::Xc), p.slot(Slot::Mix) + (dt_off * 2) as u64, p.slot(Slot::Core));
                 let (dtb, al, dd) = (p.small[dt_bias].ptr, p.small[a_log].ptr, p.small[d].ptr);
-                self.kmamba.ssm_rows(s, xc, cd as i32, dtr, row as i32, dtb, al, dd, sts(state), ss, core, ru, nh as i32, ng as i32, 0.0)?;
+                let (cd, row, nh, ng) = (cd as i32, row as i32, nh as i32, ng as i32);
+                match self.held_table(state) {
+                    Some(tab) => self.kmamba.ssm_held(s, (xc, cd), (dtr, row), (dtb, al, dd), tab, core, ru, (nh, ng), 0.0)?,
+                    None => self.kmamba.ssm_rows(s, xc, cd, dtr, row, dtb, al, dd, sts(state), ss, core, ru, nh, ng, 0.0)?,
+                }
                 self.mark("Mamba-2: scan")
             }
             Op::ShortConv { w, state, d, taps, row } => {
@@ -1753,7 +1959,7 @@ impl Dyn {
                 per[group[r]] += twelve[r].map_or(ring.token_bytes(), |b| b.ceil() as usize);
             }
         }
-        let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.chunk)).collect();
+        let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.one)).collect();
         let most: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| users * seq_blocks(k, self.ctx, c)).collect();
         // the old rooms given back first
         self.dev.sync()?;
@@ -1769,7 +1975,7 @@ impl Dyn {
         // (`Lossless::alone_slabs`, which the raw pools hold at the least), a prompt chunk's pages unpacked to bf16 (keys and values; a latent's alone, its row in heads
         // of 128), the escape pool's least)
         let once = match self.kv12.as_ref().filter(|_| twelve.iter().any(Option::is_some)) {
-            Some(t) => super::kv12::once_bytes(&super::kvpages::Lossless::taken(&self.lib, &self.big.d, t, &self.ring_cap), self.ctx, self.chunk) as usize,
+            Some(t) => super::kv12::once_bytes(&super::kvpages::Lossless::taken(&self.lib, &self.big.d, t, &self.ring_cap), self.ctx, self.one) as usize,
             None => 0,
         };
         let (free, _) = self.dev.mem_info()?;
@@ -1782,7 +1988,7 @@ impl Dyn {
             // more than this engine holds; `serve --with`'s first model takes its share of it at most)
             Some((_, kv)) => {
                 let kv = resize.map_or(kv, |share| (kv as f64 * share) as u64);
-                let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.chunk);
+                let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.one);
                 // (made again while it serves: the guessed rows' places and the rings of held rows are of the plan's bytes and stay as they are)
                 let b = (sr.pool_budget(users, kv, once as u64) as usize).saturating_sub(self.places.len() * state + self.held.room());
                 // (made again while it serves: the later sequences' states are made already, and what is free now holds them out)
@@ -1883,14 +2089,17 @@ impl Dyn {
                 rows,
                 self.split_rows.max(users),
                 self.ctx,
-                self.chunk,
+                self.one,
                 self.ldec.as_ref().map(|d| d.splits),
             )?);
         }
         let tlen = self.ctx.div_ceil(BLOCK);
         let tabs = (0..windows.len()).map(|_| Buf::zeroed(users * tlen * 4)).collect::<Result<Vec<_>>>()?;
         // (a row a sample of the head: with drafts, more than a sequence each)
-        let rows = self.row_tabs_for(&group, windows.len(), users.max(self.head_room().min(64)), tlen)?;
+        // (and for a pass of a block draft model's whole blocks)
+        let head = self.head_room().min(head_rows(self.wide_steps()));
+        let whole = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
+        let rows = self.row_tabs_for(&group, windows.len(), users.max(head).max(whole), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
         self.paged = Some(Paged {
             pages: Pages::covering(&counts, &keep, &covers, users, self.ctx),
@@ -1957,7 +2166,7 @@ impl Dyn {
     /// What a plan of `users` sequences' whole contexts gives them beside the weights, and what their notes take (`sizing::with_notes`), where they are `guessed` ahead or not.
     #[cfg(feature = "dev")]
     pub(crate) fn whole_contexts(&self, users: usize, guessed: bool) -> (u64, u64) {
-        (SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
+        (SeqRoom::of(&self.big.d, self.ctx, self.one).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
     }
 
     /// Whether this engine's sequences hold rows beside their states, and that in words, with why not.
@@ -1999,7 +2208,11 @@ impl Dyn {
         // (the decode's workspace is made for a round of one sequence's guesses at least, as a plan of them counts it, also under a head of fewer rows: one user's with a draft head)
         let head = self.head_room();
         let least = d.decode_bytes(head.max(super::VERIFY_ROWS), splits) - d.decode_bytes(head, splits);
-        [(rows as u64, d.rows_bytes(head, splits, pages) + least as u64), (live, d.bytes(users, true, self.ctx, pages))]
+        // (the partial sums hold a draft head's rows too: `HeadRoom` counts what those take more)
+        let heads = super::heads_beside(&self.big.d, self.draft.as_ref().map(|x| &x.p.d));
+        let blocks = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
+        let wider = StepRoom::parts(heads, head.max(blocks)).saturating_sub(StepRoom::parts(d.heads, head));
+        [(rows as u64, d.rows_bytes(head, splits, pages) + (least + wider) as u64), (live, d.bytes(users, true, self.ctx, pages))]
     }
 
     /// What the draft head that follows `users` sequences made beside its weights, its keys and values and the places, and what a plan counts for it (`HeadRoom`): both with the model's own buffers of
@@ -2009,9 +2222,16 @@ impl Dyn {
         let (dr, f) = (self.draft.as_ref()?, self.follows.as_ref()?);
         let steps = StepRoom::of(&self.big.d, self.chunk);
         let [(rows, _), _] = self.step_room(users);
-        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held();
+        // (what the model leaves for a block draft model's context, and that one's choice among pairs)
+        let blocks = if self.head_in_blocks() { self.chunk * self.big.d.width(super::Slot::Blk) * 2 } else { 0 };
+        let chosen = self.kblock.as_ref().map_or(0, |k| k.bytes()) + self.drawn.as_ref().map_or(0, |x| x.bytes());
+        let made = dr.p.slots.iter().map(|b| b.bytes).sum::<usize>() + dr.p.logits.bytes() + f.held() + blocks + chosen;
         let counted = steps.rows_bytes(step_rows(users, Some(steps.guesses)), steps.splits(self.ctx), false);
-        Some((made as u64 + rows, HeadRoom::of(&dr.p.d, &self.big.d, self.chunk).bytes(users, self.ctx, self.head_beside(users)) + counted))
+        Some((
+            made as u64 + rows,
+            HeadRoom::of(&dr.p.d, &self.big.d, self.chunk).of_guesses(dr.k).on(self.every_guess_here()).bytes(users, self.ctx, self.head_beside(users))
+                + counted,
+        ))
     }
 
     /// The bytes the pools of keys and values hold now: bf16 pools and 12-bit pages with what they spend once.
@@ -2177,7 +2397,7 @@ impl Dyn {
         let graphs = self.rgraph_on && graphable_all(ops()) && !latent12;
         let (nst, pcap) = (self.states.len(), self.chunk);
         let meta = Buf::zeroed(meta_states(pcap, most) + 8 * most * (2 * nst.max(1) + 1))?;
-        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, held: self.held.on(), rows: most, graphs }))
+        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, held: self.held.on(), rows: most, graphs, made: Default::default() }))
     }
 
     /// Ring `ring`'s room in the pools, and the tables of the pass's rows that decode in its group (`RowTabs`): the first row's, and the entries from one row's to the
@@ -2252,7 +2472,17 @@ impl Dyn {
     /// Whether passes of 17 to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`). A row's bits are
     /// then the same at any of those counts, and others than in a pass of 16 rows or fewer. So not where every reply is to be the reply alone, whose rows keep the few-row products at every count.
     pub(super) fn tiles(&self) -> bool {
-        self.skinny.tile_on() && !exact() && self.prompts_together()
+        (self.skinny.tile_on() || self.hopper_steps()) && !exact() && self.prompts_together()
+    }
+
+    /// Which kernels make the products of a step's 17 rows and more on a whole Hopper GPU, where the matrix has them (`dense_hopper::Steps`); the library's on every other.
+    pub(super) fn step_way(&self) -> Steps {
+        self.many.as_ref().map_or(Steps::Library, crate::dense_hopper::DenseHopper::step_way)
+    }
+
+    /// Whether those are the engine's own on Hopper: in all else than the kernel as the tile's are (`tiles`).
+    pub(super) fn hopper_steps(&self) -> bool {
+        self.step_way() != Steps::Library
     }
 
     /// The most rows of a pass, all of them rows that decode, whose products give every row the bits of its own pass: `few_rows_most`, but for the tile's passes (`tiles`), which end that at `EXACT_ROWS`.
@@ -2270,27 +2500,71 @@ impl Dyn {
     }
 
     /// The most rows of a pass, all of them rows that decode, that the engine takes as few rows, and so the most of a step with its guesses: `EXACT_ROWS`; or as many as the engine's few-row products take on
-    /// a GPU class they were measured on, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
+    /// a GPU class they were measured on, or Hopper's own of a step's rows, where they are the faster ones for nearly all of the model's matrices (`holds_more_rows`). A matter of the model's shapes and the GPU, never of a pass. A model with
     /// experts keeps `EXACT_ROWS` (`may_hold_more`).
     pub(crate) fn few_rows_most(&self) -> usize {
         *self.exact_most.get_or_init(|| {
             let (mut ours, mut theirs) = (0, 0);
+            let hopper = self.hopper_steps() && self.tiles();
+            let most = if hopper { crate::skinny::MOST_ROWS } else { self.skinny.most() };
             for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
                 let area = p.whole_rows() * p.pack.cols as usize;
-                let gains = self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, self.skinny.most());
+                let gains = match self.step_way() {
+                    Steps::Own | Steps::Tiles if hopper => self.many.as_ref().is_some_and(|k| k.takes_step(&p.pack, most)),
+                    Steps::Shared | Steps::Anew if hopper => self.skinny.tiled(&p.pack, p.whole_rows(), most) && self.first_takes(p, 1),
+                    Steps::First if hopper => self.first_takes(p, 1),
+                    _ => self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most),
+                };
                 *(if gains { &mut ours } else { &mut theirs }) += area;
             }
             if may_hold_more(&self.big.d) && holds_more_rows(ours, theirs) {
-                self.skinny.most().max(EXACT_ROWS)
+                most.max(EXACT_ROWS)
             } else {
                 EXACT_ROWS
             }
         })
     }
 
-    /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few.
-    pub(super) fn guess_rows_most(&self) -> usize {
-        self.few_rows().guessed(self.has_experts())
+    /// Passes of as many rows as the engine's few-row products take hold each row's bits from now on, whichever products are the faster ones (`exact_rows_most`): a check's, whose small models have steps of
+    /// `EXACT_ROWS` rows. The shared tile, whose rows have other bits, makes none of them. Before the engine is asked for a scheduler's step (`ModelStep::serve_rows`), which makes the room for them; the
+    /// rows it holds then.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hold_rows(&mut self) -> usize {
+        // (the load has asked for the model's own number already)
+        self.exact_most = self.skinny.most().max(EXACT_ROWS).into();
+        self.skinny.no_tile();
+        self.exact_rows_most()
+    }
+
+    /// The passes from now on have the products of packed matrices made in another order of their sums, or in their own again (None): by the shared tile where it takes the matrix, else by the kernel of a
+    /// prompt's rows, all of them in order 0. In any other each product is so or the other way, at random by the order's number and its place in the pass: by a prompt's kernel where the tile would take
+    /// it, by its own where the tile would not. A check's, to see what such a change of the last bits does by itself.
+    #[cfg(feature = "dev")]
+    pub(crate) fn round_otherwise(&self, order: Option<u32>) {
+        self.skinny.all_tile(order.is_some());
+        self.other_order.set(order.map(|n| (n, 0)));
+    }
+
+    /// Every pass from now on gives each row the bits it has alone, of however many rows that decode it is (`Dyn::lin_exact`), or as before again: a check's.
+    #[cfg(feature = "dev")]
+    pub(crate) fn rows_as_alone(&self, on: bool) {
+        self.exact_pass.set(on);
+    }
+
+    /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few, with a block draft model a block for each sequence, and on a GPU that
+    /// takes every guess all of them.
+    pub(crate) fn guess_rows_most(&self) -> usize {
+        self.few_rows().guessed(self.has_experts(), self.wide_steps()).min(self.chunk)
+    }
+
+    /// Whether this engine's GPU takes every guess of a draft head (`takes_every_guess`).
+    fn every_guess_here(&self) -> bool {
+        takes_every_guess(self.gpu_code, self.dev.sms)
+    }
+
+    /// Whether a step may have `BLOCK_ROWS` rows whose logits are read (`head_rows`).
+    pub(crate) fn wide_steps(&self) -> bool {
+        self.head_in_blocks() || self.every_guess_here()
     }
 
     /// Why a decode step of several sequences is a pass a sequence on this engine, in words; None where one pass takes all their rows (`decode_rows`; a group of
@@ -2316,7 +2590,7 @@ impl Dyn {
         if c.caches() {
             return Ok(Some("its experts are in a cache across the GPUs, whose places are planned for one sequence's calls".into()));
         }
-        let r = SeqRoom::of(&self.big.d, self.ctx, self.chunk);
+        let r = SeqRoom::of(&self.big.d, self.ctx, self.one);
         let (more, now) = (users.saturating_sub(1) as u64, (self.kc.bytes + self.vc.bytes) as u64);
         // (what the GPU is to have beside what it holds: the pools of every user's whole context and their tables in place of the one sequence's rings, or a
         // ring more for each; and each later sequence's states)
@@ -2344,7 +2618,7 @@ impl Dyn {
     /// on it. The group's plan counts every user's whole context on every GPU (src/plan.rs `across_users`), so the pools are made to hold it: no step then finds
     /// them short on one GPU and not on another.
     pub(super) fn serve_across(&mut self, users: usize) -> Result<super::tp::Shape> {
-        self.take_plan(users, SeqRoom::of(&self.big.d, self.ctx, self.chunk).most_bytes(users));
+        self.take_plan(users, SeqRoom::of(&self.big.d, self.ctx, self.one).most_bytes(users));
         let seqs = self.serve_rows(users)?.ok_or_else(|| crate::ffi::Error("an engine of a group of GPUs that holds no scheduler's step".into()))?;
         Ok(super::tp::Shape {
             seqs,
@@ -2804,7 +3078,7 @@ impl Dyn {
         };
         let mut at = 0;
         while at < total {
-            let n = self.chunk.min(total - at);
+            let n = self.one.min(total - at);
             let chunk = &tokens[at..at + n];
             // (this pass's room: a sliding window's blocks are the window behind the newest token, so the room asked for the whole input is the first passes' alone, and the
             // passes after it need theirs as the window moves on)
@@ -2875,8 +3149,8 @@ impl Dyn {
         self.settle_slot(slot)?;
         self.select(slot)?;
         let n = tokens.len();
-        if n == 0 || n > self.chunk || self.n + n + 1 > self.ctx {
-            return err(format!("a chunk of {n} tokens after {}, where a chunk holds {} and the cache {}", self.n, self.chunk, self.ctx));
+        if n == 0 || n > self.one || self.n + n + 1 > self.ctx {
+            return err(format!("a chunk of {n} tokens after {}, where a chunk holds {} and the cache {}", self.n, self.one, self.ctx));
         }
         let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
         self.dev.sync()?;
@@ -2886,10 +3160,11 @@ impl Dyn {
         let pp = self.pos.ptr;
         self.start.set(self.n);
         // SAFETY: live buffers of the engine, sized for a chunk.
-        unsafe { self.embed(tokens)? };
+        unsafe { self.embed_ahead(tokens)? };
         self.stage_images(&[(slot, 0, self.n, n)])?;
         // SAFETY: as above.
         self.dec.set(0);
+        self.ask_few(score.is_none());
         let r = unsafe {
             // (a draft's part of the chunk, as `prefill` hands it: a draft model's first input, a draft head's rows)
             // (a pass read for log-probabilities has its head after them, `score_rows`)
@@ -2901,8 +3176,10 @@ impl Dyn {
             )
         };
         self.dec.set(usize::MAX);
+        self.ask_few(false);
         r?;
-        self.pass_ran(vec![(slot, 0, self.n, n)], false)?;
+        let read: Vec<usize> = last.then_some(n - 1).into_iter().collect();
+        self.pass_ran(self.rows_left(&[(slot, 0, self.n, n)], &read), false)?;
         self.n += n;
         self.prof_pass(0, n)?;
         if last {
@@ -2980,6 +3257,10 @@ impl Dyn {
         if n > self.chunk || asked > self.head_room() {
             return err(format!("a pass of {n} rows and {asked} samples, where a pass holds {} and the head {}", self.chunk, self.head_room()));
         }
+        // (a sliding window's ring has room for so many of one sequence's rows beside its window)
+        if let Some(j) = jobs.iter().find(|j| j.1.len() > self.one) {
+            return err(format!("{} rows of sequence {} in a pass, where one sequence has {} at most", j.1.len(), j.0, self.one));
+        }
         let (mut parts, mut pos, mut tokens, mut head_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut spans, mut ropes) = (Vec::new(), Vec::new());
         let guessed = self.guessed(jobs)?;
@@ -2987,6 +3268,17 @@ impl Dyn {
         let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
         let exact = self.exact_rows();
         let lead = if exact { decoding.min(room) } else { jobs.iter().take_while(|j| j.1.len() == 1).count().min(room) };
+        if asked == n {
+            // (the keys of the guesses the draft head makes behind this step)
+            let mut rows: Vec<(usize, usize)> = Vec::new();
+            for j in jobs {
+                match rows.last_mut() {
+                    Some(r) if r.0 == j.0 => r.1 += 1,
+                    _ => rows.push((j.0, 1)),
+                }
+            }
+            self.behind_room(&rows)?;
+        }
         // (the sequence of the job before and where it ended: a row's drafts are jobs of a token each after it, at the positions that follow)
         let mut before: Option<(usize, usize)> = None;
         for (i, &(slot, t, last)) in jobs.iter().enumerate() {
@@ -3070,11 +3362,20 @@ impl Dyn {
         // (a step of rows that decode and nothing else: the expert cache's plan on the GPU takes its calls of up to `devplan::DEV_STEP_ROWS` rows, eager as in its graph)
         self.step_rows(decode);
         self.dec.set(if graph.is_some() { usize::MAX } else { decoding });
+        self.ask_few(true);
         // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (a graph's padded rows within the head's).
         if let Some(f) = &self.follows {
             f.waited(1);
         }
-        let r = unsafe { self.embed(&tokens) }.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
+        // (a graph copies the rows of tables on the host up by a node of its own: they are gathered before it is launched)
+        let embedded = unsafe {
+            if graph.is_some() {
+                self.embed(&tokens)
+            } else {
+                self.embed_ahead(&tokens)
+            }
+        };
+        let r = embedded.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
             match graph {
                 Some(k) => self.rows_replay(k, false),
                 None if pieces => self.pieces_pass(n, (pp, pp), asked),
@@ -3083,9 +3384,11 @@ impl Dyn {
         });
         self.step_rows(false);
         self.dec.set(usize::MAX);
+        self.ask_few(false);
         self.parts.clear();
-        // (a graph's rows are the head's own, in order)
-        let moved = graph.is_none() && super::moves(&self.head_rows, n);
+        // (a graph's rows are the head's own, in order, and so are those of a pass that ended for them alone)
+        let moved = graph.is_none() && !self.few.ended.get() && super::moves(&self.head_rows, n);
+        let left = self.rows_left(&spans, &self.head_rows);
         self.head_rows.clear();
         self.lead.set(0);
         r?;
@@ -3093,14 +3396,19 @@ impl Dyn {
         if self.row_draws.len() == asked {
             self.queue_draws(asked)?;
         }
-        let behind = asked == n && self.follow_behind(&spans)?;
-        self.pass_ran(spans, moved)?;
+        // (the head's first pass behind the step, or all of them: the engine has room for the one or the other, `Dyn::follow_room`)
+        let first = asked == n && self.first_behind(&spans)?;
+        self.pass_ran(left, moved)?;
+        let behind = asked == n && self.follow_behind(&spans, &tokens[..n])?;
         for &(slot, t, _) in jobs {
             let to = self.seq_n(slot) + t.len();
             self.set_seq_n(slot, to);
         }
-        let (heads, _) = self.head_out(asked, false)?;
-        self.behind_read(behind, heads.iter().map(|h| h.0), asked)?;
+        // (the step's tokens as soon as it has run, not after the head's passes behind it)
+        let heads = if behind { self.step_landed(asked)? } else { self.head_out(asked, false)?.0 };
+        if !behind {
+            self.behind_read(first, heads.iter().map(|h| h.0), asked)?;
+        }
         // (GLYD_PROF=1: the rows that decode, a token each with its sample, and the prompts' tokens)
         let rows = jobs.iter().filter(|j| j.1.len() == 1 && j.2).count();
         self.prof_pass(rows, n - rows)?;
@@ -3179,7 +3487,7 @@ impl Dyn {
 
     /// The graphs of steps of rows that decode, every size of `rows_bucket`'s ladder, captured before the first request (as vLLM captures its at start), so that no
     /// step waits on a capture: each after a warm-up pass of padding rows alone (position -1: no key read or written, no sequence's state touched).
-    fn capture_rows(&mut self) -> Result<()> {
+    pub(super) fn capture_rows(&mut self) -> Result<()> {
         let Some(most) = self.rows_top() else { return Ok(()) };
         let mut sizes: Vec<usize> = (2..=most).filter_map(|n| self.rows_bucket(n)).collect();
         sizes.dedup();
@@ -3300,12 +3608,12 @@ impl Dyn {
             _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: self.guess_rows_most() }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.few_rows_most()) } else { Guesses::Alone }),
         };
-        let head = step_rows(users, guesses).min(self.chunk.min(HEAD_ROWS));
+        let head = step_rows(users, guesses).min(self.chunk.min(head_rows(follows && self.wide_steps())));
         if head > 1 {
             self.set_head_rows(head)?;
         }
         if follows {
-            self.follow_room()?;
+            self.follow_room(users)?;
         }
         // (a model with recurrent states and no latent cache keeps each sequence's states at its prompt's end too: a second copy of them a sequence)
         let marks = ModelStep::keeps(self) && self.can_mark();
@@ -3340,7 +3648,7 @@ impl Dyn {
         // (the plan's sequences, each its own rings (`SeqRoom::own_seqs`): a GPU that holds fewer refuses the plan, which promised more than this engine holds)
         let more = match self.planned {
             Some((_, kv)) => {
-                let want = SeqRoom::of(&self.big.d, self.ctx, self.chunk).own_seqs(users, kv) - 1;
+                let want = SeqRoom::of(&self.big.d, self.ctx, self.one).own_seqs(users, kv) - 1;
                 if want > fit && self.share >= 1.0 {
                     return err(format!("the plan gives {} sequences rings of their own, and the GPU's free memory holds {}", want + 1, fit + 1));
                 }
@@ -3372,7 +3680,7 @@ impl Dyn {
     fn snap_room(&mut self) -> Result<()> {
         let bytes: Vec<usize> = self.states.iter().map(|b| b.bytes).collect();
         let n = snaps::count(bytes.iter().sum());
-        let every = if self.named.every > 0 { self.named.every } else { snaps::every(self.chunk, BLOCK) };
+        let every = if self.named.every > 0 { self.named.every } else { snaps::every(self.one, BLOCK) };
         self.named = if n > 0 { snaps::Snaps::new(n, &bytes, every)? } else { snaps::Snaps::none() };
         Ok(())
     }
@@ -3494,17 +3802,52 @@ const STEP_LEAST: usize = 16;
 /// The GPU memory left free beside the sequences' pools or rings, for the products' workspaces and the driver (`Dyn::page`, `Dyn::serve_rows`).
 const KEEP: usize = 512 << 20;
 
-/// `ModelStep::prompt_budget` of an engine whose passes hold `chunk` rows, `rows` of them rows that decode.
+/// The most prompt tokens a step takes beside rows that decode. Their next tokens come with the whole pass, so a reply waits as long as all of its prompts take: a pass that holds more of them (`plan::PASSES`) is for
+/// prompts alone. Two whole parts of a prompt (`plan::PARTS`), so that two users' prompts still share a pass beside replies.
+const BESIDE_REPLIES: usize = 2 * crate::plan::PARTS[0];
+
+/// `ModelStep::prompt_budget` of an engine whose passes hold `chunk` rows, `rows` of them rows that decode: at most `BESIDE_REPLIES`, or what GLYD_ENGINE_STEP_TOKENS leaves of a step beside those rows.
 pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
-    Dyn::step_tokens().unwrap_or(chunk).saturating_sub(rows).max(STEP_LEAST).min(chunk.saturating_sub(rows))
+    let asked = Dyn::step_tokens().map(|n| n.saturating_sub(rows));
+    asked.unwrap_or(if rows == 0 { chunk } else { BESIDE_REPLIES }).max(STEP_LEAST).min(chunk.saturating_sub(rows))
 }
 
 /// The most rows of a pass whose products give every row the bits of its own pass on every GPU and family (the library's kernels change past it: `glyd-engine roundcheck` measures it on every
 /// family). A pass of rows that all decode is one of few rows up to more of them where the engine's own few-row products are measured: `Dyn::few_rows_most`.
 pub(crate) const EXACT_ROWS: usize = 16;
 
-/// The most rows of a step whose logits are read (`Dyn::set_head_rows`).
+/// The most rows of a step whose logits are read (`Dyn::set_head_rows`), and those with a block draft model that follows the steps (`BLOCK_ROWS`).
 pub(crate) const HEAD_ROWS: usize = 64;
+
+/// The most rows of a step in which a block draft model's guesses ride: a whole block of 16 for each of 16 sequences. The guesses of a block are there whether a step checks them or not, so that one
+/// more costs its row in the step alone, and how many of them pay is chosen by the steps' times (`draft::ahead`). Past the rows a pass takes as few a row has the bits of a larger pass, as it has beside
+/// as many other sequences.
+pub(crate) const BLOCK_ROWS: usize = 256;
+
+/// The fewest sequences of a step that have every guess on such a GPU (`takes_every_guess`). Up to eight had room for all of them before, and as many run as pay by the times: one request alone loses
+/// nothing for a rule that is about many.
+const EVERY_FROM: usize = 9;
+
+/// Whether a GPU of the code `code` (`fold::gpu_code`) and `sms` processors runs every guess of a draft head for every sequence of a step (`ModelStep::every_guess`), in steps of up to `BLOCK_ROWS` rows: 64 for 16
+/// sequences of three guesses each, 128 for 32. The running requests have their token and all their guesses first, and the prompts what is left. That holds for a whole Hopper GPU (measured on an H100 PCIe of
+/// 114 processors; a server of 1 to 16 users on a large GeForce card of the Ada generation gained nothing by it), and the guesses are fewer where the steps' own times say that fewer make clearly more tokens
+/// (`draft::each_all`). Other GPUs have 64 rows and the number that pays by the times (`draft::ahead`).
+/// A development build's GLYD_ENGINE_EVERY_GUESS=0 turns it off, to compare, and =1 has it on any GPU, for the times and the replies of a class before and after.
+pub(crate) fn takes_every_guess(code: i64, sms: i32) -> bool {
+    match crate::tune!("GLYD_ENGINE_EVERY_GUESS").as_deref() {
+        Some(way) => way != "0",
+        None => crate::fold::whole_hopper(code, sms.into()),
+    }
+}
+
+/// The most rows of a step whose logits are read, `wide`: a block draft model follows the steps, or the GPU takes every guess of a draft head (`takes_every_guess`).
+pub(crate) fn head_rows(wide: bool) -> usize {
+    if wide {
+        BLOCK_ROWS
+    } else {
+        HEAD_ROWS
+    }
+}
 
 /// What a pass gives rows that all decode, by the most of them the engine takes as few (`Dyn::few_rows_most`) and by whether the shared tile makes the products of more than `EXACT_ROWS` (`Dyn::tiles`).
 #[derive(Clone, Copy)]
@@ -3532,11 +3875,11 @@ impl FewRows {
         }
     }
 
-    /// The most rows of a step with guesses of the draft head: how many pay is a matter of time, so all that are taken as few, whether each keeps its own pass's bits or not; beside experts as many as have
-    /// their logits read.
-    fn guessed(self, experts: bool) -> usize {
-        if experts {
-            HEAD_ROWS
+    /// The most rows of a step with guesses of the draft head: how many pay is a matter of time, so all that are taken as few, whether each keeps its own pass's bits or not; beside experts, or where steps
+    /// are `wide` (`head_rows`), as many as have their logits read.
+    fn guessed(self, experts: bool, wide: bool) -> usize {
+        if experts || wide {
+            head_rows(wide)
         } else {
             self.most
         }
@@ -3544,9 +3887,11 @@ impl FewRows {
 }
 
 /// The most rows of a step of a model `d` that has guesses of its draft head in it, for its plan: a model with experts takes them in steps of any size, a dense one in passes of few rows, on the GPUs that
-/// take the most rows as few (`Dyn::guess_rows_most` is the engine's own).
-pub(crate) fn guess_rows(d: &super::ModelDesc) -> usize {
-    if may_hold_more(d) {
+/// take the most rows as few (`Dyn::guess_rows_most` is the engine's own). `blocks`: they are a block draft model's.
+pub(crate) fn guess_rows(d: &super::ModelDesc, blocks: bool) -> usize {
+    if blocks {
+        BLOCK_ROWS
+    } else if may_hold_more(d) {
         crate::skinny::MOST_ROWS
     } else {
         HEAD_ROWS
@@ -3575,11 +3920,11 @@ fn drafted_rows(most: usize) -> usize {
     N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok())).unwrap_or(most)
 }
 
-/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head) and whether the description has experts: `few`, those of a pass of few rows
-/// (`Dyn::few_rows_most`); all there is room for with a head beside experts, whether such a model's steps of `few` rows keep their bits or not. The rows a server makes room for and those a step
-/// takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
-fn guessed_rows(followed: bool, experts: bool, few: usize) -> usize {
-    if followed && experts {
+/// The most rows of a step in which guesses ride, by who guesses (`followed`: the model's own draft head, or a draft model in its place) and whether the description has experts or the guesses are a
+/// block's (`wide`): `few`, those of a pass of few rows (`Dyn::few_rows_most`); all there is room for with a head beside experts or a block draft model, whether such a model's steps of `few` rows keep
+/// their bits or not. The rows a server makes room for and those a step takes go by this both. (Where every reply is held to the bits of the reply alone no head follows the steps: `Dyn::head_follows`.)
+fn guessed_rows(followed: bool, wide: bool, few: usize) -> usize {
+    if followed && wide {
         usize::MAX
     } else {
         few
@@ -3587,13 +3932,15 @@ fn guessed_rows(followed: bool, experts: bool, few: usize) -> usize {
 }
 
 /// The most rows a step of `rows` sequences that decode has with their guesses, where the head has room for `head`; `prompt`: it reads a prompt's chunk too. `followed`: the model's own draft head makes the
-/// guesses; `experts`, `rewinds`: the description has experts, or states that a round of `draft` goes back in; `few`: `Dyn::few_rows_most`.
-/// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a head
-/// has all the room there is: past `few` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other requests.
-fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, experts: bool, rewinds: bool, few: usize) -> usize {
+/// guesses, or a draft model in its place; `wide`, `rewinds`: the description has experts or its followed steps are of up to `BLOCK_ROWS` rows (`Dyn::wide_steps`), or it has states that a round of
+/// `draft` goes back in; `few`: `Dyn::few_rows_most`.
+/// One sequence alone drafts by itself where it can (`draft`), but no head that follows the steps does: its guesses have only the step's rows to run in, one sequence's too. And beside experts such a
+/// head, and a block draft model beside any, has all the room there is: past `few` rows a reply may part from the one with no guesses where two tokens are nearly as likely, as it may beside as many other
+/// requests.
+fn rows_with_guesses((rows, prompt): (usize, bool), head: usize, followed: bool, wide: bool, rewinds: bool, few: usize) -> usize {
     match (prompt, rows) {
-        (false, 1) if !followed && (experts || rewinds) => 0,
-        (false, n) if n <= few => head.min(drafted_rows(guessed_rows(followed, experts, few))),
+        (false, 1) if !followed && (wide || rewinds) => 0,
+        (false, n) if n <= few => head.min(drafted_rows(guessed_rows(followed, wide, few))),
         _ => head,
     }
 }
@@ -3820,13 +4167,14 @@ impl Dyn {
     /// which `step_ids` makes the embedding's ids of, a row's token the step before chose read from that step's head), its samples copied back into the lane, and the lane's
     /// event recorded after them. One decode row alone is its sequence's graph's step where it has one (the decode step a reply alone takes); else one pass of every row and
     /// chunk, as `pass` makes it. The sequences' places move on now, as `pass` moves them.
-    /// `asks` and `draws`: what its sampled rows ask of it (`ModelStep::draws`) and the draws it makes itself (`ModelStep::draw_rows`).
+    /// `asks`, `draws` and `laid`: what its sampled rows ask of it (`ModelStep::draws`), the draws it makes itself (`ModelStep::draw_rows`) and what it puts on their rows before (`ModelStep::lay`).
     fn queue_step(
         &mut self,
         rows: &[Row],
         jobs: &[PrefillJob],
         asks: Vec<Option<crate::sched::Sum>>,
         draws: Vec<Option<crate::sampler::Draw>>,
+        laid: Vec<Option<crate::sampler::Proc>>,
     ) -> Result<crate::sched::Launched> {
         let called = std::time::Instant::now();
         for (slot, at) in rows.iter().map(|r| (r.pages[0] as usize, r.pos)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start))) {
@@ -3838,6 +4186,9 @@ impl Dyn {
         let asked = rows.len() + jobs.iter().filter(|j| j.last).count();
         if n == 0 || n > self.chunk || asked > self.head_room() || jobs.iter().any(|j| j.tokens.is_empty()) {
             return err(format!("a step of {n} rows and {asked} samples, where a pass holds {} and the head {}", self.chunk, self.head_room()));
+        }
+        if let Some(j) = jobs.iter().find(|j| j.tokens.len() > self.one) {
+            return err(format!("{} prompt rows of sequence {} in a step, where one sequence has {} at most", j.tokens.len(), j.pages[0], self.one));
         }
         let (mut pos, mut src) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut ropes: Vec<(usize, i64)> = rows.iter().map(|r| (r.pages[0] as usize, r.pos as i64)).collect();
@@ -3968,6 +4319,7 @@ impl Dyn {
             self.lead.set(if bucket.is_some() { wide } else { lead });
             self.step_rows(decode);
             self.dec.set(if bucket.is_some() { usize::MAX } else { rows.len() });
+            self.ask_few(true);
             // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (checked above), a graph's padded rows within the head's.
             let r = unsafe {
                 match bucket {
@@ -3978,6 +4330,7 @@ impl Dyn {
             };
             self.step_rows(false);
             self.dec.set(usize::MAX);
+            self.ask_few(false);
             self.lead.set(0);
             self.parts.clear();
             self.head_rows.clear();
@@ -4002,18 +4355,31 @@ impl Dyn {
         let evs = self.prof.as_ref().map(|p| std::mem::take(&mut *p.borrow_mut())).unwrap_or_default();
         let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
         let rgraph = self.rplayed.replace(None);
+        // (what the step puts on its rows itself, before it chooses their tokens)
+        let laid: Vec<_> = laid.into_iter().take(asked).enumerate().filter_map(|(r, p)| Some((r, p?))).collect();
+        // SAFETY: the step's head is queued and holds `asked` rows; the scheduler has rows laid in a step with none out before it, or behind the landing of that one (`choose_behind`).
+        unsafe { self.lay_on(&laid, asked)? };
         // (the draws the step makes itself: each drawn row's token in the place of its largest logit's, where the next step's rows and this one's samples read it)
         let draws: Vec<crate::sampler::Draw> =
             draws.into_iter().take(asked).enumerate().filter_map(|(r, d)| d.map(|d| crate::sampler::Draw { row: r as i32, ..d })).collect();
         let lanes = self.lanes.as_mut().expect("lanes");
         let lane = &mut lanes.lane[k];
+        lane.drew = draws.len();
         if !draws.is_empty() {
             lane.draws.as_slice_mut::<crate::sampler::Draw>()[..draws.len()].copy_from_slice(&draws);
             // SAFETY: the lane's pinned room, last read by a copy three steps ago, and the lanes' own, a head's draws each (`asked` rows at most, one draw a row); the
             // head's logits, val and tok hold the step's `asked` rows of the vocabulary, written by the work queued before.
             unsafe {
                 crate::dev::copy_h2d_async(lanes.draws.ptr, lane.draws.ptr as *const _, DRAW_BYTES * draws.len(), s)?;
-                self.kern.draw_rows(s, self.big.logits.at(0, asked)?, self.big.d.vocab, lanes.draws.ptr, draws.len(), self.big.val.ptr, self.big.tok.ptr)?;
+                self.kern.draw_rows(
+                    s,
+                    self.big.logits.at(0, asked)?,
+                    self.big.d.vocab,
+                    lanes.draws.ptr,
+                    draws.len(),
+                    (self.big.val.ptr, self.big.tok.ptr),
+                    0,
+                )?;
             }
         }
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
@@ -4068,6 +4434,59 @@ impl Dyn {
         lanes.out += 1;
         lanes.stale = true;
         Ok(crate::sched::Launched { done: None, tag: k })
+    }
+
+    /// What is put on head rows of the last pass itself (`procs`: a head row, and what), queued after its head: the rows' largest logits and their tokens are then those of the changed rows. A grammar's
+    /// mask is waited for, which a worker makes beside the step.
+    ///
+    /// # Safety
+    /// The pass's head is queued on the engine's stream and holds `rows` rows; the stream has run what this queued last.
+    pub(super) unsafe fn lay_on(&mut self, procs: &[(usize, crate::sampler::Proc)], rows: usize) -> Result<()> {
+        if procs.is_empty() {
+            return Ok(());
+        }
+        let v = self.big.d.vocab;
+        let resolved: Vec<(usize, crate::sampler::Resolved)> = procs.iter().map(|(r, p)| (*r, p.resolve(v))).collect();
+        let of: Vec<(usize, &crate::sampler::Resolved)> = resolved.iter().map(|(r, x)| (*r, x)).collect();
+        let (logits, best) = (self.big.logits.at(0, rows)?, (self.big.val.ptr, self.big.tok.ptr));
+        self.laid.get_or_insert_with(|| crate::kern::LaidRows::new(v)).queue(&self.kern, &self.dev, &of, logits, best)
+    }
+
+    /// `ModelStep::choose`: the tokens of `rows` of the step in lane `k`, the last one launched, chosen behind its work. The step after it is not launched yet, so its head's rows are still this one's; what
+    /// it copied to the host is copied again with those tokens, and its event is behind that.
+    fn choose_behind(&mut self, k: usize, rows: Vec<crate::sched::Choice>) -> Result<()> {
+        let (s, v, head) = (self.dev.stream, self.big.d.vocab, self.head_room());
+        let last = |l: &Lanes| l.out > 0 && k < LANES && (k + 1) % LANES == l.next;
+        let Some(lane) = self.lanes.as_ref().filter(|l| last(l)).map(|l| &l.lane[k]) else {
+            return err("tokens to choose in a step that is not the last one launched");
+        };
+        let (asked, drew) = (lane.rows + lane.lasts.iter().filter(|&&l| l).count(), lane.drew);
+        if drew + rows.len() > head || rows.iter().any(|c| c.row >= asked) {
+            return err(format!("{} more tokens to choose in a step of {asked} samples, {drew} of them drawn", rows.len()));
+        }
+        let (mut laid, mut draws) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+        for c in rows {
+            laid.extend(c.proc.map(|p| (c.row, p)));
+            draws.extend(c.draw.map(|d| crate::sampler::Draw { row: c.row as i32, ..d }));
+        }
+        // SAFETY: the step's work is queued, its head's `asked` rows, val and tok its own until the next step is; the step before it was waited for, and with it what that one laid. The lane's draws hold a
+        // head's rows, those from `drew` on read by no copy of this step's yet, and so do the lanes' own; the lane's other room is written by copies in the stream's order and read behind its event.
+        unsafe {
+            self.lay_on(&laid, asked)?;
+            let logits = self.big.logits.at(0, asked)?;
+            let lanes = self.lanes.as_mut().expect("lanes");
+            let lane = &mut lanes.lane[k];
+            if !draws.is_empty() {
+                lane.draws.as_slice_mut::<crate::sampler::Draw>()[drew..drew + draws.len()].copy_from_slice(&draws);
+                let (host, at) = ((lane.draws.ptr as *const u8).add(DRAW_BYTES * drew), lanes.draws.ptr + (DRAW_BYTES * drew) as u64);
+                crate::dev::copy_h2d_async(at, host as *const _, DRAW_BYTES * draws.len(), s)?;
+                self.kern.draw_rows(s, logits, v, at, draws.len(), (self.big.val.ptr, self.big.tok.ptr), 0)?;
+            }
+            lane.drew = drew + draws.len();
+            crate::dev::copy_d2h_async(lane.outs.ptr, self.big.tok.ptr, 4 * asked, s)?;
+            crate::dev::copy_d2h_async((lane.outs.ptr as *mut u8).add(4 * head) as *mut _, self.big.val.ptr, 4 * asked, s)?;
+            lane.done.record(s)
+        }
     }
 
     /// `ModelStep::finish` of a step `queue_step` launched in lane `k`: its event waited for (the step's own work, not what was queued after it), its samples read from the
@@ -4263,6 +4682,10 @@ impl Dyn {
             if self.sums.as_ref().is_none_or(|b| b.bytes < 8 * head) {
                 self.sums = Some(Buf::zeroed(8 * head)?);
             }
+            // (a row a sequence, and beside a draft head the rows of the guesses, which a grammar's masks are put on too)
+            let users = self.seqs.len().min(head);
+            let rows = if self.follows.is_some() { ModelStep::draft_rows(self, users, false).clamp(users, head) } else { users };
+            self.laid.get_or_insert_with(|| crate::kern::LaidRows::new(v)).reserve(rows)?;
         }
         self.query_room()?;
         self.score_room()
@@ -4521,7 +4944,15 @@ impl ModelStep for Dyn {
         }
     }
     fn chunk(&self) -> usize {
-        self.chunk
+        // (where prompts do not share a pass by its cost, a pass is one sequence's chunk, whatever room it has)
+        if self.pass_fixed() > 0 {
+            self.chunk
+        } else {
+            self.one
+        }
+    }
+    fn part(&self) -> usize {
+        self.one
     }
     fn pages(&self) -> usize {
         0
@@ -4539,7 +4970,7 @@ impl ModelStep for Dyn {
             Ok(slot) => {
                 self.prompt_is(slot, Some(n));
                 // (and the window a next turn goes on from is kept: the one behind the prompt's end, `Pages::prompt_ends`)
-                let (every, chunk) = (self.snap_every().max(BLOCK), self.chunk);
+                let (every, chunk) = (self.snap_every().max(BLOCK), self.one);
                 if let Some(pg) = self.paged.as_mut() {
                     pg.pages.prompt_ends(slot, n, every, chunk);
                 }
@@ -4663,7 +5094,21 @@ impl ModelStep for Dyn {
         Self::one_step_asked() && self.batchable() && self.prompts_together()
     }
     fn prompt_budget(&self, rows: usize) -> usize {
-        prompt_budget(self.chunk, rows)
+        prompt_budget(ModelStep::chunk(self), rows)
+    }
+    fn pass_fixed(&self) -> usize {
+        // (where every reply is to be the reply alone, and for a check that says itself how many tokens share a pass, prompts share by `prefill_shared` alone, as on every other GPU)
+        let bound = self.together > 0 || crate::tune!("GLYD_ENGINE_PROMPTS_TOGETHER").is_some();
+        if self.one >= self.chunk
+            || !self.batchable()
+            || !self.prompts_together()
+            || bound
+            || exact()
+            || !by_cost_asked().unwrap_or_else(|| shares_by_cost(self.gpu_code, self.dev.sms))
+        {
+            return 0;
+        }
+        crate::plan::PASS_FIXED
     }
     /// The rows that decode and the prompts' chunks in one pass (`pass`: a row is a chunk of one token whose sample is asked for): the rows' samples, then the samples of the chunks that are
     /// `last`, the head's rows in that order. Rows alone are the decode step as it is (one row: its graph), chunks alone the prompt pass.
@@ -4705,6 +5150,10 @@ impl ModelStep for Dyn {
         let tables = self.paged.as_ref().is_some_and(|pg| pg.rows.is_some());
         self.lookup.as_ref()?.looks_up().filter(|_| tables && self.drafts_several())
     }
+    /// The conversation's own text beside a draft head's guesses: off with GLYD_ENGINE_HEAD_COPIES=0.
+    fn rides_beside(&self) -> Option<crate::draft::PromptLookup> {
+        self.follows.as_ref().filter(|_| crate::tune!("GLYD_ENGINE_HEAD_COPIES").as_deref() != Some("0")).map(|_| crate::draft::PromptLookup::default())
+    }
     /// A step that would be of `Dyn::few_rows_most` rows or fewer is kept to them: up to there a row more costs little beside the weights' one read. Its replies are those with no drafts, bit for bit, where it
     /// has no more rows than give each the bits of its own pass (`Dyn::exact_rows_most`; the module's note). A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
     /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: `draft` runs its drafts a row
@@ -4715,7 +5164,8 @@ impl ModelStep for Dyn {
         let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
         let head = if states { head.min(rows + self.guessed_most()) } else { head };
         let rewinds = states && super::unverifiable_op(&self.big.d).is_none();
-        rows_with_guesses((rows, prompt), head, self.follows.is_some(), self.has_experts(), rewinds, self.few_rows_most())
+        let followed = self.follows.is_some();
+        rows_with_guesses((rows, prompt), head, followed, self.has_experts() || followed && self.wide_steps(), rewinds, self.few_rows_most())
     }
     /// The rows past the first `n` tokens are written over by the sequence's next before any row reads them: every attention's keys end at its row's position. The states
     /// are those after the last row kept, in its place (`Places::keep`), or those its rows are held beside, fewer of them now (src/dynamic/held_rows.rs).
@@ -4745,8 +5195,33 @@ impl ModelStep for Dyn {
     fn follow(&mut self, seqs: &[crate::sched::Followed]) -> Result<Vec<Vec<u32>>> {
         self.follow_rows(seqs)
     }
+    fn follow_sure(&mut self) -> Vec<Vec<f32>> {
+        self.follows.as_mut().map_or(Vec::new(), |f| std::mem::take(&mut f.sure))
+    }
+    fn head_in_one_pass(&self) -> bool {
+        self.head_in_blocks()
+    }
+    fn head_pass_fixed(&self) -> bool {
+        self.head_in_blocks() && !self.head_blocks_cut()
+    }
+    fn head_lengths(&self) -> Vec<usize> {
+        self.block_lengths()
+    }
+    fn head_length(&mut self, guesses: usize) {
+        self.set_block_length(guesses)
+    }
+    fn head_ran(&self) -> usize {
+        self.block_ran()
+    }
+    /// (a block's guesses are made whether a step checks them or not, sixteen of them: how many of those pay goes by the times on every GPU)
+    fn every_guess(&self, rows: usize) -> bool {
+        rows >= EVERY_FROM && self.follows.is_some() && !self.head_in_blocks() && self.every_guess_here()
+    }
     fn follow_lost(&mut self) -> u64 {
         self.rows_lost()
+    }
+    fn follow_deep(&self) -> Option<usize> {
+        self.behind_deep()
     }
     fn following(&mut self, how: crate::sched::Following) {
         self.set_following(how)
@@ -4761,7 +5236,7 @@ impl ModelStep for Dyn {
     /// step's head left it. A step that does not overlap runs `round` to its end.
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<crate::sched::Launched> {
         // (this step's own, taken before anything can fail: a step that finds no memory is followed by others, which must not read what was meant for its rows)
-        let (asks, draws) = (std::mem::take(&mut self.draws), std::mem::take(&mut self.row_draws));
+        let (asks, draws, laid) = (std::mem::take(&mut self.draws), std::mem::take(&mut self.row_draws), std::mem::take(&mut self.row_laid));
         // (rows that carry drafts are run to their end: the scheduler has no step in flight then, and plans the next when it knows which were kept)
         // (so is a step whose rows a draft head reads as it lands)
         if self.lanes.is_none() || self.follows_landed() || rows.iter().any(|r| !r.drafts.is_empty()) {
@@ -4769,18 +5244,21 @@ impl ModelStep for Dyn {
                 return err("a row whose token the step before chose, on a step that is not launched before it is read");
             }
             // (the draws are the pass's own to make, `queue_draws`; none is left for a later step where it fails)
-            self.row_draws = draws;
+            (self.row_draws, self.row_laid) = (draws, laid);
             let done = ModelStep::round(self, rows, jobs);
             let left = !self.row_draws.is_empty();
             let mut done = match done {
                 Ok(d) if left => {
                     // (a prompt alone, or rows run in several passes: every row's logits are in its place of the head now, and its draw takes the place of its likeliest token)
+                    // (with the draws of rows run in several passes no guess is checked by what it was drawn from: the head's passes behind the first ones may have written over that)
+                    self.drawn.as_mut().into_iter().for_each(|x| x.drop_checks());
                     let asked = d.0.len() + d.1.iter().flatten().count();
                     self.queue_draws(asked).and_then(|drawn| Ok(if drawn { (d, self.head_out(asked, false)?.0) } else { (d, Vec::new()) }))
                 }
                 done => done.map(|d| (d, Vec::new())),
             };
             self.row_draws.clear();
+            self.row_laid.clear();
             if let Ok((d, drawn)) = &mut done {
                 d.0.iter_mut().chain(d.1.iter_mut().flatten()).zip(drawn.iter()).for_each(|(s, h)| s.token = h.0);
             }
@@ -4789,7 +5267,7 @@ impl ModelStep for Dyn {
         let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
         self.host_before(&writes.collect::<Vec<_>>())?;
         self.host_beside()?;
-        let l = self.queue_step(rows, jobs, asks, draws)?;
+        let l = self.queue_step(rows, jobs, asks, draws, laid)?;
         self.host_window()?;
         Ok(l)
     }
@@ -4813,12 +5291,28 @@ impl ModelStep for Dyn {
     fn draws(&mut self, asks: &[Option<crate::sched::Sum>]) {
         self.draws = asks.to_vec();
     }
-    /// Where its steps are launched ahead (`Lanes`), or a draft head's pass is queued behind them (`Dyn::follow_behind`): a draw is a kernel after the head, which takes the vocabulary by eights.
+    /// Where its steps are launched ahead (`Lanes`), or a draft head follows their rows (`Dyn::follows_any`): a draw is a kernel after the head, which takes the vocabulary by eights.
     fn draws_rows(&self) -> bool {
-        (self.lanes.is_some() || self.follows_behind()) && !self.host_sampling && self.big.d.vocab.is_multiple_of(8)
+        (self.lanes.is_some() || self.follows_any()) && !self.host_sampling && self.big.d.vocab.is_multiple_of(8)
     }
     fn draw_rows(&mut self, draws: Vec<Option<crate::sampler::Draw>>) {
         self.row_draws = draws;
+    }
+    /// Wherever it draws them.
+    fn lays_rows(&self) -> bool {
+        self.draws_rows()
+    }
+    fn lay(&mut self, laid: Vec<Option<crate::sampler::Proc>>) {
+        self.row_laid = laid;
+    }
+    fn choose(&mut self, l: &crate::sched::Launched, rows: Vec<crate::sched::Choice>) -> Result<()> {
+        self.choose_behind(l.tag, rows)
+    }
+    fn guess_draws(&mut self, of: Vec<(i32, crate::sampler::GuessDraws)>) {
+        self.tell_draws(of)
+    }
+    fn check_guesses(&mut self, of: Vec<Option<crate::sampler::Checked>>) {
+        self.tell_checks(of)
     }
     /// An expert cache's end of a step owed for QUIET_EVERY steps launched ahead (`land_step`): the next step is launched after this one lands.
     fn quiet(&self) -> bool {
@@ -4851,7 +5345,7 @@ impl ModelStep for Dyn {
     /// hold them compressed.
     fn room_for(&self, tokens: usize, giving: &[i32]) -> Option<usize> {
         let giving: Vec<usize> = giving.iter().filter_map(|&s| usize::try_from(s).ok()).collect();
-        self.paged.as_ref().and_then(|p| p.pages.room_for(tokens.min(self.ctx), self.chunk, &giving))
+        self.paged.as_ref().and_then(|p| p.pages.room_for(tokens.min(self.ctx), self.one, &giving))
     }
     fn resize_experts(&mut self, share: f64) -> Result<u64> {
         self.resize_experts_of(share)
@@ -4983,7 +5477,10 @@ impl ModelStep for Dyn {
         self.kv12_lost().unwrap_or(crate::kv::Lost { overflow: true, ..Default::default() })
     }
     fn release(&mut self, pages: &[i32]) -> Result<()> {
+        self.head_let_go()?;
         for &p in pages {
+            #[cfg(feature = "dev")]
+            self.given_on()?;
             // (a slot being copied back from the host: the copy done first)
             self.swap_settle(p as usize)?;
             self.empty(p as usize)?;
@@ -5111,9 +5608,9 @@ impl ModelStep for Dyn {
 
     fn held_by_name(&self, keys: &[u128]) -> usize {
         match &self.paged {
-            Some(pg) if self.cuts() => pg.pages.fit(keys, self.chunk) * BLOCK,
+            Some(pg) if self.cuts() => pg.pages.fit(keys, self.one) * BLOCK,
             Some(pg) if self.pooled() => {
-                snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.fit(&keys[..j], self.chunk))
+                snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.fit(&keys[..j], self.one))
             }
             _ => 0,
         }
@@ -5123,9 +5620,9 @@ impl ModelStep for Dyn {
     fn window_lost(&mut self, slot: i32, keys: &[u128], held: usize) -> usize {
         let Some(pg) = self.paged.as_ref().filter(|pg| pg.pages.loses_windows() && self.shares_starts()) else { return 0 };
         let whole = if self.cuts() {
-            pg.pages.whole(keys, self.chunk) * BLOCK
+            pg.pages.whole(keys, self.one) * BLOCK
         } else {
-            snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.whole(&keys[..j], self.chunk))
+            snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.whole(&keys[..j], self.one))
         };
         if whole > held {
             self.paged.as_mut().expect("above").pages.runs_again(slot as usize, whole);
@@ -5140,7 +5637,7 @@ impl ModelStep for Dyn {
             return Ok(0);
         }
         self.settle_slot(t)?;
-        let chunk = self.chunk;
+        let chunk = self.one;
         if self.cuts() {
             let n = self.paged.as_mut().expect("paged").pages.adopt(t, keys, chunk);
             if n > 0 {
@@ -5179,7 +5676,7 @@ impl ModelStep for Dyn {
             return Ok(0);
         }
         self.settle_slot(t)?;
-        let chunk = self.chunk;
+        let chunk = self.one;
         let to_n = if self.cuts() {
             self.paged.as_mut().expect("paged").pages.share(f, t, upto, chunk)
         } else {
@@ -5274,14 +5771,14 @@ impl ModelStep for Dyn {
         }
         let marked = self.snap_n.get(s).copied().filter(|&m| m > 0 && m <= upto);
         // (or where its states and the rows it holds beside them reach: a reply that ended while a step past its end was on its way)
-        let whole = |to: usize| self.paged.as_ref().is_some_and(|pg| pg.pages.cut_len(s, to, self.chunk) == to);
+        let whole = |to: usize| self.paged.as_ref().is_some_and(|pg| pg.pages.cut_len(s, to, self.one) == to);
         let within = self.held.on() && self.held.reaches(s, n, upto) && whole(upto);
         let to = match (upto > 0 && upto < n, self.cuts() || within, marked) {
             (true, true, _) => upto,
             (true, false, Some(m)) => m,
             _ => 0,
         };
-        let chunk = self.chunk;
+        let chunk = self.one;
         let kept = match (&self.paged, to) {
             (_, 0) => 0,
             (Some(pg), _) => pg.pages.cut_len(s, to, chunk),
@@ -5317,7 +5814,7 @@ impl ModelStep for Dyn {
     /// (`Pages::grow_from`).
     fn grow(&mut self, slot: i32, upto: usize) -> Result<bool> {
         self.settle_slot(slot as usize)?;
-        let (n, chunk) = (self.seq_n(slot as usize), self.chunk);
+        let (n, chunk) = (self.seq_n(slot as usize), self.one);
         // (12-bit pages: a slab for every page its next pass writes, else the newest sequence is paused: `kv12_room`)
         if !self.kv12_room(slot as usize, n, upto)? {
             return Ok(false);
@@ -5425,6 +5922,9 @@ mod tests {
         assert_eq!((bucket(5, 6), bucket(6, 6), bucket(3, 6)), (Some(6), Some(6), Some(4)));
         assert_eq!([16, 17, 24, 25, 32, 33, 48, 49, 64].map(|n| bucket(n, 64)), [16, 24, 24, 32, 32, 48, 48, 64, 64].map(Some));
         assert_eq!((bucket(17, 20), bucket(33, 40)), (Some(20), Some(40)));
+        // (a step's time is kept by the rows it is run in: the sizes `draft::Pace` keeps apart are these)
+        let sizes: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| bucket(n, BLOCK_ROWS)).chain([1]).collect();
+        assert!(sizes.iter().eq(crate::draft::LADDER.iter()), "{sizes:?}");
     }
 
     /// A model's passes of 17 rows and more are held to each row's bits where at most a sixth of its matrices' entries would be slower for it: Gemma 4 12B's are but for the layers' query, key and value matrix (8,192 rows) where that is
@@ -5438,6 +5938,18 @@ mod tests {
         assert!(holds_more_rows(area(&[(3840, 4096)]), 0) && holds_more_rows(5, 1));
         assert!(!holds_more_rows(area(&[(2688, 4096), (4608, 2688)]), area(&[(10304, 2688)])));
         assert!(!holds_more_rows(4, 1) && !holds_more_rows(0, 0) && !holds_more_rows(0, 7));
+    }
+
+    /// The prompts of a pass are the sequences behind its rows that decode, and a graph's step has none, however many of its rows are padding: the first pass of every graph, before a server's first request, is of padding
+    /// rows alone and has one part.
+    #[test]
+    fn a_graphs_padding_rows_have_no_part() {
+        // (two rows that decode, then two prompts; a prompt alone)
+        assert_eq!((behind_lead(&['a', 'b', 'c', 'd'], 2), behind_lead(&['a'], 0)), (&['c', 'd'][..], &['a'][..]));
+        let without: [(&[char], usize); 5] = [(&['a', 'b', 'c'], 3), (&['a', 'b', 'c'], 4), (&['a'], 2), (&['a'], 64), (&[], 0)];
+        for (parts, lead) in without {
+            assert!(behind_lead(parts, lead).is_empty(), "{parts:?} {lead}");
+        }
     }
 
     /// A step of rows that decode alone is one graph where every operation is capturable: it acts row by row, or takes the step's rows at once, each through its own
@@ -5555,6 +6067,12 @@ mod tests {
         assert!(b[0] >= 257 && b[1] >= 97 && (b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1]) as u64 <= budget, "{b:?}");
         // (a budget that holds no sequence: as many tokens' blocks, as before)
         assert_eq!(pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &one), pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]));
+        // (a context of 1,024 tokens inside the window, for one user: a sliding group's 65 blocks and a full group's 64, which is what a plan counts, are held by exactly their bytes)
+        let (per, keep, one) = ([2048, 1024], [None, Some(4096)], [seq_blocks(None, 1024, BLOCK), seq_blocks(Some(4096), 1024, BLOCK)]);
+        assert_eq!(one, [65, 65]);
+        let budget = (BLOCK * (64 * per[0] + 65 * per[1])) as u64;
+        assert_eq!(pool_blocks(budget, &per, &[BLOCK, BLOCK], &keep, &one, &one), [64, 65]);
+        assert_eq!(pool_blocks(budget + (BLOCK * per[0]) as u64, &per, &[BLOCK, BLOCK], &keep, &one, &one), [65, 65]);
     }
 }
 
@@ -5774,7 +6292,7 @@ mod step_room_tests {
         assert_eq!([1, 8, 32].map(|u| step_rows(u, Some(Guesses::Alone))), [8, 8, 32]);
         assert_eq!([1, 8, 32].map(|u| step_rows(u, None)), [1, 8, 32]);
         // (a draft head's guesses: a row for each, whatever the step's rows are to the last bit, or within those that keep it)
-        let head = |users: usize, most| step_rows(users, Some(Guesses::ByHead { most, beside: crate::plan::head_places(users, most) }));
+        let head = |users: usize, most| step_rows(users, Some(Guesses::ByHead { most, beside: crate::plan::head_places(users, most, 3) }));
         assert_eq!([1, 4, 8, 16, 32].map(|u| head(u, HEAD_ROWS)), [4, 16, 32, 64, 64]);
         assert_eq!([1, 4, 8, 16, 32].map(|u| head(u, 48)), [4, 16, 32, 48, 48]);
         assert_eq!([1, 8, 32].map(|u| head(u, 16)), [4, 16, 32]);
@@ -5782,9 +6300,23 @@ mod step_room_tests {
         let guesses = |users: usize, experts| {
             rows_with_guesses((users, false), head(users, guessed_rows(true, experts, EXACT_ROWS)).min(HEAD_ROWS), true, experts, true, EXACT_ROWS) - users
         };
-        let places = |users: usize| crate::plan::head_places(users, HEAD_ROWS).min(HEAD_ROWS - users);
+        let places = |users: usize| crate::plan::head_places(users, HEAD_ROWS, 3).min(HEAD_ROWS - users);
         assert_eq!([1, 4, 8, 16, 32].map(|u| guesses(u, true)), [1, 4, 8, 16, 32].map(places));
         assert_eq!([1, 4, 8, 16].map(|u| guesses(u, false)), [3, 12, 8, 0]);
+        // (a GPU that takes every guess: three for each of 1 to 64 sequences, beside experts or none, a prompt in the same step or not, however few rows its products take as few)
+        for (experts, few, prompt) in [(true, EXACT_ROWS, false), (false, EXACT_ROWS, false), (false, crate::skinny::MOST_ROWS, true)] {
+            let most = FewRows { most: few, tiles: true }.guessed(experts, true);
+            let guesses = |users: usize| rows_with_guesses((users, prompt), head(users, most).min(head_rows(true)), true, true, true, few) - users;
+            assert_eq!([1, 4, 8, 16, 32, 64].map(guesses), [3, 12, 24, 48, 96, 192]);
+        }
+    }
+
+    /// A whole GPU of the generation where every guess was measured to pay takes them all; a slice of one, and every other class, chooses by the times.
+    #[test]
+    fn a_whole_hopper_gpu_takes_every_guess() {
+        use crate::fold::{ADA, GEFORCE, HOPPER, L4, L40S};
+        assert!([114, 132].map(|sms| takes_every_guess(HOPPER, sms)) == [true; 2] && !takes_every_guess(HOPPER, 60));
+        assert!([80, 86, ADA, L4 + ADA, L40S + ADA, GEFORCE + ADA, 100, 120, GEFORCE + 86, GEFORCE + 120].iter().all(|&code| !takes_every_guess(code, 144)));
     }
 
     /// A model without experts guesses in steps of as many rows as its products take as few: 48 on a GPU where these were measured. Not in steps of the rows that keep their own pass's bits, which are 16
@@ -5793,16 +6325,18 @@ mod step_room_tests {
     fn a_step_with_guesses_holds_the_rows_that_are_taken_as_few_not_those_that_keep_their_own_bits() {
         let rows = |most, tiles| FewRows { most, tiles };
         let shared = rows(crate::skinny::MOST_ROWS, true);
-        assert_eq!((shared.guessed(false), shared.own_bits(), shared.same_bits()), (48, 16, 64));
-        assert_eq!([4, 8, 16].map(|users| crate::plan::head_places(users, shared.guessed(false))), [12, 24, 36]);
+        assert_eq!((shared.guessed(false, false), shared.own_bits(), shared.same_bits()), (48, 16, 64));
+        assert_eq!([4, 8, 16].map(|users| crate::plan::head_places(users, shared.guessed(false, false), 3)), [12, 24, 36]);
         // (where every reply is to be the reply alone the tile makes no product, and as many rows keep their own bits)
         let alone = rows(crate::skinny::MOST_ROWS, false);
-        assert_eq!((alone.guessed(false), alone.own_bits(), alone.same_bits()), (48, 48, 48));
+        assert_eq!((alone.guessed(false, false), alone.own_bits(), alone.same_bits()), (48, 48, 48));
         // (a GPU, or a model's shapes, whose products take no more than 16 rows as few)
         for tiles in [false, true] {
             let r = rows(EXACT_ROWS, tiles);
-            assert_eq!((r.guessed(false), r.own_bits(), r.same_bits()), (16, 16, 16));
-            assert_eq!([r, shared].map(|r| r.guessed(true)), [HEAD_ROWS; 2]);
+            assert_eq!((r.guessed(false, false), r.own_bits(), r.same_bits()), (16, 16, 16));
+            assert_eq!([r, shared].map(|r| r.guessed(true, false)), [HEAD_ROWS; 2]);
+            // (a block draft model's guesses are made whether a step checks them or not: a block for every sequence, beside experts or none)
+            assert_eq!([false, true].map(|experts| r.guessed(experts, true)), [BLOCK_ROWS; 2]);
         }
     }
 }

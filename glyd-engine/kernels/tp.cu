@@ -31,6 +31,7 @@ __device__ __forceinline__ unsigned long long tp_ns() {
 }
 
 extern "C" __global__ void __launch_bounds__(256) tp_gather(const uint4* src, int rows, int sl8, uint4* dst, long long ld8, int rank, int n, const unsigned long long* tab, unsigned int* flags, unsigned int* ctr, long long sub16) {
+    waits_first();
     const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
     __shared__ unsigned int seq;
     if (tid == 0) seq = ctr[b] + 1;
@@ -88,6 +89,7 @@ extern "C" __global__ void __launch_bounds__(256) tp_gather(const uint4* src, in
 // blocks][sub words]); ctr as tp_gather's (the two take turns on a stream's sequence). A word of this staging is written only by gathers of this kind, with
 // sequence numbers below the current one, and the staging starts at zero, so a word from before never reads as this gather's.
 extern "C" __global__ void __launch_bounds__(256) tp_gather_ll(const uint4* src, int rows, int sl8, uint4* dst, long long ld8, int rank, int n, const unsigned long long* tab, unsigned int* ctr, long long sub) {
+    waits_first();
     const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
     const unsigned int s = ctr[b] + 1;
     __syncthreads();
@@ -133,6 +135,7 @@ extern "C" __global__ void __launch_bounds__(256) tp_gather_ll(const uint4* src,
 // tp_spread: the slices of every GPU as NCCL gathers them, one GPU's after another (src [n][rows, sl8]), into dst's rows (ld8 vectors apart), GPU q's at columns
 // q sl8.
 extern "C" __global__ void __launch_bounds__(256) tp_spread(const uint4* src, int rows, int sl8, uint4* dst, long long ld8, int n) {
+    waits_first();
     const long long one = (long long)rows * sl8, total = one * n;
     for (long long v = (long long)blockIdx.x * blockDim.x + threadIdx.x; v < total; v += (long long)gridDim.x * blockDim.x) {
         const long long q = v / one, i = v % one;

@@ -1,7 +1,7 @@
 //! Recurrent states written now and then.
 //!
-//! A row that reads its sequence's whole state and writes it back moves the state twice (the gated delta rule's of a 27B model: 151 MB each way), though it adds a hundredth of that. So a row leaves
-//! its notes instead: what it adds, in a ring of its sequence's. The state is written once in a few rows, and the rows since then, the held ones, are run again in registers before a step's own
+//! A row that reads its sequence's whole state and writes it back moves the state twice (the gated delta rule's of a 27B model: 151 MB each way), though it adds a hundredth of that; and a row of a
+//! token guessed ahead has a place of its own to write to. So a row leaves its notes instead: what it adds, in a ring of its sequence's. The state is written once in a few rows, and the rows since then, the held ones, are run again in registers before a step's own
 //! (kernels/causal_conv.h `HeldStates`). Run again they give the values the rows gave, so the state is the same bits whenever it is written.
 //!
 //! A sequence holds its states, the tokens they are after (`Seq::written`; None: all it has) and the ring. The note of the token at position p is in the ring's row p mod its rows, so the held rows
@@ -11,7 +11,8 @@
 //! a client that went): it writes them after the rows that have landed. So a sequence can go on from wherever its tokens end. A token guessed to
 //! follow the sequence's own rides so too: where it is not kept, the sequence has fewer tokens, and that is all.
 //!
-//! Every operation of a description that goes on from a state takes its rows so, or none does (`notes`): the gated delta rule, and the states that are a sequence's last inputs (`inputs`).
+//! Every operation of a description that goes on from a state takes its rows so, or none does (`notes`): the gated delta rule, the selective scan, and the states that are a sequence's last
+//! inputs (`inputs`).
 use super::{ModelDesc, Op};
 use crate::dev::Buf;
 use crate::ffi::{err, Result};
@@ -19,11 +20,11 @@ use crate::ffi::{err, Result};
 /// The most rows a step runs again (kernels/causal_conv.h `HELD`).
 pub(super) const BACK: usize = crate::kern::HELD;
 
-/// The state of `op` that is its sequence's last inputs, where its kernels take notes: which, a row's bf16 values and the rows it holds. The delta rule's convolution, and the n-gram
+/// The state of `op` that is its sequence's last inputs, where its kernels take notes: which, a row's bf16 values and the rows it holds. The delta rule's convolution and the scan's, and the n-gram
 /// embedding's last ids (an int two bf16 values wide) and convolution (four streams of `hidden`). A note is the row's input: none is run again, each is read where it is.
 pub(super) fn inputs(op: &Op, hidden: usize) -> Option<(usize, usize, usize)> {
     match *op {
-        Op::GdnConv { state, cd, .. } => Some((state, cd, 3)),
+        Op::GdnConv { state, cd, .. } | Op::MambaConv { state, cd, .. } => Some((state, cd, 3)),
         Op::NgramRows(x) => Some((x.hist, 2, x.order - 1)),
         Op::NgramAdd(x) => x.conv.map(|c| (c.state, 4 * hidden, (c.taps_n - 1) * c.dilation)),
         _ => None,
@@ -37,6 +38,7 @@ pub(super) fn notes(d: &ModelDesc) -> std::result::Result<Vec<usize>, String> {
         match (op, inputs(op, d.hidden)) {
             (_, Some((state, values, _))) => out[state] = values * 2,
             (&Op::GdnDelta { state, nk, nv, .. }, _) => (out[state], worth) = (crate::kern::noted_bytes(nk, nv), true),
+            (&Op::MambaScan { state, nh, ng, .. }, _) if scans_hold() => (out[state], worth) = (crate::kern::scan_noted_bytes(nh, ng), true),
             _ if op.states().is_empty() => {}
             _ => return Err(format!("the kernels of its operation {} take no notes", super::rows::op_name(op))),
         }
@@ -46,6 +48,11 @@ pub(super) fn notes(d: &ModelDesc) -> std::result::Result<Vec<usize>, String> {
         None if worth => Ok(out),
         None => Err("its states are its last inputs alone".into()),
     }
+}
+
+/// Whether the selective scan's rows are held: always, but where a development build is told to write its states at every step (GLYD_ENGINE_HELD_SCAN=0).
+fn scans_hold() -> bool {
+    crate::tune!("GLYD_ENGINE_HELD_SCAN").is_none_or(|v| v != "0")
 }
 
 /// The most rows a sequence has in a step: its own, and where guesses ride in the steps (`guesses`) up to seven of tokens guessed to follow it.
@@ -184,6 +191,12 @@ impl Held {
     /// The bytes of every ring.
     pub fn room(&self) -> usize {
         self.rings.as_ref().map_or(0, |b| b.bytes)
+    }
+
+    /// The row of a guessed token that was not kept is left among the held ones from now on (`Plant::Refused`), or none is: for checks.
+    #[cfg(feature = "dev")]
+    pub fn plant_refused(&mut self, on: bool) {
+        self.plant = if on { Plant::Refused } else { Plant::None };
     }
 
     /// Whether this engine's sequences hold rows.
@@ -360,6 +373,31 @@ mod tests {
                 (1..=3).rev().map(|b| if b <= held { ring + 4 * ((first + held - b) % 9) as u64 } else { state + 4 * (3 - (b - held)) as u64 }).collect();
             assert_eq!(got, want, "first {first}, held {held}");
         }
+    }
+
+    /// A state-space layer has notes for both of its states: the inputs of its convolution, and what a row adds to the scan's.
+    #[test]
+    fn a_selective_scans_rows_are_held() {
+        let mut scans = 0;
+        for f in ["nemotron_h_config.json", "nemotron_h_moetoy_config.json"] {
+            let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(f)).unwrap();
+            let c = crate::nemotron::ConfigNemotronH::parse(&text, f, None).unwrap();
+            // (a shape the executor does not run has no description)
+            let Ok(d) = super::super::nemotron::describe(&c, &super::super::Stage::whole(c.layers)) else { continue };
+            let notes = notes(&d).unwrap();
+            for op in d.layers.iter().flatten() {
+                match *op {
+                    Op::MambaConv { state, cd, .. } => assert_eq!(notes[state], 2 * cd, "{f}"),
+                    // (a head's 64 inputs and its decay, and a group's 128 of B as bf16, in whole pieces of 16 bytes)
+                    Op::MambaScan { state, nh, ng, .. } => {
+                        assert_eq!((notes[state], notes[state] % 16), (4 * (nh * 65).next_multiple_of(4) + 256 * ng, 0), "{f}");
+                        scans += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(scans > 0, "no description with such a layer");
     }
 
     /// Sequences that begin together write their states in different steps.

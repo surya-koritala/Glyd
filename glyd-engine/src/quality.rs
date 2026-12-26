@@ -31,7 +31,7 @@ const PREFIXES: usize = 48;
 /// The paragraphs a model continues as the reply of a chat, a blank line between them: this project's own public documentation's, each of 200 characters or
 /// more, cut after 100, 200, 400 or 800 characters in turn. Fixed here, so that a change of the documentation moves no figure. Many starts, not four: 192
 /// prefixes of four texts share four first tokens, and on a model that is unsure of a text's start one of those tokens weighs on all 48 of its text.
-const PARAGRAPHS: &str = include_str!("quality_paragraphs.txt");
+pub(crate) const PARAGRAPHS: &str = include_str!("quality_paragraphs.txt");
 /// What the user of that chat asks for.
 const CHAT_ASKS: &str = "Write a page of plain text.";
 /// The floor on raw text past which a model is judged as the reply of a chat: half the strictest level's bar (kestrel's 0.02), past which the floor would be

@@ -664,7 +664,8 @@ jobs:
       # (.github/scripts/check-one-ci.sh); a job that a pull request can start goes to a self-hosted runner only behind the fork guard
       # (.github/scripts/check-runs-on.sh); the runner scaler's own test; the result jobs' decision on made-up results (.github/scripts/ci-result.sh); the rolling
       # issue's on a made-up GitHub (.github/scripts/main-checks.sh: a job lost with its machine opens nothing); every check of the GPU tests in a part their
-      # matrix has (.github/scripts/gpu-parts.sh: a step of a part that is not there would run in none); their syntax
+      # matrix has (.github/scripts/gpu-parts.sh: a step of a part that is not there would run in none); the check of a release's packages for NOTICE on
+      # made-up packages (.github/scripts/notice-in-packages.sh); their syntax
       # and expressions (actionlint, pinned and checked). A broken file in .github/workflows breaks the workflow that has it, and nothing else notices.
       - name: Workflow files (one workflow, the fork guard, the scaler's test, the result check's test, the rolling issue's test, the GPU tests' parts, actionlint)
         id: workflows
@@ -680,6 +681,7 @@ jobs:
           bash .github/scripts/main-checks.sh selftest
           bash .github/scripts/crates.sh --selftest
           bash .github/scripts/winwords.sh --selftest
+          bash .github/scripts/notice-in-packages.sh --selftest
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint

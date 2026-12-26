@@ -476,11 +476,11 @@ pub trait Gen {
     }
 }
 
-/// A chat prompt's ids: of its segments where the tokenizer makes them so (Qwen4's: `qwen4_chat::ids`), else of its text whole.
+/// A chat prompt's ids: of its segments where the tokenizer makes them so (Qwen4's: `qwen4_chat::ids`), else of its text whole; the turns read before are not read again (`Tok::encode_turns`).
 fn ids_of(tok: &Tok, text: &str, messages: &[Message], o: &crate::chat::Options) -> Result<Vec<u32>> {
-    match crate::qwen4_chat::ids(tok, text, &crate::chat::messages_json(messages), o) {
+    match crate::qwen4_chat::ids(tok, text, &crate::chat::messages_json(messages), o, 0) {
         Some(ids) => Ok(ids),
-        None => tok.encode_with(text, false),
+        None => tok.encode_turns(text, 0),
     }
 }
 

@@ -26,7 +26,7 @@
   "gemma4_12b_config.json": {
     "blocks": 96,
     "tensors": 666,
-    "kinds": "18b9a0917d274a73",
+    "kinds": "a36a790cca87297e",
     "weights": "3c9abac351475bc3",
     "plan": "554563afe378e6b5",
     "family": "Gemma4"
@@ -826,7 +826,7 @@
   "headers/gemma-4-12B-it.json": {
     "blocks": 96,
     "tensors": 666,
-    "kinds": "18b9a0917d274a73",
+    "kinds": "a36a790cca87297e",
     "weights": "3c9abac351475bc3",
     "plan": "554563afe378e6b5",
     "family": "Gemma4"
@@ -962,7 +962,7 @@
   "runtime/gemma4_model.json": {
     "blocks": 4,
     "tensors": 29,
-    "kinds": "b06e080b87b2b7e3",
+    "kinds": "e7500f1568bfd2a8",
     "weights": "fefa98c6cfe451b2",
     "plan": "08600e1c0bf15f27",
     "family": "Gemma4"

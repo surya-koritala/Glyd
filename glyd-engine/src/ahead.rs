@@ -29,6 +29,42 @@ pub struct Ahead {
     idle: f32,
     /// A pass's time a prompt token, by the power of two of its prompt tokens.
     passes: [f32; 20],
+    /// The straight line of the passes' times by their prompt tokens.
+    line: Line,
+    /// For checks that give the steps their times: a pass's own is not taken.
+    #[cfg(test)]
+    pub still: bool,
+}
+
+/// The straight line through the last some 32 passes that hold prompts, by the least squares: their number, prompt tokens, time and products, each pass counting less than the one after it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Line {
+    n: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    xy: f64,
+}
+
+impl Line {
+    const KEPT: f64 = 31.0 / 32.0;
+
+    fn saw(&mut self, tokens: f64, ns: f64) {
+        let new = [1.0, tokens, ns, tokens * tokens, tokens * ns];
+        for (sum, v) in [&mut self.n, &mut self.x, &mut self.y, &mut self.xx, &mut self.xy].into_iter().zip(new) {
+            *sum = *sum * Self::KEPT + v;
+        }
+    }
+
+    /// The prompt tokens that take as long as a pass's part that is the same whatever its tokens. None: too few passes, or of too like sizes, to tell the two apart.
+    fn fixed(&self) -> Option<f64> {
+        let spread = self.n * self.xx - self.x * self.x;
+        if self.n < 4.0 || spread < self.x * self.x / 16.0 {
+            return None;
+        }
+        let token = (self.n * self.xy - self.x * self.y) / spread;
+        (token > 0.0).then(|| (self.y / token - self.x) / self.n)
+    }
 }
 
 impl Ahead {
@@ -48,7 +84,22 @@ impl Ahead {
 
     /// A pass of `tokens` prompt tokens (and its rows) took `ns`.
     pub fn pass_took(&mut self, tokens: usize, ns: u64) {
-        mean(&mut self.passes[Self::size(tokens)], ns as f32 / tokens.max(1) as f32);
+        #[cfg(test)]
+        if self.still {
+            return;
+        }
+        let seen = &mut self.passes[Self::size(tokens)];
+        // (one far off the others counts here too as four times what a pass of its size takes)
+        let most = if *seen > 0.0 { 4.0 * *seen as f64 * tokens as f64 } else { f64::MAX };
+        mean(seen, ns as f32 / tokens.max(1) as f32);
+        self.line.saw(tokens as f64, (ns as f64).min(most));
+    }
+
+    /// The prompt tokens that take as long as the part of a pass that is the same whatever its tokens (the weights read once), by the passes that ran; `class`, what is known of the GPU's class, until they
+    /// say it, and never further from it than four times either way.
+    pub fn fixed(&self, class: usize) -> f32 {
+        let class = class as f64;
+        self.line.fixed().map_or(class, |f| f.clamp(class / 4.0, class * 4.0)) as f32
     }
 
     /// The time a pass of `tokens` prompt tokens is expected to take; None: none of its size was seen.
@@ -121,6 +172,24 @@ mod tests {
         assert!(near < LOOK && near > Duration::from_millis(1), "{near:?}");
         assert!(a.rest(ns, Duration::from_millis(331), true).is_none() && a.rest(ns, Duration::from_millis(331), false).is_some());
         assert!(a.rest(1e6, Duration::ZERO, false).is_none());
+    }
+
+    /// The part of a pass that is the same whatever its tokens, in prompt tokens: the class's word until passes of unlike sizes say it, and then no further from it than four times.
+    #[test]
+    fn the_fixed_part_of_a_pass_is_told_by_passes_of_unlike_sizes() {
+        let seen = |passes: &[(usize, u64)]| {
+            let mut a = Ahead::default();
+            passes.iter().cycle().take(12).for_each(|&(n, ns)| a.pass_took(n, ns));
+            a.fixed(1024)
+        };
+        assert_eq!((Ahead::default().fixed(1024), Ahead::default().fixed(0)), (1024.0, 0.0));
+        assert_eq!(seen(&[(1000, 40 * MS)]), 1024.0);
+        // (15 ms and 20 us a token: 750 tokens)
+        let line = [500, 1000, 1500, 2000].map(|n| (n, 15 * MS + n as u64 * MS / 50));
+        assert!((seen(&line) - 750.0).abs() < 1.0, "{}", seen(&line));
+        // (no fixed part, and nearly nothing else)
+        assert_eq!(seen(&[500, 1000, 2000].map(|n| (n, n as u64 * MS / 50))), 256.0);
+        assert_eq!(seen(&[500, 1000, 2000].map(|n| (n, 100 * MS + n as u64 * MS / 1000))), 4096.0);
     }
 
     /// A step of 3 ms with a tenth of one on the host is launched ahead, one of 20 ms is not, and none is before the host's part is known.

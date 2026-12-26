@@ -19,6 +19,8 @@ For a release `vX.Y.Z`, on its GitHub release page:
 | `glyd-vX.Y.Z.cdx.json`, `glyd-engine-vX.Y.Z.cdx.json` | the same SBOM as CycloneDX JSON, for tools that read that form |
 | `glyd-vX.Y.Z.spdx.json`, `glyd-engine-vX.Y.Z.spdx.json` | an SBOM (SPDX 2.3) of the source the files were built from (the Rust crates in `Cargo.lock`) |
 
+Each tarball, zip, wheel and package of kernels holds `LICENSE` and `NOTICE`, the credits of the work of others that is in it (the releases up to v0.43.0 hold `LICENSE` alone).
+
 Also, for every file listed in the `SHA256SUMS*`: a GitHub [build provenance attestation](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)
 and an SBOM attestation, stored by GitHub. The wheels on PyPI carry PyPI's own attestations (trusted publishing), shown on each file's page there.
 

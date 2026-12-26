@@ -19,10 +19,11 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
     let num = |name: &str, default: usize| -> Result<usize> { a.num(name, default) };
     let made = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: num("ctx", 4096)?, chunk: num("chunk", 512)?, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: num("ctx", 4096)?, chunk: num("chunk", 512)?, part: 0, graph: true, device: 0, layout };
             load_dyn(case, Path::new(dir), &o, level)
         }
-        None => random_dyn_with(case, level, tag, &DynOpts { ctx: num("ctx", 1024)?, chunk: num("chunk", 64)?, graph: true, device: 0, layout }).map(|x| x.0),
+        None => random_dyn_with(case, level, tag, &DynOpts { ctx: num("ctx", 1024)?, chunk: num("chunk", 64)?, part: 0, graph: true, device: 0, layout })
+            .map(|x| x.0),
     };
     let refused = |why: &str| -> Result<Option<Dyn>> {
         if a.has("refuse") && why.contains("--exact-replies") {
@@ -451,8 +452,8 @@ fn replies(
     };
     // (rows recorded without the routers' choices traced: the passes run as a server's do, graphs and all)
     let mut s = Sched::new(step, k).recording(true).recording_rows(true).tracing_choices(false);
-    // (the prompts `gap` rounds apart, in the cache scope `salt`: a scope of its own finds nothing of the runs before it; `drawn`: at temperature 0.8, each request its seed)
-    let ask = |s: &mut Sched<&mut dyn ModelStep>, ps: &[Vec<u32>], gap: usize, salt: u64, drawn: bool| -> Result<Vec<Got>> {
+    // (the prompts `gap` rounds apart, in the cache scope `scope`: a scope of its own finds nothing of the runs before it; `drawn`: at temperature 0.8, each request its seed)
+    let ask = |s: &mut Sched<&mut dyn ModelStep>, ps: &[Vec<u32>], gap: usize, scope: u64, drawn: bool| -> Result<Vec<Got>> {
         if let Some(r) = s.rows.as_mut() {
             r.clear();
         }
@@ -468,7 +469,7 @@ fn replies(
                 resumed: Default::default(),
                 cached: c.clone(),
                 created: Default::default(),
-                salt,
+                scope,
                 pin: 0,
                 priority: 0,
                 key: 0,

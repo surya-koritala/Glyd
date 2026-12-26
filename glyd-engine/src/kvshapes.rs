@@ -1,12 +1,14 @@
 //! A known answer for the lossless KV cache of every head dimension the library holds (128, 256 and 512 channels; 256 and 512 are held as two and four of the page's heads of 128): bf16 keys and values made on the host
 //! (in the windows of their channels, and out of them, and with every kind of special value), written through `glyd_gpu_kv_write`, read back through `glyd_gpu_kv_gather` and compared bit for bit with what was written, and
 //! the decode attention (`glyd_gpu_kv_decode`) and the prompt attention (`glyd_gpu_kv_prefill`) against attention computed on the host from the same values; a batch of sequences in one decode
-//! call against each alone and against a bf16 cache (`decode_batch`). No model: `glyd-engine kvshapes`, in the GPU job.
+//! call against each alone and against a bf16 cache (`decode_batch`), and the rows of one conversation read together against each read alone (`joined`). No model: `glyd-engine kvshapes`, in the GPU job.
 //! `glyd-engine kvprefill` times the prompt attention against the unpack of the pages to a bf16 ring and the bf16 kernel on it.
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{KvGeom, Lib, Result, KV_ONE_STREAM};
 use crate::gpu_ops::GpuOps;
+
+mod joined;
 
 struct Rng(u64);
 
@@ -116,8 +118,10 @@ fn shape(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
     let geom = KvGeom { heads: h as i64, dim: d as i64, arena: A, page_stride: page, escape: escape.ptr, nchunks, raw: raw.ptr, nslabs };
     let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (h * 1000 + d) as u64);
     let mut bad = 0;
-    for (label, far, wild) in [("tame", 15, 0), ("wild", 15, 5)] {
-        let (k, v) = (values(&mut r, n, h, d, far, wild), values(&mut r, n, h, d, far, wild));
+    // (the third kind for the decode attention's sake: among `values`' far keys one is so large that its token takes the whole softmax, and no output then shows whether the others were read)
+    for (label, far, wild) in [("tame", 15, 0), ("wild", 15, 5), ("tame, none far above", 15, 0)] {
+        let mut made = || if label.ends_with("above") { near(&mut r, n, h, d, far) } else { values(&mut r, n, h, d, far, wild) };
+        let (k, v) = (made(), made());
         let (kb, vb) = (bases(&k, n, h, d), bases(&v, n, h, d));
         let (kbuf, vbuf) = (Buf::new(2 * k.len())?, Buf::new(2 * v.len())?);
         kbuf.write(0, &k)?;
@@ -264,7 +268,7 @@ fn shape(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
                     needed += (tight > 1.0) as usize;
                 }
                 let fine = off == 0 && needed <= rounding_allowed(got.len());
-                println!("{} {h} heads x {d}, {g} queries to a head, {len} tokens from {first}: decode attention, {off} of {} values past 1.5% + 0.002 + 2^-8 of their terms (worst {worst:.2} of the bound), {needed} needed the 2^-8 term (at most {})", if fine { "ok  " } else { "FAIL" }, got.len(), rounding_allowed(got.len()));
+                println!("{} {h} heads x {d}, {g} queries to a head, {label}, {len} tokens from {first}: decode attention, {off} of {} values past 1.5% + 0.002 + 2^-8 of their terms (worst {worst:.2} of the bound), {needed} needed the 2^-8 term (at most {})", if fine { "ok  " } else { "FAIL" }, got.len(), rounding_allowed(got.len()));
                 if !fine {
                     bad += 1;
                 }
@@ -330,7 +334,13 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
     }
     // (each sequence's keys and values; the pages written through the table; a bf16 cache of the pool's places, the places past a sequence's end infinities and not-a-numbers)
     let w = h * d;
-    let kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (values(&mut r, s.0, h, d, 15, 0), values(&mut r, s.0, h, d, 15, 0))).collect();
+    // (`near`: every token has a part of the softmax, so that one left out shows)
+    let mut kv: Vec<(Vec<u16>, Vec<u16>)> = BATCH.iter().map(|s| (near(&mut r, s.0, h, d, 15), near(&mut r, s.0, h, d, 15))).collect();
+    // (every second channel's values have one sign, so that its outputs are as large as their terms. A mean over a few such tokens with signs of their own is far smaller than its terms, and the
+    // rounding of the probabilities is then most of its difference from the host's. The other channels keep their signs: there a token left out shows)
+    for (_, v) in kv.iter_mut() {
+        v.iter_mut().enumerate().filter(|(i, _)| i % 2 == 0).for_each(|(i, x)| *x = (*x & 0x7FFF) | (((i % d) / 2 % 2) as u16) << 15);
+    }
     let (mut kc, mut vc) = (vec![0u16; blocks * 16 * w], vec![0u16; blocks * 16 * w]);
     for (i, x) in kc.iter_mut().chain(vc.iter_mut()).enumerate() {
         *x = [0x7FC0, 0x7F80, 0xFF80, 0xFFC1][i % 4];
@@ -569,6 +579,41 @@ fn decode_batch(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize, round: bool)
                 if bf16 { ", over the bf16 cache" } else { "" }
             ),
         );
+    }
+    // (a bf16 cache that begins inside a 16-byte line, which the kernel would read from the line's start: refused in words, by the engine and by the library's own call, and nothing written)
+    for (what, kc, vc) in [("keys", kcb.ptr + 4, vcb.ptr), ("values", kcb.ptr, vcb.ptr + 8)] {
+        for library in [false, true] {
+            let o3 = Buf::zeroed(2 * rows * width)?;
+            let (cache, seqs, heads) = ((kc, vc, t2b.ptr, 2 * stride as i64, 0), (l2b.ptr, f2b.ptr, rows as i64, splits), (h as i64, g as i64, d as i64));
+            // SAFETY: as above; the call is to be refused before it reads or writes.
+            let r = unsafe {
+                if library {
+                    lib.library_kv_decode_bf16(
+                        q2b.ptr,
+                        width as i64,
+                        cache,
+                        seqs,
+                        heads,
+                        (scale, round),
+                        o3.ptr,
+                        width as i64,
+                        (ws2.ptr, ws2_bytes),
+                        dev.stream,
+                    )
+                } else {
+                    lib.kv_decode_bf16(q2b.ptr, width as i64, cache, seqs, heads, (scale, round), o3.ptr, width as i64, (ws2.ptr, ws2_bytes), dev.stream)
+                }
+            };
+            let said = r.err().map(|e| e.to_string()).unwrap_or_default();
+            let written = read(&o3)?.iter().filter(|&&x| x != 0).count();
+            say(
+                said.contains(&format!("the cache's {what} begin")) && written == 0,
+                format!(
+                    "{what} that begin inside a 16-byte line, {}: {written} values written, the answer \"{said}\"",
+                    if library { "the library's call" } else { "the engine's call" }
+                ),
+            );
+        }
     }
     lib.kv_floor_set(0)?;
     Ok(bad == 0)
@@ -1018,7 +1063,17 @@ fn prefill(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
     let (kcache, vcache) = (Buf::new(2 * kp.len())?, Buf::new(2 * vp.len())?);
     kcache.write(0, &kp)?;
     vcache.write(0, &vp)?;
+    // (the tiles copied ahead, on any GPU whose blocks have the room; a GPU whose prompts take them has it)
+    let tiles = crate::kern::prompt_attn::PromptTiles::made(dev)?;
     let mut bad = 0;
+    if tiles.is_none() {
+        let takes = crate::kern::prompt_attn::PromptTiles::load(dev)?.is_some();
+        println!(
+            "{} {h} heads x {d}: prompt attention in tiles over unpacked pages: not on this GPU, whose blocks have no room for them",
+            if takes { "FAIL" } else { "    " }
+        );
+        bad += takes as usize;
+    }
     for ch in cases {
         let o = Buf::zeroed(2 * ch.n * qw)?;
         let rows = ch.rows.then_some((kbuf.ptr + (2 * ch.start) as u64 * w as u64, w, vbuf.ptr + (2 * ch.start) as u64 * w as u64, w));
@@ -1063,6 +1118,71 @@ fn prefill(lib: &Lib, dev: &Dev, h: usize, d: usize, g: usize) -> Result<bool> {
             println!("     the first: row {}, query head {hq}, channel {c}: {x} where the host's is {w:.5}", ch.start + t);
         }
         // (the chunk's rows given, as the executor gives them, and no sinks: the bf16 cache's prompt attention, held to the pages' bit for bit; the pages are lossless)
+        if let Some(tiles) = tiles.as_ref().filter(|_| !ch.sinks && ch.cap == 0.0) {
+            // the tiles over the ring that the executor unpacks a pass's pages into, over a bf16 cache of the same values, and over a ring whose second block holds the first's tokens
+            let pos = Buf::new(4 * ch.n)?;
+            pos.write(0, &(ch.start as i32..(ch.start + ch.n) as i32).collect::<Vec<i32>>())?;
+            let run = |(kc, vc, tab, cap): (u64, u64, u64, usize)| -> Result<Vec<u16>> {
+                let o = Buf::zeroed(2 * ch.n * qw)?;
+                let a = crate::dynamic::attn::AttnArgs {
+                    d: d as i32,
+                    n: ch.n as i32,
+                    nq: (h * g) as i32,
+                    nk: h as i32,
+                    window: ch.window as i32,
+                    cap: cap as i32,
+                    os: qw as i32,
+                    q_scale: 1.0,
+                    scale: scale as f32,
+                    sl2: crate::dynamic::attn::sl2(scale as f32),
+                    qo: qbuf.ptr + (2 * ch.start * qw) as u64,
+                    kc,
+                    vc,
+                    tab,
+                    kpos: pos.ptr,
+                    out: o.ptr,
+                    ..Default::default()
+                };
+                // SAFETY: as above.
+                unsafe { tiles.launch(dev.stream, &a)? };
+                dev.sync()?;
+                let mut got = vec![0u16; ch.n * qw];
+                o.read(0, &mut got)?;
+                Ok(got)
+            };
+            let b0 = if ch.window > 0 { (ch.start + 1).saturating_sub(ch.window) / 16 } else { 0 };
+            let b1 = (ch.start + ch.n).div_ceil(16);
+            let sb = b1 - b0 + 1;
+            let ring = |pages: &[i32]| -> Result<(Buf, Buf)> {
+                let (at, row) = (Buf::new(4 * pages.len())?, 16 * 2 * h * d);
+                at.write(0, pages)?;
+                let (k, v) = (Buf::zeroed(sb * row)?, Buf::zeroed(sb * row)?);
+                for b in b0..b1 {
+                    let to = (b % sb * row) as u64;
+                    // SAFETY: as above.
+                    unsafe { lib.kv_unpack(&geom, pool.ptr, kbase.ptr, vbase.ptr, at.ptr + 4 * b as u64, 1, k.ptr + to, v.ptr + to, dev.stream)? };
+                }
+                dev.sync()?;
+                Ok((k, v))
+            };
+            let mut moved = table.clone();
+            moved[b0 + 1] = moved[b0];
+            let ((k1, v1), (k2, v2)) = (ring(&table)?, ring(&moved)?);
+            let (paged, cached, wrong) =
+                (run((k1.ptr, v1.ptr, 0, sb * 16))?, run((kcache.ptr, vcache.ptr, bt.ptr, blocks * 16))?, run((k2.ptr, v2.ptr, 0, sb * 16))?);
+            let differ = |x: &[u16]| x.iter().zip(&cached).filter(|(x, y)| x != y).count();
+            let (off, seen) = (differ(&paged), differ(&wrong));
+            println!(
+                "{} {h} heads x {d}, {g} queries to a head, rows {}..{} (window {}): in tiles over the unpacked pages, {off} of {} values not the bits over a bf16 cache; with a block unpacked beside its place {seen} ({})",
+                if off == 0 && seen > 0 { "ok  " } else { "FAIL" },
+                ch.start,
+                ch.start + ch.n,
+                ch.window,
+                paged.len(),
+                if seen > 0 { "seen" } else { "NOT SEEN" }
+            );
+            bad += (off != 0 || seen == 0) as usize;
+        }
         if ch.rows && !ch.sinks {
             let o2 = Buf::zeroed(2 * ch.n * qw)?;
             // SAFETY: as above.
@@ -1267,9 +1387,10 @@ pub fn decode_bench(a: &crate::args::Args) -> Result<()> {
 }
 
 /// `kvprefill [--chunk 256] [--prefixes 0,1024,4096,8192] [--reps 20]`: a chunk's prompt attention at gemma-4-12B's shapes (its sliding layers: 8 kv heads of 256, 16 query
-/// heads, a window of 1,024; its global ones: 1 of 512, 16 query heads), three ways: the pages unpacked to a bf16 ring (`kv12_stage`) and the bf16 kernel
+/// heads, a window of 1,024; its global ones: 1 of 512, 16 query heads), at 2 of 256 with 16 query heads and at 8 of 128 with 32, three ways: the pages unpacked to a bf16 ring (`kv12_stage`) and the bf16 kernel
 /// (glyd_gpu_kv_prefill_bf16) on it, `glyd_gpu_kv_prefill` on the pages and the chunk's rows (the executor's path), and the bf16 kernel alone on a ring of every token (what bf16
-/// pages cost); the milliseconds of each, and how many outputs of the other two are not the pages' bits (the kernel is one, the values the same).
+/// pages cost); the milliseconds of each, and how many outputs of the other two are not the pages' bits (the kernel is one, the values the same); and where the GPU has them, the tiles copied ahead
+/// (src/kern/prompt_attn.rs) on the ring of the unpacked pages, which round no score.
 pub fn bench(a: &crate::args::Args) -> Result<()> {
     const A: i64 = 15;
     let dev = Dev::new(0)?;
@@ -1278,7 +1399,8 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
     let (n, reps) = (a.num("chunk", 256usize)?, a.num("reps", 20usize)?);
     let prefixes: Vec<usize> = a.flag("prefixes").unwrap_or("0,1024,4096,8192").split(',').filter_map(|x| x.trim().parse().ok()).collect();
     println!("{}: a chunk of {n} rows, {reps} runs each (ms a call)", dev.name);
-    for (h, d, nq, window) in [(8usize, 256usize, 16usize, 1024usize), (1, 512, 16, 0)] {
+    let tiles = crate::kern::prompt_attn::PromptTiles::load(&dev)?;
+    for (h, d, nq, window) in [(8usize, 256usize, 16usize, 1024usize), (1, 512, 16, 0), (2, 256, 16, 0), (8, 128, 32, 0)] {
         for &prefix in &prefixes {
             let total = prefix + n;
             let blocks = total.div_ceil(16);
@@ -1396,6 +1518,30 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
             let t_pages = time(&pages)?;
             // (the keys of every token in a bf16 ring of the sequence's length: the family's kernel as bf16 pages run it, less their table's reads)
             let t_bf = time(&|| family(kbuf.ptr, vbuf.ptr, total, o_bf.ptr))?;
+            let pos = Buf::new(4 * n)?;
+            pos.write(0, &(prefix as i32..total as i32).collect::<Vec<i32>>())?;
+            let o_tiles = Buf::zeroed(2 * n * qw)?;
+            let ask = crate::dynamic::attn::AttnArgs {
+                d: d as i32,
+                n: n as i32,
+                nq: nq as i32,
+                nk: h as i32,
+                window: window as i32,
+                cap: (sb * 16) as i32,
+                os: qw as i32,
+                scale: 1.0,
+                sl2: crate::dynamic::attn::sl2(1.0),
+                q_scale: 1.0,
+                qo: qbuf.ptr,
+                kc: stk.ptr,
+                vc: stv.ptr,
+                kpos: pos.ptr,
+                out: o_tiles.ptr,
+                ..Default::default()
+            };
+            // SAFETY: buffers made here of the sizes the kernel reads and writes, let go after the timer has waited for the stream.
+            let t_tiles = tiles.as_ref().map(|t| time(&|| unsafe { t.launch(s, &ask) })).transpose()?;
+            let by_tiles = t_tiles.map_or(String::new(), |t| format!(" (tiles {t:.3}, with the unpacking {:.3})", t_unpack + t));
             let (mut x, mut y, mut z) = (vec![0u16; n * qw], vec![0u16; n * qw], vec![0u16; n * qw]);
             o_stage.read(0, &mut x)?;
             o_pages.read(0, &mut y)?;
@@ -1403,7 +1549,7 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
             let (stage_differ, bf_differ) = (x.iter().zip(&y).filter(|(a, b)| a != b).count(), z.iter().zip(&y).filter(|(a, b)| a != b).count());
             let what = format!("{h} x {d} ({nq} query heads{}), prefix {prefix:>5}", if window > 0 { format!(", window {window}") } else { String::new() });
             println!(
-                "{what}: unpack {t_unpack:.3} + the bf16 kernel {t_fa:.3} = {:.3}; kv_prefill {t_pages:.3} ({:+.1}%); bf16 ring {t_bf:.3}; outputs not the pages' bits: {stage_differ} unpacked, {bf_differ} bf16 ring, of {}",
+                "{what}: unpack {t_unpack:.3} + the bf16 kernel {t_fa:.3} = {:.3}{by_tiles}; kv_prefill {t_pages:.3} ({:+.1}%); bf16 ring {t_bf:.3}; outputs not the pages' bits: {stage_differ} unpacked, {bf_differ} bf16 ring, of {}",
                 t_unpack + t_fa,
                 100.0 * (t_pages / (t_unpack + t_fa) - 1.0),
                 x.len()
@@ -1425,6 +1571,20 @@ pub fn run() -> Result<bool> {
     // layout's (2 x 256, 4) and heads of 128
     for (h, d, g, round) in [(8, 256, 2, true), (1, 512, 8, true), (2, 256, 4, false), (4, 128, 8, false)] {
         ok &= decode_batch(&lib, &dev, h, d, g, round)?;
+    }
+    // a step's rows of one conversation read together: the same layers', a window of 1,024 as one of 100 tokens, a row's query heads in one call's sequences or two
+    for (shape, parts, window, round) in [
+        ((8, 256, 2), 1, 100, true),
+        ((1, 512, 8), 2, 0, true),
+        ((2, 256, 4), 1, 0, false),
+        ((4, 128, 8), 1, 0, false),
+        ((8, 128, 4), 1, 100, false),
+        ((8, 128, 1), 1, 0, false),
+    ] {
+        // (the floor a model's decode sets, and the GPU's own: a plan of few shares, by the call's sequences and kv heads)
+        for floor in [32, 0] {
+            ok &= joined::check(&lib, &dev, shape, parts, (window, floor), round)?;
+        }
     }
     // the prompt attention: gemma-4-12B's sliding (8 x 256, 2 queries a head) and global (1 x 512, 16) layers among them
     for (h, d, g) in [(8, 128, 4), (4, 256, 4), (8, 256, 2), (1, 512, 16), (2, 512, 4)] {
@@ -1468,29 +1628,35 @@ mod tests {
         assert_eq!((rounding_allowed(50), rounding_allowed(100), rounding_allowed(4096)), (1, 1, 40));
     }
 
-    /// An index proof on paper, which runs no kernel (the kernel's own values are what `kvshapes` holds on a GPU): the two closures below are this test's, so a
-    /// change to the kernel cannot fail it. The bf16 decode's values (gpu/glyd_gpu_kernels.h `bf16_words`, then `transpose8x8` in attn_kernel): a lane reads words 8 i + q and 8 i + 4 + q of the page's tokens g and g + 8, as
-    /// it reads the keys, and one 8 x 8 transpose (movmatrix .trans: lane l holds row l / 4, columns 2 (l % 4) and the next, the first in the low half, before and after) makes each
-    /// of V^T's fragments, which the kernel read a value at a time before: f[i].x channel 16 i + g of tokens 2 q and 2 q + 1, .y the channel 8 on, .z and .w the tokens 8 on.
+    /// An index proof on paper, which runs no kernel (the kernel's own values are what `kvshapes` holds on a GPU): the closures below are this test's, so a change to the kernel cannot fail it. The
+    /// bf16 decode's page (gpu/glyd_gpu_kernels.h `bf16_rows`, `tile_put`, `tile_frag`): a lane reads channels 8 (l % 16) on of tokens 2 j + l / 16, puts them in a row of the tile a token, and
+    /// takes the products' fragments from it with ldmatrix (lane l names a row; the four matrices' rows are lanes 0-7, 8-15, 16-23 and 24-31's; lane l then holds row l / 4, columns 2 (l % 4)
+    /// and the next, the first in the low half; .trans the same of each matrix turned): the keys' .x, .z of tokens l / 4 and .y, .w 8 on, channels 16 i + 2 q (.x, .y) and 8 on; the values' .x, .y
+    /// of tokens 2 q and the next and .z, .w 8 on, channels 16 i + g (.x, .z) and 8 on.
     #[test]
-    fn the_values_words_transposed_are_the_gathered_fragments() {
+    fn a_page_put_down_in_rows_gives_the_keys_and_the_turned_values() {
         let v = |t: usize, c: usize| (t * 128 + c) as u32; // (a page's values [16 tokens][128 channels], each its own)
-        let word = |t: usize, w: usize| v(t, 2 * w) | v(t, 2 * w + 1) << 16;
-        let trans = |w: [u32; 32]| -> [u32; 32] {
-            let m = |r: usize, c: usize| (w[4 * r + c / 2] >> (16 * (c % 2))) & 0xFFFF;
-            std::array::from_fn(|l| m(2 * (l % 4), l / 4) | m(2 * (l % 4) + 1, l / 4) << 16)
-        };
+        let mut tile = [[u32::MAX; 128]; 16];
+        for (j, l, c) in (0..8).flat_map(|j| (0..32).flat_map(move |l| (0..8).map(move |c| (j, l, c)))) {
+            tile[2 * j + l / 16][8 * (l % 16) + c] = v(2 * j + l / 16, 8 * (l % 16) + c);
+        }
         for i in 0..8 {
-            // (the words bf16_words gives a lane (g, q) = (l / 4, l % 4): .x row g word 8 i + q, .y word 8 i + 4 + q, .z and .w row g + 8)
-            let read = |row8: usize, w4: usize| trans(std::array::from_fn(|l| word(l / 4 + row8, 8 * i + w4 + l % 4)));
-            let (x, y, z, w) = (read(0, 0), read(0, 4), read(8, 0), read(8, 4));
+            // (matrix m's row r, column c: from the address lane 8 m + r names)
+            let at = |m: usize, r: usize, c: usize| tile[(8 * m + r) % 16][16 * i + 8 * ((8 * m + r) / 16) + c];
             for l in 0..32 {
                 let (g, q) = (l / 4, l % 4);
-                let gathered = |t: usize, c: usize| v(t, c) | v(t + 1, c) << 16;
-                assert_eq!(x[l], gathered(2 * q, 16 * i + g), "x, step {i}, lane {l}");
-                assert_eq!(y[l], gathered(2 * q, 16 * i + 8 + g), "y, step {i}, lane {l}");
-                assert_eq!(z[l], gathered(8 + 2 * q, 16 * i + g), "z, step {i}, lane {l}");
-                assert_eq!(w[l], gathered(8 + 2 * q, 16 * i + 8 + g), "w, step {i}, lane {l}");
+                let plain = |m: usize| at(m, g, 2 * q) | at(m, g, 2 * q + 1) << 16;
+                let turned = |m: usize| at(m, 2 * q, g) | at(m, 2 * q + 1, g) << 16;
+                let key = |t: usize, c: usize| v(t, c) | v(t, c + 1) << 16;
+                let value = |t: usize, c: usize| v(t, c) | v(t + 1, c) << 16;
+                let c = 16 * i + 2 * q;
+                assert_eq!([0, 1, 2, 3].map(plain), [key(g, c), key(g + 8, c), key(g, c + 8), key(g + 8, c + 8)], "keys, step {i}, lane {l}");
+                let c = 16 * i + g;
+                assert_eq!(
+                    [0, 2, 1, 3].map(turned),
+                    [value(2 * q, c), value(2 * q, c + 8), value(8 + 2 * q, c), value(8 + 2 * q, c + 8)],
+                    "values, step {i}, lane {l}"
+                );
             }
         }
     }

@@ -78,6 +78,7 @@ rm -rf "$out"
 mkdir -p "$out"
 cp "$program" "$out/"
 cp "$root/LICENSE" "$out/LICENSE" # (Glyd's: the patches and files of this folder)
+cp "$root/NOTICE" "$out/NOTICE"   # (Glyd's credits, which name OpenCode)
 cp "$src/LICENSE" "$out/LICENSE-OpenCode"
 licence=$work/bun-licence-$BUN.md
 [ -f "$licence" ] || { curl -fsSL --retry 3 -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }

@@ -3148,7 +3148,7 @@ GLYD_GPU_INTERNAL int glyd_gpu_attn_decode(const uint16_t* q, int64_t D, const u
 
 // The lossless 12-bit KV cache (kvc, above): its C API (glyd_gpu.h says what each takes).
 static constexpr size_t KV_CNT_BYTES = 1 << 20;  // the decode workspace's counters (a u32 a (sequence, kv head)), first in it
-// The partials' maxima and sums (two floats each) after the counters, rounded up to 16 bytes: the partial outputs after them are read as float4 (merge_head), so an odd
+// The partials' maxima and sums (two floats each) after the counters, rounded up to 16 bytes: the partial outputs after them are read as float4 (merge_part), so an odd
 // count of partials would leave them 8 bytes off.
 static constexpr int64_t kv_ml_floats(int64_t partials) { return (partials * 2 + 3) / 4 * 4; }
 static bool kv_pipe() {  // the attention kernel loading the next page ahead (GLYD_KV_PIPE=1; not by default: it takes 219 registers of the 168 and an SM holds 2 of its CTAs where it holds 3, which measured as fast on an L4 and
@@ -3406,7 +3406,7 @@ GLYD_GPU_INTERNAL int glyd_gpu_kv_decode_bf16(const uint16_t* q, int64_t q_strid
     if (!B) return 0;
     if (glyd_gpu_kv_decode_workspace(B, H, G, D, splits, &need) || !fits(workspace, workspace_bytes, need)) return cudaErrorInvalidValue;
     if (!q || !kc || !vc || !seq_lens || !out || (!block_table && (cap < 1 || cap > INT32_MAX)) || q_stride < H * G * D || out_stride < H * G * D || q_stride % 2 || (uintptr_t)q % 4 ||
-        (uintptr_t)kc % 4 || (uintptr_t)vc % 4)
+        (uintptr_t)kc % 16 || (uintptr_t)vc % 16)
         return cudaErrorInvalidValue;
     uint32_t* ws_cnt = (uint32_t*)workspace;
     float* ws_ml = (float*)((uint8_t*)workspace + KV_CNT_BYTES);

@@ -1,0 +1,1 @@
+- Beside a draft head or a draft model, a request with `tools`, with `bad_words`, or with a grammar that holds from the end of its thinking on has its tokens chosen on the GPU for as long as none of these is in force, as other requests have, and its guesses are made and kept the same way.
