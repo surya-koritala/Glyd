@@ -9,6 +9,7 @@ use crate::dev::{Buf, Ev, Side};
 use crate::ffi::{Result, Stream};
 #[cfg(feature = "dev")]
 use check::Event;
+use std::cell::Cell;
 
 /// The most rows of a pass whose launches go beside others: past them each fills the GPU by itself.
 pub(crate) const ROWS: usize = 64;
@@ -27,6 +28,7 @@ pub(crate) enum Place {
 
 /// The places taken, [`Place`]: on a whole Hopper GPU (`hopper`), where they were made for, a layer's shared expert. Not a small product, though it was made for the same: neither the launch behind the fork nor the
 /// one behind the join can begin before what is queued before it has ended, an event being no kernel, and those two waits are longer than a small product that begins early itself, one behind the other.
+/// A shared expert's launches of 1 to 16 rows are such products too, and stay on the engine's own stream for the same reason (`few`; src/dynamic/aside.rs `aside_of`).
 /// GLYD_ENGINE_ASIDE (a development build's): 0 none, `shared` and `products` each alone, 1 both on any GPU.
 pub(crate) fn asked(switch: Option<&str>, hopper: bool) -> [bool; 2] {
     match switch {
@@ -38,6 +40,11 @@ pub(crate) fn asked(switch: Option<&str>, hopper: bool) -> [bool; 2] {
     }
 }
 
+/// Whether products that begin early by themselves go there all the same: only where the switch names the second stream.
+fn few(switch: Option<&str>) -> bool {
+    matches!(switch, Some("shared" | "1"))
+}
+
 /// The second stream, its events and its room.
 pub struct Aside {
     side: Side,
@@ -46,6 +53,7 @@ pub struct Aside {
     ws: Buf,
     done: Buf,
     places: [bool; 2],
+    few: Cell<bool>,
     #[cfg(feature = "dev")]
     check: check::Check,
 }
@@ -60,6 +68,7 @@ impl Aside {
             ws: Buf::zeroed(ws.max(16))?,
             done: Buf::zeroed(4 << 18)?,
             places,
+            few: Cell::new(few(crate::tune!("GLYD_ENGINE_ASIDE").as_deref())),
             #[cfg(feature = "dev")]
             check: Default::default(),
         })
@@ -71,6 +80,11 @@ impl Aside {
             return false;
         }
         self.places[place as usize]
+    }
+
+    /// Whether launches go there that would begin early on the engine's own stream.
+    pub(crate) fn has_early(&self) -> bool {
+        self.few.get()
     }
 
     pub(crate) fn stream(&self) -> Stream {
@@ -241,6 +255,11 @@ pub(crate) mod check {
             self.check.off.set(out);
         }
 
+        /// From here on launches go beside others at 1 to 16 rows too, or as the switch says.
+        pub(crate) fn early_too(&self, too: bool) {
+            self.few.set(too || super::few(crate::tune!("GLYD_ENGINE_ASIDE").as_deref()));
+        }
+
         pub(crate) fn plant(&self, plant: Option<Plant>) -> Result<()> {
             if plant.is_some() && self.check.slow.get().is_none() {
                 let _ = self.check.slow.set(Buf::new(FILL)?);
@@ -298,6 +317,7 @@ mod tests {
         assert_eq!(asked(Some("shared"), true), [true, false]);
         assert_eq!(asked(Some("products"), true), [false, true]);
         assert_eq!(asked(Some("1"), false), [true, true]);
+        assert_eq!([None, Some("0"), Some("products"), Some("shared"), Some("1")].map(few), [false, false, false, true, true]);
         assert_eq!((Place::SharedExpert as usize, Place::Product as usize), (0, 1), "`asked` names them in this order");
     }
 }

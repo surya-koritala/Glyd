@@ -16,7 +16,7 @@
 //!
 //! `--of beside`: the same check of launches on a second stream beside others (src/aside.rs): a layer's shared expert beside its routed ones, a small product beside a larger one. It has two events a place, and
 //! each has its plant (`shared-fork`, `shared-join`, `product-fork`, `product-join`): the second stream begun behind an earlier fork than its own, so that it reads an input that is not made yet, and the engine's
-//! own stream sent on before the second one has written what is read next.
+//! own stream sent on before the second one has written what is read next. The second stream then has the shared expert's launches at 1 to 16 rows too, which an engine keeps on its own (src/dynamic/aside.rs).
 //!
 //! `--of prepare`: the same check of a step's rows prepared for an indexer and for the attention over its picks in one launch (src/kern/picks.rs `Picks::prepare`) against three, whose plant (`pool-norm`) is a pool
 //! normed by the queries' weights.
@@ -322,6 +322,7 @@ fn told_with(e: &mut Dyn, plan: &Plan, graphs: bool, fault: Option<Fault>) -> Re
     }
     if let Some(a) = e.beside() {
         a.plant(if let Some(Fault::Beside(p)) = fault { Some(p) } else { None })?;
+        a.early_too(plan.of == Of::Beside);
         a.ran();
     }
     let mut passes = || e.watched(plant, |e| e.graphs_anew(graphs).and_then(|()| run(e, plan)));

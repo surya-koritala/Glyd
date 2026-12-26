@@ -882,6 +882,11 @@ impl SkinnyKern {
         lagging(rows, cols, m, self.sms)
     }
 
+    /// Whether the products of 1 to 16 rows on Hopper begin before the launch before them has ended.
+    pub(crate) fn early(&self) -> bool {
+        self.begins != Begins::After
+    }
+
     /// Whether this is a whole Hopper GPU, where a model's description chooses no product but for exact replies (`Dyn::skinny_takes`).
     pub fn hopper(&self) -> bool {
         self.hopper

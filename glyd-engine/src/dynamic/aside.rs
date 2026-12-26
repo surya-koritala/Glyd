@@ -1,5 +1,8 @@
 //! What goes on a second stream beside the rest of a pass of this engine (src/aside.rs): a layer's shared expert, and a small product beside a larger one of the same input (a delta rule's gates beside its
 //! queries, keys, values and output gate). By the kinds of the layer's operations, the shapes of the matrices, the pass's rows and the GPU's class.
+//!
+//! Not where the products begin before the launch before them has ended (`begins_early`: those of 1 to 16 rows on Hopper): the second stream costs two events, neither of which lets the launch behind it begin early, and
+//! what it gives is that a launch need not wait for the end of another, which such products have on the engine's own stream.
 
 use super::choice::Way;
 use super::pieces::Mode;
@@ -17,6 +20,11 @@ pub(super) fn stands_aside(way: Way) -> bool {
         Way::First | Way::Whole | Way::Tile | Way::Few | Way::Sixteens | Way::Library => true,
         Way::Step | Way::Many | Way::Decoded => false,
     }
+}
+
+/// Whether the kernels of `way` are launched to begin before the launch before them has ended (`skinny::Begins`), where the engine has them do so.
+fn begins_early(way: Way) -> bool {
+    matches!(way, Way::First | Way::Whole)
 }
 
 /// The products `a` and `b`, one operation behind the other, where they read the same rows and neither writes what the other reads or writes: their matrices, `b`'s input and its output.
@@ -91,8 +99,11 @@ impl Dyn {
         }
         // (a matrix of the model's own may be one that is decoded into memory first, which a shared expert's never is: `lin_by`)
         let apart = place == Place::SharedExpert;
-        let goes = |p: &PackBuf| p.tp_rows == 0 && self.way_of(p, n, apart).is_ok_and(stands_aside);
-        packs.iter().all(|p| goes(p)).then_some(a)
+        let ways = packs.iter().map(|p| if p.tp_rows == 0 { self.way_of(p, n, apart).ok() } else { None }).collect::<Option<Vec<Way>>>()?;
+        if apart && self.skinny.early() && !a.has_early() && ways.iter().all(|&w| begins_early(w)) {
+            return None;
+        }
+        ways.into_iter().all(stands_aside).then_some(a)
     }
 
     /// The product of the second of `stages`, a layer's from the one that runs next, where it goes beside the first's: neither has steps joined to it, no adapter is added to it, and nobody reads the pass
@@ -133,5 +144,7 @@ mod tests {
     fn no_kernel_whose_blocks_wait_for_all_of_them_stands_aside() {
         let ways = [Way::First, Way::Whole, Way::Tile, Way::Few, Way::Sixteens, Way::Library, Way::Step, Way::Many, Way::Decoded];
         assert_eq!(ways.map(stands_aside), [true, true, true, true, true, true, false, false, false]);
+        // (and those that need no second stream, since they begin early on the engine's own)
+        assert_eq!(ways.map(begins_early), [true, true, false, false, false, false, false, false, false]);
     }
 }
