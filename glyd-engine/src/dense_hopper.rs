@@ -458,6 +458,8 @@ pub struct DenseHopper {
     deals: bool,
     /// Whether the clusters that share a tile add it up together where there are enough of them (`adds_together`; false where a development build leaves it to the last to come, GLYD_ENGINE_MANY_ADDERS=last).
     together: bool,
+    /// Whether a tile's sums go to their places by one tensor copy, while the block goes on with its next tile (false where a development build asks for each thread's own writes, GLYD_ENGINE_MANY_COPIED=0). No bit turns on it.
+    copied: bool,
     /// The stages after which the sums of a prompt's rows are begun anew (`many_run`).
     anew: i32,
     sms: u32,
@@ -722,6 +724,7 @@ impl DenseHopper {
         let on = !off(many);
         let deals = !off(crate::tune!("GLYD_ENGINE_MANY_DEALT"));
         let together = crate::tune!("GLYD_ENGINE_MANY_ADDERS").as_deref() != Some("last");
+        let copied = !off(crate::tune!("GLYD_ENGINE_MANY_COPIED"));
         let anew = crate::tune!("GLYD_ENGINE_MANY_ANEW");
         let Some(anew) = many_run(anew.as_deref()) else {
             return err(format!("GLYD_ENGINE_MANY_ANEW={}: the inputs of a sum, a power of two from 64 on, or 0", anew.unwrap_or_default()));
@@ -779,6 +782,7 @@ impl DenseHopper {
             on,
             deals,
             together,
+            copied,
             anew,
             sms,
             blocks,
@@ -1025,11 +1029,13 @@ impl DenseHopper {
         let deal = if self.deals && dealt(tiles, m.div_ceil(t.rows), at_once, cols / 64) { 1 + rounds(tiles, at_once) as i32 } else { 0 };
         let together = (self.together && adds_together(tiles - (deal - 1).max(0) as usize * at_once, at_once)) as i32;
         let grid = blocks_run * t.cluster;
-        let (n, c, m) = (rows as i32, cols as i32, m as i32);
+        // (a warpgroup's sums of a tile: as many outputs as the block has by both, or all of them for half the rows where the tile is a tall one)
+        let sums = CudaDevice::tensor_map_out(y, (rows as u64, m as u64, rows as u64 * 2), ((t.outputs / 2) as u32, t.rows as u32))?;
+        let (n, c, m, copied) = (rows as i32, cols as i32, m as i32, self.copied as i32);
         if t.cluster == 1 {
-            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together);
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together, sums, copied);
         }
-        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together);
+        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together, sums, copied);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
 

@@ -1,6 +1,6 @@
 //! NVIDIA's side of `vendor`: libcuda's driver API, cuBLAS, NCCL, and the driver's calls that AMD has no like of or that the engine does not use there.
 
-use crate::device::TensorMap;
+use crate::device::{Boxes, TensorMap};
 use crate::ffi::{cu, dl, table, CuFunction, Driver, Error, Kind, Result, Stream};
 use crate::plan::Vendor;
 use std::ffi::{c_int, c_uint, c_void};
@@ -146,13 +146,17 @@ pub fn ipc_open(handle: &str) -> Result<u64> {
     Ok(at)
 }
 
-/// `Device::tensor_map`.
-pub fn tensor_map(base: u64, (cols, rows, row_bytes): (u64, u64, u64), (box_cols, box_rows): (u32, u32)) -> Result<TensorMap> {
+/// `Device::tensor_map` and `tensor_map_out`.
+pub fn tensor_map(base: u64, (cols, rows, row_bytes): (u64, u64, u64), (box_cols, box_rows): (u32, u32), of: Boxes) -> Result<TensorMap> {
     let h = hopper()?;
     let mut map = TensorMap([0; 16]);
     let (dims, strides, boxes, unit) = ([cols, rows], [row_bytes], [box_cols, box_rows], [1u32, 1]);
+    let (swizzle, ahead) = match of {
+        Boxes::Bf16 => (3, 3),
+        Boxes::Out => (0, 0),
+    };
     // SAFETY: the map the driver writes, 128 bytes at an address aligned to 64 at least (the driver's rule for it); the arrays of the rank's lengths.
-    // 9: bf16, 0: no interleave, 3: the 128-byte swizzle, 3: L2's 256-byte promotion, 0: no NaN fill.
+    // 9: bf16; 0: no interleave; 3: the 128-byte swizzle and 0: none; 3: L2's 256-byte promotion and 0: none; 0: no NaN fill.
     unsafe {
         cu(
             "cuTensorMapEncodeTiled",
@@ -166,8 +170,8 @@ pub fn tensor_map(base: u64, (cols, rows, row_bytes): (u64, u64, u64), (box_cols
                 boxes.as_ptr(),
                 unit.as_ptr(),
                 0,
-                3,
-                3,
+                swizzle,
+                ahead,
                 0,
             ),
         )?

@@ -6,7 +6,7 @@
 //! The runtime is the computer's own (the `hip-runtime-amd` package of ROCm 6.4 or later), else the one a release has beside its packages of kernels (src/amd.rs).
 //! The few compute units inside a processor are none of the GPUs it shows, unless they are asked for (`shown`).
 
-use crate::device::TensorMap;
+use crate::device::{Boxes, TensorMap};
 use crate::ffi::{dl, err, CuFunction, Driver, Result, Stream};
 use crate::plan::Vendor;
 use std::ffi::{c_int, c_uint, c_void};
@@ -62,8 +62,8 @@ pub fn shared_pool(total: u64, at: Option<&str>) -> crate::shared::Pool {
     crate::shared::amd_pool(total, at.and_then(|at| crate::shared::carve_out(std::path::Path::new("/sys"), at)))
 }
 
-/// `Device::tensor_map`.
-pub fn tensor_map(_: u64, _: (u64, u64, u64), _: (u32, u32)) -> Result<TensorMap> {
+/// `Device::tensor_map` and `tensor_map_out`.
+pub fn tensor_map(_: u64, _: (u64, u64, u64), _: (u32, u32), _: Boxes) -> Result<TensorMap> {
     err("tensor maps are Hopper's: not on AMD's GPUs")
 }
 

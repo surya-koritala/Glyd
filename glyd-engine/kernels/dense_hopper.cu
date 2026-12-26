@@ -4,7 +4,8 @@
 // After the dense product of humming (humming-kernels 0.1.21, https://github.com/vllm-project/humming, Apache License 2.0: include/humming/kernel/humming_ws.cuh, and what its tuner picks for this GPU,
 // humming/tune/sm90.py). Taken from it: one block a processor for the whole launch, with a thread that only feeds beside warpgroups that decode the codes of 16 columns from shared memory straight into the registers wgmma
 // reads the weights from; the next columns' codes read while the present ones multiply (here decoded too); tiles of up to 176 rows of x by 256 outputs, as few of them as the rows need; blocks in clusters that read their
-// rows of x from memory once for all; and the registers shared out between the feeding threads and the multiplying ones. Changed here: the weights in our packs' own steps, no second order of them stored; two forms of scale
+// rows of x from memory once for all; a prompt's sums that go out of a tile by one tensor copy while the next tile is multiplied (include/humming/epilogue/gmem_writer.cuh); and the registers shared out between the feeding
+// threads and the multiplying ones. Changed here: the weights in our packs' own steps, no second order of them stored; two forms of scale
 // by one source; the rest of the tiles that are dealt out whole (include/humming/scheduler.cuh, for passes of several tiles of rows: `many`) cut in runs of equal parts, as are the shorter passes; and a tile that several
 // blocks share added up from places of their own in the blocks' order, where humming adds as they come: the same sum in every run.
 //
@@ -16,6 +17,13 @@
 // began with, or the others wait for ever: `Form` counts them.
 
 namespace dh {
+// A box of a block's shared memory, row behind row, to its place in a matrix by one tensor copy (src/device.rs `tensor_map_out`): what lies past the matrix is not written. The copy is on its way when this returns; `out_is_read` waits until the
+// box may be written again.
+__device__ __forceinline__ void copy_out(const CUtensorMap* map, uint32_t from, int col, int row) {
+    asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];\ncp.async.bulk.commit_group;\n" ::"l"((uint64_t)map), "r"(from), "r"(col), "r"(row) : "memory");
+}
+__device__ __forceinline__ void out_is_read() { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+
 // ROWS rows of x by WG * 128 outputs a block (WG warpgroups multiply, two row blocks of 64 outputs each), CL blocks a cluster side by side along the outputs, at most MOST stages in shared memory. EXACT: the layout whose
 // scales have twelve bits of their own form (glib::Int4H); else a scale is a bf16 (glib::Int4, Int5 and Int6, by BITS).
 // TOGETHER, a step's: a tile that several blocks share is added up by all of them, each a share of it, and the matrix goes to the tensor cores two pieces of 16 columns to a commit, one after the other to the same sums (PAIR),
@@ -290,11 +298,12 @@ __device__ __forceinline__ void exact_weights(uint32_t nibbles, uint2 low, uint3
 // those of another, so that a weight is read once for every group, each time long after the last. At 1 + r every block has r whole tiles first, as many as every other, block b the tiles b, b + blocks and so on, and the tiles of
 // all groups of rows by the same outputs lie side by side: the blocks that read the same weights do so at the same moment, and the GPU's memory is asked for them once. What is left over is cut in runs among all blocks. (The
 // order is that of humming-kernels' `Scheduler`, include/humming/scheduler.cuh.)
+// `copied`: the map of y by which a tile's sums go out in one copy, where the block goes on with the next tile's products while they do; none: each thread writes its own. The same bits either way.
 // `together`: whether the blocks that share a tile add its sums up together, each a share of it, and not the last to come alone (src/dense_hopper.rs `adds_together`); the same bits either way.
 // The lossless layout: its high bytes' base for `base_exponent`, its exceptions in `more`, no scales.
 template <class C>
 __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done, int run,
-                                     const Exceptions& more = {nullptr, nullptr}, int dealt = 0, int together = 0) {
+                                     const Exceptions& more = {nullptr, nullptr}, int dealt = 0, int together = 0, const CUtensorMap* copied = nullptr) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     constexpr int NT = C::ROWS, TILE = C::HALVES * NT, CL = C::CL, WG = C::WG, NS = C::NS, F = NT / 2;  // (NT rows a wgmma, TILE a tile)
     extern __shared__ __align__(128) uint8_t smem_raw[];
@@ -445,6 +454,14 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     };
     __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(sm + NS * C::SLOT + wg * (C::TURN / WG));
     int4* const aside = reinterpret_cast<int4*>(out) + ct;
+    bool going = false;  // (whether a tile is still being copied out of `out`)
+    const auto out_is_free = [&]() {
+        if constexpr (C::SHARES) {
+            if (!going) return;
+            if (ct == 0) out_is_read();
+            glib::bar_sync<128>(2 + wg), going = false;
+        }
+    };
     for (int j = 0, p, s, g, t; j < n;) {
         tile_of(j, p, s, g, t);
         const int len = min(S - s, n - j), end = j + len, begin = j;
@@ -483,7 +500,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             if (full_run) left = run;
             if (j + 1 < end && full_run) {
                 if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d();
-                set_aside<C>(d, aside, kept), kept = true;
+                out_is_free(), set_aside<C>(d, aside, kept), kept = true;
             }
         }
         if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d(), let_go(end - 1);
@@ -514,6 +531,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 const int sharers = (int)(fin - first) + 1, adders = sharers - (cut(fin + 1) > top + S), nth = (int)(me - first);
                 if (tid == 0) arrived(count, sharers);
                 glib::bar_sync<128 * WG>(1);
+                out_is_free();
                 // (a piece is eight rows by 64 outputs of this warpgroup's 128, or of its 64 and of the first or the second half of the rows; a thread's float4 of it is two rows by two outputs)
                 const int pieces = 2 * ((high + 7) / 8), from = pieces * nth / adders, to = pieces * (nth + 1) / adders;
                 const auto part = [&](int64_t b, int i) { return place(b) + ((i & 1) * (NT / 8) + (i >> 1)) * 128 * WG + tid; };
@@ -570,6 +588,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 glib::bar_sync<128>(2 + wg);
             }
         } else {
+            out_is_free();
             // (a row's outputs side by side: 128, or 64 where the second set's are the tile's later rows)
 #pragma unroll
             for (int b = 0; b < 2; b++)
@@ -579,6 +598,13 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                     for (int h = 0; h < 2; h++)
 #pragma unroll
                         for (int c = 0; c < 2; c++) out[(8 * jn + 2 * (lane & 3) + c) * 64 * C::SETS + (C::TALL ? NT : 1) * 64 * b + 16 * w + (lane >> 2) + 8 * h] = __float2bfloat16_rn(whole<C>(d[b][4 * jn + 2 * h + c]));
+            if constexpr (C::SHARES) if (copied) {
+                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                glib::bar_sync<128>(2 + wg);
+                if (ct == 0 && o0 < O) copy_out(copied, (uint32_t)__cvta_generic_to_shared(out), o0, t * TILE);
+                going = true;
+                continue;
+            }
             glib::bar_sync<128>(2 + wg);
 #pragma unroll
             for (int i = 0; i < NT / 8; i++) {
@@ -588,6 +614,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             glib::bar_sync<128>(2 + wg);
         }
     }
+    if constexpr (C::SHARES) if (going && ct == 0) out_is_read();
 #else
     __trap();
 #endif
@@ -596,9 +623,9 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 
 #define MANY_ROWS(NAME, EXACT, BITS, ROWS, CL, MOST, WIDE, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__((dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>::THREADS), 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together) { waits_first(); \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together, const __grid_constant__ CUtensorMap ymap, int copied) { waits_first(); \
         static_assert(dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>::THREADS == 384, "src/dense_hopper.rs `SHARED`"); \
-        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, {}, dealt, together); \
+        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, {}, dealt, together, copied ? &ymap : nullptr); \
     }
 MANY_ROWS(128l4, false, 4, 128, 1, 5, false, 194816)
 MANY_ROWS(160l4, false, 4, 160, 1, 4, false, 201984)
@@ -606,10 +633,10 @@ MANY_ROWS(176l4, false, 4, 176, 2, 4, false, 218368)
 // (tall ones, 256 rows by 128 outputs a block, and by two blocks that read the rows together)
 #define TALL_ROWS(NAME, EXACT, BITS, CL, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together) { waits_first(); \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together, const __grid_constant__ CUtensorMap ymap, int copied) { waits_first(); \
         using Tall = dh::Form<EXACT, BITS, 128, CL, 4, false, false, true>; \
         static_assert(Tall::SHARED == SHARED_BYTES && Tall::THREADS == 384 && Tall::NS == 4, "src/dense_hopper.rs `SHARED`"); \
-        dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, {}, dealt, together); \
+        dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, {}, dealt, together, copied ? &ymap : nullptr); \
     }
 TALL_ROWS(256l4, false, 4, 1, 218368)
 TALL_ROWS(256l5, false, 5, 1, 222464)

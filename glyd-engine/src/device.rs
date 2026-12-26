@@ -257,6 +257,8 @@ pub trait Device {
     /// A tensor map of a bf16 matrix at `base` of `rows` rows of `cols` values, rows `row_bytes` apart, read in boxes of `box_cols` by `box_rows` with the
     /// 128-byte swizzle and L2's 256-byte promotion, rows past the matrix read as zeros (cuTensorMapEncodeTiled): the map a kernel takes as its parameter.
     fn tensor_map(base: u64, shape: (u64, u64, u64), boxes: (u32, u32)) -> Result<TensorMap>;
+    /// The same of a bf16 matrix that boxes are written to, which lie in a block's memory row behind row: no swizzle.
+    fn tensor_map_out(base: u64, shape: (u64, u64, u64), boxes: (u32, u32)) -> Result<TensorMap>;
     /// The clusters of `cluster` blocks of `threads` and `smem` the GPU runs at once of `f`, for a grid of `grid` blocks (cuOccupancyMaxActiveClusters).
     ///
     /// # Safety
@@ -779,7 +781,11 @@ impl Device for CudaDevice {
     }
 
     fn tensor_map(base: u64, extent: (u64, u64, u64), tile: (u32, u32)) -> Result<TensorMap> {
-        (crate::vendor::here().tensor_map)(base, extent, tile)
+        (crate::vendor::here().tensor_map)(base, extent, tile, Boxes::Bf16)
+    }
+
+    fn tensor_map_out(base: u64, extent: (u64, u64, u64), tile: (u32, u32)) -> Result<TensorMap> {
+        (crate::vendor::here().tensor_map)(base, extent, tile, Boxes::Out)
     }
 
     unsafe fn max_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32) -> Result<i32> {
@@ -802,6 +808,13 @@ impl Device for CudaDevice {
         // SAFETY: the caller's arguments (its contract). (`LAST` stays: a kernel on `s`)
         unsafe { (crate::vendor::here().launch_early)(f, grid, block, smem, s, args) }
     }
+}
+
+/// What the boxes of a tensor map hold and how they lie in a block's memory: `Device::tensor_map`'s or `tensor_map_out`'s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Boxes {
+    Bf16,
+    Out,
 }
 
 /// cuda.h's CUtensorMap: the 128 bytes cuTensorMapEncodeTiled writes (at an address aligned to 64, the driver's rule) and Hopper's kernels take by value, aligned as the toolkit
