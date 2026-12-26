@@ -1776,6 +1776,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "whole_rows.cu"  // the same layouts' products for 1 to 16 rows by the smaller matrices, a block a few outputs and all their columns (after tile.cu: its unpacking)
 #include "dense_hopper.cu"  // the product of a step's 17 to 64 rows on Hopper (after fold.cu: the library's wgmma, barriers and copies)
 #include "scan_hopper.cu"  // a prompt's Mamba-2 scan on Hopper, its chunks beside one another (after dense_hopper.cu, whose lists of registers it takes, and nemotron.cu)
+#include "mix_plain.cu"  // the gated residuals' mix with its matrices in plain bf16 on Hopper (after mix_parts.cu, dense_hopper.cu and scan_hopper.cu: their gates, lists of registers and helpers)
 #include "experts.cu"  // a layer's experts in one launch (after fold.cu: the library's steps, tensor-core instruction and activations)
 #include "experts_tile.cu"  // the same for a round of many users on Hopper, by a wider tile (after experts.cu: its board and waits)
 #include "experts_hopper.cu"  // the experts of a pass of many rows on Hopper (after fold.cu: the library's wgmma and barriers)

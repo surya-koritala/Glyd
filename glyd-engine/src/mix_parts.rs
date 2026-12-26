@@ -4,16 +4,17 @@
 //! A row's bits are its own at any number of rows (the parts are cut by the matrix's shape, a row is a column of its own of the tensor cores' tile), and not those of the launches they replace, which add the columns up in
 //! another order: `--exact-replies` keeps those. `most_rows` says on which GPU classes and up to how many rows a mix runs so; the passes of more rows are mix_parts/many.rs's.
 //!
-//! `glyd-engine mixcheck [--bits 4,5,6,13] [--m 1,4,...,2048] [--mb N (512)] [--shapes 2048x4x256,...] [--no-speed] [--plant part|block]` (a development build's; no model needed): on random matrices of
+//! `glyd-engine mixcheck [--bits 4,5,6,13] [--m 1,4,...,2048] [--mb N (512)] [--shapes 2048x4x256,...] [--no-speed] [--plant part|block|plain]` (a development build's; no model needed): on random matrices of
 //! several shapes every sum against the exact one beside the launches they replace, a row's bits beside others and however its parts are added, and the time of both; then the same of passes of more rows
-//! (mix_parts/check/many.rs; times for the rows of --m above 64). `--plant part`: one part of one row's sums is lost in one of the runs, which it has to see; `--plant block`: a block's part of the inject product in one
-//! of the runs of many rows.
+//! (mix_parts/check/many.rs; times for the rows of --m above 64), and on a whole Hopper GPU of a mix whose matrices are in plain bf16 (mix_parts/plain.rs, its check beside that one's). `--plant part`: one part of one row's sums is lost in one of the runs, which it has to see; `--plant block`: a block's part of the inject product in one
+//! of the runs of many rows; `--plant plain`: an eighth of the columns of one output in one of the runs by plain matrices.
 
 use crate::dev::{Buf, Dev};
 use crate::ffi::{err, Pack, Result, Stream, Words};
 use crate::launch;
 
 pub(crate) mod many;
+pub(crate) mod plain;
 
 /// The layouts' numbers (tiers[0] >> 24), in the order of the kernels.
 const LAYOUTS: [u32; 4] = [glyd_gpu::pack::INT4_TAG, glyd_gpu::pack::INT5_TAG, glyd_gpu::pack::INT6_TAG, glyd_gpu::pack::INT4H_TAG];
@@ -94,6 +95,8 @@ pub(crate) struct MixParts {
     up: [By<crate::kt::mix_upl4>; 4],
     sums: crate::kt::mix_sums,
     many: many::Many,
+    /// The mixes whose matrices are held in plain bf16 as well, where an engine has them so (`plain::wanted`): they run by those, at any number of rows.
+    plain: Option<plain::Plain>,
     /// The parts' sums and the blocks' counts, for the mixes `new` was told of.
     parts: Buf,
     done: Buf,
@@ -133,11 +136,22 @@ impl MixParts {
             ],
             sums: dev.typed()?,
             many: many::Many::load(dev)?,
+            plain: if plain::wanted() && plain::here(dev) { Some(plain::Plain::load(dev)?) } else { None },
             parts: Buf::new(parts.max(4))?,
             done: Buf::zeroed(done.max(4))?,
             processors: dev.sms as usize,
             most: n,
         })
+    }
+
+    /// The mix `m` made ready in plain bf16, where this engine has its mixes so and those kernels take it.
+    pub(crate) fn hold(&mut self, s: Stream, m: &Mats) -> Result<()> {
+        self.plain.as_mut().map_or(Ok(()), |p| p.hold(s, m))
+    }
+
+    /// The kernels that run `m` by its matrices in plain bf16, where `hold` made them.
+    pub(crate) fn plain(&self, m: &Mats) -> Option<&plain::Plain> {
+        self.plain.as_ref().filter(|p| p.has(m))
     }
 
     /// Whether these kernels take such a mix: whole matrices of a layout they read, one to four streams of a multiple of 64 values, and a rank of a multiple of 64.
@@ -252,6 +266,7 @@ mod check {
     use crate::skinny::SkinnyKern;
 
     mod many;
+    mod plain;
 
     struct Rng(u64);
 
@@ -539,8 +554,8 @@ mod check {
         let (bits, ms, cycle) = (list("bits", "4,5,6,13")?, list("m", "1,4,8,16,32,48,64,65,96,128,192,256,512,1024,2048")?, a.num("mb", 512usize)? << 20);
         let (ms, longer): (Vec<usize>, Vec<usize>) = ms.into_iter().partition(|&n| n <= ROWS_MOST);
         let planted = |what: &str| a.flag("plant") == Some(what);
-        if a.flag("plant").is_some() && !planted("part") && !planted("block") {
-            return err("--plant part or block");
+        if a.flag("plant").is_some() && !planted("part") && !planted("block") && !planted("plain") {
+            return err("--plant part, block or plain");
         }
         let most = ROWS_MOST;
         let s = dev.stream;
@@ -655,6 +670,7 @@ mod check {
                 }
                 let case = many::Case { mix: &mix, held: &held, inject: (&w, &wi), hats, shape: (d, streams, rank), bits: b };
                 ok &= many::check(&dev, &case, &longer, planted("block"), clock.as_ref())?;
+                ok &= plain::check(&dev, &case, &[&ms[..], &longer].concat(), planted("plain"), clock.as_ref())?;
             }
         }
         println!("{}: {tried} shapes and layouts", if ok && tried > 0 { "MIX PASS" } else { "MIX FAIL" });

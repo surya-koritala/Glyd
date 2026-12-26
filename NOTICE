@@ -79,3 +79,7 @@ and what was changed.
 The rounds of a router's choice by a warp's reductions, `moe_rounds` in glyd-engine/kernels/moe.cu, are written after vLLM's selectTopkFullWarp (csrc/moe/topk_softmax_kernels.cu; Apache License 2.0; Copyright
 (c) 2024, The vLLM team), adapted there from TensorRT-LLM (cpp/tensorrt_llm/kernels/mixtureOfExperts/moe_kernels.cu; Apache License 2.0; Copyright (c) 1993-2023 NVIDIA CORPORATION & AFFILIATES), changed to choice
 scores that may be below zero and to our kernel's scores and weights. The comment above the function says what was taken and what was changed.
+
+The mix of four gated residual streams in glyd-engine/kernels/mix_plain.cu follows vLLM's kernels for the same residual (vllm/models/qwen4_exp/nvidia/ops/hc.py and, under vllm/models/qwen4_exp/nvidia/ops/cute_dsl,
+_hc_down_silu_fma.py, _hc_down_silu_mma.py and hc_up_gate_mix_small_m.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to our roundings, to tiles whose sums are the same at any number
+of rows, and to one block a processor for many rows. The head of the file says what was taken and what was changed.

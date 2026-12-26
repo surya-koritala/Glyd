@@ -181,6 +181,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/skinny.cu");
     println!("cargo:rerun-if-changed=kernels/mix_parts.cu");
     println!("cargo:rerun-if-changed=kernels/mix_many.cu");
+    println!("cargo:rerun-if-changed=kernels/mix_plain.cu");
     println!("cargo:rerun-if-changed=kernels/tile.cu");
     println!("cargo:rerun-if-changed=kernels/few_rows.cu");
     println!("cargo:rerun-if-changed=kernels/whole_rows.cu");

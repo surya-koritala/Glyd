@@ -1167,8 +1167,8 @@ mod tests {
                 places += 1;
             }
         }
-        // (kernels/engine.cu `waits_first`, and the two tiles of 1 to 16 rows and the products of whole rows, which bring their weights before they wait)
-        assert_eq!(places, 4, "the places where a kernel lets the next begin");
+        // (kernels/engine.cu `waits_first`, and what brings its weights before it waits: the two tiles of 1 to 16 rows, the products of whole rows and the mix's two)
+        assert_eq!(places, 6, "the places where a kernel lets the next begin");
         assert!(crate::kt::WAITS.windows(2).all(|w| w[0] < w[1]));
         assert!(
             ["row_steps", "attn_step_merge", "mix_upl4", "moe_select8"].iter().all(|k| crate::kt::WAITS.binary_search(k).is_ok()),

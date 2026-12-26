@@ -1486,6 +1486,20 @@ impl Part {
         }
     }
 
+    /// The matrices `down`, `up` and `inject` of a gated mix, where each is whole: packs, and an inject matrix in bf16.
+    fn mix_mats(&self, down: usize, up: usize, inject: Option<usize>) -> Option<crate::mix_parts::Mats<'_>> {
+        let whole = |w: usize| match &self.mats[w] {
+            Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
+            _ => None,
+        };
+        let inject = match inject.map(|w| &self.mats[w]) {
+            None => 0,
+            Some(Mat::Dense(b, ..)) => b.ptr,
+            Some(_) => return None,
+        };
+        Some(crate::mix_parts::Mats { down: whole(down)?, up: whole(up)?, inject, d: self.d.hidden, streams: self.d.streams() })
+    }
+
     /// Small tensor `i`'s fp32 block scales where it is released in FP8, else 0 (a kernel's null: the values as they are).
     fn scales(&self, i: usize) -> u64 {
         self.small_sc.get(i).and_then(Option::as_ref).map_or(0, |b| b.ptr)
@@ -4284,6 +4298,7 @@ impl Dyn {
             vis: None,
             lora: None,
         };
+        e.hold_mixes()?;
         // (a group of GPUs: every one's engine made before any one's first pass, src/dynamic/tp.rs)
         if let Some(c) = tp::comm() {
             c.barrier()?;
@@ -5063,8 +5078,25 @@ impl Dyn {
         self.kqx.as_ref().ok_or_else(|| Error("a gated residual, n-gram embedding or mean-pooled indexer in a model loaded without its kernels".into()))
     }
 
-    /// The kernels and matrices of a mix of `n` rows by parts, where it runs so: whole matrices of the block layouts, an inject matrix in bf16, no pass whose sums are to be the other launches' (`even_sums`) and
-    /// none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own. (More rows than that: `MixParts::run_many`.)
+    /// The matrices of the gated mixes made in plain bf16 beside their packs, where this engine runs them by those (`mix_parts::plain`): the model's, and those of its own draft head.
+    fn hold_mixes(&mut self) -> Result<()> {
+        let Some(mut k) = self.mix.take() else { return Ok(()) };
+        for p in std::iter::once(&self.big).chain(self.draft.as_ref().map(|x| &x.p)) {
+            for op in p.d.layers.iter().flatten() {
+                let m = match *op {
+                    Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => p.mix_mats(down, up, Some(inject)),
+                    Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => p.mix_mats(down, up, None),
+                    _ => None,
+                };
+                m.map_or(Ok(()), |m| k.hold(self.dev.stream, &m))?;
+            }
+        }
+        self.mix = Some(k);
+        Ok(())
+    }
+
+    /// The kernels and matrices of a mix of `n` rows by parts, where it runs so: whole matrices of the block layouts (or any held in plain bf16), an inject matrix in bf16, no pass whose sums are to be the other
+    /// launches' (`even_sums`) and none that records what its products read. Never a matter of what the rows are, a prompt's or a reply's: up to the rows it has room for a row's bits are its own. (More rows than that: `MixParts::run_many`.)
     fn mix_in_parts<'a>(
         &'a self,
         p: &'a Part,
@@ -5073,18 +5105,9 @@ impl Dyn {
         up: usize,
         inject: Option<usize>,
     ) -> Option<(&'a crate::mix_parts::MixParts, crate::mix_parts::Mats<'a>)> {
-        let k = self.mix.as_ref().filter(|k| k.has(n) && !self.even_sums() && !crate::calibrate::reading())?;
-        let whole = |w: usize| match &p.mats[w] {
-            Mat::Packed(b) if b.tp_rows == 0 => Some(&b.pack),
-            _ => None,
-        };
-        let inject = match inject.map(|w| &p.mats[w]) {
-            None => 0,
-            Some(Mat::Dense(b, ..)) => b.ptr,
-            Some(_) => return None,
-        };
-        let m = crate::mix_parts::Mats { down: whole(down)?, up: whole(up)?, inject, d: p.d.hidden, streams: p.d.streams() };
-        crate::mix_parts::MixParts::takes(&m).then_some((k, m))
+        let k = self.mix.as_ref().filter(|_| !self.even_sums() && !crate::calibrate::reading())?;
+        let m = p.mix_mats(down, up, inject)?;
+        (k.plain(&m).is_some() || (k.has(n) && crate::mix_parts::MixParts::takes(&m))).then_some((k, m))
     }
 
     /// The gated residuals' mix of the streams S into H on n rows (`StreamsMix::Gated`, `HeadMix::Gated`): each stream normed by `norm` into Hq (None: the update of the
@@ -5098,6 +5121,9 @@ impl Dyn {
         }
         if let Some((k, m)) = self.mix_in_parts(p, n, down, up, inject) {
             let rows = crate::mix_parts::Rows { x: sn, mid, h: p.slot(Slot::H), inj: self.hcp.ptr };
+            if let Some(k) = k.plain(&m) {
+                return k.run(s, &m, rows, n);
+            }
             if n <= k.most {
                 return k.run(s, &m, rows, n);
             }
