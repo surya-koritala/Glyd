@@ -816,9 +816,7 @@ impl Warm {
         let next = at("setup", next_command(channel))?;
         // (every stage is claimed by now: the request before has unwound everywhere, and none
         // connects here for this one before its `Start`. What that one left here goes)
-        while let Ok(Some(stale)) = listener.try_accept() {
-            drop(stale);
-        }
+        listener.turn_away()?;
         // Count is read-only: the first stage tokenizes with the model's chat template.
         let prompt = if self.first {
             let Command::Count {

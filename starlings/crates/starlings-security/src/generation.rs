@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ALPN: &[u8] = b"starlings-generation/1";
+pub(crate) const ALPN: &[u8] = b"starlings-generation/1";
 const RECORD_TIME: Duration = Duration::from_secs(2);
 const LIFETIME: Duration = Duration::from_secs(600);
 const BYTE_LIMIT: usize = 32 * 1024 * 1024;

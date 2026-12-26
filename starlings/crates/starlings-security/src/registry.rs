@@ -1545,8 +1545,8 @@ mod tests {
     fn a_notice_reaches_each_worker_that_asks_once_and_outlives_the_coordinator() {
         let (_temp, path, mut authority, files) = setup();
         let worker = enrolled(&mut authority, &files, Role::Worker, "notice-worker");
-        let listener =
-            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
         let address = listener.local_addr().unwrap();
         authority
             .invite(&files, "notice-pin", address, Role::Worker)
@@ -1575,7 +1575,11 @@ mod tests {
         };
         authority.start_registry().unwrap();
         authority.publish_notice(notice(3, "first")).unwrap();
+        // (a heartbeat makes the machine's address known, at every port that knows what this one does)
+        let elsewhere = ListenerBudget::default().knowing(&budget);
+        assert!(!elsewhere.knows(address.ip()));
         assert_eq!(exchange(&authority, &mut client), None, "it asked for none");
+        assert!(elsewhere.knows(address.ip()), "it is known");
         client.ask_notice(0);
         assert_eq!(exchange(&authority, &mut client), Some(notice(3, "first")));
         assert_eq!(exchange(&authority, &mut client), None, "given once");
