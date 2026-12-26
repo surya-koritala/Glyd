@@ -8166,11 +8166,10 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             }
             if matches!(tamper, Tamper::Standby | Tamper::Any) {
                 joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+            }
+            if matches!(tamper, Tamper::Standby | Tamper::Any | Tamper::Together) {
                 let own = fronts[k as usize - 1];
                 joining.env("STARLINGS_TEST_FRONT_PORT", own.to_string());
-            }
-            if tamper == Tamper::Together {
-                joining.env("STARLINGS_TEST_FRONT_PORT", second.to_string());
             }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
@@ -8494,7 +8493,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         );
         assert_eq!(planned["ranges"][stages - 1][1], layer_count, "{planned}");
         if tamper == Tamper::Together {
-            begin_together(&coordinator, [front, second], ask_at, logs);
+            begin_together(&coordinator, [front, fronts[0]], ask_at, logs);
             return;
         }
         if tamper == Tamper::Lost {
