@@ -731,7 +731,9 @@ mod tests {
             next: u64,
         }
         const HOLDERS: usize = 5;
-        let mut longest = 0;
+        /// The tenths of a second looked at after the loss.
+        const LOOKED: u64 = 1200;
+        let mut took = Vec::new();
         for seed in 1..=400u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let from = Instant::now();
@@ -755,7 +757,7 @@ mod tests {
                 also = 0;
             }
             let mut went_on = None;
-            'time: for t in 0..lost + 1200 {
+            'time: for t in 0..lost + LOOKED {
                 let now = from + Duration::from_millis(t * 100);
                 for k in 1..HOLDERS {
                     let m = &mut machines[k];
@@ -802,11 +804,18 @@ mod tests {
                     m.route = m.choice.wants().unwrap_or((r + 1) % HOLDERS);
                 }
             }
-            let took = went_on.unwrap_or(u64::MAX);
-            assert!(took <= 250, "seed {seed}: nobody goes on for {took} tenths");
-            longest = longest.max(took);
+            took.push(went_on.unwrap_or(LOOKED));
         }
-        eprintln!("the longest: {longest} tenths of a second");
+        took.sort_unstable();
+        let (half, longest) = (took[took.len() / 2], took[took.len() - 1]);
+        let never = took.iter().filter(|t| **t == LOOKED).count();
+        let said = format!(
+            "in tenths of a second: half within {half}, the longest {longest}, {never} of {} not \
+             within {LOOKED}",
+            took.len()
+        );
+        eprintln!("from the loss to another's going on, {said}");
+        assert!(longest <= 250, "a takeover takes too long: {said}");
     }
 
     /// Machines, standbys and links that come and go, in random orders. No number is ever gone on
