@@ -1393,7 +1393,7 @@ the most tokens of one prompt in a step where another sequence is there to wait 
 with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)
 .TP
 .B \-\-lora NAME=PATH
-a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
+a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id (for glyd service and glyd code a path is written as one, as in ./NAME); a request whose model is NAME runs with it (once for each adapter)
 .TP
 .B \-\-lora\-dir DIR
 the directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start
