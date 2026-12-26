@@ -1411,11 +1411,13 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let each = if let (By::Head(k), true) = (who, blocks) { k } else { crate::plan::HEAD_GUESSES };
     let planned = crate::plan::head_places(users, most, each).min(most.saturating_sub(users));
     let (places, wide) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts() || blocks || e.wide_steps());
+    // (the most rows of a step with guesses of the head, the sequences' own among them)
+    let guessed = if wide { e.guess_rows_most() } else { few };
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if headed {
         // (a head beside experts, a block draft model, or a head on a GPU that takes every guess, has a row for every guess the plan keeps a place for, in a step of all the users too; else within the rows of
-        // a pass of few)
-        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), if wide { places } else { places.min(few.saturating_sub(users)) });
+        // a pass of few. The plan's places are those of the step that guesses most, which may be one of fewer users: a step of all of them has the rows they leave)
+        let (rows, due) = (step.draft_rows(users, false).saturating_sub(users), places.min(guessed.saturating_sub(users)));
         fails += (rows != due) as usize;
         println!(
             "{} {case}: a step of all {users} users has rows for {rows} guesses, where {due} are due and places are kept for {places}",
@@ -1647,17 +1649,19 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let exact = own_bits;
         // (the states kept at boundaries: with drafts, those after a guessed row that is not the step's last too, which are to be the bytes the run without them keeps.
         // Prompts that end before the first boundary, read by one pass in both runs, so that every row after it is its own pass's; four of them, two boundaries each: the pool of
-        // such copies holds both runs', `snaps::count`. Of a block draft model one after another: a step of several with a block of guesses each has more rows than have the bits of their own passes)
+        // such copies holds both runs', `snaps::count`. As many of them at once as leave a step the rows that have the bits of their own passes, their guesses among them: past those a reply with guesses may be another than
+        // the one without, and its states with it. Of a block draft model one after another, for a block of guesses is as many rows)
         let few: Vec<Vec<u32>> = prompts.iter().filter(|p| p.len() < BOUNDARY).take(4).cloned().collect();
         // (one scheduler for both: it holds the slots of the replies it keeps; each run names its blocks in a scope of its own, so neither finds the other's)
         let mut kept = Vec::new();
         let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+        let at_once = if BLOCK_CASES.contains(&case) { 1 } else { (1..=few.len()).rev().find(|&n| step.draft_rows(n, false) <= bits).unwrap_or(1) };
         let mut s = Sched::new(step, slots).keeping(true);
         // (every guess run, whatever the steps took: replies with none can have a draft head found slower than plain steps, which are then launched ahead with no guesses in them)
         s.heads_most(Some(usize::MAX));
         for (salt, reply) in [(1u64, &undrafted), (2, &greedy)] {
             let mut got = Vec::new();
-            for some in few.chunks(if BLOCK_CASES.contains(&case) { 1 } else { few.len().max(1) }) {
+            for some in few.chunks(at_once) {
                 got.extend(ask(&mut s, some, &Reply { max_new: 2 * BOUNDARY, ..reply.clone() }, 0, salt)?);
             }
             // (the second run guesses from the first's replies, so that states are kept after drafts that were the model's own and gone back to after those that were not)
@@ -1690,7 +1694,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         };
         fails += (word == "FAIL") as usize;
         println!(
-            "{word} {case}: the states kept at {held} boundaries of {} replies, {same} of them those kept with no drafts, byte for byte ({right} of {guessed} drafts kept)",
+            "{word} {case}: the states kept at {held} boundaries of {} replies, {at_once} at once, {same} of them those kept with no drafts, byte for byte ({right} of {guessed} drafts kept)",
             few.len()
         );
     }

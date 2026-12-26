@@ -2550,7 +2550,7 @@ impl Dyn {
 
     /// The most rows of a step with guesses of the draft head (`guess_rows`): of a dense model as many as this GPU takes as few, with a block draft model a block for each sequence, and on a GPU that
     /// takes every guess all of them.
-    pub(super) fn guess_rows_most(&self) -> usize {
+    pub(crate) fn guess_rows_most(&self) -> usize {
         self.few_rows().guessed(self.has_experts(), self.wide_steps()).min(self.chunk)
     }
 
