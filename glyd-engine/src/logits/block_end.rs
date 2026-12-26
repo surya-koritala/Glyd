@@ -19,7 +19,10 @@ const ROOM: usize = 40;
 /// Of a head that guesses in blocks also a server's scheduler of `users` (one where the drafter does not follow several; the other heads' is `guesses::guessed_to_the_end`), and the furthest block of
 /// each run ends at the context's last place: none ran past it, and none was left out that fits. (Room is asked for a whole block, also where a server's step has it run the rows of the `k` guesses asked
 /// of it alone, `Dyn::block_rows`: the furthest then ends as many rows before the last place as it was cut by.) Then the same with blocks asked for past the end (`Dyn::furthest_block`), which has to end in the
-/// refusal's words: a run without the rule does not pass. How many failed.
+/// refusal's words: a run without the rule does not pass.
+///
+/// Of a block draft model the server's steps are run once more with the blocks queued behind them, on any GPU (`Dyn::queue_blocks`): the host does not know yet which of a step's rows are kept, so the furthest block is
+/// counted from behind all of them, and has to end where it does when the step was read first. How many failed.
 pub(super) fn to_the_last_place(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, usize), exact: [bool; 2]) -> Result<usize> {
     let file = dir.join("config.json");
     let whole = std::fs::read(&file).map_err(|e| Error(format!("{}: {e}", file.display())))?;
@@ -29,7 +32,16 @@ pub(super) fn to_the_last_place(case: &str, level: &str, dir: &Path, o: &DynOpts
         return err(format!("{case}: its config says no longest context"));
     }
     std::fs::write(&file, config.to_string()).map_err(|e| Error(format!("{}: {e}", file.display())))?;
-    let r = held(case, level, dir, &DynOpts { ctx: LONGEST, ..*o }, (users, k), exact);
+    let o = DynOpts { ctx: LONGEST, ..*o };
+    let r = held(case, level, dir, &o, (users, k), exact, false).and_then(|fails| {
+        if !super::BLOCK_CASES.contains(&case) {
+            return Ok(fails);
+        }
+        crate::dynamic::BEHIND_ANYWHERE.set(true);
+        let queued = held(case, level, dir, &o, (users, k), exact, true);
+        crate::dynamic::BEHIND_ANYWHERE.set(false);
+        queued.map(|n| fails + n)
+    });
     std::fs::write(&file, whole).map_err(|e| Error(format!("{}: {e}", file.display())))?;
     r
 }
@@ -52,7 +64,8 @@ fn shorten(v: &mut serde_json::Value, n: usize) -> usize {
     }
 }
 
-fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, usize), exact: [bool; 2]) -> Result<usize> {
+/// `to_the_last_place` of one engine, or its part in a server's steps alone, with the blocks queued `behind` them.
+fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, usize), exact: [bool; 2], behind: bool) -> Result<usize> {
     use crate::conv::Gen;
     let mut e = load_drafting_dyn(case, dir, o, k)?;
     let vocab = e.desc().vocab as u32;
@@ -92,13 +105,16 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
         );
     };
     // one sequence alone, in rounds of its own (a model that takes none has a block draft model beside a server's steps alone: `dynamic::takes_rounds`)
-    let rounds = crate::dynamic::takes_rounds(e.desc());
+    let rounds = !behind && crate::dynamic::takes_rounds(e.desc());
     let alone = asks(if rounds { 3 } else { 0 }, true);
     let mut same = 0;
-    let plain = {
-        // (an engine that drafts drafts every reply made so: the model's own come of one without its drafter)
-        let mut p = super::load_dyn(case, dir, o, level)?;
-        alone.iter().map(|(p1, r)| p.reply(p1, r, &mut |_| true).map(|x| x.0)).collect::<Result<Vec<_>>>()?
+    let plain = match rounds {
+        false => Vec::new(),
+        true => {
+            // (an engine that drafts drafts every reply made so: the model's own come of one without its drafter)
+            let mut p = super::load_dyn(case, dir, o, level)?;
+            alone.iter().map(|(p1, r)| p.reply(p1, r, &mut |_| true).map(|x| x.0)).collect::<Result<Vec<_>>>()?
+        }
     };
     let blocks = e.guesses_by_blocks();
     e.furthest_block(false);
@@ -132,7 +148,17 @@ fn held(case: &str, level: &str, dir: &Path, o: &DynOpts, (users, k): (usize, us
     let got = replies_of(&mut s, &asks(users, false), 0, 2)?;
     drop(s);
     let same = got.iter().zip(&want).filter(|(a, b)| a == b).count();
-    said(&format!("{users} at once in a server's steps,"), same, users, &[("block", e.furthest_block(true))], LONGEST - cut, exact[(users > 1) as usize]);
+    let how = format!("{users} at once in a server's steps,{}", if behind { " the blocks queued behind them," } else { "" });
+    said(&how, same, users, &[("block", e.furthest_block(true))], LONGEST - cut, exact[(users > 1) as usize]);
+    if behind {
+        let [queued, _, again, early] = e.behind_counts();
+        let ok = queued > 0 && (again, early) == (0, 0);
+        fails += !ok as usize;
+        println!(
+            "{} {case}: to the last place the blocks were queued behind {queued} steps, {again} of them read again, {early} slots given on before they had run",
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let mut s = Sched::new(step, slots).keeping(false);
     s.heads_most(Some(k));

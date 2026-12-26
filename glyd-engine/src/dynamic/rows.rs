@@ -5346,8 +5346,10 @@ impl ModelStep for Dyn {
         self.kv12_lost().unwrap_or(crate::kv::Lost { overflow: true, ..Default::default() })
     }
     fn release(&mut self, pages: &[i32]) -> Result<()> {
-        self.head_settle()?;
+        self.head_let_go()?;
         for &p in pages {
+            #[cfg(feature = "dev")]
+            self.given_on()?;
             // (a slot being copied back from the host: the copy done first)
             self.swap_settle(p as usize)?;
             self.empty(p as usize)?;

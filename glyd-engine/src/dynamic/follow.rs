@@ -8,7 +8,8 @@
 //! Beside rows that decode and nothing else, whose tokens the step chooses itself (the largest logit, or a draw it makes), the first pass is queued right behind the step (`Dyn::first_behind`): over
 //! every row of it, kept or not, each with the token the step left on the GPU, so that the GPU does not wait for the host to read them. The host then takes the guess after the last row kept.
 //!
-//! On Hopper all of the passes are queued there, one behind the other, and the first makes a guess for the last row kept alone, which the GPU finds itself (`Dyn::follow_behind`, src/dynamic/behind.rs).
+//! On Hopper all of the passes are queued there, one behind the other, and the first makes a guess for the last row kept alone, which the GPU finds itself (`Dyn::follow_behind`, src/dynamic/behind.rs). So
+//! are those of a block draft model, whose blocks begin after that row.
 //!
 //! The head's keys and values are in the pools of the model's (`Dyn::page`), in the same blocks, so what becomes of a sequence's blocks (shared by name, swapped, given back) becomes of the head's
 //! with them. A row the model runs again at a position writes the head's over again too: what a guess past the kept ones left there is never read.
@@ -118,7 +119,7 @@ pub(super) struct Follows {
     first: Option<First>,
     read: Option<Vec<(u32, Said)>>,
     draws: Draws,
-    /// Whether a pass is given its tokens' embeddings and nothing the host stages for the model's own operations (`Dyn::embed_head`): where all of the passes are queued.
+    /// Whether a pass is given its tokens' embeddings and nothing the host stages for the model's own operations (`Dyn::embed_head`): where all of a head's passes are queued.
     pub(super) bare: bool,
     /// Where a brief pass's other rows end (`last_keys`; None: every pass runs its rows whole), and the brief pass that runs now.
     last_keys: Option<(usize, usize)>,
@@ -267,11 +268,15 @@ pub(crate) fn behind_on(code: i64, sms: i64) -> bool {
 }
 
 /// Whether all of the head's passes are queued behind the step they follow, on the current GPU (`behind_on`). On the others, and with a development build's GLYD_ENGINE_HEAD_BEHIND=0, the first of them is,
-/// where it can be, and each further one is queued once the guess before it was read (GLYD_ENGINE_HEAD_BEHIND=1: all of them on any GPU).
-pub(super) fn queues_behind() -> Result<bool> {
+/// where it can be, and each further one is queued once the guess before it was read (GLYD_ENGINE_HEAD_BEHIND=1: all of them on any GPU). `blocks`: of a drafter that guesses in blocks, whose passes follow each
+/// step once it was read where they are not queued so, and with GLYD_ENGINE_BLOCK_BEHIND=0, which leaves the other heads' as they are.
+pub(super) fn queues_behind(blocks: bool) -> Result<bool> {
     #[cfg(feature = "dev")]
     if BEHIND_ANYWHERE.with(std::cell::Cell::get) {
         return Ok(true);
+    }
+    if blocks && crate::tune!("GLYD_ENGINE_BLOCK_BEHIND").as_deref() == Some("0") {
+        return Ok(false);
     }
     match crate::tune!("GLYD_ENGINE_HEAD_BEHIND") {
         Some(v) => Ok(v != "0"),
@@ -361,8 +366,7 @@ impl Dyn {
     pub(super) fn follow_room(&mut self, users: usize) -> Result<()> {
         let rows = self.head_room();
         let blocks = self.head_in_blocks();
-        // (a block after a step is of the tokens the step kept, which the host says: none is queued behind it)
-        let all = !blocks && queues_behind()?;
+        let all = queues_behind(blocks)?;
         let queue = if all { self.queue_room(rows)? } else { None };
         let first = if blocks || queue.is_some() { None } else { self.first_room(rows)? };
         // (a development build says which way its guesses are made: a time measured is one or the other's)
@@ -422,7 +426,7 @@ impl Dyn {
             first,
             read: None,
             draws: Draws { host: crate::dev::Pinned::new(DRAW * rows)?, at: Buf::zeroed(DRAW * rows)? },
-            bare: all,
+            bare: all && !blocks,
             last_keys: keys,
             now: Default::default(),
             astray: Default::default(),

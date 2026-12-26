@@ -39,6 +39,40 @@ extern "C" __global__ void __launch_bounds__(256) bd_conv(const bf16* x, const b
     *reinterpret_cast<uint4*>(y + (size_t)t * d + c0) = q;
 }
 
+// The rows of the drafted blocks of n sequences behind a step of which the GPU itself finds the rows kept (engine.cu `kept_rows`), `each` a block: block b is that of the sequence in slots[b], whose last
+// row kept stands at the place pos[b] and is named by from[b] as `step_ids` reads it, and its rows stand at the places after that one. The first has the token the step chose after that row (tok), the others
+// the token `noise`. Into `out` three lists of n each values: the rows' slots, their places, and the place of the last key of each, its block's last; into ids, and as ints into ids32 where it is not
+// null, their tokens.
+extern "C" __global__ void __launch_bounds__(256) bd_rows(const int* slots, const int* pos, const int* from, const int* tok, int noise, int n, int each, int* out, long long* ids, int* ids32) {
+    const int i = blockIdx.x * 256 + threadIdx.x, rows = n * each;
+    if (i >= rows) return;
+    const int b = i / each, r = i % each;
+    const int t = r > 0 ? noise : from[b] >= 0 ? from[b] : tok[-1 - from[b]];
+    out[i] = slots[b];
+    out[rows + i] = pos[b] + 1 + r;
+    out[2 * rows + i] = pos[b] + each;
+    ids[i] = (long long)t;
+    if (ids32) ids32[i] = t;
+}
+
+// The rows of a drafter's embedding that are its own over those of the model's: row i of x [., K], where its token ids[i] is one of the `count` in `tokens` (each once, the smallest first), = that token's
+// row of `own` [count, K]. K a multiple of 8. A block a row.
+extern "C" __global__ void __launch_bounds__(256) bd_own_rows(const long long* ids, const int* tokens, int count, const bf16* own, int K, bf16* x) {
+    const int id = (int)ids[blockIdx.x];
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (tokens[mid] < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == count || tokens[lo] != id) return;
+    const uint4* s = reinterpret_cast<const uint4*>(own + (size_t)lo * K);
+    uint4* d = reinterpret_cast<uint4*>(x + (size_t)blockIdx.x * K);
+    for (int i = threadIdx.x; i < K / 8; i += blockDim.x) d[i] = s[i];
+}
+
 // The tokens of the guessing rows of the drafted blocks of several sequences, the launch's block b sequence b's: its spans[2 b + 1] rows from row spans[2 b] on, one after another. A row's candidates are
 // the first `top` of its `cs` in cand and val [., cs] (tokens below `vocab` and their logits, the largest first), and its token the first of the largest val + sum over r of h[row][r] before[p][r]
 // after[c][r], p the token chosen for the row before; for the sequence's first row last[b], or where that is below 0 the token the step chose at its row -1 - last[b] (tok); one past the vocabulary takes

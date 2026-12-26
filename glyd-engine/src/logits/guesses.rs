@@ -245,7 +245,15 @@ fn drawn_as_with_no_drafts(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec
 /// check one the step's own draw stands. In the same run, as a fault: by the list beside its own hardly a guess is checked. And with top-k 1, where each row leaves its likeliest token alone, the replies are
 /// those at temperature 0 with no guess, whatever the numbers are: a guess checked by another row than its own, or a token drawn from one, would part them. To the last token where `held` (alone, at once),
 /// else counted. How many of these failed.
-fn checked_beside_a_head(case: &str, e: &mut Dyn, users: usize, prompts: &[Vec<u32>], k: usize, like: &crate::sched::Reply, held: [bool; 2]) -> Result<usize> {
+pub(super) fn checked_beside_a_head(
+    case: &str,
+    e: &mut Dyn,
+    users: usize,
+    prompts: &[Vec<u32>],
+    k: usize,
+    like: &crate::sched::Reply,
+    held: [bool; 2],
+) -> Result<usize> {
     use crate::sampler::Params;
     use crate::sched::{Reply, Sched};
     let kinds = drawing_requests(e.desc().vocab, &e.desc().eos, like)?;

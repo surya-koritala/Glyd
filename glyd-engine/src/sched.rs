@@ -8573,6 +8573,33 @@ pub(crate) mod tests {
         assert_ne!(draws.0, dropped.0, "a step that drops its draws gives the same replies");
     }
 
+    /// A request whose tokens the host chooses, as in a grammar (a JSON reply, a tool call that is open), beside others and a draft head: no pass of the head is queued behind a step that has a row of it, whose
+    /// token the host has not chosen when the pass would read it. The others have theirs queued again once it has ended, and every reply is the one with no head.
+    #[test]
+    fn nothing_is_queued_behind_a_step_with_a_request_the_host_chooses_for() {
+        const V: usize = 2048;
+        let mut bytes: Vec<Vec<u8>> = (0..V).map(|t| if t < 256 { vec![t as u8] } else { format!("w{t}").into_bytes() }).collect();
+        bytes[V - 1] = [&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat();
+        let g = crate::constrain::Grammars::new(bytes, &[V as u32 - 1], V).unwrap();
+        let grammar = g.compile(&crate::constrain::Spec::Regex("[a-z0-9 ]{2000}".into())).unwrap();
+        let asked = |k: usize| prompt(k as u32 + 3, 9 + 5 * k);
+        let served = |head: usize| {
+            let mut f = riding(3, 512, 64, 32);
+            (f.head, f.own_draws) = (head, true);
+            let mut s = Sched::new(f, 3);
+            s.heads_most((head > 0).then_some(head));
+            let params = |k: usize| Params { temperature: k as f32, seed: 80 + k as u64, constraint: (k == 2).then(|| grammar.clone()), ..Params::default() };
+            let rx: Vec<_> = (0..3).map(|k| add_reply(&mut s, asked(k), Reply { params: params(k), ..reply(if k == 2 { 12 } else { 60 }) })).collect();
+            run(&mut s);
+            (rx.iter().map(collect).collect::<Vec<_>>(), std::mem::take(&mut s.be.queued))
+        };
+        let (plain, beside) = (served(0), served(2));
+        assert_eq!(plain.0, beside.0);
+        assert!(plain.1.is_empty());
+        let steps = |k: usize| beside.1.iter().filter(|&&t| t == asked(k)[0]).count();
+        assert!(steps(0) > 5 && steps(1) > 5 && steps(2) == 0, "steps with a pass behind them that have a row of each: {:?}", [0, 1, 2].map(steps));
+    }
+
     /// The guesses for a reply that draws are drawn too, each with the number that the model's own draw of its token takes: of a head whose rows are the model's own, all of them are the tokens drawn, where
     /// of its likeliest tokens a good part is not; each number is said the same before a step and after it; and the replies are those with no guesses. A number that belongs to the token after is seen.
     #[test]
@@ -11848,6 +11875,8 @@ pub(crate) mod tests {
         /// reads later, every pass's (`unread`).
         pub last_ran: Vec<(usize, usize)>,
         pub how: Following,
+        /// Of the sequences with a row in a step that a pass of the head was queued behind, the first token of each, step by step.
+        pub queued: Vec<u32>,
         pub gaps: bool,
         /// How long each of its passes takes.
         pub follow_takes: std::time::Duration,
@@ -12024,6 +12053,7 @@ pub(crate) mod tests {
                 unread: Vec::new(),
                 last_ran: Vec::new(),
                 how: Following::Not,
+                queued: Vec::new(),
                 gaps: false,
                 follow_takes: std::time::Duration::ZERO,
                 guessed: 0,
@@ -12365,6 +12395,9 @@ pub(crate) mod tests {
             self.carried.push(rows.iter().map(|r| r.drafts.len()).sum());
             assert!(self.how != Following::Later || self.carried.last() == Some(&0), "guesses in a step that is timed as a plain one");
             assert!(self.carried.last() == Some(&0) || rows.iter().map(Row::heads).sum::<usize>() <= self.rides, "more rows with drafts than the step has");
+            if self.how == Following::Behind {
+                self.queued.extend(rows.iter().map(|r| self.rooms[r.pages[0] as usize][0]));
+            }
             let mut out: Vec<Sample> = Vec::new();
             for r in rows {
                 for (p, t) in (r.pos..).zip(r.tokens()) {

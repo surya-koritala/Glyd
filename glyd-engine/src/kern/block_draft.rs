@@ -10,6 +10,8 @@ use crate::runtime::kinds::{BlockConv, PairPick};
 pub struct KernBlockDraft {
     conv: crate::kt::bd_conv,
     pairs: crate::kt::bd_pairs,
+    rows: crate::kt::bd_rows,
+    own_rows: crate::kt::bd_own_rows,
 }
 
 /// Why the kernels do not run a convolution of the form `c` over rows `d` wide, where they do not.
@@ -28,7 +30,44 @@ pub fn pairs_refused(p: &PairPick) -> Option<String> {
 
 impl KernBlockDraft {
     pub fn load(dev: &Dev) -> Result<KernBlockDraft> {
-        Ok(KernBlockDraft { conv: dev.typed()?, pairs: dev.typed()? })
+        Ok(KernBlockDraft { conv: dev.typed()?, pairs: dev.typed()?, rows: dev.typed()?, own_rows: dev.typed()? })
+    }
+
+    /// The rows of the blocks of `n` sequences, `each` a block, behind a step of which the GPU finds the rows kept: of sequence b the slot, the place of its last row kept and that row, as
+    /// `Kern::step_ids` reads it, are at `slots`, `pos` and `from` (an int32 each), and `tok` holds what the step chose after its rows. Into `out` three lists of n each int32 (the rows' slots, their places from
+    /// the one after that row on, and their last keys' places), and into `ids` (int64) and `ids32` (or 0) their tokens: that row's, then `noise`.
+    ///
+    /// # Safety
+    /// Live device buffers of the sizes said, `tok` every row that `from` names.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rows(
+        &self,
+        s: Stream,
+        (slots, pos, from): (u64, u64, u64),
+        (tok, noise): (u64, u32),
+        (n, each): (usize, usize),
+        out: u64,
+        (ids, ids32): (u64, u64),
+    ) -> Result<()> {
+        let rows = n * each;
+        if rows == 0 {
+            return Ok(());
+        }
+        launch!(self.rows, [(rows as u32).div_ceil(256), 1, 1], [256, 1, 1], s; slots, pos, from, tok, noise as i32, n as i32, each as i32, out, ids, ids32)
+    }
+
+    /// Row i of x [n, k], for the token `ids[i]` (int64), the row of `own` [count, k] of that token where it is one of the `count` in `tokens` (int32, each once, the smallest first), and as it is where it is none.
+    ///
+    /// # Safety
+    /// Live device buffers of the sizes said, x and `own` at multiples of 16 bytes.
+    pub unsafe fn own_rows(&self, s: Stream, (ids, n): (u64, usize), (tokens, count): (u64, usize), own: u64, k: usize, x: u64) -> Result<()> {
+        if !k.is_multiple_of(8) {
+            return err(format!("a drafter's own rows of {k} values: not a multiple of 8"));
+        }
+        if n == 0 || count == 0 {
+            return Ok(());
+        }
+        launch!(self.own_rows, [n as u32, 1, 1], [256, 1, 1], s; ids, tokens, count as i32, own, k as i32, x)
     }
 
     /// Side `side` (0 before the body, 1 after it) of the convolutions `c` over the `n` rows x [n, d], blocks of `block` rows, into y (another buffer): `base` bf16
