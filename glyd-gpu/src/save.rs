@@ -2201,8 +2201,9 @@ fn held<'a>(name: &'a str, e: &'a Value, rows: usize, cols: usize, w: &'a [u16])
 /// v; q, k and the output gate; gate, up; a gated delta rule's qkv, z and b, a; w1, w3; an n-gram block's key, value; q, k alone where a layer's values are its keys,
 /// Gemma 4's global layers).
 pub fn own_tensors(name: &str, tensors: &[&str]) -> bool {
-    let (parent, first) = name.rsplit_once('.').unwrap_or(("", name));
-    let are = |g: &[&str]| g.len() == tensors.len() && g.iter().zip(tensors).all(|(c, t)| *t == format!("{parent}.{c}.weight"));
+    // (its path up to the last point, that point with it: none for a pack of the model's own, as lm_head)
+    let (parent, first) = name.split_at(name.rfind('.').map_or(0, |at| at + 1));
+    let are = |g: &[&str]| g.len() == tensors.len() && g.iter().zip(tensors).all(|(c, t)| *t == format!("{parent}{c}.weight"));
     match tensors.len() {
         0 => false,
         1 => are(&[first]),
@@ -3501,7 +3502,8 @@ mod tests {
         merged_verify("model.layers.0.self_attn", &["q_proj", "k_proj", "g_proj"], "v_proj");
     }
 
-    /// The module `m` of a checkpoint saved with its projections `merged` one pack and `alone` its own, verified; and refused with a member renamed.
+    /// The module `m` of a checkpoint saved with its projections `merged` one pack and `alone` its own, and a matrix of no module (`lm_head`), verified; and
+    /// refused with a member renamed.
     fn merged_verify(m: &str, merged: &[&str], alone: &str) {
         let dir = std::env::temp_dir().join(format!("glyd-gpu-merged-{}-{}", merged[0], std::process::id()));
         let src = dir.join("src");
@@ -3509,17 +3511,18 @@ mod tests {
         std::fs::write(src.join("config.json"), r#"{"architectures": ["Tiny"]}"#).unwrap();
         let t = |name: &str, rows: u64, cols: u64| {
             let w: Vec<u16> = (0..rows * cols).map(|i| ((i as u16).wrapping_mul(40503) & 0x807F) | (120 << 7)).collect();
-            Saved { name: format!("{m}.{name}.weight"), dtype: "BF16", shape: vec![rows, cols], bytes: u16_bytes(&w), sha256: None }
+            Saved { name: format!("{name}.weight"), dtype: "BF16", shape: vec![rows, cols], bytes: u16_bytes(&w), sha256: None }
         };
-        let mut ts: Vec<Saved> = merged.iter().map(|n| t(n, 128, 64)).chain([t(alone, 64, 128)]).collect();
+        let of = |n: &str| format!("{m}.{n}");
+        let mut ts: Vec<Saved> = merged.iter().map(|n| t(&of(n), 128, 64)).chain([t(&of(alone), 64, 128), t("lm_head", 128, 64)]).collect();
         write_safetensors(&src.join("model.safetensors"), &mut ts).unwrap();
         let source = Source::find(src.to_str().unwrap()).unwrap();
         let names: Vec<String> = merged.iter().map(|n| format!("\"{m}.{n}\"")).collect();
-        let plan = format!(r#"{{"puts": [{{"linear": [{}]}}, {{"linear": ["{m}.{alone}"]}}]}}"#, names.join(", "));
+        let plan = format!(r#"{{"puts": [{{"linear": [{}]}}, {{"linear": ["{m}.{alone}"]}}, {{"linear": ["lm_head"]}}]}}"#, names.join(", "));
         let out = dir.join("i6");
         save_planned(&source, &out, 2, 1 << 30, Layout::Int6, &plan).unwrap();
         let v = verify(&out, 2, &Decoder::Cpu).unwrap();
-        assert_eq!((v.packed, v.hashed, v.unchecked), (merged.len() + 1, 0, 0));
+        assert_eq!((v.packed, v.hashed, v.unchecked), (merged.len() + 2, 0, 0));
         let second = format!("\"{m}.{}.weight\"", merged[1]);
         let text = std::fs::read_to_string(out.join("glyd.json")).unwrap().replacen(&second, &format!("\"{m}.other.weight\""), 1);
         std::fs::write(out.join("glyd.json"), text).unwrap();
