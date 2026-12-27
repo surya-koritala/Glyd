@@ -127,6 +127,8 @@ pub struct Hub {
     stop: Option<Arc<AtomicBool>>,
     /// The bytes of its downloads taken from packs on this computer in place of the network (`fetch`).
     copied: AtomicU64,
+    /// The bytes that the present download, or the last one, did not have to fetch: what was here already (`here`).
+    here: AtomicU64,
 }
 
 /// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
@@ -364,6 +366,7 @@ impl Hub {
             threads: threads.max(1),
             stop: None,
             copied: AtomicU64::new(0),
+            here: AtomicU64::new(0),
         }
     }
 
@@ -576,6 +579,7 @@ impl Hub {
         own_dirs(&snap).map_err(other)?;
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let done = AtomicU64::new(0);
+        self.here.store(0, Ordering::Relaxed);
         // (a pack's list of its pieces first, where it has one: those that a pack here holds already are copied from it, src/chunks.rs)
         let (first, rest): (Vec<&Entry>, Vec<&Entry>) = wanted.iter().partition(|e| e.path == chunks::FILE);
         let mut here: Option<(chunks::List, chunks::Here)> = None;
@@ -588,7 +592,7 @@ impl Hub {
                 here = Some((list, held));
             }
             if std::fs::metadata(&link).is_ok_and(|m| m.len() == e.size) {
-                done.fetch_add(e.size, Ordering::Relaxed);
+                self.is_here(&done, e.size);
                 continue;
             }
             if self.stopped() {
@@ -647,6 +651,16 @@ impl Hub {
         self.copied.load(Ordering::Relaxed)
     }
 
+    /// The bytes that the download counts as done and did not fetch: they are no measure of the connection.
+    pub fn here(&self) -> u64 {
+        self.here.load(Ordering::Relaxed)
+    }
+
+    fn is_here(&self, done: &AtomicU64, n: u64) {
+        self.here.fetch_add(n, Ordering::Relaxed);
+        done.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// The pieces of a weight file that packs here hold (`known`: its pieces, and what is here), written into the file being downloaded, `lacks` saying
     /// whether any of a piece is still to come: the spans written, in their order. A piece is held to its hash as it is read; one that is not its hash's is left.
     fn copy_known(&self, file: &std::fs::File, known: (&chunks::Pieces, &chunks::Here), lacks: &dyn Fn(u64, u64) -> bool) -> Res<Vec<(u64, u64)>> {
@@ -682,7 +696,7 @@ impl Hub {
     ) -> Res<PathBuf> {
         let blob = blobs.join(&e.blob);
         if std::fs::metadata(&blob).is_ok_and(|m| m.len() == e.size) {
-            done.fetch_add(e.size, Ordering::Relaxed);
+            self.is_here(done, e.size);
             return Ok(blob);
         }
         let part = blobs.join(format!("{}.incomplete", e.blob));
@@ -705,7 +719,7 @@ impl Hub {
             let _ = std::fs::remove_file(&map_path);
         }
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
-        done.fetch_add(have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum::<u64>(), Ordering::Relaxed);
+        self.is_here(done, have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum());
         // (what packs here hold of it, then of each range the parts they do not: `parts`)
         let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
             Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
@@ -714,7 +728,7 @@ impl Hub {
         let parts = |i: usize| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), &spans);
         let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
         let copied = todo.iter().map(|&i| range_len(i) - parts(i).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
-        done.fetch_add(copied, Ordering::Relaxed);
+        self.is_here(done, copied);
         self.copied.fetch_add(copied, Ordering::Relaxed);
         if !todo.is_empty() {
             let map = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&map_path).map_err(other)?);
@@ -1867,7 +1881,7 @@ pub(crate) mod tests {
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[0].1);
-        assert_eq!(ranges(), 100 - kept);
+        assert_eq!((ranges(), hub.here()), (100 - kept, kept as u64 * 1024));
         // and one told to stop before it begins asks for nothing
         std::fs::remove_dir_all(&dir).unwrap();
         stop.store(true, Ordering::SeqCst);

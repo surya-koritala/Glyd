@@ -324,7 +324,9 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
     let r = hub.fetch(remote, entries, &|done, _| {
         if need > 0 {
             shown.set(true);
-            bar.borrow_mut().update(&mut ui.borrow_mut(), done, false);
+            let mut bar = bar.borrow_mut();
+            bar.here = hub.here();
+            bar.update(&mut ui.borrow_mut(), done, false);
         }
     });
     match r {

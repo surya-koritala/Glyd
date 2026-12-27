@@ -408,52 +408,101 @@ impl Drop for Moving {
     }
 }
 
+/// The seconds at the start of a line that say nothing of its pace: a connection gets faster by the second.
+const WARM: f64 = 2.0;
+/// The seconds that a pace is watched for before a time is said by it.
+const SURE: f64 = 8.0;
+/// The last seconds of the line that the time goes by.
+const LAST: f64 = 30.0;
+/// Where nothing came for so many seconds the line stands: no time is said, and the rest of the wait is not held against the pace.
+const STANDS: f64 = 4.0;
+
+/// How long what is still to come takes. `clock` counts the seconds in which something came, `ticks` has what had come at each.
+#[derive(Default)]
+struct ToGo {
+    clock: f64,
+    came: f64,
+    ticks: Vec<(f64, u64)>,
+}
+
+impl ToGo {
+    /// The seconds to go for `left` more bytes, `came` of them being in `now` seconds after the start: none where that cannot be said yet, or not now.
+    fn at(&mut self, now: f64, came: u64, left: u64) -> Option<f64> {
+        match self.ticks.last() {
+            Some(&(_, was)) if came <= was => {}
+            was => {
+                if was.is_some() {
+                    self.clock += (now - self.came).min(STANDS);
+                }
+                self.came = now;
+                self.ticks.push((self.clock, came));
+            }
+        }
+        let from = (self.clock - LAST).max(WARM);
+        if self.clock < SURE || now - self.came > STANDS || left == 0 {
+            return None;
+        }
+        let gone = self.ticks.iter().take_while(|t| t.0 < from).count();
+        self.ticks.drain(..gone);
+        let (since, had) = self.ticks[0];
+        let rate = came.saturating_sub(had) as f64 / (self.clock - since);
+        (rate > 1e5).then(|| left as f64 / rate)
+    }
+}
+
 /// One bar: what is done of the total, at what rate, how long to go (a line at each 10% where there is no terminal).
 pub struct Bar {
     title: String,
     total: u64,
     done: u64,
     tenth: u64,
-    ticks: Vec<(Instant, u64)>,
+    begun: Instant,
+    ticks: Vec<(f64, u64)>,
+    to_go: ToGo,
+    /// How much of what is done was here before, and is no part of the rate (`Hub::here`).
+    pub here: u64,
 }
 
 impl Bar {
     pub fn new(title: &str, total: u64) -> Bar {
-        Bar { title: title.to_string(), total: total.max(1), done: 0, tenth: 0, ticks: Vec::new() }
+        Bar { title: title.to_string(), total: total.max(1), done: 0, tenth: 0, begun: Instant::now(), ticks: Vec::new(), to_go: ToGo::default(), here: 0 }
     }
 
     pub fn update(&mut self, ui: &mut Ui, done: u64, final_: bool) {
-        let now = Instant::now();
         self.done = done.min(self.total).max(self.done);
         // (a load a program watches is told the bytes: src/load_watch.rs)
         crate::load_watch::files(self.done, self.total);
-        self.ticks.retain(|t| now.duration_since(t.0).as_secs_f64() < 8.0);
-        self.ticks.push((now, self.done));
-        let first = self.ticks[0];
-        let dt = now.duration_since(first.0).as_secs_f64();
-        let rate = if dt > 0.0 { (self.done - first.1) as f64 / dt } else { 0.0 };
-        let frac = self.done as f64 / self.total as f64;
+        let tenth = (self.done as f64 / self.total as f64 * 10.0) as u64;
         if ui.tty() {
-            let width = 16usize;
-            let tail = if self.done >= self.total && !final_ {
-                " finishing...".to_string()
-            } else {
-                let speed = if rate > 1e5 { format!(" {:.0} MB/s", rate / 1e6) } else { String::new() };
-                let left =
-                    if rate > 1e5 && self.done < self.total { format!(" {} left", fmt_time((self.total - self.done) as f64 / rate)) } else { String::new() };
-                speed + &left
-            };
-            let hashes = ((frac * width as f64) as usize).min(width);
-            let rest = format!(" [{}{}] {:3.0}% {}{tail}", "#".repeat(hashes), " ".repeat(width - hashes), frac * 100.0, of_short(self.done, self.total));
+            let rest = self.rest(self.begun.elapsed().as_secs_f64(), final_);
             // the title gives way where the line would be wider than the terminal
             let room = columns().saturating_sub(1).saturating_sub(rest.chars().count());
             let title: String =
                 if self.title.chars().count() > room { self.title.chars().take(room.saturating_sub(1)).collect::<String>() + "~" } else { self.title.clone() };
             ui.status(&format!("{title}{rest}"));
-        } else if (frac * 10.0) as u64 > self.tenth {
-            self.tenth = (frac * 10.0) as u64;
+        } else if tenth > self.tenth {
+            self.tenth = tenth;
             ui.line(&format!("{}: {}% ({} of {})", self.title, self.tenth * 10, gb(self.done), gb(self.total)));
         }
+    }
+
+    /// What stands behind the title `now` seconds after the start: how far it is, and the rate and the time to go where they are known.
+    fn rest(&mut self, now: f64, final_: bool) -> String {
+        let came = self.done.saturating_sub(self.here);
+        self.ticks.retain(|t| now - t.0 < 8.0);
+        self.ticks.push((now, came));
+        let (since, had) = self.ticks[0];
+        let rate = if now > since { came.saturating_sub(had) as f64 / (now - since) } else { 0.0 };
+        let to_go = self.to_go.at(now, came, self.total - self.done);
+        let tail = if self.done >= self.total && !final_ {
+            " finishing...".to_string()
+        } else {
+            let speed = if rate > 1e5 { format!(" {:.0} MB/s", rate / 1e6) } else { String::new() };
+            speed + &to_go.map(|s| format!(" {} left", fmt_time(s))).unwrap_or_default()
+        };
+        let (width, frac) = (16usize, self.done as f64 / self.total as f64);
+        let hashes = ((frac * width as f64) as usize).min(width);
+        format!(" [{}{}] {:3.0}% {}{tail}", "#".repeat(hashes), " ".repeat(width - hashes), frac * 100.0, of_short(self.done, self.total))
     }
 }
 
@@ -514,6 +563,66 @@ mod tests {
         ui.say_kept();
         ui.line("Drafting.");
         assert_eq!(ui.heard()[5..], ["1. experts in the computer's memory"]);
+    }
+
+    /// What a download's line says every 200 ms (as `hub::ramped` has it said) for 200 seconds: `came` the MB that are in at a second, of `total`. `here` MB of it were on
+    /// the computer before, which the download sees when it begins with the file, after the line's first word.
+    fn a_download(total: f64, here: f64, came: &dyn Fn(f64) -> f64) -> Vec<(f64, String)> {
+        let mut bar = Bar::new("Downloading a", (total * 1e6) as u64);
+        let mut line = |t: f64| {
+            let here = if t > 0.0 { here } else { 0.0 };
+            (bar.here, bar.done) = ((here * 1e6) as u64, ((here + came(t)).min(total) * 1e6) as u64);
+            (t, bar.rest(t, false))
+        };
+        (0..1000).map(|i| line(i as f64 / 5.0)).collect()
+    }
+
+    fn said_at(said: &[(f64, String)], t: f64) -> &str {
+        &said.iter().find(|s| s.0 >= t).unwrap().1
+    }
+
+    /// The seconds to go that a line says.
+    fn left(said: &str) -> Option<f64> {
+        let t = said.strip_suffix("s left")?.rsplit(' ').next()?;
+        let (m, s) = t.split_once('m').unwrap_or(("0", t));
+        Some(m.parse::<f64>().unwrap() * 60.0 + s.parse::<f64>().unwrap())
+    }
+
+    fn is_right(said: &str, s: f64) {
+        assert!(left(said).is_some_and(|x| (x / s - 1.0).abs() < 0.03), "{said}, and it takes {s} s");
+    }
+
+    /// The time to go is said once the pace can be known, how much is there from the start, and a line that stands for a while does not say hours.
+    #[test]
+    fn a_download_says_how_long_it_takes_when_that_is_known() {
+        // 80 MB a second, and 1 MB in the first
+        let slow_start = |t: f64| if t < 1.0 { t } else { 1.0 + 80.0 * (t - 1.0) };
+        let said = a_download(16_000.0, 0.0, &slow_start);
+        assert_eq!(said[0].1, " [                ]   0% 0.0/16.0 GB");
+        assert_eq!(said_at(&said, 1.0), " [                ]   0% 0.0/16.0 GB 1 MB/s");
+        assert!(said.iter().filter(|s| s.0 < 7.9).all(|s| left(&s.1).is_none()), "{said:?}");
+        for t in [8.2, 20.0, 60.0, 150.0] {
+            is_right(said_at(&said, t), 201.0 - t);
+        }
+        // a line that is eighty times slower is sure after the same seconds
+        is_right(said_at(&a_download(1_600.0, 0.0, &|t| slow_start(t) / 80.0), 8.2), 1_601.0 - 8.2);
+        // nothing comes for 60 seconds: no time is said then, no hours when it goes on, and soon the right one
+        let said = a_download(16_000.0, 0.0, &|t| slow_start(t.min(20.0)) + 80.0 * (t - 80.0).max(0.0));
+        assert!(said.iter().filter(|s| (24.1..80.0).contains(&s.0)).all(|s| left(&s.1).is_none()), "{said:?}");
+        assert!(said.iter().filter_map(|s| left(&s.1)).all(|s| s < 240.0), "{said:?}");
+        is_right(said_at(&said, 115.0), 261.0 - 115.0);
+        // all is there
+        assert_eq!(said_at(&a_download(400.0, 0.0, &slow_start), 10.0), " [################] 100% 400/400 MB finishing...");
+    }
+
+    /// A download that goes on where one stopped: what was here is done, and it did not come now.
+    #[test]
+    fn a_download_that_goes_on_does_not_take_what_was_here_for_its_speed() {
+        let said = a_download(16_000.0, 12_000.0, &|t| 20.0 * t);
+        assert_eq!(said_at(&said, 1.0), " [############    ]  75% 12.0/16.0 GB 20 MB/s");
+        for t in [9.0, 60.0, 150.0] {
+            is_right(said_at(&said, t), 200.0 - t);
+        }
     }
 
     #[test]
