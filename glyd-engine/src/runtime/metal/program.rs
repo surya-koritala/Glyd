@@ -914,8 +914,11 @@ impl Make<'_> {
     fn residual(&mut self, b: &kinds::Block, h: Reg, o: Reg) -> Result<()> {
         let d = self.d;
         let (keep, add, from) = match &b.residual {
-            Residual::Add => return Ok(self.ops.push(Op::Add { o, by: 1.0, n: d })),
-            Residual::AddScaled(s) => return Ok(self.ops.push(Op::Add { o, by: *s, n: d })),
+            Residual::Add | Residual::AddScaled(_) => {
+                let by = if let Residual::AddScaled(s) = b.residual { s } else { 1.0 };
+                self.ops.push(Op::Add { o, by, n: d });
+                return Ok(());
+            }
             Residual::Mixed { keep, add } => (vec![*keep], vec![*add], X),
             Residual::AddThenScale => {
                 let s = self.r.vector("res_scale", 1)?;

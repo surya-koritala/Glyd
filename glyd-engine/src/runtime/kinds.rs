@@ -3850,8 +3850,8 @@ impl ModelDesc {
     }
 
     /// Every rounding point a description names in f32: the attentions' (`AttnRounding::F32`), the residual streams', the norms' (the blocks', the final
-    /// one, the latent attentions' q and key-value latents', a latent block of experts'), the head's (`Head::rounding`): the description as transformers
-    /// runs it in float32, which the fixtures of `tests/runtime` were recorded in.
+    /// one, an attention's of its queries, keys, values and output, the latent attentions' q and key-value latents', a latent block of experts'), the
+    /// head's (`Head::rounding`): the description as transformers runs it in float32, which the fixtures of `tests/runtime` were recorded in.
     pub fn f32_arithmetic(&mut self) {
         self.final_norm.rounding = Rounding::F32;
         for b in self.blocks.iter_mut().chain(self.mtp.iter_mut().flat_map(|m| m.blocks.iter_mut())) {
@@ -3860,7 +3860,12 @@ impl ModelDesc {
                 n.rounding = Rounding::F32;
             }
             match &mut b.body {
-                Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::F32,
+                Body::Mixer(Mixer::Attention(a)) => {
+                    a.rounding = AttnRounding::F32;
+                    let gate = a.gate.as_mut().and_then(|g| g.norm.as_mut());
+                    let own = [&mut a.q_norm, &mut a.k_norm, &mut a.v_norm, &mut a.o_norm];
+                    own.into_iter().flatten().chain(gate).for_each(|n| n.rounding = Rounding::F32);
+                }
                 Body::Mixer(Mixer::Linear(l)) => l.rounding = LinearRounding::F32,
                 Body::Mixer(Mixer::Mla(m)) => (m.q_norm.rounding, m.kv_norm.rounding) = (Rounding::F32, Rounding::F32),
                 // (a latent block's norms: Kimi-K3's on the weighed sum, Muse Spark's on the projected input and each expert's output)
