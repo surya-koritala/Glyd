@@ -156,6 +156,11 @@ jobs:
       - name: Daemon pipeline with the stand-in engine
         if: (matrix.partition == 'all' || matrix.partition == 'backend') && runner.os != 'Windows'
         run: rustup run 1.97.1 cargo test -p starlings-cli --all-features --test daemon pipeline_fake_engine --locked --offline -- --nocapture
+      # (several machines' programs, minutes each: a saved restart, a machine that is lost, late or at another address, a standby, five machines of which two are
+      # lost in turn. Marked `ignore` for every pull request; the fault matrix is for by hand)
+      - name: Clusters whose machines come and go, with the stand-in engine
+        if: matrix.os == 'ubuntu-latest'
+        run: rustup run 1.97.1 cargo test -p starlings-cli --all-features --test daemon pipeline_fake_engine --locked --offline -- --ignored --skip phase_fault_matrix
       - name: Catalog lifecycle and recovery cases
         if: matrix.partition == 'lifecycle'
         run: |
