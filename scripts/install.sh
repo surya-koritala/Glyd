@@ -345,6 +345,11 @@ choose() {
         choice=none
         say "GPU: $seen: installing the compression program. --engine=cpu installs Glyd's engine too, which runs models on the CPU backend (correct and slow); with an NVIDIA GPU, install its driver first (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot) and run this again."
       elif case "$gcc" in [1-6].* | 7.[0-4]) true ;; *) false ;; esac; then
+        if [ -n "${brief:-}" ]; then
+          choice=cpu
+          say "${found%%|*} is older than Glyd can use (Turing, the RTX 20 series, or newer): installing Glyd to run models on this computer's processor, which is slow"
+          return 0
+        fi
         choice=none
         say "GPU: $seen, older than Glyd's engine runs on (Turing or newer): installing the compression program. --engine=cpu installs the engine too, which runs models on the CPU backend (correct and slow)."
       else

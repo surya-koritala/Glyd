@@ -29,7 +29,7 @@ also sets up the background service as a user unit of your account (see [Serving
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
 On a Mac it installs the release's `glyd` for the Mac, with the engine linked in ([On a Mac](#on-a-mac)). On Linux with no NVIDIA GPU, or one older than Turing, it installs the file compression program, and with `--engine=cpu` the engine too,
-which runs models there on the CPU backend. At a terminal, where no GPU answers, it installs the engine without being asked, and says so where the computer has an NVIDIA card
+which runs models there on the CPU backend. At a terminal it installs the engine there without being asked, and says so where the computer has an NVIDIA card
 whose driver is not installed.
 
 On Linux its first line says the GPU it found and what it installs for it, from `nvidia-smi`: the GPU's name, its driver and its compute capability.

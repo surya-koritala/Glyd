@@ -693,6 +693,8 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     card("0000:01:00.0", "0x10de\n", "0x030000\n");
     let undriven = run(&person);
     assert!(undriven.starts_with("==> This computer has an NVIDIA card, but its driver is not installed") && undriven.ends_with("choice=cpu"), "{undriven}");
+    let aged = run(&[("FAKE_L", "1"), ("FAKE_Q3", "Tesla V100-SXM2-16GB, 570.86.15, 7.0"), person[0]]);
+    assert!(aged.starts_with("==> Tesla V100-SXM2-16GB is older than Glyd can use") && aged.ends_with("choice=cpu"), "{aged}");
     assert_eq!(run(&[]), none, "a log reads what it did");
     assert_eq!(run(&[ada[0], ada[1], person[0]]), "==> NVIDIA GeForce RTX 4080 SUPER: downloading Glyd 9.9.9 for it\nchoice=gpu");
     // (a driver before R510: no compute capability; the GPU is taken at its word, and doctor says its age)
