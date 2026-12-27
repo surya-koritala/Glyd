@@ -7,7 +7,7 @@
 | Linux x86_64, NVIDIA Turing or newer (RTX 20 series, T4 and later), driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
 | Linux x86_64, NVIDIA older than Turing (Volta, Pascal and before) | Refused: "older than the engine runs on". |
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
-| macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models and plain mixtures of experts run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the other kinds of model on the CPU backend, correct and slow (below). |
+| macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. The text models of the families named below run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the others on the CPU backend, correct and slow. |
 | Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | The engine: `run`, `serve`, `fit`, `doctor`, from a zip with `glyd.exe` (the engine linked in) and `install.ps1` (below), which fetches the kernels of the machine's GPU (about 6 MB). Run from install to uninstall on an A10G under Windows Server 2022: [the record](https://github.com/surya-koritala/Glyd/blob/main/benchmarks/gates/windows-2026-12-23/README.md) has what passed and what failed. Under Windows' WDDM driver the plans keep 1 GiB more of the GPU free than on Linux. [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
@@ -22,12 +22,15 @@ curl -LsSf https://getglyd.com/install.sh | sh
 
 On Linux x86_64 with an NVIDIA GPU, the script installs `glyd` with the engine in one folder (its kernels are in the program: no GPU library)
 (about 100 MB, no Python, no PyTorch), checks each download against the release's sha256, and ends with what `glyd doctor` finds, in short, and
-the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, the line that puts it there comes right before that command. It
+the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, it adds one line to your shell's startup file (`~/.bashrc`, `~/.zshrc`, or a
+file of its own for fish), says so, and takes that line out again with `--uninstall`; `GLYD_NO_PATH=1` leaves the file as it is. At a terminal it prints a few lines; a log
+and `GLYD_VERBOSE=1` have every step. It
 also sets up the background service as a user unit of your account (see [Serving](serve.md)); `GLYD_NO_SERVICE=1` in front of
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
 On a Mac it installs the release's `glyd` for the Mac, with the engine linked in ([On a Mac](#on-a-mac)). On Linux with no NVIDIA GPU, or one older than Turing, it installs the file compression program, and with `--engine=cpu` the engine too,
-which runs models there on the CPU backend.
+which runs models there on the CPU backend. At a terminal it installs the engine there without being asked, and says so where the computer has an NVIDIA card
+whose driver is not installed.
 
 On Linux its first line says the GPU it found and what it installs for it, from `nvidia-smi`: the GPU's name, its driver and its compute capability.
 

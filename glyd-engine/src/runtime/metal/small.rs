@@ -76,16 +76,20 @@ fn folder(name: &str) -> std::path::PathBuf {
 
 /// The small model `config` written as a release into a new folder of `name`'s own, its tensors drawn by the logits cases' rules.
 pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
+    written(name, config).expect("a small model")
+}
+
+fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf> {
     if name == "muse" {
         let dir = folder(name);
-        crate::muse_ref::random(&dir).expect("a small model");
-        return dir;
+        crate::muse_ref::random(&dir)?;
+        return Ok(dir);
     }
-    let d = crate::runtime::describe::describe(config).expect("a description");
+    let d = crate::runtime::describe::describe(config)?;
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
     let dir = folder(name);
-    crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name).expect("a small model");
-    dir
+    crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name)?;
+    Ok(dir)
 }
 
 /// Wrong kernels the checks have to see: the small model that has the kind, what is wrong, a kernel's words and what stands in their place.
@@ -196,6 +200,47 @@ fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
     }
     println!("SAVED at penguin: {}, {} of them with routed experts; {refused} read as released", saved.len(), experts.len());
     assert!(saved.len() >= 15 && experts.len() >= 3, "{saved:?}; with routed experts {experts:?}");
+}
+
+/// Every save the packer makes of a small model, of each family and at each level, is one that `glyd verify` takes (`glyd_gpu::save::verify`): the names of each
+/// pack its own, every matrix decoded to the release's or the level's own bytes. What the packer writes no save of is said, and never one of a model the backend
+/// runs at a lossy level.
+#[test]
+fn every_save_of_the_small_models_verifies() {
+    let (mut wrong, mut unsaved) = (Vec::new(), Vec::new());
+    let runs: Vec<String> = taken().into_iter().map(|(n, _)| n).collect();
+    let mut made = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for (name, c) in configs() {
+        let dir = match written(&name, &c) {
+            Ok(dir) => dir,
+            Err(e) => {
+                println!("VERIFY {name} | not drawn: {}", e.msg);
+                continue;
+            }
+        };
+        for level in [crate::weights::Layout::Tiered, crate::weights::Layout::Int6, crate::weights::Layout::Int5, crate::weights::Layout::Int4] {
+            let save = dir.join(level.name());
+            match crate::pack::run_with(&dir.to_string_lossy(), &save, 4, level, true) {
+                Ok(()) => match glyd_gpu::save::verify(&save, 4, &glyd_gpu::save::Decoder::Cpu) {
+                    Ok(v) => {
+                        println!("VERIFY {name} at {} | {} tensors in packs, {} as they are", level.name(), v.packed, v.hashed);
+                        made.entry(level.name()).or_default().push(name.clone());
+                    }
+                    Err(e) => wrong.push(format!("{name} at {}: {e}", level.name())),
+                },
+                Err(e) => {
+                    println!("VERIFY {name} at {} | no save: {}", level.name(), e.msg);
+                    unsaved.extend((level != crate::weights::Layout::Tiered && runs.contains(&name)).then(|| format!("{name} at {}", level.name())));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&save);
+        }
+        std::fs::remove_dir_all(&dir).expect("the small model's folder");
+    }
+    made.iter().for_each(|(l, n)| println!("VERIFIED at {l}: the saves of {} small models", n.len()));
+    println!("{} saves refused by verify", wrong.len());
+    assert!(wrong.is_empty(), "{} saves refused:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(unsaved.is_empty() && !runs.is_empty(), "models that run and were not saved: {unsaved:?}");
 }
 
 /// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen. Every

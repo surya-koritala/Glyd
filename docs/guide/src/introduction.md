@@ -22,7 +22,7 @@ tokens, with an OpenAI and Anthropic compatible server and a chat page.
 2. `fit` reads the model's config and plans a level, where the weights go and how much context fits.
 3. On the first run Glyd downloads the model and packs it for your GPU (and, where its plan has the 12-bit KV pages, builds their tables once).
 4. The kernels read the packed weights and decode them as they compute. Nothing is unpacked into memory first.
-5. `run` gives a chat in the terminal and at `http://localhost:8000`. `serve` gives the same server for programs.
+5. `run` gives a chat in the terminal. `serve` gives a chat page at `http://localhost:8000` and the API for programs.
 
 The design is in [docs/architecture.md](https://github.com/surya-koritala/Glyd/blob/main/docs/architecture.md).
 
@@ -37,7 +37,7 @@ fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other p
 - NVIDIA Turing or newer (RTX 20 series and up, T4, A10, A100, L4, L40S, H100), Linux x86_64, driver 535 or newer (570 for Blackwell).
 - The families are on the [Models](models.md) page, generated from the code.
 - A 180B mixture of experts on one 12-16 GB GPU: [Ibis](ibis.md).
-- Apple silicon: dense models and plain mixtures of experts on the Mac's GPU, a preview ([Install](install.md#on-a-mac)).
+- Apple silicon: the text models of many families on the Mac's GPU, a preview ([Install](install.md#on-a-mac) names them).
 - A machine with no GPU: every family on the CPU backend, correct and slow.
 
 Windows is a preview and aarch64 is built but not yet measured. AMD is a development build.
