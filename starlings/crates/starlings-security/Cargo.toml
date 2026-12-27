@@ -30,7 +30,7 @@ x509-parser = "0.18.1"
 private-fs = { package = "starlings-private-fs", path = "../../../third_party/private-fs", version = "0.1.0" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
-socket2 = "0.6.5"
+socket2 = { version = "0.6.5", features = ["all"] }
 if-addrs = { version = "0.15.0", features = ["link-local"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 # the Hub client's proxy, certificate authorities and offline switch (the one client of the repository's programs)

@@ -161,6 +161,8 @@ silently reapproved. The ports are fixed:
 - registry 9741, on the first machine's LAN address, and 9742 there: the requests asked at the
   other machines, which pass them ([any machine takes a request](standby.md#any-machine-takes-a-request));
 - API 9750 and UI 9751, loopback; the API is on every machine, the UI on the one that coordinates;
+- as `glyd cluster`, the coordinator's own listener is at 9749, loopback: the API at 9750 is the engine's
+  own server there ([in tokens](#a-request-in-tokens));
 - stage k at 9760 + 10k, and its data ports, one a session: from 9841 + 16k, or from 9761 + 10k in a
   setup whose first plan had one or two sessions (a later plan of fewer keeps the ports).
 
@@ -174,7 +176,9 @@ restart every 6 seconds), which withdraws every other stage's standing until its
 
 The first machine reads every machine's standing every 5 seconds. A machine whose daemon has not
 answered for 30 seconds is lost (a stage that loads, or whose engine is started again, still
-answers). `up` then asks its engine for a plan of the machines left, at the level it was started
+answers); one whose connection is still open has 90 seconds, and where the network reaches no more
+than half of the machines (one of two is half), those it does not reach have three minutes.
+`up` then asks its engine for a plan of the machines left, at the level it was started
 with (or the best they hold, where none was named), from the GPUs they reported as they joined:
 
 - With a plan, it is given to every machine left over the cluster's channel as the next revision.
@@ -386,8 +390,8 @@ itself: a stage can compare it and tell nothing by it, neither the token's hash 
 Count's request has none). So one machine with several tokens has several scopes, and a gateway with
 one token gives each of its callers a `cache_salt`, as with `glyd serve`. Only a request with a salt
 is told how many of its prompt's tokens were held (`prompt_tokens_details.cached_tokens` of the
-usage, where there were any): by that number a caller could learn whether a prompt that begins as
-its own was run before. The time to the first token still tells that to callers of one scope.
+usage, where there were any). By the time to the first token a caller can still tell whether a
+prompt that begins as its own was run before in its scope.
 
 - No memory is set aside for it: a slot's keys and values are the stage's for as long as it serves.
 - A session kept ends when its slot is taken for another conversation, when a request that would go
@@ -428,6 +432,29 @@ and the rows they had (`passes`, `pass_rows`).
 Every record stays a request's own: a request has its own plan, leases, grants, data connections and
 engine session on every stage, so one that fails, or whose client leaves, ends alone. The number of
 sessions is the plan's, the same on every stage (`up` asks the engine's planner for as many as fit).
+
+## A request in tokens
+
+As `glyd cluster` every machine answers the whole API of `glyd serve` with that program's own server, whose
+model is somewhere else: it reads the request, writes the prompt with the model's chat template, and asks the
+coordinator for the tokens that follow. The request goes over the channel of 9742, the coordinator's own machine's
+too, as `POST /v1/cluster/tokens` with the client's token, which the coordinator checks before it reads the body.
+
+- Both sides say the release of Glyd, the digest of the model's files, and the digest of the tokenizer, the chat
+  templates and the settings (`api::words`); one that differs is refused in words, before anything runs.
+- The prompt, the reply's tokens so far and the ends are checked against the vocabulary and the context here,
+  whatever the machine that asks has checked.
+- No stage tokenizes: the first is given the tokens (`Start`), and the coordinator streams each token's number with
+  its place in the reply. The machine that asks ends a run whose next place is not the one it waits for.
+- A run makes at most 1,024 tokens. The machine that asks goes on after them with a new run, `made` being the tokens
+  it has: the draw of token n is of (seed, n), so it is the one the first run would have made. The new run
+  goes on from the session the last one left, where that is still there, else it reads the prompt and the reply so
+  far again. A run whose machine was lost goes on in the same way.
+- The scope is of the client's own token, which came with the request, and not of the machine that passed it. The
+  request's `cache_salt` comes as a digest of it (`PassedTokens::cache_salt`). Only a run that has one is told how
+  many of its prompt's tokens were held, in its stream's first event, and the machine's server says that in the
+  usage as `glyd serve` does.
+- A machine asks for 8 runs at once, the rest wait in its line for up to 60 seconds.
 
 ## Drafted decode (GLY-360)
 

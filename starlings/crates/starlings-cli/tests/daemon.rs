@@ -3008,6 +3008,94 @@ fn wait_node(daemon: &Daemon, node: &str, status: &str) {
         thread::sleep(Duration::from_millis(150));
     }
 }
+/// What a coordinator says of a machine, each a process of its own, whose program is stopped for a
+/// while (busy: it is waited for longer, and is there again at once), killed (its system closed
+/// the connection), started again (back once it has stayed) and ended in order (it said so); and
+/// of a machine that was there all the time while the coordinator itself stood still.
+#[cfg(unix)]
+#[test]
+fn a_busy_a_killed_and_a_stopped_machine_are_told_apart_and_a_standstill_blames_nobody() {
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (coordinator, device) = (root.join("coordinator"), root.join("worker"));
+    ok(
+        &coordinator,
+        &["cluster", "init", "--listen", "127.0.0.1:0"],
+    );
+    let mut command = Command::new(BIN);
+    // (14 s for a machine that is away, 24 for a busy one)
+    command.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+    let daemon = Daemon::launch(&coordinator, command);
+    let invite = coordinator.join("worker.json");
+    invitation_once(&daemon.state, "worker", &invite);
+    let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
+    let node = value(&prepared, "node=");
+    let fingerprint = value(&prepared, "fingerprint=");
+    daemon.admin(&["cluster", "approve", &node, &fingerprint]);
+    ok(&device, &["cluster", "join", invite.to_str().unwrap()]);
+    let presence = || -> starlings_security::Presence {
+        let reply = daemon.admin(&["cluster", "nodes"]);
+        let nodes: serde_json::Value =
+            serde_json::from_str(reply.trim().strip_prefix("NODES: ").unwrap()).unwrap();
+        serde_json::from_value(nodes[0]["presence"].clone()).unwrap()
+    };
+    // (`state why` within `most` seconds, and how long it took)
+    let becomes = |state: &str, most: u64| {
+        let began = Instant::now();
+        loop {
+            let p = presence();
+            let why = p.why.map(|w| format!(" {w:?}")).unwrap_or_default();
+            let now = format!("{:?}{why}", p.state).to_lowercase();
+            if now == state {
+                return began.elapsed().as_secs();
+            }
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(most), "{state}, not {now}");
+        }
+    };
+    let signal = |name: &str, child: &Child| {
+        let sent = Command::new("kill")
+            .args([name, &child.id().to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+    };
+    becomes("quiet unheard", 5);
+    let worker = Daemon::start(&device);
+    becomes("here", 20);
+
+    signal("-STOP", &worker.child);
+    becomes("quiet busy", 12);
+    // (another program that is not heard is gone by now)
+    thread::sleep(Duration::from_secs(9));
+    becomes("quiet busy", 1);
+    signal("-CONT", &worker.child);
+    becomes("here", 10);
+    // (long enough for that to be forgotten)
+    thread::sleep(Duration::from_secs(9));
+
+    signal("-KILL", &worker.child);
+    drop(worker);
+    becomes("quiet ended", 12);
+    becomes("gone ended", 15);
+    let mut worker = Daemon::start(&device);
+    becomes("returning", 10);
+    becomes("here", 20);
+
+    // The coordinator stands still for longer than any machine may be silent.
+    signal("-STOP", &daemon.child);
+    thread::sleep(Duration::from_secs(12));
+    signal("-CONT", &daemon.child);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) {
+        let p = presence();
+        assert_eq!(p.state, starlings_security::PresenceState::Here, "{p:?}");
+    }
+
+    signal("-TERM", &worker.child);
+    worker.wait();
+    becomes("quiet left", 5);
+    becomes("gone left", 20);
+}
 #[test]
 fn registry_process_restart_partition_drain_and_revocation() {
     let temp = crate::private_tempdir().unwrap();
@@ -3840,6 +3928,8 @@ struct PipelineCluster {
     token: starlings_security::ClientToken,
     manifest: starlings_protocol::Digest,
     address: String,
+    /// Where the cluster's other machines ask the coordinator.
+    members: std::net::SocketAddr,
     /// The coordinator's web UI (GLY-364): its address and this launch's secret.
     ui: (String, String),
 }
@@ -3855,7 +3945,7 @@ fn pipeline_cluster(
     link: Option<Duration>,
     draft_tokens: u32,
 ) -> PipelineCluster {
-    use starlings_cli::routes::{PipelineRoute, PipelineStage};
+    use starlings_cli::routes::{PipelineFront, PipelineRoute, PipelineStage};
     use starlings_protocol::*;
     use starlings_security::{ClientToken, PrivateDir};
     let temp = crate::private_tempdir().unwrap();
@@ -3973,10 +4063,11 @@ fn pipeline_cluster(
     }
     plan.plan_digest =
         canonical_digest(&serde_json::to_value(&plan).unwrap(), "plan_digest").unwrap();
+    let members = std::net::SocketAddr::from(([127, 0, 0, 1], test_ports(1)));
     let pipeline = PipelineRoute {
         version: Version,
         listen: "127.0.0.1:0".parse().unwrap(),
-        members: None,
+        members: Some(members),
         plan,
         stages: stages
             .iter()
@@ -3997,6 +4088,10 @@ fn pipeline_cluster(
         draft_tokens,
         stage_profiles: vec![],
         resume_seconds: 0,
+        front: Some(PipelineFront {
+            words: byte_digest(b"what a machine reads of the model"),
+            vocabulary: 64,
+        }),
     };
     let launch = |state: &Path, flag: &str, record: serde_json::Value, more: &[&str]| {
         PrivateDir::open(state)
@@ -4067,6 +4162,7 @@ fn pipeline_cluster(
         token,
         manifest: manifest.clone(),
         address,
+        members,
         ui,
     }
 }
@@ -4268,6 +4364,295 @@ fn sse_text(sse: &str) -> String {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+/// The tokens of the stand-in's "REPEAT" prompt of `text`.
+#[cfg(feature = "test-backend")]
+fn repeat_prompt(text: &str) -> Vec<u32> {
+    [1, 0]
+        .into_iter()
+        .chain(text.bytes().map(|b| u32::from(b) % 60 + 2))
+        .collect()
+}
+/// A cluster asked in tokens, as the machine that answers its client's API asks it: the same
+/// tokens as the chat's own text, wherever the reply is cut into runs and whatever its length; to
+/// the request's own ends; and every request that does not fit what the coordinator serves refused
+/// in words, with nothing run for it.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
+    use starlings_security::{
+        PrivateDir,
+        tokens::{Coordinator, Ended, Fault, PassedTokens, Why},
+    };
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (256, 4, 32, 40),
+    );
+    for drafts in [0, 4] {
+        let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, drafts);
+        // (as a machine of the cluster: here the first stage's)
+        let machine = PrivateDir::open(&cluster.workers[0].state).unwrap();
+        let coordinator = Coordinator {
+            state: &machine,
+            address: cluster.members,
+        };
+        let bearer = cluster.token.bearer();
+        // (the coordinator takes 8 connections a second from one machine: past them it is asked
+        // again, as the machine's own API does)
+        fn patient<T>(mut ask: impl FnMut() -> Result<T, Fault>) -> Result<T, Fault> {
+            loop {
+                match ask() {
+                    Err(fault) if fault.why == Why::Unreachable => {
+                        thread::sleep(Duration::from_millis(300))
+                    }
+                    answer => return answer,
+                }
+            }
+        }
+        let serves = |token: Option<&[u8]>| patient(|| coordinator.serves(token));
+        let served = serves(Some(bearer.as_bytes())).unwrap();
+        assert_eq!(
+            (&served.model, served.context, served.vocabulary),
+            (&manifest, 256, 64)
+        );
+        assert_eq!(served.waits, None);
+        assert_eq!(serves(None).unwrap(), served);
+        let ask = PassedTokens {
+            release: served.release.clone(),
+            model: manifest.clone(),
+            words: served.words.clone(),
+            prompt: repeat_prompt("REPEAT abc abd").into(),
+            made: vec![].into(),
+            most: 30,
+            ends: vec![],
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 7,
+            cache_salt: None,
+        };
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        let kept = std::sync::atomic::AtomicU32::new(0);
+        let run = |ask: &PassedTokens| -> (Vec<u32>, Result<Ended, Fault>) {
+            let mut got = Vec::new();
+            let end = patient(|| {
+                coordinator.run(bearer.as_bytes(), ask, &gone, &kept, &mut |id| {
+                    got.push(id);
+                    true
+                })
+            });
+            (got, end)
+        };
+        let (made, end) = run(&ask);
+        assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
+        let (chat, _) = cluster.chat("REPEAT abc abd", 30, (0.0, 1.0, 1), true);
+        let letters = |ids: &[u32]| -> String {
+            ids.iter()
+                .map(|id| char::from(b'a' + (id % 26) as u8))
+                .collect()
+        };
+        assert_eq!((made.len(), letters(&made)), (30, sse_text(&chat)));
+        // goes on after the tokens it is given, wherever that is: the same reply
+        for cut in [1, 2, 17, 29] {
+            let mut on = ask.clone();
+            (on.made, on.most) = (made[..cut].into(), 30 - cut as u32);
+            assert_eq!(run(&on).0, made[cut..], "cut at {cut}");
+        }
+        // a reply longer than one run makes (40), of as many runs as it takes
+        let mut long = ask.clone();
+        long.most = 200;
+        let mut whole = Vec::new();
+        let mut runs = 0;
+        while whole.len() < 200 {
+            (long.made, long.most) = (whole[..].into(), 200 - whole.len() as u32);
+            let (got, end) = run(&long);
+            assert_eq!(end, Ok(Ended::Length));
+            whole.extend(got);
+            runs += 1;
+        }
+        assert_eq!((runs, whole.len(), &whole[..30]), (5, 200, &made[..]));
+        // to an end of the request's own, which is the run's last token
+        let mut ends = ask.clone();
+        ends.ends = vec![made[9]];
+        let first = made.iter().position(|t| *t == made[9]).unwrap();
+        assert_eq!(run(&ends), (made[..=first].to_vec(), Ok(Ended::Stop)));
+        // what does not fit is refused in words
+        let refused = |change: &dyn Fn(&mut PassedTokens)| {
+            let mut other = ask.clone();
+            change(&mut other);
+            let (got, end) = run(&other);
+            assert!(got.is_empty(), "{got:?}");
+            end.unwrap_err()
+        };
+        let other = starlings_protocol::byte_digest(b"another revision");
+        for (change, why, words) in [
+            (
+                &(|a: &mut PassedTokens| a.release = "0.0.1".into()) as &dyn Fn(&mut _),
+                Why::Differs,
+                format!("Glyd 0.0.1 and the coordinator Glyd {}", served.release),
+            ),
+            (
+                &|a: &mut PassedTokens| a.words = other.clone(),
+                Why::Differs,
+                "tokenizer".into(),
+            ),
+            (
+                &|a: &mut PassedTokens| a.model = other.clone(),
+                Why::Differs,
+                "files of the model".into(),
+            ),
+            (
+                &|a: &mut PassedTokens| a.prompt = vec![1, 64].into(),
+                Why::Invalid,
+                "token 64 is not one".into(),
+            ),
+            (
+                &|a: &mut PassedTokens| a.most = 300,
+                Why::Invalid,
+                "context of 256".into(),
+            ),
+        ] {
+            let fault = refused(change);
+            assert_eq!(fault.why, why, "{}", fault.words);
+            assert!(fault.words.contains(&words), "{}", fault.words);
+        }
+        // A prompt past the chat's own bound (32 tokens): the chat is refused before any of it is
+        // read, the same prompt in tokens is held to the context, with the reply it asks for.
+        let words = "REPEAT abcdefghijklmnopqrstuvwxyzabcdefghij";
+        let mut past = ask.clone();
+        past.prompt = repeat_prompt(words).into();
+        assert!((33..256 - 30).contains(&past.prompt.len()));
+        let (chat, _) = cluster.chat(words, 30, (0.0, 1.0, 1), true);
+        assert!(chat.starts_with("HTTP/1.1 503"), "{chat}");
+        assert!(chat.contains("capacity_unavailable") && !chat.contains("data:"));
+        let (got, end) = run(&past);
+        assert_eq!((got.len(), end), (30, Ok(Ended::Length)));
+        past.most = 257 - past.prompt.len() as u32;
+        let fault = run(&past).1.unwrap_err();
+        assert_eq!(fault.why, Why::Invalid, "{}", fault.words);
+        let mut nobodys = bearer.clone();
+        nobodys.replace_range(..2, if bearer.starts_with("00") { "11" } else { "00" });
+        for end in [
+            patient(|| coordinator.run(nobodys.as_bytes(), &ask, &gone, &kept, &mut |_| true))
+                .unwrap_err(),
+            serves(Some(nobodys.as_bytes())).unwrap_err(),
+        ] {
+            assert_eq!(end.why, Why::Denied, "{}", end.words);
+        }
+        // a client that leaves ends its run, and the next one runs
+        let mut few = 0;
+        let end = patient(|| {
+            coordinator.run(bearer.as_bytes(), &ask, &gone, &kept, &mut |_| {
+                few += 1;
+                few < 5
+            })
+        });
+        assert_eq!((end, few), (Ok(Ended::Gone), 5));
+        let next = run(&ask);
+        assert_eq!(next.1, Ok(Ended::Length), "{}", cluster.logs());
+        assert_eq!(next.0, made);
+        // (none of these has a `cache_salt`: what was held is told to none)
+        assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 0);
+        cluster.stop();
+    }
+}
+
+/// Two clients of one machine, which asks the coordinator in tokens for both: what a request leaves
+/// on the stages is found by its own token's requests with its `cache_salt` alone, and the machine
+/// is told how much was found only where there is a salt.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_the_clients_of_one_machine_have_a_scope_each() {
+    use starlings_security::{
+        ClientToken, PrivateDir,
+        tokens::{Coordinator, Ended, PassedTokens, Why},
+    };
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 40, 40),
+        6,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
+    let machine = PrivateDir::open(&cluster.workers[0].state).unwrap();
+    let coordinator = Coordinator {
+        state: &machine,
+        address: cluster.members,
+    };
+    let served = loop {
+        match coordinator.serves(None) {
+            Err(fault) if fault.why == Why::Unreachable => {
+                thread::sleep(Duration::from_millis(300))
+            }
+            served => break served.unwrap(),
+        }
+    };
+    let gone = std::sync::atomic::AtomicBool::new(false);
+    // The tokens the stages held for a request, by their own report, and what its machine is told.
+    let ask = |token: &ClientToken, salt: Option<&str>| {
+        let ask = PassedTokens {
+            release: served.release.clone(),
+            model: manifest.clone(),
+            words: served.words.clone(),
+            prompt: repeat_prompt("REPEAT abcdefghabcd").into(),
+            made: vec![].into(),
+            most: 6,
+            ends: vec![],
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 1,
+            cache_salt: salt.map(str::to_owned),
+        };
+        let (before, told) = (
+            cluster.reports().len(),
+            std::sync::atomic::AtomicU32::new(0),
+        );
+        let end = loop {
+            let bearer = token.bearer();
+            match coordinator.run(bearer.as_bytes(), &ask, &gone, &told, &mut |_| true) {
+                Err(fault) if fault.why == Why::Unreachable => {
+                    thread::sleep(Duration::from_millis(300))
+                }
+                end => break end,
+            }
+        };
+        assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cluster.reports().len() == before {
+            assert!(Instant::now() < deadline, "no report");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let report = cluster.reports().pop().unwrap();
+        let kept = report["kept_tokens"].as_u64().unwrap();
+        (kept, u64::from(told.into_inner()))
+    };
+    let (one, two) = (&cluster.token, &cluster.token("second.json", 900));
+    assert_eq!(ask(one, None), (0, 0));
+    let (held, told) = ask(one, None);
+    assert!(held > 0, "the same token's own is not found");
+    assert_eq!(told, 0, "a request without a salt is told what it found");
+    assert_eq!(ask(two, None), (0, 0), "a second token finds the first's");
+    assert_eq!(ask(one, Some("a")), (0, 0), "a salt finds what none left");
+    assert_eq!(ask(one, Some("b")), (0, 0), "a salt finds another's");
+    assert_eq!(ask(one, Some("a")), (held, held), "its own salt");
+    assert_eq!(ask(two, Some("a")), (0, 0), "the salt of another token");
+    assert_eq!(ask(two, None), (held, 0));
+    cluster.stop();
 }
 
 /// GLY-360 with the stand-in engine's history model ("REPEAT"): drafted decode gives the same
@@ -6592,6 +6977,8 @@ fn whole_model_replies(
             temperature,
             top_p,
             seed: BoundedU32::new(seed).unwrap(),
+            top_k: None,
+            min_p: None,
         });
         let session = match open.take() {
             Some(before) if *kept > 0 => {
@@ -7398,6 +7785,10 @@ fn pipeline_fake_engine_a_standby_coordinates_where_the_first_machine_is_lost() 
 /// Kills, at once, every process whose command line names `dir` as its state directory.
 #[cfg(all(feature = "test-backend", unix))]
 fn kill_all_of(dir: &Path) {
+    signal_all_of(dir, "-KILL");
+}
+#[cfg(all(feature = "test-backend", unix))]
+fn signal_all_of(dir: &Path, signal: &str) {
     let listed = Command::new("ps")
         .args(["-eo", "pid=,args="])
         .output()
@@ -7405,7 +7796,7 @@ fn kill_all_of(dir: &Path) {
     for line in String::from_utf8_lossy(&listed.stdout).lines() {
         let (pid, words) = line.trim().split_once(' ').unwrap_or_default();
         if words.split(' ').any(|w| Path::new(w).starts_with(dir)) {
-            let _ = Command::new("kill").args(["-KILL", pid]).output();
+            let _ = Command::new("kill").args([signal, pid]).output();
         }
     }
 }
@@ -7457,6 +7848,18 @@ fn lose_a_machine<P>(
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
         saved["places"].clone()
     };
+    // Machine 2's worker says nothing for longer than any lost machine is waited for, over a
+    // connection that is open: it is busy, and nothing is planned again.
+    signal_all_of(&lost.join("stage"), "-STOP");
+    thread::sleep(Duration::from_secs(17));
+    signal_all_of(&lost.join("stage"), "-CONT");
+    let log = log_text(up_log);
+    assert!(
+        !log.contains("PLANNING AGAIN") && log.contains("the machine is there, and busy or stuck"),
+        "FAIL a-busy-machine-keeps-its-layers: {log}"
+    );
+    said(up_log, "BACK: machine 2 ", 1);
+    assert_eq!(sse_text(&ask()), "ffffffff", "a busy one is back");
     // A request that streams as the machine is lost: the machine's engine stops at the answer's
     // eighth token, and is killed there. Its client gets the rest from the two left, the whole
     // answer the same as without the loss (each token of the stand-in's "REPEAT" answer follows
@@ -7486,6 +7889,12 @@ fn lose_a_machine<P>(
     assert!(log.contains("PIPELINE_WAITS reason="), "{log}");
     assert!(log.contains("\"resumed\":1"), "{log}");
     said(up_log, "PLANNING AGAIN with this machine, machine 3 ", 1);
+    let log = log_text(up_log);
+    let why = log.lines().find(|l| l.starts_with("LOST: machine 2 "));
+    assert!(
+        why.unwrap_or(&log).contains(": its program ended, "),
+        "{log}"
+    );
     said(up_log, "READY again.", 1);
     assert_eq!(places(), serde_json::json!([0, 2]));
     assert_eq!(sse_text(&ask()), "ffffffff", "two machines left");
@@ -7495,7 +7904,8 @@ fn lose_a_machine<P>(
     said(&log, "This machine is not in the cluster's plan now", 1);
     said(up_log, "PLANNING AGAIN with this machine, machine 2 ", 1);
     said(up_log, "READY again.", 2);
-    assert_eq!(places(), serde_json::json!([0, 1, 2]));
+    let log = log_text(up_log);
+    assert_eq!(places(), serde_json::json!([0, 1, 2]), "{log}");
     assert_eq!(sse_text(&ask()), "ffffffff", "three again");
     kill_all_of(&state.join("coordinator"));
     said(up_log, "The coordinator in ", 1);

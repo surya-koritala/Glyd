@@ -78,6 +78,9 @@ The worker rechecks this target before each request.
    narrower token for 1–3600 seconds. SQLite retains only its hash; the secret goes
    in a new protected file. Failed publication revokes the new token.
    `cluster revoke-token PRIVATE_TOKEN` withdraws its live output grants.
+   `cluster renew-token PRIVATE_TOKEN SECONDS` lets one that is still good be so for
+   1–3600 seconds from now, with the rights it has; one that has ended or was revoked
+   is refused.
 6. Enable `cluster route PRIVATE_COORDINATOR_RECORD --approve FULL_DIGEST`, or
    supply the same record to `daemon --route ... --approve ...` at startup.
    Live activation avoids a coordinator restart, which would fence the warm worker.
@@ -164,8 +167,8 @@ Request qualification does not qualify service/device cleanup or escaped descend
 durable local cleanup receipt; it cannot clear legacy/unknown work. Native catalog/precision/memory/drain checks,
 qualified service cleanup/recovery, general native profiles, two-real-worker
 benchmarks and the full M2 review remain open. Directed probe software acceptance
-is recorded in GLY-174; model-free two-process routing is not native performance
-or an Exo win. Independent M3 planning, framing/flow and diagnostic software is
+is recorded in GLY-174; model-free two-process routing is not native performance.
+Independent M3 planning, framing/flow and diagnostic software is
 implemented; it does not qualify a deployed native single-model pipeline. See the
 [partial-worker boundary](partial-worker-contract.md) and
 [token-link diagnostic limits](token-link-profile.md). Parked scope remains excluded.

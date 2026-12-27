@@ -1,0 +1,1 @@
+- With a draft model that guesses in blocks, an H100 starts the attention of a layer with a window only for the first row of each block, where it started it for every row. Replies do not change.

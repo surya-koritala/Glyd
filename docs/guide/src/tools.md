@@ -86,10 +86,11 @@ task grows the chat: start the server with a context to fit it (`--context N`, a
 
 ```sh
 cd my-project
-glyd code qwen3.8:27b
+glyd code
 ```
 
-opens **Glyd Code**, a coding agent for the terminal, in this folder and already working on that model, on this computer.
+opens **Glyd Code**, a coding agent for the terminal, in this folder and already working on a model that runs on this computer. `glyd code qwen3.8:27b` names
+the model; with no name `glyd code` finds one (below).
 
 Glyd Code is based on [OpenCode](https://opencode.ai) (MIT). It is not made by or affiliated with the OpenCode team. It is their program at a fixed version
 with a few changes of ours, all of them in the folder [`code/`](https://github.com/surya-koritala/Glyd/tree/main/code): our name and colours, what Glyd says of the
@@ -101,10 +102,16 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   this version of Glyd, and checks it as `glyd update` checks a release. `glyd update --glyd-code` does the same with no question. `glyd code --remove` takes it
   away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`). It has no certificate from Apple or Microsoft yet, so a copy that you
   download by hand in a browser may be stopped at its first start: [Unsigned downloads](install.md#unsigned-downloads) says how to go on.
-- **The model.** Where a `glyd serve` or the background service runs here already, its model is used, and `glyd code` alone is enough. Else the model you
-  name is loaded (and downloaded first, where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which
-  level, and with how much context; the panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code
-  and what it started end with it.
+- **The model.** Where a `glyd serve` or the background service runs here already, its model is used. Else the model you name is loaded (and downloaded first,
+  where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which level, and with how much context; the
+  panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
+- **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
+  an agent best first, and asks which. Where there is none, it finds a recent model of Glyd's catalog that fits this computer, and says its name,
+  its licence, how large the download is and about how long it takes. Nothing is downloaded before you say yes.
+- **A model of your own folder.** A model is a path only where it is written as one: `glyd code ./NAME`, `../NAME`, `~/models/NAME` or a whole path. Any other
+  word is a model's name, whatever folders are here.
+- **More than one window.** A second `glyd code`, in another folder or terminal, works on the model that the first one loaded. It stays until the last of them is
+  closed. A window opened with `--context N` has a server of its own.
 - **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
   Where a `glyd serve` of yours answers, its one model is the list.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
@@ -123,6 +130,7 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
 - **Its own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen, `glyd code -- mcp list`. Words that would
   replace the model, the server or the folder are refused before anything is loaded.
 - **Going on with a conversation.** When Glyd Code ends, it prints the command that opens the conversation again, such as `glyd code MODEL -- --session ID`.
+  Another day, or after a restart of the computer, `glyd code -- --continue` opens the last one of this folder, and `/sessions` in the agent lists them all.
 - **Not in it.** OpenCode can also drive Claude Code through Anthropic's Claude Agent SDK. The licence of that SDK does not let us pass it on, so this part is
   left out. The page in the browser is not there yet.
 
@@ -146,6 +154,11 @@ tool calls (read a file, write another, say what was in it); the model's words d
 
 **Claude Code.** `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=none claude`. Add `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` so that it
 does not call its maker's other services. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
+Before its system prompt Claude Code writes a line for its own provider, `x-anthropic-billing-header:` and a list of `cc_NAME=VALUE;`, which is another in each
+session. The server leaves out exactly this line, and only where it stands at the very start of the system prompt, so that a new session finds the instructions
+and tools of the last one already read. No other word of a prompt is changed for this: a line that is not of this form is read as it was sent.
+What Claude Code says of its surroundings (the folder, the shell, the date) comes as a system message behind your first words, and is read there; a model whose
+chat template takes a system message only at the start reads it at the end of your turn.
 
 **Continue** (its editor extension and its command line `cn`, `npm i -g @continuedev/cli`). Both read `~/.continue/config.yaml`, which `glyd connect continue`
 prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --auto` runs one task with its tools allowed; each session is kept in

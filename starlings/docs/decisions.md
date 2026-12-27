@@ -27,7 +27,7 @@ contracts/tests in the PR and Linear issue.
 | ID | Decision / status | Accountable role | Review trigger and milestone |
 | --- | --- | --- | --- |
 | D01 | Independent repository; established | Maintainer | Any source boundary change; all milestones |
-| D02 | Study Exo; copy no implementation; established | Maintainer | Any requested reuse; all milestones |
+| D02 | Copy no other project's implementation; established | Maintainer | Any requested reuse; all milestones |
 | D03 | License undecided; established | Project owner | Before publication/distribution; GLY-205, M6 |
 | D04 | Rust orchestration, separate inference processes; accepted | Maintainer | Required backend language/runtime changes; M2/M3 |
 | D05 | Whole requests first; independent software may proceed while external qualification stays open | Maintainer | Complete actual milestone acceptance and review before claiming qualification; current Refocus in Linear |
