@@ -5239,6 +5239,21 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             };
             let s = part / (cols as f64).sqrt();
             (0..n).map(|_| (gauss(&mut u01) * s) as f32).collect()
+        } else if m["any"] == true {
+            // (a small model of any config, `small::drawn`: a bias a tenth of what it is added to, another vector about 1, a convolution about its inputs' count's
+            // root)
+            let bias = name.ends_with("bias");
+            let inputs = shape.iter().skip(1).product::<u64>() as f64;
+            let mut one = || {
+                if bias {
+                    gauss(&mut u01) * 0.1
+                } else if shape.len() < 2 {
+                    u01() + 0.5
+                } else {
+                    gauss(&mut u01) / inputs.sqrt()
+                }
+            };
+            (0..n).map(|_| one() as f32).collect()
         } else {
             return err(format!("no rule for {name} {shape:?}"));
         };

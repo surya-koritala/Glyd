@@ -233,6 +233,9 @@ mod tests {
             std::fs::write(&path, &text).expect("the record");
         }
         let want = std::fs::read_to_string(&path).unwrap_or_default();
+        if text != want {
+            println!("{text}");
+        }
         for (a, b) in text.lines().zip(want.lines()) {
             assert_eq!(a, b, "tests/fixtures/metal_families.txt (GLYD_BLESS_METAL=1 writes it anew)");
         }

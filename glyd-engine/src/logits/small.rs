@@ -11,5 +11,5 @@ pub fn drawn(text: &str, out: &Path, seed: u64, head: f64, dense_norms: bool, wh
         .into_iter()
         .map(|n| d.shapes.get(&n).map(|s| json!([n, "BF16", s])).ok_or_else(|| Error(format!("the description has no shape for {n}"))))
         .collect::<Result<Vec<Value>>>()?;
-    manifest_random(&json!({"config": text, "tensors": tensors, "head": head}).to_string(), out, seed, dense_norms, what)
+    manifest_random(&json!({"config": text, "tensors": tensors, "head": head, "any": true}).to_string(), out, seed, dense_norms, what)
 }
