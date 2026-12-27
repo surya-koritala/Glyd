@@ -173,12 +173,22 @@ fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
 }
 
 /// Every save the packer makes of a small model, of each family, at penguin and at one of the lossy levels in turn (their packs have the same names), is one that
-/// `glyd verify` takes (`glyd_gpu::save::verify`): the names of each pack its own, every matrix decoded to the release's or the level's own bytes. What the packer
-/// writes no save of is said, and never one of a model the backend runs at a lossy level; a model that is not drawn is one whose description leaves a shape open.
+/// `glyd verify` takes (`glyd_gpu::save::verify`): the names of each pack its own, every matrix decoded to the release's or the level's own bytes; and one that the
+/// processor runs (`CpuModel::load_saved`): every tensor of its description found in it. What the packer writes no save of is said, and never one of a model the
+/// backend runs at a lossy level; a model that is not drawn is one whose description leaves a shape open.
 #[test]
-fn every_save_of_the_small_models_verifies() {
+fn every_save_of_the_small_models_verifies_and_runs_on_the_processor() {
     let began = std::time::Instant::now();
-    let (mut wrong, mut unsaved) = (Vec::new(), Vec::new());
+    let (mut wrong, mut unsaved, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+    let on_the_processor = |save: &std::path::Path| -> crate::ffi::Result<()> {
+        let mut m = crate::runtime::cpu::CpuModel::load_saved(save, &crate::runtime::config::ModelConfig::load(save)?, 64, 4)?;
+        let logits = crate::sched::ModelStep::prefill(&mut m, &[0], 0, &[5, 6, 7], true)?.map(|s| s.logit);
+        if logits.is_some_and(f32::is_finite) {
+            Ok(())
+        } else {
+            crate::ffi::err(format!("the largest logit {logits:?}"))
+        }
+    };
     let runs: Vec<String> = taken().into_iter().map(|(n, _)| n).collect();
     let mut made = std::collections::BTreeMap::<&str, Vec<String>>::new();
     let lossy = [crate::weights::Layout::Int6, crate::weights::Layout::Int5, crate::weights::Layout::Int4];
@@ -198,6 +208,9 @@ fn every_save_of_the_small_models_verifies() {
                     Ok(v) => {
                         println!("VERIFY {name} at {} | {} tensors in packs, {} as they are", level.name(), v.packed, v.hashed);
                         made.entry(level.name()).or_default().push(name.clone());
+                        if let Err(e) = on_the_processor(&save) {
+                            unread.push(format!("{name} at {}: {}", level.name(), e.msg));
+                        }
                     }
                     Err(e) => wrong.push(format!("{name} at {}: {e}", level.name())),
                 },
@@ -211,8 +224,9 @@ fn every_save_of_the_small_models_verifies() {
         std::fs::remove_dir_all(&dir).expect("the small model's folder");
     }
     made.iter().for_each(|(l, n)| println!("VERIFIED at {l}: the saves of {} small models", n.len()));
-    println!("{} saves refused by verify, in {} s", wrong.len(), began.elapsed().as_secs());
+    println!("{} saves refused by verify, {} that the processor does not run, in {} s", wrong.len(), unread.len(), began.elapsed().as_secs());
     assert!(wrong.is_empty(), "{} saves refused:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(unread.is_empty(), "{} saves the processor does not run:\n{}", unread.len(), unread.join("\n"));
     assert!(unsaved.is_empty() && !runs.is_empty(), "models that run and were not saved: {unsaved:?}");
     assert!(made.values().map(Vec::len).sum::<usize>() >= 60 && made.len() == 4, "{made:?}");
 }
