@@ -153,9 +153,10 @@ pub const HOLDS_MORE: &[(&str, &str)] = &[
     ("minicpm", "a tensor of the vision tower and one of the merger beside the text model, to hold that the description leaves them; the Qwen3.5 loader's case"),
 ];
 
-/// The README's families whose word is in none of their releases' model types or architectures, with the word that is.
+/// The README's families whose word is in none of their releases' model types or architectures, with the word that is; and those whose word is in another's
+/// too (Ling's in Inkling's and in Docling's, A.X's in MiniMax's), with one that is theirs alone.
 #[cfg(feature = "dev")]
-const README_WORDS: &[(&str, &str)] = &[("Hunyuan", "hyv4"), ("Bienenelfe", "kolibri1")];
+const README_WORDS: &[(&str, &str)] = &[("Hunyuan", "hyv4"), ("Bienenelfe", "kolibri1"), ("Ling", "bailing"), ("A.X", "axk")];
 
 /// The fixtures of tests/logits against the cases (`cases`: each id, and whether it wants a reference fixture: a random model with a CPU reference): a
 /// case that wants one and has none, and a fixture of no case.

@@ -2086,7 +2086,8 @@ jobs:
   # working set of about 5 GB of the machine's 7, Metal's mac2 family and none of the apple GPU families): what the tests need, never a speed. The
   # build about 5 minutes, the tests seconds (2026-12-16: macos-15, 4 min 40 s and 6 s); on 2026-12-25 the build took 13 minutes and the 51 tests more than
   # 7 on a slow one of these machines, past the 20 minutes the step had. Free for a public repository; never the owner's Mac (no
-  # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Where `changes` says the backend or what it runs changed.
+  # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Built as the other Rust jobs are (the reference is the CPU's own
+  # arithmetic, unoptimized most of the tests' time). Where `changes` says the backend or what it runs changed.
   metal:
     name: Metal backend (GitHub's macOS)
     needs: changes
@@ -2116,7 +2117,7 @@ jobs:
           swift "$RUNNER_TEMP/device.swift"
       - name: The Metal backend's tests
         timeout-minutes: 40
-        run: cargo test -p glyd-engine --lib runtime::metal -- --test-threads=1
+        run: cargo test --profile ci -p glyd-engine --lib runtime::metal -- --test-threads=1 --show-output
 
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):
   # compiled and unit-tested, no kernels (no nvcc: the CUDA paths report that the build has none), no GPU. Windows x86_64 on the AWS Windows pool (the jobs
