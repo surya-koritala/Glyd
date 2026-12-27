@@ -2202,7 +2202,8 @@ mod tests {
                 let mut wire = connect(to, from, &listener);
                 send(&mut wire, said).unwrap();
                 let reply = receive::<HeartbeatReply>(&mut wire).ok();
-                assert_eq!(server.join().unwrap().is_ok(), reply.is_some());
+                let taken = reply.as_ref().is_some_and(|r| r.refused.is_none());
+                assert_eq!(server.join().unwrap().is_ok(), taken);
                 reply
             })
         };
@@ -2243,7 +2244,9 @@ mod tests {
 
         // (what the others say with the same words does count)
         assert!(offered(&proved).unwrap() > number);
-        assert!(says(&authority, &here, &proved).is_none());
+        let reply = says(&authority, &here, &proved).expect("it is told");
+        assert_eq!(reply.refused, Some(Refused::Unfollowed));
+        assert!(reply.offer.is_none() && reply.proof.is_none());
         assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
     }
     /// A coordinator that is there and gives no answer is told from one that is not there; one
