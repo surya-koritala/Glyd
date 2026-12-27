@@ -15,6 +15,7 @@ use crate::runtime::kinds::{
     Rope, RopeStyle, RouterScore, ShortConv,
 };
 use crate::runtime::reference::model::Tensors;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -732,6 +733,17 @@ pub struct Roles<'a> {
     read: HashMap<&'a str, (Vec<usize>, Vec<f32>)>,
 }
 
+/// The name a save's pack holds the one matrix `s` by: its tensor's; of one the release stores turned, or with its rows two halves interleaved, that of the
+/// matrix as the product reads it, which is how the packer packs it (`weights::turned_member`, `weights::halves_member`). None for a matrix of several tensors.
+fn pack_name(s: &Source) -> Option<Cow<'_, str>> {
+    match s {
+        Source::Tensor(n) | Source::RowsOf(n, _) => Some(Cow::Borrowed(n)),
+        Source::Transposed(n) => Some(Cow::Owned(crate::weights::turned_member(n))),
+        Source::Deinterleaved(n) => Some(Cow::Owned(crate::weights::halves_member(n))),
+        Source::Rows(_) | Source::Experts(_) => None,
+    }
+}
+
 /// A role's matrix: whole, or its rows held in several, end to end.
 enum Held {
     Whole(Lin),
@@ -744,7 +756,9 @@ impl<'a> Roles<'a> {
         let mut read = HashMap::new();
         for (role, s) in of {
             let held = match s {
-                Source::Tensor(n) | Source::RowsOf(n, _) => packed.contains_key(n),
+                Source::Tensor(_) | Source::RowsOf(..) | Source::Transposed(_) | Source::Deinterleaved(_) => {
+                    pack_name(s).is_some_and(|n| packed.contains_key(&*n))
+                }
                 Source::Rows(v) => !v.is_empty() && v.iter().all(|n| packed.contains_key(n)),
                 // (experts held as stacks: a save's packs, the gate's and up's rows in one (`model::places`), or an MLX checkpoint's, a stack a matrix
                 // (`MetalModel::affine_packs`); any others are read as tensors)
@@ -773,13 +787,13 @@ impl<'a> Roles<'a> {
 
     /// The outputs of the matrix `role` on `cols` inputs, in whichever form it is held (0: none).
     fn rows(&self, role: &str, cols: usize) -> usize {
-        let of = |n: &String| self.packed.get(n).map_or(0, Lin::rows);
+        let of = |n: &str| self.packed.get(n).map_or(0, Lin::rows);
         match (self.read.get(role), self.source(role)) {
             (Some((s, _)), _) => s.iter().product::<usize>() / cols.max(1),
-            (None, Some(Source::Tensor(n))) => of(n),
-            (None, Some(Source::Rows(v))) => v.iter().map(of).sum(),
+            (None, Some(Source::Rows(v))) => v.iter().map(|n| of(n)).sum(),
             (None, Some(Source::RowsOf(_, r))) => r.iter().map(|(a, b)| b.saturating_sub(*a)).sum(),
-            _ => 0,
+            (None, Some(s)) => pack_name(s).map_or(0, |n| of(&n)),
+            (None, None) => 0,
         }
     }
 
@@ -811,7 +825,10 @@ impl<'a> Roles<'a> {
         };
         let mut lins = Vec::new();
         match self.source(role) {
-            Some(Source::Tensor(n)) => lins.push(whole(n, self.packed.remove(n).ok_or_else(|| Error(format!("{n}: a pack taken twice")))?)?),
+            Some(s @ (Source::Tensor(_) | Source::Transposed(_) | Source::Deinterleaved(_))) => {
+                let n = pack_name(s).unwrap_or_default();
+                lins.push(whole(&n, self.packed.remove(&*n).ok_or_else(|| Error(format!("{n}: a pack taken twice")))?)?);
+            }
             Some(Source::Rows(v)) => {
                 for n in v {
                     lins.push(whole(n, self.packed.remove(n).ok_or_else(|| Error(format!("{n}: a pack taken twice")))?)?);
