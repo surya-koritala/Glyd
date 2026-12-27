@@ -290,7 +290,7 @@ pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, places: &Places, keep: &
             let ts: Vec<u64> = t.get("shape").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
             match ts[..] {
                 [r, c] if c as usize == q.cols && (r as usize) <= q.rows - row => {
-                    out.insert(tn.to_string(), Lin::Packed { m: q.clone(), row0: row, rows: r as usize });
+                    out.insert(crate::weights::saved_member(tn).to_string(), Lin::Packed { m: q.clone(), row0: row, rows: r as usize });
                     row += r as usize;
                 }
                 _ => return Err(what(&format!("{tn}: its shape {ts:?} is not a part of the pack's rows"))),

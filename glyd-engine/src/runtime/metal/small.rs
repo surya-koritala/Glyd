@@ -93,6 +93,41 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
 /// files, packed as they load.
 pub const SAVED_AT_PENGUIN: &[&str] = &["dense", "mellum"];
 
+/// Every matrix but the experts' that a level's save of a small model packs is one that a role of its description asks for by the name the save gives it
+/// (`weights::member_of`, `weights::saved_member`): a pack under another name would leave its role without a weight.
+#[test]
+fn a_saves_packs_are_found_by_their_names() {
+    let (mut held, mut marked, mut wrong) = (0, 0, Vec::new());
+    for (name, c) in taken() {
+        let d = crate::runtime::describe::describe(&c).expect("a description");
+        let layers = c.get("text_config").unwrap_or(&c).get("num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let groups = crate::pack::walk(&d, layers, &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
+        let groups = groups.unwrap_or_else(|e| panic!("{name}: no plan of a save: {}", e.msg));
+        let mut asked: std::collections::BTreeSet<String> = d.head.iter().chain([&d.embed]).cloned().collect();
+        for (_, s) in d.blocks.iter().flatten() {
+            asked.extend(crate::weights::member_of(s).map(|n| n.into_owned()));
+            if let crate::runtime::describe::Source::Rows(v) = s {
+                asked.extend(v.iter().cloned());
+            }
+        }
+        for (p, own) in groups.iter().flat_map(|g| &g.packs) {
+            if matches!(own, crate::pack::Own::Rest(_)) {
+                for (n, _) in &p.parts {
+                    // (as the packer writes it: `glyd_gpu::save`, a member's module and `.weight`)
+                    let written = format!("{}.weight", crate::qwen35::Pack35::saved(n));
+                    held += 1;
+                    marked += n.ends_with(']') as usize;
+                    if !asked.contains(crate::weights::saved_member(&written)) {
+                        wrong.push(format!("{name}: {written}"));
+                    }
+                }
+            }
+        }
+    }
+    println!("NAMES {held} matrices of the packs of saves, {marked} of them stored turned or in halves");
+    assert!(held >= 100 && marked > 0 && wrong.is_empty(), "{held} held, {marked} marked, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The packer makes a lossless save of those models, the experts of one of them a pack each, and refuses the others in words (none of them unseen: a family
 /// whose save it begins to write is named here).
 #[test]
