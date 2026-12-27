@@ -45,6 +45,7 @@ pub const RUNS: &[&str] = &[
     "a norm of the embedding",
     "attention and feed-forward side by side",
     "latent attention",
+    "a latent attention's output gate, a value a head",
     "values wider than 256",
     "queries scaled by their position",
     "values that read the embedding",
@@ -247,6 +248,28 @@ fn linear(l: &Linear) -> &'static str {
 
 fn latent(a: &Mla) -> Vec<&'static str> {
     let mut out = vec!["latent attention"];
+    let from = a.gate.map(|g| g.from);
+    for (is, what) in [
+        (matches!(from, Some(GateFrom::Own | GateFrom::OwnBias)), "a latent attention's output gate"),
+        (from == Some(GateFrom::InQuery), "a latent attention's output gate among its queries"),
+        (from == Some(GateFrom::Latent), "an output gate made of a query latent"),
+        (from == Some(GateFrom::Head), "a latent attention's output gate, a value a head"),
+        (a.gate.is_some_and(|g| g.norm.is_some()), "a norm of a latent attention's heads"),
+        (a.q_lora.is_none(), "a latent attention's queries as one product"),
+        (a.q_raw, "a query latent read beside its norm"),
+        (a.lora_scales.is_some(), "latents times a factor"),
+        (a.k_rope_norm.is_some(), "a norm of a latent attention's rotary keys"),
+        (a.rope_learned, "rotary frequencies that were learned"),
+        (a.pos_scale, "a latent attention's queries scaled by their position"),
+        (a.sinks, "a latent attention's sinks"),
+        (a.window.is_some(), "a latent attention within a window"),
+        (a.kv_from.is_some(), "latents of another layer"),
+        (a.head_mix != 0 || a.mix_whole, "a latent attention's heads mixed with each other"),
+    ] {
+        if is {
+            out.push(what);
+        }
+    }
     if a.indexer.is_some() {
         out.push("an indexer of a latent attention's tokens");
     }
