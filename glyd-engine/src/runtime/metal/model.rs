@@ -372,12 +372,8 @@ impl MetalModel {
     /// The vision tower of the model `d` in `dir` opened, where it has one, and how its images are read told to the requests' threads (`vision::PREP`). One the
     /// backend does not run leaves the model served for text, the reason said and added to the refusal of an image.
     fn open_sight(&mut self, dir: &Path, d: &Described, src: Tensors) {
-        let off = |why: &str| {
-            eprintln!("images: off ({why}): text is served, a request with an image is refused");
-            crate::dynamic::set_media_off(format!(" ({why})"));
-        };
         if let Some(why) = &d.blind {
-            return off(why);
+            return images_off(why);
         }
         match Sight::open(&self.gpu, dir, d, &|n, _| src(n)) {
             Ok(None) => {}
@@ -392,7 +388,7 @@ impl MetalModel {
                 let _ = crate::vision::PREP.set(s.prep.clone());
                 self.sight = Some(s);
             }
-            Err(e) => off(&e.msg),
+            Err(e) => images_off(&e.msg),
         }
     }
 
@@ -473,6 +469,10 @@ impl MetalModel {
         let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
         let src = |name: &str| n.tensor(name);
         let mut m = Self::from_parts_cut(gpu, &d, (&src, None), packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
+        // (its tower's convolution is stored with its axes in another order than a release's, which nothing here turns back)
+        if d.tower.is_some() || d.desc.vision.is_some() {
+            images_off("the vision tower of an MLX checkpoint is not read on a Mac's GPU; the model's release or a level of it reads images there");
+        }
         m.eos_of(dir, c);
         Ok((m, widths))
     }
@@ -795,6 +795,7 @@ impl MetalModel {
             + self.around.bytes()
             + self.embed.as_ref().map_or(0, Lin::bytes)
             + self.head.as_ref().map_or(0, Lin::bytes)
+            + self.sight.as_ref().map_or(0, |s| s.tower.bytes())
     }
 
     /// Each layer's weights' bytes, its keys' and values' bytes a token (f32; every pass's of a looped run) and its recurrent states' (one set of them), by the
@@ -1449,6 +1450,12 @@ impl ModelStep for MetalModel {
         }
         Ok(())
     }
+}
+
+/// Images are off, and `why`: said as the model loads, and kept for the refusal of a request with an image.
+fn images_off(why: &str) {
+    eprintln!("images: off ({why}): text is served, a request with an image is refused");
+    crate::dynamic::set_media_off(format!(" ({why})"));
 }
 
 /// What a prompt with images is refused with where the model has no eyes here (`MetalModel::open_sight` said why as it loaded).

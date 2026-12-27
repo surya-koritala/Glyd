@@ -201,6 +201,8 @@ pub struct Tower {
     bytes: usize,
     /// The most patches of one go (`AT_ONCE`).
     pub at_once: usize,
+    /// The most memory the rows of one go have taken so far (what `towers::room` plans).
+    pub most: std::sync::atomic::AtomicUsize,
 }
 
 /// The names and values of a tower's tensors, made into its parts.
@@ -610,6 +612,7 @@ impl Tower {
             out: t.projector.out(),
             bytes,
             at_once: AT_ONCE,
+            most: Default::default(),
         };
         tower.fits()?;
         Ok(tower)
@@ -665,8 +668,20 @@ impl Tower {
             norm: None,
         };
         let bytes = load.bytes.get();
-        let tower =
-            Tower { hidden: h, dim: v.patch_dim(), merge: v.merge, embed, layers, sets, fine: None, newline: Vec::new(), out: v.out, bytes, at_once: AT_ONCE };
+        let tower = Tower {
+            hidden: h,
+            dim: v.patch_dim(),
+            merge: v.merge,
+            embed,
+            layers,
+            sets,
+            fine: None,
+            newline: Vec::new(),
+            out: v.out,
+            bytes,
+            at_once: AT_ONCE,
+            most: Default::default(),
+        };
         tower.fits()?;
         Ok(tower)
     }
@@ -990,6 +1005,7 @@ impl Tower {
             let mut run = Run { gpu, pass: None, made: Vec::new(), flying: Vec::new() };
             let router = self.fine.as_ref().filter(|_| open).and_then(|f| f.router.as_ref());
             self.go(&mut run, &cut, &values, &routes, &mut out, router.map(|r| (r, &mut pools)), &mut seen)?;
+            self.most.fetch_max(run.made.iter().map(|b| b.bytes()).sum(), std::sync::atomic::Ordering::Relaxed);
             (from, at) = (to, at + n);
         }
         let which = match (open, self.fine.as_ref().and_then(|f| f.router.as_ref()), &img.page) {

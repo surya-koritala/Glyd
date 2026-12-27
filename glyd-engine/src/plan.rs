@@ -551,6 +551,9 @@ pub struct Shape {
     /// Those tables' bytes as the checkpoint stores them (`with_tables`): a plan's weights hold them as stored at every level, so the bits a weight `fit`
     /// says of a level leave them out (`bits_a_weight`). Not part of the derived form (`Debug`).
     pub tables_bytes: f64,
+    /// The parameters of its vision tower as its checkpoint's table counts them (`with_table`), in none of the counts above: a Mac's GPU holds the tower of a
+    /// model whose pictures it reads from the load on (`metal_shape`). Not part of the derived form (`Debug`).
+    pub pictures: f64,
     /// The layers whose experts are their own where the others of the `moe_layers` read theirs (banks several layers read, `kinds::Moe::experts_from`:
     /// Intern-S2-Mobius's): `routed` is theirs, once, and a token reads `topk` of a bank's in each of the `moe_layers` (`routed_active`). 0: every layer of
     /// experts holds its own.
@@ -948,6 +951,7 @@ impl Shape {
             return self;
         }
         (self.embed, self.head, self.dense, self.routed) = (get(Part::Embedding), get(Part::Head), dense, get(Part::RoutedExperts));
+        self.pictures = get(Part::Vision);
         self
     }
 
@@ -2255,7 +2259,10 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let state = sh.state * crate::runtime::metal::STATE_SETS as f64;
     // (what its sparse attentions choose by, a position at a time, and the matrices it holds in 16 bits at every level)
     let (index, dense) = crate::runtime::metal::beside(c);
-    let (own, kv_full) = (Some(METAL_OWN + dense), sh.kv_full + index);
+    // (its vision tower, where the GPU reads its pictures: held in 16 bits where the release's values are bf16, its norms, biases and places in 32, and the
+    // rows of a picture on their way through it)
+    let pictures = crate::runtime::metal::pictures(c).map_or(0, |room| room + (sh.pictures * release_bits.max(16.0) / 8.0 * 33.0 / 32.0) as u64);
+    let (own, kv_full) = (Some(METAL_OWN + dense + pictures), sh.kv_full + index);
     Shape { release_bits, head, own, held: dir.and_then(crate::quantized::native_held), kv_bf16: true, state, kv_full, ..sh.clone() }
 }
 
@@ -7761,28 +7768,34 @@ pub mod sizing {
         if !m.has_vision() || d.vision.is_none() {
             return 0;
         }
-        let most = crate::dynamic::images::MAX_PIXELS.get().copied().unwrap_or(1 << 20);
+        let patches = most_patches(d);
         if let Some(t) = &d.tower {
-            if crate::tower::takes(t).is_err() {
-                return 0;
-            }
-            let pixels = match (&t.slices, &t.tiles) {
-                _ if t.patches.frame_major => most,
-                // (crops and an overview, some of them on the GPU at once)
-                _ if t.crops.is_some() => t.crops.map_or(most, |c| c.at_once(t.patches.patch) * t.patches.patch * t.patches.patch),
-                (Some(s), _) => (s.most + 1) * 2 * s.scale * s.scale,
-                // (a page of tiles, some of them on the GPU at once: `tower::TILES`)
-                (None, Some(tiles)) if tiles.grids.is_empty() => crate::tower::TILES * tiles.side * tiles.side,
-                (None, Some(tiles)) => tiles.grids.iter().map(|g| g.0 * g.1).max().unwrap_or(0) + tiles.side * tiles.side,
-                (None, None) => most,
-            };
-            let side = t.patches.patch.max(1);
-            return crate::tower::Stages::bytes(t, pixels / (side * side)) as u64;
+            return if crate::tower::takes(t).is_err() { 0 } else { crate::tower::Stages::bytes(t, patches) as u64 };
         }
         match &d.desc.vision {
-            Some(v) if crate::vision::Tower::takes(v).is_ok() => crate::vision::Tower::bytes(v, most / (v.patch.max(1) * v.patch.max(1))) as u64,
+            Some(v) if crate::vision::Tower::takes(v).is_ok() => crate::vision::Tower::bytes(v, patches) as u64,
             _ => 0,
         }
+    }
+
+    /// The most patches the vision tower of the description `d` has on the GPU at once (`tower_room`'s rule); 0 where it has no tower.
+    pub(crate) fn most_patches(d: &crate::runtime::describe::Described) -> usize {
+        let most = crate::dynamic::images::MAX_PIXELS.get().copied().unwrap_or(1 << 20);
+        let Some(t) = &d.tower else {
+            return d.desc.vision.as_ref().map_or(0, |v| most / (v.patch.max(1) * v.patch.max(1)));
+        };
+        let pixels = match (&t.slices, &t.tiles) {
+            _ if t.patches.frame_major => most,
+            // (crops and an overview, some of them on the GPU at once)
+            _ if t.crops.is_some() => t.crops.map_or(most, |c| c.at_once(t.patches.patch) * t.patches.patch * t.patches.patch),
+            (Some(s), _) => (s.most + 1) * 2 * s.scale * s.scale,
+            // (a page of tiles, some of them on the GPU at once: `tower::TILES`)
+            (None, Some(tiles)) if tiles.grids.is_empty() => crate::tower::TILES * tiles.side * tiles.side,
+            (None, Some(tiles)) => tiles.grids.iter().map(|g| g.0 * g.1).max().unwrap_or(0) + tiles.side * tiles.side,
+            (None, None) => most,
+        };
+        let side = t.patches.patch.max(1);
+        pixels / (side * side)
     }
 
     /// The rings of the lowered description `l` at `ctx` tokens of context and prompt chunks of `chunk`, each in bf16 and at the 12-bit pages' bytes where they

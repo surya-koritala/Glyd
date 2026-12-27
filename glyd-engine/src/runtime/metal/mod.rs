@@ -98,6 +98,13 @@ pub fn beside(c: &crate::runtime::config::ModelConfig) -> (f64, u64) {
     crate::runtime::describe::describe_config(c).map_or((0.0, 0), |d| takes::beside(&d))
 }
 
+/// The memory a picture of the most pixels takes on its way through the vision tower of the model of config `c` (`towers::room`); None where a Mac's GPU reads
+/// no pictures of it.
+pub fn pictures(c: &crate::runtime::config::ModelConfig) -> Option<u64> {
+    let d = crate::runtime::describe::describe_config(c).ok().filter(|d| c.has_vision() && d.blind.is_none())?;
+    towers::way(&d).ok().flatten().map(|_| towers::room(&d, crate::plan::sizing::most_patches(&d)))
+}
+
 /// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone: a release's own
 /// tensors, a save's packs where it is one (glyd.json: a lossy level's), or, of a directory that stands for an MLX checkpoint (`quantized::Native::open`),
 /// the checkpoint's own matrices as its files store them.

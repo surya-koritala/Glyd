@@ -209,6 +209,12 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
     for (what, img) in pictures(t, 0x5eed_0001) {
         let mut seen: Vec<(usize, Vec<f32>)> = Vec::new();
         let rows = on.run_seen(gpu, &img, Some(&mut |i, x| seen.push((i, x)))).map_err(|e| e.context(&what))?;
+        // (and in the room a plan keeps for its patches)
+        let (took, patches) = (on.most.swap(0, std::sync::atomic::Ordering::Relaxed), img.patches.len() / t.dim());
+        let room = t.room(patches);
+        if took == 0 || took > room {
+            return Err(Error(format!("{what}: {took} bytes of rows for {patches} patches, where a plan keeps {room}")));
+        }
         let want = reference.run(&img).map_err(|e| e.context(&what))?;
         let n = want.stages.len();
         for (l, (i, x)) in seen.iter().take(n).enumerate() {

@@ -155,6 +155,39 @@ pub fn runs(parts: &[&str]) -> Result<()> {
     err(format!("a Mac's GPU does not read this model's pictures yet: its vision tower has {}", lacks.join(" and ")))
 }
 
+/// The memory `patches` patches take on their way through the vision tower of the model `d`, beside its weights: every buffer `tower` makes for them, all of f32
+/// (a buffer nothing holds any more is written again, so each kind of row is counted by how many are held at once).
+pub fn room(d: &Described, patches: usize) -> u64 {
+    let each = match (&d.tower, &d.desc.vision) {
+        (Some(t), _) => patch_room(t),
+        (None, Some(v)) => vit_room(v),
+        (None, None) => 0,
+    };
+    (each * patches) as u64
+}
+
+/// The bytes a patch of the tower `t` takes on its way.
+pub fn patch_room(t: &TowerDesc) -> usize {
+    let own = |l: &crate::runtime::kinds::TowerLayer| if let TowerMixer::Slim { width, .. } = l.mixer { width } else { 0 };
+    let wide = t.layers.iter().map(own).max().unwrap_or(0).max(t.hidden);
+    let inter = t.layers.iter().map(|l| l.inter).max().unwrap_or(0);
+    let sets = t.set_layers().map_or(1, |s| s.len());
+    // (a page read by both routes until its router has seen all of it)
+    let routes = if matches!(&t.projector, TowerOut::Routes(g) if g.router.is_some()) { 2 } else { 1 };
+    rows_room(wide, inter, t.patches.dim(), t.projector.out(), sets * routes)
+}
+
+/// The bytes a patch of the vision transformer `v` takes on its way.
+pub fn vit_room(v: &VisionDesc) -> usize {
+    rows_room(v.hidden, v.inter, v.patch_dim(), v.out.max(v.mid), v.sets())
+}
+
+/// A patch's rows of a tower `wide` values wide: twelve of them at once in a layer (what goes in, normed, its queries, keys and values, those normed or put in
+/// their windows' order, what comes out), three of its feed-forward's `inter`, its `dim` pixels, and the projector's, two to a patch and one a set to a block.
+fn rows_room(wide: usize, inter: usize, dim: usize, out: usize, sets: usize) -> usize {
+    4 * (12 * wide + 3 * inter + dim + 2 * out + (sets * out).div_ceil(4))
+}
+
 /// How a picture's rows go into the text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Way {
@@ -239,6 +272,23 @@ pub mod tests {
                 Small::Stages(t) => parts(t),
                 Small::Vit(v) => vit_parts(v),
             }
+        }
+
+        /// The values of a patch.
+        pub fn dim(&self) -> usize {
+            match self {
+                Small::Stages(t) => t.patches.dim(),
+                Small::Vit(v) => v.patch_dim(),
+            }
+        }
+
+        /// The room a plan keeps for `patches` of its patches.
+        pub fn room(&self, patches: usize) -> usize {
+            patches
+                * match self {
+                    Small::Stages(t) => patch_room(t),
+                    Small::Vit(v) => vit_room(v),
+                }
         }
 
         fn said(&self) -> String {
