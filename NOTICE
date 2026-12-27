@@ -97,3 +97,9 @@ scores that may be below zero and to our kernel's scores and weights. The commen
 The mix of four gated residual streams in glyd-engine/kernels/mix_plain.cu follows vLLM's kernels for the same residual (vllm/models/qwen4_exp/nvidia/ops/hc.py and, under vllm/models/qwen4_exp/nvidia/ops/cute_dsl,
 _hc_down_silu_fma.py, _hc_down_silu_mma.py and hc_up_gate_mix_small_m.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to our roundings, to tiles whose sums are the same at any number
 of rows, and to one block a processor for many rows. The head of the file says what was taken and what was changed.
+
+The file glyd-hip-runtime-*.tar.gz of a release that has kernels for AMD GPUs holds AMD's HIP runtime, unchanged, from AMD's own packages, and the libraries it needs (scripts/hip_runtime.sh makes it). LICENSES.txt inside
+it has each one's licence in full: libamdhip64 and librocprofiler-register (MIT License, Copyright (c) Advanced Micro Devices, Inc.), libhsa-runtime64 (University of Illinois/NCSA Open Source License,
+Copyright (c) Advanced Micro Devices, Inc.), libamd_comgr (Apache License 2.0 with LLVM Exceptions, its older parts under the University of Illinois/NCSA licence), libdrm (MIT License), libnuma (GNU Lesser General Public License 2.1), libelf of elfutils (GNU Lesser General Public License 3 or later, or GNU General Public License 2 or
+later), zlib, zstd (BSD License), liblzma of xz (public domain) and bzip2. Glyd opens these files as libraries of their own and none is part of its program: any of them can be replaced. The sources of libnuma, libelf and
+libdrm are beside it in the release (glyd-hip-runtime-*-sources.tar.gz).

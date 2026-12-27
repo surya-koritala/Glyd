@@ -9,7 +9,7 @@
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
 | macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models and plain mixtures of experts run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the other kinds of model on the CPU backend, correct and slow (below). |
 | Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | The engine: `run`, `serve`, `fit`, `doctor`, from a zip with `glyd.exe` (the engine linked in) and `install.ps1` (below), which fetches the kernels of the machine's GPU (about 6 MB). Run from install to uninstall on an A10G under Windows Server 2022: [the record](https://github.com/surya-koritala/Glyd/blob/main/benchmarks/gates/windows-2026-12-23/README.md) has what passed and what failed. Under Windows' WDDM driver the plans keep 1 GiB more of the GPU free than on Linux. [Ibis](ibis.md) has PowerShell scripts for its own model. |
-| AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
+| AMD (Linux x86_64: Radeon RX 6000, 7000 and 9000, the larger GPUs inside Ryzen AI processors, Instinct MI300 and later) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
 
 The refusals are what `glyd run` prints (exit 3). `glyd doctor` says what the machine has.

@@ -148,6 +148,8 @@ pub struct Facts {
     pub hip: bool,
     /// This program has kernels for AMD's GPUs (GLYD_HIP at its build; no release has them yet).
     pub amd_kernels: bool,
+    /// What of AMD's is on this computer, by Linux's own list, and what stands between it and Glyd (src/amd.rs).
+    pub amd: crate::amd::State,
     /// A GPU of the machine runs under Windows' WDDM (dev.rs `Dev::wddm`).
     pub wddm: bool,
     /// What all programs hold of the GPU a run takes, where it is under WDDM (dev.rs `Dev::held`).
@@ -288,6 +290,7 @@ impl Facts {
             packed_models,
             hip: crate::vendor::amd(),
             amd_kernels: crate::backend::makes(plan::Vendor::Amd),
+            amd: crate::amd::state(),
             wddm,
             held,
             memlock: crate::os::lock_limit(),
@@ -551,10 +554,17 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             ));
         }
         // (no GPU at all: the CPU backend runs the models here, said as a note with what a GPU needs)
-        (Ok(all), None) if all.is_empty() => {
-            let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string(), f.apple.as_ref(), f.ram.map(|r| r.0));
-            v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
-        }
+        (Ok(all), None) if all.is_empty() => match f.amd.trouble(f.topology.gpus.iter().any(|g| g.vendor == "NVIDIA")) {
+            // (one of AMD's that would run them, but for what the fix puts right; or one that is not used, and why)
+            Some((what, fix)) => {
+                let (status, word) = if f.amd.mends() { (Status::Fail, "none usable") } else { (Status::Note, "none used") };
+                v.push(check("gpu", "GPU", status, format!("{word}: {what}"), Some(fix)))
+            }
+            None => {
+                let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string(), f.apple.as_ref(), f.ram.map(|r| r.0));
+                v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
+            }
+        },
         // (a Mac's is no failure: the CPU backend is what runs its models)
         _ if f.os == "macos" => {
             let (found, fix) = no_gpu_words(&f.os, String::new(), f.apple.as_ref(), f.ram.map(|r| r.0));
@@ -603,11 +613,17 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     });
     v.push(if f.hip && main.is_some() {
         match &refusal {
-            None => check("backend-rocm", "backend ROCm", Status::Ok, "detected (development build), accepted", None),
-            Some(r) => check("backend-rocm", "backend ROCm", Status::Note, format!("detected (development build), rejected: {}", r.what), Some(&r.fix)),
+            None => check("backend-rocm", "backend ROCm", Status::Ok, "detected, accepted", None),
+            Some(r) => check("backend-rocm", "backend ROCm", Status::Note, format!("detected, rejected: {}", r.what), Some(&r.fix)),
         }
     } else if f.hip {
-        check("backend-rocm", "backend ROCm", Status::Note, "not detected: this build has the kernels for AMD GPUs, and the HIP runtime shows none", None)
+        check(
+            "backend-rocm",
+            "backend ROCm",
+            Status::Note,
+            "not detected: this build has the kernels for AMD GPUs, and none answers here (the line of the GPU says why)",
+            None,
+        )
     } else if f.amd_kernels {
         // (AMD's runtime is not looked for beside an NVIDIA GPU: vendor::here)
         let why = if cuda_seen { "the NVIDIA GPU here is used" } else { "no AMD GPU was found" };
@@ -1237,6 +1253,7 @@ mod tests {
             packed_models: vec![],
             hip: false,
             amd_kernels: false,
+            amd: crate::amd::State::None,
             wddm: false,
             held: None,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
@@ -1489,6 +1506,32 @@ mod tests {
         both.gpus = Ok(Vec::new());
         assert!(get(&checks(&both), "backend-rocm")[0].found.ends_with("and no AMD GPU was found"));
         assert!(get(&checks(&healthy()), "backend-rocm")[0].found.starts_with("not in this build"));
+    }
+
+    /// A GPU of AMD's that is here and cannot be used is a failure with the one step that mends it; the few units of a processor are a note, and nothing is said of them
+    /// beside a card of NVIDIA's that has no driver yet.
+    #[test]
+    fn an_amd_gpu_that_waits_for_something_is_named_with_its_fix() {
+        use crate::amd::State;
+        let gpu = |amd: State, nvidia: bool| {
+            let mut f = healthy();
+            (f.gpus, f.amd_kernels, f.amd) = (Ok(Vec::new()), true, amd);
+            f.topology.gpus = Vec::new();
+            if nvidia {
+                f.topology.gpus.push(crate::topology::GpuLink { address: "0000:01:00.0".into(), vendor: "NVIDIA", now: None, most: None, numa: None });
+            }
+            let c = checks(&f).into_iter().find(|c| c.id == "gpu").unwrap();
+            (c.status, c.found, c.fix.unwrap_or_default())
+        };
+        for (state, fix) in [(State::Shut, "usermod -aG render,video"), (State::NoRuntime, "glyd backend fetch"), (State::NoDevice, "--device /dev/kfd")] {
+            for nvidia in [false, true] {
+                let (status, found, said) = gpu(state, nvidia);
+                assert!(status == Status::Fail && found.starts_with("none usable: an AMD GPU") && said.contains(fix), "{found}: {said}");
+            }
+        }
+        let (status, found, _) = gpu(State::Small, false);
+        assert!(status == Status::Note && found.contains("inside this processor"), "{found}");
+        assert_eq!((gpu(State::Small, true).1, gpu(State::None, false).1), (NO_GPU.to_string(), NO_GPU.to_string()));
     }
 
     #[test]

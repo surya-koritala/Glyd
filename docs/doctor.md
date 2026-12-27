@@ -134,8 +134,12 @@ the failure.
 
 AMD GPUs. A release says `not in this build`: AMD's kernels are in a program made from source with `GLYD_HIP=1` (or `GLYD_HIP=also`,
 beside NVIDIA's). In that program the line says detected, and accepted or rejected with the reason; or not detected, where AMD's HIP
-runtime shows no GPU, and the `GPU` line then says what to check; or not used, where the program has both vendors' kernels and an
-NVIDIA GPU is here. A note, not counted.
+runtime shows no GPU; or not used, where the program has both vendors' kernels and an NVIDIA GPU is here. A note, not counted.
+
+On Linux the `GPU` line says why an AMD GPU that is here is not used. A problem (counted), with its fix, where Glyd has kernels for
+the GPU and one step is missing: the user may not open it, AMD's runtime is not here ([AMD's runtime](backends.md#amds-runtime)), or
+a container was not given it. A note, where Glyd has no kernels for it, or where it is the two compute units inside a desktop Ryzen,
+which the processor is faster than.
 
 ## backend Metal (`backend-metal`)
 

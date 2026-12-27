@@ -119,6 +119,11 @@ fn choose(nvidia: bool, amd: bool, named: Option<Vendor>, gpus: &dyn Fn(Vendor) 
     }
 }
 
+/// Whether a GPU of NVIDIA's is here that its driver shows, asked without settling whose GPUs this process runs on.
+pub fn nvidia_here() -> bool {
+    has_gpus(&NVIDIA)
+}
+
 /// Whether the vendor's driver is here, starts and has a GPU.
 fn has_gpus(s: &Side) -> bool {
     let Ok(d) = (s.driver)() else { return false };

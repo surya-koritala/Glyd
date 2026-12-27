@@ -151,6 +151,13 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if a.has("offline") {
         crate::net::set_offline();
     }
+    // a GPU of AMD's that lacks nothing but AMD's runtime: brought before the first question to a driver, which settles whose GPUs this process runs on (src/amd.rs)
+    if matches!(a.pos.first().map(String::as_str), Some("run" | "serve")) && !a.has("help") && !a.has("version") && a.flag("device").is_none_or(|d| d == "gpu")
+    {
+        if let Err(e) = crate::amd::bring(&|line| eprintln!("{prog}: {line}")) {
+            eprintln!("{prog}: {}", e.msg);
+        }
+    }
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {
         eprintln!("{prog}: {e}");

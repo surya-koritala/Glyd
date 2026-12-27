@@ -27,6 +27,7 @@ macro_rules! tmark {
     };
 }
 
+pub mod amd;
 pub mod args;
 pub mod backend;
 pub mod batch;

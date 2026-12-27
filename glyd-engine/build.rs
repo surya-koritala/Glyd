@@ -13,8 +13,11 @@
 //
 // GLYD_HIP: the packages for AMD's GPUs, in place of NVIDIA's (`1`: no nvcc is needed) or beside them (`also`: one program for both). kernels/engine.cu by hipcc (HIPCC: hipcc, or a
 // script that runs a clang with HIP as hipcc would), a package a generation (`AMD_GENERATIONS`) with the code objects of its targets among GLYD_HIP_ARCHS: the default is every
-// RDNA 3 GPU (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones), every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X,
-// MI325X) and CDNA 4 (gfx950: MI350X, MI355X). Which vendor's GPUs the program runs on it finds as it starts (src/vendor).
+// RDNA 2 GPU (gfx10-3-generic: the RX 6000 cards and the small GPU inside a desktop Ryzen), every RDNA 3 one (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones),
+// every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X, MI325X) and CDNA 4 (gfx950: MI350X, MI355X). Which vendor's GPUs the program runs on it finds as it starts (src/vendor).
+//
+// GLYD_HIP_RUNTIME=FILE: AMD's HIP runtime as the release has it (scripts/hip_runtime.sh makes hip-runtime-VERSION.tar.gz), whose sha256 and size the program knows: src/amd.rs brings
+// it where an AMD GPU waits for it. A build without it brings none.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,11 +25,11 @@ use std::process::Command;
 /// The packages for AMD's GPUs (GLYD_HIP), those the cache has taken from it, the others compiled side by side.
 fn amd_packages(out_dir: &Path, cache: Option<&Path>) -> Vec<Built> {
     let hipcc = PathBuf::from(env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into()));
-    let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx11-generic gfx12-generic gfx942 gfx950".to_string());
+    let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx10-3-generic gfx11-generic gfx12-generic gfx942 gfx950".to_string());
     let mut v: Vec<Built> = Vec::new();
     for a in archs.split_whitespace() {
         let Some((generation, _)) = AMD_GENERATIONS.iter().find(|(_, of)| a.starts_with(of)) else {
-            panic!("GLYD_HIP_ARCHS: {a} is of no generation the kernels are written for (gfx11, gfx12, gfx94, gfx95)");
+            panic!("GLYD_HIP_ARCHS: {a} is of no generation the kernels are written for (gfx10.3, gfx11, gfx12, gfx94, gfx95)");
         };
         let name = format!("rocm-{generation}");
         if !v.iter().any(|b| b.name == name) {
@@ -209,6 +212,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLYD_HIP");
     println!("cargo:rerun-if-env-changed=GLYD_HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIPCC");
+    println!("cargo:rerun-if-env-changed=GLYD_HIP_RUNTIME");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_ARCHS");
@@ -446,12 +450,14 @@ const GENERATIONS: &[(&str, &[u32])] =
     &[("turing", &[75]), ("ampere", &[80, 86, 87]), ("ada", &[89]), ("hopper", &[90]), ("blackwell", &[100, 103, 110, 120, 121])];
 
 /// AMD's generations a package is made for: its name, and what the names of its targets start with.
-const AMD_GENERATIONS: &[(&str, &str)] = &[("rdna3", "gfx11"), ("rdna4", "gfx12"), ("cdna3", "gfx94"), ("cdna4", "gfx95")];
+const AMD_GENERATIONS: &[(&str, &str)] =
+    &[("rdna2", "gfx103"), ("rdna2", "gfx10-3"), ("rdna3", "gfx11"), ("rdna4", "gfx12"), ("cdna3", "gfx94"), ("cdna4", "gfx95")];
 
 /// The GPUs an AMD target's code runs on, by the two numbers the HIP runtime says of one (gfx1150: 11 and 5: 115): a generic RDNA 3 target's are 11.0 and 11.5 (its GPUs are
 /// gfx1100 to gfx1103 and gfx1150 to gfx1153), every other target's its own.
 fn amd_gpus(target: &str) -> Vec<u32> {
     match target {
+        "gfx10-3-generic" => vec![103],
         "gfx11-generic" => vec![110, 115],
         "gfx12-generic" => vec![120],
         t => {
@@ -505,7 +511,25 @@ fn write_packages(out_dir: &Path, packages: &[Built], core: bool) {
     }
     t.push_str("];\n");
     t.push_str(&format!("/// Whether this program was built without its kernels (GLYD_ENGINE_CORE=1).\npub const CORE: bool = {core};\n"));
+    t.push_str(&hip_runtime());
     std::fs::write(out_dir.join("packages.rs"), t).unwrap();
+}
+
+/// `HIP`, AMD's runtime as the release has it (GLYD_HIP_RUNTIME, a file of scripts/hip_runtime.sh's): its version, by the file's name, its sha256 and size, and the bytes its tar has.
+fn hip_runtime() -> String {
+    use sha2::Digest as _;
+    let Some(file) = env::var_os("GLYD_HIP_RUNTIME").filter(|f| !f.is_empty()).map(PathBuf::from) else {
+        return "pub static HIP: Option<Hip> = None;\n".to_string();
+    };
+    println!("cargo:rerun-if-changed={}", file.display());
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let version = name.strip_prefix("hip-runtime-").and_then(|n| n.strip_suffix(".tar.gz"));
+    let version = version.unwrap_or_else(|| panic!("GLYD_HIP_RUNTIME={}: scripts/hip_runtime.sh makes hip-runtime-VERSION.tar.gz", file.display()));
+    let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("GLYD_HIP_RUNTIME={}: {e}", file.display()));
+    // (gzip's last four bytes are the size of what it holds, below 4 GB)
+    let unpacked = bytes.last_chunk::<4>().map(|b| u32::from_le_bytes(*b)).unwrap_or(0);
+    let sha: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    format!("pub static HIP: Option<Hip> = Some(Hip {{ version: {version:?}, sha256: {sha:?}, size: {}, unpacked: {unpacked} }});\n", bytes.len())
 }
 
 /// The sha256 of the kernels' sources (the files' names and bytes, in order of name), which a package's manifest names.

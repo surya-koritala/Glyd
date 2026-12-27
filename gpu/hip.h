@@ -1,7 +1,7 @@
 // AMD GPUs through HIP: the CUDA names the engine's kernels (glyd-engine/kernels/engine.cu, build.rs with GLYD_HIP=1) and this library
 // (glyd_gpu.cu, build_lib_hip.sh) use, as HIP's, included in place of CUDA's headers when the compiler is HIP's (hipcc, or clang -x hip).
-// The kernels are written for 32-lane warps (lane = threadIdx.x & 31, masks of 32 bits, shuffles over 32 lanes): RDNA 3 and 4 (gfx11,
-// gfx12) run them as wave32, which the builds pin (-mno-wavefrontsize64); CDNA 3 and 4 (gfx942, gfx950), whose waves have 64 lanes, as two warps a
+// The kernels are written for 32-lane warps (lane = threadIdx.x & 31, masks of 32 bits, shuffles over 32 lanes): RDNA 2, 3 and 4 (gfx10.3,
+// gfx11, gfx12) run them as wave32, which the builds pin (-mno-wavefrontsize64); CDNA 3 and 4 (gfx942, gfx950), whose waves have 64 lanes, as two warps a
 // wave (below); any other target is refused here, and a device whose waves are neither by the engine (vendor/rocm.rs). Inline PTX has its AMD form
 // beside it (#if defined(__HIP_PLATFORM_AMD__)).
 #pragma once
@@ -9,11 +9,11 @@
 #include <hip/hip_bf16.h>
 
 #if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__GFX11__) || defined(__GFX12__)
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
 #elif defined(__gfx942__) || defined(__gfx950__)
 #define GLYD_WAVE64 1
 #else
-#error "the AMD build is for RDNA 3 and 4 (gfx11, gfx12) and CDNA 3 and 4 (gfx942, gfx950) alone"
+#error "the AMD build is for RDNA 2, 3 and 4 (gfx10.3, gfx11, gfx12) and CDNA 3 and 4 (gfx942, gfx950) alone"
 #endif
 #endif
 

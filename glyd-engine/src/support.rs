@@ -1093,8 +1093,8 @@ pub fn machine(m: &Machine) -> Option<Refusal> {
         Vendor::Amd if crate::backend::makes(Vendor::Amd) => return None,
         Vendor::Amd => {
             return Some(Refusal::unsupported(
-                format!("{}: AMD GPUs run in development builds only (GLYD_HIP=1)", d.name),
-                "See ROADMAP V1 for AMD in releases; CONTRIBUTING.md builds it",
+                format!("{}: this build of Glyd has no kernels for AMD GPUs", d.name),
+                "glyd backend list names those it has; one built with GLYD_HIP=1 has AMD's (docs/backends.md)",
             ))
         }
         Vendor::Apple => return Some(Refusal::unsupported(format!("{}: Apple GPUs are not supported yet", d.name), "See ROADMAP V3 (Metal through MLX)")),

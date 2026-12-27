@@ -384,7 +384,11 @@ fn install_sh_names_no_gpu_library() {
     let install = script("install.sh");
     assert!(install.contains(r#"step "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
     assert!(!install.contains("Installing Glyd's engine and its GPU library"), "the engine loads no GPU library");
-    assert!(install.contains(r#"step "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
+    assert!(
+        install.contains(r#"then with=" with an AMD GPU"; else with=${found:+ with an NVIDIA GPU}; fi"#)
+            && install.contains(r#"step "Installing Glyd on Linux$with: "#),
+        "the GPU that answered is named, and none where none did"
+    );
 }
 
 /// The end of install.sh for a GPU (`ended`), run by sh with a glyd of the test's own: doctor's short form where the release has one, all of doctor where it has
@@ -638,7 +642,7 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
     // (step: with quietly, the function after it)
-    let funcs = ["step", "gpu_found", "nvidia_card", "choose"].map(|n| sh_function(&install, n)).concat();
+    let funcs = ["step", "gpu_found", "nvidia_card", "amd_card", "choose"].map(|n| sh_function(&install, n)).concat();
     assert!(install.contains("      --engine=*) GLYD_ENGINE=${a#--engine=} ;;"), "install.sh takes --engine=");
     assert!(install.contains("\n  choose\n  if [ \"$choice\" = cpu ]; then"), "main installs by the choice");
     let dir = std::env::temp_dir().join(format!("glyd-install-gpu-{}", std::process::id()));
@@ -658,13 +662,14 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
         let mut c = std::process::Command::new("sh");
         c.arg("-c")
             .arg(format!(
-                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580 GLYD_VERSION=9.9.9\n{funcs}\nchoose\necho \"choice=$choice\""
+                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580 GLYD_VERSION=9.9.9\narch=${{FAKE_ARCH:-x86_64}}\n{funcs}\nchoose\necho \"choice=$choice\""
             ))
             .env("PATH", &path)
             .env_remove("GLYD_ENGINE")
             .env_remove("GLYD_CPU_ENGINE")
             .env_remove("brief")
-            .env("GLYD_PCI", &dir);
+            .env("GLYD_PCI", &dir)
+            .env("GLYD_KFD", dir.join("kfd"));
         for (k, v) in env {
             c.env(k, v);
         }
@@ -695,7 +700,11 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     // (a person at a terminal gets the engine where no GPU answers, and is told of a card that has no driver yet)
     let person = [("brief", "1")];
     let slow = run(&person);
-    assert!(slow.starts_with("==> No NVIDIA card here: installing Glyd to run models on this computer's processor") && slow.ends_with("choice=cpu"), "{slow}");
+    assert!(
+        slow.starts_with("==> No graphics card here that Glyd runs on: installing Glyd to run models on this computer's processor")
+            && slow.ends_with("choice=cpu"),
+        "{slow}"
+    );
     let card = |name: &str, vendor: &str, class: &str| {
         std::fs::create_dir_all(dir.join(name)).unwrap();
         std::fs::write(dir.join(name).join("vendor"), vendor).unwrap();
@@ -711,6 +720,27 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     assert!(aged.starts_with("==> Tesla V100-SXM2-16GB is older than Glyd can use") && aged.ends_with("choice=cpu"), "{aged}");
     assert_eq!(run(&[]), none, "a log reads what it did");
     assert_eq!(run(&[ada[0], ada[1], person[0]]), "==> NVIDIA GeForce RTX 4080 SUPER: downloading Glyd 9.9.9 for it\nchoice=gpu");
+    // (AMD's, by what Linux's driver says of each: gfx_target_version, simd_count, simd_per_cu. Node 0 is the processor, which has none)
+    let amd = |gfx: &str, simds: u32| {
+        let _ = std::fs::remove_dir_all(dir.join("kfd"));
+        for (node, gfx, simds) in [("0", "0", 0), ("1", gfx, simds)] {
+            std::fs::create_dir_all(dir.join("kfd").join(node)).unwrap();
+            let text = format!("cpu_cores_count 0\nsimd_count {simds}\nsimd_per_cu 2\nvendor_id 4098\ngfx_target_version {gfx}\ndrm_render_minor 128\n");
+            std::fs::write(dir.join("kfd").join(node).join("properties"), text).unwrap();
+        }
+    };
+    for (gfx, simds) in [("100300", 160), ("110000", 192), ("110501", 80), ("120001", 128), ("90402", 456), ("90500", 256)] {
+        amd(gfx, simds);
+        assert_eq!(run(&person), "==> AMD graphics card: downloading Glyd 9.9.9 for it\nchoice=gpu", "{gfx}");
+    }
+    assert_eq!(run(&[]), "==> GPU: AMD graphics card: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu");
+    assert!(run(&[ada[0], ada[1], person[0]]).starts_with("==> NVIDIA GeForce RTX 4080 SUPER: downloading"), "one of NVIDIA's that answers is the one");
+    // (none for it: an ARM computer, the two units inside a desktop Ryzen, a GPU before the RX 6000, and the processor's own node alone)
+    assert_eq!(run(&[("FAKE_ARCH", "aarch64"), person[0]]), undriven);
+    for (gfx, simds) in [("100306", 4), ("100100", 80), ("90008", 240), ("0", 0)] {
+        amd(gfx, simds);
+        assert_eq!(run(&person), undriven, "{gfx}");
+    }
     // (a driver before R510: no compute capability; the GPU is taken at its word, and doctor says its age)
     let old = run(&[("FAKE_L", "1"), ("FAKE_Q2", "NVIDIA A10, 470.82.01")]);
     assert_eq!(old, "==> GPU: NVIDIA A10, driver 470.82.01: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu");

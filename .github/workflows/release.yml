@@ -66,6 +66,10 @@ on:
         description: "A rehearsal's version, in this run only (X.Y.ZrcN, aN or bN; default: the next patch's rcN, N this run's number)"
         type: string
         default: ""
+      amd:
+        description: "A rehearsal with AMD's kernels in the engines for Linux x86_64 and Windows and its runtime for Linux, whatever AMD_IN_RELEASE says"
+        type: boolean
+        default: false
       untested_ok:
         description: "Emergencies only, on a tag: publish it although CI's full run has not passed on its commit"
         type: boolean
@@ -101,6 +105,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       semver: ${{ steps.plan.outputs.semver }}
       code: ${{ steps.plan.outputs.code }}
+      amd: ${{ vars.AMD_IN_RELEASE == 'on' || inputs.amd == true }}
       x64: ${{ steps.route.outputs.x64 }}
       x64-pc: ${{ steps.route.outputs.x64-pc }}
       mac: ${{ steps.route.outputs.mac }}
@@ -440,14 +445,70 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  kernels-amd:
+    # The same for AMD's GPUs (Linux x86_64), a generation at a time by ROCm's hipcc, where the release has them (the variable AMD_IN_RELEASE=on, or -f amd=true in a rehearsal):
+    # no release has them before they have passed on AMD's cards. Without them each of these jobs ends at once, so that what follows runs all the same.
+    name: Kernels ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {name: rocm-rdna2, archs: gfx10-3-generic}
+          - {name: rocm-rdna3, archs: gfx11-generic}
+          - {name: rocm-rdna4, archs: gfx12-generic}
+          - {name: rocm-cdna3, archs: gfx942}
+          - {name: rocm-cdna4, archs: gfx950}
+    runs-on: ubuntu-24.04
+    env:
+      AMD: ${{ needs.plan.outputs.amd }}
+      GLYD_HIP_ARCHS: ${{ matrix.archs }}
+    steps:
+      - if: env.AMD == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - id: memo
+        if: env.AMD == 'true' && needs.plan.outputs.publish != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .fatbin
+          key: kernels-${{ matrix.name }}-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.h') }}-v1
+      - name: Compile
+        if: env.AMD == 'true' && steps.memo.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo bash docker/rocm.sh hip-dev rocm-device-libs
+          export HIPCC=/opt/rocm/bin/hipcc ROCM_PATH=/opt/rocm
+          bash scripts/check_hip_runtime.sh
+          time GLYD_HIP=1 GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin" cargo check --release --locked -p glyd-engine --no-default-features
+          sha256sum ".fatbin/${{ matrix.name }}.fatbin"
+      - if: env.AMD == 'true' && needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .fatbin
+          key: kernels-${{ matrix.name }}-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.h') }}-v1
+      - if: env.AMD == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernels-${{ matrix.name }}
+          path: .fatbin/${{ matrix.name }}.fatbin
+          include-hidden-files: true
+          if-no-files-found: error
+
   engine:
     # Glyd's own engine: its release build (--no-default-features: none of a development build's commands or tuning variables), once for each Linux
     # architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_75, 80, 86, 89, 90a, 100 and 120) and CUDA 12.9's beside it (the
     # kernels a driver of CUDA 12 loads), stripped, on Rocky Linux 8 (glibc 2.28), with the build machine's paths remapped. It opens the CUDA driver at run time;
     # nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Rust by rustup (its files checked against Rust's signed hashes).
-    # Its kernels are those the jobs `kernels` compiled.
+    # Its kernels are those the jobs `kernels` compiled, and AMD's of `kernels-amd` in the x86_64 one, with AMD's HIP runtime as a file beside the packages (src/amd.rs).
     name: Engine ${{ matrix.name }}
-    needs: [plan, kernels]
+    needs: [plan, kernels, kernels-amd]
     if: needs.plan.outputs.build == 'true'
     timeout-minutes: 60
     permissions:
@@ -470,6 +531,7 @@ jobs:
       RUST_VERSION: "1.98.1"
       PUBLISH: ${{ needs.plan.outputs.publish }}
       VERSION: ${{ needs.plan.outputs.version }}
+      AMD: ${{ needs.plan.outputs.amd == 'true' && matrix.name == 'linux-x86_64' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -480,6 +542,16 @@ jobs:
           pattern: kernels-any-*
           path: .fatbin
           merge-multiple: true
+      - if: env.AMD == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernels-rocm-*
+          path: .fatbin
+          merge-multiple: true
+      # (before the toolkits below: AMD's packages for Enterprise Linux 8, which this image is)
+      - name: AMD's HIP runtime
+        if: env.AMD == 'true'
+        run: bash scripts/hip_runtime.sh .hip
       - if: matrix.name == 'linux-aarch64'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -501,7 +573,11 @@ jobs:
           rustc --version; nvcc --version | tail -2; "$NVCC12" --version | tail -2
           export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$HOME/.rustup=rustup"
           # (the kernels the jobs `kernels` compiled, in every program below; one that is missing would be compiled here, in an hour)
-          [ "$(ls .fatbin/*.fatbin | wc -l)" = 12 ] || { ls -l .fatbin; echo "not the 12 packages of kernels"; exit 1; }
+          many=12
+          if [ "$AMD" = true ]; then
+            many=17; export GLYD_HIP=also; GLYD_HIP_RUNTIME=$(ls "$PWD"/.hip/hip-runtime-*[0-9].tar.gz); export GLYD_HIP_RUNTIME
+          fi
+          [ "$(ls .fatbin/*.fatbin | wc -l)" = "$many" ] || { ls -l .fatbin; echo "not the $many packages of kernels"; exit 1; }
           export GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin"
           time cargo build --release --locked -p glyd-engine --no-default-features
           mkdir engine && cp target/release/glyd-engine engine/
@@ -517,7 +593,11 @@ jobs:
           time GLYD_ENGINE_CORE=1 cargo build --release --locked -p glyd --features engine --bin glyd
           cp target/release/glyd engine/glyd-core
           for f in packages/*.tar.gz; do GLYD_BACKENDS="$PWD/taken" engine/glyd-core backend install "$f"; done
-          [ "$(ls taken/*.fatbin | wc -l)" = 12 ] || { echo "the core program took $(ls taken) and not 12 packages"; exit 1; }
+          [ "$(ls taken/*.fatbin | wc -l)" = "$many" ] || { echo "the core program took $(ls taken) and not $many packages"; exit 1; }
+          if [ "$AMD" = true ]; then
+            cp "$GLYD_HIP_RUNTIME" "packages/glyd-hip-runtime-v$VERSION-linux-x86_64.tar.gz"
+            cp "${GLYD_HIP_RUNTIME%.tar.gz}-sources.tar.gz" "packages/glyd-hip-runtime-v$VERSION-linux-x86_64-sources.tar.gz"
+          fi
       - name: Check (glibc 2.28, the system's libraries only; stripped)
         run: |
           set -e
@@ -698,7 +778,7 @@ jobs:
   # (windows-2022: its Visual Studio 2022 is the host compiler CUDA 13.0 and 12.9 list; windows-latest has Visual Studio 2026, whose STL asks for CUDA 13.4 or newer)
   engine-windows-exe:
     name: Engine windows-x86_64 (build)
-    needs: [plan, kernels]
+    needs: [plan, kernels, kernels-amd]
     if: needs.plan.outputs.build == 'true'
     runs-on: windows-2022
     timeout-minutes: 100
@@ -713,6 +793,7 @@ jobs:
       PUBLISH: ${{ needs.plan.outputs.publish }}
       VERSION: ${{ needs.plan.outputs.version }}
       GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
+      AMD: ${{ needs.plan.outputs.amd }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -721,6 +802,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: kernels-any-*
+          path: .fatbin
+          merge-multiple: true
+      # (AMD's kernels are the same machine code on Windows, whose graphics driver of AMD's has the HIP runtime: nothing else goes along. Its Radeon cards alone run there)
+      - if: env.AMD == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernels-rocm-rdna*
           path: .fatbin
           merge-multiple: true
       - name: The CUDA toolkits (13.0.3 and 12.9.1; the compiler and the runtime)
@@ -743,7 +831,9 @@ jobs:
           if ($env:PUBLISH -ne 'true') { cargo xtask bump-version $env:VERSION; if ($LASTEXITCODE) { throw 'bump-version failed' } }
           $env:NVCC = $nvcc13; $env:NVCC12 = $nvcc12
           # (the kernels the jobs `kernels` compiled; one that is missing would be compiled here, in an hour)
-          if (@(Get-ChildItem .fatbin\*.fatbin).Count -ne 12) { throw 'not the 12 packages of kernels' }
+          $many = 12
+          if ($env:AMD -eq 'true') { $many = 15; $env:GLYD_HIP = 'also'; $env:GLYD_HIP_ARCHS = 'gfx10-3-generic gfx11-generic gfx12-generic' }
+          if (@(Get-ChildItem .fatbin\*.fatbin).Count -ne $many) { throw "not the $many packages of kernels" }
           $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin'
           cargo build --release --locked -p glyd --features engine --bin glyd
           if ($LASTEXITCODE) { throw 'cargo build glyd failed' }
@@ -764,7 +854,7 @@ jobs:
           $env:GLYD_BACKENDS = Join-Path $PWD 'taken'
           & .\kept\glyd-core.exe backend install packages
           if ($LASTEXITCODE) { throw 'the core program did not take the packages' }
-          if (@(Get-ChildItem taken\*.fatbin).Count -ne 12) { throw 'the core program did not take 12 packages' }
+          if (@(Get-ChildItem taken\*.fatbin).Count -ne $many) { throw "the core program did not take $many packages" }
           Get-ChildItem target\release\glyd.exe, target\release\glyd-core.exe | Select-Object FullName, Length
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1065,6 +1155,7 @@ jobs:
       LABEL: ${{ needs.plan.outputs.label }}
       VERSION: ${{ needs.plan.outputs.version }}
       PUBLISH: ${{ needs.plan.outputs.publish }}
+      AMD: ${{ needs.plan.outputs.amd }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1111,15 +1202,23 @@ jobs:
           for p in linux-x86_64 linux-aarch64 windows-x86_64; do
             for c in cuda13 cuda12; do for g in turing ampere ada hopper blackwell newer; do want+=("glyd-backend-v$VERSION-$p-$c-$g.tar.gz"); done; done
           done
+          # (AMD's: a package for each generation, on Windows for the Radeon cards' alone; its HIP runtime, and the sources of the libraries in that under the LGPL)
+          files=76
+          if [ "$AMD" = true ]; then
+            files=86
+            for g in rdna2 rdna3 rdna4; do want+=("glyd-backend-v$VERSION-windows-x86_64-rocm-$g.tar.gz"); done
+            for g in rdna2 rdna3 rdna4 cdna3 cdna4; do want+=("glyd-backend-v$VERSION-linux-x86_64-rocm-$g.tar.gz"); done
+            want+=("glyd-hip-runtime-v$VERSION-linux-x86_64.tar.gz" "glyd-hip-runtime-v$VERSION-linux-x86_64-sources.tar.gz")
+          fi
           # (Glyd Code, which `glyd code` fetches, and the sources of its parts under the LGPL: code/. It goes to nobody before the licences of its parts are decided:
           # the file that says so is read here again, where the files are attached)
-          count=76
+          count=$files
           case "$(grep -v '^#' src/code/released.txt)" in
-            "yes "*) count=91 ;;
+            "yes "*) count=$((files + 15)) ;;
             no) if compgen -G "out/glyd-code-*" > /dev/null; then fail "Glyd Code's files are here, and code/released.txt says no"; fi ;;
             *) fail "code/released.txt says neither no nor yes with a day and a name" ;;
           esac
-          [ "$count" = 76 ] || for f in linux-x86_64.tar.gz linux-aarch64.tar.gz macos-arm64.tar.gz windows-x86_64.zip sources.tar.gz; do want+=("glyd-code-v$VERSION-$f" "glyd-code-v$VERSION-$f.sha256" "glyd-code-v$VERSION-$f.sigstore.json"); done
+          [ "$count" = "$files" ] || for f in linux-x86_64.tar.gz linux-aarch64.tar.gz macos-arm64.tar.gz windows-x86_64.zip sources.tar.gz; do want+=("glyd-code-v$VERSION-$f" "glyd-code-v$VERSION-$f.sha256" "glyd-code-v$VERSION-$f.sigstore.json"); done
           want+=(SHA256SUMS-engine SHA256SUMS-engine.sigstore.json "glyd-engine-$LABEL.spdx.json" "glyd-engine-$LABEL.cdx.json")
           [ "${#want[@]}" = "$count" ] || fail "the list of a release's files has ${#want[@]}, not $count"
           printf '%s\n' "${want[@]}" | sort > "$RUNNER_TEMP/want.txt"
