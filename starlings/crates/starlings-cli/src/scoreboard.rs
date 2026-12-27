@@ -126,7 +126,7 @@ pub struct Program {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Programs {
-    pub exo: Option<Program>,
+    pub other: Option<Program>,
     pub glyd: Option<Program>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -142,7 +142,7 @@ pub struct Matched {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum System {
-    Exo,
+    Other,
     Glyd,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ pub struct CellReport {
     pub reason: String,
     pub binding: Option<Digest>,
     pub rule_satisfied: Option<bool>,
-    pub exo: Option<Summary>,
+    pub other: Option<Summary>,
     pub glyd: Option<Summary>,
     pub failures: Vec<Failure>,
 }
@@ -367,7 +367,7 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
     };
     let mut programs = BTreeMap::new();
     for (system, program) in [
-        (System::Exo, &matrix.programs.exo),
+        (System::Other, &matrix.programs.other),
         (System::Glyd, &matrix.programs.glyd),
     ] {
         if let Some(program) = program {
@@ -390,8 +390,6 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
                 })
-                || (system == System::Exo
-                    && program.repository != "https://github.com/exo-explore/exo")
             {
                 return Err("SCOREBOARD_SOURCE_PIN_REQUIRED");
             }
@@ -425,7 +423,7 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
             reason: String::new(),
             binding: None,
             rule_satisfied: None,
-            exo: None,
+            other: None,
             glyd: None,
             failures: Vec::new(),
         };
@@ -453,7 +451,7 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
         let binding = row.binding.as_ref().ok_or("SCOREBOARD_MATCH_REQUIRED")?;
         let mut observations = BTreeSet::new();
         let mut repeats = BTreeSet::new();
-        let mut exo = BTreeMap::new();
+        let mut other = BTreeMap::new();
         let mut glyd = BTreeMap::new();
         for observation in &cell.observations {
             if observation.fixture != matrix.fixture {
@@ -478,7 +476,7 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
                         return Err("SCOREBOARD_INVALID_VALUE");
                     }
                     match observation.system {
-                        System::Exo => &mut exo,
+                        System::Other => &mut other,
                         System::Glyd => &mut glyd,
                     }
                     .insert(observation.repeat, *value);
@@ -498,10 +496,10 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
         }
         if !row.failures.is_empty() {
             row.reason = "failed observations retained".into();
-        } else if exo.len() < 5 || !exo.keys().eq(glyd.keys()) {
+        } else if other.len() < 5 || !other.keys().eq(glyd.keys()) {
             row.reason = "at least five paired repeats required".into();
         } else {
-            let baseline = summary(exo.into_values().collect());
+            let baseline = summary(other.into_values().collect());
             let candidate = summary(glyd.into_values().collect());
             let nonoverlap = if cell.metric.lower() {
                 candidate.maximum < baseline.minimum
@@ -532,7 +530,7 @@ pub(crate) fn compare(matrix: &Matrix, root: &Path, mode: FixtureMode) -> Result
             }
             .into();
             row.rule_satisfied = Some(won);
-            row.exo = Some(baseline);
+            row.other = Some(baseline);
             row.glyd = Some(candidate);
         }
         cells.push(row);
@@ -577,7 +575,7 @@ mod tests {
             version: Version,
             fixture: false,
             programs: Programs {
-                exo: None,
+                other: None,
                 glyd: None,
             },
             artifacts: vec![],
@@ -608,8 +606,8 @@ mod tests {
             sha256: digest.clone(),
         });
         matrix.programs = Programs {
-            exo: Some(Program {
-                repository: "https://github.com/exo-explore/exo".into(),
+            other: Some(Program {
+                repository: "https://github.com/example/other".into(),
                 source_commit: "a".repeat(40),
                 build: digest.clone(),
                 recipe: digest.clone(),
@@ -636,7 +634,11 @@ mod tests {
             parameters: digest.clone(),
         });
         for (system, program, value) in [
-            (System::Exo, matrix.programs.exo.as_ref().unwrap(), baseline),
+            (
+                System::Other,
+                matrix.programs.other.as_ref().unwrap(),
+                baseline,
+            ),
             (
                 System::Glyd,
                 matrix.programs.glyd.as_ref().unwrap(),
@@ -754,7 +756,7 @@ mod tests {
             .unwrap();
         assert_eq!(failed.status, Status::NotMeasured);
         assert_eq!(failed.failures[0].code, "OOM");
-        assert!(failed.exo.is_none() && failed.glyd.is_none());
+        assert!(failed.other.is_none() && failed.glyd.is_none());
         let mut duplicate = matrix.clone();
         cell(&mut duplicate).observations[1].repeat = 1;
         assert_eq!(error(&duplicate, temp.path()), "SCOREBOARD_REPEAT_CONFLICT");

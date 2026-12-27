@@ -14,8 +14,8 @@ is performed. Current [production routing](production-routing.md) remains CPU-on
 | MLX | [b6642e604843776705b57b1eaecb6f57e519b793](https://github.com/ml-explore/mlx/commit/b6642e604843776705b57b1eaecb6f57e519b793) | 2026-10-16 09:27:21 |
 
 These are source-review candidates, not a mutually tested wheel/runtime lock or
-an approved best-working Exo configuration. Keep the separate
-[Exo baseline](scoreboard.md#exo-candidate-and-collection-boundary) and its actual
+an approved best-working configuration of the server Glyd is compared with. Keep that
+server's [separate baseline](scoreboard.md#the-other-server-and-the-collection-boundary) and its actual
 build/patch records when eventually comparing matched approved 2026 workloads.
 
 ## Observed seams and Compute implications
@@ -87,7 +87,7 @@ mapping remain actual work, not supplied by this document.
    comparisons remain parked; two-node claims require an approved same-type pair.
 4. Review measured feasibility, dependency/model rights and ownership guarantees
    before deciding adoption versus own Metal. Performance comparisons need the
-   matched five-paired-run scoreboard; no result or Exo win is inferred here.
+   matched five-paired-run scoreboard; no result is inferred here.
 
 GLY-191/192 and M5 acceptance remain open. This document grants no deployment,
 new download/device workload, independent review, license or publication approval.

@@ -615,6 +615,14 @@
     "plan": "b5b110dd47de47f5",
     "family": "MistralLarge"
   },
+  "headers/Muse-Glimmer-1.5-30B.json": {
+    "blocks": 104,
+    "tensors": 627,
+    "kinds": "fc09e98e170c89e7",
+    "weights": "efd3c9653534f7cc",
+    "plan": "2f2c2c8a72a480a3",
+    "family": "Layers"
+  },
   "headers/Muse-Glimmer-30B.json": {
     "blocks": 104,
     "tensors": 1436,

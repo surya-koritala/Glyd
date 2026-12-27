@@ -81,4 +81,4 @@ See [local evidence](../docs/evidence/GLY-184-parser-fuzz.md), the
 [runtime package](https://docs.rs/crate/libfuzzer-sys/0.4.13).
 GLY184 remains open for instrumented receive-state campaigns, allocator/copy instrumentation
 and physical-link qualification. This target supplies no TLS/lifecycle/native
-cleanup, model, performance or Exo qualification, and is not exhaustive proof.
+cleanup, model or performance qualification, and is not exhaustive proof.
