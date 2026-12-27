@@ -2,7 +2,7 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{f32_reference, held_to, kept_apart, slot_held_to};
+use super::model::tests::{a_step_is_seen, f32_reference, held_to, kept_apart, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
@@ -87,6 +87,22 @@ fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
         held.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), name));
     });
     held.told("as released");
+}
+
+/// The limit within which a kept key may be another rounding than the reference's grows with the layers before it, and a model of attention among other layers
+/// has more of them than one of attention alone. A key a single bf16 step off, where it is no near tie, is seen all the same, in every attention layer.
+#[test]
+fn a_key_one_step_off_is_seen_in_a_mixed_model() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let mut layers = 0;
+    let of = ["lfm3", "minicpm", "nemotron", "qwen35", "qwen35moe"];
+    each(Some(&of), |name, dir| {
+        let c = ModelConfig::load(dir).unwrap();
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        layers += a_step_is_seen(&mut m, &mut reference(dir, &c), name);
+    });
+    println!("a step seen in each of {layers} layers");
+    assert!(layers >= of.len(), "{layers} layers of attention");
 }
 
 /// Each small model at penguin, packed as it loads, and saved at wren; the ones with experts, with Mamba-2 and with linear attention saved at penguin and at the
