@@ -1,1 +1,1 @@
-- `glyd verify` takes the saves of Cosmos, Dory, Inkling and Ricursive at every level. Their attention's matrices have names of their own, and a save that keeps them together was refused as if it were damaged.
+- `glyd verify` takes the saves of Cosmos, Dory, Inkling, Ricursive and Step at every level they are saved at. Their matrices have names of their own, or are one expert's rows of a larger one, and a save that keeps them together was refused as if it were damaged.
