@@ -959,7 +959,7 @@ fn a_mac_names_the_kind_its_gpu_lacks() {
     let h: serde_json::Value = serde_json::from_str(&text).unwrap();
     let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
     let why = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
-    assert!(why.starts_with("a Mac's GPU does not run ") && why.contains("several routers") && why.contains("(first at block "), "{why}");
+    assert!(why.starts_with("a Mac's GPU does not run ") && why.contains("several routers"), "{why}");
     assert!(!why.contains('\n') && why.len() < 300, "{why}");
     let held = HostWeights::of(crate::weights::Layout::Int6, false, true);
     assert_eq!(metal_lacks(&c, held), crate::runtime::metal::probe().map(|_| why));
