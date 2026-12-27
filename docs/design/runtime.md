@@ -616,7 +616,7 @@ all took the reference's choice with fp32 weights, and bf16 weights would have p
 
 **Exact ties.** Where two scores are equal in fp32 the engine's rule is the reference's: a router takes the expert of the smaller index first
 (`reference::ffn`, kernels/moe.cu; the reference's groups of experts the smaller group first, which the executor refuses), and an indexer the earlier pool or entry first (`reference::mla`,
-`reference::comp`, kernels/mla.cu `idx_pick`), -0 below +0 (`total_cmp`'s order). transformers (`torch.topk`) and exo (`argpartition`) leave the
+`reference::comp`, kernels/mla.cu `idx_pick`), -0 below +0 (`total_cmp`'s order). transformers (`torch.topk`), and a choice by `argpartition`, leave the
 order of equal scores unspecified, and vLLM's and SGLang's top-k kernels take theirs as their kernels do; so at an exact tie Glyd's choice is a
 defined one where a reference's may be either. Any difference of the scores, however small, orders them alike everywhere.
 
