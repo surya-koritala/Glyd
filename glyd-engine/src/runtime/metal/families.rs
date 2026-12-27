@@ -106,20 +106,24 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
 }
 
 /// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren (and at penguin where the packer makes such a save,
-/// `small::SAVED_AT_PENGUIN`): the reference's on the weights the CPU decodes from the same packs.
+/// `small::saved_at_penguin`): the reference's on the weights the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut penguin = Held::new();
     let mut lossy = [Layout::Int6, Layout::Int5, Layout::Int4].map(|l| (l, Held::new()));
+    let mut penguins = 0;
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
         penguin.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})")));
-        let penguins = small::SAVED_AT_PENGUIN.contains(&name);
-        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| penguins || l != Layout::Tiered) {
+        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
             let save = dir.join(level.name());
-            crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap();
+            match level {
+                Layout::Tiered if !small::saved_at_penguin(name, dir, &save) => continue,
+                Layout::Tiered => penguins += 1,
+                _ => crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap(),
+            }
             let c = ModelConfig::load(&save).unwrap();
             let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
             let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
@@ -127,6 +131,8 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
             std::fs::remove_dir_all(&save).unwrap();
         }
     });
+    println!("{penguins} small models held from a save at penguin too");
+    assert!(penguins >= 15, "{penguins} saves at penguin");
     penguin.told("at penguin");
     lossy.iter().for_each(|(l, h)| h.told(&format!("at {}", l.name())));
 }

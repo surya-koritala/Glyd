@@ -2240,12 +2240,14 @@ fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Res
 
 /// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
 /// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are bf16, half the CPU backend's (`cpu_bytes`). The release's tensors say
-/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`. An MLX checkpoint held as stored takes what its
+/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`; a directory made of quantized weights holds bf16
+/// whatever its config says. An MLX checkpoint held as stored takes what its
 /// codes, scales and biases do (`Shape::held`).
 pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
     let dtype = |m: &serde_json::Map<String, serde_json::Value>| m.get("torch_dtype").or(m.get("dtype")).and_then(|v| v.as_str()).map(str::to_string);
     let bf16 = match dir.and_then(crate::runtime::metal::wide_matrices) {
         Some(wide) => !wide,
+        None if dir.is_some_and(|d| crate::quantized::lossy_source(&d.to_string_lossy()).is_some()) => true,
         None => dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16"),
     };
     // (a tied head that the release's file stores beside the embedding all the same, as Qwen3-0.6B's does: the backend holds the one matrix for both,

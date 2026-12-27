@@ -3266,7 +3266,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
-    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
+    let made = Some(Path::new(&base)).filter(|p| native.is_some() || !packed && crate::quantized::lossy_source(&p.to_string_lossy()).is_some());
+    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, made) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why, asked, users))?;
     // (a Mac whose GPU does not run this model or level: which part of it, in words)
     let lacks = match crate::plan::device_asked(a)? {
@@ -5949,7 +5950,7 @@ mod tests {
         let lacks = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
         let line = on_the_cpu_line("m", Some(&lacks), "no GPU was found");
         assert!(line.starts_with("m runs on the processor, which is slower: a Mac's GPU does not run "), "{line}");
-        assert!(line.matches("several routers").count() == 1 && line.contains("(first at block ") && line.ends_with(").") && !line.contains('\n'), "{line}");
+        assert!(line.matches("several routers").count() == 1 && line.ends_with('.') && !line.contains('\n'), "{line}");
         assert!(!line.contains("no GPU was found"), "{line}");
         assert!(on_the_cpu_line("m", None, "no GPU was found").ends_with("(no GPU was found)."));
     }

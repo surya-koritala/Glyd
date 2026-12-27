@@ -76,9 +76,20 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     dir
 }
 
-/// The small models that run whose penguin the packer writes as a save too, a dense one and one of experts: any other family's penguin is its release's own
-/// files, packed as they load.
-pub const SAVED_AT_PENGUIN: &[&str] = &["dense", "mellum"];
+/// The words the packer refuses a save at penguin in, of the models whose penguin is not a save: their release's own files, packed as they load.
+const NO_PENGUIN_SAVE: [&str; 2] = ["its penguin is the release's own files", "a save of experts stacked in one tensor a layer"];
+
+/// The release in `dir` saved at penguin into `save`, true; or refused in one of the words above, false. Any other refusal is a fault.
+pub fn saved_at_penguin(name: &str, dir: &std::path::Path, save: &std::path::Path) -> bool {
+    match crate::pack::run_with(&dir.to_string_lossy(), save, 2, crate::weights::Layout::Tiered, true) {
+        Ok(()) => true,
+        Err(e) => {
+            assert!(NO_PENGUIN_SAVE.iter().any(|w| e.msg.contains(w)), "{name}: no save at penguin: {}", e.msg);
+            println!("SAVED {name} | no: {}", e.msg);
+            false
+        }
+    }
+}
 
 /// Every matrix but the experts' that a level's save of a small model packs is one that a role of its description asks for by the name the save gives it
 /// (`weights::member_of`, `weights::saved_member`): a pack under another name would leave its role without a weight.
@@ -87,8 +98,7 @@ fn a_saves_packs_are_found_by_their_names() {
     let (mut held, mut marked, mut wrong) = (0, 0, Vec::new());
     for (name, c) in taken() {
         let d = crate::runtime::describe::describe(&c).expect("a description");
-        let layers = c.get("text_config").unwrap_or(&c).get("num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let groups = crate::pack::walk(&d, layers, &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
+        let groups = crate::pack::walk(&d, d.desc.blocks.len(), &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
         let groups = groups.unwrap_or_else(|e| panic!("{name}: no plan of a save: {}", e.msg));
         let mut asked: std::collections::BTreeSet<String> = d.head.iter().chain([&d.embed]).cloned().collect();
         for (_, s) in d.blocks.iter().flatten() {
@@ -115,31 +125,30 @@ fn a_saves_packs_are_found_by_their_names() {
     assert!(held >= 100 && marked > 0 && wrong.is_empty(), "{held} held, {marked} marked, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// The packer makes a lossless save of those models, the experts of one of them a pack each, and refuses the others in words (none of them unseen: a family
-/// whose save it begins to write is named here).
+/// The packer makes a lossless save of a small model, those with routed experts a tensor each among them, or says that the model's penguin is its release's
+/// own files.
 #[test]
-fn the_small_models_saved_at_penguin_are_named() {
-    let (mut saved, mut experts) = (Vec::new(), 0);
+fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
+    let (mut saved, mut experts, mut refused) = (Vec::new(), Vec::new(), 0);
     for (name, c) in taken() {
         let dir = release(&name, &c);
         let save = dir.join("mma");
-        match crate::pack::run_with(&dir.to_string_lossy(), &save, 2, crate::weights::Layout::Tiered, true) {
-            Ok(()) => {
-                let of: Value = serde_json::from_str(&std::fs::read_to_string(save.join("glyd.json")).expect("glyd.json")).expect("a manifest");
-                let packs = of["packs"].as_object().expect("packs");
-                let routed = packs.keys().filter(|k| k.contains(".experts.")).count();
-                println!("SAVED {name} | {} packs, {routed} of routed experts", packs.len());
-                experts += routed;
-                saved.push(name.clone());
+        if saved_at_penguin(&name, &dir, &save) {
+            let of: Value = serde_json::from_str(&std::fs::read_to_string(save.join("glyd.json")).expect("glyd.json")).expect("a manifest");
+            let packs = of["packs"].as_object().expect("packs");
+            let routed = packs.keys().filter(|k| k.contains(".experts.")).count();
+            println!("SAVED {name} | {} packs, {routed} of routed experts", packs.len());
+            if routed > 0 {
+                experts.push(name.clone());
             }
-            Err(e) => println!("SAVED {name} | no: {}", e.msg),
+            saved.push(name);
+        } else {
+            refused += 1;
         }
         std::fs::remove_dir_all(&dir).expect("the small model's folder");
     }
-    for want in SAVED_AT_PENGUIN {
-        assert!(saved.iter().any(|n| n == want), "{want}: no save at penguin; those made: {saved:?}");
-    }
-    assert!(experts > 0, "no save has a pack of a routed expert: {saved:?}");
+    println!("SAVED at penguin: {}, {} of them with routed experts; {refused} read as released", saved.len(), experts.len());
+    assert!(saved.len() >= 15 && experts.len() >= 3, "{saved:?}; with routed experts {experts:?}");
 }
 
 /// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen. Every

@@ -1449,11 +1449,14 @@ fn stored(s: &Scheme) -> &'static str {
     }
 }
 
-/// What a command says of a quantized checkpoint `label` of the form `scheme` that holds `types` (`held`), before it reads or plans it.
-fn said(label: &str, scheme: &Scheme, types: &str) -> String {
+/// What a command says of a quantized checkpoint `label` of the form `scheme` that holds `types` (`held`), before it reads or plans it: `unpacked`, the bytes
+/// of the 16-bit weights it is made into (`table_of`), which a run plans with, not the file's own.
+fn said(label: &str, scheme: &Scheme, types: &str, unpacked: u64) -> String {
     format!(
-        "glyd: {label} holds quantized weights: {types}. Each matrix is decoded to the values its format's readers compute from {} and held as bf16 \
-         (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at",
+        "glyd: {label} holds quantized weights: {types}. They are unpacked first and need {} as 16-bit weights: each matrix is decoded to the values its \
+         format's readers compute from {} and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, \
+         and takes a 16-bit model's memory at the level it runs at",
+        crate::ui::gib(unpacked),
         stored(scheme)
     )
 }
@@ -1841,7 +1844,7 @@ fn stamp_of(ck: &Checkpoint) -> String {
 pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> Done<Option<PathBuf>> {
     let Some(r) = read_dir(dir, label)? else { return Ok(None) };
     let types = held(&r.scheme, &r.outs);
-    log(&said(label, &r.scheme, &types));
+    log(&said(label, &r.scheme, &types, table_of(&r.outs).total_bytes()));
     if let Some(t) = towers_said(label, r.layout.as_ref()) {
         log(&t);
     }
@@ -2221,7 +2224,7 @@ pub fn plan_dir(
         true => metal_runs(&made, &outs).map(|d| held_as_stored(&outs, &tensors, &d)),
         false => None,
     };
-    log(&native.map_or_else(|| said(label, &scheme, &types), |b| said_native(label, &types, b)));
+    log(&native.map_or_else(|| said(label, &scheme, &types, table_of(&outs).total_bytes()), |b| said_native(label, &types, b)));
     if let Some(t) = towers_said(label, layout.as_ref()) {
         log(&t);
     }
@@ -3179,6 +3182,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A 4-bit MLX checkpoint of a model with a kind of layer that no check has run from its own codes is unpacked first, on a Mac's GPU too, and planned at
+    /// the bytes of its 16-bit weights, not of its file (two recorded headers): the plan's weights are those of the matrices it reads, over twice what
+    /// they take as stored, and the line that says so gives the 16-bit file's bytes.
+    #[test]
+    fn a_4_bit_file_that_is_unpacked_first_is_planned_at_its_16_bit_bytes() {
+        let root = std::env::temp_dir().join(format!("glyd-mlx-unpacked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, header) in [
+            ("MiniCPM-V-4.7-1B-4bit", include_str!("../tests/fixtures/headers/MiniCPM-V-4.7-1B-4bit.json")),
+            ("LFM3-1.7B-OptiQ-4bit", include_str!("../tests/fixtures/headers/LFM3-1.7B-OptiQ-4bit.json")),
+        ] {
+            let h: serde_json::Value = serde_json::from_str(header).unwrap();
+            let config = h["config"].as_str().unwrap();
+            let t: Tensors =
+                crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+            let said = std::cell::RefCell::new(String::new());
+            let dir = plan_dir(config, None, None, &t, name, &root, true, &|x: &str| said.borrow_mut().push_str(x)).unwrap().unwrap();
+            assert_eq!(native_held(&dir), None, "{name}: no check has run it from its own codes");
+            let c = crate::runtime::config::ModelConfig::load(&dir).unwrap();
+            let d = crate::runtime::describe::describe_config(&c).unwrap();
+            let sh = crate::plan::shape_of(&dir.to_string_lossy(), &c).unwrap();
+            let (weights, _) = crate::plan::cpu_bytes(&crate::plan::metal_shape(&sh, &c, Some(&dir)), 1024);
+            let c = json::parse(config).unwrap();
+            let s = scheme_of(&c, None, name).unwrap().unwrap();
+            let (_, tensors, own, layout) = viewed(&s, &c, &t, name).unwrap();
+            let outs = outs_viewed(&s, &tensors, name, &own, layout.as_ref()).unwrap().unwrap();
+            let read: std::collections::BTreeSet<String> = d.names();
+            let table = table_of(&outs);
+            let unpacked: u64 = table.rows.iter().filter(|r| read.contains(&r.name)).map(|r| r.bytes).sum();
+            let stored = held_as_stored(&outs, &tensors, &d);
+            println!("{name}: planned at {weights} bytes, {unpacked} unpacked, {stored} as stored");
+            assert!(weights.abs_diff(unpacked) * 100 < unpacked, "{name}: planned at {weights} bytes, {unpacked} as 16-bit weights");
+            assert!(weights > 2 * stored, "{name}: planned at {weights} bytes, {stored} as the file stores them");
+            let need = format!("They are unpacked first and need {} as 16-bit weights", crate::ui::gib(table.total_bytes()));
+            assert!(said.borrow().contains(&need), "{}", said.borrow());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// compressed-tensors' other forms against matrices worked by hand, each a module of one checkpoint (its groups of several forms): FP8 E4M3 values
     /// 1, 2, 0.5, -1 (0x38, 0x40, 0x30, 0xB8) with a scale a row of 0.5 and 4 are 0.5, 1, 2, -4; MXFP8 values of 1 with a run's scale of 2^1 and
     /// 2^-1 (E8M0 128, 126) are 2 and 0.5; 8-bit integers 10, -10, 3, 0 in groups of two with scales 0.5 and 0.25 and zero points 2 and -2 are 4, -6,
@@ -3326,7 +3368,7 @@ mod tests {
     /// of (the audit of 2026-12-10).
     #[test]
     fn the_lossy_line_names_what_each_form_stores() {
-        let at = |method| said("org/m", &Scheme { method, bits: 4, group_size: 64 }, "the form (3 matrices)");
+        let at = |method| said("org/m", &Scheme { method, bits: 4, group_size: 64 }, "the form (3 matrices)", 3 << 30);
         let bnb = at(Method::Bnb4 { nf4: true });
         assert!(bnb.contains("compute from its 4-bit codes and the block maxima that scale them and held as bf16"), "{bnb}");
         assert!(at(Method::Bnb4 { nf4: false }).contains("the block maxima that scale them"));
