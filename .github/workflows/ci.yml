@@ -2117,7 +2117,7 @@ jobs:
           swift "$RUNNER_TEMP/device.swift"
       - name: The Metal backend's tests
         timeout-minutes: 40
-        run: cargo test --profile ci -p glyd-engine --lib runtime::metal -- --test-threads=1
+        run: cargo test --profile ci -p glyd-engine --lib runtime::metal -- --test-threads=1 --show-output
 
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):
   # compiled and unit-tested, no kernels (no nvcc: the CUDA paths report that the build has none), no GPU. Windows x86_64 on the AWS Windows pool (the jobs
