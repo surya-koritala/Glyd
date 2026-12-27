@@ -1,0 +1,210 @@
+{
+ "what": "a DFlash drafter's layers: [window, causal] by vLLM's _resolve_layer_attention",
+ "forms": [
+  {
+   "config": {
+    "is_causal": false,
+    "sliding_window": 32,
+    "use_sliding_window": true,
+    "max_window_layers": 3,
+    "layer_types": [
+     "sliding_attention",
+     "sliding_attention",
+     "sliding_attention"
+    ]
+   },
+   "dflash_config": {},
+   "layers": [
+    [
+     32,
+     false
+    ],
+    [
+     32,
+     false
+    ],
+    [
+     32,
+     false
+    ]
+   ]
+  },
+  {
+   "config": {},
+   "dflash_config": {
+    "use_swa": true,
+    "swa_window_size": 64
+   },
+   "layers": [
+    [
+     64,
+     false
+    ],
+    [
+     64,
+     false
+    ],
+    [
+     64,
+     false
+    ]
+   ]
+  },
+  {
+   "config": {
+    "sliding_window": 32,
+    "use_sliding_window": true,
+    "layer_types": [
+     "sliding_attention",
+     "sliding_attention",
+     "full_attention"
+    ]
+   },
+   "dflash_config": {},
+   "layers": [
+    [
+     32,
+     true
+    ],
+    [
+     32,
+     true
+    ],
+    [
+     null,
+     false
+    ]
+   ]
+  },
+  {
+   "config": {
+    "layer_types": [
+     "full_attention",
+     "full_attention",
+     "full_attention"
+    ]
+   },
+   "dflash_config": {},
+   "layers": [
+    [
+     null,
+     false
+    ],
+    [
+     null,
+     false
+    ],
+    [
+     null,
+     false
+    ]
+   ]
+  },
+  {
+   "config": {
+    "sliding_window": 32,
+    "use_sliding_window": true,
+    "max_window_layers": 1
+   },
+   "dflash_config": {},
+   "layers": [
+    [
+     null,
+     false
+    ],
+    [
+     32,
+     true
+    ],
+    [
+     32,
+     true
+    ]
+   ]
+  },
+  {
+   "config": {
+    "layer_types": [
+     "full_attention",
+     "full_attention",
+     "full_attention"
+    ]
+   },
+   "dflash_config": {
+    "causal": true
+   },
+   "layers": [
+    [
+     null,
+     true
+    ],
+    [
+     null,
+     true
+    ],
+    [
+     null,
+     true
+    ]
+   ]
+  },
+  {
+   "config": {
+    "is_causal": true,
+    "sliding_window": 32,
+    "use_sliding_window": true,
+    "layer_types": [
+     "sliding_attention",
+     "full_attention",
+     "full_attention"
+    ]
+   },
+   "dflash_config": {
+    "causal": false
+   },
+   "layers": [
+    [
+     32,
+     true
+    ],
+    [
+     null,
+     true
+    ],
+    [
+     null,
+     true
+    ]
+   ]
+  },
+  {
+   "config": {
+    "sliding_window": 32,
+    "use_sliding_window": true,
+    "layer_types": [
+     "full_attention",
+     "sliding_attention",
+     "full_attention"
+    ]
+   },
+   "dflash_config": {
+    "use_swa": true,
+    "swa_window_size": 16
+   },
+   "layers": [
+    [
+     null,
+     false
+    ],
+    [
+     16,
+     true
+    ],
+    [
+     null,
+     false
+    ]
+   ]
+  }
+ ]
+}

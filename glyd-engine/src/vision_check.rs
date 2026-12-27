@@ -363,7 +363,7 @@ fn tower(a: &Args) -> Result<()> {
 /// (the dense lowering's layers, Cosmos3-Edge's, by theirs), whole on the GPU.
 fn engine(dir: &Path, users: usize) -> Result<crate::dynamic::Dyn> {
     use crate::dynamic::qwen4x::{load_cached, Caching, PackMode};
-    let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, graph: true, device: 0, layout: None };
+    let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, part: 0, graph: true, device: 0, layout: None };
     let e = if dir.join("pack").is_dir() {
         load_cached(dir, &o, &Caching::new(&dir.join("pack"), PackMode::Best, users))?
     } else {
@@ -412,7 +412,7 @@ fn split(a: &Args) -> Result<()> {
     use crate::dynamic::qwen4x::{open_cached, Caching, PackMode};
     let dir = Path::new(a.need(2, "DIR")?);
     let image = a.need(3, "IMAGE")?;
-    let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, graph: true, device: 0, layout: None };
+    let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, part: 0, graph: true, device: 0, layout: None };
     let k = Caching::new(&dir.join("pack"), PackMode::Best, 1);
     let nl = crate::qwen4x::ConfigQx::load(dir)?.layers;
     let (cuts, devices) = match crate::dynamic::split::split_args(a)? {
@@ -478,7 +478,7 @@ fn repeat(a: &Args) -> Result<()> {
     let dir = Path::new(a.need(2, "DIR")?);
     let image = a.need(3, "IMAGE")?;
     let (times, engines) = (a.num("times", 4usize)?, a.num("engines", 1usize)?);
-    let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, graph: true, device: 0, layout: None };
+    let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, part: 0, graph: true, device: 0, layout: None };
     let mut k = Caching::new(&dir.join("pack"), PackMode::Best, 1);
     if let Some(m) = a.flag("mode") {
         k.offload.mode = crate::offload::Mode::parse(m).ok_or_else(|| Error(format!("--mode {m}: copy, cpu, split or auto")))?;
@@ -816,7 +816,7 @@ fn sched(a: &Args) -> Result<()> {
             resumed: Default::default(),
             cached: cached.clone(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,

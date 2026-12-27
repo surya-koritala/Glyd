@@ -27,7 +27,66 @@ pub fn descriptor_digest(value: &Value) -> Result<Digest> {
 /// pipes. Clones share the child, so a watchdog can stop it while a call is blocked on its
 /// pipes. Stopping kills the whole group; that is not proof of device drain.
 #[derive(Clone)]
-pub struct RangeProcess(std::sync::Arc<std::sync::Mutex<Owned>>);
+pub struct RangeProcess(
+    std::sync::Arc<std::sync::Mutex<Owned>>,
+    std::sync::Arc<Said>,
+);
+/// The last lines an engine wrote on its standard error, for a start that fails: one that died, or
+/// could not run at all, has no reply to say it in. Everything it writes is read (a full pipe would
+/// hold it up); `SAID_LINES` lines of `SAID_CHARS` characters are kept, printable.
+#[derive(Default)]
+struct Said {
+    /// The lines, and whether the engine's end of the pipe is closed.
+    kept: std::sync::Mutex<(std::collections::VecDeque<String>, bool)>,
+    closed: std::sync::Condvar,
+}
+const SAID_LINES: usize = 4;
+const SAID_CHARS: usize = 300;
+impl Said {
+    fn of(errors: impl Read + Send + 'static) -> std::sync::Arc<Self> {
+        let said = std::sync::Arc::new(Self::default());
+        let kept = said.clone();
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            for byte in std::io::BufReader::new(errors)
+                .bytes()
+                .map_while(std::result::Result::ok)
+            {
+                match byte {
+                    b'\n' => kept.keep(&std::mem::take(&mut line)),
+                    // (four bytes a character at most)
+                    _ if line.len() < 4 * SAID_CHARS => line.push(byte),
+                    _ => {}
+                }
+            }
+            kept.keep(&line);
+            if let Ok(mut kept) = kept.kept.lock() {
+                kept.1 = true;
+            }
+            kept.closed.notify_all();
+        });
+        said
+    }
+    fn keep(&self, line: &[u8]) {
+        let line = String::from_utf8_lossy(line);
+        let line: String = line
+            .trim()
+            .chars()
+            .take(SAID_CHARS)
+            .flat_map(|c| {
+                let escaped = c.is_control().then(|| c.escape_debug());
+                let plain = escaped.is_none().then_some(c);
+                escaped.into_iter().flatten().chain(plain)
+            })
+            .collect();
+        if let (false, Ok(mut kept)) = (line.is_empty(), self.kept.lock()) {
+            if kept.0.len() == SAID_LINES {
+                kept.0.pop_front();
+            }
+            kept.0.push_back(line);
+        }
+    }
+}
 struct Owned {
     child: Box<dyn process_wrap::std::ChildWrapper>,
     _pin: Pin,
@@ -164,7 +223,7 @@ impl RangeProcess {
             .envs(&environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut command = process_wrap::std::CommandWrap::from(command);
         #[cfg(unix)]
         command.wrap(process_wrap::std::ProcessGroup::leader());
@@ -175,9 +234,10 @@ impl RangeProcess {
             let _ = child.kill();
             return Err(Error::State);
         };
+        let said = child.stderr().take().map(Said::of).unwrap_or_default();
         let owned = Owned { child, _pin: pin };
         Ok((
-            Self(std::sync::Arc::new(std::sync::Mutex::new(owned))),
+            Self(std::sync::Arc::new(std::sync::Mutex::new(owned)), said),
             stdout,
             stdin,
         ))
@@ -186,6 +246,19 @@ impl RangeProcess {
         self.0
             .lock()
             .is_ok_and(|mut owned| matches!(owned.child.try_wait(), Ok(None)))
+    }
+    /// The last lines the engine wrote on its standard error, the latest last. One that has just
+    /// died may still have some on the way: they are waited for, half a second at most.
+    pub fn last_words(&self) -> Vec<String> {
+        let Ok(kept) = self.1.kept.lock() else {
+            return Vec::new();
+        };
+        let most = std::time::Duration::from_millis(500);
+        self.1
+            .closed
+            .wait_timeout_while(kept, most, |kept| !kept.1)
+            .map(|(kept, _)| kept.0.iter().cloned().collect())
+            .unwrap_or_default()
     }
     /// Signal the whole group without waiting; a call blocked on its pipes then fails.
     /// The last clone's drop kills and reaps it.
@@ -1637,6 +1710,19 @@ mod tests {
         bytes.extend(body);
         bytes
     }
+    /// The messages in `bytes`, without their payloads. Tests compare what they say, not their
+    /// text: the order of a message's keys goes by the build (another crate of the workspace
+    /// turns on serde_json's `preserve_order`), and no reader depends on it.
+    fn messages(mut bytes: &[u8]) -> Vec<Value> {
+        let mut found = vec![];
+        while !bytes.is_empty() {
+            let size = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let (head, end) = (8 + size(0) as usize, 8 + (size(0) + size(4)) as usize);
+            found.push(serde_json::from_slice(&bytes[8..head]).unwrap());
+            bytes = &bytes[end..];
+        }
+        found
+    }
     fn initial(b: &BoundaryContract) -> Vec<u8> {
         let d = describe(b);
         let frames = [
@@ -1922,6 +2008,26 @@ mod tests {
         drop(writer);
     }
 
+    /// An engine's last lines are kept, few and short, whatever it writes: all of it is read.
+    #[test]
+    fn an_engines_last_words_are_few_short_and_printable() {
+        let mut wrote = Vec::new();
+        for n in 0..5000 {
+            wrote.extend(format!("line {n} {}\n", "x".repeat(400)).into_bytes());
+        }
+        wrote.extend(b"\n  \nlibcuda.so.1: \x1b[2J\xff no such file");
+        let said = Said::of(std::io::Cursor::new(wrote));
+        let kept = said.kept.lock().unwrap();
+        let kept = said.closed.wait_while(kept, |kept| !kept.1).unwrap();
+        assert_eq!(kept.0.len(), SAID_LINES);
+        assert_eq!(
+            kept.0.back().unwrap(),
+            "libcuda.so.1: \\u{1b}[2J\u{fffd} no such file"
+        );
+        assert!(kept.0[2].starts_with("line 4999 xxx"));
+        assert!(kept.0.iter().all(|l| l.chars().count() <= SAID_CHARS));
+    }
+
     #[test]
     fn range_process_runs_only_the_approved_bytes() {
         // This test binary stands in for the engine (a copied system binary will not run on
@@ -2084,10 +2190,16 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
-            let sent = String::from_utf8_lossy(&w.writer);
+            let sent = messages(&w.writer);
             for step in [made, made + 1] {
-                let drawn = format!(r#""seed":7,"step":{step},"temperature":0.5,"top_k":3"#);
-                assert!(sent.contains(&drawn), "{sent}");
+                let drawn = |m: &Value| {
+                    let s = &m["sampling"];
+                    s["seed"] == 7
+                        && s["step"] == step
+                        && s["temperature"] == 0.5
+                        && s["top_k"] == 3
+                };
+                assert!(sent.iter().any(drawn), "step {step}: {sent:?}");
             }
             let mut excess = call(&whole, 3, 1);
             excess.step.phase = TensorHeaderPhase::Decode;
@@ -2355,15 +2467,17 @@ mod tests {
         assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
         // A one-row chunk cannot be rewound.
         assert_eq!(run(&mut w, step(4, 3, &[8])), Err(Error::Conflict));
-        let sent = String::from_utf8_lossy(&w.writer);
-        for expected in [
-            r#""head_rows":2,"id":"c6""#,
-            r#""id":"c7","keep_previous":1"#,
-            r#""id":"c8","keep_previous":1"#,
+        let sent = messages(&w.writer);
+        for (id, key, expected) in [
+            ("c6", "head_rows", 2),
+            ("c7", "keep_previous", 1),
+            ("c8", "keep_previous", 1),
         ] {
-            assert!(sent.contains(expected), "{expected} in {sent}");
+            let said = sent.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(said[key], expected, "{said}");
         }
-        assert_eq!(sent.matches(r#""verify":true"#).count(), 2, "{sent}");
+        let verified = sent.iter().filter(|m| m["verify"] == true).count();
+        assert_eq!(verified, 2, "{sent:?}");
         // A verify reply must carry one token per row, ending with its own.
         for wrong in [json!([9]), json!([7, 8]), json!([7, 16])] {
             let mut w = script(&[

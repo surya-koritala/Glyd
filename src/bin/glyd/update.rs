@@ -444,12 +444,12 @@ pub fn swap_unix(dir: &Path, new: &Path, cut: Cut) -> Result<(), String> {
 }
 
 /// The build install.ps1 installed in `dir` kept as `previous_of(dir)` before the swap of Windows (`swap_files`), as copies of its files: glyd.exe,
-/// glyd-engine.exe, glyd-tray.exe (the icon), LICENSE-engine and the GPU libraries, those it has.
+/// glyd-engine.exe, glyd-tray.exe (the icon), LICENSE-engine, NOTICE-engine and the GPU libraries, those it has.
 pub fn keep_windows(dir: &Path) -> Result<(), String> {
     let (previous, tmp) = (previous_of(dir), dir.with_file_name(format!("{}.previous.tmp", base_of(dir))));
     remove_any(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    for f in ["glyd.exe", "glyd-engine.exe", "glyd-tray.exe", "LICENSE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
+    for f in ["glyd.exe", "glyd-engine.exe", "glyd-tray.exe", "LICENSE-engine", "NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
         if dir.join(f).is_file() {
             std::fs::copy(dir.join(f), tmp.join(f)).map_err(|e| format!("could not keep {} ({e}): nothing was changed", dir.join(f).display()))?;
         }
@@ -1265,7 +1265,8 @@ mod online {
 
     /// The install's new folder in `stage`, as install.sh lays it out (install.ps1 on Windows): the compression program's glyd, glyd-store and LICENSE; where the
     /// engine's bundle is installed, its glyd (the engine linked) over it, its LICENSE as LICENSE-engine, glyd-engine (a link to glyd; a copy on Windows) and the
-    /// GPU libraries an earlier bundle had.
+    /// GPU libraries an earlier bundle had. NOTICE, the credits of others' work, goes where the licence it stands beside goes (NOTICE, NOTICE-engine), from a
+    /// release that has it.
     fn lay_out(w: &Path, files: &[Asset], stage: &Path, exe: &str) -> Result<(), String> {
         for (i, a) in files.iter().enumerate() {
             let top = unpack(w, &a.name, &w.join(format!("x{i}")))?;
@@ -1277,10 +1278,13 @@ mod online {
                     Err(format!("{} has no {f}: nothing was changed", a.name))
                 }
             };
+            // (an earlier release has none, and is installed as it is)
+            let credits = |to: &str| if top.join("NOTICE").is_file() { copy(&top.join("NOTICE"), &stage.join(to)) } else { Ok(()) };
             if a.sums == "SHA256SUMS" {
                 for f in ["glyd", "glyd-store", "LICENSE"] {
                     copy(&need(f)?, &stage.join(f))?;
                 }
+                credits("NOTICE")?;
             }
             // (the icon's program, glyd tray: in the Mac's tarball and the engine's, from 0.42.0)
             let tray = if exe == "glyd.exe" { "glyd-tray.exe" } else { "glyd-tray" };
@@ -1292,6 +1296,7 @@ mod online {
             }
             copy(&need(exe)?, &stage.join(exe))?;
             copy(&need("LICENSE")?, &stage.join("LICENSE-engine"))?;
+            credits("NOTICE-engine")?;
             for lib in ["libglyd_gpu_cuda13.so", "libglyd_gpu_cuda12.so", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
                 if top.join(lib).is_file() {
                     copy(&top.join(lib), &stage.join(lib))?;
@@ -1338,8 +1343,8 @@ mod online {
     }
 
     /// install.ps1's swap, file by file in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed):
-    /// each file of `stage` is put in place with the one it replaces renamed `NAME.old` first; where one fails, those done are undone. The GPU libraries the
-    /// new build has none of are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next update).
+    /// each file of `stage` is put in place with the one it replaces renamed `NAME.old` first; where one fails, those done are undone. The GPU libraries and
+    /// NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next update).
     pub fn swap_files(dir: &Path, stage: &Path) -> Result<(), String> {
         let mut names: Vec<String> =
             std::fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -1372,9 +1377,9 @@ mod online {
             }
             done.push((dest, moved));
         }
-        for lib in ["libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
-            if !names.iter().any(|n| n == lib) {
-                let _ = std::fs::remove_file(dir.join(lib));
+        for f in ["NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
+            if !names.iter().any(|n| n == f) {
+                let _ = std::fs::remove_file(dir.join(f));
             }
         }
         for (_, old) in &done {
@@ -1701,13 +1706,13 @@ mod tests {
         }
     }
 
-    /// The build an update replaces is kept whole on Windows, the icon's program with it: `glyd update OLD` puts back every file of it.
+    /// The build an update replaces is kept whole on Windows, the icon's program and the credits with it: `glyd update OLD` puts back every file of it.
     #[test]
     fn the_build_kept_on_windows_has_the_icons_program() {
         let root = std::env::temp_dir().join(format!("glyd-update-keep-{}", std::process::id()));
         let dir = root.join("Glyd");
         std::fs::create_dir_all(&dir).unwrap();
-        let files = ["LICENSE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
+        let files = ["LICENSE-engine", "NOTICE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
         files.iter().for_each(|f| std::fs::write(dir.join(f), f).unwrap());
         keep_windows(&dir).unwrap();
         let mut kept: Vec<String> = std::fs::read_dir(previous_of(&dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -2053,6 +2058,9 @@ mod tests {
             let t = Tmp::new("move");
             let w = t.0.join("release");
             std::fs::create_dir_all(&w).unwrap();
+            // (0.36.2 stands for a release with the credits of others' work in its tarball, 0.36.1 for one from before)
+            std::fs::create_dir_all(w.join("glyd-v0.36.2-macos-arm64")).unwrap();
+            std::fs::write(w.join("glyd-v0.36.2-macos-arm64/NOTICE"), "notice").unwrap();
             let (n1, b1) = tarball(&w, "0.36.1", "macos-arm64");
             let (n2, b2) = tarball(&w, "0.36.2", "macos-arm64");
             let good = |n: &str, b: &[u8], tag: &str| {
@@ -2081,12 +2089,14 @@ mod tests {
             assert_eq!(update(&m, &v("0.36.1"), None, Mode::Install, &set, &web, &src, sys), Ok(0));
             assert_eq!(at(), "0.36.2");
             assert!(cli.join("glyd-store").is_file() && cli.join("LICENSE").is_file());
+            assert_eq!(std::fs::read_to_string(cli.join("NOTICE")).unwrap(), "notice");
             // the build it replaced is kept, and going back to it downloads nothing (a server with no files)
             let previous = previous_of(&cli);
             assert_eq!(version_of(&previous.join("glyd")).unwrap().text, "0.36.1");
             let none = Source { repo: server(vec![]), mirror: None };
             assert_eq!(update(&m, &v("0.36.2"), Some(&v("0.36.1")), Mode::Install, &set, &web, &none, sys), Ok(0));
             assert_eq!(at(), "0.36.1");
+            assert!(!cli.join("NOTICE").exists(), "a release without it installs, and the later one's does not stay");
             assert_eq!(version_of(&previous.join("glyd")).unwrap().text, "0.36.2", "and the build it replaced is kept in its turn");
             assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.1")), Mode::Install, &set, &web, &src, sys), Ok(0), "the one installed: nothing to do");
             assert_eq!(folders(&cli), ["cli", "cli.previous"], "no staging folder is left");
@@ -2145,6 +2155,9 @@ mod tests {
                 std::fs::write(d.join("glyd"), body).unwrap();
                 std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
                 std::fs::write(d.join("LICENSE"), "license").unwrap();
+                if version == "0.42.0" {
+                    std::fs::write(d.join("NOTICE"), "notice").unwrap();
+                }
                 let file = format!("{name}.tar.gz");
                 assert!(std::process::Command::new("tar").arg("-czf").arg(w.join(&file)).arg("-C").arg(&w).arg(&name).status().unwrap().success());
                 (file.clone(), std::fs::read(w.join(&file)).unwrap())
@@ -2168,6 +2181,7 @@ mod tests {
             let to = |from: &str, v2: &str| update(&m, &v(from), Some(&v(v2)), Mode::Install, &set, &Web::new(true), &src, ("linux", "x86_64"));
             assert_eq!(to("0.41.0", "0.42.0"), Ok(0));
             assert_eq!(says(&asked), "core 0.42.0\n", "the new program was asked for this GPU's kernels, once");
+            assert_eq!(std::fs::read_to_string(cli.join("NOTICE-engine")).unwrap(), "notice", "the engine's credits beside its licence");
             assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.42.0");
             let paths: Vec<String> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
             assert!(
@@ -2181,6 +2195,7 @@ mod tests {
             std::fs::remove_dir_all(previous_of(&cli)).unwrap();
             assert_eq!(to("0.42.0", "0.41.0"), Ok(0));
             assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.41.0");
+            assert!(cli.join("LICENSE-engine").is_file() && !cli.join("NOTICE-engine").exists());
             assert_eq!(says(&asked), "core 0.42.0\ncore 0.43.0\n");
         }
 
@@ -2358,14 +2373,14 @@ mod tests {
             }
         }
 
-        /// install.ps1's swap, file by file: the files replaced, a GPU library the new build has none of removed, no `.old` left where none is running.
+        /// install.ps1's swap, file by file: the files replaced, a GPU library and the credits the new build has none of removed, no `.old` left where none is running.
         #[test]
         fn the_windows_swap_replaces_file_by_file() {
             let t = Tmp::new("swap");
             let (dir, stage) = (t.0.join("Glyd"), t.0.join("new"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::create_dir_all(&stage).unwrap();
-            for (f, s) in [("glyd.exe", "old"), ("glyd-engine.exe", "old"), ("libglyd_gpu_cuda13.dll", "old"), ("keep.txt", "mine")] {
+            for (f, s) in [("glyd.exe", "old"), ("glyd-engine.exe", "old"), ("libglyd_gpu_cuda13.dll", "old"), ("NOTICE-engine", "old"), ("keep.txt", "mine")] {
                 std::fs::write(dir.join(f), s).unwrap();
             }
             for f in ["glyd.exe", "glyd-engine.exe", "LICENSE-engine"] {
@@ -2377,6 +2392,10 @@ mod tests {
             assert_eq!(names, ["LICENSE-engine", "glyd-engine.exe", "glyd.exe", "keep.txt"]);
             assert_eq!(std::fs::read_to_string(dir.join("glyd.exe")).unwrap(), "new");
             assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "mine");
+            // (and a new build that has them puts them down)
+            std::fs::write(stage.join("NOTICE-engine"), "new").unwrap();
+            swap_files(&dir, &stage).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("NOTICE-engine")).unwrap(), "new");
         }
 
         #[test]

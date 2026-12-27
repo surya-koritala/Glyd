@@ -333,7 +333,7 @@ impl Ctx {
 
 /// A new id for an item of the output: `msg_`, `rs_`, `fc_` and 16 hex digits.
 fn item_id(prefix: &str) -> String {
-    format!("{prefix}_{:016x}", fresh_seed())
+    format!("{prefix}_{:016x}", crate::sampler::fresh_seed())
 }
 
 fn message_item(id: &str, status: &str, text: Option<&str>) -> String {

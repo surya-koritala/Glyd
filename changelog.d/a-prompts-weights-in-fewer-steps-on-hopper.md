@@ -1,0 +1,1 @@
+- On an H100 the products of a prompt's pass spend less time on turning a packed matrix's codes into weights, so the first token comes sooner; the scores keep every bit.

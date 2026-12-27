@@ -296,7 +296,7 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     let model = Model::load(&dir, ctx, experts_ram(a)?.map(|r| r.0))?;
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let bounds = stage_bounds(&cuts_of(a, nl)?, nl);
-    let o = Opts { ctx, chunk, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
+    let o = Opts { ctx, chunk, part: 0, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
     // (each session's prompt of a length of its own, from another place of the same random tokens; the last is drawn by a request's sampler)
     let all = crate::report::random_prompt(np + 7 * n, vocab);
     let prompts: Vec<(Vec<u32>, Option<&'static Draw>)> =

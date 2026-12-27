@@ -29,6 +29,7 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("build.version", V(1)),
     ("capabilities", V(2)),
     ("chat_template.bos_token", V(2)),
+    ("chat_template.enable_thinking", Added),
     ("chat_template.eos_token", V(2)),
     ("chat_template.source", V(2)),
     ("chat_template.system_role", V(2)),

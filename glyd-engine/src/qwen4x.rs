@@ -268,14 +268,18 @@ impl ConfigQx {
         let moe = m.blocks.iter().find_map(|b| if let Body::Ffn(Ffn::Moe(e)) = &b.body { Some(e) } else { None });
         let gr = m.blocks.iter().find_map(|b| if let Residual::GatedStreams(g) = b.residual { Some(g) } else { None });
         let (moe, gr) = moe.zip(gr).ok_or_else(|| Error(format!("{}: no experts or no gated residuals", own.family)))?;
-        // (the experts' widths: the shapes said of the first layer's tensors of each role)
-        let width = |role: &str, at: usize| -> Result<usize> {
+        // (the experts' widths: the last dimension said of the first layer's tensor of each role, or of its first expert's matrix where a save holds one an expert)
+        let width = |role: &str| -> Result<usize> {
             d.blocks
                 .iter()
                 .flatten()
                 .find(|(r, _)| r == role)
-                .and_then(|(_, s)| if let Source::Tensor(n) = s { d.shapes.get(n) } else { None })
-                .and_then(|s| s.get(at).copied())
+                .and_then(|(_, s)| match s {
+                    Source::Tensor(n) => d.shapes.get(n),
+                    Source::Experts(e) => e.first().and_then(|v| v.first()).and_then(|n| d.shapes.get(n)),
+                    _ => None,
+                })
+                .and_then(|s| s.last().copied())
                 .ok_or_else(|| Error(format!("{}: no shape said of {role}", own.family)))
         };
         let mut layer = 0;
@@ -314,8 +318,8 @@ impl ConfigQx {
             hc_rank: gr.lowrank,
             experts: moe.experts,
             top_k: moe.router.top_k,
-            inter: width("experts_down", 2)?,
-            shared_inter: if moe.shared.is_some() { width("shared_down", 1)? } else { 0 },
+            inter: width("experts_down")?,
+            shared_inter: if moe.shared.is_some() { width("shared_down")? } else { 0 },
             norm_topk: moe.router.renorm,
             ple,
             mtp_layers: d.mtp_layers,
@@ -575,6 +579,10 @@ mod tests {
         let tiny = m["config"].as_str().unwrap();
         let own = ConfigQx::parse(tiny, "tiny", None).unwrap();
         assert!(ConfigQx::agrees(own.clone(), &crate::runtime::describe::describe(&serde_json::from_str(tiny).unwrap()).unwrap()).is_ok());
+        // (a save of it holds a pack an expert, not a stack a layer: the same widths)
+        let saved = d.as_saved().unwrap();
+        assert!(saved.blocks.iter().flatten().any(|(r, s)| r == "experts_down" && matches!(s, crate::runtime::describe::Source::Experts(_))));
+        ConfigQx::agrees(real(), &saved).unwrap();
         let e = ConfigQx::agrees(own, &d).unwrap_err().to_string();
         assert!(e.contains("differ") && e.contains("hidden"), "{e}");
     }

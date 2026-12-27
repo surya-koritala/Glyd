@@ -9,7 +9,7 @@ use crate::conn::Conn;
 use crate::constrain::{Hold, Spec};
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
-use crate::sampler::{fresh_seed, Dry, Lp, Params};
+use crate::sampler::{Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
@@ -1398,10 +1398,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     if let Some(x) = num(v, "repetition_penalty") {
         p.repetition_penalty = x as f32;
     }
-    p.seed = fresh_seed();
-    if let Some(x) = num(v, "seed").filter(|&x| x != -1.0) {
-        p.seed = x as i64 as u64;
-    }
+    p.seeded(num(v, "seed").filter(|&x| x != -1.0).map(|x| x as i64 as u64));
     p.logit_bias = logit_bias_of(v, usize::MAX).unwrap_or_default();
     if let Some(b) = v.get("ignore_eos").and_then(Value::as_bool) {
         r.ignore_eos = b;
@@ -2511,7 +2508,9 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         }
         let mut ids = match segmented {
             Some(ids) => ids,
-            None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
+            // (the turns of the conversation that were read for a request before it are not read again)
+            None if !api.add_special.unwrap_or(false) => sh.tok.encode_turns(&text, salt_of(v))?,
+            None => sh.tok.encode_with(&text, true)?,
         };
         // (the images and clips read here, on the request's thread, each within the budget of memory for decoding media (`media::read`): each one's place
         // made as long as its tokens; the media in the order of their places)
@@ -2861,7 +2860,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         }
     }
     text.push_str(&prefix);
-    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o));
+    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o, salt_of(v)));
     Ok((text, in_thinking, prefix, urls, ids))
 }
 
@@ -5613,6 +5612,18 @@ fn takes_system(c: &Chat) -> bool {
     c.render(&messages, true, None).is_ok_and(|t| t.contains(MARK))
 }
 
+/// What the template does with a request's `enable_thinking`. None: nothing, it has no such switch. Else what a request that does not give it gets: `on`, `off`, or
+/// `model`, where the template writes neither and the model decides. Found by rendering a conversation all three ways.
+fn thinking_switch(c: &Chat) -> Option<&'static str> {
+    let with = |t: Option<bool>| c.render(&[crate::chat::Message::new("user", "hi")], true, t).ok();
+    let (on, off, unasked) = (with(Some(true))?, with(Some(false))?, with(None)?);
+    (on != off).then_some(match unasked {
+        u if u == on => "on",
+        u if u == off => "off",
+        _ => "model",
+    })
+}
+
 /// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): its row's name, None where the template has no tools
 /// or its calls are refused (no row of the table fits, and none could be derived from it).
 fn call_reader(c: &Chat) -> Option<&str> {
@@ -5650,6 +5661,7 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
             ("eos_token", token("eos_token")),
             ("tools", Value::Bool(caps.contains(&"tools"))),
             ("thinking", Value::Bool(caps.contains(&"thinking"))),
+            ("enable_thinking", thinking_switch(c).map_or(Value::Null, Value::from)),
             ("system_role", Value::Bool(takes_system(c))),
         ])
     });
@@ -6229,9 +6241,9 @@ impl Remote {
         self.start_in(prompt, images, o, (0, 0, 0))
     }
 
-    /// `start_with` in the cache scope `salt` (`sched::Submit::salt`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
+    /// `start_with` in the cache scope `scope` (`sched::Submit::scope`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
     /// (`sched::Submit::priority`; 0: none named).
-    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (salt, pin, priority): (u64, u32, i32)) -> Result<Handle> {
+    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (scope, pin, priority): (u64, u32, i32)) -> Result<Handle> {
         if prompt.is_empty() {
             return err("an empty prompt");
         }
@@ -6252,7 +6264,7 @@ impl Remote {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: created.clone(),
-                salt,
+                scope,
                 pin,
                 priority,
                 key: caller(),
@@ -6545,8 +6557,8 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     Job::Kv(k) => {
                         let _timed = rt.watch.round();
                         match k {
-                            kvfile::KvJob::Save { tokens, salt, out } => {
-                                let _ = out.send(sched.kv_save(&tokens, salt));
+                            kvfile::KvJob::Save { tokens, scope, out } => {
+                                let _ = out.send(sched.kv_save(&tokens, scope));
                             }
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));
@@ -13529,6 +13541,7 @@ pub(crate) mod tests {
         let t = at(&d, &["chat_template"]);
         assert_eq!((at(t, &["text"]).as_str(), at(t, &["source"]).as_str()), (Some(template.as_str()), Some("model")));
         assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(true)));
+        assert_eq!(at(t, &["enable_thinking"]).as_str(), Some("on"));
         assert_eq!(strs(at(&d, &["capabilities"])), ["completion", "tools", "thinking"]);
         assert_eq!((strs(at(&d, &["modalities", "input"])), strs(at(&d, &["modalities", "output"]))), (vec!["text"], vec!["text"]));
         // (how a clip is read: null for a model that reads no audio)
@@ -13587,6 +13600,24 @@ pub(crate) mod tests {
         assert_eq!(at(&show, &["model_info", "tokenizer.chat_template"]).as_str(), Some(template.as_str()));
         let params = at(&show, &["parameters"]).as_str().unwrap();
         assert!(params.contains(&format!("{:<30} {window}", "num_ctx")) && params.contains(&format!("{:<30} 1", "temperature")), "{params}");
+    }
+
+    /// What a template does with `enable_thinking`, by the templates recorded from the families' releases.
+    #[test]
+    fn a_template_says_whether_it_thinks_unasked() {
+        let of = |t: &str| thinking_switch(&Chat::from_template(t).unwrap());
+        for (template, want) in [
+            (include_str!("../tests/fixtures/chat_gemma4_tools.jinja"), Some("off")),
+            (include_str!("../tests/fixtures/chat_qwen35_tools.jinja"), Some("off")),
+            (include_str!("../tests/fixtures/chat_minicpm_v.jinja"), Some("off")),
+            (include_str!("../tests/fixtures/chat_qwen38_tools.jinja"), Some("on")),
+            (include_str!("../tests/fixtures/chat_lfm3_vl.jinja"), Some("on")),
+            (include_str!("../tests/fixtures/chat_minicpm5.jinja"), Some("model")),
+            (include_str!("../tests/fixtures/chat_mellum2.jinja"), None),
+            ("{% for m in messages %}{{ m.content }}{% endfor %}", None),
+        ] {
+            assert_eq!(of(template), want, "{}", &template[..60.min(template.len())]);
+        }
     }
 
     /// #574: a model with no thinking and no tools says so, in the info, in `/props` and in `/api/show` alike; so does one whose template refuses a system message,

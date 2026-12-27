@@ -326,6 +326,8 @@ fn released_gemma4_config() {
     assert_eq!((s.head_dim, s.kv_heads, s.window, s.k_eq_v), (256, 8, Some(1024), false));
     assert_eq!((g.head_dim, g.kv_heads, g.window, g.k_eq_v), (512, 1, None, true));
     assert_eq!(g.rope.unwrap(), Rope::proportional(1e6, 512, 0.25));
+    // (the scores in f32, as the attention the release's class takes by itself has them, and the rope's products in bf16)
+    assert_eq!([(s.rounding, s.scale), (g.rounding, g.scale)], [(AttnRounding::Sdpa, 1.0); 2]);
     // (the release's logits are bf16 from the head's product on, through the soft-cap's three operations)
     assert_eq!((d.desc.head.tied, d.desc.head.softcap, d.desc.head.rounding), (true, Some(30.0), Rounding::Twice));
     assert!(d.head.is_none());
@@ -3030,11 +3032,11 @@ fn ergo_mxfp4_names_its_experts_codes_and_scales() {
     assert_eq!((small.scales.len(), small.shapes["layers.1.feed_forward.up_proj"].clone()), (2 * 3, vec![8, 32, 64]));
 }
 
-/// Ergo's DSpark draft model (Amazon-FMR/Ergo-dspark, a `DSparkDraftModel` of `qwen3` layers) is refused by name, from its config (the keys that say
+/// Ergo's DSpark draft model (Amazon-FMR/Ergo-dspark, a `DSparkDraftModel` of `qwen3` layers) is refused alone, from its config (the keys that say
 /// what it is, small), as a drafter released apart from the model it drafts for, whatever its layers' type, in the words `glyd run` and `glyd fit`
-/// give it too.
+/// give it too; and described beside such a model.
 #[test]
-fn ergos_dspark_release_is_refused_by_name() {
+fn ergos_dspark_release_is_refused_alone() {
     let drafter = serde_json::json!({
         "architectures": ["DSparkDraftModel"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
         "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "block_size": 8,
@@ -3042,9 +3044,16 @@ fn ergos_dspark_release_is_refused_by_name() {
         "layer_types": ["sliding_attention", "sliding_attention"],
         "dflash_config": {"projector_type": "dspark", "target_layer_ids": [1, 2], "markov_rank": 16, "mask_token_id": 4},
     });
-    assert_eq!(describe(&drafter).unwrap_err().msg, format!("qwen3: {}", super::describe::DSPARK_DRAFTER_NOT_DESCRIBED));
+    let alone = super::describe::block_drafter_alone("qwen3", "DSparkDraftModel");
+    assert_eq!(describe(&drafter).unwrap_err().msg, alone);
     let run = crate::cli::supported("Ergo-dspark", &drafter.to_string()).map(|_| ()).unwrap_err().what;
-    assert_eq!(run, format!("Ergo-dspark: qwen3: {}", super::describe::DSPARK_DRAFTER_NOT_DESCRIBED));
+    assert_eq!(run, format!("Ergo-dspark: {alone}"));
+    let mut whole = drafter.clone();
+    (whole["rms_norm_eps"], whole["rope_theta"]) = (serde_json::json!(1e-6), serde_json::json!(10000.0));
+    let c = super::config::ModelConfig::from_value(&whole).unwrap();
+    let t = super::drafter::Target { hidden: 64, vocab: 61, layers: 4 };
+    let d = super::drafter::describe_drafter(&c, t, None).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.form().block, d.form().guesses(), super::drafter::guesses_of(&c)), (8, 8, Some(8)));
     // (a model of the same layers that drafts for none describes)
     let mut plain = drafter.clone();
     for k in ["block_size", "markov_rank", "enable_confidence_head", "num_target_layers", "dflash_config"] {
@@ -11085,9 +11094,13 @@ fn nanbeige43_releases_describe() {
         "num_target_layers": 4, "layer_types": ["full_attention", "full_attention"],
         "dflash_config": {"attention_mode": "gqa", "mask_token_id": 60, "target_layer_ids": [1, 2]},
     });
-    assert_eq!(describe(&drafter).unwrap_err().msg, format!("qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
-    let run = crate::cli::supported("Nanbeige4.3-3B-Dflash2", &drafter.to_string()).map(|_| ()).unwrap_err().what;
-    assert_eq!(run, format!("Nanbeige4.3-3B-Dflash2: qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
+    for class in super::drafter::CLASSES {
+        let one = config_with(&drafter, serde_json::json!({"architectures": [class]}));
+        let said = super::describe::block_drafter_alone("qwen3", class);
+        assert!(said.contains(class), "{said}");
+        assert_eq!(describe(&one).unwrap_err().msg, said);
+        assert_eq!(crate::cli::supported("Nanbeige4.3-3B-Dflash2", &one.to_string()).map(|_| ()).unwrap_err().what, format!("Nanbeige4.3-3B-Dflash2: {said}"));
+    }
 }
 
 /// Nanbeige4.2's first-party FP8 release (Nanbeige4.2-3B-FP8 at e0c88bc0): its config is the bf16 release's and the 4.2 class's every part, each off
@@ -11932,6 +11945,7 @@ fn embeddinggemma_2_is_gemma_4_read_both_ways() {
     };
     let (s, g) = (attn(0), attn(5));
     assert_eq!((s.window, s.two_sided, s.heads, s.kv_heads, s.head_dim, s.scale), (Some(513), true, 4, 2, 256, 1.0));
+    assert_eq!((s.rounding, g.rounding), (super::kinds::AttnRounding::Sdpa, super::kinds::AttnRounding::Sdpa));
     assert_eq!((g.window, g.two_sided, g.kv_heads, g.head_dim, g.k_eq_v), (None, false, 1, 512, false));
     assert!(matches!(d.desc.blocks[2].body, Body::PerLayer(p) if p.layer == 0) && matches!(d.desc.blocks[71].body, Body::PerLayer(p) if p.layer == 23));
     let pl = d.desc.embed.per_layer.unwrap();

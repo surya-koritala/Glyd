@@ -1184,7 +1184,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         std::env::set_var("GLYD_ENGINE_KEEP", "0");
     }
     let n: usize = a.num("tokens", 24)?;
-    let o = Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: gpus[0], layout: a.layout()? };
+    let o = Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, part: 0, graph: !a.has("no-graph"), device: gpus[0], layout: a.layout()? };
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
     let vocab = config_num(&text, "vocab_size").unwrap_or(1000).max(2) as u32;
     let toks: Vec<u32> = (0..n).map(|i| (i as u32 * 37 + 11) % vocab).collect();
@@ -1462,7 +1462,7 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
     crate::nccl::ask(a).map_err(|r| Error(r.what))?;
     let dir = std::path::Path::new(a.need(1, "DIR")?);
     let steps: usize = a.num("steps", 128)?;
-    let o = Opts { ctx: a.num("ctx", 4096)?, chunk: a.num("chunk", 256)?, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
+    let o = Opts { ctx: a.num("ctx", 4096)?, chunk: a.num("chunk", 256)?, part: 0, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
     let run = |what: &str, e: &mut Run| -> Result<Vec<u32>> {
         // (a pass's gathers counted in the prompt's: decode steps replay a graph, whose gathers no call counts)
         let g0 = GATHERS.load(std::sync::atomic::Ordering::Relaxed);

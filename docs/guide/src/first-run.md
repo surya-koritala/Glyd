@@ -302,7 +302,8 @@ functions `run` and `serve` do, from the same GPU's free memory: the weights, th
 small reserve the GPU keeps. Where `run` would refuse, `fit` refuses in the same words and exits 3. `run` prints its plan before it loads
 (`Plan: ...`). `fit --json` prints the plan as `glyd-plan/1` for scripts: `level`, `context`, `users`, the bytes of each part, `kv_format`
 (`bf16`, or `12-bit` where `GLYD_KV=lossless` asks for the lossless 12-bit pages and they reserve no more than bf16 for the plan; `fit` and `run` say which in their plan line, "keys and values in bf16" or "in 12-bit pages", and `run` and `serve` load what the plan says), and `experts`
-(places a layer on the GPU, bytes in the computer's memory and on the disk) where a mixture of experts keeps them off the GPU.
+(places a layer on the GPU, bytes in the computer's memory and on the disk) where a mixture of experts keeps them off the GPU. `pack` is what a
+save of the plan's level by `glyd pack` takes on the disk, where the release is on this computer and the level is kestrel, linnet or wren.
 
 The one size `fit` estimates is the lossless level's (penguin), which depends on how well the weights compress: 10.75 bits a weight
 (12.04 on A100, H100 and B200). Measured on an RTX 4080 SUPER, Qwen3-8B loaded 0.2% above that and Qwen3-0.6B 2.3% below it. After a

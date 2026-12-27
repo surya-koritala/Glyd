@@ -41,6 +41,7 @@ __device__ float block_max(float v) {  // (warp_max is qwen35.cu's)
 // dst's row of position pos[i] (through row i's table, ml_row_tab; rows ds apart; a negative position: none) = src row i (K bf16 each, src rows ss apart): the rows of a call into a cache at their
 // positions; pos null: dst's row i (a 12-bit ring's staging rows). A block a row.
 extern "C" __global__ void scatter_rows(const bf16* src, int ss, bf16* dst, int ds, const int* pos, const int* tab, long long ts, int K) {
+    waits_first();
     if (pos && pos[blockIdx.x] < 0) return;
     const bf16* s = src + (size_t)blockIdx.x * ss;
     bf16* d = dst + (pos ? ml_place(ml_row_tab(tab, ts, blockIdx.x), pos[blockIdx.x]) : (size_t)blockIdx.x) * ds;
@@ -56,6 +57,7 @@ extern "C" __global__ void scatter_rows(const bf16* src, int ss, bf16* dst, int 
 // images: an image's tokens at their rows and columns); pos still says whether the row is one. Such a position may be below 0 (Ling 3's images, whose
 // rows and columns are about the image's own position): the table's row of its magnitude, the sine negated.
 extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs, int half, const int* rpos, unsigned long long rax) {
+    waits_first();
     const int j = threadIdx.x;
     if (j >= pairs || pos[blockIdx.x] < 0) return;
     bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs + off + (half ? j : 2 * j);
@@ -74,6 +76,7 @@ extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int*
 // wsc: kv_b_proj released in FP8 (GLM-5.3's): wkv its E4M3 values (exact in bf16) and wsc their fp32 scales of 128 x 128 blocks ([ceil(NH (nope + vd) / 128), ceil(KR / 128)]), each value
 // times its block's scale once (the fp32 product the reference takes); null: wkv as it is.
 extern "C" __global__ void __launch_bounds__(256) mla_absorb(const bf16* q, int qs, int qhs, const bf16* wkv, const float* wsc, float* qa, int n, int NH, int nope, int vd, int KR, int KS) {
+    waits_first();
     const int h = blockIdx.x, r0 = blockIdx.y * GM_RB, tid = threadIdx.x;
     const int CT = KR / 8, G = 256 / CT, g = tid / CT, ct = tid % CT;
     const bool live = g < G;  // (KR / 8 need not divide 256: the threads past the last whole group take no rows)
@@ -147,6 +150,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_absorb(const bf16* q, int 
 // token's position p kp by the rotary tables cs and sn (bf16 [positions, pairs]), then rounded once. D up to 256.
 extern "C" __global__ void __launch_bounds__(128) idx_pool(const bf16* ik, int iks, const bf16* gs, int gss, const bf16* ape, bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
                                                            int n, int D, int kp, const float* apef, const float* nw, float eps, const bf16* cs, const bf16* sn, int roff, int pairs) {
+    waits_first();
     __shared__ float pv[256];  // (with a norm: the pooled values, which the norm and the turn read across channels)
     pos += blockIdx.y;
     tab = ml_row_tab(tab, ts, blockIdx.y);
@@ -274,11 +278,13 @@ __device__ __forceinline__ void idx_score_t(const bf16* iq, int iqs, const void*
 }
 extern "C" __global__ void __launch_bounds__(256) idx_score(const bf16* iq, int iqs, const void* wts, int wsr, int wf32, const bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
                                                             float* scores, int Pmax, int n, int R, int IH, int D, int kp, int ksel, float scale, float wscale) {
+    waits_first();
     idx_score_t<4>(iq, iqs, wts, wsr, wf32, pk, pks, pstep, poff, tab, ts, pos, scores, Pmax, n, R, IH, D, kp, ksel, scale, wscale);
 }
 // (more than four heads)
 extern "C" __global__ void __launch_bounds__(256) idx_score_wide(const bf16* iq, int iqs, const void* wts, int wsr, int wf32, const bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
                                                                  float* scores, int Pmax, int n, int R, int IH, int D, int kp, int ksel, float scale, float wscale) {
+    waits_first();
     idx_score_t<32>(iq, iqs, wts, wsr, wf32, pk, pks, pstep, poff, tab, ts, pos, scores, Pmax, n, R, IH, D, kp, ksel, scale, wscale);
 }
 
@@ -287,6 +293,7 @@ extern "C" __global__ void __launch_bounds__(256) idx_score_wide(const bf16* iq,
 // 8 warps: a warp an entry, a lane 4 of its channels, the queries in shared memory; at most ML_IH heads. Row t's entries through its table (ml_row_tab).
 extern "C" __global__ void __launch_bounds__(256) idx_score_bf16(const bf16* q, const bf16* wp, float wscale, const bf16* cache, const int* tab, long long ts, const int* pos, float* scores, int IH, int ratio,
                                                                  int emax) {
+    waits_first();
     const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     tab = ml_row_tab(tab, ts, t);
     extern __shared__ float qs[];  // [IH][128] then [IH] weights, then the warps' terms [8][ML_IH]
@@ -349,6 +356,7 @@ __device__ __forceinline__ unsigned gm_key(float f) {  // (the order of the floa
 // picks (after an open entry's tokens, where `tail`), so a row reads at most k expand + win of them.
 extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked, int own,
                                                             int win, int room) {
+    waits_first();
     const int last = win > 0 ? min(win, pos[blockIdx.x] + 1) : 0, front = pos[blockIdx.x] + 1 - last;
     const int t = blockIdx.x, tid = threadIdx.x, P = own ? pos[t] / ratio : front / ratio, ne = nent ? min(nent[t], emax) : min(P, emax);
     const int tl = (tail ? (own ? pos[t] % ratio + 1 : front % ratio) : 0) + last;
@@ -460,6 +468,7 @@ extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores,
 // The candidate source's blocks (`kinds::CompShare::publish`, DeepSeek-V4.1's CSA2): row t's ne = min((pos + 1) / ratio, emax) entries (scores [n, emax]) in blocks of `block`, each block's score its best entry's,
 // the block of its newest entry +inf (kept whatever its score) into bsc [n, bmax], their count into nent [n]: idx_pick then keeps the best `top` of them. Block a row, 256 threads.
 extern "C" __global__ void __launch_bounds__(256) idx_blocks(const float* scores, int emax, const int* pos, int ratio, int block, float* bsc, int bmax, int* nent) {
+    waits_first();
     const int t = blockIdx.x, ne = min((pos[t] + 1) / ratio, emax), nb = min((ne + block - 1) / block, bmax);
     const float* sr = scores + (size_t)t * emax;
     for (int b = threadIdx.x; b < nb; b += blockDim.x) {
@@ -473,6 +482,7 @@ extern "C" __global__ void __launch_bounds__(256) idx_blocks(const float* scores
 // An index source after the candidate source: row t's entries outside the blocks its query was published (cand [n, top], ncand [n] of them, in order: idx_pick's of idx_blocks') get score -inf (scores
 // [n, emax]), out of the row's candidates (idx_pick's `masked`). Block a row, 256 threads.
 extern "C" __global__ void __launch_bounds__(256) idx_inside(float* scores, int emax, const int* pos, int ratio, int block, const int* cand, int top, const int* ncand) {
+    waits_first();
     const int t = blockIdx.x, ne = min((pos[t] + 1) / ratio, emax), nc = ncand[t];
     const int* cr = cand + (size_t)t * top;
     for (int e = threadIdx.x; e < ne; e += blockDim.x) {
@@ -502,6 +512,7 @@ extern "C" __global__ void __launch_bounds__(256) idx_inside(float* scores, int 
 // first's, the same tokens in the same order; at KR up to 512 the second pair is no column and that loop does not run, the first's arithmetic as it was.
 extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, int KR,
                                                            int KS, float scale, int splits, int tile, const float* sinks, int window) {
+    waits_first();
     GM_DYN_FLOATS(sma)
     const int h = blockIdx.x, i = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
     tab = ml_row_tab(tab, ts, i);
@@ -635,6 +646,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
 // row), 256 threads. `sinks` (fp32 [NH]; null: none): head h's sink, one more logit of the softmax that weighs nothing: M the larger of it and the splits' largest, exp(sink - M) one more
 // term of the denominator.
 extern "C" __global__ void __launch_bounds__(256) mla_merge(const float* part, float* olat, int NH, int KR, int splits, const float* sinks) {
+    waits_first();
     const int h = blockIdx.x, i = blockIdx.y;
     const float* p = part + ((size_t)i * NH + h) * splits * (KR + 2);
     float M = sinks ? sinks[h] : -INFINITY;
@@ -653,6 +665,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_merge(const float* part, f
 // GM_VB rows (grid NH x ceil(n / GM_VB)), 256 threads: a warp a value channel e at a time, its lanes down the row of the matrix (KR a multiple of 64). Dynamic shared memory GM_VB KR floats.
 // wsc: kv_b_proj's fp32 block scales where it is released in FP8 (mla_absorb's), each value times its block's scale once; null: wkv as it is.
 extern "C" __global__ void __launch_bounds__(256) mla_expand_v(const float* olat, const bf16* wkv, const float* wsc, bf16* ov, int n, int NH, int nope, int vd, int KR) {
+    waits_first();
     GM_DYN_FLOATS(smv)
     const int h = blockIdx.x, r0 = blockIdx.y * GM_VB, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
     for (int e = tid; e < GM_VB * KR; e += blockDim.x) {
@@ -685,6 +698,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_expand_v(const float* olat
 // scales of 128 x 128 blocks ([ceil(N / 128), ceil(K / 128)]), each value times its block's scale once (the fp32 product the reference takes), fp32 sums, one rounding.
 // small_linear's grid and order of sums (a warp an output, 8 a block; grid m x ceil(N / 8)), 256 threads.
 extern "C" __global__ void __launch_bounds__(256) small_linear_f8s(const bf16* x, int xs, const bf16* W, const float* wsc, bf16* y, int ys, int N, int K) {
+    waits_first();
     const bf16* xr = x + (size_t)blockIdx.x * xs;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5, gc = (K + 127) >> 7;
     const bool wide = (K & 7) == 0 && ((reinterpret_cast<uintptr_t>(xr) | reinterpret_cast<uintptr_t>(W)) & 15) == 0;
@@ -720,6 +734,7 @@ extern "C" __global__ void __launch_bounds__(256) small_linear_f8s(const bf16* x
 // way the fp32 weights take it. W bf16; where wsc is not null its E4M3 values (exact in bf16) times their fp32 scales of 128 x 128 blocks, each once
 // (small_linear_f8s's). small_linear's grid and order of sums (a warp an output, 8 a block; grid m x ceil(N / 8)), 256 threads.
 extern "C" __global__ void __launch_bounds__(256) small_linear_f32(const bf16* x, int xs, const bf16* W, const float* wsc, float* y, int ys, int N, int K) {
+    waits_first();
     const bf16* xr = x + (size_t)blockIdx.x * xs;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5, gc = (K + 127) >> 7;
     const bool wide = (K & 7) == 0 && ((reinterpret_cast<uintptr_t>(xr) | reinterpret_cast<uintptr_t>(W)) & 15) == 0;
@@ -754,6 +769,7 @@ extern "C" __global__ void __launch_bounds__(256) small_linear_f32(const bf16* x
 // fp32 and the reference of the kind multiplies by as they are): each product and the sums in fp32, one rounding. small_linear's grid and order of sums (a warp an output, 8
 // a block; grid m x ceil(N / 8)), 256 threads.
 extern "C" __global__ void __launch_bounds__(256) small_linear_w32(const bf16* x, int xs, const float* W, bf16* y, int ys, int N, int K) {
+    waits_first();
     const bf16* xr = x + (size_t)blockIdx.x * xs;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     for (int o = blockIdx.y * nw + w; o < N; o += nw * gridDim.y) {
@@ -769,6 +785,7 @@ extern "C" __global__ void __launch_bounds__(256) small_linear_w32(const bf16* x
 // output takes), the sigmoid in fp32 as the kind's reference holds it, the product rounded once: the output gate of one value a head (Ling's "head_wise"
 // g_proj). A thread a value.
 extern "C" __global__ void mla_gate_head(bf16* o, const float* g, int H, int V, int n) {
+    waits_first();
     const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t W = (size_t)H * V;
     if (e >= (size_t)n * W) return;
@@ -782,6 +799,7 @@ extern "C" __global__ void mla_gate_head(bf16* o, const float* g, int H, int V, 
 // product, after the head's query channels (A.X-K2's fused q and gate: ghs the product's rows a head, goff the head's query width); and, H 1 with ghs and
 // goff 0, a gate of V contiguous values a row (a gated RMS norm's, `NormKind::GatedRms`). A thread a value.
 extern "C" __global__ void mla_gate_in(bf16* o, const bf16* g, int gs, int ghs, int goff, int H, int V, int n) {
+    waits_first();
     const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t W = (size_t)H * V;
     if (e >= (size_t)n * W) return;
@@ -795,6 +813,7 @@ extern "C" __global__ void mla_gate_in(bf16* o, const bf16* g, int gs, int ghs, 
 // the product rounded once. The first token's factor is b alone (ln 1 = 0). The latent attention's query heads after their rotary, and its indexer's before theirs. Grid
 // (rows, heads), a thread W / blockDim.x channels, as mla_rope's grid; a row at a negative position (a graph's padding row) is left.
 extern "C" __global__ void mla_pos_scale(bf16* x, int xs, int hs, int W, const int* pos, const bf16* s, const bf16* b) {
+    waits_first();
     if (pos[blockIdx.x] < 0) return;
     bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs;
     const float f = __fadd_rn(__fmul_rn(b2f(s[blockIdx.y]), logf((float)(pos[blockIdx.x] + 1))), b2f(b[blockIdx.y]));
@@ -804,12 +823,14 @@ extern "C" __global__ void mla_pos_scale(bf16* x, int xs, int hs, int W, const i
 // list [maxp] = the blocks of a sequence's first pos[0] / 16 + 1 pages through its table tab, -1 past them: the pages a 12-bit latent ring unpacks for rows whose last position is
 // pos[0] (glyd_gpu_kv_unpack skips a negative page), from a position read on the device (a decode step's graph holds it). A thread an entry.
 extern "C" __global__ void ml_pages(const int* tab, const int* pos, int maxp, int* list) {
+    waits_first();
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j < maxp) list[j] = j <= (pos[0] >> 4) ? tab[j] : -1;
 }
 
 // cnt [n] = pos[i] + 1: a dense attention's token counts (every position up to the row's own; mla_attn without a selection).
 extern "C" __global__ void mla_dense_cnt(const int* pos, int* cnt, int n) {
+    waits_first();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) cnt[i] = pos[i] + 1;
 }
@@ -821,6 +842,7 @@ extern "C" __global__ void mla_dense_cnt(const int* pos, int* cnt, int n) {
 // ceil(W / 256) x n), every head's value of it in registers: NH at most 64, R at most 16. R 0: the mix held whole (`kinds::Comp::mix_whole`, the GGUF
 // converter's I + V U^T), V fp32 [NH, NH] and o[t][h][c] = sum_g V[h][g] o[t][g][c], the fp32 sum rounded once (`runtime::reference::head_mix_whole`).
 extern "C" __global__ void head_mix(bf16* o, const float* U, const float* V, int NH, int R, int W, int hpg, long long gs, long long rs, int hs, int n) {
+    waits_first();
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= W || t >= n) return;
     float x[64], low[16];

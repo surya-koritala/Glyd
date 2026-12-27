@@ -17,12 +17,83 @@ repository; the patches in code/patches/ quote lines of it. Each archive of Glyd
 
 Third-party code in third_party/ keeps its own license (third_party/README.md). The table of byte-level BPE pre-tokenizer regular expressions in glyd-engine/src/gguf_pre.rs is
 llama.cpp's (MIT License, Copyright (c) 2023-2026 The ggml authors), and the arrangement of the Metal kernel `turns` in
-glyd-engine/src/runtime/metal/products.metal follows its `kernel_mul_mm` (the same license and copyright). The products of 17 to 64 rows in
+glyd-engine/src/runtime/metal/products.metal follows its `kernel_mul_mm` (the same license and copyright). The kernels of a block draft model in
+glyd-engine/kernels/block_draft.cu follow vLLM's (Apache License 2.0, Copyright contributors to the vLLM project; vllm/model_executor/models/qwen3_dflash2.py and
+vllm/v1/worker/gpu/spec_decode/dspark/speculator.py),
+whose convolution is adapted from LightSeek TokenSpeed's (MIT License, Copyright (c) 2026 LightSeek Foundation); the file says what was changed. The products of 17 to 64 rows in
 glyd-engine/kernels/tile.cu are written after vLLM's Marlin kernel (csrc/quantization/marlin/marlin_template.h and marlin.cu; Apache License 2.0;
 Copyright (C) Marlin.2024 Elias Frantar, modified by Neural Magic; from https://github.com/IST-DASLab/marlin), changed to our packs' own layouts, to
 shares of a matrix that run on over its tiles, and to sums added in a fixed order; the file says what was taken and what was changed. Datasets excerpted under benchmarks/ and research/
 (evaluation questions and prompts from public benchmarks) keep their own licenses; model weights are not in this repository, and
 packed models on the Hugging Face Hub carry their base model's license.
 
+The text in glyd-engine/data/kvcorpus.bin, which the engine measures a model on (the tables of its KV cache, the use of its experts, the codes of a calibrated pack), is pages of A Tale of Two
+Cities (Charles Dickens), The Adventures of Sherlock Holmes (Arthur Conan Doyle), On the Origin of Species (Charles Darwin) and Pride and Prejudice (Jane Austen), books in the public domain taken
+from Project Gutenberg's files without their header and licence text; parts of Glyd's own documents; and code, conversations and tables written for it.
+
 The scan of a prompt in one launch in glyd-engine/kernels/scan.cu follows state-spaces/mamba's kernels (Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu) as
 vLLM carries them (Apache License 2.0), changed as the file says.
+
+The scan of a prompt with its chunks beside one another on Hopper GPUs, glyd-engine/kernels/scan_hopper.cu, follows vLLM's (Apache License 2.0, Copyright contributors to the vLLM project;
+vllm/model_executor/layers/mamba/ops/ssd_combined.py, ssd_chunk_state.py, ssd_state_passing.py, ssd_bmm.py and ssd_chunk_scan.py), adapted there from state-spaces/mamba's kernels
+(https://github.com/state-spaces/mamba; Apache License 2.0, Copyright (c) 2024, Tri Dao, Albert Gu). It is written anew for wgmma in three launches; the head of the file says what was
+taken and what was changed.
+
+The Hopper kernels in glyd-engine/kernels/dense_hopper.cu (the products of a prompt's many rows and of a step's few by a whole matrix) are written after the dense product of humming (humming-kernels
+0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the head
+of that file says what was taken and what was changed.
+
+The products of a step's 17 to 128 rows by a whole matrix on Hopper GPUs, glyd-engine/kernels/step_hopper.cu, are written after humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
+include/humming/kernel/humming.cuh, include/humming/mma/wgmma.cuh and src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0): tiles of as many rows as the pass needs, two blocks a processor, and
+the threads that multiply fetch as well. Changed to our packs' own layouts, to a launch that begins before the one before it has ended, and to a sum that is the same whatever the tile's rows are. The head of the file says what
+was taken and what was changed.
+
+The products of a step's rows by tiles of 128 outputs on Hopper GPUs, glyd-engine/kernels/fed_hopper.cu, are written after humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
+include/humming/kernel/humming_ws.cuh, src/humming/tune/sm90_policies.py and src/humming/config/mma.py; Copyright Humming contributors; Apache License 2.0): the tile, two blocks a processor of one warpgroup that multiplies and
+one that feeds it, and the registers shared out between the two. Changed to our packs' own layouts, to a ring in shared memory for the rows and one for the weights, to a launch that begins before the one before it has
+ended, to a tile's shares added in one order, and to sums begun anew every 2,048 inputs. The head of the file says what was taken and what was changed.
+
+The products of 1 to 16 rows by the smaller matrices on Hopper GPUs, glyd-engine/kernels/whole_rows.cu, are written after vLLM's CuteSkinnyGemm (vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py of
+https://github.com/vllm-project/vllm; Apache License 2.0; Copyright contributors to the vLLM project), changed to our packs' own layouts beside a copy of the weights in bf16, to the tensor cores' products and to sums begun
+anew every 512 inputs. The head of the file says what was taken and what was changed.
+
+The experts' products of a pass of many rows on Hopper GPUs, glyd-engine/kernels/experts_hopper.cu, are written after humming-kernels (https://github.com/vllm-project/humming:
+include/humming/kernel/humming_ws.cuh and src/humming/tune/sm90.py; Copyright Humming contributors; Apache License 2.0), and changed: they read our packs' own layouts, the lossless
+12-bit one and those of FP4 and FP8 releases among them, and a row's sums do not depend on the other rows of its pass. The head of the file says what was taken and what is ours.
+
+The experts' products of a round of replies on Hopper GPUs, glyd-engine/kernels/experts_tile.cu, take their tile from humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
+src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0), changed to our packs' own layouts, to experts with a gate and without one, and to one launch for an expert's
+products, the activation between them and the sum over a token's experts. The head of the file says what was taken and what is ours. The tile of 1 to 16 rows by twelve warps in glyd-engine/kernels/tile.cu
+takes from the same file of version 0.1.20 that a processor runs more warps than one such tile has; both tiles of 1 to 16 rows there take from its include/humming/kernel/humming.cuh the order of a launch
+that begins before the one before it has ended: the weights, the wait, then the rows.
+
+The products of 1 to 16 rows by the large matrices on Hopper GPUs, glyd-engine/kernels/few_rows.cu, are written after humming-kernels (0.1.20, https://github.com/vllm-project/humming: src/humming/tune/sm90_policies.py,
+include/humming/mma/wmma.cuh and include/humming/kernel/humming.cuh; Copyright Humming contributors; Apache License 2.0), changed to our packs' own layouts, to the weights as the wide operand of the tensor-core
+instruction, and to parts of a sum that are added in one order without a lock. The head of the file says what was taken and what was changed.
+
+The attention of a step's rows in glyd-engine/kernels/step_attn.cu is written after vLLM's kernel_unified_attention and reduce_segments (vllm/v1/attention/ops/triton_unified_attention.py; Apache License 2.0;
+Copyright contributors to the vLLM project; by Burkhard Ringlein, Jan van Lunteren, Chih-Chieh Yang and Thomas Parnell), changed to parts of the keys whose places follow from a row's position, so that a row's
+sums do not depend on the other rows of its step. The head of the file says what was taken and what was changed.
+
+That one launch attends for every prompt of a pass, each block finding its prompt and that prompt's row of the block tables, in glyd-engine/kernels/prompt_attn.cu (`pt_rows`), is the plan of the same kernel of vLLM's
+(resolve_seq_and_query_len and find_seq_idx, vllm/v1/attention/ops/triton_attention_helpers.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to a list of the prompts in the launch's own
+arguments, the longest first, and to blocks whose tiles of keys begin where the keys' positions say. The comment above it says so too.
+
+The preparation of a step's rows for an attention over picked pools, `attn_picks_prep` in glyd-engine/kernels/picks.cu, is written after vLLM's _qsa_prepare_kernel (vllm/models/qwen4_exp/nvidia/ops/
+qsa_prepare.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to our caches' own layouts. That such an attention's two products are one launch, `pairrows1` in
+glyd-engine/kernels/tile.cu, follows the same project's qsa.py. The comments above both kernels say what was taken and what was changed.
+
+The attention over latents in glyd-engine/kernels/mla_tiles.cu follows the plan of FlashInfer's kernel for the absorbed form (https://github.com/flashinfer-ai/flashinfer; Apache License 2.0; the FlashInfer
+contributors) as vLLM and SGLang run it. The head of the file says what was taken and what was changed.
+
+The delta rule with a decay for each key channel of a prompt in two passes, glyd-engine/kernels/delta_channels.cu, follows vLLM's chunk_kda (vllm/models/glm5next/nvidia/ops/third_party/kda/kernels.py; Apache
+License 2.0; Copyright contributors to the vLLM project), whose code is taken from flash-linear-attention (MIT License; Copyright (c) 2023-2025, Songlin Yang, Yu Zhang). The head of the file says what was taken
+and what was changed.
+
+The rounds of a router's choice by a warp's reductions, `moe_rounds` in glyd-engine/kernels/moe.cu, are written after vLLM's selectTopkFullWarp (csrc/moe/topk_softmax_kernels.cu; Apache License 2.0; Copyright
+(c) 2024, The vLLM team), adapted there from TensorRT-LLM (cpp/tensorrt_llm/kernels/mixtureOfExperts/moe_kernels.cu; Apache License 2.0; Copyright (c) 1993-2023 NVIDIA CORPORATION & AFFILIATES), changed to choice
+scores that may be below zero and to our kernel's scores and weights. The comment above the function says what was taken and what was changed.
+
+The mix of four gated residual streams in glyd-engine/kernels/mix_plain.cu follows vLLM's kernels for the same residual (vllm/models/qwen4_exp/nvidia/ops/hc.py and, under vllm/models/qwen4_exp/nvidia/ops/cute_dsl,
+_hc_down_silu_fma.py, _hc_down_silu_mma.py and hc_up_gate_mix_small_m.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to our roundings, to tiles whose sums are the same at any number
+of rows, and to one block a processor for many rows. The head of the file says what was taken and what was changed.

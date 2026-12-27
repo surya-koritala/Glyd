@@ -76,6 +76,23 @@ __device__ __forceinline__ float st_gelu_erf(float x) { return 0.5f * x * (1.f +
 __device__ __forceinline__ float st_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 __device__ __forceinline__ float st_xielu(float v, float ap, float an, float beta, float eps) { return v > 0.f ? ap * v * v + beta * v : (expm1f(fminf(v, eps)) - v) * an + beta * v; }
 
+// Each value to bf16's nearest. Two at a time: one instruction makes a pair from the Ampere GPUs on, where one value alone goes to the slow unit of the conversions.
+template <int N>
+__device__ __forceinline__ void st_round(float (&v)[N]) {
+    int j = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+    for (; j + 1 < N; j += 2) {
+        const __nv_bfloat162 two = __floats2bfloat162_rn(v[j], v[j + 1]);
+        const unsigned q = *reinterpret_cast<const unsigned*>(&two);
+        v[j] = __uint_as_float(q << 16);
+        v[j + 1] = __uint_as_float(q & 0xffff0000u);
+    }
+#endif
+#pragma unroll
+    for (; j < N; j++) v[j] = b2f(f2b(v[j]));
+}
+
 // One step that needs no other value of the row, on the N values a thread holds. `own`: the first value of the step's slot for the row, fp32 where `wide`: the one value of
 // ST_SCALES, the four numbers of ST_XIELU.
 #define ST_EACH(EXPR)                                   \
@@ -92,7 +109,7 @@ template <int N>
 __device__ __forceinline__ void st_values(unsigned b, float (&v)[N], const float (&m)[ST_READS][N], const float* num, const void* own, bool wide) {
     const unsigned a = st_arg(b);
     switch (st_op(b)) {
-        case ST_ROUND: ST_EACH(b2f(f2b(x)))
+        case ST_ROUND: st_round(v); return;
         case ST_ADD: ST_EACH(__fadd_rn(x, ST_M))
         case ST_MUL: ST_EACH(__fmul_rn(x, ST_M))
         case ST_MUL1: ST_EACH(__fmul_rn(x, __fadd_rn(1.f, ST_M)))

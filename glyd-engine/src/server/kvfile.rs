@@ -277,8 +277,8 @@ pub fn read_file(path: &std::path::Path, most: u64) -> std::io::Result<Vec<u8>> 
 
 /// A save's or a restore's work on the engine's thread, between the scheduler's rounds (`Sched::kv_save`, `Sched::kv_restore`).
 pub enum KvJob {
-    /// The longest start of `tokens` in the scope `salt` that the engine holds by name, as the host tier holds it: its form and its blocks.
-    Save { tokens: Vec<u32>, salt: u64, out: std::sync::mpsc::Sender<crate::ffi::Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)>> },
+    /// The longest start of `tokens` in the scope `scope` that the engine holds by name, as the host tier holds it: its form and its blocks.
+    Save { tokens: Vec<u32>, scope: u64, out: std::sync::mpsc::Sender<crate::ffi::Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)>> },
     /// A file's blocks put in the host tier: how many it holds.
     Restore { form: String, blocks: Vec<(u128, crate::kv_host::HostBlock)>, out: std::sync::mpsc::Sender<std::result::Result<usize, (u16, String)>> },
 }
@@ -338,9 +338,9 @@ pub(super) fn handle(sh: &super::Shared, tx: &std::sync::mpsc::Sender<super::Job
             Ok(t) => t,
             Err(why) => return fail(s, 400, &why),
         };
-        let salt = super::salt_of(&v);
+        let scope = super::salt_of(&v);
         let (out, back) = std::sync::mpsc::channel();
-        let saved = engine(super::Job::Kv(KvJob::Save { tokens: tokens.clone(), salt, out }))
+        let saved = engine(super::Job::Kv(KvJob::Save { tokens: tokens.clone(), scope, out }))
             .and_then(|()| back.recv().map_err(|_| "the engine stopped".to_string()))
             .and_then(|r| r.map_err(|e| e.to_string()));
         let (form, blocks) = match saved {
@@ -367,7 +367,7 @@ pub(super) fn handle(sh: &super::Shared, tx: &std::sync::mpsc::Sender<super::Job
                 engine: form,
                 form: kind.into(),
                 block_tokens: crate::kv::PAGE as u32,
-                scope: format!("{:032x}", crate::kv::block_root(salt)),
+                scope: format!("{:032x}", crate::kv::block_root(scope)),
                 saved_at: crate::service::now_secs(),
             },
             tokens: tokens[..n * crate::kv::PAGE].to_vec(),

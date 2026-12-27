@@ -55,9 +55,27 @@ pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate
     load_part(dir, m, o, caching, None)
 }
 
+/// `load_of`, drafted by the block draft model of a checkpoint of its own in `drafter` (src/dynamic/block.rs), `k` tokens a round: the whole model on one GPU, its experts too where its layers hold
+/// any, which leaves the drafter the residual after each of its target layers (`block::taps`).
+pub fn load_drafting(dir: &Path, m: &ModelConfig, o: &Opts, drafter: &Path, k: usize) -> Result<Dyn> {
+    load_with(dir, m, o, None, None, Some((drafter, k)))
+}
+
 /// `load_cached` of a stage of the model's layers (`part`: the first stage holds the embedding, the last the head; none: the whole model): a model cut into
 /// stages over GPUs (src/dynamic/split.rs), each stage's experts and its last layers' matrices where the caching says.
 pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>, part: Option<super::Stage>) -> Result<Dyn> {
+    load_with(dir, m, o, caching, part, None)
+}
+
+/// `load_part`, and beside the whole model on one GPU a block draft model of a checkpoint of its own, `drafter`'s directory and its tokens a round.
+fn load_with(
+    dir: &Path,
+    m: &ModelConfig,
+    o: &Opts,
+    caching: Option<&crate::hbg_store::HbCaching>,
+    part: Option<super::Stage>,
+    drafter: Option<(&Path, usize)>,
+) -> Result<Dyn> {
     let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     let (eos, max_pos) = ends(dir, m);
     // (a model a lowering holds to the positions within which its indexers keep every key, `lower::whole_within`: a longer context is refused here,
@@ -69,14 +87,24 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
     let st = part.unwrap_or_else(|| super::Stage::whole(d.layers.len()));
     // (its blocks of experts numbered as this stage's loader reads them, the stage's alone (`ModelDesc::staged`): a stage after the first read the whole
     // model's numbers into its own list of blocks and stopped, out of its bounds)
-    let d = d.staged(&st);
+    let mut d = d.staged(&st);
+    let spec = match drafter {
+        Some(_) if caching.is_some() || !(st.first && st.last) => {
+            return crate::ffi::err(format!("{label}: a block draft model beside a model that one GPU does not hold whole"));
+        }
+        Some((at, k)) => Some(super::block::beside(at, k, &kinds, &mut d, o.chunk).map_err(|e| e.context(&label))?),
+        None => None,
+    };
     if super::experts::of_layers(&kinds, (0, d.layers.len()), 2).next().is_none() {
         return match caching {
             // (on a GPU of a group, every layer across them: its slice of each large matrix, src/dynamic/tp.rs)
-            None => Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &super::Placing { across: true, ..Default::default() }),
+            None => {
+                let placing = super::Placing { across: spec.is_none(), ..Default::default() };
+                Dyn::new_placed(dir, m, d, spec, st, o, &|_, _| Ok(Vec::new()), &placing).map_err(|e| e.context(&label))
+            }
             // (a dense model larger than its GPU: its last layers' matrices in the computer's memory, the rest on the GPU)
             Some(c) if c.dense_only() => {
-                let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), hi: None };
+                let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), ..Default::default() };
                 Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &placing).map_err(|e| e.context(&label))
             }
             Some(_) => crate::ffi::err(format!("{label}: it has no experts to keep in the expert cache")),
@@ -111,7 +139,7 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: Some(&stored),
@@ -126,6 +154,7 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
             })
             .collect()
     };
-    let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
-    Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing).map_err(|e| e.context(&label))
+    let placing =
+        super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };
+    Dyn::new_placed(dir, m, d, spec, st, o, &experts, &placing).map_err(|e| e.context(&label))
 }

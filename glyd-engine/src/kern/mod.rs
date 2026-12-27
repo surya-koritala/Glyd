@@ -1,11 +1,15 @@
 //! The engine's own kernels (kernels/engine.cu) with typed launches. Device addresses are `u64`.
 
+pub mod block_draft;
 pub(crate) mod causal_conv;
 pub mod gemma4;
 pub mod glm;
 pub mod lora;
 pub mod mamba2;
+pub(crate) mod mla_tiles;
 pub(crate) mod picks;
+pub(crate) mod prompt_attn;
+pub(crate) mod prompts;
 pub mod qwen35;
 pub mod qwen4x;
 pub(crate) mod scores;
@@ -13,24 +17,29 @@ pub(crate) mod scores;
 mod shared;
 pub mod short_conv;
 pub(crate) mod small_linear;
+pub(crate) mod step_attn;
 pub mod steps;
 
+pub use block_draft::KernBlockDraft;
 pub(crate) use gemma4::KernG4;
-pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
+pub use glm::{mla_positions, mla_smem, Hc, KdaWs, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
 pub use lora::KernLora;
-pub use mamba2::{KernMamba2, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
+pub(crate) use mamba2::scan_noted_bytes;
+pub use mamba2::{KernMamba2, ScanParts, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
 pub(crate) use qwen35::{held_word, noted_bytes, HELD};
 pub use qwen35::{GdnWs, Kern35};
 pub use short_conv::{KernShortConv, SHORT_CONV_TAPS};
 pub use steps::{lists, RowKern, Rows};
 
 use crate::dev::{copy_h2d_async, ArgsOf, Buf, ByArgs, Dev, Pinned, Typed};
-use crate::ffi::{Result, Stream};
+use crate::ffi::{err, Result, Stream};
 use crate::launch;
 use crate::sampler::{Query, Resolved};
 
 /// Candidates the sampling kernel returns for a row of logits (kernels/engine.cu).
 pub const TOPK: usize = 64;
+/// The most logits of a row that `Kern::check_guesses` reads: as many as a block's threads have threads.
+pub const CHECKED_ROW: usize = 1024 * 1024;
 
 /// The bytes of a query's bins (`Kern::draw_bins`): 256 counts (u32), then 256 weights, least keys and greatest keys (u64).
 pub const DRAW_BINS_BYTES: usize = 256 * (4 + 8 * 3);
@@ -47,6 +56,13 @@ pub(crate) fn norm_threads(k: i32) -> Result<u32> {
         return crate::ffi::err(format!("a norm over {k} elements: not supported"));
     }
     Ok(if k >= 1024 { 1024 } else { (k as u32).div_ceil(32) * 32 })
+}
+
+/// What a check says of a kernel whose block takes `needs` bytes of shared memory on a GPU whose blocks have `room`: None where it fits, so that it is checked. Else how its line begins and whether the check
+/// still holds: it does where the engine never takes the kernel there, and fails on a GPU that takes it (`takes`: by its class).
+#[cfg(feature = "dev")]
+pub(crate) fn no_room(needs: u32, room: u32, takes: bool) -> Option<(bool, String)> {
+    (needs > room).then(|| (!takes, format!("{} not on this GPU, {needs} bytes of shared memory a block of {room}:", if takes { "FAIL" } else { "    " })))
 }
 
 /// A dense product kernel (kernels/engine.cu, gemm3) and its tile: rows of X and rows of W a block takes, its threads and its dynamic shared memory.
@@ -132,6 +148,7 @@ pub struct Kern {
     sms: u32,
     fused: Vec<Tile>,
     copy_row: crate::kt::copy_row,
+    copy_rows: crate::kt::copy_rows,
     parts_rows: crate::kt::parts_rows,
     pub(crate) rows: RowKern,
     qk_norm_rope: crate::kt::qk_norm_rope,
@@ -143,6 +160,7 @@ pub struct Kern {
     /// The row a draw sees (`ProcGpu`), and its candidates made of it; a draw's total, bins and tokens of a row (`sampler::View`).
     proc_fill: crate::kt::proc_fill,
     proc_entries: crate::kt::proc_entries,
+    lay_rows: crate::kt::lay_rows,
     topk: crate::kt::topk64_f32,
     /// The head's steps after its product, and a block of a prompt's logits' part of each row's figures (src/dynamic/score.rs).
     logits_steps: crate::kt::logits_steps_f32,
@@ -153,11 +171,15 @@ pub struct Kern {
     draw_tokens: crate::kt::draw_tokens,
     draw_weight_sums: crate::kt::draw_weight_sums,
     draw_rows: crate::kt::draw_rows,
+    guess_rows: crate::kt::guess_rows,
+    check_guesses: crate::kt::check_guesses,
     kv12_rows: crate::kt::kv12_rows,
     row_tables: crate::kt::row_tables,
     swap_copy: crate::kt::swap_copy,
     /// None in a table made without it (a step is then not launched before the one before it is read); `load` always has it.
     step_ids: Option<crate::kt::step_ids>,
+    kept_rows: crate::kt::kept_rows,
+    row_chances: crate::kt::row_chances,
     expsum: crate::kt::expsum_f32,
     logsumexp: crate::kt::logsumexp_f32,
     read_stream: crate::kt::read_stream,
@@ -174,6 +196,7 @@ impl Kern {
             sms: dev.sms.max(1) as u32,
             fused: tiles(dev, &FUSED)?,
             copy_row: dev.typed()?,
+            copy_rows: dev.typed()?,
             parts_rows: dev.typed()?,
             rows: RowKern::load(dev)?,
             qk_norm_rope: dev.typed()?,
@@ -183,6 +206,7 @@ impl Kern {
             widen: dev.typed()?,
             proc_fill: dev.typed()?,
             proc_entries: dev.typed()?,
+            lay_rows: dev.typed()?,
             topk: dev.typed()?,
             logits_steps: dev.typed()?,
             logits_fold: dev.typed()?,
@@ -192,11 +216,15 @@ impl Kern {
             draw_tokens: dev.typed()?,
             draw_weight_sums: dev.typed()?,
             draw_rows: dev.typed()?,
+            guess_rows: dev.typed()?,
+            check_guesses: dev.typed()?,
             kv12_rows: dev.typed()?,
             row_tables: dev.typed()?,
             swap_copy: dev.typed()?,
             // (kernels of every build of kernels/engine.cu: one that does not load is this load's error, not a table without it)
             step_ids: Some(dev.typed()?),
+            kept_rows: dev.typed()?,
+            row_chances: dev.typed()?,
             expsum: dev.typed()?,
             logsumexp: dev.typed()?,
             read_stream: dev.typed()?,
@@ -335,6 +363,20 @@ impl Kern {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn parts_rows(&self, s: Stream, src: u64, ss: usize, dst: u64, ds: usize, w: usize, n: usize) -> Result<()> {
         launch!(self.parts_rows, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, ss as i64, dst, ds as i64, w as i32, n as i32)
+    }
+
+    /// For each of the `n` pairs (dst row, src row) at `pairs` (int32 x 2): row `dst` of dst [., k] = row `src` of src [., k]. k a multiple of 8. (The rows a draft head's passes go on from.)
+    ///
+    /// # Safety
+    /// As `copy_row`.
+    pub unsafe fn copy_rows(&self, s: Stream, src: u64, pairs: u64, n: i32, k: i32, dst: u64) -> Result<()> {
+        if k % 8 != 0 {
+            return crate::ffi::err(format!("rows of {k} elements: not supported"));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.copy_rows, [n as u32, 1, 1], [256, 1, 1], s; src, pairs, k, dst)
     }
 
     /// dst [k] = row `row` of src [., k].
@@ -488,6 +530,31 @@ impl Kern {
         launch!(k, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, tok, ids, ids32, n as i32)
     }
 
+    /// The row each of `n` sequences keeps last of a step whose rows carry guesses (the kept_rows kernel): `seqs` three int32 a sequence (its first row, its rows, the first one's position), `given` the token
+    /// each row was run with, `tok` the one chosen after it. Into `out`, in lists of `cap` int32: two of the pairs (its place, the row), one of the rows as `step_ids` reads them, `places` of positions.
+    ///
+    /// # Safety
+    /// `seqs` holds n sequences whose rows `given` and `tok` hold, `out` 3 + `places` lists of `cap`, n at most `cap`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn kept_rows(&self, s: Stream, seqs: u64, given: u64, tok: u64, n: usize, cap: usize, places: usize, out: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.kept_rows, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; seqs, given, tok, n as i32, cap as i32, places as i32, out)
+    }
+
+    /// The chance of the token chosen at each of the `n` rows that `src` names as `step_ids` reads them, into `out` (f32): 1 over the row's sum (f64) in `sums` (`exp_sum_rows` at temperature 1, of the
+    /// row's largest, which is the token).
+    ///
+    /// # Safety
+    /// `src` and `out` hold n entries on the device, `sums` every row `src` names.
+    pub unsafe fn row_chances(&self, s: Stream, src: u64, sums: u64, n: usize, out: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.row_chances, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; src, sums, n as i32, out)
+    }
+
     /// Whether the kernels have `step_ids`.
     pub fn has_step_ids(&self) -> bool {
         self.step_ids.is_some()
@@ -538,6 +605,18 @@ impl Kern {
             return Ok(());
         }
         launch!(self.proc_entries, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; logits, v as i32, src, mask, words as i32, ent, bias, n as i32, scal, w)
+    }
+
+    /// The changes of `n` rows put on the rows of `logits` they are for (`lay_rows`; `LaidRows` writes their lists), with each such row's largest value and its token at its place in `maxv` (f32) and
+    /// `tok` (int32).
+    ///
+    /// # Safety
+    /// As `proc_fill`; the lists hold `n` rows' changes as the kernel reads them, each entry's token below `v`; `logits`, `maxv` and `tok` hold every row `src` names, no two the same.
+    unsafe fn lay_rows(&self, s: Stream, (logits, v): (u64, usize), n: usize, at: &LaidAt, words: usize, (maxv, tok): (u64, u64)) -> Result<()> {
+        if !v.is_multiple_of(8) || n == 0 {
+            return crate::ffi::err(format!("the changes of {n} rows of {v} logits: not supported"));
+        }
+        launch!(self.lay_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, at.src, at.from, at.mask, words as i32, at.ent, at.bias, at.scal, maxv, tok)
     }
 
     /// `topk_rows` of `rows` rows of `v` at `w` (the logits, or W): row r's TOPK into `tok` and `val` at row `dst`[r] (int32 on the device; 0: r).
@@ -605,11 +684,59 @@ impl Kern {
     ///
     /// # Safety
     /// As `copy_row`; `draws` holds `n` of them, each row one that `logits`, `maxv` and `tok` hold, and no two of one row.
-    pub unsafe fn draw_rows(&self, s: Stream, logits: u64, v: usize, draws: u64, n: usize, maxv: u64, tok: u64) -> Result<()> {
+    pub unsafe fn draw_rows(&self, s: Stream, logits: u64, v: usize, draws: u64, n: usize, (maxv, tok): (u64, u64), cuts: u64) -> Result<()> {
         if !v.is_multiple_of(8) || n == 0 {
             return crate::ffi::err(format!("the draws of {n} rows of {v} logits: not supported"));
         }
-        launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok)
+        launch!(self.draw_rows, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, maxv, tok, cuts)
+    }
+
+    /// The guesses at `n` of the rows whose draws `draw_rows` made last (`draws`, and its `cuts`) checked by what they were drawn from, behind those draws (the check_guesses kernel): each row's token is then
+    /// its guess, or is drawn from what the row has over what the guess was drawn from. `checks`: a `sampler::GuessCheck` each; `lists`: the `sampler::GuessList` they name.
+    ///
+    /// # Safety
+    /// As `draw_rows`, whose lists these are; `checks` holds n, each of a draw and a list that are there.
+    pub unsafe fn check_guesses(
+        &self,
+        s: Stream,
+        (logits, v): (u64, usize),
+        (draws, cuts): (u64, u64),
+        (checks, lists): (u64, u64),
+        n: usize,
+        (maxv, tok): (u64, u64),
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        if v > CHECKED_ROW {
+            return err(format!("guesses checked by a row of {v} logits, where the kernel reads {CHECKED_ROW}"));
+        }
+        launch!(self.check_guesses, [n as u32, 1, 1], [1024, 1, 1], s; logits, v as i32, draws, cuts, checks, lists, maxv, tok)
+    }
+
+    /// The guesses of `n` sequences drawn behind a pass of a drafter (the guess_rows kernel): each at the row that `src` names as `step_ids` reads it (0: sequence i's is row i), among the row's candidates
+    /// `cand` and `val` (`topk_rows`), by its ask (`asks`, a `sampler::GuessAsk` each) with the number in `points` that is for the token `guess` + 2 after its position in `pos` (0: for its first number's).
+    /// Into `tok`, in the place of the row's largest, and `sums` (f64; 0: not kept) 1 over the guess's share of what it was drawn from; and what that was into `lists` (a `sampler::GuessList` each; 0: none),
+    /// at the place that the ask names.
+    ///
+    /// # Safety
+    /// The lists hold n sequences on the device and the numbers their asks name; `cand` and `val` `TOPK` for every row named, `tok` and `sums` a value.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn guess_rows(
+        &self,
+        s: Stream,
+        (cand, val): (u64, u64),
+        src: u64,
+        (asks, points): (u64, u64),
+        (pos, guess): (u64, usize),
+        n: usize,
+        (tok, sums): (u64, u64),
+        lists: u64,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        launch!(self.guess_rows, [n as u32, 1, 1], [TOPK as u32, 1, 1], s; cand, val, src, asks, points, pos, guess as i32, tok, sums, lists)
     }
 
     /// A query's bins of the row of `v` at `row` (floats: logits, or W's), into `out` (`DRAW_BINS_BYTES`: 256 counts, u32, then 256 weights, least and greatest keys, u64).
@@ -802,9 +929,154 @@ impl ProcGpu {
     }
 }
 
+/// Where the lists of the changed rows are on the GPU, as `lay_rows` takes them: the head rows, where each one's entries begin (and the last one's end), the masks, the entries with their biases, and
+/// the penalties.
+struct LaidAt {
+    src: u64,
+    from: u64,
+    mask: u64,
+    ent: u64,
+    bias: u64,
+    scal: u64,
+}
+
+/// Where `LaidRows` writes them, in u32 words from the start, for `n` rows of `words` mask words and `ents` entries in all, the penalties and the entries on 16 bytes; and the words in all.
+fn laid_layout(n: usize, words: usize, ents: usize) -> ([usize; 6], usize) {
+    let from = n;
+    let scal = (from + n + 1).next_multiple_of(4);
+    let mask = scal + 4 * n;
+    let ent = (mask + words * n).next_multiple_of(4);
+    let bias = ent + 4 * ents;
+    ([0, from, mask, ent, bias, scal], bias + ents)
+}
+
+/// What requests change put on the head rows of a step on the GPU, for the tokens that the step chooses itself (`Kern::lay_rows`; `sched::ModelStep::lay`, `choose`). `ProcGpu` makes such rows beside the
+/// step's own, for a draw that the host makes and that may ask for the model's row too; here nobody asks for that one any more, so the row itself is changed and no room for a second is taken.
+pub struct LaidRows {
+    vocab: usize,
+    /// A row's mask words: its flag and its V / 32 words of bits.
+    words: usize,
+    /// The rows' lists (`laid_layout`), on the device and in pinned memory.
+    input: Buf,
+    stage: Option<Pinned>,
+}
+
+/// The entries a row that `LaidRows::reserve` makes room for: a reply's own tokens under a penalty, before the room has to grow.
+const LAID_ENTRIES: usize = 256;
+
+impl LaidRows {
+    pub fn new(vocab: usize) -> LaidRows {
+        LaidRows { vocab, words: 1 + vocab.div_ceil(32), input: Buf::none(), stage: None }
+    }
+
+    /// Room for the changes of `rows` rows, so that a request finds it made.
+    pub fn reserve(&mut self, rows: usize) -> Result<()> {
+        self.room(laid_layout(rows, self.words, LAID_ENTRIES * rows).1)
+    }
+
+    fn room(&mut self, words: usize) -> Result<()> {
+        if self.input.bytes < 4 * words || self.stage.is_none() {
+            (self.input, self.stage) = (Buf::none(), None);
+            self.input = Buf::new(4 * words)?;
+            self.stage = Some(Pinned::new(4 * words)?);
+        }
+        Ok(())
+    }
+
+    /// The changes `rows` (a head row of the step, and what is put on it) queued on the stream: each of those rows of `logits` is then the row its request's draw sees, and its largest and that one's
+    /// token are at its place in `maxv` and `tok`.
+    ///
+    /// # Safety
+    /// `logits` (the vocabulary's floats a row), `maxv` and `tok` hold the head rows named, each once, all live and on the engine's stream; the stream has run what the last call queued.
+    pub unsafe fn queue(&mut self, kern: &Kern, dev: &Dev, rows: &[(usize, &Resolved)], logits: u64, (maxv, tok): (u64, u64)) -> Result<()> {
+        let (n, words) = (rows.len(), self.words);
+        if n == 0 {
+            return Ok(());
+        }
+        let ents: usize = rows.iter().map(|r| r.1.entries.len()).sum();
+        let ([src, from, mask, ent, bias, scal], total) = laid_layout(n, words, ents);
+        self.room(total)?;
+        let stage = self.stage.as_mut().expect("made above");
+        let host = stage.ptr;
+        laid_words(&mut stage.as_slice_mut::<u32>()[..total], rows, words)?;
+        let (s, inp) = (dev.stream, self.input.ptr);
+        copy_h2d_async(inp, host as *const _, 4 * total, s)?;
+        let at = |o: usize| inp + 4 * o as u64;
+        let lists = LaidAt { src: at(src), from: at(from), mask: at(mask), ent: at(ent), bias: at(bias), scal: at(scal) };
+        kern.lay_rows(s, (logits, self.vocab), n, &lists, words, (maxv, tok))
+    }
+}
+
+/// `LaidRows`' lists of `rows` written into `st` as `laid_layout` places them.
+fn laid_words(st: &mut [u32], rows: &[(usize, &Resolved)], words: usize) -> Result<()> {
+    let ents: usize = rows.iter().map(|r| r.1.entries.len()).sum();
+    let ([src, from, mask, ent, bias, scal], _) = laid_layout(rows.len(), words, ents);
+    let mut k = 0;
+    for (i, &(head, r)) in rows.iter().enumerate() {
+        st[src + i] = head as u32;
+        st[from + i] = k as u32;
+        st[scal + 4 * i..scal + 4 * i + 4].copy_from_slice(&[r.repetition.to_bits(), r.presence.to_bits(), r.frequency.to_bits(), 0]);
+        let m = mask + i * words;
+        st[m] = r.words.is_some() as u32;
+        match &r.words {
+            Some(w) if w.len() == words - 1 => st[m + 1..m + words].copy_from_slice(w),
+            Some(_) => return err("a row's mask not of the vocabulary"),
+            None => {}
+        }
+        for e in &r.entries {
+            if e.rescue {
+                st[m + 1 + e.token as usize / 32] |= 1 << (e.token % 32);
+            }
+            let flags = e.bias.is_some() as u32 | (e.seen as u32) << 1 | (e.rescue as u32) << 2;
+            st[ent + 4 * k..ent + 4 * k + 4].copy_from_slice(&[e.token, i as u32, flags, e.said]);
+            st[bias + k] = e.bias.unwrap_or(0.0).to_bits();
+            k += 1;
+        }
+    }
+    st[from + rows.len()] = k as u32;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lists `lay_rows` reads are apart from one another, those of four words a value on 16 bytes, and hold each row's changes: its entries from its own place on, and in its mask the bit of a token
+    /// that is put back.
+    #[test]
+    fn the_changes_of_rows_are_where_the_kernel_reads_them() {
+        use crate::sampler::Entry;
+        let e = |token: u32, bias: Option<f32>, said: u32, rescue: bool| Entry { token, bias, seen: false, said, rescue };
+        let row = |words: Option<Vec<u32>>, entries: Vec<Entry>| Resolved { words, entries, repetition: 1.5, presence: 0.25, frequency: 0.0 };
+        let (a, b, c) =
+            (row(Some(vec![0b100, 0, 7]), vec![e(40, None, 0, true)]), row(None, vec![e(3, Some(2.0), 0, false), e(9, None, 4, false)]), row(None, vec![]));
+        let rows = [(5usize, &a), (0, &b), (2, &c)];
+        let words = 4;
+        let ([src, from, mask, ent, bias, scal], total) = laid_layout(3, words, 3);
+        let mut at = [(src, 3), (from, 4), (mask, 3 * words), (ent, 12), (bias, 3), (scal, 12), (total, 0)];
+        at.sort_unstable();
+        assert!(at.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0) && ent % 4 == 0 && scal % 4 == 0, "{at:?}");
+        let mut st = vec![u32::MAX; total];
+        laid_words(&mut st, &rows, words).unwrap();
+        assert_eq!((&st[src..src + 3], &st[from..from + 4]), (&[5, 0, 2][..], &[0, 1, 3, 3][..]));
+        assert_eq!(st[mask..mask + words], [1, 0b100, 1 << 8, 7]);
+        assert_eq!((st[mask + words], st[mask + 2 * words]), (0, 0));
+        assert_eq!(st[ent..ent + 12], [40, 0, 4, 0, 3, 1, 1, 0, 9, 1, 0, 4]);
+        assert_eq!(st[bias + 1], 2f32.to_bits());
+        assert_eq!(st[scal + 4..scal + 8], [1.5f32.to_bits(), 0.25f32.to_bits(), 0, 0]);
+        assert!(laid_words(&mut vec![0; laid_layout(1, 9, 1).1], &rows[..1], 9).is_err(), "a mask of another vocabulary");
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_check_leaves_a_kernel_out_only_on_a_gpu_that_never_takes_it() {
+        // (it fits, to the last byte: it is checked, on every GPU)
+        assert!([true, false].iter().all(|&takes| no_room(101_376, 101_376, takes).is_none()));
+        let (held, line) = no_room(139_520, 101_376, false).unwrap();
+        assert!(held && line == "     not on this GPU, 139520 bytes of shared memory a block of 101376:");
+        let (held, line) = no_room(139_520, 101_376, true).unwrap();
+        assert!(!held && line.starts_with("FAIL "), "a GPU that takes it has to have room for it");
+    }
 
     /// No two tiles go by one name, and each tile's name is a kernel kernels/engine.cu defines (the launch's type is the build's, made from that source; the name
     /// is what a product's choice is logged and overridden by).

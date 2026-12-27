@@ -1,0 +1,2 @@
+- `/variants` in `glyd code` lists what the model's own chat template can do of its thinking: `none` and `thinking` where it has a switch, `low`, `medium` and `high` where it takes how much, and nothing where there is nothing to choose. A model that thinks before it edits takes longer to answer. A session begins as the template has it.
+- `GET /v1/glyd/info` says in `chat_template.enable_thinking` what the model's chat template does where a request does not say: `on`, `off`, or `model` where it leaves it to the model; null where it has no such switch.

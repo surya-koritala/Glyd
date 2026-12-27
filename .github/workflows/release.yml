@@ -15,7 +15,7 @@ name: Release
 #                   release-gpu.yml (that file's identity, which every released verifier of the engine's files names: see its comment)
 #                   (code/released.txt says whether a release has any of this: while it says no, the job makes nothing in a release and a rehearsal, and the
 #                   job `release` stops where it finds a file of it)
-#   release         the 76 files checked (91 with Glyd Code's: names, sha256, signatures as the installers check them), attached to the GitHub release, which
+#   release         the 76 files checked (91 with Glyd Code's: names, sha256, signatures as the installers check them, NOTICE in every package), attached to the GitHub release, which
 #                   is made a draft first where there is none and published once every file is there
 #   pypi            glyd on PyPI by trusted publishing (pypi.org trusts this file in the `pypi` environment; no token)
 #   docker          the images ghcr.io/surya-koritala/glyd:VERSION (the engine) and :VERSION-cpu, amd64 and arm64, built from the release's own files and
@@ -319,7 +319,7 @@ jobs:
           if [ -f target/release/glyd-tray ]; then cp target/release/glyd-tray "$DIR/"; fi
           cp target/release/libglyd_store.* target/release/libglyd.* "$DIR/" 2>/dev/null || true
           rm -f "$DIR"/*.d "$DIR"/*.rlib
-          cp include/glyd.h LICENSE README.md "$DIR/"
+          cp include/glyd.h LICENSE NOTICE README.md "$DIR/"
           tar -czf "$DIR.tar.gz" "$DIR"
           (shasum -a 256 "$DIR.tar.gz" 2> /dev/null || sha256sum "$DIR.tar.gz") > "$DIR.tar.gz.sha256"
       - name: "The PyPI wheel (cargo xtask wheel: the glyd program as the wheel's one script, no Python code)"
@@ -612,15 +612,16 @@ jobs:
           ! grep -qiE 'amdhip|rccl|cuda|glyd_gpu' <<< "$needed" || { echo "it links a GPU library, which it is to open by name"; exit 1; }
           d="glyd-engine-rocm-v$VERSION-linux-x86_64"
           mkdir -p "out/$d" fetched/out/rocm
-          cp "$f" target-rocm/release/glyd-store glyd-engine/LICENSE "out/$d/"
+          cp "$f" target-rocm/release/glyd-store glyd-engine/LICENSE NOTICE "out/$d/"
           ln -s glyd "out/$d/glyd-engine"
           cp -a "out/$d/." fetched/out/rocm/
           tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
           # (each generation's kernels as a file of its own, as the release has NVIDIA's: what `glyd backend install` takes)
           "$f" backend export out
           (cd out && for t in *.tar.gz; do sha256sum "$t" | tee "$t.sha256"; done)
+          bash .github/scripts/notice-in-packages.sh out
       - name: The image (AMD's HIP runtime and this program), built and run
-        run: GLYD_FETCHED="$PWD/fetched" bash docker/check.sh rocm "$VERSION" glyd-rocm
+        run: GLYD_FETCHED="$PWD/fetched" GLYD_NOTICE="$PWD/NOTICE" bash docker/check.sh rocm "$VERSION" glyd-rocm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rocm-linux-x86_64
@@ -631,7 +632,7 @@ jobs:
 
   engine-bundle:
     # The engine's tarball for each Linux architecture, what install.sh puts beside the compression program on Linux with an NVIDIA GPU: glyd with the engine
-    # linked, glyd-engine as a link to it, LICENSE. Its GPU kernels are in the program, which loads no GPU library: none ships beside it, and this fails where
+    # linked, glyd-engine as a link to it, LICENSE and NOTICE. Its GPU kernels are in the program, which loads no GPU library: none ships beside it, and this fails where
     # the tarball holds one or the program links one. The very program the engine job built (its sha256 checked again), packed on a machine with no CUDA.
     name: Engine tarball ${{ matrix.name }}
     needs: [plan, engine]
@@ -650,13 +651,15 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
-          sparse-checkout: glyd-engine/LICENSE
+          sparse-checkout: |
+            glyd-engine/LICENSE
+            /NOTICE
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: glyd-engine-${{ matrix.name }}
           path: engine
-      - name: The tarball (glyd with the engine linked, glyd-engine as a link to it, LICENSE; no GPU library) and its sha256
+      - name: The tarball (glyd with the engine linked, glyd-engine as a link to it, LICENSE, NOTICE; no GPU library) and its sha256
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           NAME: ${{ matrix.name }}
@@ -672,6 +675,7 @@ jobs:
             if [ "$kind" = core ]; then cp engine/glyd-core "out/$d/glyd"; else cp engine/glyd "out/$d/glyd"; fi
             cp engine/glyd-tray "out/$d/"
             cp glyd-engine/LICENSE "out/$d/LICENSE"
+            cp NOTICE "out/$d/NOTICE"
             chmod +x "out/$d/glyd" "out/$d/glyd-tray"
             # (the engine's old command: this program under that name, which it takes for the engine's command line; install.sh and ibis/tools/install.sh copy it)
             ln -s glyd "out/$d/glyd-engine"
@@ -822,6 +826,7 @@ jobs:
             Copy-Item $from "out\$d\glyd.exe"; Copy-Item $from "out\$d\glyd-engine.exe"
             Copy-Item target\release\glyd-tray.exe "out\$d\glyd-tray.exe"
             Copy-Item glyd-engine\LICENSE "out\$d\LICENSE"
+            Copy-Item NOTICE "out\$d\NOTICE"
             Compress-Archive -Path "out\$d" -DestinationPath "out\$d.zip"
             $h = (Get-FileHash "out\$d.zip" -Algorithm SHA256).Hash.ToLower()
             "$h  $d.zip" | Set-Content -NoNewline "out\$d.zip.sha256"
@@ -835,7 +840,7 @@ jobs:
           if ($errs.Count) { $errs | ForEach-Object { Write-Host "scripts\install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }; throw 'scripts\install.ps1 does not parse' }
           $env:GLYD_VERSION = $env:VERSION; $env:GLYD_RELEASE_URL = (Resolve-Path out).Path; $env:GLYD_HOME = Join-Path $PWD 'install-test'; $env:GLYD_NO_PATH = '1'
           & .\scripts\install.ps1
-          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine') {
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine', 'NOTICE-engine') {
             if (-not (Test-Path (Join-Path $env:GLYD_HOME $f))) { throw "the installer did not put $f in $env:GLYD_HOME" }
           }
           # (glyd --version says the version as Cargo spells it: 0.39.0-rc.2 for the files' 0.39.0rc2)
@@ -852,7 +857,7 @@ jobs:
           if ($m -notmatch 'the service is not installed' -or $m -notmatch 'Quit this icon') { throw "glyd tray --print on the install says: $m" }
           # and -Uninstall takes out what the install put in
           & .\scripts\install.ps1 -Uninstall
-          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine') {
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine', 'NOTICE-engine') {
             if (Test-Path (Join-Path $env:GLYD_HOME $f)) { throw "install.ps1 -Uninstall left $f in $env:GLYD_HOME" }
           }
           # (doctor exits 1 here, rightly: this runner has no GPU. The step's result is the checks above, not doctor's exit code, which pwsh would return)
@@ -1079,6 +1084,8 @@ jobs:
             glyd-engine/models.json
             CHANGELOG.md
             code/released.txt
+            /NOTICE
+            .github/scripts/notice-in-packages.sh
           sparse-checkout-cone-mode: false
           path: src
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -1132,6 +1139,8 @@ jobs:
           gh attestation verify "glyd-$LABEL-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "$GITHUB_REF" > /dev/null
           gh attestation verify "glyd-engine-v$VERSION-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release-gpu.yml" --source-ref "$GITHUB_REF" > /dev/null
           echo "the $count files are a release's: names, sha256, signatures and provenance checked"
+      - name: NOTICE in every package (the credits of others' work, which their licences ask to go along)
+        run: bash src/.github/scripts/notice-in-packages.sh out
       - name: The release's notes (a draft made by hand keeps its own)
         run: |
           set -euo pipefail
@@ -1271,6 +1280,8 @@ jobs:
         env:
           GLYD_RELEASE_DIR: ${{ needs.plan.outputs.publish != 'true' && format('{0}/rel', github.workspace) || '' }}
           GLYD_VERIFY_REF: ${{ github.ref }}
+          # (the repository's: a checkout of one folder has the files at the top beside it)
+          GLYD_NOTICE: ${{ github.workspace }}/NOTICE
         run: bash docker/check.sh "$TARGET" "$V" glyd-image
       - name: Push VERSION[-cpu|-cuda13]-ARCH
         if: needs.plan.outputs.publish == 'true'

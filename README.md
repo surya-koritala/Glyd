@@ -68,7 +68,8 @@ serving, tools and troubleshooting.
 | **hummingbird** | 2 to 3 on experts, or on a dense model's matrices | no | mixture-of-experts layers: the busiest experts at 3 bits, the rest at 2; a dense model's attention and MLP matrices at 3 or 2 bits by how much each loses, made by its first run at the level |
 
 The planner picks the best level that fits: penguin where the model fits, else the highest lossy level that does. Ask for
-one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
+one with a tag: `glyd run granite4.2:3b:wren`. A mixture of experts may hold what is neither an
+expert nor a feed-forward at more bits than its level's (Nemotron at wren: six); the load's line and `glyd fit` say so. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
 
 ## Supported hardware
 

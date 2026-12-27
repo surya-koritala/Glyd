@@ -192,32 +192,39 @@ __device__ __forceinline__ void moe_down_rows_many(const bf16* a, const int* pla
 
 extern "C" __global__ void __launch_bounds__(256) moe_down_rows4(const bf16* a, const int* plan, const long long* ids, const unsigned char* data, const unsigned char* scales, long long data_stride, long long scale_stride, float* part,
                                                                  int E, int inter, int hidden) {
+    waits_first();
     moe_down_rows_one<4>(a, plan, ids, data, scales, data_stride, scale_stride, part, E, inter, hidden);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_rows5(const bf16* a, const int* plan, const long long* ids, const unsigned char* data, const unsigned char* scales, long long data_stride, long long scale_stride, float* part,
                                                                  int E, int inter, int hidden) {
+    waits_first();
     moe_down_rows_one<5>(a, plan, ids, data, scales, data_stride, scale_stride, part, E, inter, hidden);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_rows6(const bf16* a, const int* plan, const long long* ids, const unsigned char* data, const unsigned char* scales, long long data_stride, long long scale_stride, float* part,
                                                                  int E, int inter, int hidden) {
+    waits_first();
     moe_down_rows_one<6>(a, plan, ids, data, scales, data_stride, scale_stride, part, E, inter, hidden);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_rows_shared4(const bf16* a, const int* plan, const long long* ids, const unsigned char* data, const unsigned char* scales, long long data_stride, long long scale_stride, float* part,
                                                                         int E, int inter, int hidden, int share) {
+    waits_first();
     moe_down_rows_many<4>(a, plan, ids, data, scales, data_stride, scale_stride, part, E, inter, hidden, share);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_rows_shared5(const bf16* a, const int* plan, const long long* ids, const unsigned char* data, const unsigned char* scales, long long data_stride, long long scale_stride, float* part,
                                                                         int E, int inter, int hidden, int share) {
+    waits_first();
     moe_down_rows_many<5>(a, plan, ids, data, scales, data_stride, scale_stride, part, E, inter, hidden, share);
 }
 extern "C" __global__ void __launch_bounds__(256) moe_down_rows_shared6(const bf16* a, const int* plan, const long long* ids, const unsigned char* data, const unsigned char* scales, long long data_stride, long long scale_stride, float* part,
                                                                         int E, int inter, int hidden, int share) {
+    waits_first();
     moe_down_rows_many<6>(a, plan, ids, data, scales, data_stride, scale_stride, part, E, inter, hidden, share);
 }
 
 // y [T, hidden] (bf16) = for each token the sum over its k choices c (ids[t k + c] an expert; outside 0 to E - 1: none) of wts[t k + c] times part [t k + c][o], plus extra [t][o] where extra is
 // not null. Block (token, 64 outputs), 256 threads: four groups of 64, group g taking the choices g, g + 4, ...; the groups' sums are added in order, then extra (one rounding at the end).
 extern "C" __global__ void __launch_bounds__(256) moe_rows_sum(const float* part, const float* wts, const long long* ids, bf16* y, int E, int k, int hidden, const float* extra) {
+    waits_first();
     __shared__ float groups[4][64];
     const int t = blockIdx.x, g = threadIdx.x >> 6, o = blockIdx.y * 64 + (threadIdx.x & 63);
     float acc = 0.f;

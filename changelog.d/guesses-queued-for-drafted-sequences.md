@@ -1,0 +1,1 @@
+- A model with a draft head or a draft model makes the later guesses of a step only for the sequences whose guesses are in use. Where a server drafted for a few of many sequences, the GPU made guesses for all of them. No reply changes.

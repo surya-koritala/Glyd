@@ -5,6 +5,8 @@ use crate::runtime::config::ModelConfig;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+pub mod turns;
+
 /// The bytes of a piece a long text's tokens are counted in (`Tok::within_most`).
 const PIECE: usize = 64 << 10;
 
@@ -45,6 +47,8 @@ pub struct Tok {
     segmented: bool,
     /// The tokenizer with no added tokens (`encode_text`), made at the first ask.
     plain: std::sync::OnceLock<Option<Tokenizer>>,
+    /// The pieces of the chats' prompts read before (`encode_turns`).
+    turns: turns::Turns,
 }
 
 impl Tok {
@@ -106,6 +110,7 @@ impl Tok {
             specials: std::sync::OnceLock::new(),
             segmented,
             plain: std::sync::OnceLock::new(),
+            turns: Default::default(),
         })
     }
 

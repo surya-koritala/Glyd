@@ -1,0 +1,1 @@
+- A server that guesses ahead with a model's draft head, or with a block draft model, runs the guesses that are most likely to be kept, over all its users: which ones ride in a step now goes by how sure the draft head is of each, where it went by how often the guesses at the same place had been kept.

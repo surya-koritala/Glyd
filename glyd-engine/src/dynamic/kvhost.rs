@@ -1274,7 +1274,7 @@ impl Dyn {
     pub(super) fn host_before(&mut self, writes: &[(usize, usize, usize)]) -> Result<()> {
         #[cfg(feature = "dev")]
         if let Some(pg) = &self.paged {
-            for (bad, read) in writes.iter().map(|&(slot, at, _)| pg.pages.unwritten(slot, at, self.chunk)) {
+            for (bad, read) in writes.iter().map(|&(slot, at, _)| pg.pages.unwritten(slot, at, self.one)) {
                 super::pages::UNWRITTEN.fetch_add(bad as u64, std::sync::atomic::Ordering::Relaxed);
                 super::pages::WINDOW_READ.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1430,7 +1430,7 @@ impl Dyn {
         let (hx, pg) = (self.host_kv.as_ref()?, self.paged.as_ref()?);
         let ring = |g: usize| hx.shape.groups[g].1.iter().map(|r| r.1.bytes()).sum::<usize>();
         let n = (tokens / BLOCK).min(keys.len());
-        let lacks = pg.pages.lacks(keys, n, self.chunk);
+        let lacks = pg.pages.lacks(keys, n, self.one);
         let mut takes = vec![0usize; pg.pages.groups()];
         lacks.iter().for_each(|l| takes[l.group] += 1);
         // (a recurrent model's states at the start's end, where the GPU keeps none of them: they alone may be what comes back)
@@ -1455,15 +1455,15 @@ impl Dyn {
             keys.iter().map(|&k| host(k).and_then(|b| decode(&hx.shape, k, b).ok()).map_or((0, false), |d| (d.groups(), d.states.is_some()))).collect();
         let has = |g: usize, i: usize| held[i].0 & (1 << g) != 0 || pg.pages.named(g, keys[i]).is_some();
         let n = if self.cuts() {
-            pg.pages.fit_by(keys, self.chunk, has)
+            pg.pages.fit_by(keys, self.one, has)
         } else {
             let kept = |j: usize| self.kept_copy(keys, j).is_some() || held[j - 1].1;
-            super::snaps::hit(keys, self.named.every, BLOCK, kept, |j| pg.pages.fit_by(&keys[..j], self.chunk, has)) / BLOCK
+            super::snaps::hit(keys, self.named.every, BLOCK, kept, |j| pg.pages.fit_by(&keys[..j], self.one, has)) / BLOCK
         };
         if n == 0 {
             return (0, Vec::new());
         }
-        let mut want: Vec<usize> = pg.pages.lacks(keys, n, self.chunk).into_iter().map(|l| l.key).collect();
+        let mut want: Vec<usize> = pg.pages.lacks(keys, n, self.one).into_iter().map(|l| l.key).collect();
         if !self.cuts() && self.kept_copy(keys, n).is_none() {
             want.push(n - 1);
         }
@@ -1496,7 +1496,7 @@ impl Dyn {
             return alone(self);
         }
         self.settle_slot(t)?;
-        let (n, chunk) = (to / BLOCK, self.chunk);
+        let (n, chunk) = (to / BLOCK, self.one);
         let pg = self.paged.as_mut().expect("paged");
         let lacks = pg.pages.lacks(keys, n, chunk);
         if !pg.pages.hold_named(t, keys, n, chunk) {
