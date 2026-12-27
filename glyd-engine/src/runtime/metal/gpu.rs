@@ -84,6 +84,7 @@ pub const KERNELS: &[&str] = &[
     "gq_gather",
     "gq_rows_unpack",
     "gq_rows_product",
+    "gq_rows_gather",
     "gq_cb_decode",
     "gq_cb_product",
     "gq_affine_embed",
@@ -1207,6 +1208,41 @@ impl Pass<'_> {
             self.run("gq_rows_product", &a, (c / 32, tokens, 1))?;
         }
         Ok(())
+    }
+
+    /// The experts' gather of a row layout: P [r, c] the packs of `of.experts` experts one after another; y [pairs, c], each pair its row of x times its
+    /// expert's pack [r / experts, c].
+    pub fn gq_rows_gather(&mut self, x: &Buf, p: &RowsRef, y: &Buf, of: &Pairs) -> Result<()> {
+        let RowsRef { data, blocks, bits, r, c } = *p;
+        if !(4..=6).contains(&bits) || c == 0 || c % 32 != 0 {
+            return err(format!("Metal gq_rows_gather: a row layout of {bits} bits and {c} columns"));
+        }
+        let (stride, inputs) = (glyd_gpu::pack::rows_stride(bits, c), of.rows("gq_rows_gather", r)?);
+        let &Pairs { ids, n, experts, each, .. } = of;
+        need(
+            "gq_rows_gather",
+            &[
+                (data, 0, sz(&[r, stride]), "rows"),
+                (blocks, 0, sz(&[2, r, c / 32]), "scales"),
+                (x, 0, sz(&[4, n / each, inputs]), "input"),
+                (ids, 0, sz(&[4, n]), "experts"),
+                (y, 0, sz(&[4, n, c]), "output"),
+            ],
+        )?;
+        let a = [
+            Arg::B(x),
+            Arg::B(data),
+            Arg::B(blocks),
+            Arg::B(y),
+            Arg::B(ids),
+            Arg::U32(u(inputs)?),
+            Arg::U32(u(c)?),
+            Arg::U32(bits),
+            Arg::U32(u(stride)?),
+            Arg::U32(u(experts)?),
+            Arg::U32(u(each)?),
+        ];
+        self.run("gq_rows_gather", &a, (c / 32, n, 1))
     }
 
     /// A codebook row pack W [n, c] (`bits` 3 or 2): y = x W^T (x [tokens, c], y [tokens, n]), or turned y = x W (x [tokens, n], y [tokens, c]);
