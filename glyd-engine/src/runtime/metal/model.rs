@@ -1886,13 +1886,12 @@ pub(crate) mod tests {
     pub fn f32_reference(dir: &Path, c: &ModelConfig) -> RefModel {
         let (mut d, _) = crate::runtime::describe::describe_dir_of(dir, c).unwrap();
         d.desc.f32_over_bf16_keys();
-        let mut held: HashMap<String, (Vec<usize>, glyd_gpu::save::Values)> = HashMap::new();
+        let mut held = crate::runtime::cpu::Decoded::new();
         glyd_gpu::save::decoded_each(dir, 8, &glyd_gpu::save::Decoder::Cpu, &mut |n, s, v| {
             held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
         })
         .unwrap();
-        let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
-        RefModel::load(&d, &src).unwrap()
+        RefModel::load(&d, &|n| crate::runtime::cpu::saved_tensor(&held, n)).unwrap()
     }
 
     /// How many of the keys and values the sequence in slot `s` of `m` holds are another bf16 than those of the same tokens in slot 0 of `whole`.
