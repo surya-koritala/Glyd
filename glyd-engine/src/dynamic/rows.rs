@@ -779,12 +779,12 @@ pub fn set_exact(on: bool) {
 /// Why this process's model reads no images or clips although its config says it could (`set_media_off`), in the words a refusal of one adds.
 static MEDIA_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Its words where the towers are left off for exact replies (`Dyn::see_with`): the model is served for text.
-pub(super) const MEDIA_OFF_EXACT: &str = " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)";
+/// Its words where the towers are left off for exact replies (`Dyn::see_with`, `metal::MetalModel`): the model is served for text.
+pub(crate) const MEDIA_OFF_EXACT: &str = " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)";
 
 /// This process's model is served for text alone, for the reason `why`: a request with an image or a clip is refused with it after the text-only words
 /// (`media_off_note`). The first reason said stands.
-pub(super) fn set_media_off(why: String) {
+pub(crate) fn set_media_off(why: String) {
     let _ = MEDIA_OFF.set(why);
 }
 

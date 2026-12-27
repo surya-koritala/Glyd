@@ -1681,6 +1681,31 @@ impl Prep {
         })
     }
 
+    /// How the images are read, in words for the lines a loading model writes.
+    pub fn said(&self) -> String {
+        let most = self.most_tokens();
+        match (&self.tiles, &self.slices) {
+            _ if self.views.is_some() => {
+                let c = self.views.expect("matched");
+                let alone = if c.each { "" } else { " of an image alone in its prompt" };
+                format!("as an overview of {0} x {0} pixels and up to {1} crops of {2} x {2}{alone}, up to {most} tokens an image", c.whole, c.most, c.side)
+            }
+            _ if self.crops.is_some() => {
+                let c = self.crops.expect("matched");
+                format!("as an overview of {0} x {0} pixels and crops of {1} x {1}, up to {most} tokens an image", c.whole, c.side)
+            }
+            _ if self.pages.is_some() => {
+                let cut = self.pages.as_ref().expect("matched");
+                format!("as pages of up to {} tiles of {1} x {1} pixels, up to {most} tokens each", cut.most_tiles(), cut.side)
+            }
+            (Some((t, _)), _) => format!("as tiles of {0} x {0} pixels, up to {most} tokens each", t.side),
+            (_, Some((s, _))) => {
+                format!("as a thumbnail and up to {} slices of about {1} x {1} pixels each, up to {most} tokens an image", s.most, s.scale)
+            }
+            (None, None) => format!("up to {} pixels each ({most} tokens)", self.max_pixels),
+        }
+    }
+
     /// The most tokens an image is in the text.
     pub fn most_tokens(&self) -> usize {
         if let Some(c) = &self.tokens {

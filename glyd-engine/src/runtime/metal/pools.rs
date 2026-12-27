@@ -1,6 +1,6 @@
 //! The launches of `pools.metal`: a sparse attention's index keys, the keys of their pools, the pools' scores and the choice among them. Each launcher holds
 //! every buffer to the bytes its kernel's loops reach and every number to what the kernel divides by or indexes with, before the kernel runs.
-use super::gpu::{below, need, sz, u, Arg, Buf, Pass};
+use super::gpu::{below, need, sz, u, Arg, Buf, Pass, Three};
 use super::launch::NormShape;
 use crate::ffi::{err, Result};
 use std::ops::Range;
@@ -64,7 +64,8 @@ impl Pass<'_> {
     }
 
     /// The keys of the pools `which`, out [pools, d], of the positions' keys (and gates, with the places' terms `ape` [block, d]) in their caches of `ctx`
-    /// positions; normed by `norm` (its numbers, its weight and bias), then turned by the frequencies `inv`.
+    /// positions; normed by `norm` (its numbers, its weight and bias), then turned by the frequencies `inv`, by the three positions of its first place where
+    /// the sequence has pictures.
     #[allow(clippy::too_many_arguments)]
     pub fn pool(
         &mut self,
@@ -72,7 +73,7 @@ impl Pass<'_> {
         keys: &Buf,
         gates: Option<(&Buf, Option<&Buf>)>,
         norm: Option<(&NormShape, Option<&Buf>, Option<&Buf>)>,
-        inv: Option<&Buf>,
+        inv: Option<(&Buf, Option<Three>)>,
         out: &Buf,
         which: Range<usize>,
         ctx: usize,
@@ -89,6 +90,13 @@ impl Pass<'_> {
         }
         let (held, own) = (sz(&[4, which.end, s.block, s.d]), sz(&[4, s.d]));
         need("kind_pool", &[(keys, 0, held, "keys"), (out, 0, sz(&[4, which.end, s.d]), "pools")])?;
+        let (inv, three) = (inv.map(|i| i.0), inv.and_then(|i| i.1));
+        if let Some(t) = three {
+            t.held(s.dim)?;
+            if t.ctx < ctx {
+                return err(format!("Metal kind_pool: the three positions of {} places of {ctx}", t.ctx));
+            }
+        }
         let none = |b: Option<&Buf>, bytes: usize| if b.is_some() { bytes } else { 0 };
         let (g, ape) = (gates.map(|g| g.0), gates.and_then(|g| g.1));
         let (w, b) = (norm.and_then(|n| n.1), norm.and_then(|n| n.2));
@@ -109,10 +117,11 @@ impl Pass<'_> {
         };
         let (kind, mode, eps) = norm.map_or((3, 0, 0.0), |n| (n.0.kind, n.0.mode, n.0.eps));
         let mut words = vec![u(s.d)?, u(s.block)?, u(which.start)?, form, ape.is_some() as u32, kind, mode, b.is_some() as u32];
-        words.extend([u(s.dim)?, u(s.at)?, s.style, eps.to_bits(), s.af.to_bits()]);
+        words.extend([u(s.dim)?, u(s.at)?, s.style, three.is_some() as u32, eps.to_bits(), s.af.to_bits()]);
         let a = [g, ape, w, b, inv].map(|o| Arg::B(o.unwrap_or(keys)));
         let [g, ape, w, b, inv] = a;
-        self.run("kind_pool", &[Arg::B(keys), g, ape, w, b, inv, Arg::B(out), Arg::Words(&words)], (n, 1, 1))
+        let (turns, axis) = three.map_or((keys, keys), |t| (t.turns, t.axis));
+        self.run("kind_pool", &[Arg::B(keys), g, ape, w, b, inv, Arg::B(out), Arg::Words(&words), Arg::B(turns), Arg::B(axis)], (n, 1, 1))
     }
 
     /// out [tokens, lists, pools]: the scores, by the run's rows `rows`, of the pools each token may choose among (`ScoreShape`); q the batch's index queries

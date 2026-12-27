@@ -33,6 +33,8 @@ pub mod saved;
 #[cfg(target_os = "macos")]
 pub mod seam;
 #[cfg(target_os = "macos")]
+pub mod sight;
+#[cfg(target_os = "macos")]
 pub mod stage;
 #[cfg(target_os = "macos")]
 mod streams;

@@ -2,7 +2,8 @@
 //! lacks. As `takes` it reads descriptions alone, so every system's build answers it. Its tests hold every tower of the recorded releases, made small, to the CPU
 //! reference stage by stage and whole (a Mac's build), and a part that none of them has is not named in `RUNS`.
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::{PatchEmbed, TowerDesc, TowerMixer, TowerOut, VisionDesc};
+use crate::runtime::describe::Described;
+use crate::runtime::kinds::{Block, Body, ImagePositions, Mixer, PatchEmbed, Residual, Rope, TowerDesc, TowerMixer, TowerOut, VisionDesc};
 
 /// The parts of a tower the backend runs, each held to the CPU reference in a small tower that has it.
 pub const RUNS: &[&str] = &[
@@ -152,6 +153,71 @@ pub fn runs(parts: &[&str]) -> Result<()> {
         return Ok(());
     }
     err(format!("a Mac's GPU does not read this model's pictures yet: its vision tower has {}", lacks.join(" and ")))
+}
+
+/// How a picture's rows go into the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Way {
+    /// The text's rows turn by three positions a token (`kinds::Rope::mrope`); else by their places in the sequence.
+    pub turned: bool,
+    /// The layers of the text its sets of rows go before, the first of them the text's first, its tokens' rows taken out; None: the one set is written over its
+    /// tokens' embeddings, before their norm.
+    pub before: Option<Vec<usize>>,
+}
+
+/// What each refusal of `way` begins with.
+const NOT_READ: &str = "a Mac's GPU does not read this model's pictures yet: ";
+
+/// How the pictures of the model `d` are read by the Metal backend; None: a model with no tower. Refused in words where a part of the tower, the rows' positions
+/// or the layers they go before are none it runs.
+pub fn way(d: &Described) -> Result<Option<Way>> {
+    let (turned, before, out) = match (&d.tower, &d.desc.vision) {
+        (Some(t), _) => {
+            runs(&parts(t))?;
+            let turned = match t.splice.positions {
+                ImagePositions::Sequence | ImagePositions::Lines => false,
+                ImagePositions::Canvas | ImagePositions::Rows | ImagePositions::Grid => true,
+                ImagePositions::Pages { .. } => return err(format!("{NOT_READ}they are pages, and a page's rows turn by the page's own place")),
+            };
+            (turned, t.set_layers(), t.projector.out())
+        }
+        (None, Some(v)) => {
+            runs(&vit_parts(v))?;
+            (true, (!v.deep.is_empty()).then(|| (0..v.sets()).collect()), v.out)
+        }
+        (None, None) => return Ok(None),
+    };
+    if out != d.desc.hidden {
+        return err(format!("a vision tower whose rows are {out} wide, where the text's are {}", d.desc.hidden));
+    }
+    let ropes: Vec<&Rope> = d.desc.blocks.iter().filter_map(rope).collect();
+    if turned && (ropes.is_empty() || ropes.iter().any(|r| r.mrope.is_none())) {
+        return err(format!("{NOT_READ}their rows turn by three positions, and a rotary of its text has one"));
+    }
+    if let Some(at) = &before {
+        // (the sets go into a residual of one row a token, which nothing at the embedding is made of)
+        let plain = |b: &Block| {
+            let own = matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.v_res);
+            !own && !matches!(b.residual, Residual::Streams(_) | Residual::GatedStreams(_)) && (at.len() == 1 || !matches!(b.residual, Residual::DepthMix(_)))
+        };
+        let embed = &d.desc.embed;
+        if at.first() != Some(&0) || embed.streams > 1 || embed.per_layer.is_some() || embed.ngram.is_some() || !d.desc.blocks.iter().all(plain) {
+            return err(format!("{NOT_READ}their rows go in after the embedding, which other layers of its text are made of"));
+        }
+        if at.len() > 1 && d.looped.is_some() {
+            return err(format!("{NOT_READ}their rows go in before later layers of a text whose layers run more than once"));
+        }
+    }
+    Ok(Some(Way { turned, before }))
+}
+
+/// The rotary of a block's attention.
+fn rope(b: &Block) -> Option<&Rope> {
+    match &b.body {
+        Body::Mixer(Mixer::Attention(a)) => a.rope.as_ref(),
+        Body::Mixer(Mixer::Mla(m)) => m.rope.as_ref(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

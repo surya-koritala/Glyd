@@ -70,6 +70,7 @@ pub const KERNELS: &[&str] = &[
     "silu_mul",
     "add_scaled",
     "rope",
+    "rope_three",
     "take_chosen",
     "largest",
     "kv_store",
@@ -334,6 +335,25 @@ pub enum Arg<'a> {
     F32(f32),
     /// A kernel's struct of numbers of four bytes each, in order.
     Words(&'a [u32]),
+}
+
+/// The three positions each place of a sequence with pictures has, [ctx, 3] of i32 (a time, a row, a column), and which of them angle i turns by, [dim / 2].
+#[derive(Clone, Copy)]
+pub struct Three<'a> {
+    pub turns: &'a Buf,
+    pub ctx: usize,
+    pub axis: &'a Buf,
+}
+
+impl Three<'_> {
+    /// Refused where the buffers are too small for a rotary of `dim` values, or an angle turns by a fourth position.
+    pub fn held(&self, dim: usize) -> Result<()> {
+        need("rope_three", &[(self.turns, 0, sz(&[12, self.ctx]), "three positions a place"), (self.axis, 0, sz(&[4, dim / 2]), "axes")])?;
+        match self.axis.read::<u32>()[..dim / 2].iter().find(|&&a| a > 2) {
+            Some(a) => err(format!("Metal rope_three: an angle by position {a} of three")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// An attention's shape: query heads, key heads, a key's and a value's width, the scores' factor.
@@ -940,8 +960,8 @@ impl Pass<'_> {
         self.run("add_scaled", &[Arg::B(x), Arg::B(o), Arg::U32(u(n)?), Arg::F32(s)], over(n))
     }
 
-    /// The rotary of `heads` heads of `hd` values of each of `tokens` tokens of x, `dim` of each head from its `at`th on (`inv` [dim / 2]), to the positions
-    /// in `pos`.
+    /// The rotary of `heads` heads of `hd` values of each of the tokens `rows` of x, `dim` of each head from its `at`th on (`inv` [dim / 2]), to the positions
+    /// in `pos`; or, for a sequence with pictures, to the three a place of the sequence has (`Three`).
     #[allow(clippy::too_many_arguments)]
     pub fn rope(
         &mut self,
@@ -952,14 +972,32 @@ impl Pass<'_> {
         dim: usize,
         style: u32,
         af: f32,
-        tokens: usize,
+        rows: Range<usize>,
+        three: Option<Three>,
     ) -> Result<()> {
         if at.checked_add(dim).is_none_or(|end| end > hd) || dim % 2 != 0 || style > 3 {
             return err(format!("Metal rope: a rotary of {dim} values from the {at}th on in heads of {hd}, in pairs of style {style}"));
         }
-        need("rope", &[(x, 0, sz(&[4, tokens, heads, hd]), "values"), (pos, 0, sz(&[4, tokens]), "positions"), (inv, 0, sz(&[4, (dim / 2)]), "frequencies")])?;
-        let a = [Arg::At(x, 4 * at), Arg::B(pos), Arg::B(inv), Arg::U32(u(heads)?), Arg::U32(u(hd)?), Arg::U32(u(dim)?), Arg::U32(style), Arg::F32(af)];
-        self.run("rope", &a, (heads, tokens, 1))
+        let (tokens, xa, pa) = (rows.len(), sz(&[4, rows.start, heads, hd]), sz(&[4, rows.start]));
+        need(
+            "rope",
+            &[(x, xa, sz(&[4, tokens, heads, hd]), "values"), (pos, pa, sz(&[4, tokens]), "positions"), (inv, 0, sz(&[4, (dim / 2)]), "frequencies")],
+        )?;
+        let mut a = vec![
+            Arg::At(x, xa + 4 * at),
+            Arg::At(pos, pa),
+            Arg::B(inv),
+            Arg::U32(u(heads)?),
+            Arg::U32(u(hd)?),
+            Arg::U32(u(dim)?),
+            Arg::U32(style),
+            Arg::F32(af),
+        ];
+        let Some(t) = three else { return self.run("rope", &a, (heads, tokens, 1)) };
+        t.held(dim)?;
+        below(pos, rows, t.ctx, "rope_three")?;
+        a.extend([Arg::B(t.turns), Arg::B(t.axis)]);
+        self.run("rope_three", &a, (heads, tokens, 1))
     }
 
     /// The tokens of a batch of `n` that an earlier pass chose, taken on the GPU: token[i] = chosen[after[i]] where after[i] is one of that pass's `rows`

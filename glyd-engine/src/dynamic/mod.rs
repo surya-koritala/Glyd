@@ -87,6 +87,8 @@ pub(crate) use rows::{
 };
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{longer_pass, ExpertRow};
+#[cfg(target_os = "macos")]
+pub(crate) use rows::{set_media_off, MEDIA_OFF_EXACT};
 mod held_rows;
 pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]
@@ -3712,53 +3714,7 @@ impl Dyn {
                 eprintln!("images: off with --exact-replies (a prompt's image and audio rows are not held to the bit): text is served, a request with an image or a clip is refused");
             }
             Ok(Some(v)) => {
-                match (&v.prep.tiles, &v.prep.slices) {
-                    _ if v.prep.views.is_some() => {
-                        let c = v.prep.views.expect("matched");
-                        eprintln!(
-                            "images: as an overview of {} x {} pixels and up to {} crops of {} x {}{}, up to {} tokens an image",
-                            c.whole,
-                            c.whole,
-                            c.most,
-                            c.side,
-                            c.side,
-                            if c.each { "" } else { " of an image alone in its prompt" },
-                            v.prep.most_tokens()
-                        )
-                    }
-                    _ if v.prep.crops.is_some() => {
-                        let c = v.prep.crops.expect("matched");
-                        eprintln!(
-                            "images: as an overview of {} x {} pixels and crops of {} x {}, up to {} tokens an image",
-                            c.whole,
-                            c.whole,
-                            c.side,
-                            c.side,
-                            v.prep.most_tokens()
-                        )
-                    }
-                    _ if v.prep.pages.is_some() => {
-                        let cut = v.prep.pages.as_ref().expect("matched");
-                        eprintln!(
-                            "images: as pages of up to {} tiles of {} x {} pixels, up to {} tokens each",
-                            cut.most_tiles(),
-                            cut.side,
-                            cut.side,
-                            v.prep.most_tokens()
-                        )
-                    }
-                    (Some((t, _)), _) => {
-                        eprintln!("images: as tiles of {} x {} pixels, up to {} tokens each", t.side, t.side, v.prep.most_tokens())
-                    }
-                    (_, Some((s, _))) => eprintln!(
-                        "images: as a thumbnail and up to {} slices of about {} x {} pixels each, up to {} tokens an image",
-                        s.most,
-                        s.scale,
-                        s.scale,
-                        v.prep.most_tokens()
-                    ),
-                    (None, None) => eprintln!("images: up to {} pixels each ({} tokens)", v.prep.max_pixels, v.prep.most_tokens()),
-                }
+                eprintln!("images: {}", v.prep.said());
                 let _ = crate::vision::PREP.set(v.prep.clone());
                 // (a model that reads clips too: how they are read, for the requests' threads)
                 if let Some(a) = &v.audio {

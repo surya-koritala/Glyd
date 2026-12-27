@@ -3,10 +3,9 @@
 //! (`vision::laid`): one token's row, column and time where the text's rotary has three (M-RoPE).
 use super::gpu::{Buf, Gpu, Pass};
 use super::tower::Tower;
+use super::towers::{way, Way};
 use crate::ffi::{err, Error, Result};
-use crate::runtime::config::ModelConfig;
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Body, ImagePositions, Mixer, Residual, Rope};
 use crate::vision::{Image, Prep};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,10 +14,9 @@ use std::sync::Arc;
 pub struct Sight {
     pub tower: Tower,
     pub prep: Prep,
-    /// The rows turn by three positions a token (`kinds::Rope::mrope`); else by their places, as text.
-    turned: bool,
-    /// The layers a tower's sets of rows are added before, the pictures' tokens' embeddings zero; None: the one set is written over the embeddings.
-    before: Option<Vec<usize>>,
+    way: Way,
+    /// The blocks its sets of rows go before, by `way.before`'s layers.
+    blocks: Vec<usize>,
     hidden: usize,
 }
 
@@ -46,58 +44,10 @@ pub struct Laid<'a> {
     len: usize,
 }
 
-/// Every rotary of the text's attentions.
-fn ropes(d: &Described) -> Vec<&Rope> {
-    d.desc
-        .blocks
-        .iter()
-        .filter_map(|b| match &b.body {
-            Body::Mixer(Mixer::Attention(a)) => a.rope.as_ref(),
-            Body::Mixer(Mixer::Mla(m)) => m.rope.as_ref(),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether the pictures of the model `d` are ones the backend reads: its tower's parts (`towers::runs`), its rows' positions, and the layers they go before;
-/// whether its rows turn by three positions, and those layers. None: a model with no tower.
-#[allow(clippy::type_complexity)]
-pub fn takes(d: &Described) -> Result<Option<(bool, Option<Vec<usize>>)>> {
-    let (turned, before, out) = match (&d.tower, &d.desc.vision) {
-        (Some(t), _) => {
-            super::towers::runs(&super::towers::parts(t))?;
-            let turned = match t.splice.positions {
-                ImagePositions::Sequence | ImagePositions::Lines => false,
-                ImagePositions::Canvas | ImagePositions::Rows | ImagePositions::Grid => true,
-                ImagePositions::Pages { .. } => return err("a Mac's GPU does not read this model's pictures yet: they are pages, whose rows turn by a place in a page"),
-            };
-            (turned, t.set_layers(), t.projector.out())
-        }
-        (None, Some(v)) => {
-            super::towers::runs(&super::towers::vit_parts(v))?;
-            (true, (!v.deep.is_empty()).then(|| (0..v.sets()).collect()), v.out)
-        }
-        (None, None) => return Ok(None),
-    };
-    if out != d.desc.hidden {
-        return err(format!("a vision tower whose rows are {out} wide, where the text's are {}", d.desc.hidden));
-    }
-    let ropes = ropes(d);
-    if turned && (ropes.is_empty() || ropes.iter().any(|r| r.mrope.is_none())) {
-        return err("a Mac's GPU does not read this model's pictures yet: their rows turn by three positions, and a rotary of its text has one");
-    }
-    // (rows added before a later layer: the residual is then one row a token)
-    let plain = |b: &crate::runtime::kinds::Block| !matches!(b.residual, Residual::Streams(_) | Residual::GatedStreams(_) | Residual::DepthMix(_));
-    if before.as_ref().is_some_and(|l| l.iter().any(|&l| l > 0)) && !(d.desc.embed.streams <= 1 && d.desc.blocks.iter().all(plain)) {
-        return err("a Mac's GPU does not read this model's pictures yet: their rows go in before later layers of a residual of several rows");
-    }
-    Ok(Some((turned, before)))
-}
-
 impl Sight {
     /// The eyes of the model `d` in `dir`, whose tensors `src` gives by name; None where it has no tower.
-    pub fn open(gpu: &Gpu, dir: &Path, c: &ModelConfig, d: &Described, src: super::tower::Tensors) -> Result<Option<Sight>> {
-        let Some((turned, before)) = c.has_vision().then(|| takes(d)).transpose()?.flatten() else { return Ok(None) };
+    pub fn open(gpu: &Gpu, dir: &Path, d: &Described, src: super::tower::Tensors) -> Result<Option<Sight>> {
+        let Some(way) = way(d)? else { return Ok(None) };
         let roles = d.vision.as_ref().ok_or_else(|| Error("a vision tower with no names of its tensors".into()))?;
         let most = Some(crate::dynamic::images::MAX_PIXELS.get().copied().unwrap_or(1 << 20));
         let (tower, prep) = match (&d.tower, &d.desc.vision) {
@@ -105,14 +55,24 @@ impl Sight {
             (None, Some(v)) => (Tower::of_vit(gpu, v, roles, src)?, Prep::load(dir, v, most)?),
             (None, None) => return Ok(None),
         };
-        Ok(Some(Sight { tower, prep, turned, before, hidden: d.desc.hidden }))
+        Self::of(tower, prep, way, d).map(Some)
     }
 
-    /// Eyes made of parts at hand (a check's).
-    #[cfg(test)]
-    pub fn of(tower: Tower, prep: Prep, d: &Described) -> Result<Sight> {
-        let (turned, before) = takes(d)?.ok_or_else(|| Error("a model with no tower".into()))?;
-        Ok(Sight { tower, prep, turned, before, hidden: d.desc.hidden })
+    /// Eyes made of parts at hand.
+    pub fn of(tower: Tower, prep: Prep, way: Way, d: &Described) -> Result<Sight> {
+        let blocks = match way.before.as_deref() {
+            None | Some([0]) => vec![0],
+            Some(at) => {
+                let of = super::model::block_layers(d)?;
+                let first =
+                    |l: &usize| of.iter().position(|b| b == l).ok_or_else(|| Error(format!("a picture's rows before layer {l}, which the text does not have")));
+                at.iter().map(first).collect::<Result<_>>()?
+            }
+        };
+        if tower.sets() != blocks.len() {
+            return err(format!("a tower of {} sets of rows for {} layers", tower.sets(), blocks.len()));
+        }
+        Ok(Sight { tower, prep, way, blocks, hidden: d.desc.hidden })
     }
 
     /// The pictures `images` of the sequence that begins with `prompt`, of up to `ctx` positions.
@@ -123,8 +83,8 @@ impl Sight {
         if images.iter().any(|i| i.clip.is_some()) {
             return err("a Mac's GPU does not read this model's clips: it has no audio tower there");
         }
-        let laid = crate::vision::laid(&self.prep, self.turned, None, prompt, images)?;
-        let turns = match self.turned {
+        let laid = crate::vision::laid(&self.prep, self.way.turned, None, prompt, images)?;
+        let turns = match self.way.turned {
             false => None,
             true => {
                 let own = |p: usize| laid.pos.get(p).copied().unwrap_or([laid.next + p.saturating_sub(laid.pos.len()) as i32; 3]);
@@ -156,15 +116,14 @@ impl Sight {
         Ok(())
     }
 
-    /// The layers the rows go before, a set each; the first alone, over the embeddings, where None.
-    pub fn sets(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let one = self.before.is_none().then_some((0, 0));
-        one.into_iter().chain(self.before.iter().flatten().copied().enumerate())
+    /// The sets of rows that go before block `block`, past the first set, which is written at the embedding.
+    pub fn before(&self, block: usize) -> impl Iterator<Item = usize> + '_ {
+        self.blocks.iter().enumerate().skip(1).filter(move |s| *s.1 == block).map(|s| s.0)
     }
 
-    /// Whether the first set stands for the embeddings before their norm (else after it: `kinds::Splice::after_norm`, and a tower of several sets).
+    /// Whether the first set stands in the embeddings' place before their norm; else after it.
     pub fn over_embeddings(&self) -> bool {
-        self.before.is_none()
+        self.way.before.is_none()
     }
 
     /// Set `set`'s rows of the positions `start..start + n` of a sequence with the pictures `p`, whose first row is `row0` of the pass.
