@@ -3,7 +3,7 @@
 //! tower itself is held in `pictured`) and turns each token by its positions (`vision::laid`).
 use super::families::{reference, stops};
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{head_in_f32, held_to_by, slot_held_to_by};
+use super::model::tests::{f32_reference, head_in_f32, held_to_by, slot_held_to_by};
 use super::model::MetalModel;
 use super::takes::runs_all;
 use super::towers::{way, Way};
@@ -14,6 +14,7 @@ use crate::runtime::reference::model::RefModel;
 use crate::runtime::reference::rope::places;
 use crate::sched::{ModelStep, PrefillJob, Row};
 use crate::vision::{Image, Prep};
+use crate::weights::Layout;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -144,12 +145,11 @@ fn loaded(gpu: &Arc<Gpu>, e: &Eyed, ctx: usize) -> MetalModel {
     m
 }
 
-/// `m` held to the reference on the prompt of `two` and nine steps after it (`held_to_by`); the largest distance, and the prompt.
-fn held(gpu: &Gpu, m: &mut MetalModel, e: &Eyed, what: &str) -> (f32, Looks) {
+/// `m` held to the reference `r` on the prompt of `two` and nine steps after it (`held_to_by`); the largest distance, and the prompt.
+fn held(gpu: &Gpu, m: &mut MetalModel, e: &Eyed, mut r: RefModel, what: &str) -> (f32, Looks) {
     let (text, images) = two(e);
     let looks = Looks::of(m, gpu, e, &text, images);
     ModelStep::images(m, 0, &looks.prompt, &looks.images).unwrap();
-    let mut r = reference(&e.dir, &e.c);
     let off = held_to_by(m, &mut r, (&looks.prompt, &mut |r, t, at| looks.run(r, t, at)), what);
     // (and it is these pictures at these positions that the check holds: without either the reference is far off)
     r.clear();
@@ -201,7 +201,7 @@ fn a_prompt_with_pictures_gives_the_references_logits_and_tokens() {
             Err(why) => println!("SEEN {case} | refused: {why}"),
             Ok(e) => {
                 let mut worst = 0f32;
-                let why = stops(|| worst = held(&gpu, &mut loaded(&gpu, &e, CTX), &e, case).0);
+                let why = stops(|| worst = held(&gpu, &mut loaded(&gpu, &e, CTX), &e, reference(&e.dir, &e.c), case).0);
                 match why {
                     Some(why) => failed.push(format!("FAIL {case}: {why}")),
                     None => println!("SEEN {case} | {:?}: off by at most {worst:.2e}", e.way),
@@ -222,6 +222,29 @@ fn a_prompt_with_pictures_gives_the_references_logits_and_tokens() {
     );
     assert!(failed.is_empty(), "{} of {}:\n{}", failed.len(), ran.len(), failed.join("\n"));
     assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}: a way of pictures that no small model has");
+}
+
+/// The same of a save of each, at kestrel, linnet and wren in turn: its processor's files and its tower are the save's, its text the packs'.
+#[test]
+fn a_save_reads_pictures_as_its_release_does() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let levels = [Layout::Int6, Layout::Int5, Layout::Int4];
+    let mut held_at = [0usize; 3];
+    for (k, case) in crate::logits::SEEING.into_iter().enumerate() {
+        let Ok(e) = eyed(case) else { continue };
+        let (at, save) = (k % 3, e.dir.join("save"));
+        crate::pack::run_with(&e.dir.to_string_lossy(), &save, 2, levels[at], true).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+        let c = ModelConfig::load(&save).unwrap();
+        let d = crate::runtime::describe::describe_dir_of(&save, &c).unwrap().0;
+        let of = Eyed { prep: prep(&save, &d).unwrap(), way: way(&d).unwrap().expect("a tower"), c, dir: save };
+        let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &of.dir, &of.c, CTX).unwrap();
+        assert!(m.eyes().is_some() && of.way == e.way, "{case}: the save's pictures go in as {:?}", of.way);
+        let what = format!("{case} at {} ({layouts:?})", levels[at].name());
+        let off = held(&gpu, &mut m, &of, f32_reference(&of.dir, &of.c), &what).0;
+        println!("SEEN {what}: off by at most {off:.2e}");
+        held_at[at] += 1;
+    }
+    assert!(held_at.iter().all(|&n| n > 0), "models at each level: {held_at:?}");
 }
 
 /// Two users with pictures of their own and one with text alone, their prompts' parts and their steps in the same passes: each its own logits, keys and values;
@@ -310,7 +333,7 @@ fn a_wrong_kernel_of_a_text_with_pictures_is_seen() {
             let Some(e) = eyed(case).ok().filter(|e| e.way.turned) else { continue };
             tried += 1;
             why = stops(|| {
-                held(&wrong, &mut loaded(&wrong, &e, CTX), &e, case);
+                held(&wrong, &mut loaded(&wrong, &e, CTX), &e, reference(&e.dir, &e.c), case);
             });
             if let Some(w) = &why {
                 println!("PLANT {what} | {case}: {w}");
