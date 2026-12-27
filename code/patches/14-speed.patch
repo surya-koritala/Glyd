@@ -1,0 +1,153 @@
+The speed of an answer (tokens per second, in the line under it) is shown once the person turns it on, in the terminal (its own setting, now off by default) and on the
+page (a setting of its own there).
+
+diff --git a/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs b/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs
+index d8435f3b..a44adc3b 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs
+@@ -87,6 +87,7 @@ fn sync_window_palette_inner(
+     crate::themes::set_raised_contrast(cx.system_increased_contrast());
+     let dilated = matches!(s.settings.text_renderer.mode(), Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil));
+     opencode_ui::readability::set_frame(s.settings.readability(), dilated);
++    opencode_ui::readability::set_turn_speed(s.settings.turn_speed);
+     opencode_ui::odometer::set_reduced_motion(s.effective_reduced_motion(cx.system_reduced_motion()));
+     let _render_tier = opencode_ui::style::enter_render_tier(cx.render_tier());
+     let _system_accent = opencode_ui::enter_system_accent(cx.core.system_accent);
+diff --git a/packages/desktop/crates/opencode-i18n/locales/rune/en.json b/packages/desktop/crates/opencode-i18n/locales/rune/en.json
+index 2da0f4a7..2c6099dc 100644
+--- a/packages/desktop/crates/opencode-i18n/locales/rune/en.json
++++ b/packages/desktop/crates/opencode-i18n/locales/rune/en.json
+@@ -1,6 +1,8 @@
+ {
+   "command.quickOpen": "Open project or session",
+   "command.tab.closeSession": "Close session tab",
++  "glyd.settings.timeline.row.tokensPerSecond.description": "Show the speed of an answer under it",
++  "glyd.settings.timeline.row.tokensPerSecond.title": "Tokens per second",
+   "palette.group.projects": "Projects",
+   "palette.quickOpen.placeholder": "Open a project or session",
+   "rune.a11y.browser.leave": "F6 moves to the next pane. Ctrl+F6 sends F6 to the page.",
+diff --git a/packages/desktop/crates/opencode-ui/src/readability.rs b/packages/desktop/crates/opencode-ui/src/readability.rs
+index 44575626..aba3e910 100644
+--- a/packages/desktop/crates/opencode-ui/src/readability.rs
++++ b/packages/desktop/crates/opencode-ui/src/readability.rs
+@@ -120,6 +120,7 @@ thread_local! {
+     static TABLE_FADE: Cell<TableFade> = const { Cell::new(TableFade::Pt56) };
+     static TABLE_COLUMNS: Cell<TableColumns> = const { Cell::new(TableColumns::Proportional) };
+     static USER_MARKDOWN: Cell<bool> = const { Cell::new(true) };
++    static TURN_SPEED: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+ /// Pushes this frame's readability state before `pal()` and view building.
+@@ -206,6 +207,16 @@ pub fn user_markdown() -> bool {
+     USER_MARKDOWN.get()
+ }
+ 
++/// Pushes this frame's `showTokensPerSecond`, before the rows are built.
++pub fn set_turn_speed(on: bool) {
++    TURN_SPEED.set(on);
++}
++
++/// Whether the line under an answer says its tokens per second.
++pub fn turn_speed() -> bool {
++    TURN_SPEED.get()
++}
++
+ /// Compact stamp for memoization tuples (`timeline/mod.rs`, `session.rs`, `composer.rs`).
+ pub fn stamp() -> u16 {
+     u16::from(ACTIVE.get())
+@@ -216,4 +227,5 @@ pub fn stamp() -> u16 {
+         | ((TABLE_FADE.get() as u16) << 8)
+         | (u16::from(USER_MARKDOWN.get()) << 10)
+         | ((TABLE_COLUMNS.get() as u16) << 11)
++        | (u16::from(TURN_SPEED.get()) << 12)
+ }
+diff --git a/packages/desktop/crates/session-view/src/timeline/parts_ui.rs b/packages/desktop/crates/session-view/src/timeline/parts_ui.rs
+index cf3911ba..ccb3017c 100644
+--- a/packages/desktop/crates/session-view/src/timeline/parts_ui.rs
++++ b/packages/desktop/crates/session-view/src/timeline/parts_ui.rs
+@@ -456,7 +456,7 @@ pub(super) fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFac
+         .iter()
+         .rposition(|m| matches!(m, Message::Assistant(_)))
+         .map_or(message, |n| message + n);
+-    let tps = t.tokens_per_second(last);
++    let tps = opencode_ui::readability::turn_speed().then(|| t.tokens_per_second(last)).flatten();
+     TurnFooterFacts {
+         narrow,
+         model,
+diff --git a/packages/desktop/features/settings/src/lib.rs b/packages/desktop/features/settings/src/lib.rs
+index 8f7e7795..bfababb6 100644
+--- a/packages/desktop/features/settings/src/lib.rs
++++ b/packages/desktop/features/settings/src/lib.rs
+@@ -181,6 +181,8 @@ pub struct Settings {
+     pub background_activity: BackgroundActivity,
+     pub turn_diffs: bool,
+     pub wrap_code_blocks: bool,
++    /// Preferences › Timeline › Tokens per second; off until it is turned on.
++    pub turn_speed: bool,
+     /// Preferences › Timeline › Scroll to bottom on submit (Rune's own `scrollToBottomOnSubmit`).
+     pub scroll_to_bottom_on_submit: bool,
+     /// Preferences › Timeline › Open file links in (Rune's own `fileLinks`).
+@@ -253,6 +255,7 @@ impl Default for Settings {
+             background_activity: BackgroundActivity::default(),
+             turn_diffs: false,
+             wrap_code_blocks: false,
++            turn_speed: false,
+             scroll_to_bottom_on_submit: true,
+             file_links: FileLinks::default(),
+             new_navigation: new_navigation::NavigationSettings::default(),
+@@ -332,6 +335,7 @@ impl Settings {
+         m.insert("backgroundActivity".into(), json!(self.background_activity.name()));
+         m.insert("showTurnDiffs".into(), json!(self.turn_diffs));
+         m.insert("wrapCodeBlocks".into(), json!(self.wrap_code_blocks));
++        m.insert("showTokensPerSecond".into(), json!(self.turn_speed));
+         m.insert("scrollToBottomOnSubmit".into(), json!(self.scroll_to_bottom_on_submit));
+         m.insert("fileLinks".into(), json!(self.file_links.name()));
+         m.insert("newNavigation".into(), self.new_navigation.to_json());
+@@ -424,6 +428,7 @@ impl Settings {
+             background_activity: BackgroundActivity::parse(v["backgroundActivity"].as_str()),
+             turn_diffs: v["showTurnDiffs"].as_bool().unwrap_or(false),
+             wrap_code_blocks: v["wrapCodeBlocks"].as_bool().unwrap_or(false),
++            turn_speed: v["showTokensPerSecond"].as_bool().unwrap_or(false),
+             scroll_to_bottom_on_submit: v["scrollToBottomOnSubmit"].as_bool().unwrap_or(d.scroll_to_bottom_on_submit),
+             file_links: FileLinks::parse(v["fileLinks"].as_str()),
+             new_navigation: new_navigation::NavigationSettings::from_json(&v["newNavigation"]),
+diff --git a/packages/desktop/features/settings/src/pages/timeline.rs b/packages/desktop/features/settings/src/pages/timeline.rs
+index fd4369f7..f75793d5 100644
+--- a/packages/desktop/features/settings/src/pages/timeline.rs
++++ b/packages/desktop/features/settings/src/pages/timeline.rs
+@@ -94,6 +94,9 @@ pub(crate) const PREFERENCES: &[PreferenceRow] = &[
+     timeline_switch("settings-wrap-code-blocks", "wrap-code-blocks-switch", key!("settings.timeline.row.wrapCodeBlocks.title"), key!("settings.timeline.row.wrapCodeBlocks.description"), |s| s.wrap_code_blocks, |x, on| x.wrap_code_blocks = on)
+         .keywords("code wrap lines horizontal scroll")
+         .label_static(),
++    timeline_switch("settings-show-tokens-per-second", "show-tokens-per-second-switch", key!("glyd.settings.timeline.row.tokensPerSecond.title"), key!("glyd.settings.timeline.row.tokensPerSecond.description"), |s| s.turn_speed, |x, on| x.turn_speed = on)
++        .keywords("speed tps tok/s throughput")
++        .label_static(),
+     timeline_switch("settings-scroll-to-bottom-on-submit", "scroll-to-bottom-on-submit-switch", key!("rune.settings.timeline.row.scrollToBottomOnSubmit.title"), key!("rune.settings.timeline.row.scrollToBottomOnSubmit.description"), |s| s.scroll_to_bottom_on_submit, |x, on| x.scroll_to_bottom_on_submit = on)
+         .keywords("scroll bottom jump submit send stay in place")
+         .label_static(),
+diff --git a/packages/tui/src/component/dialog-config.tsx b/packages/tui/src/component/dialog-config.tsx
+index 7bcc9590..3324c50e 100644
+--- a/packages/tui/src/component/dialog-config.tsx
++++ b/packages/tui/src/component/dialog-config.tsx
+@@ -140,7 +140,7 @@ export const settings: Setting[] = [
+     category: "Session",
+     path: ["session", "tps"],
+     description: "Whether tokens per second are shown for responses",
+-    default: true,
++    default: false,
+     values: [false, true],
+     labels: ["off", "on"],
+     keywords: ["tokens per second", "throughput"],
+diff --git a/packages/tui/src/config/index.tsx b/packages/tui/src/config/index.tsx
+index 5dea9353..ef26b240 100644
+--- a/packages/tui/src/config/index.tsx
++++ b/packages/tui/src/config/index.tsx
+@@ -341,7 +341,7 @@ export function resolve(
+       ...input.session,
+       new_location: input.session?.new_location ?? "launch",
+       permissions: input.session?.permissions ?? "prompt",
+-      tps: input.session?.tps ?? true,
++      tps: input.session?.tps ?? false,
+     },
+     tabs: {
+       ...input.tabs,
