@@ -24,6 +24,7 @@ mod named;
 mod which;
 
 use named::Model;
+pub(crate) use which::first_of;
 use which::{Wanted, Whose};
 
 /// The context an agent is given where the person names none, and the next one tried where the model or the GPU does not hold it. (OpenCode shortens its
@@ -1137,6 +1138,8 @@ struct Start {
     context: Option<usize>,
     /// The speed planned for a model with part of its experts in the computer's memory, where `glyd serve` waits for a yes to that (`told`).
     experts: Option<f64>,
+    /// Whether the plan says that this computer is slow with it (a Mac's).
+    slow: bool,
 }
 
 impl Start {
@@ -1144,7 +1147,7 @@ impl Start {
     fn of(context: Option<usize>, v: &Value) -> Start {
         let steps = || v["degrade"]["steps"].as_array().into_iter().flatten();
         let asked = steps().any(|s| s["confirm"] == true) && steps().all(|s| takes(v, s));
-        Start { context, experts: v["tokens_per_second"].as_f64().filter(|_| asked) }
+        Start { context, experts: v["tokens_per_second"].as_f64().filter(|_| asked), slow: v["placement"]["slow"] == true }
     }
 }
 
@@ -1206,7 +1209,7 @@ fn to_serve(exe: &Path, model: &str, start: Start, word: Option<&str>, log: &Pat
 fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn FnMut(String)) -> Result<(Own, Up), Stop> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut model = model.word();
-    let mut start = Start { context: given, experts: None };
+    let mut start = Start { context: given, ..Start::default() };
     let serve = |m: &str| Args::from(serve_words(m, given));
     // (a variant made with `glyd create` has settings of its own, which `glyd serve` reads by its name)
     if crate::variant::serve_args(&serve(&model), &crate::variant::dir(), &crate::models::Manifest::load()).is_none() {
@@ -1229,6 +1232,9 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
         drop(moving);
         if let Some(pace) = start.experts {
             note(says_where(&model, pace));
+        }
+        if start.slow {
+            note(crate::plan::slow_words(&model));
         }
     }
     let log = log_for(&model)?;
@@ -2471,9 +2477,13 @@ mod tests {
         };
         let by = |v: Value| given_by(&mut |n| Ok(n.is_none().then(|| v.clone()))).unwrap();
         let experts = paced(&["experts_in_ram?"], 64.6);
-        assert_eq!(by(experts.clone()), Start { context: None, experts: Some(64.6) });
+        assert_eq!(by(experts.clone()), Start { experts: Some(64.6), ..Start::default() });
         // with the context that the person named too
-        assert_eq!(Start::of(Some(32_768), &experts), Start { context: Some(32_768), experts: Some(64.6) });
+        assert_eq!(Start::of(Some(32_768), &experts), Start { context: Some(32_768), experts: Some(64.6), slow: false });
+        // a Mac's plan has no speed, and may say that it is slow
+        let mut mac = plan("wren", 32_768, &[]).unwrap();
+        mac["placement"] = json!({"kind": "metal", "slow": true});
+        assert_eq!(by(mac), Start { slow: true, ..Start::default() });
         // what nothing asks about needs no yes; below the pace, at a cost that nobody knows, or with whole layers there, the yes is the person's
         let mut unknown = experts.clone();
         unknown["degrade"]["steps"][0]["cost_percent"] = Value::Null;
@@ -2491,7 +2501,7 @@ mod tests {
 
     #[test]
     fn a_model_s_server_is_told_to_take_what_was_said_and_never_more() {
-        let said = Start { context: Some(32_768), experts: Some(64.6) };
+        let said = Start { context: Some(32_768), experts: Some(64.6), slow: false };
         let spec = service::Spec { arg: "org/moe:kestrel".into(), ..Default::default() };
         let agent = ForAgent::new(Duration::from_secs(1));
         // (the person's own word, a no or a yes, reaches the server as it is: it is in the environment that the server has from this process)

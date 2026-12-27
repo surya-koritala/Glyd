@@ -146,6 +146,49 @@ const BANDWIDTH: &[(&str, f64)] = &[
     ("8060S", 256.0),
 ];
 
+/// Unified memory bandwidth (GB/s) of Apple's chips, a generation a row, the newest last: the plain chip's, the Pro's, the Max's and the Ultra's, the smaller one
+/// where Apple sells a chip with two (the Max with fewer GPU cores, the M6 with 16 GB), 0 where there is no such chip. Apple's own figures, read on 2026-12-27:
+/// apple.com/newsroom 2021/10 (M1 Pro and Max), 2022/03 (M1 Ultra), 2022/06 (M2; M1 by "50 percent more"), 2023/01 (M2 Pro and Max), 2023/06 (M2 Ultra), 2024/10
+/// (M4, Pro and Max), 2025/10 (M5), 2026/03 (M5 Pro and Max) and 2026/08 (M5 Ultra, M6); support.apple.com, the technical specifications of the MacBook Air and
+/// Pro with M3 (118551, 117736) and M4 (121553), the Mac Studio with M3 Ultra (122211), the MacBook Pro with M5 Max (126319), the Mac mini with M6 (128108).
+const APPLE: [(&str, [f64; 4]); 6] = [
+    ("M1", [68.0, 200.0, 400.0, 800.0]),
+    ("M2", [100.0, 200.0, 400.0, 800.0]),
+    ("M3", [100.0, 150.0, 300.0, 819.0]),
+    ("M4", [120.0, 273.0, 410.0, 0.0]),
+    ("M5", [153.0, 307.0, 460.0, 1200.0]),
+    ("M6", [153.0, 0.0, 0.0, 0.0]),
+];
+
+/// The memory bandwidth (GB/s) of the Apple chip `name` ("Apple M4 Pro"). A name that is not in the table counts as the plain chip of its generation, or of the
+/// newest one.
+fn apple_bandwidth(name: &str) -> f64 {
+    let is = |w: &str| name.split_whitespace().any(|n| n == w);
+    // (the MacBook Neo's: support.apple.com/126322)
+    if is("A18") {
+        return 60.0;
+    }
+    let (_, row) = APPLE.iter().find(|(m, _)| is(m)).unwrap_or(&APPLE[APPLE.len() - 1]);
+    let kind = ["Pro", "Max", "Ultra"].iter().position(|k| is(k)).map_or(0, |i| i + 1);
+    if row[kind] > 0.0 {
+        row[kind]
+    } else {
+        row[0]
+    }
+}
+
+/// Whether an Apple chip is slow with the model `sh` held in `weights` bytes: twenty times what is read for a token (its weights, of the experts the active ones
+/// alone) is more than 60% of what the chip's memory brings in a second. A rule until Macs are measured; no speed is told from it.
+pub(crate) fn slow_on_apple(chip: &str, sh: &Shape, weights: u64) -> bool {
+    let read = sh.read() / (sh.embed + sh.head + sh.dense + sh.routed).max(1.0) * weights as f64;
+    read * 20.0 > 0.6 * apple_bandwidth(chip) * GB
+}
+
+/// What is said of a model that is slow by that rule, where a person names it: it is taken as it is.
+pub(crate) fn slow_words(name: &str) -> String {
+    format!("{name} is slow on this Mac: for each token it reads more than the Mac's memory brings quickly. A smaller model, or a lower level where this one has it, answers sooner.")
+}
+
 /// GPUs that share the computer's memory, by the words their names hold.
 const UNIFIED: &[&str] = &["GB10", "Thor", "Orin", "Jetson", "Radeon 8060S", "Radeon 8050S", "Radeon 890M", "Radeon 880M"];
 
@@ -619,6 +662,11 @@ impl Shape {
     /// The release's bytes: the routed experts at their bits, the rest at theirs.
     pub fn release_bytes(&self) -> f64 {
         (self.embed + self.head + self.dense) * self.release_bits / 8.0 + self.routed * self.expert_bits_released() / 8.0
+    }
+
+    /// The parameters whose bytes a token reads: `active` without the embedding, of which it reads a row, where the head has a matrix of its own.
+    fn read(&self) -> f64 {
+        self.active() - if self.head > 0.0 { self.embed } else { 0.0 }
     }
 
     /// The parameters a token reads: every one but the routed experts a token does not choose and the tables read by rows (the embedding counted whole, as
@@ -1103,8 +1151,8 @@ pub enum Placement {
     DenseInRam { gpu: usize, layers: usize, bytes: u64 },
     /// Every weight in the computer's memory, the model run whole by the CPU backend (src/runtime/cpu.rs: no GPU, or `--device cpu`).
     Cpu,
-    /// Every weight in the memory a Mac's CPU and GPU share, the model run whole by the Metal backend (src/runtime/metal).
-    Metal,
+    /// Every weight in the memory a Mac's CPU and GPU share, the model run whole by the Metal backend (src/runtime/metal). `slow`: by `slow_on_apple`'s rule.
+    Metal { slow: bool },
 }
 
 impl Placement {
@@ -1113,7 +1161,7 @@ impl Placement {
         match self {
             Placement::Gpu(g) | Placement::ExpertsInRam { gpu: g, .. } | Placement::DenseInRam { gpu: g, .. } => *g,
             Placement::Split(v) => v.first().copied().unwrap_or(0),
-            Placement::Cpu | Placement::Metal => 0,
+            Placement::Cpu | Placement::Metal { .. } => 0,
         }
     }
 }
@@ -1220,7 +1268,7 @@ impl Candidate {
                 serde_json::json!({"kind": "dense_in_ram", "gpus": [gpu], "layers": layers, "ram_bytes": bytes})
             }
             Some(Placement::Cpu) => serde_json::json!({"kind": "cpu", "gpus": [], "ram_bytes": self.weights + self.kv}),
-            Some(Placement::Metal) => serde_json::json!({"kind": "metal", "gpus": [], "ram_bytes": self.weights + self.kv}),
+            Some(Placement::Metal { slow }) => serde_json::json!({"kind": "metal", "gpus": [], "ram_bytes": self.weights + self.kv, "slow": slow}),
             None => serde_json::Value::Null,
         };
         let gpu = m.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>();
@@ -2132,9 +2180,9 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
         .filter(|l| fam.is_none_or(|f| f.allows(l.name)))
         .collect();
     let most = ask.context.map_or(sh.max_ctx, |c| c.min(sh.max_ctx)).min(fam.and_then(|f| f.max_ctx).unwrap_or(usize::MAX));
-    let (placement, unmodelled, basis) = match metal {
-        Some(_) => (Placement::Metal, METAL_UNMODELLED, "the Metal backend: no record"),
-        None => (Placement::Cpu, CPU_UNMODELLED, "the CPU backend: no record"),
+    let (unmodelled, basis) = match metal {
+        Some(_) => (METAL_UNMODELLED, "the Metal backend: no record"),
+        None => (CPU_UNMODELLED, "the CPU backend: no record"),
     };
     let option = |level: &levels::Level| {
         let held = HostWeights::of(level.layout.unwrap_or(crate::weights::Layout::Tiered), false, metal.is_some());
@@ -2143,12 +2191,13 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
             "hummingbird" => Err(if metal.is_some() { METAL_NO_HUMMINGBIRD } else { CPU_NO_HUMMINGBIRD }.to_string()),
             _ => cpu_fit_at(sh, m.ram_free, ask.context, most, held, ask.users),
         };
+        let placement = metal.map_or(Placement::Cpu, |g| Placement::Metal { slow: slow_on_apple(&g.name, sh, weights) });
         Candidate {
             level: level.name,
             // (what a weight comes to as it is held: 16, a level's own, or an MLX checkpoint's as stored, its scales and biases counted)
             bits: 8.0 * weights as f64 / (sh.embed + sh.head + sh.dense + sh.routed).max(1.0),
             weights,
-            placement: fit.is_ok().then(|| placement.clone()),
+            placement: fit.is_ok().then_some(placement),
             context: fit.as_ref().map_or(0, |f| f.context),
             kv: fit.as_ref().map_or(0, |f| f.kv),
             tok_s: 0.0,
@@ -3981,7 +4030,7 @@ pub(crate) fn gb(b: u64) -> String {
 fn where_(p: &Placement, m: &Machine) -> String {
     match p {
         Placement::Cpu => format!("the CPU ({} cores), every weight in RAM", m.cores),
-        Placement::Metal => "the Mac's GPU (Metal), every weight in the memory it shares with the CPU".to_string(),
+        Placement::Metal { .. } => "the Mac's GPU (Metal), every weight in the memory it shares with the CPU".to_string(),
         Placement::Gpu(i) => format!("GPU {i} ({})", m.devices[*i].name),
         Placement::Split(g) => format!("split over GPUs {}", g.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
         Placement::DenseInRam { gpu, layers, bytes } => {
@@ -4078,8 +4127,11 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
         s += &format!("note: {n}\n");
     }
     if m.devices.is_empty() {
-        if p.chosen.as_ref().is_none_or(|c| c.placement != Some(Placement::Metal)) {
+        if p.chosen.as_ref().is_none_or(|c| !matches!(c.placement, Some(Placement::Metal { .. }))) {
             s += &format!("({CPU_SPEED_WORDS})\n");
+        }
+        if p.chosen.as_ref().is_some_and(|c| matches!(c.placement, Some(Placement::Metal { slow: true }))) {
+            s += &format!("{}\n", slow_words(&crate::cli::short_name(model)));
         }
         return s;
     }

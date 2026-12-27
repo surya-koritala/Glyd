@@ -125,6 +125,8 @@ pub(super) struct Fits {
     place: Place,
     /// Tokens a second, where the planner has a figure for it.
     pace: Option<f64>,
+    /// Whether the plan says that this computer is slow with it, where there is no such figure (a Mac's).
+    slow: bool,
 }
 
 /// Where a model's weights are.
@@ -166,14 +168,15 @@ impl Fits {
             context: v["context"].as_u64()? as usize,
             place,
             pace: v["tokens_per_second"].as_f64(),
+            slow: v["placement"]["slow"] == true,
         })
     }
 
     /// How well it does its work: 3 at an agent's pace (`AGENT_PACE`) with the context it needs, wherever its weights are; then what a person can work with, 2 whole on
     /// the graphics card and 1 elsewhere; 0 below that.
     pub(super) fn grade(&self) -> u8 {
-        // (a model whole on the card that the planner has no figure for is quick enough)
-        let from = |least: f64| self.pace.map_or(self.place == Place::Card, |p| p >= least);
+        // (a model whole on the card that the planner has no figure for is quick enough, unless the plan says otherwise)
+        let from = |least: f64| self.pace.map_or(self.place == Place::Card && !self.slow, |p| p >= least);
         let usable = from(crate::choose::MIN_TOK_S) && self.context >= crate::choose::MIN_CONTEXT;
         match () {
             _ if from(AGENT_PACE) && self.context >= self.whose.least() => WELL,
@@ -191,6 +194,7 @@ impl Fits {
     pub(super) fn where_it_runs(&self) -> String {
         let pace = self.pace.map_or(String::new(), |p| format!(", about {p:.0} tokens a second planned"));
         let place = match self.place {
+            Place::Card if self.slow => "on the graphics card, which is slow with a model of this size".to_string(),
             Place::Card => "on the graphics card".to_string(),
             Place::Experts => format!("on the graphics card, with part of its experts in the computer's memory{pace}"),
             Place::Memory => format!("in the computer's memory, in part or whole, which is slower{pace}"),
@@ -221,15 +225,23 @@ fn planned_for(whose: Whose, name: &str, context: Option<usize>, plan: Plans) ->
             if let Some(f) = well(name, &v) {
                 return Ok(Some(f));
             }
-            // (a lower level has more of its experts on the card. One that the name gives is the person's, and a plan of whole layers in the computer's memory is
-            // made only where no level is whole on the card)
+            // (a lower level has more of its experts on the card, and of a slow one less is read for a token. One that the name gives is the person's, and a plan of
+            // whole layers in the computer's memory is made only where no level is whole on the card)
             let steps = v["degrade"]["steps"].as_array().is_some_and(|l| l.iter().any(|s| s["kind"] == "experts_in_ram"));
-            let level = v["level"].as_str().filter(|_| steps && crate::levels::split_tag(name).1.is_none()).unwrap_or("");
+            let slow = v["placement"]["slow"] == true;
+            let level = v["level"].as_str().filter(|_| (steps || slow) && crate::levels::split_tag(name).1.is_none()).unwrap_or("");
+            let mut lowest = None;
             for l in under(level) {
                 let name = format!("{name}:{l}");
-                if let Some(f) = plan(&name, least)?.and_then(|v| well(&name, &v)) {
+                let Some(v) = plan(&name, least)? else { continue };
+                if let Some(f) = well(&name, &v) {
                     return Ok(Some(f));
                 }
+                lowest = Fits::of(whose, &name, &v).filter(|f| f.slow).or(lowest);
+            }
+            // (slow at every level: the least slow)
+            if lowest.is_some() {
+                return Ok(lowest);
             }
         }
     }
@@ -254,6 +266,22 @@ fn better(a: &Fits, b: &Fits) -> std::cmp::Ordering {
 fn best_first(mut all: Vec<Fits>) -> Vec<Fits> {
     all.sort_by(better);
     all
+}
+
+/// Of `names` the one that a chat for which no model is named takes first (`better`), by what `glyd fit --json` says of a name with a context (`plan`): which of them
+/// it is, its name with the level that it loads at, its context, and whether it runs well. None: none of them loads.
+pub(crate) fn first_of(
+    names: &[String],
+    context: Option<usize>,
+    plan: &mut dyn FnMut(&str, Option<usize>) -> Option<Value>,
+) -> Option<(usize, String, usize, bool)> {
+    let mut all: Vec<(usize, Fits)> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let fits = planned_for(Whose::Chat, name, context, &mut |name, n| Ok(plan(name, n)));
+        all.extend(fits.ok().flatten().map(|f| (i, f)));
+    }
+    let (i, f) = all.into_iter().min_by(|a, b| better(&a.1, &b.1))?;
+    Some((i, f.name.clone(), f.context, f.grade() == WELL))
 }
 
 /// The catalog's models that may be offered on `today`: released within the last six months, given to anyone, and in one form (one that runs from published packs
@@ -717,7 +745,7 @@ mod tests {
     use serde_json::json;
 
     fn fits(name: &str, billions: f64, context: usize, place: Place, pace: Option<f64>) -> Fits {
-        Fits { name: name.into(), whose: Agent, parameters: billions * 1e9, context, place, pace }
+        Fits { name: name.into(), whose: Agent, parameters: billions * 1e9, context, place, pace, slow: false }
     }
 
     use Place::{Card, Experts, Memory, Processor};
@@ -875,6 +903,32 @@ mod tests {
         assert_eq!(look("moe:30b:kestrel", "kestrel", slow), (None, vec!["moe:30b:kestrel".into(); 2]));
         assert_eq!(under("penguin").collect::<Vec<_>>(), ["kestrel", "linnet", "wren"]);
         assert_eq!((under("wren").count(), under("").count()), (0, 0));
+    }
+
+    /// A Mac's plan has no figure of its speed. Where it says that the computer is slow with a model, a lower level is looked at, and a model that is slow at every
+    /// level is offered only where no other one runs well: the smallest, as one that this computer can run.
+    #[test]
+    fn a_mac_is_offered_what_it_is_not_slow_with() {
+        let look = |name: &str, parameters: f64, slow_at: &[&str]| {
+            let f = planned_for(Chat, name, None, &mut |n, context| {
+                let level = crate::levels::split_tag(n).1.unwrap_or_else(|| "penguin".into());
+                let slow = slow_at.contains(&level.as_str());
+                Ok(Some(json!({"level": level, "context": context.unwrap_or(8192), "parameters": parameters, "tokens_per_second": null,
+                               "placement": {"kind": "metal", "slow": slow}, "degrade": {"loads": true, "steps": []}})))
+            });
+            f.ok().flatten().unwrap()
+        };
+        let all = ["penguin", "kestrel", "linnet", "wren"];
+        let (large, small, quick) = (look("large:27b", 27e9, &all), look("small:3b", 3.7e9, &all), look("small:3b", 3.7e9, &all[..2]));
+        assert_eq!((quick.name.as_str(), quick.grade(), quick.place), ("small:3b:linnet", WELL, Card));
+        assert_eq!(quick.where_it_runs(), "on the graphics card, with a context of 8192 tokens");
+        // (the least slow of a slow one's levels; one that the name gives stays)
+        assert_eq!((large.name.as_str(), large.grade(), small.name.as_str(), small.grade()), ("large:27b:wren", 0, "small:3b:wren", 0));
+        assert_eq!(look("small:3b:kestrel", 3.7e9, &all).name, "small:3b:kestrel");
+        assert!(large.where_it_runs().contains("slow"), "{}", large.where_it_runs());
+        let first = |of: Vec<Fits>| best_first(of).swap_remove(0).name;
+        assert_eq!(first(vec![look("large:27b", 27e9, &all), quick]), "small:3b:linnet");
+        assert_eq!(first(vec![large, small]), "small:3b:wren");
     }
 
     fn catalog() -> Manifest {

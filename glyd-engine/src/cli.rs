@@ -3396,7 +3396,12 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
         },
     };
     match &metal {
-        Some(g) => ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels).", g.name)),
+        Some(g) => {
+            ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels).", g.name));
+            if crate::plan::slow_on_apple(&g.name, &sh, fit.weights) {
+                ui.borrow_mut().line(&crate::plan::slow_words(&name));
+            }
+        }
         None => ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS)),
     }
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)

@@ -111,6 +111,7 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   five minutes, a small one that is ready sooner is offered beside it; where it is not, a larger one that runs well here too is named. A model runs well where the
   plan of `glyd fit` has a working pace for it with 32,768 tokens of context, wherever its weights are. It is offered at the highest level that the plan has such a
   pace for, which its name says: at a higher one, some of its experts may have to be copied to the card as they are needed, and the plan has no speed for that.
+  For a Mac the plan has no speed at all: there a model runs well where what it reads for a token is little beside what the memory of the Mac's chip brings in a second.
   Nothing is downloaded before you say yes, but for up to 64 MB of the model's file that are read to see how fast the connection is, and not kept.
 - **Part of a model in the computer's memory.** A model with experts can keep some of them there. Where the plan keeps a working pace all the same, `glyd code`
   loads it so, and says it with the speed that is planned. The plan is made again as the model loads: where it does not keep that pace any more, or

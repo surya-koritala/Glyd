@@ -46,7 +46,9 @@ A model is a Hub id (`ibm-granite/granite-4.2-3b`), a directory, a GGUF file, or
 plan `glyd fit` shows, with the level it takes), and say so in one line (this one is `glyd fit granite4.2 --machine rtx4080s`, the preset of an RTX 4080 SUPER):
 `glyd: granite4.2 is granite4.2:8b (ibm-granite/granite-4.2-8b) at penguin: the largest size that gets 10 tokens/s and 8192 tokens of context on NVIDIA GeForce RTX 4080 SUPER, about 57 tokens/s, 14065 context; the others: 3b: 124 tokens/s, 32768 context; 30b: 6 tokens/s, 4269 context. To choose another: granite4.2:SIZE[:LEVEL]`.
 `granite4.2:30b` (a size, and `:wren` for its level) is taken as it is; a level alone (`granite4.2:wren`) is asked of every size. Where no size
-reaches the floors the fastest that fits is taken and the line says so; where none fits, the refusal says why for each. `glyd fit granite4.2 --machine rtx4090`
+reaches the floors the fastest that fits is taken and the line says so; where none fits, the refusal says why for each. On a Mac, where the plan has no speed, the
+size is the one that `glyd run` with no name would take of them, at a lower level where that is what the Mac's memory keeps up with; one that you name is taken as it is, and
+where it is slow there, a line says so. On a computer with no graphics card it is the smallest. `glyd fit granite4.2 --machine rtx4090`
 shows the choice for another machine. `glyd ls --all` lists the names and what each is:
 
 ```bash
