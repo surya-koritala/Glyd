@@ -247,15 +247,18 @@ pub(crate) fn here(database: &Connection) -> Result<Option<NodeId>> {
         .transpose()
 }
 /// The machines that take work: enrolled workers, none revoked.
-pub(crate) fn machines(database: &Connection) -> Result<usize> {
+pub(crate) fn machines(database: &Connection) -> Result<Vec<NodeId>> {
     let mut query = database.prepare_cached(
         "SELECT record FROM members WHERE NOT EXISTS(SELECT 1 FROM revoked WHERE revoked.node=members.node)",
     )?;
-    let mut count = 0;
+    let mut machines = Vec::new();
     for row in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        count += usize::from(crate::decode::<Member>(&row?)?.role == Role::Worker);
+        let member: Member = crate::decode(&row?)?;
+        if member.role == Role::Worker {
+            machines.push(member.node);
+        }
     }
-    Ok(count)
+    Ok(machines)
 }
 
 impl State {
