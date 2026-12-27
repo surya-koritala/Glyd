@@ -8,6 +8,9 @@
 #   $env:GLYD_RELEASE_URL  a mirror (https://...) or a folder (C:\dir) holding glyd-engine-vX.Y.Z-windows-x86_64.zip and its .sha256, in place of the GitHub release's
 #   $env:GLYD_HOME         the folder to install into (default %LOCALAPPDATA%\Glyd)
 #   $env:GLYD_NO_PATH      1: leave the PATH alone
+#   $env:GLYD_NO_START     1: end on the command to type. Else, with a person at the window, the install goes on with glyd run, which finds a model that fits this
+#                          computer, says how large its download is and asks before it
+#   $env:GLYD_VERBOSE      1: every step in full, as a log has it
 #   -Uninstall             (or $env:GLYD_UNINSTALL = '1': a piped `irm ... | iex` takes no option) take out what this installer put in: the program, glyd-engine.exe, the engine's
 #                          licence, credits (NOTICE-engine) and GPU libraries in the install folder, and the folder's entry on your user PATH. Models, the cache and the config file stay (it says where they are):
 #                          & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
@@ -19,6 +22,9 @@ $GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.43.0' }
 $Repo = 'https://github.com/surya-koritala/Glyd'
 
 function Say($m) { Write-Host "==> $m" }
+# A person at the window reads a few lines; a log (output or input that is no window) and GLYD_VERBOSE=1 have every step.
+$Brief = -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected -and $env:GLYD_VERBOSE -ne '1'
+function Step($m) { if (-not $Brief) { Say $m } }
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'Glyd for Windows needs a 64-bit Windows.' }
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') { throw 'Glyd for Windows is built for x86_64 (an Arm PC is not supported yet).' }
@@ -89,7 +95,8 @@ else {
     $Tmp = Join-Path ([IO.Path]::GetTempPath()) "glyd-install-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Force $Tmp | Out-Null
     try {
-        Say "Installing Glyd $GlydVersion for Windows x86_64 (the release's zip, checked against its sha256)"
+        if ($Brief) { Say "Downloading Glyd $GlydVersion for Windows" }
+        Step "Installing Glyd $GlydVersion for Windows x86_64 (the release's zip, checked against its sha256)"
         # From 0.42.0 the program without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
         $core = "glyd-core-v$GlydVersion-windows-x86_64"
         if (Test-Path -LiteralPath $Base) { if (Test-Path -LiteralPath (Join-Path $Base "$core.zip.sha256")) { $Name = $core } }
@@ -131,10 +138,14 @@ else {
         else { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ 'NOTICE-engine') }
         # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
         Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')
-        Say "glyd $GlydVersion is installed in $Home_"
+        Step "glyd $GlydVersion is installed in $Home_"
         # This GPU's kernels, checked by the program against the sha256 it was built with (a computer with no NVIDIA GPU: none, and it says so)
         if ($Name -like 'glyd-core-*') {
-            & (Join-Path $Home_ 'glyd.exe') backend fetch
+            # (its words, to a person, only where it fails; a program's error stream is no error of this script's)
+            $ErrorActionPreference = 'Continue'
+            if ($Brief) { $words = & (Join-Path $Home_ 'glyd.exe') backend fetch 2>&1 | Out-String } else { & (Join-Path $Home_ 'glyd.exe') backend fetch }
+            $ErrorActionPreference = 'Stop'
+            if ($LASTEXITCODE -and $Brief) { Write-Host $words }
             if ($LASTEXITCODE) { Say "This GPU's kernels were not fetched (above): the first glyd run does it, or glyd backend fetch." }
         }
         if ($env:GLYD_NO_PATH -ne '1') {
@@ -150,6 +161,22 @@ else {
         # doctor, whose exit code is the last one here, for a script that reads $LASTEXITCODE)
         $gpu = $false
         if (Get-Command nvidia-smi -CommandType Application -ErrorAction SilentlyContinue) { nvidia-smi -L | Out-Null; $gpu = $LASTEXITCODE -eq 0 }
+        if ($Brief) { Say "Glyd $GlydVersion is installed$(if ($added) { ': new windows find glyd' })" }
+        # A person at the window, a card that answers, nothing missing, and a glyd whose run needs no model's name: on to the chat.
+        $chat = $false
+        if ($Brief -and $gpu -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {
+            & $exe doctor --short | Out-Null
+            $chat = $LASTEXITCODE -eq 0
+        }
+        if ($chat) {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
+            Write-Host ''
+            & $exe run
+            Write-Host ''
+            $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            Say "To chat again: $(if ($reached -and $reached.Source -eq $exe) { 'glyd run' } else { "& '$($exe -replace "'", "''")' run" })"
+            return
+        }
         # (a few lines and in full only what there is to fix; all of it from a release that has no short form, up to 0.43.0)
         if ((& $exe help doctor | Out-String) -match '--short') { Say 'This computer (glyd doctor says all of it):'; & $exe doctor --short }
         else { Say 'This computer:'; & $exe doctor }

@@ -500,6 +500,24 @@ fn install_sh_puts_one_line_in_the_shells_startup_file_and_takes_it_out_again() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Both installers go on with `glyd run` for a person alone (a terminal or a window, no CI, not asked to stop), where nothing is missing and the program installed says
+/// that its run needs no name: the words `With no MODEL` in `glyd help run`. install.sh gives it the terminal, as in `curl ... | sh` the input is the script.
+#[test]
+fn the_installers_go_on_to_a_chat_for_a_person_alone() {
+    let sh = script("install.sh");
+    let goes = sh_function(&sh, "goes_on");
+    for t in ["[ -n \"${brief:-}\" ]", "\"${GLYD_NO_START:-}\" != 1", "[ -z \"${CI:-}\" ]", "(: </dev/tty) 2>/dev/null", "help run", "'With no MODEL'"] {
+        assert!(goes.contains(t), "{t}");
+    }
+    assert!(sh_function(&sh, "first_chat").contains("\"$bin/glyd\" run </dev/tty || true"));
+    assert!(sh_function(&sh, "ended").contains("[ -n \"${found:-}\" ] && goes_on && \"$bin/glyd\" doctor $short"));
+    let ps1 = script("install.ps1");
+    assert!(
+        ps1.contains("if ($Brief -and $gpu -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {")
+    );
+    assert!(ps1.contains("$Brief = -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected"));
+}
+
 /// The end of install.ps1, read as text: the short form where the release has one, doctor's exit code the last there is, and the next command by its path where
 /// typing glyd does not reach the program installed.
 #[test]
