@@ -2059,12 +2059,13 @@ fn on_metal(a: &Args, level: &str) -> bool {
         && crate::runtime::metal::probe().is_some()
 }
 
-/// The description of the model whose made config is `made` (`config_made`) and whose tensors are `outs`, where the Metal backend runs it.
+/// The description of the model whose made config is `made` (`config_made`) and whose tensors are `outs`, where the Metal backend runs it from the checkpoint's
+/// own codes (`takes::runs_as_stored`).
 fn metal_runs(made: &str, outs: &[Out]) -> Option<crate::runtime::describe::Described> {
     let c = crate::runtime::config::ModelConfig::parse(made).ok()?;
     crate::runtime::metal::runs(&c).ok()?;
     let names = outs.iter().map(|o| o.name.clone()).collect();
-    crate::runtime::describe::describe_config_in(&c, Some(&names)).ok()
+    crate::runtime::describe::describe_config_in(&c, Some(&names)).ok().filter(crate::runtime::metal::takes::runs_as_stored)
 }
 
 /// What a command says of an MLX checkpoint `label` it runs as stored: what it holds (`types`) and the bytes its weights take.

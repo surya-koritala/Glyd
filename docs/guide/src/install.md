@@ -43,9 +43,14 @@ same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--e
 
 ## On a Mac
 
-`glyd run` and `glyd serve` run a dense model on the Mac's own GPU, through Metal, with nothing more to install: at the lossless level (penguin)
-from the release's own weights, and at kestrel, linnet and wren from the model's packs at that level, which take a half to a third of the memory
-(`glyd run MODEL:kestrel`; the first run packs the model, once). So does a mixture of experts with one plain router and SwiGLU experts.
+`glyd run` and `glyd serve` run a model on the Mac's own GPU, through Metal, with nothing more to install, where the GPU has every kind of its layers: at the
+lossless level (penguin) from the release's own weights, and at kestrel, linnet and wren from the model's packs at that level, which take a half to a third of
+the memory (`glyd run MODEL:kestrel`; the first run packs the model, once).
+
+The families whose text models run whole on it: Llama, Nemotron, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, Flint, Cosmos, Bienenelfe, Nanbeige, MiniCPM, Alpamayo, Ergo, Apertus.
+
+Each kind of layer is held to the engine's reference arithmetic on small models, at each of the four levels. Of the releases themselves, ones of Granite,
+Mellum, Nanbeige and MiniCPM have been run on a Mac's GPU so far.
 `glyd fit MODEL` says before a download what each level needs and which of the two runs the model, the GPU or the CPU backend, and why where it
 is the CPU: a kind of layer the Metal backend does not have yet, or a save of the model at penguin (the release itself runs on the GPU).
 Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
