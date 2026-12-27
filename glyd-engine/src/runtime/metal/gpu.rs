@@ -15,7 +15,7 @@ use std::ptr::NonNull;
 
 /// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`), of a mixture of experts, the products
 /// made for speed, attention, the other layer kinds' (`kinds`), attention's other forms (`forms`), residuals of several rows (`streams`) and a sparse
-/// attention's choice (`pools`).
+/// attention's choice (`pools`), and a vision tower's (`pictures`).
 pub const SOURCE: &str = concat!(
     include_str!("kernels.metal"),
     "\n",
@@ -33,7 +33,9 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("streams.metal"),
     "\n",
-    include_str!("pools.metal")
+    include_str!("pools.metal"),
+    "\n",
+    include_str!("pictures.metal")
 );
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
@@ -171,6 +173,12 @@ pub const KERNELS: &[&str] = &[
     "kind_pool",
     "kind_score",
     "kind_pick",
+    "picture_rows",
+    "picture_taps",
+    "picture_turn",
+    "picture_attend",
+    "picture_conv",
+    "picture_give",
 ];
 
 /// Those of them that only the form with registers has (`Gpu::registers`).

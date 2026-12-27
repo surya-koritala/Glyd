@@ -8,6 +8,7 @@
 //! stage on it (`stage`: `glyd-engine rangeworker` on a Mac).
 
 pub mod takes;
+pub mod towers;
 
 #[cfg(target_os = "macos")]
 mod forms;
@@ -19,6 +20,8 @@ mod launch;
 mod memory;
 #[cfg(target_os = "macos")]
 pub mod model;
+#[cfg(target_os = "macos")]
+mod pictures;
 #[cfg(target_os = "macos")]
 mod pools;
 #[cfg(target_os = "macos")]
@@ -33,9 +36,13 @@ pub mod seam;
 pub mod stage;
 #[cfg(target_os = "macos")]
 mod streams;
+#[cfg(target_os = "macos")]
+pub mod tower;
 
 #[cfg(all(test, feature = "dev", target_os = "macos"))]
 mod families;
+#[cfg(all(test, feature = "dev", target_os = "macos"))]
+mod pictured;
 #[cfg(all(test, feature = "dev"))]
 mod small;
 

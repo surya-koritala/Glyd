@@ -1,0 +1,378 @@
+//! What pictures the Metal backend reads: the parts of a description's vision tower, each in words (`parts`), those it has kernels for (`RUNS`) and those it
+//! lacks. As `takes` it reads descriptions alone, so every system's build answers it. Its tests hold every tower of the recorded releases, made small, to the CPU
+//! reference stage by stage and whole (a Mac's build), and a part that none of them has is not named in `RUNS`.
+use crate::ffi::{err, Result};
+use crate::runtime::kinds::{PatchEmbed, TowerDesc, TowerMixer, TowerOut, VisionDesc};
+
+/// The parts of a tower the backend runs, each held to the CPU reference in a small tower that has it.
+pub const RUNS: &[&str] = &[
+    "patches with an RMS norm",
+    "patches with a LayerNorm",
+    "patches with a bias",
+    "patches with a bias and an RMS norm",
+    "a tile's learned places",
+    "learned places by bucket",
+    "a table of places resized across",
+    "a table of places resized with a first row",
+    "a table of places resized smoothly",
+    "a table of places cut to the picture",
+    "a table of places held at its edge",
+    "a table of places read at its corners",
+    "rows before the picture's",
+    "attention with normed heads",
+    "attention of fewer keys than queries",
+    "attention with a clamped MLP",
+    "attention of one product",
+    "a tower's routed experts",
+    "attention turned by the row and the column in turn",
+    "a gated convolution over the picture",
+    "plain attention",
+    "a window merged to a row",
+    "attention over windows",
+    "attention turned by the column and the row",
+    "attention with layer scales",
+    "attention with RMS norms and no biases",
+    "attention turned by three axes",
+    "rows through an MLP",
+    "a merging product before the MLP",
+    "a norm of a block's row",
+    "a second last norm",
+    "a last RMS norm",
+    "an MLP with no norm before it",
+    "a norm of the rows for the text",
+    "rows through windows of queries",
+    "rows through an adapter",
+    "rows through a merger, a line's end after each line",
+    "rows shuffled to blocks",
+    "rows through a convolution and a gated MLP",
+    "rows by a page's route",
+    "a page's fine route",
+    "a page's router",
+    "rows through two convolutions",
+    "rows through an MLP a patch and one a block",
+    "rows for the text's later layers",
+];
+
+/// The parts of the tower of stages `t`, each once.
+pub fn parts(t: &TowerDesc) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut put = |is: bool, what: &'static str| {
+        if is && !out.contains(&what) {
+            out.push(what);
+        }
+    };
+    put(t.views.is_some(), "a picture laid out as lines of squares");
+    put(
+        true,
+        match t.embed {
+            PatchEmbed::LinearRms { .. } => "patches with an RMS norm",
+            PatchEmbed::LinearNorm { .. } => "patches with a LayerNorm",
+            PatchEmbed::LinearBias => "patches with a bias",
+            PatchEmbed::BiasRms { .. } => "patches with a bias and an RMS norm",
+            PatchEmbed::BiasPositions { .. } => "a tile's learned places",
+            PatchEmbed::BiasBuckets { .. } => "learned places by bucket",
+            PatchEmbed::LinearTable { .. } => "a table of places resized across",
+            PatchEmbed::BiasTable { .. } => "a table of places resized with a first row",
+            PatchEmbed::BiasSmooth { .. } => "a table of places resized smoothly",
+            PatchEmbed::LinearCropTable { .. } => "a table of places cut to the picture",
+            PatchEmbed::LinearEdgeTable { .. } => "a table of places held at its edge",
+            PatchEmbed::Deep(_) => "a tower before the tower",
+        },
+    );
+    put(t.embed.prefix() > 0, "rows before the picture's");
+    for l in &t.layers {
+        match l.mixer {
+            TowerMixer::Attention { heads, kv_heads, .. } => {
+                put(true, "attention with normed heads");
+                put(kv_heads < heads, "attention of fewer keys than queries");
+            }
+            TowerMixer::Clamped { .. } => put(true, "attention with a clamped MLP"),
+            TowerMixer::Fused { experts, .. } => {
+                put(true, "attention of one product");
+                put(experts.is_some(), "a tower's routed experts");
+            }
+            TowerMixer::Axial { .. } => put(true, "attention turned by the row and the column in turn"),
+            TowerMixer::GatedConv { .. } => put(true, "a gated convolution over the picture"),
+            TowerMixer::Plain { .. } => put(true, "plain attention"),
+            TowerMixer::WindowMerge { .. } => put(true, "a window merged to a row"),
+            TowerMixer::Windowed { theta, window, .. } => {
+                put(window > 0, "attention over windows");
+                put(theta != 0.0, "attention turned by the column and the row");
+                put(window == 0 && theta == 0.0, "plain attention");
+            }
+            TowerMixer::Scaled { .. } => put(true, "attention with layer scales"),
+            TowerMixer::Slim { .. } => put(true, "attention with RMS norms and no biases"),
+            TowerMixer::Triaxial { .. } => put(true, "attention turned by three axes"),
+        }
+    }
+    match &t.projector {
+        TowerOut::Mlp(p) => {
+            put(true, "rows through an MLP");
+            put(p.merging, "a merging product before the MLP");
+            put(p.merged_norm.is_some(), "a norm of a block's row");
+            put(p.post_norm.is_some(), "a second last norm");
+            put(p.post_rms.is_some(), "a last RMS norm");
+            put(p.bare, "an MLP with no norm before it");
+            put(p.out_rms.is_some(), "a norm of the rows for the text");
+        }
+        TowerOut::Windows(w) => {
+            put(true, "rows through windows of queries");
+            put(w.taps.len() > 1, "rows for the text's later layers");
+        }
+        TowerOut::Adapter(_) => put(true, "rows through an adapter"),
+        TowerOut::Merger(_) => put(true, "rows through a merger, a line's end after each line"),
+        TowerOut::Shuffle(_) => put(true, "rows shuffled to blocks"),
+        TowerOut::Downsample(_) => put(true, "rows through a convolution and a gated MLP"),
+        TowerOut::Routes(g) => {
+            put(true, "rows by a page's route");
+            put(g.fine.is_some(), "a page's fine route");
+            put(g.router.is_some(), "a page's router");
+            put(!g.taps.is_empty(), "rows for the text's later layers");
+        }
+        TowerOut::Convs(_) => put(true, "rows through two convolutions"),
+        TowerOut::Twofold(_) => put(true, "rows through an MLP a patch and one a block"),
+        TowerOut::Beside(_) => put(true, "rows beside the first tower's"),
+    }
+    out
+}
+
+/// The parts of the vision transformer `v`.
+pub fn vit_parts(v: &VisionDesc) -> Vec<&'static str> {
+    let mut out = vec!["a table of places read at its corners", "plain attention", "rows through an MLP"];
+    if !v.deep.is_empty() {
+        out.push("rows for the text's later layers");
+    }
+    out
+}
+
+/// Whether the backend runs a tower of these parts, or which of them it lacks, in words.
+pub fn runs(parts: &[&str]) -> Result<()> {
+    let lacks: Vec<&str> = parts.iter().copied().filter(|p| !RUNS.contains(p)).collect();
+    if lacks.is_empty() {
+        return Ok(());
+    }
+    err(format!("a Mac's GPU does not read this model's pictures yet: its vision tower has {}", lacks.join(" and ")))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::runtime::describe::{Described, VisionRoles};
+    use crate::runtime::kinds::{PageRouter, TowerExperts};
+    use std::collections::BTreeMap;
+
+    /// A small tower: its name (the first release that has it), what it is and its roles.
+    pub enum Small {
+        Stages(TowerDesc),
+        Vit(VisionDesc),
+    }
+
+    impl Small {
+        pub fn parts(&self) -> Vec<&'static str> {
+            match self {
+                Small::Stages(t) => parts(t),
+                Small::Vit(v) => vit_parts(v),
+            }
+        }
+
+        fn said(&self) -> String {
+            match self {
+                Small::Stages(t) => format!("{t:?}"),
+                Small::Vit(v) => format!("{v:?}"),
+            }
+        }
+    }
+
+    /// The width of a small tower's rows for the text, its projectors' own widths, and a feed-forward's.
+    const OUT: usize = 48;
+    const MID: usize = 80;
+    const INTER: usize = 96;
+
+    /// `t` made small: a layer of each mixer it has and its last, two heads of the release's own size, a table of eight places a side (a tile's as many as two
+    /// blocks of its largest take), windows of two blocks. Every kind and every number that is not a size is the release's.
+    fn stages(mut t: TowerDesc, roles: &VisionRoles) -> (TowerDesc, VisionRoles) {
+        let mut keep: Vec<usize> = Vec::new();
+        for (l, x) in t.layers.iter().enumerate() {
+            if l + 1 == t.layers.len() || !keep.iter().any(|&k| t.layers[k].mixer == x.mixer) {
+                keep.push(l);
+            }
+        }
+        if keep.len() == 1 && t.layers.len() > 1 {
+            keep.insert(0, 0);
+        }
+        let after = |n: usize| keep.iter().filter(|&&k| k < n).count();
+        let old = t.hidden;
+        let head = t.layers.iter().find_map(|l| match l.mixer {
+            TowerMixer::Attention { heads, .. }
+            | TowerMixer::Plain { heads, .. }
+            | TowerMixer::WindowMerge { heads, .. }
+            | TowerMixer::Windowed { heads, .. }
+            | TowerMixer::Axial { heads, .. }
+            | TowerMixer::Clamped { heads, .. }
+            | TowerMixer::Fused { heads, .. }
+            | TowerMixer::Scaled { heads, .. }
+            | TowerMixer::Triaxial { heads, .. } => Some(old / heads),
+            TowerMixer::Slim { heads, width, .. } => Some(width / heads),
+            TowerMixer::GatedConv { .. } => None,
+        });
+        let head = head.unwrap_or(32);
+        t.hidden = 2 * head;
+        for l in &mut t.layers {
+            l.inter = INTER;
+            match &mut l.mixer {
+                TowerMixer::Attention { heads, kv_heads, .. } => (*heads, *kv_heads) = (2, if kv_heads < heads { 1 } else { 2 }),
+                TowerMixer::Plain { heads, .. }
+                | TowerMixer::Axial { heads, .. }
+                | TowerMixer::Clamped { heads, .. }
+                | TowerMixer::Scaled { heads, .. }
+                | TowerMixer::Triaxial { heads, .. }
+                | TowerMixer::WindowMerge { heads, .. } => *heads = 2,
+                TowerMixer::Windowed { heads, window, .. } => (*heads, *window) = (2, if *window > 0 { 2 * t.patches.merge } else { 0 }),
+                TowerMixer::Fused { heads, experts, .. } => {
+                    *heads = 2;
+                    if let Some(TowerExperts { count, picks, .. }) = experts {
+                        (*count, *picks) = (6.min(*count), 3.min(*picks));
+                    }
+                }
+                TowerMixer::Slim { heads, width, .. } => {
+                    // (heads of a width of their own: rows of another)
+                    if *width != old {
+                        t.hidden = 2 * head + 32;
+                    }
+                    (*heads, *width) = (2, 2 * head);
+                }
+                TowerMixer::GatedConv { .. } => {}
+            }
+        }
+        t.layers = keep.iter().map(|&k| t.layers[k]).collect();
+        let tile = match &mut t.projector {
+            TowerOut::Mlp(p) => {
+                (p.hidden, p.out) = (if p.merging { OUT } else { MID }, OUT);
+                8
+            }
+            TowerOut::Windows(w) => {
+                (w.heads, w.inter, w.out) = (2, INTER, OUT);
+                w.taps.iter_mut().for_each(|x| x.after = after(x.after));
+                2 * w.window
+            }
+            TowerOut::Adapter(a) => {
+                (a.hidden, a.out) = (MID, OUT);
+                8
+            }
+            TowerOut::Merger(g) => {
+                (g.hidden, g.out) = (MID, OUT);
+                8
+            }
+            TowerOut::Shuffle(g) => {
+                (g.hidden, g.out) = (MID, OUT);
+                8
+            }
+            TowerOut::Downsample(g) => {
+                (g.inter, g.out) = (INTER, OUT);
+                8
+            }
+            TowerOut::Routes(g) => {
+                g.out = OUT;
+                g.taps.iter_mut().for_each(|x| x.after = after(x.after));
+                if let Some(PageRouter { hidden, .. }) = &mut g.router {
+                    *hidden = 16;
+                }
+                2 * g.block.max(g.fine.unwrap_or(1))
+            }
+            TowerOut::Convs(c) => {
+                (c.mid, c.wide, c.out) = (40, 56, OUT);
+                8
+            }
+            TowerOut::Twofold(g) => {
+                (g.hidden, g.out) = (MID, OUT);
+                8
+            }
+            TowerOut::Beside(b) => {
+                b.out = OUT;
+                8
+            }
+        };
+        match &mut t.embed {
+            PatchEmbed::BiasPositions { side }
+            | PatchEmbed::BiasBuckets { side }
+            | PatchEmbed::LinearTable { side, .. }
+            | PatchEmbed::BiasTable { side }
+            | PatchEmbed::BiasSmooth { side }
+            | PatchEmbed::LinearEdgeTable { side, .. }
+            | PatchEmbed::LinearCropTable { side, .. } => *side = tile,
+            PatchEmbed::LinearRms { .. } | PatchEmbed::BiasRms { .. } | PatchEmbed::LinearNorm { .. } | PatchEmbed::LinearBias | PatchEmbed::Deep(_) => {}
+        }
+        let blocks = keep.iter().map(|&k| roles.blocks[k].clone()).collect();
+        (t, VisionRoles { own: roles.own.clone(), blocks })
+    }
+
+    /// `v` made small likewise: three layers, two of them read for the text's later layers where it reads any.
+    fn vit(mut v: VisionDesc, roles: &VisionRoles) -> (VisionDesc, VisionRoles) {
+        let head = v.hidden / v.heads;
+        (v.blocks, v.hidden, v.heads, v.inter, v.out, v.mid, v.table) = (3, 2 * head, 2, INTER, OUT, MID, 8);
+        v.deep = (0..v.deep.len().min(2)).collect();
+        (v, VisionRoles { own: roles.own.clone(), blocks: roles.blocks[..3].to_vec() })
+    }
+
+    /// Every tower of the recorded releases made small, each once, by the first release that has it.
+    pub fn small() -> Vec<(String, Small, VisionRoles)> {
+        let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut out: Vec<(String, Small, VisionRoles)> = Vec::new();
+        for (name, c) in crate::addfamily::fixture_configs(engine).expect("the fixtures' configs") {
+            let Ok(d) = crate::runtime::describe::describe(&c) else { continue };
+            let Described { tower, vision: Some(roles), desc, .. } = d else { continue };
+            let (t, roles) = match (tower, desc.vision) {
+                (Some(t), _) => {
+                    let (t, r) = stages(t, &roles);
+                    (Small::Stages(t), r)
+                }
+                (None, Some(v)) => {
+                    let (v, r) = vit(v, &roles);
+                    (Small::Vit(v), r)
+                }
+                _ => continue,
+            };
+            // (one tower of each form: its place in the text and its tokens are not the tower's)
+            let form = |s: &Small| {
+                let mut said = s.said();
+                if let Some(at) = said.find("splice:") {
+                    said.truncate(at);
+                }
+                (said, s.parts())
+            };
+            if !out.iter().any(|(_, s, _)| form(s) == form(&t)) {
+                out.push((name.trim_start_matches("headers/").trim_end_matches(".json").to_string(), t, roles));
+            }
+        }
+        out
+    }
+
+    /// Every part the backend says it runs is one of a small tower that its checks hold (`pictured`): with none of them its check would hold nothing. The others are
+    /// named, and refused in words.
+    #[test]
+    fn a_towers_parts_are_named_and_each_is_one_of_a_small_tower() {
+        let mut with = BTreeMap::<&str, usize>::new();
+        let (mut ran, mut refused) = (0, 0);
+        for (name, t, _) in small() {
+            let of = t.parts();
+            println!("TOWER {name} | {} | {}", if runs(&of).is_ok() { "runs" } else { "refused" }, of.join("; "));
+            match runs(&of) {
+                Ok(()) => {
+                    ran += 1;
+                    of.iter().for_each(|p| *with.entry(p).or_default() += 1);
+                }
+                Err(e) => {
+                    refused += 1;
+                    assert!(e.msg.contains("its vision tower has ") && of.iter().any(|p| e.msg.contains(p)), "{}", e.msg);
+                }
+            }
+        }
+        println!("{ran} small towers run, {refused} refused");
+        for p in RUNS {
+            println!("PART {p}: {} small towers", with.get(p).copied().unwrap_or(0));
+        }
+        let none: Vec<_> = RUNS.iter().filter(|p| !with.contains_key(*p)).collect();
+        assert!(none.is_empty(), "no small tower has {none:?}");
+        assert!(ran >= 15, "{ran} small towers");
+    }
+}

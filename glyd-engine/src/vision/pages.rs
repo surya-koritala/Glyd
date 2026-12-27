@@ -73,6 +73,14 @@ pub struct Page {
 }
 
 impl Page {
+    /// A page of `rows` x `cols` tiles of `per` rows of tokens a side, `fine` by its fine route, with a router to pick between the two (`routed`): what a
+    /// check of a tower needs of one.
+    #[cfg(test)]
+    pub fn of_tiles(rows: usize, cols: usize, per: usize, fine: Option<usize>, routed: bool) -> Page {
+        let marks = Arc::new(Marks { around: 0, whole: 0, places: Vec::new(), line: 0, lines: 0 });
+        Page { rows, cols, per, fine, marks, said: false, routed, row: 0, route: OnceLock::new(), made: Mutex::new(None) }
+    }
+
     /// The tiles the tower reads: the grid's, and the whole page's where the grid is more than one.
     pub fn tiles(&self) -> usize {
         match self.rows * self.cols {
