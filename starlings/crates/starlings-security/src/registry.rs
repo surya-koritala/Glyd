@@ -1860,14 +1860,19 @@ mod tests {
         assert_eq!(known(), Some(named("atlas")), "and still known");
 
         for unreadable in [
-            serde_json::json!({"name": ["a", "list"]}),
-            serde_json::json!({"later_release": true}),
+            serde_json::json!(["a", "list"]),
+            serde_json::json!("atlas"),
             serde_json::json!(null),
         ] {
             client.facts = Some(unreadable);
             assert!(exchange(&mut client, false).1);
             assert_eq!(known(), Some(named("atlas")));
         }
+        // (a later release's: what it says more is left out, and the rest is known)
+        let later = serde_json::json!({"name": "cedar", "load": 12, "later": true});
+        client.facts = Some(later);
+        assert_eq!(exchange(&mut client, false), (true, true));
+        assert_eq!(known(), Some(named("cedar")));
         // More than their share of a record stays at home, and the heartbeat goes.
         client.facts = Some(serde_json::json!("x".repeat(MachineFacts::MOST)));
         assert_eq!(exchange(&mut client, false), (false, true));

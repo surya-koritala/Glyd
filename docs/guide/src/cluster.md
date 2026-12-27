@@ -54,7 +54,8 @@ holds, its memory and its GPUs, what was measured between the machines, what eac
 The page says the same and keeps it up to date: `up` and `join` print its address on each machine, with the secret it opens with. It loads
 nothing from another site, and it is drawn for a phone's width and for the dark too.
 
-A program gets the record behind both, from `glyd cluster status --json` or with the cluster's key from any machine:
+A program gets the record behind both, from `glyd cluster status --json` or, all but the machines' addresses, with the cluster's key from any
+machine:
 
 ```bash
 curl http://127.0.0.1:9750/v1/cluster -H "Authorization: Bearer $OPENAI_API_KEY"
@@ -106,7 +107,7 @@ cluster does not come back the stream ends with an error in its API's own form, 
 | The model loads (a request waits 30 seconds for it first) | 503 | `model_not_ready` | 5 |
 | The model could not start | 503 | `model_not_ready` | 10 |
 | Too many requests run and wait: this one had no place for a minute | 503 | `busy` | 1 |
-| The machine that coordinates does not answer | 503 | `machine_unreachable` | 5 |
+| The machine that coordinates does not answer; `glyd cluster status` says where it was asked | 503 | `machine_unreachable` | 5 |
 | The machines run two releases of Glyd, or hold two revisions of the model | 503 | `cluster_differs` | |
 | A machine was lost, and the reply could not go on | 500 | `machine_lost` | |
 

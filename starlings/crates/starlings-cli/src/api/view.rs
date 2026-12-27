@@ -152,6 +152,17 @@ impl Paces {
     }
 }
 
+/// The record as the holder of a client's token has it: all of it but the machines' addresses.
+/// None where `record` is no view.
+pub(crate) fn for_a_client(record: &[u8]) -> Option<Vec<u8>> {
+    let mut view: View = serde_json::from_slice(record).ok()?;
+    let facts = view.machines.iter_mut().filter_map(|m| m.facts.as_mut());
+    for network in facts.flat_map(|f| &mut f.networks) {
+        network.address.clear();
+    }
+    serde_json::to_vec(&view).ok()
+}
+
 /// The last view, made again each second by the daemon that coordinates.
 #[derive(Default)]
 pub struct Board(Mutex<Option<Vec<u8>>>);
@@ -512,6 +523,53 @@ mod tests {
                 (State::Alive, Some("it is back since 5 s")),
             ]
         );
+    }
+
+    /// A client's program sees all of the record but where the machines are.
+    #[test]
+    fn a_client_is_shown_no_address() {
+        let mut machines = by_machine(vec![
+            (
+                member(1, NodeStatus::Online, None),
+                said("atlas", "10.0.0.1", 9),
+            ),
+            (
+                member(2, NodeStatus::Online, None),
+                said("borealis", "fd00::2", 9),
+            ),
+            (member(3, NodeStatus::Online, None), None),
+        ]);
+        let second = NetworkFacts {
+            name: "wlan0".into(),
+            address: "192.168.1.7".into(),
+            kind: NetworkKind::Wifi,
+            mbps: Some(866),
+        };
+        let facts = machines[0].facts.as_mut().unwrap();
+        facts.networks.push(second);
+        let mut view = View {
+            cluster: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            release: "0.1.0".into(),
+            coordinator: Some(0),
+            machines,
+            links: Vec::new(),
+            models: Vec::new(),
+            at_ms: 7,
+        };
+        let whole = serde_json::to_vec(&view).unwrap();
+        let shown = for_a_client(&whole).unwrap();
+        let text = std::str::from_utf8(&shown).unwrap();
+        for address in ["10.0.0.1", "fd00::2", "192.168.1.7", "address"] {
+            assert!(!text.contains(address), "{address}: {text}");
+        }
+        // (and all else is as it was)
+        for facts in view.machines.iter_mut().filter_map(|m| m.facts.as_mut()) {
+            for network in &mut facts.networks {
+                network.address.clear();
+            }
+        }
+        assert_eq!(serde_json::from_slice::<View>(&shown).unwrap(), view);
+        assert_eq!(for_a_client(b"{\"machines\":[]}"), None);
     }
 
     #[test]

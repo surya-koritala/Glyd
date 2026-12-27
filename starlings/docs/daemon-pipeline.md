@@ -447,7 +447,8 @@ page (plain `daemon --ui ...` serves it without chat). The daemon prints
 `UI_READY: http://127.0.0.1:PORT/#k=SECRET`; open that address.
 
 - Cluster: the cluster as the coordinator sees it (`view` in the state, the record that
-  `GET /v1/cluster` answers and `cluster status` prints): the model with its phase and which
+  `cluster status` prints and `GET /v1/cluster` answers, there without the machines' addresses):
+  the model with its phase and which
   machine holds which layers; each machine by its name, with what it says of itself (memory,
   GPUs with load, heat and power, disk, networks), its downloads and what needs a hand; what was
   measured between them. The members of one computer, one for each GPU, are one machine.

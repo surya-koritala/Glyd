@@ -39,6 +39,8 @@ struct Pretend {
 }
 
 const TOKEN: &str = "a-token-of-the-cluster";
+/// What a machine of the cluster says where it reaches no coordinator.
+const NOBODY: &str = "the machine that coordinates did not answer, see `glyd cluster status`";
 
 impl Pretend {
     fn new(next: Next, run: usize, acts: Vec<Act>) -> Pretend {
@@ -380,7 +382,7 @@ fn a_request_waits_for_a_model_that_loads_and_is_told_why_not() {
             (false, Fault::new(Why::Failed, "out of memory on 10.0.0.2"), "model_not_ready", 10, false),
             (true, Fault::new(Why::Failed, "out of memory on 10.0.0.2"), "model_not_ready", 10, false),
             (false, Fault::new(Why::Busy, "8 answers run and 16 wait"), "busy", 1, false),
-            (false, Fault::new(Why::Unreachable, "10.0.0.1 does not answer"), "machine_unreachable", 5, true),
+            (false, Fault::new(Why::Unreachable, NOBODY), "machine_unreachable", 5, true),
         ] {
             let s = site("never", drawn(9, 100, (0..2000).map(|_| Act::Then(0, fault.clone())).collect()));
             let t = Instant::now();
@@ -452,7 +454,7 @@ fn a_token_is_asked_of_the_cluster_before_the_body() {
     assert_eq!(say(s.at, "GET", "/v1/models", &[("Origin", "https://example.com"), ("Authorization", &format!("Bearer {TOKEN}"))], "").0, 403);
     // (no coordinator for a moment: the request waits for the next one)
     let s = site("nobody", drawn(5, 100, vec![]));
-    s.cluster.admits.lock().unwrap().extend((0..5).map(|_| Fault::new(Why::Unreachable, "10.0.0.1 does not answer")));
+    s.cluster.admits.lock().unwrap().extend((0..5).map(|_| Fault::new(Why::Unreachable, NOBODY)));
     assert_eq!(post(&s, path, &body).0, 200);
     let s = site("forbidden", drawn(5, 100, vec![]));
     s.cluster.admits.lock().unwrap().push_back(Fault::new(Why::Forbidden, "this token may not ask for replies"));
@@ -691,7 +693,21 @@ fn the_cluster_is_shown_to_who_holds_a_token() {
     s.cluster.admits.lock().unwrap().push_back(Fault::new(Why::Denied, "this token has ended"));
     let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
     assert!(status == 401 && head.contains("www-authenticate: bearer") && !body.contains("machines"), "{status} {head} {body}");
-    let s = site("unseen", drawn(5, 100, vec![Act::Then(0, Fault::new(Why::Unreachable, "10.0.0.1 does not answer"))]));
+    let s = site("unseen", drawn(5, 100, vec![Act::Then(0, Fault::new(Why::Unreachable, NOBODY))]));
     let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
-    assert!(status == 503 && head.contains("retry-after: 5") && body.contains("10.0.0.1 does not answer"), "{status} {head} {body}");
+    assert!(status == 503 && head.contains("retry-after: 5") && body.contains(NOBODY), "{status} {head} {body}");
+}
+
+/// Where no coordinator answers, a client is told that and where to look, with a key and, by `/ready`, without one; the server adds nothing of its own, an address least of all.
+#[test]
+fn a_client_is_told_where_to_look_and_no_address() {
+    let nobody = || vec![Act::Then(0, Fault::new(Why::Unreachable, NOBODY))];
+    let words = format!("No machine that coordinates the cluster is reached: {NOBODY}; try again in 5 s");
+    let (status, _, body) = say(site("unready", drawn(5, 100, nobody())).at, "GET", "/ready", &[], "");
+    assert_eq!((status, body), (503, format!("{{\"status\":\"machine_unreachable\",\"message\":\"{words}\"}}")));
+    let bearer = format!("Bearer {TOKEN}");
+    let (status, _, body) = say(site("unshown", drawn(5, 100, nobody())).at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    let v = json::parse(&body).unwrap();
+    assert_eq!((status, at(&v, &["error", "message"]).as_str()), (503, Some(words.as_str())), "{body}");
+    assert!(!body.contains("127.0.0.1"), "{body}");
 }

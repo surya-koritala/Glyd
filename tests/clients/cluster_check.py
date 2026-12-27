@@ -16,6 +16,7 @@ Every check prints PASS or FAIL; the exit status is the number of failures.
 import argparse
 import http.client
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -425,8 +426,9 @@ def paged(page, secret=None):
 
 
 def views():
-    """The cluster as every machine says it, each way there is to ask."""
-    for url in args.urls:
+    """The cluster as every machine says it, each way there is to ask; the coordinator's own port too, where `cluster_up.py` says which ports the cluster has."""
+    base = os.environ.get("STARLINGS_TEST_PORT_BASE")
+    for url in [*args.urls, *([f"http://127.0.0.1:{int(base) + 8}"] if base else [])]:
         yield f"GET /v1/cluster at {url}", ok(url, "/v1/cluster")
     for state in args.states:
         yield f"status in {state}", json.loads(status(state, "--json"))
@@ -448,6 +450,9 @@ def every_machine_shows_the_same_cluster():
     for who, view in views():
         seen[who] = steady(view)
         assert len(view["machines"]) == len(args.urls), (who, view["machines"])
+        # (a key shows no machine's address: the machines' own ways do)
+        told = ["address" in n for m in view["machines"] for n in m["facts"].get("networks", [])]
+        assert told and set(told) == {not who.startswith("GET ")}, (who, view["machines"])
         for k, m in enumerate(sorted(view["machines"], key=lambda m: m["facts"]["name"])):
             f = m["facts"]
             assert m["state"] == "alive" and f["name"] == f"machine{k + 1}" and m["heard_ms"] < 12_000, (who, m)

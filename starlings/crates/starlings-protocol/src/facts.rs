@@ -1,30 +1,46 @@
 //! What a machine of a cluster says of itself for the people who run it: its name, its load, its
 //! heat, its room. It is shown and never decided on, so a part that is missing or damaged is left
-//! out and nothing else is refused for it.
-use serde::{Deserialize, Serialize};
+//! out and nothing else is refused for it: a machine of a later release says more, or says it
+//! otherwise, and its name and its release are still told.
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+/// A part of a machine's word, or what stands for none where this release does not read it.
+fn part<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(said: D) -> Result<T, D::Error> {
+    let said = Value::deserialize(said)?;
+    Ok(serde_json::from_value(said).unwrap_or_default())
+}
+/// Those of a list that are records of their kind.
+fn parts<'de, D: Deserializer<'de>, T: DeserializeOwned>(said: D) -> Result<Vec<T>, D::Error> {
+    let said: Vec<Value> = part(said)?;
+    let records = said.into_iter().filter(Value::is_object);
+    Ok(records
+        .filter_map(|record| serde_json::from_value(record).ok())
+        .collect())
+}
 
 /// Bytes in all and free, as plain numbers: what a page reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Room {
     pub total: u64,
     pub free: u64,
 }
 /// A GPU as its driver tells it now.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct GpuFacts {
+    #[serde(deserialize_with = "part")]
     pub name: String,
     /// None: the machine's own memory is the GPU's too, or the driver does not say.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub memory: Option<Room>,
     /// Percent of the last moment it worked in.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub load: Option<u8>,
     /// Degrees Celsius.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub heat: Option<i16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub watts: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,38 +54,46 @@ pub enum NetworkKind {
 }
 /// A network the machine is on.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct NetworkFacts {
+    #[serde(deserialize_with = "part")]
     pub name: String,
+    /// Not in what a client is shown.
+    #[serde(deserialize_with = "part", skip_serializing_if = "String::is_empty")]
     pub address: String,
+    #[serde(deserialize_with = "part")]
     pub kind: NetworkKind,
     /// Megabits a second the two ends of the cable or the radio agreed on.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub mbps: Option<u32>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct MachineFacts {
     /// As its owner calls it.
+    #[serde(deserialize_with = "part")]
     pub name: String,
+    #[serde(deserialize_with = "part")]
     pub release: String,
+    #[serde(deserialize_with = "part")]
     pub system: String,
+    #[serde(deserialize_with = "part")]
     pub processor: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub memory: Option<Room>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub swap: Option<Room>,
     /// The disk that holds the models; not where on it, which would say who the user is.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub disk: Option<Room>,
     /// Percent of all its processors.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub load: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "part", skip_serializing_if = "Option::is_none")]
     pub heat: Option<i16>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "parts", skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<GpuFacts>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "parts", skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<NetworkFacts>,
 }
 
@@ -110,7 +134,8 @@ impl MachineFacts {
     pub const MOST: usize = 4 * 1024;
 
     /// What of another machine's word can be shown here: None where it is none at all.
-    pub fn read(said: serde_json::Value) -> Option<Self> {
+    pub fn read(said: Value) -> Option<Self> {
+        let said = said.is_object().then_some(said)?;
         Some(serde_json::from_value::<Self>(said).ok()?.bounded())
     }
     /// The same facts with every text cut to a line, every list to its length, and each number
@@ -221,15 +246,61 @@ mod tests {
         assert_eq!((facts.gpus[0].load, facts.gpus[0].watts), (Some(7), None));
         for not in [
             serde_json::json!("den"),
-            serde_json::json!({"name": 5}),
-            serde_json::json!({"password": "x"}),
-            serde_json::json!({"gpus": [{"name": "a", "load": 300}]}),
+            serde_json::json!(["den", "0.1.0"]),
+            serde_json::json!(null),
         ] {
             assert_eq!(MachineFacts::read(not.clone()), None, "{not}");
         }
-        assert_eq!(
-            MachineFacts::read(serde_json::json!({})),
-            Some(MachineFacts::default())
-        );
+        for nothing in [
+            serde_json::json!({}),
+            serde_json::json!({"name": 5}),
+            serde_json::json!({"password": "x"}),
+            serde_json::json!({"later_release": true}),
+        ] {
+            let facts = MachineFacts::read(nothing.clone());
+            assert_eq!(facts, Some(MachineFacts::default()), "{nothing}");
+        }
+    }
+    /// A machine of a later release says more, and some of it in another form: what this release
+    /// does not read is left out, part by part, and is not in what it shows.
+    #[test]
+    fn a_later_releases_word_keeps_its_name_and_release() {
+        let said = serde_json::json!({
+            "name": "den", "release": "9.0.0", "fans": [1200], "processor": ["a", "b"],
+            "memory": {"total": 8, "free": 4, "kind": "new"}, "disk": {"total": 8},
+            "load": "12", "heat": {"inside": 50},
+            "gpus": [
+                {"name": "one", "load": 300, "heat": 41, "slots": 2, "memory": 5},
+                "two",
+                {"name": 3, "watts": 23},
+            ],
+            "networks": [{"name": "en0", "address": "10.0.0.1", "kind": "new", "mbps": 1000}],
+        });
+        let gpu = |name: &str, heat, watts| GpuFacts {
+            name: name.into(),
+            heat,
+            watts,
+            ..GpuFacts::default()
+        };
+        let read = MachineFacts {
+            name: "den".into(),
+            release: "9.0.0".into(),
+            memory: room_of(8, 4),
+            gpus: vec![gpu("one", Some(41), None), gpu("", None, Some(23))],
+            networks: vec![NetworkFacts {
+                name: "en0".into(),
+                address: "10.0.0.1".into(),
+                kind: NetworkKind::Other,
+                mbps: Some(1000),
+            }],
+            ..MachineFacts::default()
+        };
+        assert_eq!(MachineFacts::read(said).as_ref(), Some(&read));
+        // (what is shown is read again by the machine that asked for it, and by this rule too)
+        let shown = serde_json::to_value(&read).unwrap();
+        for unknown in ["fans", "slots", "new"] {
+            assert!(!shown.to_string().contains(unknown), "{shown}");
+        }
+        assert_eq!(serde_json::from_value::<MachineFacts>(shown).unwrap(), read);
     }
 }

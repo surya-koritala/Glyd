@@ -44,7 +44,38 @@ pub struct Front {
     /// The same of `view`.
     seen: Mutex<Option<(Instant, Seen)>>,
 }
-type Seen = Result<Arc<Vec<u8>>, Fault>;
+type Seen = Result<Arc<Vec<u8>>, Unanswered>;
+/// Why a question got no answer.
+#[derive(Clone)]
+struct Unanswered {
+    /// As a client of the API is told it.
+    fault: Fault,
+    /// As this machine's own page and log say it, where that is more: which addresses were asked.
+    own: Option<String>,
+}
+impl From<Fault> for Unanswered {
+    fn from(fault: Fault) -> Self {
+        Self { fault, own: None }
+    }
+}
+impl Unanswered {
+    /// Nothing answered: `own` says where.
+    fn nobody(words: &str, own: String) -> Self {
+        Self {
+            fault: Fault::new(Why::Unreachable, words).after(5),
+            own: Some(own),
+        }
+    }
+    fn for_its_own(self) -> Fault {
+        match self.own {
+            Some(words) => Fault {
+                words,
+                ..self.fault
+            },
+            None => self.fault,
+        }
+    }
+}
 /// Within this, `ready` says what it last heard: a probe costs the coordinator no more.
 const HEARD_FOR: Duration = Duration::from_millis(500);
 /// The runs this machine asks for at once: what the coordinator queues of one client. More wait
@@ -134,6 +165,8 @@ struct Asks {
     worker: PathBuf,
     /// Where the cluster's coordinator can be: the one that answered last first.
     places: Vec<SocketAddr>,
+    /// None of them answered the last question.
+    silent: bool,
 }
 impl Front {
     pub(crate) fn new(release: &str, model: Digest, words: Digest) -> Self {
@@ -152,25 +185,33 @@ impl Front {
     }
     /// Another machine coordinates from now on, or may: the runs under way find it.
     pub(crate) fn asks_at(&self, worker: &Path, places: Vec<SocketAddr>) {
-        let worker = worker.into();
-        *self.asks() = Asks { worker, places };
+        let mut asks = self.asks();
+        (asks.worker, asks.places) = (worker.into(), places);
+    }
+    /// `asked` for a client.
+    fn ask<T>(&self, ask: impl FnMut(&Coordinator<'_>) -> Result<T, Fault>) -> Result<T, Fault> {
+        self.asked(ask).map_err(|no| no.fault)
     }
     /// Asks the places in turn until one answers. One that serves nothing now is no last word:
     /// where a standby went on, the machine that coordinated before it may still answer.
-    fn ask<T>(
+    fn asked<T>(
         &self,
         mut ask: impl FnMut(&Coordinator<'_>) -> Result<T, Fault>,
-    ) -> Result<T, Fault> {
+    ) -> Result<T, Unanswered> {
         let (worker, places) = {
             let asks = self.asks();
             (asks.worker.clone(), asks.places.clone())
         };
-        let unreachable = |words: String| Fault::new(Why::Unreachable, words).after(5);
         if places.is_empty() {
-            return Err(unreachable("the cluster starts".into()));
+            let starts = Fault::new(Why::Unreachable, "the cluster starts").after(5);
+            return Err(starts.into());
         }
-        let state = PrivateDir::open(&worker)
-            .map_err(|e| unreachable(format!("{}: {e:?}", worker.display())))?;
+        let state = PrivateDir::open(&worker).map_err(|e| {
+            Unanswered::nobody(
+                "this machine cannot read its own files of the cluster, see `glyd cluster status`",
+                format!("{}: {e:?}", worker.display()),
+            )
+        })?;
         let mut waits = None;
         for &address in &places {
             let state = &state;
@@ -180,19 +221,27 @@ impl Front {
                     waits.get_or_insert(fault);
                 }
                 answer => {
-                    self.asks().places.sort_by_key(|p| *p != address);
-                    return answer;
+                    let mut asks = self.asks();
+                    asks.places.sort_by_key(|p| *p != address);
+                    asks.silent = false;
+                    return answer.map_err(Into::into);
                 }
             }
         }
         if let Some(waits) = waits {
-            return Err(waits);
+            self.asks().silent = false;
+            return Err(waits.into());
         }
         let tried: Vec<String> = places.iter().map(|p| p.ip().to_string()).collect();
-        Err(unreachable(format!(
-            "{} did not answer",
-            tried.join(" and ")
-        )))
+        let own = format!("{} did not answer", tried.join(" and "));
+        // (once, however many ask until one answers again)
+        if !std::mem::replace(&mut self.asks().silent, true) {
+            eprintln!("The machine that coordinates the cluster is not reached: {own}.");
+        }
+        Err(Unanswered::nobody(
+            "the machine that coordinates did not answer, see `glyd cluster status`",
+            own,
+        ))
     }
     /// Whether what a coordinator serves is what this machine answers for.
     fn same(&self, served: &Served) -> Result<(), Fault> {
@@ -247,15 +296,25 @@ impl Front {
         *heard = Some((Instant::now(), said.clone()));
         said
     }
-    /// The cluster as the machine that coordinates it sees it (`api::view`).
-    pub fn view(&self) -> Seen {
+    /// The cluster for the holder of a client's token (`view::for_a_client`).
+    pub fn view_for_a_client(&self) -> Result<Vec<u8>, Fault> {
+        let view = self.see().map_err(|no| no.fault)?;
+        super::view::for_a_client(&view)
+            .ok_or_else(|| Fault::new(Why::Failed, "the coordinator's record cannot be read here"))
+    }
+    /// The cluster as the machine that coordinates it sees it (`api::view`), for this machine's
+    /// own page.
+    pub(crate) fn view(&self) -> Result<Arc<Vec<u8>>, Fault> {
+        self.see().map_err(Unanswered::for_its_own)
+    }
+    fn see(&self) -> Seen {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, view)) = &*seen
             && at.elapsed() < HEARD_FOR
         {
             return view.clone();
         }
-        let view = self.ask(|way| way.view()).map(Arc::new);
+        let view = self.asked(|way| way.view()).map(Arc::new);
         *seen = Some((Instant::now(), view.clone()));
         view
     }
@@ -364,7 +423,7 @@ struct Open {
 static OPENED: Mutex<Option<Open>> = Mutex::new(None);
 
 /// The cluster this process answers for, as its coordinator sees it.
-pub(crate) fn seen() -> Seen {
+pub(crate) fn seen() -> Result<Arc<Vec<u8>>, Fault> {
     let front = {
         let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
         opened.as_ref().map(|open| open.front.clone())
@@ -483,10 +542,53 @@ mod tests {
         let fault = front.ready().unwrap_err();
         assert_eq!((fault.why, fault.after), (Why::Unreachable, Some(5)));
         assert_eq!(fault.words, "the cluster starts");
-        let (_dir, front) = super::tests::front(&[1]);
-        let fault = front.admits(&"0".repeat(64)).unwrap_err();
-        assert_eq!(fault.why, Why::Unreachable);
-        assert!(fault.words.contains("127.0.0.1"), "{}", fault.words);
+    }
+    /// Where the coordinator is: for this machine's own page, and in nothing the API says, to the
+    /// holder of a key or, of whether a request would run, to one without.
+    #[test]
+    fn a_client_is_told_no_address_where_nothing_answers() {
+        let (dir, front) = front(&[1]);
+        let key = "0".repeat(64);
+        let run = Run {
+            prompt: &[1],
+            made: &[],
+            most: 1,
+            ends: &[],
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 0,
+        };
+        let here = AtomicBool::new(false);
+        let told = || {
+            [
+                front.admits(&key).unwrap_err(),
+                front.view_for_a_client().unwrap_err(),
+                front.run(&key, &run, &here, &mut |_| true).err().unwrap(),
+                front.ready().unwrap_err(),
+            ]
+        };
+        let own = || front.view().unwrap_err();
+        for fault in told() {
+            let words = "the machine that coordinates did not answer, see `glyd cluster status`";
+            assert_eq!(fault, Fault::new(Why::Unreachable, words).after(5));
+        }
+        assert_eq!(
+            own(),
+            Fault::new(Why::Unreachable, "127.0.0.1 did not answer").after(5)
+        );
+        assert!(front.asks().silent);
+        // (nor where this machine keeps its files)
+        let gone = dir.path().join("gone");
+        front.asks_at(&gone, vec![([127, 0, 0, 1], 1).into()]);
+        std::thread::sleep(HEARD_FOR);
+        for fault in told() {
+            assert_eq!((fault.why, fault.after), (Why::Unreachable, Some(5)));
+            assert!(!fault.words.contains(['/', '\\']), "{}", fault.words);
+            assert!(fault.words.contains("glyd cluster status"));
+        }
+        assert!(own().words.contains("gone"), "{}", own().words);
     }
     #[test]
     fn another_release_or_revision_is_named_with_ours() {

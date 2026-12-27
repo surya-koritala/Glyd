@@ -2725,7 +2725,8 @@ pub fn dispatch(
             };
         }
         Admitted::View => {
-            return match board.json() {
+            let view = board.json();
+            return match view.and_then(|v| crate::api::view::for_a_client(&v)) {
                 Some(view) => response.json(&view),
                 None => response.refuse(&loads("its coordinator starts")),
             };
