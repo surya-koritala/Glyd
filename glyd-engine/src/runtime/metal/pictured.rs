@@ -2,12 +2,12 @@
 //! patches of several shapes, each stage on the backend's own rows before it and the whole of it on the picture; a picture read in several goes the same rows as
 //! in one; and a kernel made wrong on purpose seen at the tower that has the part.
 use super::gpu::{Gpu, SOURCE};
-use super::tower::Tower;
+use super::tower::{Tower, STEM};
 use super::towers::tests::{small, Small};
 use super::towers::{runs, RUNS};
 use crate::ffi::{Error, Result};
 use crate::runtime::describe::VisionRoles;
-use crate::runtime::kinds::{PatchEmbed, Rounding, TowerOut};
+use crate::runtime::kinds::{self, PatchEmbed, Rounding, TowerOut};
 use crate::runtime::reference::{tower, vision};
 use crate::vision::{Image, Page, SliceGrid, TileGrid};
 use std::cell::RefCell;
@@ -56,7 +56,7 @@ fn made(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(Tower, Reference, 
         let v = all.entry(name.to_string()).or_insert_with(|| {
             let mut d = dice.borrow_mut();
             let wide = (n as f32).sqrt();
-            let flat = n <= 1024 && !name.contains("pos");
+            let flat = n <= 1024 && !name.contains("pos") && !name.contains("rel_");
             (0..n)
                 .map(|_| {
                     bf16(match () {
@@ -116,6 +116,21 @@ impl Reference {
         }
     }
 
+    /// Stage `k` of the tower before the layers alone on the rows `x` (the pixels, for the first), and how many it has.
+    fn before(&self, k: usize, x: &[f32], img: &Image) -> Result<Vec<f32>> {
+        match (self, &img.slices) {
+            (Reference::Stages(t), Some(g)) => t.stem_at(k, x, &g.crops, Rounding::F32),
+            _ => Err(Error("a tower before the layers of a picture that is not of squares".into())),
+        }
+    }
+
+    fn stages_before(&self) -> usize {
+        if let Reference::Stages(t) = self {
+            return t.stem_stages();
+        }
+        0
+    }
+
     /// Layer `l` alone on the rows `x`.
     fn layer(&self, l: usize, x: &[f32], img: &Image) -> Result<Vec<f32>> {
         match (self, &img.slices) {
@@ -159,6 +174,19 @@ fn pictures(t: &Small, seed: u64) -> Vec<(String, Image)> {
         let grid = (1, crops.len() - 1);
         (what, Image { slices: Some(SliceGrid { crops, grid, text: Vec::new(), numbered: None, cell, lined: false }), ..of(n, 1, n) })
     };
+    // (an overview alone, of the tables' side; and two crops and a larger overview, laid out as lines)
+    if t.views.is_some() {
+        let lined = |(what, img): (String, Image), grid| {
+            let slices = img.slices.map(|g| SliceGrid { lined: true, grid, ..g });
+            (format!("{what} as lines"), Image { slices, ..img })
+        };
+        let c = kinds::DeepStem::CELL;
+        return vec![
+            lined(crops(&mut of, vec![(2 * c, 2 * c)], c), (0, 0)),
+            lined(crops(&mut of, vec![(c, c), (c, c), (4 * c, 4 * c)], c), (1, 2)),
+            lined(crops(&mut of, vec![(2 * c, 2 * c), (2 * c, 2 * c), (3 * c, 3 * c)], c), (2, 1)),
+        ];
+    }
     if let Some(s) = &t.slices {
         let c = s.cell(t.patches.patch);
         return vec![crops(&mut of, vec![(2 * c, c)], c), crops(&mut of, vec![(c, 2 * c), (3 * c, 2 * c), (2 * c, 2 * c)], c)];
@@ -208,7 +236,14 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
     let past = |what: &str, stage: &str, off: f32, most: f32| Err(Error(format!("off by {off:.2e}, past {most:.0e}: {what}: {stage}")));
     for (what, img) in pictures(t, 0x5eed_0001) {
         let mut seen: Vec<(usize, Vec<f32>)> = Vec::new();
-        let rows = on.run_seen(gpu, &img, Some(&mut |i, x| seen.push((i, x)))).map_err(|e| e.context(&what))?;
+        // (a stage of a picture read a square at a time: the squares' rows one after another)
+        let mut look = |i: usize, x: Vec<f32>| match seen.iter_mut().find(|s| s.0 == i) {
+            Some(s) => s.1.extend(x),
+            None => seen.push((i, x)),
+        };
+        let rows = on.run_seen(gpu, &img, Some(&mut look)).map_err(|e| e.context(&what))?;
+        let stem: Vec<(usize, Vec<f32>)>;
+        (stem, seen) = seen.into_iter().partition(|s| s.0 >= STEM);
         // (and in the room a plan keeps for its patches)
         let (took, patches) = (on.most.swap(0, std::sync::atomic::Ordering::Relaxed), img.patches.len() / t.dim());
         let room = t.room(patches);
@@ -217,6 +252,16 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
         }
         let want = reference.run(&img).map_err(|e| e.context(&what))?;
         let n = want.stages.len();
+        for (k, (i, x)) in stem.iter().enumerate() {
+            assert_eq!(*i, STEM + k, "{what}: the stages in turn");
+            let px = values(&img.patches);
+            let off = far(x, &reference.before(k, if k == 0 { &px } else { &stem[k - 1].1 }, &img)?);
+            if off > STAGE || off.is_nan() {
+                return past(&what, &format!("stage {k} of the tower before the layers"), off, STAGE);
+            }
+            stage_off = stage_off.max(off);
+        }
+        assert_eq!(stem.len(), reference.stages_before(), "{what}: the stages of the tower before the layers");
         for (l, (i, x)) in seen.iter().take(n).enumerate() {
             assert_eq!(*i, l, "{what}: the stages in turn");
             let of = if l == 0 { want.stages[0].clone() } else { reference.layer(l - 1, &seen[l - 1].1, &img)? };
@@ -237,6 +282,7 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
             Ok(name) => drawn[name].clone(),
             Err(_) => Vec::new(),
         };
+        let closing = roles.tensor(None, "closing").map_or(Vec::new(), |name| drawn[name].clone());
         let lined = |s: &Vec<f32>| if img.newline { tower::with_newlines(s, &newline, img.gw / img.merge) } else { s.clone() };
         let all: Vec<f32> = mine.iter().flat_map(lined).collect();
         let off = far(&all, &want.out);
@@ -245,10 +291,11 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
         }
         whole_off = whole_off.max(off);
         // (as the text reads them: bf16, a tile's kept rows in its picture's)
-        let packed: Vec<f32> = match &img.tiles {
-            None => want.out.clone(),
-            Some(g) => {
-                let bits = |v: &[f32]| v.iter().map(|&x| (bf16(x).to_bits() >> 16) as u16).collect::<Vec<u16>>();
+        let bits = |v: &[f32]| v.iter().map(|&x| (bf16(x).to_bits() >> 16) as u16).collect::<Vec<u16>>();
+        let packed: Vec<f32> = match (&img.tiles, img.slices.as_ref().filter(|g| g.lined)) {
+            (None, Some(g)) => values(&g.lay(&bits(&want.out), &bits(&newline), &bits(&closing))?),
+            (None, None) => want.out.clone(),
+            (Some(g), _) => {
                 let mut out = Vec::new();
                 for s in want.out.chunks(wide) {
                     out.extend(values(&g.pack(&bits(s), newline.len(), &bits(&newline))?));
@@ -263,7 +310,7 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
         // (the same picture some patches at a time: the squares of a picture read as squares go in several goes, and the rows are the same bits)
         on.at_once = 1;
         assert_eq!(on.run(gpu, &img).map_err(|e| e.context(&what))?, rows, "{what}: read in several goes");
-        on.at_once = super::tower::AT_ONCE;
+        on.at_once = super::towers::AT_ONCE;
     }
     Ok((stage_off, whole_off))
 }
@@ -316,6 +363,8 @@ fn a_wrong_kernel_of_a_picture_is_seen() {
         ("attention of fewer keys than queries", "a key head for each query head", "kh = g.x / (p.heads / p.kv)", "kh = min(g.x, p.kv - 1)"),
         ("a gated convolution over the picture", "one channel's taps for all", "taps[(ulong)c * p.each + j]", "taps[j]"),
         ("a tower's routed experts", "an expert's rows without its weight", "+= w[g.y] * x[", "+= x["),
+        ("a tower before the tower", "a key's distance across by the one down", "beside[p.side + i % p.side]", "beside[i % p.side]"),
+        ("a tower before the tower", "a query's place in its square forgotten", "uint own = at_[g.y], rows", "uint own = 0, rows"),
     ];
     let gpu = Gpu::open().unwrap();
     let towers = small();

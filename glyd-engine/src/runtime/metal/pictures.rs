@@ -26,6 +26,19 @@ pub struct Look {
     pub hd: usize,
 }
 
+/// The most rows a side of a square whose places an attention learned (`picture_attend`: its group holds a sum for each row and each column of it).
+pub const SIDE: usize = 64;
+
+/// The learned rows an attention over squares of `side` x `side` rows adds to its scores by how far a key is from the query, down and across.
+#[derive(Clone, Copy)]
+pub struct Apart<'a> {
+    /// [2, 2 side - 1, hd]: down, then across.
+    pub rel: &'a Buf,
+    /// Each query's place in its square.
+    pub at: &'a Buf,
+    pub side: usize,
+}
+
 /// Every row of `idx` one of the `have` there are (or none, where `none` says a list may name none).
 fn held(kernel: &str, idx: &Buf, n: usize, have: usize, none: bool) -> Result<()> {
     need(kernel, &[(idx, 0, sz(&[4, n]), "list of rows")])?;
@@ -78,9 +91,9 @@ impl Pass<'_> {
     }
 
     /// out [rows, heads, hd]: each row's queries q over the keys k and values v [`have`, kv, hd] of the stretch of rows that `span` [rows, 2] gives it, the first
-    /// and how many.
+    /// and how many; `apart`: every stretch is a square, whose rows' distances add to the scores.
     #[allow(clippy::too_many_arguments)]
-    pub fn look(&mut self, q: &Buf, k: &Buf, v: &Buf, span: &Buf, out: &Buf, rows: usize, have: usize, a: Look) -> Result<()> {
+    pub fn look(&mut self, q: &Buf, k: &Buf, v: &Buf, span: &Buf, out: &Buf, rows: usize, have: usize, a: Look, apart: Option<Apart>) -> Result<()> {
         let Look { heads, kv, hd } = a;
         if kv == 0 || heads == 0 || heads % kv != 0 || hd == 0 || hd > HEAD {
             return err(format!("Metal picture_attend: {a:?}, where a head has at most {HEAD} values"));
@@ -92,8 +105,22 @@ impl Pass<'_> {
         }
         let (own, keys) = (sz(&[4, rows, heads, hd]), sz(&[4, have, kv, hd]));
         need("picture_attend", &[(q, 0, own, "queries"), (k, 0, keys, "keys"), (v, 0, keys, "values"), (out, 0, own, "output")])?;
-        let words = [u(heads)?, u(kv)?, u(hd)?, (hd as f32).powf(-0.5).to_bits()];
-        self.run("picture_attend", &[Arg::B(q), Arg::B(k), Arg::B(v), Arg::B(span), Arg::B(out), Arg::Words(&words)], (heads, rows, 1))
+        let side = match &apart {
+            None => 0,
+            Some(x) => {
+                let area = x.side * x.side;
+                if x.side == 0 || x.side > SIDE || span.read::<u32>()[..2 * rows].chunks(2).any(|s| s[1] as usize != area) {
+                    return err(format!("Metal picture_attend: stretches that are not squares of {} rows a side, at most {SIDE}", x.side));
+                }
+                need("picture_attend", &[(x.rel, 0, sz(&[8, 2 * x.side - 1, hd]), "learned rows")])?;
+                held("picture_attend", x.at, rows, area, false)?;
+                x.side
+            }
+        };
+        let words = [u(heads)?, u(kv)?, u(hd)?, (hd as f32).powf(-0.5).to_bits(), u(side)?];
+        let (rel, at) = apart.map_or((q, span), |x| (x.rel, x.at));
+        let args = [Arg::B(q), Arg::B(k), Arg::B(v), Arg::B(span), Arg::B(out), Arg::Words(&words), Arg::B(rel), Arg::B(at)];
+        self.run("picture_attend", &args, (heads, rows, 1))
     }
 
     /// out [rows, wide] = each channel's own `each` taps [wide, each] over the rows of x that `near` [rows, each] names.

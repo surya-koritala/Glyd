@@ -5,7 +5,8 @@
 //! for the text rounded to bf16 at the end, as the release's are. A tower with a part this backend does not run is refused in words when it is opened.
 use super::gpu::{Buf, Flying, Gpu, Pass, DEADLINE};
 use super::launch::{Map, NormShape, Through, With};
-use super::pictures::{Beside, Look, HEAD, NO_ROW};
+use super::pictures::{Apart, Beside, Look, HEAD, NO_ROW, SIDE};
+use super::towers::AT_ONCE;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::describe::VisionRoles;
 use crate::runtime::kinds::{self, Act, Clamp, PatchEmbed, Pick, Rounding, TowerDesc, TowerMixer, TowerOut, VisionDesc};
@@ -17,8 +18,8 @@ use std::sync::Arc;
 /// How the tower's tensors are read: a name and how many values are wanted of it, to its shape and its values.
 pub type Tensors<'a> = &'a dyn Fn(&str, usize) -> Option<(Vec<usize>, Vec<f32>)>;
 
-/// The most patches in one go of a picture read as squares that know nothing of one another (its tiles, its crops): the rest go after them.
-pub const AT_ONCE: usize = 8192;
+/// The stage `run_seen` shows the rows of a tower before the layers (`Stem`) as, plus the count of its own stages before it.
+pub const STEM: usize = 1 << 17;
 
 /// A matrix [rows, cols] on the GPU, bf16 where each of its values is one, and its bias.
 struct Mat {
@@ -123,8 +124,34 @@ struct Embed {
     norm: Option<Norm>,
 }
 
+/// A layer of the tower before the layers: attention over windows or the whole square by one product of the queries, keys and values, the learned rows of a
+/// key's distance from the query down and across, and an MLP.
+struct Block {
+    norm_in: Norm,
+    a: Heads,
+    down: Vec<f32>,
+    across: Vec<f32>,
+    norm_ffn: Norm,
+    ffn: [Mat; 2],
+}
+
+/// A tower before the layers (`kinds::DeepStem`), which reads a square's pixels; its rows are the layers' patches.
+struct Stem {
+    s: kinds::DeepStem,
+    places: Vec<f32>,
+    blocks: Vec<Block>,
+    neck: (Mat, Norm),
+    mix: (Mat, Norm),
+    half: Mat,
+    quarter: Mat,
+    /// The layers' own learned places.
+    table: Vec<f32>,
+}
+
 /// A step of a set of rows for the text.
 enum Do {
+    /// Each row beside the one the tower before the layers gave them for its patch.
+    Beside,
     Norm(Norm),
     Mat(Mat),
     Act(Act),
@@ -191,12 +218,14 @@ pub struct Tower {
     /// A patch's pixels, and the patches a side a block is.
     dim: usize,
     merge: usize,
+    stem: Option<Box<Stem>>,
     embed: Embed,
     layers: Vec<Layer>,
     sets: Vec<Set>,
     fine: Option<Fine>,
-    /// The learned row that ends a line of a picture's rows, where the text has one.
+    /// The learned row that ends a line of a picture's rows, where the text has one, and the one that closes a picture laid out as lines of squares.
     newline: Vec<u16>,
+    closing: Vec<u16>,
     out: usize,
     bytes: usize,
     /// The most patches of one go (`AT_ONCE`).
@@ -389,9 +418,48 @@ impl Load<'_> {
                 }
                 (table(side * side, side, Table::Edge)?, eps.map(ln).transpose()?)
             }
-            PatchEmbed::Deep(_) => return err("its vision tower reads the picture through another tower first, which the Metal backend does not run yet"),
+            // (the layers' own stage on the rows of the tower before them, whose stage the product below is: `Stem`)
+            PatchEmbed::Deep(s) => {
+                let places = self.get(None, "class_pos", (s.table * s.table + 1) * h)?;
+                before = self.get(None, "class", h)?.iter().zip(&places).map(|(a, b)| a + b).collect();
+                return Ok(Embed { patch: self.mat(None, "patch", s.hidden, dim, true)?, table: None, before, norm: Some(ln(s.pre_eps)?) });
+            }
         };
         Ok(Embed { patch: self.mat(None, "patch", h, dim, biased)?, table, before, norm })
+    }
+
+    /// The tower `s` before layers of `h` values.
+    fn stem(&self, s: &kinds::DeepStem, h: usize) -> Result<Stem> {
+        let (own, hd) = (s.hidden, s.hidden / s.heads.max(1));
+        if s.layers == 0 || hd == 0 || hd > HEAD || s.window == 0 || s.window > SIDE {
+            return err(format!(
+                "a tower before the vision tower's layers of {s:?}, where the Metal backend's have heads of at most {HEAD} values and windows of {SIDE}"
+            ));
+        }
+        let block = |i: usize| -> Result<Block> {
+            let of = |r: &str| format!("stem.{i}.{r}");
+            let span = 2 * if s.whole(i) { s.side } else { s.window } - 1;
+            let three: [Mat; 3] = self.stacked(None, &of("qkv"), 3, own, own, true)?.try_into().map_err(|_| Error("three products of one".into()))?;
+            let [q, k, v] = three;
+            Ok(Block {
+                norm_in: self.norm(None, &of("norm_in"), own, s.eps, true)?,
+                a: Heads { q, k, v, o: self.mat(None, &of("o"), own, own, true)?, norms: None, look: Look { heads: s.heads, kv: s.heads, hd } },
+                down: self.get(None, &of("rel_h"), span * hd)?,
+                across: self.get(None, &of("rel_w"), span * hd)?,
+                norm_ffn: self.norm(None, &of("norm_ffn"), own, s.eps, true)?,
+                ffn: [self.mat(None, &of("up"), s.inter, own, true)?, self.mat(None, &of("down"), own, s.inter, true)?],
+            })
+        };
+        Ok(Stem {
+            s: *s,
+            places: self.get(None, "pos", s.side * s.side * own)?,
+            blocks: (0..s.layers).map(block).collect::<Result<_>>()?,
+            neck: (self.mat(None, "neck", s.neck, own, false)?, self.norm(None, "neck_norm", s.neck, s.eps, true)?),
+            mix: (self.mat(None, "neck_mix", s.neck, 9 * s.neck, false)?, self.norm(None, "neck_mix_norm", s.neck, s.eps, true)?),
+            half: self.mat(None, "half", s.mid, 9 * s.neck, false)?,
+            quarter: self.mat(None, "quarter", h, 9 * s.mid, false)?,
+            table: self.get(None, "class_pos", (s.table * s.table + 1) * h)?.split_off(h),
+        })
     }
 
     /// The steps of the main set, and the rows it is (the tower's own way into the text).
@@ -477,7 +545,8 @@ impl Load<'_> {
                 Do::Act(g.act),
                 mat("proj_down", g.out, g.hidden, true)?,
             ],
-            TowerOut::Windows(_) | TowerOut::Routes(_) | TowerOut::Beside(_) => return err("a way into the text of several sets of rows, asked for as one"),
+            TowerOut::Beside(b) => vec![Do::Beside, mat("proj_down", b.out, 2 * h, true)?],
+            TowerOut::Windows(_) | TowerOut::Routes(_) => return err("a way into the text of several sets of rows, asked for as one"),
         })
     }
 
@@ -558,12 +627,11 @@ impl Tower {
     /// The tower of stages `t` on the GPU, its tensors named by `roles` and read by `src`.
     pub fn of_stages(gpu: &Gpu, t: &TowerDesc, roles: &VisionRoles, src: Tensors) -> Result<Tower> {
         let load = Load { gpu, roles, src, bytes: Default::default() };
-        if let Some(x) = t.views {
-            return err(format!(
-                "its pictures are read as an overview and crops laid out as lines ({} pixels a side), which the Metal backend does not do yet",
-                x.whole
-            ));
-        }
+        let stem = match (&t.embed, &t.projector) {
+            (PatchEmbed::Deep(s), TowerOut::Beside(_)) => Some(Box::new(load.stem(s, t.hidden)?)),
+            (PatchEmbed::Deep(_), _) | (_, TowerOut::Beside(_)) => return err("a tower before the vision tower's layers whose rows do not go beside theirs"),
+            _ => None,
+        };
         let embed = load.embed(t)?;
         let layers = t.layers.iter().enumerate().map(|(l, x)| load.layer(l, t.hidden, x)).collect::<Result<Vec<_>>>()?;
         let last = layers.len();
@@ -597,18 +665,25 @@ impl Tower {
         };
         let newline = match &t.projector {
             TowerOut::Windows(_) | TowerOut::Merger(_) => load.get(None, "newline", t.projector.out())?.into_iter().map(half).collect(),
+            _ if t.views.is_some() => load.get(None, "newline", t.projector.out())?.into_iter().map(half).collect(),
             _ => Vec::new(),
+        };
+        let closing = match t.views {
+            Some(_) => load.get(None, "closing", t.projector.out())?.into_iter().map(half).collect(),
+            None => Vec::new(),
         };
         let bytes = load.bytes.get();
         let tower = Tower {
             hidden: t.hidden,
             dim: t.patches.dim(),
             merge: t.patches.merge,
+            stem,
             embed,
             layers,
             sets,
             fine,
             newline,
+            closing,
             out: t.projector.out(),
             bytes,
             at_once: AT_ONCE,
@@ -672,11 +747,13 @@ impl Tower {
             hidden: h,
             dim: v.patch_dim(),
             merge: v.merge,
+            stem: None,
             embed,
             layers,
             sets,
             fine: None,
             newline: Vec::new(),
+            closing: Vec::new(),
             out: v.out,
             bytes,
             at_once: AT_ONCE,
@@ -877,8 +954,9 @@ impl<'g> Run<'g> {
     }
 
     /// The attention `a` of the rows x over the rows `kv`: `turned` the angles of both (cosines, sines, how many, whether in pairs), `span` each row of x its
-    /// stretch of keys, in the order `order` puts the rows of `kv` (None: as they are).
-    fn attend(&mut self, a: &Heads, x: &Rows, kv: &Rows, turned: Option<&Turned>, span: &[u32], order: Option<&[u32]>) -> Result<Rows> {
+    /// stretch of keys, in the order `order` puts the rows of `kv` (None: as they are); `apart`: what a key's distance adds, for stretches that are squares.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(&mut self, a: &Heads, x: &Rows, kv: &Rows, turned: Option<&Turned>, span: &[u32], order: Option<&[u32]>, apart: Option<Apart>) -> Result<Rows> {
         let Look { heads, kv: kh, hd } = a.look;
         let mut q = self.mat(x, &a.q)?;
         let (mut k, mut v) = (self.mat(kv, &a.k)?, self.mat(kv, &a.v)?);
@@ -895,7 +973,7 @@ impl<'g> Run<'g> {
         }
         let spans = self.gpu.upload(span)?;
         let y = self.room(x.n, heads * hd)?;
-        self.p()?.look(&q.buf, &k.buf, &v.buf, &spans, &y.buf, x.n, kv.n, a.look)?;
+        self.p()?.look(&q.buf, &k.buf, &v.buf, &spans, &y.buf, x.n, kv.n, a.look, apart)?;
         self.mat(&y, &a.o)
     }
 }
@@ -972,6 +1050,10 @@ impl Tower {
             (None, Some(side)) => return err(format!("a picture of {n} patches, where the tower reads squares of {side} x {side}")),
             (None, None) => (vec![(img.gh, img.gw)], None),
         };
+        if self.stem.is_some() && (img.slices.is_none() || parts.iter().any(|p| p.0 != p.1 || p.0 % kinds::DeepStem::CELL != 0)) {
+            return err(format!("a picture of {parts:?} patches, where the tower reads squares of blocks of {0} x {0}", kinds::DeepStem::CELL));
+        }
+        let at_once = if self.stem.is_some() { 1 } else { self.at_once };
         let merge = if square.is_some() { 1 } else { self.merge };
         if let Some(p) = parts.iter().find(|p| p.0 == 0 || p.1 == 0 || p.0 % cell.unwrap_or(merge) != 0 || p.1 % cell.unwrap_or(merge) != 0) {
             return err(format!("{} x {} patches, where the tower reads whole blocks of {}", p.0, p.1, cell.unwrap_or(merge)));
@@ -996,7 +1078,7 @@ impl Tower {
         let (mut from, mut at) = (0, 0);
         while from < parts.len() {
             let (mut to, mut n) = (from, 0);
-            while to < parts.len() && (to == from || n + parts[to].0 * parts[to].1 <= self.at_once) {
+            while to < parts.len() && (to == from || n + parts[to].0 * parts[to].1 <= at_once) {
                 n += parts[to].0 * parts[to].1;
                 to += 1;
             }
@@ -1016,6 +1098,10 @@ impl Tower {
         let mut rows = Vec::new();
         for s in sets {
             let s: Vec<u16> = s.into_iter().map(half).collect();
+            if let Some(g) = img.slices.as_ref().filter(|_| !self.closing.is_empty()) {
+                rows.extend(g.lay(&s, &self.newline, &self.closing)?);
+                continue;
+            }
             match &img.tiles {
                 Some(g) => rows.extend(g.pack(&s, self.out, &self.newline)?),
                 None if !self.newline.is_empty() => rows.extend(rt::with_newlines(&s, &self.newline, img.gw / self.merge)),
@@ -1045,8 +1131,16 @@ impl Tower {
         mut router: Option<(&(rt::RouterWeights, Vec<Do>), &mut Vec<Vec<f32>>)>,
         seen: &mut Seen,
     ) -> Result<()> {
-        let mut x = self.embedded(run, cut, patches)?;
         let mut parts = cut.parts.clone();
+        let first = match &self.stem {
+            Some(s) => {
+                let first = s.run(run, &self.embed.patch, patches, parts[0].0, seen)?;
+                parts.iter_mut().for_each(|p| *p = (p.0 / kinds::DeepStem::CELL, p.1 / kinds::DeepStem::CELL));
+                Some(first)
+            }
+            None => None,
+        };
+        let mut x = self.embedded(run, cut, patches, first.as_ref())?;
         let before = self.embed.before.len() / self.hidden;
         let mut ready: Vec<(usize, usize, Rows)> = Vec::new();
         for l in 0..=self.layers.len() {
@@ -1055,11 +1149,11 @@ impl Tower {
             }
             for (r, sets) in routes.iter().enumerate() {
                 for (k, set) in sets.iter().enumerate().filter(|(_, s)| s.after == l) {
-                    ready.push((r, k, self.set(run, &set.steps, &x, before, &parts, cut.merge)?));
+                    ready.push((r, k, self.set(run, &set.steps, (&x, first.as_ref()), before, &parts, cut.merge)?));
                 }
             }
             if let (Some((w, pools)), true) = (router.as_mut(), l == self.layers.len()) {
-                let last = self.set(run, &w.1, &x, before, &parts, cut.merge)?;
+                let last = self.set(run, &w.1, (&x, None), before, &parts, cut.merge)?;
                 let (rows, mut from) = (run.read(&last)?, 0);
                 for (gh, gw) in &parts {
                     let n = gh * gw * self.hidden;
@@ -1082,11 +1176,20 @@ impl Tower {
         Ok(())
     }
 
-    /// The patch stage.
-    fn embedded(&self, run: &mut Run, cut: &Cut, patches: &[f32]) -> Result<Rows> {
+    /// The patch stage; `first`: on the rows of the tower before the layers, in the pixels' place.
+    fn embedded(&self, run: &mut Run, cut: &Cut, patches: &[f32], first: Option<&Rows>) -> Result<Rows> {
         let e = &self.embed;
-        let from = run.given(patches, self.dim)?;
-        let mut x = run.mat(&from, &e.patch)?;
+        let mut x = match (first, &self.stem) {
+            (Some(first), Some(s)) => {
+                let side = (first.n as f64).sqrt() as usize;
+                let places = run.given(&rt::square_table(&s.table, s.s.table, side, self.hidden), self.hidden)?;
+                run.plus(first, places, None)?
+            }
+            _ => {
+                let from = run.given(patches, self.dim)?;
+                run.mat(&from, &e.patch)?
+            }
+        };
         if let Some((t, side, how)) = &e.table {
             let side = *side;
             let mut taps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(x.n);
@@ -1137,7 +1240,7 @@ impl Tower {
                 };
                 let turned = turn.map(|t| t.angles(run.gpu, &places(), a.look.hd)).transpose()?;
                 let (span, order) = spans(x.n, before, cut, parts, *windows, *quads);
-                run.attend(a, &normed, &normed, turned.as_ref(), &span, order.as_deref())?
+                run.attend(a, &normed, &normed, turned.as_ref(), &span, order.as_deref(), None)?
             }
             Mix::Conv { inp, taps, kernel, out } => {
                 let h = self.hidden;
@@ -1204,8 +1307,8 @@ impl Tower {
         run.plus(&onto, made, y.scale_ffn.as_ref())
     }
 
-    /// The rows that `steps` make of the patches' rows x, the `before` first of them dropped.
-    fn set(&self, run: &mut Run, steps: &[Do], x: &Rows, before: usize, parts: &[(usize, usize)], merge: usize) -> Result<Rows> {
+    /// The rows that `steps` make of the patches' rows x, the `before` first of them dropped; `first` those of the tower before the layers.
+    fn set(&self, run: &mut Run, steps: &[Do], (x, first): (&Rows, Option<&Rows>), before: usize, parts: &[(usize, usize)], merge: usize) -> Result<Rows> {
         let mut x = match before {
             0 => x.clone(),
             b => run.pick(x, &(b as u32..x.n as u32).collect::<Vec<_>>(), 1, false)?,
@@ -1213,6 +1316,14 @@ impl Tower {
         let mut grids = parts.to_vec();
         for step in steps {
             x = match step {
+                Do::Beside => {
+                    let Some(f) = first.filter(|f| (f.n, f.w) == (x.n, x.w)) else { return err("rows with none of a tower before them to go beside") };
+                    let (y, w) = (run.room(x.n, 2 * x.w)?, x.w);
+                    let p = run.p()?;
+                    p.part(&x.buf, (w, 0), &y.buf, (2 * w, 0), x.n, w, false)?;
+                    p.part(&f.buf, (w, 0), &y.buf, (2 * w, w), x.n, w, false)?;
+                    y
+                }
                 Do::Norm(n) => run.norm(&x, n)?,
                 Do::Mat(m) => run.mat(&x, m)?,
                 // (rows a step made are its own; the patches' rows, which others read too, are never what an activation is given)
@@ -1253,6 +1364,67 @@ impl Tower {
             };
         }
         Ok(x)
+    }
+}
+
+impl Stem {
+    /// The rows of a square of `g` x `g` patches, a row a block of `DeepStem::CELL` patches a side.
+    fn run(&self, run: &mut Run, patch: &Mat, patches: &[f32], g: usize, seen: &mut Seen) -> Result<Rows> {
+        let s = &self.s;
+        let (h, hd, n) = (s.hidden, s.hidden / s.heads, g * g);
+        if g > SIDE {
+            return err(format!("a square of {g} patches a side, where the Metal backend's have at most {SIDE}"));
+        }
+        let mut show = |run: &mut Run, k: usize, x: &Rows| -> Result<()> {
+            if let Some(f) = seen.as_mut() {
+                f(STEM + k, run.read(x)?);
+            }
+            Ok(())
+        };
+        let from = run.given(patches, patch.cols)?;
+        let own = run.mat(&from, patch)?;
+        let places = run.given(&rt::square_table(&self.places, s.side, g, h), h)?;
+        let mut x = run.plus(&places, own, None)?;
+        show(run, 0, &x)?;
+        // (each window's patches, NO_ROW past the square's edges, and the place of each patch among them)
+        let windows: Vec<u32> = s.windows(g).into_iter().map(|p| p.map_or(NO_ROW, |p| p as u32)).collect();
+        let mut place = vec![0; n];
+        windows.iter().enumerate().filter(|(_, &p)| p != NO_ROW).for_each(|(i, &p)| place[p as usize] = i);
+        for (i, b) in self.blocks.iter().enumerate() {
+            let whole = s.whole(i);
+            let side = if whole { g } else { s.window };
+            let area = side * side;
+            let normed = run.norm(&x, &b.norm_in)?;
+            let keys = if whole { normed.clone() } else { run.pick(&normed, &windows, 1, false)? };
+            let at = |p: usize| if whole { p } else { place[p] };
+            let span: Vec<u32> = (0..n).flat_map(|p| [(at(p) / area * area) as u32, area as u32]).collect();
+            let table = |t: &[f32]| rt::line_table(t, 2 * side - 1, hd);
+            let rel = run.gpu.upload(&[table(&b.down), table(&b.across)].concat())?;
+            let at = run.gpu.upload(&(0..n).map(|p| (at(p) % area) as u32).collect::<Vec<u32>>())?;
+            let y = run.attend(&b.a, &normed, &keys, None, &span, None, Some(Apart { rel: &rel, at: &at, side }))?;
+            let mid = run.plus(&x, y, None)?;
+            let y = run.norm(&mid, &b.norm_ffn)?;
+            let y = run.mat(&y, &b.ffn[0])?;
+            let y = run.act(y, Act::Gelu)?;
+            let y = run.mat(&y, &b.ffn[1])?;
+            x = run.plus(&mid, y, None)?;
+            run.go();
+            show(run, i + 1, &x)?;
+        }
+        // (a 3 x 3 convolution of the `g` x `g` rows x, every `by`th place)
+        let conv = |run: &mut Run, x: &Rows, g: usize, by: usize, w: &Mat| -> Result<Rows> {
+            let near: Vec<u32> = kinds::conv_taps_by(g, g, by).into_iter().flatten().map(|p| p.map_or(NO_ROW, |(r, c)| (r * g + c) as u32)).collect();
+            let y = run.pick(x, &near, 9, true)?;
+            run.mat(&y, w)
+        };
+        let y = run.mat(&x, &self.neck.0)?;
+        let y = run.norm(&y, &self.neck.1)?;
+        let y = conv(run, &y, g, 1, &self.mix.0)?;
+        let y = run.norm(&y, &self.mix.1)?;
+        let y = conv(run, &y, g, 2, &self.half)?;
+        let y = conv(run, &y, g / 2, 2, &self.quarter)?;
+        show(run, self.blocks.len() + 1, &y)?;
+        Ok(y)
     }
 }
 
@@ -1341,10 +1513,10 @@ impl Queries {
         let q = run.taps(&self.query, w, &cycle(n, qs * qs), &vec![1.0; n], 1, Some(q))?;
         let q = run.norm(&q, &self.q_norm)?;
         let stretch = |of: usize| (0..n).flat_map(|k| [(k / (qs * qs) * of) as u32, of as u32]).collect::<Vec<u32>>();
-        let y = run.attend(&self.own.0, &q, &q, None, &stretch(qs * qs), None)?;
+        let y = run.attend(&self.own.0, &q, &q, None, &stretch(qs * qs), None, None)?;
         let y = run.plus(&q, y, None)?;
         let q = run.norm(&y, &self.own.1)?;
-        let y = run.attend(&self.cross.0, &q, &keys, None, &stretch(win * win), None)?;
+        let y = run.attend(&self.cross.0, &q, &keys, None, &stretch(win * win), None, None)?;
         let y = run.plus(&q, y, None)?;
         let q = run.norm(&y, &self.cross.1)?;
         let u = run.mat(&q, &self.up)?;

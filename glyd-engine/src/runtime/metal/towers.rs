@@ -52,7 +52,32 @@ pub const RUNS: &[&str] = &[
     "rows through two convolutions",
     "rows through an MLP a patch and one a block",
     "rows for the text's later layers",
+    "a picture laid out as lines of squares",
+    "a tower before the tower",
+    "rows beside the first tower's",
 ];
+
+/// The most patches in one go of a picture read as squares that know nothing of one another (its tiles, its crops): the rest go after them.
+pub const AT_ONCE: usize = 8192;
+
+/// The most patches the vision tower of the model `d` reads in one go: a whole picture of the most pixels, or `AT_ONCE` of its squares, or the largest of them;
+/// one square alone where a tower goes before the layers.
+pub fn most(d: &Described) -> usize {
+    let whole = crate::plan::sizing::most_patches(d);
+    let Some(t) = &d.tower else { return whole };
+    let square = |side: usize| (side / t.patches.patch.max(1)).pow(2);
+    if let Some(v) = &t.views {
+        return square(v.whole.max(v.side));
+    }
+    let any = |largest: usize| AT_ONCE.max(largest);
+    match (&t.crops, &t.slices, &t.tiles) {
+        (Some(c), ..) => any(square(c.whole.max(c.side))),
+        (_, Some(s), _) => whole.min(any(2 * square(s.scale))),
+        (.., Some(x)) if x.grids.is_empty() => any(square(x.side)),
+        (.., Some(x)) => whole.min(any(square(x.side))),
+        _ => whole,
+    }
+}
 
 /// The parts of the tower of stages `t`, each once.
 pub fn parts(t: &TowerDesc) -> Vec<&'static str> {
@@ -172,6 +197,12 @@ pub fn patch_room(t: &TowerDesc) -> usize {
     let wide = t.layers.iter().map(own).max().unwrap_or(0).max(t.hidden);
     let inter = t.layers.iter().map(|l| l.inter).max().unwrap_or(0);
     let sets = t.set_layers().map_or(1, |s| s.len());
+    if let PatchEmbed::Deep(s) = &t.embed {
+        // (the first tower's rows, a half more of them where windows go past an edge, and a convolution's nine side by side; then the layers', of a patch in
+        // sixteen and the class's)
+        let first = rows_room(s.hidden, s.inter, t.patches.dim(), 9 * s.neck, 1) * 3 / 2;
+        return first + rows_room(wide, inter, 0, 2 * wide.max(t.projector.out()), 1) / 4;
+    }
     // (a page read by both routes until its router has seen all of it)
     let routes = if matches!(&t.projector, TowerOut::Routes(g) if g.router.is_some()) { 2 } else { 1 };
     rows_room(wide, inter, t.patches.dim(), t.projector.out(), sets * routes)
@@ -439,7 +470,13 @@ pub mod tests {
             | PatchEmbed::BiasSmooth { side }
             | PatchEmbed::LinearEdgeTable { side, .. }
             | PatchEmbed::LinearCropTable { side, .. } => *side = tile,
-            PatchEmbed::LinearRms { .. } | PatchEmbed::BiasRms { .. } | PatchEmbed::LinearNorm { .. } | PatchEmbed::LinearBias | PatchEmbed::Deep(_) => {}
+            // (four layers, every second over the whole square; windows that go past its edges; tables of other sizes than most of the squares)
+            PatchEmbed::Deep(s) => {
+                let head = s.hidden / s.heads;
+                (s.hidden, s.heads, s.inter, s.layers, s.every, s.window, s.side) = (2 * head, 2, INTER, 4, 2, 3, tile);
+                (s.neck, s.mid, s.table) = (24, 40, 3);
+            }
+            PatchEmbed::LinearRms { .. } | PatchEmbed::BiasRms { .. } | PatchEmbed::LinearNorm { .. } | PatchEmbed::LinearBias => {}
         }
         let blocks = keep.iter().map(|&k| roles.blocks[k].clone()).collect();
         (t, VisionRoles { own: roles.own.clone(), blocks })
@@ -570,7 +607,7 @@ pub mod tests {
                 Ok(None) => {}
                 Ok(Some(w)) => {
                     read += 1;
-                    println!("RELEASE {name} | reads | {w:?} | {} MB a picture", room(&d, crate::plan::sizing::most_patches(&d)) >> 20);
+                    println!("RELEASE {name} | reads | {w:?} | {} MB a picture", room(&d, most(&d)) >> 20);
                 }
                 Err(e) => {
                     not += 1;

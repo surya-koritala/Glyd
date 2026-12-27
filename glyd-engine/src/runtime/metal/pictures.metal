@@ -51,13 +51,28 @@ kernel void picture_turn(device float* x [[buffer(0)]], device const float* c [[
 
 // out [N, H, D]: the attention of each row's queries q [N, H, D] over the keys and values k, v [.., KH, D] of the rows its `span` names (the first and how many),
 // no mask: softmax(scale q . k) v, a key head for H / KH query heads. The keys are taken 32 at a time and the sums kept against the largest score so far.
-// Groups (H, N).
-struct LookP { uint heads, kv, hd; float scale; };
+// `side` S not 0: a row's stretch is a square of S x S rows, the row itself at place `at`[N] of it, and to the score of the key at row y and column x are added
+// q . down[row - y + S - 1] and q . across[column - x + S - 1], `rel` [2, 2 S - 1, D] the learned rows down and then those across. Groups (H, N).
+struct LookP { uint heads, kv, hd; float scale; uint side; };
+constant uint LOOK_SIDE = 64;
 kernel void picture_attend(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]],
                            device const uint* span [[buffer(3)]], device float* out [[buffer(4)]], constant LookP& p [[buffer(5)]],
+                           device const float* rel [[buffer(6)]], device const uint* at_ [[buffer(7)]],
                            uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    threadgroup float beside[2 * LOOK_SIDE];
     uint first = span[2 * g.y], n = span[2 * g.y + 1], kh = g.x / (p.heads / p.kv);
     device const float* qr = q + ((ulong)g.y * p.heads + g.x) * p.hd;
+    if (p.side != 0) {
+        uint own = at_[g.y], rows = 2 * p.side - 1;
+        for (uint j = l; j < 2 * p.side; j += 32) {
+            bool down = j < p.side;
+            uint row = down ? own / p.side + p.side - 1 - j : rows + own % p.side + p.side - 1 - (j - p.side);
+            float a = 0.0f;
+            for (uint d = 0; d < p.hd; d++) a = fma(qr[d], rel[(ulong)row * p.hd + d], a);
+            beside[j] = a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, sum = 0.0f, top = 0.0f;
     for (uint from = 0; from < n; from += 32) {
         uint i = from + l;
@@ -68,6 +83,7 @@ kernel void picture_attend(device const float* q [[buffer(0)]], device const flo
         float s = 0.0f;
         for (uint d = 0; d < p.hd; d++) s = fma(qr[d], kr[d], s);
         s *= p.scale;
+        if (p.side != 0 && in) s += beside[i / p.side] + beside[p.side + i % p.side];
         float now = simd_max(in ? s : -INFINITY);
         if (from != 0) now = max(now, top);
         float keep = from == 0 ? 0.0f : exp(top - now), w = in ? exp(s - now) : 0.0f;
