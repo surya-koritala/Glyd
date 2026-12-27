@@ -68,7 +68,6 @@ pub fn taken() -> Vec<(String, Value)> {
 }
 
 /// A new folder for the small model `name`.
-#[cfg(target_os = "macos")]
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -87,6 +86,41 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     let dir = folder(name);
     crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name).expect("a small model");
     dir
+}
+
+/// Wrong kernels the checks have to see: the small model that has the kind, what is wrong, a kernel's words and what stands in their place.
+pub const PLANTS: &[(&str, &str, &str, &str)] = &[
+    ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
+    ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
+    ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
+    ("qwen35", "an L2 norm over the mean", ": 1.0f / sqrt((p.kind == 1 ? s : s / float(p.D))", ": 1.0f / sqrt((s / float(p.D))"),
+    ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
+    ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
+    ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
+    ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
+    ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
+    ("ergo", "every expert's output by the first one's weight", "row[i] * r * w[(ulong)e * D + i]", "row[i] * r * w[i]"),
+    ("ling", "a group of experts too many", "if (before >= p.keep) r[i]", "if (before > p.keep) r[i]"),
+    ("ling", "every head's matrix the first one's", "((ulong)h * p.rows + p.at) * p.K", "((ulong)p.at) * p.K"),
+    ("gemma4", "the values before a larger score at their old weight", "mixed[k] *= before;", "mixed[k] *= 1.0f;"),
+    ("unlimited_ocr", "a window that forgets the prompt", "|| at - j < p.W || j < p.prompt);", "|| at - j < p.W);"),
+    ("beam", "a query's factor by its position upside down", "f = exp(p.b * log1p_of(", "f = exp(-p.b * log1p_of("),
+    ("north", "a LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
+];
+
+/// Each fault's words are in the kernels once, so that what is planted is that fault alone, and its small model is one the backend runs.
+#[test]
+fn a_planted_faults_words_are_in_the_kernels_once() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime/metal");
+    let files = std::fs::read_dir(&dir).expect("the kernels").map(|f| f.expect("a file").path());
+    let kernels: Vec<String> = files.filter(|f| f.extension().is_some_and(|e| e == "metal")).map(|f| std::fs::read_to_string(f).expect("a file")).collect();
+    assert!(kernels.len() >= 7, "{} files of kernels", kernels.len());
+    let taken = taken();
+    for (name, what, from, to) in PLANTS {
+        assert_eq!(kernels.iter().map(|k| k.matches(from).count()).sum::<usize>(), 1, "{name}, {what}: the words to change");
+        assert!(from != to && taken.iter().any(|(n, _)| n == name), "{name}, {what}");
+    }
+    println!("PLANTS {} of {} kinds of kernels", PLANTS.len(), kernels.len());
 }
 
 /// The small models that run whose penguin the packer writes as a save too, a dense one and one of experts: any other family's penguin is its release's own

@@ -246,22 +246,14 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
 /// keys and values kept, the logits, the token) and for nothing else; it passes with the kernels as they are before the faults and after them.
 #[test]
 fn a_wrong_kernel_of_each_kind_is_seen() {
-    // (the model, what is wrong, the kernel's words and what stands in their place)
-    let plants = [
-        ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
-        ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
-        ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
-        ("qwen35", "an L2 norm over the mean", "(p.kind == 1 ? s : s / float(p.D))", "(s / float(p.D))"),
-        ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
-        ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
-        ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
-        ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
-        ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
-    ];
+    let plants = small::PLANTS;
+    let mut of: Vec<&str> = plants.iter().map(|p| p.0).collect();
+    of.sort_unstable();
+    of.dedup();
     let registers = Gpu::open().unwrap().registers;
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut seen = 0;
-    each(Some(&["lfm3", "nemotron", "qwen35"]), |name, dir| {
+    each(Some(&of), |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let mut want = reference(dir, &c);
         let mut check = |gpu: &Arc<Gpu>, what: &str| {
