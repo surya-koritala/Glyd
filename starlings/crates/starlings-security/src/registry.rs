@@ -2372,7 +2372,8 @@ mod tests {
     /// What `member` says next: as a program started for the `boot`th time.
     fn says(registry: &mut Registry, database: &Connection, member: &Member, said: &Heartbeat) {
         let reply = registry.heartbeat(database, member, said, Instant::now());
-        assert!(reply.unwrap().reconciled, "{said:?}");
+        let (boot, sequence) = (said.boot.0, said.sequence.0);
+        assert!(reply.unwrap().reconciled, "start {boot}, word {sequence}");
     }
     fn started_again(said: &Heartbeat, epoch: AuthorityEpoch) -> Heartbeat {
         Heartbeat {
