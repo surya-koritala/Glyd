@@ -500,6 +500,7 @@ impl Op {
         match self {
             Op::Beside(v) => v.iter().for_each(|o| o.writes(put)),
             Op::Product { m, to, .. } => put(*to, m.rows()),
+            Op::Look { m, to } => put(*to, m.cols()),
             Op::Norm { n, to, .. } => put(*to, n.shape.stride),
             Op::Swiglu { g, n, .. } => put(*g, *n),
             Op::Map { to, n, .. } | Op::Mix { to, n, .. } => put(*to, *n),
