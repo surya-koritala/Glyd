@@ -25,12 +25,12 @@ below lists all its fields; nullable values are written as JSON `null`.
 | Object | Fields |
 | --- | --- |
 | Matrix | `version: 1`, `fixture: bool`, `programs: Programs`, `artifacts: Artifact[]`, `cells: Cell[]` |
-| Programs | `exo: Program or null`, `glyd: Program or null` |
+| Programs | `other: Program or null`, `glyd: Program or null` |
 | Program | `repository: GitHub HTTPS owner/repository URL`, `source_commit: 40 lowercase hex characters`, `build: Digest`, `recipe: Digest` |
 | Artifact | `path: relative file path`, `sha256: Digest` |
 | Cell | `id: unique label`, `metric: Metric`, `matched: Matched or null`, `unavailable: reason or null`, `observations: Observation[]` |
 | Matched | `model`, `profile`, `hardware`, `workload`, `definition`, `parameters`: each a Digest of an evidence file |
-| Observation | `fixture: bool`, `id: UUID`, `system: exo or glyd`, `repeat: 1..32`, `program_digest: Digest`, `match_digest: Digest`, `unit: string`, `raw: Digest`, `outcome: Outcome` |
+| Observation | `fixture: bool`, `id: UUID`, `system: other or glyd`, `repeat: 1..32`, `program_digest: Digest`, `match_digest: Digest`, `unit: string`, `raw: Digest`, `outcome: Outcome` |
 | Outcome | `status: measured, value: finite number` OR `status: failed, code: label` |
 
 Digest is a lowercase SHA-256 hex string. Artifact SHA-256 covers exact file bytes.
@@ -43,7 +43,6 @@ filesystem namespace or an authority that attests the truth of supplied receipts
 `build` names a receipt containing executable and dependency identities, platform,
 compiler/runtime and build flags. `recipe` records exact steps, dependency lock
 digests, patches and runtime options. No recipe is executed by this command.
-Exo's repository must be `https://github.com/exo-explore/exo`.
 
 Matched receipts must record the same checkpoint revision and complete asset
 hashes, tokenizer/template, precision, context, sampling, prompt/output counts,
