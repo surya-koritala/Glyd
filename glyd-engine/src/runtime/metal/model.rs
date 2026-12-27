@@ -1566,6 +1566,7 @@ pub(crate) mod tests {
     /// step of bf16, right on both sides, comes to over the layers.
     fn on_its_own(want: &mut RefModel, m: &MetalModel, tokens: &[u32], got: &[f32], what: &str) {
         want.clear();
+        want.prompt_is(m.seqs[0].prompt.map(|n| n as u32));
         let a = want.forward_last(tokens, 0).unwrap();
         assert_eq!(m.seqs[0].held, tokens.len(), "{what}: the tokens Metal holds");
         let mut moved = Vec::new();
@@ -1905,15 +1906,23 @@ pub(crate) mod tests {
     }
 
     /// The logits `got` that the sequence in slot `s` of `m` gave after the tokens `text`, beside the reference `want` on those tokens read whole, on the keys
-    /// and values that slot keeps (`on_the_kept`): within 1e-4 of the largest and the same greedy token. The distance, and the reference's logits.
+    /// and values that slot keeps (`on_the_kept`), the slot's prompt its prompt: within 1e-4 of the largest and the same greedy token. The distance, and the
+    /// reference's logits.
     #[cfg(feature = "dev")]
     pub fn slot_held_to(want: &mut RefModel, m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str) -> (f32, Vec<f32>) {
         want.clear();
+        want.prompt_is(m.seqs[s].prompt.map(|n| n as u32));
         let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| r.forward_last(text, 0).unwrap());
         let off = rel(got, &a);
         assert!(off <= 1e-4, "{what}: off the f32 reference by {off:.2e}");
         assert_eq!(crate::runtime::cpu::largest(got).token, crate::runtime::cpu::largest(&a).token, "{what}: the greedy token");
         (off, a)
+    }
+
+    /// Whether `m` has recurrent layers: a sequence of it goes on from a marked position alone.
+    #[cfg(feature = "dev")]
+    pub fn recurs(m: &MetalModel) -> bool {
+        m.recurs()
     }
 
     /// `m`'s logits as the head's products, its factor and its soft cap make them, rounded nowhere, as the reference's in f32 are: a release's head may round
@@ -1988,6 +1997,9 @@ pub(crate) mod tests {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
         let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        // (the prompt ends here: an attention whose window keeps it reads no other token past the window)
+        m.seqs[0].prompt = Some(prompt.len());
+        want.prompt_is(Some(prompt.len() as u32));
         let (mut worst, mut tokens) = (0.0f32, prompt.clone());
         for pos in prompt.len()..prompt.len() + 9 {
             let off = rel(&got, &a);

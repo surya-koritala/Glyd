@@ -2,7 +2,7 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, kept_apart, slot_held_to};
+use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, kept_apart, recurs, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
@@ -140,7 +140,9 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
 fn users_and_talks_on_one_model_are_each_their_own() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut judged = [0usize; 2];
-    each(Some(&["dense", "lfm3", "nemotron", "qwen35", "qwen35moe"]), |name, dir| {
+    // (each state a sequence has of its own: keys and values, a convolution's rows, Mamba-2's, the two delta rules', latents, a cache a pass of looped depth, the
+    // prompt's end that a window reads)
+    each(Some(&["dense", "lfm3", "ling", "ling_looped", "nemotron", "qwen35", "qwen35moe", "unlimited_ocr"]), |name, dir| {
         for exact in [true, false] {
             judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
         }
@@ -162,8 +164,9 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
         m
     };
     let (mut m, mut alone, mut reference) = (load(), load(), reference(dir, &c));
-    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, against those tokens read whole; the logits those give)
-    let mut judge = |m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str| -> Vec<f32> {
+    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, the first `prompt` its prompt, against those tokens read whole; the
+    // logits those give)
+    let mut judge = |m: &MetalModel, s: usize, text: &[u32], prompt: usize, got: &[f32], what: &str| -> Vec<f32> {
         let what = format!("{name}, {what}");
         judged += 1;
         if !exact {
@@ -171,6 +174,7 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
             worst = worst.max(off);
             return want;
         }
+        alone.prompt_len(0, prompt).unwrap();
         let want = alone.forward_last(0, text, 0).unwrap();
         let bits = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let other = kept_apart(m, s, &alone, &what);
@@ -193,6 +197,9 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
             .zip(&ends)
             .map(|(&s, &e)| PrefillJob { pages: &slots[s], start: read[s], tokens: &text[s][read[s]..e], last: e == lengths[s] })
             .collect();
+        for &s in &coming {
+            m.prompt_len(s as i32, lengths[s]).unwrap();
+        }
         let (a, b) = ModelStep::round(&mut m, &rows, &jobs).unwrap();
         let mut heads: Vec<(usize, u32)> = going.iter().zip(&a).map(|(&s, x)| (s, x.token)).collect();
         for ((&s, &e), x) in coming.iter().zip(&ends).zip(&b) {
@@ -204,31 +211,33 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
         }
         for (row, (s, token)) in heads.into_iter().enumerate() {
             let got = ModelStep::logits(&mut m, row).unwrap();
-            let want = judge(&m, s, &text[s], &got, &format!("round {round}, user {s}"));
+            let want = judge(&m, s, &text[s], lengths[s], &got, &format!("round {round}, user {s}"));
             assert_eq!(token, crate::runtime::cpu::largest(&want).token, "{name}, round {round}, user {s}: the token");
             text[s].push(token);
         }
     }
-    let recurs = !name.starts_with("dense");
+    let recurs = recurs(&m);
     // (the first user's talk taken up five tokens into the reply, with other words from there)
     let from = m.resume(0, lengths[0] + 5).unwrap();
     assert_eq!(from, lengths[0] + if recurs { 0 } else { 5 }, "{name}: where the talk goes on from");
     let mut next = text[0][..lengths[0] + 5].to_vec();
     next.extend((0..21).map(|i| i * 53 % 4000 + 7));
+    m.prompt_len(0, next.len()).unwrap();
     let got = m.forward_last(0, &next[from..], from).unwrap();
-    judge(&m, 0, &next, &got, &format!("the talk taken up at {from}"));
+    judge(&m, 0, &next, next.len(), &got, &format!("the talk taken up at {from}"));
     // (and the third's shared into the fourth slot: none of a recurrent model's before the marked position)
     assert_eq!(m.share(2, 3, lengths[2] - 1).unwrap(), if recurs { 0 } else { lengths[2] - 1 }, "{name}: shared before the mark");
     m.reset(3).unwrap();
     assert_eq!(m.share(2, 3, lengths[2]).unwrap(), lengths[2], "{name}: shared at the mark");
     let mut other = text[2][..lengths[2]].to_vec();
     other.extend([9u32, 1234, 77]);
+    m.prompt_len(3, other.len()).unwrap();
     let got = m.forward_last(3, &other[lengths[2]..], lengths[2]).unwrap();
-    judge(&m, 3, &other, &got, "the shared talk");
+    judge(&m, 3, &other, other.len(), &got, "the shared talk");
     // (the one it came from goes on as it was)
     let last = text[2].len() - 1;
     let got = m.forward_last(2, &text[2][last..], last).unwrap();
-    judge(&m, 2, &text[2], &got, "the talk that was shared");
+    judge(&m, 2, &text[2], lengths[2], &got, "the talk that was shared");
     println!("{name}: {judged} rows, the largest distance from the f32 reference {worst:.2e}");
     judged
 }
