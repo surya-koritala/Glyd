@@ -3193,10 +3193,10 @@ pub(crate) fn no_gpu_here() -> bool {
     }
 }
 
-/// The line that says a model runs on the CPU backend: what a Mac's GPU lacks for it (`lacks`), where that is why, else `why`.
+/// The line that says a model runs on the CPU backend: in plain words what a Mac's GPU lacks for it (`lacks`), where that is why, else `why`.
 fn on_the_cpu_line(name: &str, lacks: Option<&str>, why: &str) -> String {
     match lacks {
-        Some(l) => format!("{name}: {l}, so it runs on {}.", crate::runtime::cpu::SLOW_WORDS),
+        Some(l) => format!("{name} runs on the processor, which is slower: {l}."),
         None => format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS),
     }
 }
@@ -5937,6 +5937,21 @@ mod tests {
         // (without --lora the same arguments reach the model, which is not there)
         let r = load_cpu(&args(&["serve", "/nonexistent/model", "--device", "cpu"]), Layout::Tiered, "m", &ui).err().expect("no model");
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
+    }
+
+    /// On a Mac whose GPU lacks a kind of the model's layers the line names that kind, once, and what happens instead; it said that no GPU was found. Anywhere
+    /// else it says why as before.
+    #[test]
+    fn a_mac_says_why_a_model_runs_on_its_processor() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+        let h: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+        let lacks = crate::runtime::metal::runs(&c).unwrap_err().msg;
+        let line = on_the_cpu_line("m", Some(&lacks), "no GPU was found");
+        assert!(line.starts_with("m runs on the processor, which is slower: a Mac's GPU does not run "), "{line}");
+        assert!(line.matches("several routers").count() == 1 && line.contains("(first at block ") && line.ends_with(").") && !line.contains('\n'), "{line}");
+        assert!(!line.contains("no GPU was found"), "{line}");
+        assert!(on_the_cpu_line("m", None, "no GPU was found").ends_with("(no GPU was found)."));
     }
 
     /// The CPU backend does not hold exact replies: `--exact-replies` there is refused in words that name the backend and the flag to leave out, for `serve` and
