@@ -1081,6 +1081,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
   `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
   driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
+  `host_weights_bytes` (the weights the plan keeps in the computer's memory: the experts and the layers the graphics card does not hold; 0 where it holds all),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
@@ -1226,6 +1227,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `limits.stored_responses` | 12 |
 | `limits.wait_cap_seconds` | 20 |
 | `limits.waiting_timeout_seconds` | 10 |
+| `load.host_weights_bytes` | after 21 |
 | `load.lock` | 7 |
 | `load.lock_limit` | 7 |
 | `load.lock_limit_bytes` | 7 |

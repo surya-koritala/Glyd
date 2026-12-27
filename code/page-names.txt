@@ -1,0 +1,14 @@
+# Texts of the finished page that have OpenCode's name on purpose, one on a line (page-names.ts --read). Those about what is theirs, in every language, are by
+# their keys in page-names.ts.
+#
+# A header, and the name of a kind of error as the program has it (nine letters behind their number, a tab), which no screen shows.
+X-OpenCode-Capabilities
+	tOpenCode
+#
+# Whose work it is, on the about page.
+Glyd Code is a build of OpenCode, the open-source coding agent, for the models that Glyd runs
+Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.
+Based on OpenCode 
+#
+# The name of their hosted service, which stands only beside an account there, and the text that follows it in the program.
+OpenCodeYour Glyd Code credentials will be stored on this server.

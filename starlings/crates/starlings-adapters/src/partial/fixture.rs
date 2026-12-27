@@ -6,7 +6,7 @@
 //! A prompt containing "HANG" makes the first stage hang inside that run_chunk; "SLOW" makes
 //! it take 6.5 s, and "LONG" 10 s (a long prompt's chunk), after which it reads a pending cancel
 //! like the real engine. A model directory's `fixture-prepare-ms` makes prepare (the load) take
-//! that long. "REPEAT" switches
+//! that long, `fixture/prepare-ms-N` that of the stage whose first layer is N. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
 //! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows. A model
 //! directory's `fixture-letters` (`FIRST COUNT`, token ids) switches it to `letter` of them, for a
@@ -474,15 +474,17 @@ pub fn run() {
             std::process::exit(9);
         }
         // A model directory with a file `fixture-prepare-ms` (a number) takes that long to
-        // prepare, as the engine takes to load a release's layers.
-        if request["op"] == "prepare"
-            && let Some(ms) = std::fs::read_to_string(
-                std::path::Path::new(&value("--model")).join("fixture-prepare-ms"),
-            )
-            .ok()
-            .and_then(|t| t.trim().parse::<u64>().ok())
-        {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+        // prepare, as the engine takes to load a release's layers; with `fixture/prepare-ms-N`,
+        // the stage whose first layer is N does. (In a directory of its own, which is none of the
+        // files a cluster approves: a test can add it to a saved one.)
+        if request["op"] == "prepare" {
+            let model = std::path::PathBuf::from(value("--model"));
+            let own = format!("fixture/prepare-ms-{}", layers.first().unwrap_or(&0));
+            let ms = ["fixture-prepare-ms", own.as_str()]
+                .iter()
+                .filter_map(|name| std::fs::read_to_string(model.join(name)).ok())
+                .find_map(|t| t.trim().parse::<u64>().ok());
+            std::thread::sleep(std::time::Duration::from_millis(ms.unwrap_or(0)));
         }
         // A model directory with a file `fixture-hang-up-N` (a number of milliseconds), where N
         // is this stage's first layer, ends this engine at its next session call as an engine

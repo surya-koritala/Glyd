@@ -1,0 +1,289 @@
+The page calls nobody but the server it came from: that server's own rule for the browser refuses every other host, the plugins for hosted accounts are
+left out, and so are the links to OpenCode's sites, its news and its hosted plans. (A provider that a person adds is asked by the server, as in the terminal.)
+
+diff --git a/packages/desktop/apps/desktop/embed_plugins.rs b/packages/desktop/apps/desktop/embed_plugins.rs
+index 02845d1..52e3e42 100644
+--- a/packages/desktop/apps/desktop/embed_plugins.rs
++++ b/packages/desktop/apps/desktop/embed_plugins.rs
+@@ -3,8 +3,8 @@
+ 
+ /// Desktop-only built-in plugins omitted from `wasm32` builds because their host engines
+ /// (CEF sidecar, local process tunnels, OS self-updater, QR pairing service, WSL) do not exist
+-/// in a browser.
+-const WASM_EXCLUDED_PLUGINS: &[&str] = &["browser", "pairing", "ssh", "updater", "wsl"];
++/// in a browser. `usage` shows what is left of OpenCode's own subscriptions, which Glyd Code does not offer.
++const WASM_EXCLUDED_PLUGINS: &[&str] = &["browser", "pairing", "ssh", "updater", "usage", "wsl"];
+ 
+ const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+ const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+diff --git a/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs b/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs
+index 068236a..1868a8f 100644
+--- a/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs
++++ b/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs
+@@ -15,7 +15,6 @@ pub(crate) use split::{
+     split_needs_poll, sync_appearance_fields,
+ };
+ 
+-use std::sync::atomic::{AtomicU32, Ordering};
+ 
+ use opencode_kit::integration::{Integration, McpServer};
+ use opencode_kit::model::Project;
+@@ -65,52 +64,14 @@ fn make_server_entry(
+     ServerEntry { key, name, kind, connection, health, availability }
+ }
+ 
+-static ABOUT_OTHERS: AtomicU32 = AtomicU32::new(0);
+-static ABOUT_ASKED: std::sync::Once = std::sync::Once::new();
+-
+ /// Current asynchronously fetched About contributor count (0 before the fetch finishes).
+ pub(crate) fn about_others() -> u32 {
+-    ABOUT_OTHERS.load(Ordering::Relaxed)
+-}
+-
+-/// The contributors past the 16 credited, as GitHub's contributor list's last page says.
+-pub(super) fn about_other_contributors(s: &App) -> u32 {
+-    if !crate::headless() {
+-        ABOUT_ASKED.call_once(|| {
+-            let waker = (*s.waker).clone();
+-            opencode_kit::async_task::spawn_async("about-contributors", async move {
+-                let agent = net_trust::build_agent(net_trust::agent_config().build());
+-                let req = agent
+-                    .get("https://api.github.com/repos/anomalyco/opencode/contributors?anon=1&per_page=1")
+-                    .header("Accept", "application/vnd.github+json")
+-                    .header("X-GitHub-Api-Version", "2022-11-28");
+-                #[cfg(target_arch = "wasm32")]
+-                let resp = req.call_async().await;
+-                #[cfg(not(target_arch = "wasm32"))]
+-                let resp = req.call();
+-                let link = resp
+-                    .ok()
+-                    .and_then(|r| r.headers().get("link").and_then(|v| v.to_str().ok()).map(str::to_owned));
+-                let writers = pages::about::WRITERS_COUNT;
+-                let total = link.as_deref().and_then(last_page).filter(|n| *n > writers);
+-                ABOUT_OTHERS.store(total.map_or(pages::about::FALLBACK_OTHERS, |n| n - writers), Ordering::Relaxed);
+-                if let Some(w) = waker {
+-                    w();
+-                }
+-            })
+-            .ok();
+-        });
+-    }
+-    match ABOUT_OTHERS.load(Ordering::Relaxed) {
+-        0 => pages::about::FALLBACK_OTHERS,
+-        n => n,
+-    }
++    0
+ }
+ 
+-fn last_page(link: &str) -> Option<u32> {
+-    let last = link.split(',').find(|l| l.contains("rel=\"last\""))?;
+-    let at = last.find("page=")? + 5;
+-    last[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
++/// Contributors beside those the page names: Glyd Code names OpenCode's people as one, and asks no other computer for their number.
++pub(super) fn about_other_contributors(_s: &App) -> u32 {
++    0
+ }
+ 
+ /// `--about-trace <file>` (proof runs): records wordmark letters on each tick while moving.
+diff --git a/packages/desktop/apps/desktop/src/shell/commands/mod.rs b/packages/desktop/apps/desktop/src/shell/commands/mod.rs
+index d076759..888841d 100644
+--- a/packages/desktop/apps/desktop/src/shell/commands/mod.rs
++++ b/packages/desktop/apps/desktop/src/shell/commands/mod.rs
+@@ -426,7 +426,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
+     // Beyond Desktop: the same link as Help & feedback (`settings/general/general.tsx`), from the composer.
+     b.add_command(
+         CommandEntry::<App>::from_key("feedback", opencode_i18n::key!("rune.command.feedback"), order::FEEDBACK, |_, tx| {
+-            crate::open_in::open_external(tx, "https://opencode.ai/desktop-feedback");
++            crate::open_in::open_external(tx, "https://github.com/surya-koritala/Glyd/issues/new");
+         })
+         .describe(opencode_i18n::key!("rune.command.feedback.description"))
+         .slash("feedback"),
+diff --git a/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs b/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs
+index 5a68db8..aaedbe3 100644
+--- a/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs
++++ b/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs
+@@ -19,12 +19,11 @@ const KEY: &str = "app-menu";
+ /// The menu's width (`.desktop-app-menu`).
+ const W: f32 = 160.0;
+ 
+-/// Help › Share feedback and Report a bug (`packages/app/src/shell/commands/desktop-menu.ts`,
+-/// pointing at `anomalyco/opencode`'s `feature-request.yml` and `bug-report.yml` templates).
++/// Help › Share feedback and Report a bug: to Glyd, whose program this is.
+ pub(crate) const FEEDBACK_URL: &str =
+-    "https://github.com/anomalyco/opencode/issues/new?template=feature-request.yml";
++    "https://github.com/surya-koritala/Glyd/issues/new";
+ pub(crate) const BUG_URL: &str =
+-    "https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml";
++    "https://github.com/surya-koritala/Glyd/issues/new";
+ 
+ /// What an item does.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -139,8 +138,7 @@ const MENUS: [(&str, opencode_i18n::Key, &[Row]); 6] = [
+         it(opencode_i18n::key!("desktop.menu.closeWindow"), Act::CloseWindow, Keys::None),
+     ]),
+     ("Help", opencode_i18n::key!("desktop.menu.help"), &[
+-        it(opencode_i18n::key!("desktop.menu.documentation"), Act::Open("https://opencode.ai/docs"), Keys::None),
+-        it(opencode_i18n::key!("desktop.menu.supportForum"), Act::Open("https://discord.com/invite/opencode"), Keys::None),
++        it(opencode_i18n::key!("desktop.menu.documentation"), Act::Open("https://surya-koritala.github.io/Glyd/guide/tools.html"), Keys::None),
+         it(opencode_i18n::key!("desktop.menu.exportLogs"), Act::ExportLogs, Keys::None),
+         it(opencode_i18n::key!("plugin.updater.menu.check"), Act::CheckForUpdates, Keys::None),
+         None,
+diff --git a/packages/desktop/apps/desktop/src/shell/menus/menubar.rs b/packages/desktop/apps/desktop/src/shell/menus/menubar.rs
+index 9e3e9ba..5f95886 100644
+--- a/packages/desktop/apps/desktop/src/shell/menus/menubar.rs
++++ b/packages/desktop/apps/desktop/src/shell/menus/menubar.rs
+@@ -339,8 +339,7 @@ fn go() -> Vec<MenuItem<App>> {
+ fn help() -> Vec<MenuItem<App>> {
+     let m = Some("Help");
+     vec![
+-        act_item(m, "Help/Documentation", t!("desktop.menu.documentation"), Act::Open("https://opencode.ai/docs")),
+-        act_item(m, "Help/SupportForum", t!("desktop.menu.supportForum"), Act::Open("https://discord.com/invite/opencode")),
++        act_item(m, "Help/Documentation", t!("desktop.menu.documentation"), Act::Open("https://surya-koritala.github.io/Glyd/guide/tools.html")),
+         act_item(m, "Help/ExportLogs", t!("desktop.menu.exportLogs"), Act::ExportLogs),
+         MenuItem::separator().menu("Help"),
+         act_item(m, "Help/ShareFeedback", t!("desktop.menu.shareFeedback"), Act::Open(FEEDBACK_URL)),
+diff --git a/packages/desktop/apps/desktop/src/shell/view/home/projects.rs b/packages/desktop/apps/desktop/src/shell/view/home/projects.rs
+index d9cfcde..55a4ffe 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/home/projects.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/home/projects.rs
+@@ -82,7 +82,7 @@ pub(super) fn utility(p: &Pal, stacked: bool) -> El {
+         }
+     });
+     let help = nav_row(p, "home-help", &ic::HELP, t!("sidebar.help")).on_press(|_: &mut App, tx: &mut Tx| {
+-        crate::open_in::open_external(tx, "https://opencode.ai/desktop-feedback");
++        crate::open_in::open_external(tx, "https://github.com/surya-koritala/Glyd/issues/new");
+     });
+     if stacked {
+         return col()
+diff --git a/packages/desktop/apps/web/sw.js b/packages/desktop/apps/web/sw.js
+index ca525f2..d59f8f2 100644
+--- a/packages/desktop/apps/web/sw.js
++++ b/packages/desktop/apps/web/sw.js
+@@ -15,7 +15,7 @@ const DIGESTS = __DIGESTS__;
+ const SPLIT_CHUNK_RE = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$/;
+ // Kept the first time the page asks for one: fonts, icons, catalogs, dictionaries, sounds,
+ // lazy math/syntax/mermaid/themes/about assets, and Wasm.
+-const LATER = /^(?:(?:fonts|i18n|spell|sounds|icons|snippets)\/|plugins\/.*\.psbcpack$|math\/.*\.deflate$|assets\/anomaly-brush\.svg\.body$|themes\.json$|THIRD_PARTY_NOTICES\.md$|highlights\.wasm$|mermaid\.wasm$|spell\.wasm$|terminal\.wasm$|app_bg\.wasm$|[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$)/;
++const LATER = /^(?:(?:fonts|i18n|spell|sounds|icons|snippets)\/|plugins\/.*\.psbcpack$|math\/.*\.deflate$|themes\.json$|THIRD_PARTY_NOTICES\.md$|highlights\.wasm$|mermaid\.wasm$|spell\.wasm$|terminal\.wasm$|app_bg\.wasm$|[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$)/;
+ const scope = new URL(self.registration.scope);
+ const INDEX_KEY = new URL('./', scope);
+ const WASM_KEY = new URL('app_bg.wasm', scope);
+diff --git a/packages/desktop/features/connect/src/unpaid.rs b/packages/desktop/features/connect/src/unpaid.rs
+index 5a613ef..082df04 100644
+--- a/packages/desktop/features/connect/src/unpaid.rs
++++ b/packages/desktop/features/connect/src/unpaid.rs
+@@ -24,8 +24,7 @@ const TITLE: TextStyle = TextStyle::new(15.0, 530.0).lh(16.0).tracking(-0.13);
+ 
+ /// Featured provider order (`unpaid.tsx:19`): OpenCode, then top providers. Go connects through
+ /// the OpenCode connection, so it is not featured (`#65466`).
+-const FEATURED: [(&str, &str); 5] = [
+-    ("opencode", "OpenCode"),
++const FEATURED: [(&str, &str); 4] = [
+     ("openai", "OpenAI"),
+     ("anthropic", "Anthropic"),
+     ("google", "Google"),
+diff --git a/packages/desktop/features/narrow/src/tabs.rs b/packages/desktop/features/narrow/src/tabs.rs
+index 7f25bd7..aebab49 100644
+--- a/packages/desktop/features/narrow/src/tabs.rs
++++ b/packages/desktop/features/narrow/src/tabs.rs
+@@ -64,7 +64,7 @@ fn press_settings(host: &mut dyn NarrowHost, tx: &mut Tx) {
+ 
+ fn press_help(host: &mut dyn NarrowHost, tx: &mut Tx) {
+     crate::tabs_drawer(host, TabsEvent::Close, tx);
+-    harness_log::open_url(tx, "https://opencode.ai/desktop-feedback");
++    harness_log::open_url(tx, "https://github.com/surya-koritala/Glyd/issues/new");
+ }
+ 
+ fn pick_tab(host: &mut dyn NarrowHost, uid: &str, tx: &mut Tx) {
+diff --git a/packages/desktop/features/settings/src/pages/general.rs b/packages/desktop/features/settings/src/pages/general.rs
+index f529f7d..070f604 100644
+--- a/packages/desktop/features/settings/src/pages/general.rs
++++ b/packages/desktop/features/settings/src/pages/general.rs
+@@ -314,7 +314,7 @@ fn help_feedback_link_face(p: &Pal) -> El {
+ /// link rests underlined in `text-muted` and shifts to `text-base` on hover/focus.
+ #[inline(never)]
+ fn help_feedback_link<H: SettingsHost + 'static>(p: &Pal) -> El {
+-    const URL: &str = "https://opencode.ai/desktop-feedback";
++    const URL: &str = "https://github.com/surya-koritala/Glyd/issues/new";
+     help_feedback_link_face(p).on_press(|s: &mut H, tx: &mut Tx| crate::open_external(s, URL, tx))
+ }
+ 
+diff --git a/packages/desktop/features/tips/src/queue.rs b/packages/desktop/features/tips/src/queue.rs
+index 9d06641..e009ea5 100644
+--- a/packages/desktop/features/tips/src/queue.rs
++++ b/packages/desktop/features/tips/src/queue.rs
+@@ -74,9 +74,11 @@ impl Tip {
+     /// Matches `packages/app/src/tips/model.ts` (`#64583` suppresses Hex on `(hover: none)` devices).
+     fn applies(self, installed: &Installed) -> bool {
+         match self {
+-            Tip::Browse => !installed.browse,
+-            Tip::Hex => !installed.touch && installed.hex == Some(false),
+-            Tip::Mobile => !installed.touch && !cfg!(target_arch = "wasm32"),
++            // (all three are of other programs by OpenCode's makers: Glyd Code shows none)
++            Tip::Browse | Tip::Hex | Tip::Mobile => {
++                let _ = installed;
++                false
++            }
+         }
+     }
+ }
+diff --git a/packages/desktop/scripts/web.ps1 b/packages/desktop/scripts/web.ps1
+index b9035c7..9a2c4a8 100644
+--- a/packages/desktop/scripts/web.ps1
++++ b/packages/desktop/scripts/web.ps1
+@@ -797,10 +797,8 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
+     New-Item -ItemType Directory -Force (Join-Path $next 'spell') | Out-Null
+     Copy-Item (Join-Path $root 'apps/web/spell/*') (Join-Path $next 'spell') -Include '*.aff', '*.dic', '*.LICENSE.txt'
+     Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') $next
+-    # Bundled themes catalog and About's decorative brush SVG, fetched lazily on demand.
++    # Bundled themes catalog, fetched lazily on demand.
+     Copy-Item (Join-Path $root 'apps/desktop/assets/themes.json') $next
+-    New-Item -ItemType Directory -Force (Join-Path $next 'assets') | Out-Null
+-    Copy-Item (Join-Path $root 'features/settings/assets/anomaly-brush.svg.body') (Join-Path $next 'assets')
+     # Every locale's messages but English, which the module carries; the page fetches the one it shows.
+     & $js (Join-Path $PSScriptRoot 'web-i18n.mjs') (Join-Path $next 'i18n')
+     if ($LASTEXITCODE) { throw "web-i18n failed ($LASTEXITCODE)" }
+diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
+index ab76a40..27ca8c2 100644
+--- a/packages/cli/src/services/web-ui.ts
++++ b/packages/cli/src/services/web-ui.ts
+@@ -177,8 +177,10 @@ function isRouteNotFound(error: unknown) {
+ // Artifact previews render HTML and PDF files from blob: URLs; without frame-src and object-src they fall back to
+ // default-src 'self' and are blocked. On password-protected servers media elements cannot carry the Authorization
+ // header, so video and audio load through the authenticated API into blob: URLs and need media-src blob:.
++// Glyd Code's page asks this server and no other: the browser itself refuses every call out, one that a model's answer would make it do (a picture's
++// address) among them.
+ function csp(hash = "") {
+-  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
++  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
+ }
+ 
+ function cspForHtml(body: string) {
+diff --git a/packages/cli/test/web-ui.test.ts b/packages/cli/test/web-ui.test.ts
+index 3bb0695..758d4db 100644
+--- a/packages/cli/test/web-ui.test.ts
++++ b/packages/cli/test/web-ui.test.ts
+@@ -274,7 +274,7 @@ describe("web UI", () => {
+           const fallback = yield* Effect.promise(() => fetch(`${origin}/workspace/example`))
+           expect(yield* Effect.promise(() => fallback.text())).toContain("embedded")
+           expect(fallback.headers.get("content-security-policy")).toContain("default-src 'self'")
+-          expect(fallback.headers.get("content-security-policy")).toContain("connect-src * data: blob:")
++          expect(fallback.headers.get("content-security-policy")).toContain("connect-src 'self' data: blob:")
+           expect(fallback.headers.get("content-security-policy")).toContain("worker-src 'self' blob:")
+           expect(fallback.headers.get("content-security-policy")).toContain("frame-src 'self' blob:")
+           expect(fallback.headers.get("content-security-policy")).toContain("object-src 'self' blob:")
+diff --git a/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs b/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
+index f30ec45e..1ff31b4e 100644
+--- a/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
++++ b/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
+@@ -22,6 +22,10 @@ use crate::palette::Pal;
+ /// Appends the native Updates fallback section when `updater` has not produced its live section,
+ /// logging one deduplicated diagnostic line naming every gating state.
+ pub(super) fn maybe_push(app: &App, p: &Pal, sections: &mut Vec<El>) {
++    // (the page comes with the program that serves it, and it is Glyd that brings a newer one)
++    if cfg!(target_arch = "wasm32") {
++        return;
++    }
+     if crate::plugin_host::has_live_settings_section(app, "updater", "general") {
+         return;
+     }
