@@ -3,7 +3,7 @@ import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
-import { make, replyRoom } from "@opencode/core/plugin/provider/glyd"
+import { choices, make, Page, replyRoom } from "@opencode/core/plugin/provider/glyd"
 import { Provider } from "@opencode/core/provider"
 import { Document, Info } from "@opencode/schema/config"
 import { describe, expect } from "bun:test"
@@ -38,7 +38,7 @@ const settings = (origin: string) =>
     }),
   })
 
-type Kept = { status?: string; window: number; images?: boolean; thinks?: boolean }
+type Kept = { status?: string; window: number; images?: boolean; thinks?: boolean; template?: { text: string; enable_thinking: string | null }; more?: object }
 const server = Effect.acquireRelease(
   Effect.sync(() => {
     const state = { down: false, asked: [] as string[], models: {} as Record<string, Kept> }
@@ -58,6 +58,8 @@ const server = Effect.acquireRelease(
           limits: { context_tokens: kept.window, max_model_len: kept.window },
           capabilities: ["chat", "tools", ...(kept.thinks ? ["thinking"] : [])],
           modalities: { input: kept.images ? ["text", "image"] : ["text"], output: ["text"] },
+          ...(kept.template && { chat_template: kept.template }),
+          ...kept.more,
         })
       },
     })
@@ -66,15 +68,16 @@ const server = Effect.acquireRelease(
   ({ http }) => Effect.promise(() => http.stop(true)),
 )
 
-const start = Effect.fn(function* (origin: string) {
+const begin = Effect.fn(function* (origin: string) {
   const config = yield* Config.Test
   yield* config.setEntries([settings(origin)])
   const host = yield* PluginHost.make(yield* Plugin.Service, "test")
   yield* ConfigProviderPlugin.Plugin.effect(host)
   yield* make("5 millis").effect(host)
   const models = yield* Model.Service
-  return (name: string) => models.get(glyd, Model.ID.make(name))
+  return { page: host.rpc(Page), model: (name: string) => models.get(glyd, Model.ID.make(name)) }
 })
+const start = (origin: string) => begin(origin).pipe(Effect.map((it) => it.model))
 
 describe("GlydPlugin", () => {
   it.live("a loaded model has the window Glyd gave it, and one that is not in memory is not asked about", () =>
@@ -88,7 +91,7 @@ describe("GlydPlugin", () => {
       })
       expect(yield* model("two:wren")).toMatchObject({ limit: { context: 65_536 }, capabilities: { input: ["text"] } })
       yield* Effect.promise(() => Bun.sleep(60))
-      expect(state.asked).toEqual(["one:wren"])
+      expect([...new Set(state.asked)]).toEqual(["one:wren"])
       expect(yield* model("other")).toBeUndefined()
     }).pipe(Effect.scoped),
   )
@@ -124,6 +127,23 @@ describe("GlydPlugin", () => {
     }).pipe(Effect.scoped),
   )
 
+  it.live("what can be chosen of a model's thinking is what its template can do", () =>
+    Effect.gen(function* () {
+      const { state, http } = yield* server
+      const kept = (enable_thinking: string | null, text = "") => ({ window: 49_152, thinks: true, template: { text, enable_thinking } })
+      state.models = { "one:wren": kept("off"), "two:wren": kept("on", "{{ reasoning_effort }}") }
+      const model = yield* start(http.url.origin)
+      expect((yield* model("one:wren"))?.variants).toEqual([
+        { id: Model.VariantID.make("none"), body: { chat_template_kwargs: { enable_thinking: false } } },
+        { id: Model.VariantID.make("thinking"), body: { chat_template_kwargs: { enable_thinking: true } } },
+      ])
+      expect((yield* model("two:wren"))?.variants.map((item) => String(item.id))).toEqual(["none", "low", "medium", "high"])
+      const none = { limits: { context_tokens: 1 }, capabilities: ["thinking"] }
+      expect(choices({ ...none, chat_template: { text: "", enable_thinking: null } })).toEqual([])
+      expect(choices(none)).toBeUndefined()
+    }).pipe(Effect.scoped),
+  )
+
   it.live("a server of one model says nothing of where it is, and no server at all changes nothing", () =>
     Effect.gen(function* () {
       const { state, http } = yield* server
@@ -137,6 +157,31 @@ describe("GlydPlugin", () => {
     Effect.gen(function* () {
       const model = yield* start("http://127.0.0.1:9")
       expect(yield* model("one:wren")).toMatchObject({ limit: { context: 65_536, output: 8_192 } })
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("the page is told each model's level, context and memory, and what became of it, without Glyd's address or key", () =>
+    Effect.gen(function* () {
+      const { state, http } = yield* server
+      const GIB = 2 ** 30
+      const memory = { gpu: 0, engine_bytes: 9 * GIB, device_total_bytes: 16 * GIB, devices: [{ gpu: 0, engine_bytes: 9 * GIB }, { gpu: null, engine_bytes: 1 }] }
+      const one: Kept = { status: "loaded", window: 49_152, more: { state: "ready", level: { effective: "wren" }, memory, load: { host_weights_bytes: 15 * GIB } } }
+      state.models = { "one:wren": one, "two:wren": { status: "loading", window: 1 } }
+      const { page } = yield* begin(http.url.origin)
+      const told = page.models({})
+      const ready = { id: "one:wren", here: true, state: "ready" as const, window: 49_152, level: "wren", held: 9 * GIB, cards: 1, card: 16 * GIB, ram: 15 * GIB }
+      expect(yield* told).toEqual([ready, { id: "two:wren", here: true, state: "loading" }])
+      expect(JSON.stringify(yield* told)).not.toContain("127.0.0.1")
+      expect(JSON.stringify(yield* told)).not.toContain("the key")
+
+      one.more = { ...one.more, state: "failed" }
+      yield* eventually(told, (models) => models[0]?.state === "stopped")
+      delete one.status
+      yield* eventually(told, (models) => models[0]?.state === "failed")
+      state.models["two:wren"]!.status = "unloaded"
+      yield* eventually(told, (models) => models[1]?.state === "unloaded")
+      state.down = true
+      yield* eventually(told, (models) => models.every((item) => item.state === "silent"))
     }).pipe(Effect.scoped),
   )
 

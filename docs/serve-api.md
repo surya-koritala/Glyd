@@ -526,12 +526,17 @@ nothing is kept for a conversation's next turn.
 
 ## The chat page
 
-`GET /` is a chat page, the one `glyd run` opens: a conversation with the model served, its thinking folded away, and Markdown with tables,
-quotes and lists, drawn as text and never as HTML. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
+`GET /` is a chat page, in the look of Glyd Code's, light or dark as the computer is set: a box to type in with the model's name in it (the
+catalog's, where it has one), a button for a new chat, and one menu for all else (whether the model thinks before it answers, the speed, the
+computer's figures). It says that nothing typed leaves the computer only where it is read at the computer that has the model; opened from another
+one, it names the one that has it. It draws a conversation with the
+model served, its thinking folded away, and Markdown with tables, quotes and lists, as text and never as HTML. Its two typefaces come from the
+same server (`/fonts/`), so it needs no network. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
 Code switch between them); a finished ` ```html ` or ` ```svg ` block has Preview, which runs it in a frame sandboxed to its scripts alone: no
 same origin (it reaches neither the page, its storage nor the server), no network (`connect-src 'none'`, under the page's own policy of inline
-scripts and styles), no forms. A script error in it is said under it, with Ask to fix. Each answer says how long its first words took and its
-tokens a second. Stats shows, once a second while it is open, the tokens written a second, the GPU's load, memory, temperature and power
+scripts and styles), no forms. A script error in it is said under it, with Ask to fix. An answer has Copy under it, and with "Speed under each
+answer" on also how long its first words took and its tokens a second. "The computer's figures, live" shows, once a second while it is on, the
+tokens written a second, the GPU's load, memory, temperature and power
 (through nvidia-smi), the CPU, the RAM and the disk's reads (through /proc, on Linux), each with its last two minutes, and the requests running
 and waiting.
 
@@ -709,9 +714,9 @@ request it is the same as and run as any chat request is. Read: `system` (a stri
 `tools` (custom tools; the ones Anthropic runs, `web_search` and the like, are left out), `tool_choice` (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`), `thinking` (`enabled` or `adaptive` shows the model's thinking in
 a `thinking` block with an empty signature, which this server cannot make; else it is off; `budget_tokens` of an `enabled` thinking is the most tokens it may be, as `thinking_token_budget`), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`, `truncate_prompt_tokens` (not Anthropic's: a chat too long for the context loses its oldest turns, A prompt longer than the context, below); `cache_control` does not choose what is cached: a request finds what the
 server holds of its prompt whatever it marks. A request with a marker has what it leaves held before other requests' for the marker's time (5 minutes, an hour with
-`ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
+`ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). The line Claude Code writes before its system prompt for its own provider (`x-anthropic-billing-header:` and a list of `cc_NAME=VALUE;`) is another in each session, in some releases in each request, so it is no part of the prompt here, nor in a chat completion a gateway made of such a request: with it, a new session would find nothing of the instructions and tools the server has read before. A line of any other form stays. `messages` may hold a message of the role `system`: an instruction from there on, after a user's turn (one of tool results too) and before an assistant's or at the end; anywhere else it is a 400 that names the message, and what holds from the start goes in `system`. Text is read there (a string or text blocks; `tool_addition` and `tool_removal` are refused by name), `clear_at: "next_user_message"` ends it with the next user's message, and an `output_config` in it is not read, as at the top. It stays where it was sent, so the prompt before it is found in the cache: as a system message where the model's chat template has a place for one there, else at the end of the user's turn after a blank line (after a tool's result, as a user's turn of its own). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
 `content_block_stop`, `message_delta` (the `stop_reason`: `end_turn`, `max_tokens`, `stop_sequence` with the string, `tool_use`; the usage) and `message_stop`, with a `ping` while a request waits for its turn. Errors are
-`{"type": "error", "error": {"type", "message"}}` (`invalid_request_error`, `authentication_error`, `not_found_error`, `api_error`). `/v1/models` carries `type`, `display_name` and `created_at` beside OpenAI's fields.
+`{"type": "error", "error": {"type", "message"}}` (`invalid_request_error`, `authentication_error`, `not_found_error`, `api_error`). `/v1/models` carries `type`, `display_name` (the catalog's name of the model, where it has one) and `created_at` beside OpenAI's fields.
 
 ## /api (Ollama)
 
@@ -1076,6 +1081,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
   `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
   driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
+  `host_weights_bytes` (the weights the plan keeps in the computer's memory: the experts and the layers the graphics card does not hold; 0 where it holds all),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
@@ -1146,6 +1152,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `build.version` | 1 |
 | `capabilities` | 2 |
 | `chat_template.bos_token` | 2 |
+| `chat_template.enable_thinking` | after 21 |
 | `chat_template.eos_token` | 2 |
 | `chat_template.source` | 2 |
 | `chat_template.system_role` | 2 |
@@ -1220,6 +1227,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `limits.stored_responses` | 12 |
 | `limits.wait_cap_seconds` | 20 |
 | `limits.waiting_timeout_seconds` | 10 |
+| `load.host_weights_bytes` | after 21 |
 | `load.lock` | 7 |
 | `load.lock_limit` | 7 |
 | `load.lock_limit_bytes` | 7 |
@@ -1318,7 +1326,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 - `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
   `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it), `builtin` (Glyd's, for a
   release whose files give none) or `operator` (the file given at the start with `--chat-template`); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
-  message (a conversation that begins with one renders, and its text is in the prompt). Null where the model has no template: a chat is then lines of `role: text`.
+  message (a conversation that begins with one renders, and its text is in the prompt). `enable_thinking` is what the template does where a request's
+  `chat_template_kwargs` do not give it: `on`, `off`, or `model` (it writes neither, and the model decides); null where giving it changes nothing. The server's own
+  default is `defaults.thinking`. `chat_template` is null where the model has no template: a chat is then lines of `role: text`.
 - `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images), `audio` (it reads clips of audio) and `insert` (it has fill-in-the-middle tokens) where so. The list is
   `/api/show`'s. A model with no tools or no thinking has no such entry, and `chat_template.tools` or `.thinking` is false
   (`a_model_with_no_tools_or_no_thinking_says_so`).

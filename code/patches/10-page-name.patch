@@ -1,0 +1,784 @@
+The page's name and mark: Glyd's penguin and "Glyd Code" where OpenCode's mark, its drawing and its about page stood; the about page says what this is
+based on, by whom, and that it is not theirs. (The name in the texts is changed by rule: page-names.ts.)
+
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs b/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs
+index e5ef8cc..e408797 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs
+@@ -121,18 +121,18 @@ fn icon_item(p: &Pal, layout: &RowLayout, fi: FormItem, glyph: &'static rune::Ic
+ }
+ 
+ fn sample_item_el(s: &App, p: &Pal, item: RowItem, layout: &RowLayout, sample: &SampleRow<'_>) -> Option<El> {
+-    let avatar = || el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, None, "opencode"));
++    let avatar = || el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, None, "glyd"));
+     match item {
+         // Match `packages/app/src/shell/navigation/layout-editor.tsx` preview rows (`directory: "/opencode"`).
+         RowItem::Title => Some(text(sample.title.to_owned()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate()),
+         RowItem::Time => Some(text(sample.age.to_owned()).font(SUB_META).color(p.faint)),
+         RowItem::ProjectName => Some(match layout.form(FormItem::ProjectName) {
+             ItemForm::Icon => avatar(),
+-            ItemForm::Name => row().gap(4.0).center_y().child(avatar()).child(meta(p, "opencode")),
+-            ItemForm::Text => meta(p, "opencode"),
++            ItemForm::Name => row().gap(4.0).center_y().child(avatar()).child(meta(p, "glyd")),
++            ItemForm::Text => meta(p, "glyd"),
+         }),
+         RowItem::Branch => Some(icon_item(p, layout, FormItem::Branch, &ic::BRANCH, sample.branch)),
+-        RowItem::Worktree => Some(icon_item(p, layout, FormItem::Worktree, &ic::OUTLINE_WORKTREE, "opencode-sidebar")),
++        RowItem::Worktree => Some(icon_item(p, layout, FormItem::Worktree, &ic::OUTLINE_WORKTREE, "glyd-sidebar")),
+         RowItem::Server => Some(icon_item(p, layout, FormItem::Server, &ic::SERVER, sample.server?)),
+         RowItem::Subagents => (sample.subagents > 0).then(|| text(plural!("navigation.running", sample.subagents)).font(SUB_META).color(p.faint)),
+     }
+diff --git a/packages/desktop/apps/desktop/src/surfaces/egg.rs b/packages/desktop/apps/desktop/src/surfaces/egg.rs
+index cffee32..4f35116 100644
+--- a/packages/desktop/apps/desktop/src/surfaces/egg.rs
++++ b/packages/desktop/apps/desktop/src/surfaces/egg.rs
+@@ -100,61 +100,24 @@ mod web {
+ 
+     pub mod view {
+         use opencode_ui::palette::Pal;
+-        use rune::{El, el, row};
++        use rune::{El, row};
+ 
+         use crate::App;
+ 
+-        /// The flat new-session OpenCode wordmark (`new-session/view.tsx:105-113`,
+-        /// `features/egg/src/view.rs`), without the interactive Easter egg.
+-        pub fn wordmark(_s: &App, p: &Pal, width: f32, top: Option<f32>, _dark: bool) -> El {
+-            let width = f64::from(if width > 0.0 { width } else { 1280.0 });
++        /// The new-session page's mark: Glyd's penguin and name, in the room that the wordmark there takes.
++        pub fn wordmark(_s: &App, p: &Pal, width: f32, _top: Option<f32>, _dark: bool) -> El {
++            let width = if width > 0.0 { width } else { 1280.0 };
+             let span = 0.8 * (width - 48.0).min(720.0);
+-            let content = (width - 48.0).min(880.0);
+-            let bx = 24.0 + (width - 48.0 - content) / 2.0 + (content - span) / 2.0;
+-            let by = f64::from(top.unwrap_or(0.0));
+-            let bw = span;
+-            let bh = span * 42.0 / 234.0;
+-            let pitch = (bw / 78.0).round().max(3.0);
+-            let sx = (bx + (bw - pitch * 78.0) / 2.0).round();
+-            let sy = (by + (bh - pitch * 14.0) / 2.0).round();
+-            let k = (pitch / 3.0) as f32;
+-            let at = [(sx - bx) as f32, (sy - by) as f32];
+-            let (stem, weak) = letter_colors(p);
+-            let (stem, weak) = (stem.alpha(stem.a * 0.16), weak.alpha(weak.a * 0.16));
+-            let still = logo_at(k, stem, weak).key("wordmark").absolute(at[0], at[1]);
+-            let boxed =
+-                el().key("wordmark-box").w(bw as f32).h(bh as f32).instant_changes().child(still);
++            let high = span * 42.0 / 234.0;
++            let boxed = row()
++                .key("wordmark-box")
++                .w(span)
++                .h(high)
++                .center()
++                .instant_changes()
++                .child(opencode_ui::glyd::wordmark(p, (high * 0.8).clamp(32.0, 72.0)));
+             row().key("wordmark-row").w_full().justify_center().child(boxed)
+         }
+-
+-        fn logo_at(k: f32, stem: rune::Color, weak: rune::Color) -> El {
+-            const RECTS: [(f32, f32, f32, f32, bool); 40] = [
+-                (0., 6., 24., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true),
+-                (30., 6., 24., 6., false), (30., 12., 6., 30., false), (48., 12., 6., 24., false), (36., 30., 12., 6., false), (36., 18., 12., 12., true),
+-                (60., 6., 24., 6., false), (60., 12., 6., 24., false), (78., 12., 6., 12., false), (66., 18., 12., 6., false), (66., 30., 18., 6., false), (66., 24., 18., 6., true),
+-                (90., 6., 18., 6., false), (90., 12., 6., 24., false), (108., 12., 6., 24., false), (96., 18., 12., 18., true),
+-                (120., 6., 24., 6., false), (120., 12., 6., 18., false), (120., 30., 24., 6., false), (126., 18., 18., 12., true),
+-                (150., 6., 24., 6., false), (150., 12., 6., 24., false), (168., 12., 6., 24., false), (156., 30., 12., 6., false), (156., 18., 12., 12., true),
+-                (180., 6., 18., 6., false), (198., 0., 6., 36., false), (180., 12., 6., 24., false), (186., 30., 12., 6., false), (186., 18., 12., 12., true),
+-                (210., 6., 24., 6., false), (210., 12., 6., 24., false), (228., 12., 6., 12., false), (216., 18., 12., 6., false), (216., 30., 18., 6., false), (216., 24., 18., 6., true),
+-            ];
+-            let mut logo = el().size(78.0 * 3.0 * k, 14.0 * 3.0 * k).dir(rune::Direction::Ltr);
+-            for (x, y, w, h, counter) in RECTS {
+-                logo = logo.child(
+-                    el().absolute(x * k, y * k).size(w * k, h * k).fill(if counter { weak } else { stem }),
+-                );
+-            }
+-            logo
+-        }
+-
+-        fn letter_colors(p: &Pal) -> (rune::Color, rune::Color) {
+-            let hex = |h: &str| rune::color::hex(h).unwrap_or(rune::Color::BLACK);
+-            match (p.theme, p.dark) {
+-                (0, true) => (hex("#7e7e7e"), hex("#343434")),
+-                (0, false) => (hex("#8f8f8f"), hex("#8f8f8f").alpha(0.3)),
+-                (_, _) => (p.standard.icon, p.standard.icon.alpha(0.3)),
+-            }
+-        }
+     }
+ }
+ 
+diff --git a/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs b/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs
+index a9a4877..2bd6059 100644
+--- a/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs
++++ b/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs
+@@ -1,5 +1,5 @@
+ //! View rendering for [`super`] (`packages/app/src/servers/connect/screen.tsx`, `screen.css`, and
+-//! `scanner.tsx`): 160 pt OpenCode wordmark, pairing link / password form, camera scan button and
++//! `scanner.tsx`): Glyd's mark, pairing link / password form, camera scan button and
+ //! availability hints, live QR scanner view, and selectable `opencode pair` footer pill.
+ 
+ use opencode_i18n::t;
+@@ -31,28 +31,9 @@ fn scan_error_words(e: ScanError) -> &'static str {
+     }
+ }
+ 
+-/// 160 pt OpenCode wordmark matching `@opencode/ui/wordmark` (`screen.css:19-23`).
++/// Glyd's penguin and name over the form.
+ fn brand_wordmark(p: &Pal) -> El {
+-    const RECTS: [(f32, f32, f32, f32, bool); 40] = [
+-        (0., 6., 24., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true),
+-        (30., 6., 24., 6., false), (30., 12., 6., 30., false), (48., 12., 6., 24., false), (36., 30., 12., 6., false), (36., 18., 12., 12., true),
+-        (60., 6., 24., 6., false), (60., 12., 6., 24., false), (78., 12., 6., 12., false), (66., 18., 12., 6., false), (66., 30., 18., 6., false), (66., 24., 18., 6., true),
+-        (90., 6., 18., 6., false), (90., 12., 6., 24., false), (108., 12., 6., 24., false), (96., 18., 12., 18., true),
+-        (120., 6., 24., 6., false), (120., 12., 6., 18., false), (120., 30., 24., 6., false), (126., 18., 18., 12., true),
+-        (150., 6., 24., 6., false), (150., 12., 6., 24., false), (168., 12., 6., 24., false), (156., 30., 12., 6., false), (156., 18., 12., 12., true),
+-        (180., 6., 18., 6., false), (198., 0., 6., 36., false), (180., 12., 6., 24., false), (186., 30., 12., 6., false), (186., 18., 12., 12., true),
+-        (210., 6., 24., 6., false), (210., 12., 6., 24., false), (228., 12., 6., 12., false), (216., 18., 12., 6., false), (216., 30., 18., 6., false), (216., 24., 18., 6., true),
+-    ];
+-    let w = 160.0_f32;
+-    let k = w / 234.0;
+-    let h = 42.0 * k;
+-    let stem: Color = p.text.alpha(if p.dark { 0.28 } else { 0.22 });
+-    let weak: Color = p.text.alpha(if p.dark { 0.12 } else { 0.08 });
+-    let mut logo = el().key("server-connect-brand").role("img").label("OpenCode").size(w, h).dir(Direction::Ltr);
+-    for (x, y, rw, rh, counter) in RECTS {
+-        logo = logo.child(el().absolute(x * k, y * k).size(rw * k, rh * k).fill(if counter { weak } else { stem }));
+-    }
+-    row().w_full().justify_center().mb(16.0).child(logo)
++    row().w_full().justify_center().mb(16.0).child(opencode_ui::glyd::wordmark(p, 36.0))
+ }
+ 
+ #[allow(deprecated)]
+diff --git a/packages/desktop/crates/opencode-kit/src/model/mod.rs b/packages/desktop/crates/opencode-kit/src/model/mod.rs
+index c8c107b..81b1e95 100644
+--- a/packages/desktop/crates/opencode-kit/src/model/mod.rs
++++ b/packages/desktop/crates/opencode-kit/src/model/mod.rs
+@@ -117,33 +117,18 @@ impl ProjectIcon {
+ 
+     /// The image to show for project `id`, as Desktop picks it (`getProjectAvatarSource`,
+     /// `project-avatar.tsx:78-86`): a chosen image, else none when a colour is chosen, else
+-    /// OpenCode's favicon for OpenCode's own repo, else the discovered one.
+-    pub fn source(&self, id: &str) -> Option<&str> {
++    /// the discovered one. (Desktop has OpenCode's favicon for OpenCode's own repo.)
++    pub fn source(&self, _id: &str) -> Option<&str> {
+         if !self.override_url.is_empty() {
+             return Some(self.override_url.as_str());
+         }
+         if !self.color.is_empty() {
+             return None;
+         }
+-        if OPENCODE_PROJECT_IDS.contains(&id) {
+-            return Some(OPENCODE_FAVICON);
+-        }
+         (!self.url.is_empty()).then_some(self.url.as_str())
+     }
+ }
+ 
+-/// OpenCode's own repo (`project-avatar.tsx:72-76`): its ids hash the origin remote, V1's the
+-/// root commit. The repo holds no icon file the server would find, so Desktop names one.
+-const OPENCODE_PROJECT_IDS: [&str; 3] = [
+-    "012780c4098d08caa4ea8c479ed0a4690489f38d",
+-    "476fbfe6befa9e63ddd7f9ae71655999a0104256",
+-    "4b0ea68d7af9a6031a7ffda7ad66e0cb83315750",
+-];
+-
+-/// The drawing of `https://opencode.ai/favicon.svg` (`packages/ui/src/assets/favicon/favicon.svg`),
+-/// which Desktop loads for those ids: carried here, so it shows on the first frame and offline.
+-const OPENCODE_FAVICON: &str = "data:image/svg+xml;utf8,<svg width=\"512\" height=\"512\" viewBox=\"0 0 512 512\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"512\" height=\"512\" fill=\"#131010\"/><path d=\"M320 224V352H192V224H320Z\" fill=\"#5A5858\"/><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M384 416H128V96H384V416ZM320 160H192V352H320V160Z\" fill=\"white\"/></svg>";
+-
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct Tokens {
+     pub input: u64,
+diff --git a/packages/desktop/crates/opencode-ui/src/lib.rs b/packages/desktop/crates/opencode-ui/src/lib.rs
+index fbdaf25..6f1bf95 100644
+--- a/packages/desktop/crates/opencode-ui/src/lib.rs
++++ b/packages/desktop/crates/opencode-ui/src/lib.rs
+@@ -15,6 +15,7 @@ mod field_selection;
+ pub use field_selection::{SystemAccentGuard, enter_system_accent};
+ pub mod find_bar;
+ pub mod focus;
++pub mod glyd;
+ pub mod go_meter;
+ pub mod inline;
+ pub mod keycap;
+diff --git a/packages/desktop/crates/opencode-ui/src/provider_mark.rs b/packages/desktop/crates/opencode-ui/src/provider_mark.rs
+index ad7606b..db5e632 100644
+--- a/packages/desktop/crates/opencode-ui/src/provider_mark.rs
++++ b/packages/desktop/crates/opencode-ui/src/provider_mark.rs
+@@ -18,6 +18,9 @@ pub static GOOGLE_AI_PLAN: Icon = Icon {
+ /// always wears Claude's spark (the `claude-agent` mark) rather than its `A\` wordmark, so every
+ /// Claude model looks the same whichever provider serves it. A deliberate difference from Desktop.
+ pub fn named(id: &str) -> Option<&'static Icon> {
++    if id == "glyd" {
++        return Some(&crate::glyd::MARK);
++    }
+     let id = if id == "anthropic" { "claude-agent" } else { id };
+     provider_icons::named(id)
+ }
+diff --git a/packages/desktop/crates/opencode-ui/src/widgets.rs b/packages/desktop/crates/opencode-ui/src/widgets.rs
+index 84858f1..90742bd 100644
+--- a/packages/desktop/crates/opencode-ui/src/widgets.rs
++++ b/packages/desktop/crates/opencode-ui/src/widgets.rs
+@@ -103,13 +103,6 @@ pub fn status_row(p: &Pal, key: &str, label: &str) -> El {
+         .child(text(label.to_owned()).font(BODY).color(p.muted))
+ }
+ 
+-/// `opencode-logo.tsx`: OpenCode's mark, which Desktop draws for the `opencode` provider.
+-pub static OPENCODE_LOGO: Icon = Icon {
+-    name: "opencode-logo",
+-    view: 16.0,
+-    body: r#"<g transform="translate(1.2 1.2) scale(0.85)"><path opacity="0.2" d="M11.1999 12.8H4.79993V6.40002H11.1999V12.8Z" fill="currentColor"/><path d="M11.2 3.2H4.79998V12.8H11.2V3.2ZM14.4 16H1.59998V0H14.4V16Z" fill="currentColor"/></g>"#,
+-};
+-
+ /// The dialog's own close cross (`overlays/dialog/dialog.tsx`): a 1 pt stroke corner to corner.
+ pub static DIALOG_CLOSE: Icon = Icon {
+     name: "dialog-close",
+@@ -117,11 +110,11 @@ pub static DIALOG_CLOSE: Icon = Icon {
+     body: r#"<path d="M12.4446 3.55469L3.55566 12.4436M3.55566 3.55469L12.4446 12.4436" stroke="currentColor" stroke-linejoin="round"/>"#,
+ };
+ 
+-/// A provider's 16 pt mark (`ProviderModelIcon`): OpenCode's logo, the provider's own icon by
++/// A provider's 16 pt mark (`ProviderModelIcon`): the provider's own icon by
+ /// id (less a `console-` prefix), else Desktop's custom provider mark.
+ pub fn provider_mark(id: &str, color: Color) -> El {
+     if id == "opencode" {
+-        return icon(&OPENCODE_LOGO, 16.0).color(color);
++        return icon(&crate::provider_mark::CUSTOM, 16.0);
+     }
+     if id == "google-ai-plan" {
+         return icon(&crate::provider_mark::GOOGLE_AI_PLAN, 16.0).color(color);
+diff --git a/packages/desktop/features/settings/src/pages/about.rs b/packages/desktop/features/settings/src/pages/about.rs
+index 848da34..d945d98 100644
+--- a/packages/desktop/features/settings/src/pages/about.rs
++++ b/packages/desktop/features/settings/src/pages/about.rs
+@@ -1,25 +1,17 @@
+-//! Settings › About (`settings/about/about.tsx`): the version (pressing it copies it), the
+-//! licence, the wordmark, the credits with the count of other contributors, where it was first
+-//! published and illustrated, the site, the trademark, the typefaces, the third-party notices,
+-//! the tagline, the MIT and globe marks and the copyright over Anomaly's brush mark, centred in
+-//! a 560 pt column.
++//! Settings › About, as Glyd Code has it: the version of OpenCode it is built on (pressing it copies it), Glyd's mark, whose
++//! program this is and on whose it is based, the sites, the typefaces and the third-party notices, centred in a 560 pt column.
+ 
+-#[cfg(not(target_arch = "wasm32"))]
+-mod brush_native;
+ pub mod notices;
+ #[cfg(target_arch = "wasm32")]
+ pub mod split_bridge;
+ 
+ use std::cell::Cell;
+-#[cfg(not(debug_assertions))]
+-use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use opencode_i18n::t;
+-use rune::{Cursor, El, Icon, Link, LinkPaint, TextStyle, Tx, WakeKey, col, el, icon, row, text};
++use rune::{Cursor, El, Link, LinkPaint, TextStyle, Tx, WakeKey, col, el, row, text};
+ use opencode_ui::focus::FocusExt;
+ use opencode_ui::palette::Pal;
+-use opencode_ui::virtual_key::{format_u64, with_stack_key_parts};
+ 
+ pub use self::notices::NoticesState;
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -44,55 +36,14 @@ const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
+ /// `FALLBACK_OTHER_CONTRIBUTORS`, until GitHub answers.
+ pub const FALLBACK_OTHERS: u32 = 935;
+ 
+-/// The 16 credited writers on Settings › About (hosts subtract `WRITERS_COUNT` from total contributors).
+-pub const WRITERS_COUNT: u32 = WRITERS.len() as u32;
+-
+-const WRITERS: [&str; 16] = [
+-    "thdxr", "adamdotdev", "rekram1-node", "kitlangton", "iamdavidhill", "jayair", "fwang", "brendonovich", "nexxeln", "hona", "kommander", "jlongster", "vimtor", "r44vcorp", "simonklee", "arvsrn",
+-];
+-const ILLUSTRATORS: [&str; 4] = ["usrnk1", "ludvigrask_", "arvsrn", "iamdavidhill"];
+-
+-const LEGAL_NAME: &str = "about-legal";
+-const LEGAL_VIEW: f32 = 91.0;
+-
+-#[cfg(debug_assertions)]
+-static LEGAL: Icon = Icon { name: LEGAL_NAME, view: LEGAL_VIEW, body: include_str!("../../assets/legal.svg.body") };
+-
+-#[cfg(debug_assertions)]
+-fn legal_icon() -> Option<&'static Icon> {
+-    Some(&LEGAL)
+-}
+-
+-#[cfg(not(debug_assertions))]
+-opencode_kit::pack_raw_deflate!(packed_legal, include_str!("../../assets/legal.svg.body").as_bytes());
+-
+-#[cfg(not(debug_assertions))]
+-#[cold]
+-#[inline(never)]
+-fn decode_legal() -> Option<Icon> {
+-    let text = opencode_kit::json::decompress_raw_utf8_exact(&packed_legal::DATA, packed_legal::RAW_LEN)?;
+-    Some(Icon { name: LEGAL_NAME, view: LEGAL_VIEW, body: Box::leak(text.into_boxed_str()) })
+-}
+-
+-#[cfg(not(debug_assertions))]
+-fn legal_icon() -> Option<&'static Icon> {
+-    static ICON: OnceLock<Option<Icon>> = OnceLock::new();
+-    ICON.get_or_init(decode_legal).as_ref()
+-}
++/// Contributors that a host counts apart: none here.
++pub const WRITERS_COUNT: u32 = 0;
+ 
+ fn copy_version(host: &mut dyn SettingsHost, value: &str, tx: &mut Tx) {
+     tx.copy(value.to_owned());
+     host.mark_copied("settings-about-version", tx);
+ }
+ 
+-fn profile(name: &str) -> String {
+-    match name {
+-        "r44vcorp" => "https://github.com/R44VC0RP".to_owned(),
+-        "ludvigrask_" => "https://x.com/ludvigrask_".to_owned(),
+-        _ => format!("https://github.com/{name}"),
+-    }
+-}
+-
+ fn open_notices(host: &mut dyn SettingsHost, tx: &mut Tx) {
+     notices::open(host, tx);
+ }
+@@ -101,21 +52,6 @@ fn wire_external_link<H: SettingsHost + 'static>(el: El) -> El {
+     el.on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
+ }
+ 
+-fn credit_line(p: &Pal, key: &str, words: String, entries: &[(String, String)], wire_link: fn(El) -> El) -> El {
+-    let hover = LinkPaint::new().color(p.text).underline(p.text);
+-    let mut el = text(words.clone()).key(key.to_owned()).font(BODY).color(p.faint).wrap().align(rune::Align::Center);
+-    let mut cursor = 0usize;
+-    for (label, url) in entries {
+-        if let Some(rel) = words[cursor..].find(label.as_str()) {
+-            let start = cursor + rel;
+-            let end = start + label.len();
+-            el = el.link(Link::new(start..end, url.clone()).role("link").label(label.clone()).hover(hover));
+-            cursor = end;
+-        }
+-    }
+-    wire_link(el)
+-}
+-
+ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+     #[cfg(target_arch = "wasm32")]
+     {
+@@ -130,7 +66,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+ fn view_impl<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+     let info = s.about_info();
+     let version = if info.version.is_empty() { crate::build_version().to_owned() } else { info.version };
+-    let label = t!("settings.about.version", version = version);
++    let label = format!("Based on OpenCode {version}");
+     let copied = s.is_copied("settings-about-version");
+     let copy = label.clone();
+     let version_button = row()
+@@ -154,14 +90,19 @@ fn view_impl<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+         .on_press(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
+         .child(text(label).font(BODY).color(p.muted).group_color(p.text));
+     let link_hover = LinkPaint::new().color(p.text).underline(p.text);
+-    let site_words = t!("settings.about.website");
+-    let site = text(site_words)
+-        .key("settings-about-site")
+-        .dir(rune::Direction::Ltr)
+-        .font(BODY)
+-        .color(p.faint)
+-        .link(Link::new(0..site_words.len(), "https://opencode.ai").role("link").label(site_words).hover(link_hover))
+-        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
++    let site = |key: &'static str, words: &'static str, url: &'static str| {
++        text(words)
++            .key(key)
++            .dir(rune::Direction::Ltr)
++            .font(BODY)
++            .color(p.faint)
++            .link(Link::new(0..words.len(), url).role("link").label(words).hover(link_hover))
++    };
++    let sites = row()
++        .key("settings-about-sites")
++        .gap(16.0)
++        .child(wire_external_link::<H>(site("settings-about-site", "getglyd.com", "https://getglyd.com")))
++        .child(wire_external_link::<H>(site("settings-about-opencode", "opencode.ai", "https://opencode.ai")));
+     let notices_words = t!("settings.about.notices.title");
+     let notices = row()
+         .key(notices::TRIGGER_KEY)
+@@ -183,34 +124,19 @@ fn view_impl<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+                         .group_opacity(0.0, 1.0),
+                 ),
+         );
+-    build_about_page(s, p, info.other_contributors, [version_button, site, notices], wire_external_link::<H>)
++    build_about_page(p, [version_button, sites, notices])
+ }
+ 
++/// Glyd's own words, in English in every language: whose program this is, and on whose it is based.
++const WHOSE: &str = "Glyd Code is a build of OpenCode, the open-source coding agent, for the models that Glyd runs on this computer.";
++const CREDIT: &str = "Based on OpenCode (MIT). Not made by or affiliated with the OpenCode team.";
++
+ #[inline(never)]
+-fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3], wire_link: fn(El) -> El) -> El {
+-    let [version_button, site, notices] = parts;
+-    let line = |key: &str, words: &str, faint: bool| {
+-        text(words.to_owned())
+-            .key(key.to_owned())
+-            .font(BODY)
+-            .color(if faint { p.faint } else { p.muted })
+-            .wrap()
+-            .align(rune::Align::Center)
++fn build_about_page(p: &Pal, parts: [El; 3]) -> El {
++    let [version_button, sites, notices] = parts;
++    let line = |key: &str, words: &str| {
++        text(words.to_owned()).key(key.to_owned()).font(BODY).color(p.muted).wrap().align(rune::Align::Center)
+     };
+-    let others_label = opencode_i18n::plural!("settings.about.otherContributor", others);
+-    let mut writers: Vec<String> = WRITERS.iter().map(|w| (*w).to_owned()).collect();
+-    writers.push(others_label.clone());
+-    let mut writer_links: Vec<(String, String)> = WRITERS.iter().map(|w| ((*w).to_owned(), profile(w))).collect();
+-    writer_links.push((others_label, "https://github.com/anomalyco/opencode/graphs/contributors".to_owned()));
+-    let illustrator_links: Vec<(String, String)> = ILLUSTRATORS.iter().map(|w| ((*w).to_owned(), profile(w))).collect();
+-    let ink = p.muted;
+-    let (stem, weak) = (ink.alpha(ink.a * 0.2), ink.alpha(ink.a * 0.2 * 0.3));
+-    let wordmark = wordmark(&s.settings_pages().wordmark.letters, 178.0 / 234.0, stem, weak).key("settings-about-wordmark");
+-    let clipped = |key: &str, glyph: rune::IconSource, w: f32, h: f32| el().key(key.to_owned()).size(w, h).clip_soft(0.0).child(icon(glyph, w));
+-    #[cfg(not(target_arch = "wasm32"))]
+-    let brush = brush_native::icon().map(|ic| clipped("settings-about-anomaly-brush", ic.into(), 126.72, 48.384));
+-    #[cfg(target_arch = "wasm32")]
+-    let brush = brush_web::icon_for(s.waker()).map(|ic| clipped("settings-about-anomaly-brush", ic.into(), 126.72, 48.384));
+     let heading = el()
+         .key("settings-about-heading")
+         .absolute(0.0, 0.0).w(1.0).h(1.0).clip_soft(0.0)
+@@ -226,47 +152,27 @@ fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3],
+         .pb(80.0)
+         .gap(24.0)
+         .items_center()
+-        .child(col().key("settings-about-intro").items_center().gap(14.0).child(version_button).child(line("license", t!("settings.about.license"), false)))
+-        .child(wordmark)
++        .child(opencode_ui::glyd::wordmark(p, 48.0))
++        .child(version_button)
+         .child(
+             col()
+                 .key("settings-about-credits")
+                 .w_full()
+                 .items_center()
+                 .gap(16.0)
+-                .child(credit_line(p, "writers", t!("settings.about.writtenByNames", names = opencode_i18n::list(&writers)), &writer_links, wire_link))
+-                .child(credit_line(p, "illustrators", t!("settings.about.illustratedByNames", names = opencode_i18n::list(&ILLUSTRATORS)), &illustrator_links, wire_link)),
++                .child(line("whose", WHOSE))
++                .child(line("credit", CREDIT))
++                .child(line("trademark", t!("settings.about.trademark"))),
+         )
+-        .child(
+-            col()
+-                .w_full()
+-                .items_center()
+-                .gap(16.0)
+-                .child(line("published", t!("settings.about.firstPublished"), false))
+-                .child(line("illustrated", t!("settings.about.firstIllustrated"), false)),
+-        )
+-        .child(site)
++        .child(sites)
+         .child(
+             col()
+                 .key("settings-about-details")
+                 .w_full()
+                 .items_center()
+                 .gap(16.0)
+-                .child(line("description", t!("settings.about.description"), false))
+-                .child(line("trademark", t!("settings.about.trademark"), false))
+-                .child(line("typeset", t!("settings.about.typeset"), false))
++                .child(line("typeset", t!("settings.about.typeset")))
+                 .child(notices),
+-        )
+-        .child(line("tagline", t!("settings.about.tagline"), false))
+-        .children(legal_icon().map(|ic| clipped("settings-about-legal", ic.into(), 109.2, 19.2)))
+-        .child(
+-            col()
+-                .key("settings-about-copyright")
+-                .w_full()
+-                .items_center()
+-                .gap(12.0)
+-                .child(line("copyright", t!("settings.about.copyright"), false))
+-                .children(brush),
+         );
+     col().key("settings-about").w_full().px(24.0).items_center().child(content)
+ }
+@@ -275,17 +181,6 @@ fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3],
+ const TARGET: [u8; 8] = [0, 1, 2, 3, 4, 0, 5, 2];
+ /// The letters a scramble draws from: o, p, e, n, c, d.
+ const CHOICES: u8 = 6;
+-/// Each letter's rects in its 24 by 42 cell (`settings-about-letter-*`), `true` for its shadow.
+-type LetterRect = (u8, u8, u8, u8, bool);
+-
+-const LETTERS: [&[LetterRect]; 6] = [
+-    &[(0, 6, 24, 6, false), (0, 12, 6, 24, false), (18, 12, 6, 24, false), (6, 30, 12, 6, false), (6, 18, 12, 12, true)],
+-    &[(0, 6, 24, 6, false), (0, 12, 6, 30, false), (18, 12, 6, 24, false), (6, 30, 12, 6, false), (6, 18, 12, 12, true)],
+-    &[(0, 6, 24, 6, false), (0, 12, 6, 24, false), (18, 12, 6, 12, false), (6, 18, 12, 6, false), (6, 30, 18, 6, false), (6, 24, 18, 6, true)],
+-    &[(0, 6, 18, 6, false), (0, 12, 6, 24, false), (18, 12, 6, 24, false), (6, 18, 12, 18, true)],
+-    &[(0, 6, 24, 6, false), (0, 12, 6, 18, false), (0, 30, 24, 6, false), (6, 18, 18, 12, true)],
+-    &[(0, 6, 18, 6, false), (18, 0, 6, 36, false), (0, 12, 6, 24, false), (6, 30, 12, 6, false), (6, 18, 12, 12, true)],
+-];
+ /// A scramble's step (`tick * 75` ms).
+ const TICK: f64 = 0.075;
+ 
+@@ -304,8 +199,6 @@ pub struct Wordmark {
+     /// Preserved across `Clone` so `poll`'s scratch clone keeps the same runtime wake slot.
+     wake_key: WakeKey,
+     wake_armed: Cell<bool>,
+-    #[cfg(target_arch = "wasm32")]
+-    brush_rev: u64,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -329,8 +222,6 @@ impl Default for Wordmark {
+             clock: Cell::new(0.0),
+             wake_key: WakeKey::new(NEXT_ABOUT_WAKE_KEY.fetch_add(2, Ordering::Relaxed)),
+             wake_armed: Cell::new(false),
+-            #[cfg(target_arch = "wasm32")]
+-            brush_rev: 0,
+         }
+     }
+ }
+@@ -338,8 +229,9 @@ impl Default for Wordmark {
+ impl Wordmark {
+     pub fn activate(&mut self, active: bool, now: f64) {
+         self.clock.set(now);
+-        // Inline so eager `show_page` / `open_page` callers do not pull `step` into `settings.wasm`.
+-        self.scramble = if active { Scramble::Pending { since: now } } else { Scramble::Still };
++        // Glyd's mark stands still.
++        let _ = active;
++        self.scramble = Scramble::Still;
+         self.letters = TARGET;
+     }
+ 
+@@ -473,18 +365,11 @@ pub(super) fn request_brush_on_open(waker: Option<rune::Waker>) {
+ }
+ 
+ #[cfg(target_arch = "wasm32")]
+-fn request_brush_on_open_impl(waker: Option<rune::Waker>) {
+-    brush_web::request_on_open(waker);
+-}
++fn request_brush_on_open_impl(_waker: Option<rune::Waker>) {}
+ 
+ #[cfg(target_arch = "wasm32")]
+ fn poll_web_assets(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
+     let mut changed = false;
+-    let rev = brush_web::revision();
+-    if s.settings_pages().wordmark.brush_rev != rev {
+-        s.settings_pages_mut().wordmark.brush_rev = rev;
+-        changed = true;
+-    }
+     if notices::poll(s) {
+         changed = true;
+     }
+@@ -493,171 +378,3 @@ fn poll_web_assets(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
+     }
+     changed
+ }
+-
+-#[cfg(target_arch = "wasm32")]
+-mod brush_web {
+-    use std::sync::atomic::{AtomicU64, Ordering};
+-    use std::sync::{Mutex, PoisonError};
+-
+-    use rune::{OwnedIcon, SvgLimits, Waker};
+-
+-    const URL: &str = "assets/anomaly-brush.svg.body";
+-    /// Leaves room for the `<svg viewBox="0 0 110 110">...</svg>` wrapper within `LIMITS.max_svg_bytes`.
+-    const MAX_BYTES: u64 = (256 * 1024 - 64) as u64;
+-    /// Restricted sanitizer limits sized for `anomaly-brush.svg.body` (~73.0 KiB, 5 paths, max 2,411 cmds, 0.01 viewBox precision).
+-    const LIMITS: SvgLimits = SvgLimits {
+-        max_svg_bytes: 256 * 1024,
+-        max_output_bytes: 256 * 1024,
+-        max_path_bytes: 64 * 1024,
+-        max_path_commands: 4096,
+-        ..SvgLimits::DEFAULT_ICON
+-    };
+-
+-    enum State {
+-        Unloaded,
+-        Loading(Option<Waker>),
+-        Ready(OwnedIcon),
+-        Failed,
+-    }
+-
+-    enum Event {
+-        Request(Option<Waker>),
+-        Retry(Option<Waker>),
+-        Loaded(OwnedIcon),
+-        Failed,
+-    }
+-
+-    enum Effect {
+-        None,
+-        Fetch,
+-        Wake(Option<Waker>),
+-    }
+-
+-    fn step(state: &mut State, event: Event) -> Effect {
+-        match (std::mem::replace(state, State::Unloaded), event) {
+-            (State::Unloaded, Event::Request(waker) | Event::Retry(waker))
+-            | (State::Failed, Event::Retry(waker)) => {
+-                *state = State::Loading(waker);
+-                Effect::Fetch
+-            }
+-            (State::Loading(existing), Event::Request(waker) | Event::Retry(waker)) => {
+-                *state = State::Loading(waker.or(existing));
+-                Effect::None
+-            }
+-            (State::Loading(waker), Event::Loaded(icon)) => {
+-                *state = State::Ready(icon);
+-                Effect::Wake(waker)
+-            }
+-            (State::Loading(_), Event::Failed) => {
+-                *state = State::Failed;
+-                Effect::None
+-            }
+-            (cur, _) => {
+-                *state = cur;
+-                Effect::None
+-            }
+-        }
+-    }
+-
+-    static STATE: Mutex<State> = Mutex::new(State::Unloaded);
+-    static REV: AtomicU64 = AtomicU64::new(0);
+-
+-    pub(super) fn revision() -> u64 {
+-        REV.load(Ordering::Acquire)
+-    }
+-
+-    pub(super) fn request_on_open(waker: Option<Waker>) {
+-        let effect = {
+-            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+-            step(&mut state, Event::Retry(waker))
+-        };
+-        if matches!(effect, Effect::Fetch) {
+-            spawn_fetch();
+-        }
+-    }
+-
+-    pub(super) fn icon_for(waker: Option<Waker>) -> Option<OwnedIcon> {
+-        let effect = {
+-            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+-            if let State::Ready(ic) = &*state {
+-                return Some(ic.clone());
+-            }
+-            step(&mut state, Event::Request(waker))
+-        };
+-        if matches!(effect, Effect::Fetch) {
+-            spawn_fetch();
+-        }
+-        None
+-    }
+-
+-    fn spawn_fetch() {
+-        let started = opencode_kit::async_task::spawn_async("about-brush", async {
+-            let fetched = opencode_kit::client::Server::anonymous("")
+-                .get_bytes_with_limit(URL, MAX_BYTES)
+-                .await
+-                .ok()
+-                .and_then(|bytes| String::from_utf8(bytes).ok())
+-                .and_then(|body| {
+-                    let trimmed = body.trim();
+-                    if trimmed.is_empty() {
+-                        return None;
+-                    }
+-                    let wrapped = ["<svg viewBox=\"0 0 110 110\">", trimmed, "</svg>"].concat();
+-                    OwnedIcon::from_restricted_svg_with_limits("about-anomaly-brush", &wrapped, &LIMITS).ok()
+-                });
+-            let event = match fetched {
+-                Some(ic) => Event::Loaded(ic),
+-                None => Event::Failed,
+-            };
+-            let effect = {
+-                let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+-                step(&mut state, event)
+-            };
+-            if let Effect::Wake(waker) = effect {
+-                REV.fetch_add(1, Ordering::Release);
+-                if let Some(wake) = waker {
+-                    wake();
+-                }
+-            }
+-        });
+-        if started.is_err() {
+-            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+-            drop(step(&mut state, Event::Failed));
+-        }
+-    }
+-}
+-
+-/// The wordmark spelling `letters`, `k` points a unit of its 234 by 42 grid, each letter 30 on.
+-/// Matches `.settings-about-wordmark { width: 178px; height: 32px; }` (avoiding `42 * 178/234 = 31.95`
+-/// flooring by 1 px at 1.5x scale).
+-fn wordmark(letters: &[u8; 8], k: f32, stem: rune::Color, weak: rune::Color) -> El {
+-    let mut logo = el().size((234.0 * k).round(), (42.0 * k).round()).dir(rune::Direction::Ltr).pixel_snap(false);
+-    let (mut ib, mut xb, mut yb, mut wb, mut hb) =
+-        ([0u8; 20], [0u8; 20], [0u8; 20], [0u8; 20], [0u8; 20]);
+-    for (i, &letter) in letters.iter().enumerate() {
+-        let idx = format_u64(i as u64, &mut ib);
+-        for &(x, y, w, h, shadow) in LETTERS[usize::from(letter) % LETTERS.len()] {
+-            logo = logo.child(
+-                with_stack_key_parts(
+-                    &[
+-                        "l",
+-                        idx,
+-                        "-",
+-                        format_u64(u64::from(x), &mut xb),
+-                        "-",
+-                        format_u64(u64::from(y), &mut yb),
+-                        "-",
+-                        format_u64(u64::from(w), &mut wb),
+-                        "-",
+-                        format_u64(u64::from(h), &mut hb),
+-                    ],
+-                    |key| el().key(key),
+-                )
+-                .absolute((f32::from(x) + i as f32 * 30.0) * k, f32::from(y) * k)
+-                .size(f32::from(w) * k, f32::from(h) * k)
+-                .fill(if shadow { weak } else { stem }),
+-            );
+-        }
+-    }
+-    logo
+-}
+diff --git a/packages/desktop/features/settings/src/pages/about/brush_native.rs b/packages/desktop/features/settings/src/pages/about/brush_native.rs
+deleted file mode 100644
+index 712de24..0000000
+--- a/packages/desktop/features/settings/src/pages/about/brush_native.rs
++++ /dev/null
+@@ -1,41 +0,0 @@
+-//! Native-only embedded storage for Settings › About's Anomaly brush SVG mark.
+-//!
+-//! Debug builds embed `anomaly-brush.svg.body` directly (`0 ms` CTFE overhead). Release builds
+-//! compress it at compile time via `opencode_kit::pack_raw_deflate!` (RFC 1951 raw DEFLATE, fixed
+-//! Huffman `BTYPE = 01` with `64 KiB` sync-flushed boundaries) and lazily inflate it once on first
+-//! render into a `OnceLock<Option<Icon>>`, avoiding eager uncompressed `.rdata` bytes.
+-
+-#![forbid(unsafe_code)]
+-
+-#[cfg(not(debug_assertions))]
+-use std::sync::OnceLock;
+-
+-use rune::Icon;
+-
+-const NAME: &str = "about-anomaly-brush";
+-const VIEW: f32 = 110.0;
+-
+-#[cfg(debug_assertions)]
+-static BRUSH: Icon = Icon { name: NAME, view: VIEW, body: include_str!("../../../assets/anomaly-brush.svg.body") };
+-
+-#[cfg(debug_assertions)]
+-pub(super) fn icon() -> Option<&'static Icon> {
+-    Some(&BRUSH)
+-}
+-
+-#[cfg(not(debug_assertions))]
+-opencode_kit::pack_raw_deflate!(packed, include_str!("../../../assets/anomaly-brush.svg.body").as_bytes());
+-
+-#[cfg(not(debug_assertions))]
+-#[cold]
+-#[inline(never)]
+-fn decode() -> Option<Icon> {
+-    let text = opencode_kit::json::decompress_raw_utf8_exact(&packed::DATA, packed::RAW_LEN)?;
+-    Some(Icon { name: NAME, view: VIEW, body: Box::leak(text.into_boxed_str()) })
+-}
+-
+-#[cfg(not(debug_assertions))]
+-pub(super) fn icon() -> Option<&'static Icon> {
+-    static ICON: OnceLock<Option<Icon>> = OnceLock::new();
+-    ICON.get_or_init(decode).as_ref()
+-}

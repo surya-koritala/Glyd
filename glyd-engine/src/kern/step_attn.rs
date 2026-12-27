@@ -11,6 +11,8 @@ use super::prompt_attn::{more, more_forms, scores, smem, Scores};
 pub(crate) mod bench;
 #[cfg(feature = "dev")]
 mod ends;
+#[cfg(feature = "dev")]
+mod firsts;
 
 /// The most parts of a row's keys, for each of which a step has room (`AttnArgs::part`).
 const PLACES: usize = SPLITS;
@@ -152,6 +154,8 @@ pub(crate) struct Slots {
     pub stride: usize,
     /// Whether a sequence has several rows in such steps, its own token and the guesses after it: what a kernel is chosen by (`AHEAD`), where a captured step cannot ask the rows.
     pub several: bool,
+    /// Where the rows are blocks of so many of a sequence each, side by side from the first row on (a draft model's): how many. 1: a sequence's may begin at any row.
+    pub apart: usize,
 }
 
 /// Whether the rows of the attention `a` are several of a sequence: as their list says, or all of them the one sequence's (None).
@@ -199,6 +203,11 @@ pub(crate) struct StepTiles {
     /// The fewest rows of a launch whose windows reach after them as before them (`AttnArgs::two`: a block draft model's, whose rows read each other) that they take. A development build's
     /// GLYD_ENGINE_STEP_BOTH=N: from so many rows on, 0 none, which stay the parts kernel's, a block and a reading of the keys for each row and head.
     both: usize,
+    /// Whether a launch over blocks of a sequence's rows may have blocks for their first rows alone (`StepTiles::apart`; a development build's GLYD_ENGINE_STEP_APART=0: for every row, most of which find nothing to do).
+    firsts: bool,
+    /// A check's planted fault: for their first rows alone whatever the lengths of their parts.
+    #[cfg(feature = "dev")]
+    any_parts: bool,
     merge: crate::kt::attn_step_merge,
     /// (the same with registers for the parts of a step of a few rows)
     merge_few: crate::kt::attn_step_merge_few,
@@ -271,6 +280,9 @@ impl StepTiles {
                 Some(n) => n,
                 None => 1,
             },
+            firsts: crate::tune!("GLYD_ENGINE_STEP_APART").as_deref() != Some("0"),
+            #[cfg(feature = "dev")]
+            any_parts: false,
             merge: dev.typed()?,
             merge_few: dev.typed()?,
         })
@@ -333,16 +345,26 @@ impl StepTiles {
         self.launch_cut(s, a, of, others, cut)
     }
 
+    /// The rows from one block of the launch to the next. As many as a sequence has beside each other (`Slots::apart`), blocks for the first rows alone, where all of a sequence's rows are one run: the parts of a window are all of
+    /// `unit` keys, while those of a row that reads every key follow from its position, so that a longer part may begin at any row; `whole`, no row is left to another launch; and a block of the kernel holds them all. Else 1.
+    fn apart(&self, a: &AttnArgs, f: &Form, of: Option<Slots>, unit: i32, whole: bool) -> usize {
+        #[cfg(feature = "dev")]
+        let unit = if self.any_parts { 1 } else { unit };
+        let one_run = |x: &Slots| self.firsts && unit > 0 && whole && x.apart as i32 * (a.nq / a.nk) <= f.rows;
+        of.filter(one_run).map_or(1, |x| x.apart.max(1))
+    }
+
     /// `launch` with the keys cut as `cut` says.
     unsafe fn launch_cut(&self, s: Stream, a: &AttnArgs, of: Option<Slots>, others: Option<Others>, cut: Cut) -> Result<bool> {
         let Some(f) = self.form(a, several(a, of)) else { return Ok(false) };
         let Cut { unit, places, room } = cut;
+        let apart = self.apart(a, f, of, unit, others.is_none());
         let (below, parts) = others.map_or((i32::MAX, 0), |o| (o.from as i32, o.parts as i32));
         let (slots, a) = match of {
             Some(x) => (x.slots, AttnArgs { S: room as i32, tab: x.tab, tstride: x.stride as i64, ..*a }),
             None => (0, AttnArgs { S: room as i32, tstride: 0, ..*a }),
         };
-        launch!(f.kern, [a.n as u32, a.nk as u32, places as u32], [32 * f.warps, 1, 1], smem f.smem, s; a, slots, unit, below)?;
+        launch!(f.kern, [(a.n as u32).div_ceil(apart as u32), a.nk as u32, places as u32], [32 * f.warps, 1, 1], smem f.smem, s; a, slots, unit, below, apart as i32)?;
         let merge = if room > PLACES { self.merge_few.sig() } else { self.merge.sig() };
         launch!(merge, [a.n as u32, a.nq as u32, 1], [a.d as u32, 1, 1], s; a, unit, places as i32, below, parts)?;
         Ok(true)
@@ -621,7 +643,12 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
                     None
                 };
                 (from == 0 || others.is_some())
-                    && tiles.launch(dev.stream, &a, (!own).then_some(Slots { slots: slots.ptr, tab: tb.ptr, stride: tlen, several: false }), others)?
+                    && tiles.launch(
+                        dev.stream,
+                        &a,
+                        (!own).then_some(Slots { slots: slots.ptr, tab: tb.ptr, stride: tlen, several: false, apart: 1 }),
+                        others,
+                    )?
             };
             dev.sync()?;
             let mut got = vec![0u16; if taken { of.len() * row } else { 0 }];
@@ -687,6 +714,7 @@ pub(crate) fn check(dev: &Dev, rnd: &mut dyn FnMut(usize, f32, f32) -> Vec<f32>)
         );
     }
     ok &= ends::check(dev, &mut tiles, rnd)?;
+    ok &= firsts::check(dev, &mut tiles, rnd)?;
     Ok(ok)
 }
 

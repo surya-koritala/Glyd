@@ -1803,7 +1803,8 @@ impl Dyn {
         let slots = if self.beside.borrow().as_ref().is_some_and(|b| b.first_slots) { rt.slot_at() } else { slots };
         // (a draft head that follows the steps' sequences has guesses beside each one's token)
         let several = self.follows.is_some();
-        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several })
+        let apart = self.kblock.as_ref().map_or(1, |b| b.apart());
+        (n <= rows).then(|| crate::kern::step_attn::Slots { slots, tab: pg.tabs[pg.group[ring]].ptr, stride: pg.tlen, several, apart })
     }
 
     /// The tables of the pass's first `self.lead` rows, each its sequence's (`RowTabs`), from the slots written to `RowTabs::slot` and the rows' positions `pos`: a launch a
@@ -2462,12 +2463,23 @@ impl Dyn {
         self.big.d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)))
     }
 
-    /// Whether a step of up to `EXACT_ROWS` rows gives each row the sums a one-row step does (`glyd-engine roundcheck`). A product over the experts groups a step's rows by expert, and adds a row's sum in an
+    /// Whether a step of up to `EXACT_ROWS` rows gives each row the sums a one-row step does (`glyd-engine roundcheck`), but for the one change past a row alone that `alone_apart` says. A product over the experts groups a step's rows by expert, and adds a row's sum in an
     /// order the row's own choices give, whatever the rows beside it (`moecheck` holds that on every layout). Held so where the experts are all on this GPU as the core's layer. Not said of experts in the
     /// expert cache, cut across GPUs, in the hummingbird level's block or in the latent block (`experts::LatentMoe`), which no check of whole replies holds to the bit: with GLYD_ENGINE_BATCH_PREFILL=0 their decode steps run one sequence each, so
     /// every reply is the reply alone.
     pub(crate) fn rows_exact(&self) -> bool {
         !self.has_experts() || super::tp::comm().is_none() && self.big.moe.iter().all(|b| b.resident().is_some_and(|(l, _)| l.store().is_none()))
+    }
+
+    /// Whether a row alone in its pass has other last bits than a row beside others in a pass of up to `EXACT_ROWS` rows that decode, which have one set at any of those counts: where a layer's experts take one launch of a round's rows from
+    /// 2 rows on and a row alone has the step products (`experts_tile::rows_of`). Not where every reply is to be the reply alone (`experts_beside`). In a pass that ends for the rows that are read (src/dynamic/read_rows.rs) the experts behind that
+    /// place run on those rows alone, so there it is their number that counts: one for a prompt alone, and for a row beside a chunk that is not its prompt's last.
+    #[cfg(feature = "dev")]
+    pub(crate) fn alone_apart(&self) -> Result<bool> {
+        if self.even_sums() || !self.prompts_together() {
+            return Ok(false);
+        }
+        self.big.moe.iter().filter_map(|b| b.resident()).try_fold(false, |apart, (l, _)| Ok(apart || l.tiled(2)? && !l.tiled(1)?))
     }
 
     /// Whether passes of 17 to `TILE_ROWS` rows that all decode have their products made by the tile that all of the GPU's processors share, where it takes the matrix (`Dyn::tile_takes`). A row's bits are
@@ -5208,6 +5220,12 @@ impl ModelStep for Dyn {
     }
     fn steps_between(&self) -> bool {
         Dyn::steps_between(self)
+    }
+    fn graph_of(&self, rows: usize) -> Option<usize> {
+        if rows == 1 {
+            return self.one_graph().map(|_| 1);
+        }
+        self.rows_bucket(rows)
     }
     /// A draft head that follows every sequence of the step (`Dyn::head_follows`).
     fn head_most(&self) -> usize {

@@ -1,5 +1,6 @@
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Document } from "@opencode/schema/config"
+import { Rpc } from "@opencode/schema/rpc"
 import { type Duration, Effect, Schedule, Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Config } from "../../config.js"
@@ -14,10 +15,104 @@ const Info = Schema.Struct({
   limits: Schema.Struct({ context_tokens: Schema.Int }),
   capabilities: Schema.optional(Schema.Array(Schema.String)),
   modalities: Schema.optional(Schema.Struct({ input: Schema.Array(Schema.String) })),
+  chat_template: Schema.optional(
+    Schema.NullOr(Schema.Struct({ text: Schema.optional(Schema.String), enable_thinking: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
+  state: Schema.optional(Schema.String),
+  level: Schema.optional(Schema.NullOr(Schema.Struct({ effective: Schema.optional(Schema.NullOr(Schema.String)) }))),
+  memory: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        gpu: Schema.optional(Schema.NullOr(Schema.Number)),
+        engine_bytes: Schema.optional(Schema.NullOr(Schema.Number)),
+        device_total_bytes: Schema.optional(Schema.NullOr(Schema.Number)),
+        devices: Schema.optional(
+          Schema.NullOr(Schema.Array(Schema.Struct({ gpu: Schema.optional(Schema.NullOr(Schema.Number)), engine_bytes: Schema.optional(Schema.NullOr(Schema.Number)) }))),
+        ),
+      }),
+    ),
+  ),
+  load: Schema.optional(Schema.NullOr(Schema.Struct({ host_weights_bytes: Schema.optional(Schema.NullOr(Schema.Number)) }))),
 })
+
+/**
+ * A model as the page shows it (`plugins/glyd` of the page). "silent": Glyd does not answer; "unloaded": the next message loads it. Where its engine has stopped, the
+ * background service loads it again for the next message ("stopped"), and a server of one model ends ("failed").
+ */
+const Seen = Schema.Struct({
+  id: Schema.String,
+  state: Schema.Literals(["silent", "unloaded", "loading", "ready", "stopped", "failed"]),
+  /** Glyd runs on the computer this server runs on */
+  here: Schema.Boolean,
+  level: Schema.optional(Schema.String),
+  /** the tokens of its context */
+  window: Schema.optional(Schema.Number),
+  /** bytes the model holds, its context included */
+  held: Schema.optional(Schema.Number),
+  /** the graphics cards it is on; 0: the computer's own memory */
+  cards: Schema.optional(Schema.Number),
+  /** the card's whole memory, where it is on one card */
+  card: Schema.optional(Schema.Number),
+  /** bytes of its weights that the computer's memory holds for the cards */
+  ram: Schema.optional(Schema.Number),
+})
+type Seen = typeof Seen.Type
+
+/** The page asks this server and not Glyd: a browser is given neither Glyd's address nor its key. */
+export const Page = Rpc.define({
+  id: "glyd",
+  methods: {
+    models: { input: Schema.toStandardSchemaV1(Schema.Struct({})), output: Schema.toStandardSchemaV1(Schema.Array(Seen)) },
+  },
+  events: { changed: { schema: Schema.toStandardSchemaV1(Schema.Struct({ models: Schema.Array(Seen) })) } },
+})
+
+/** What stands in the answer of Glyd, a background `service` or a server of one model, about a model that is in memory. (`ask` in the terminal's util/glyd.ts reads the same.) */
+export const seen = (id: string, here: boolean, service: boolean, info: typeof Info.Type): Seen => {
+  const memory = info.memory ?? {}
+  // (the list has a line for each context the engine holds, the ones of no card too)
+  const held = new Set((memory.devices ?? []).flatMap((one) => (typeof one.gpu === "number" && one.engine_bytes !== 0 ? [one.gpu] : [])))
+  const cards = typeof memory.gpu === "number" ? Math.max(1, held.size) : 0
+  return {
+    id,
+    here,
+    state: info.state !== "failed" ? "ready" : service ? "stopped" : "failed",
+    window: info.limits.context_tokens,
+    ...(info.level?.effective && { level: info.level.effective }),
+    ...(memory.engine_bytes && { held: memory.engine_bytes, cards }),
+    ...(memory.engine_bytes && cards === 1 && memory.device_total_bytes && { card: memory.device_total_bytes }),
+    ...(cards > 0 && info.load?.host_weights_bytes && { ram: info.load.host_weights_bytes }),
+  }
+}
+
+/** Whether an address is this computer's own. */
+const own = (base: string) => {
+  const host = URL.canParse(base) ? new URL(base).hostname : ""
+  return host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host)
+}
 
 /** The most tokens of one reply that are planned for: the rest of the window is the history's. (`reply_room` in Glyd's own code.rs.) */
 export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 8_192 : 16_384)
+
+/**
+ * What can be chosen of a model's thinking, by what its chat template does with a request (`Thinks` in Glyd's own code.rs): how much, whether it does at all, or nothing.
+ * None from a Glyd that says nothing of it: OpenCode's own offer stays.
+ */
+export const choices = (info: typeof Info.Type) => {
+  if (info.capabilities && !info.capabilities.includes("thinking")) return []
+  const template = info.chat_template
+  if (template?.enable_thinking === undefined) return
+  const turned = (id: string, on: boolean) => ({ id: Model.VariantID.make(id), body: { chat_template_kwargs: { enable_thinking: on } } })
+  const off = template.enable_thinking === null ? [] : [turned("none", false)]
+  if (template.text?.includes("reasoning_effort"))
+    return [...off, ...["low", "medium", "high"].map((id) => ({ id: Model.VariantID.make(id), settings: { reasoningEffort: id } }))]
+  return off.length ? [...off, turned("thinking", true)] : []
+}
+
+/** A model in memory is asked about again after this many looks: every quarter of a minute. */
+const AGAIN = 2
+/** What the model list is made of: news of this alone is news for the list. */
+const planned = (info: typeof Info.Type | undefined) => info && JSON.stringify([info.limits, info.capabilities, info.modalities, info.chat_template])
 
 /**
  * What Glyd says of its models: the context window of each one in memory, and whether it calls tools, reads images and thinks. The settings name the models; how large
@@ -32,7 +127,16 @@ export const make = (interval: Duration.Input = "5 seconds") =>
       const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
       const config = yield* Config.Service
       const known = new Map<string, typeof Info.Type>()
-      const asked = new Set<string>()
+      /** how many looks ago each model that is in memory was asked about */
+      const asked = new Map<string, number>()
+      let shown: Seen[] = []
+      const page = yield* ctx.rpc.register(Page, { models: () => Effect.sync(() => shown) }).pipe(Effect.orDie)
+      const show = (models: Seen[]) =>
+        Effect.suspend(() => {
+          if (JSON.stringify(models) === JSON.stringify(shown)) return Effect.void
+          shown = models
+          return page.events.emit("changed", { models }).pipe(Effect.catchCause((cause) => Effect.logWarning("the page was not told of a model", { cause })))
+        })
 
       // (the settings' own numbers are laid over the models last of all, in this chain and not in the providers': so these go after them there)
       yield* ctx.model.transform((models) => {
@@ -46,8 +150,8 @@ export const make = (interval: Duration.Input = "5 seconds") =>
               input: info.modalities?.input.includes("image") ? ["text", "image"] : ["text"],
               output: ["text"],
             }
-            // (how much a model thinks is asked after it is chosen: not of one that does not think)
-            if (info.capabilities && !info.capabilities.includes("thinking")) model.variants = []
+            // (how a model thinks is asked after it is chosen: not of one that does not think)
+            model.variants = choices(info) ?? model.variants
           })
       })
 
@@ -66,21 +170,30 @@ export const make = (interval: Duration.Input = "5 seconds") =>
           http
             .execute(HttpClientRequest.get(base + path).pipe(key ? HttpClientRequest.bearerToken(key) : (request) => request))
             .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)), Effect.timeout("10 seconds"))
-        const list = yield* read("/v1/models", List)
+        const here = own(base)
+        const silent = [...named].map((id): Seen => ({ id, here, state: "silent" }))
+        const list = yield* read("/v1/models", List).pipe(Effect.tapError(() => show(silent)))
+        const now = new Map(silent.map((one) => [one.id, one]))
         let news = false
         for (const item of list.data) {
           if (!named.has(item.id)) continue
           if ((item.status ?? "loaded") !== "loaded") {
             // (what it is loaded with next may be another window; until then the last one is the best guess)
             asked.delete(item.id)
+            now.set(item.id, { id: item.id, here, state: item.status === "loading" ? "loading" : "unloaded" })
             continue
           }
-          if (asked.has(item.id)) continue
-          const info = yield* read(`/v1/glyd/info?model=${encodeURIComponent(item.id)}`, Info)
-          asked.add(item.id)
-          news ||= JSON.stringify(known.get(item.id)) !== JSON.stringify(info)
-          known.set(item.id, info)
+          // (its window stays while it is loaded; the memory it holds may move, and its engine may stop)
+          const ago = asked.get(item.id)
+          if (ago === undefined || ago >= AGAIN) {
+            const info = yield* read(`/v1/glyd/info?model=${encodeURIComponent(item.id)}`, Info)
+            asked.set(item.id, 0)
+            news ||= planned(known.get(item.id)) !== planned(info)
+            known.set(item.id, info)
+          } else asked.set(item.id, ago + 1)
+          now.set(item.id, seen(item.id, here, item.status !== undefined, known.get(item.id)!))
         }
+        yield* show([...now.values()])
         if (news) yield* ctx.model.reload()
       })
       const attempt = look.pipe(Effect.catch(() => Effect.void))

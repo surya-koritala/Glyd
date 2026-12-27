@@ -12,6 +12,7 @@
 //   only begins is done before all others, and the one it ends comes last: where two blocks share a tile, as with most of a large matrix, the first one's part has long been written when the second one adds it to the sums in its
 //   registers, whose own part goes nowhere;
 // - sums begun anew every `run` stages (`dh::set_aside`).
+// - an LM head's sums leave as they are, a float each (WIDE).
 //
 // A row has the same bits beside any number of rows, in every tile of these: the matrix is cut alike for all of them, by its own size and the GPU's processors, and a row's sum has one order.
 
@@ -41,8 +42,9 @@ template <bool EXACT_, int BITS_, int ROWS_> struct Form {
     static_assert(8 * (NX + 2 * NW) <= BARS && X % 1024 == 0 && 2 * SHARED <= 227 * 1024);
 };
 
-// K a multiple of 64, N of 64, M from 1 to ROWS. `parts`: two of a block's sums for each block; `done`: a count for each tile, 0 before and after. `run`: the stages after which a sum is begun anew.
-template <class C>
+// K a multiple of 64, N of 64, M from 1 to ROWS. Y [M, N] in bf16; WIDE: floats, the sums that the other rounds. `parts`: two of a block's sums for each block; `done`: a count for each tile, 0 before and after. `run`: the stages
+// after which a sum is begun anew.
+template <class C, bool WIDE = false>
 __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done, int run) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     constexpr int NX = C::NX, NW = C::NW, F = C::F, NQ = C::ROWS / 4;  // (NQ: a thread's sums, in fours)
@@ -172,6 +174,7 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
         if (tid == 0) glib::mbar_arrive(freed + 8 * place);
     };
     __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(sm + out_at);
+    float* const wide = reinterpret_cast<float*>(out);  // (WIDE: half as many values)
     int4* const aside = reinterpret_cast<int4*>(out) + tid;
 #pragma unroll 1
     for (int p = last; p >= p0; p--) {
@@ -272,7 +275,11 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
                 const auto part = [&](int64_t b, int i) { return place(b) + ((i & 1) * (NQ / 2) + (i >> 1)) * 128; };
                 const auto write = [&](int i, const float (&v)[4]) {
 #pragma unroll
-                    for (int u = 0; u < 4; u++) out[(i - a) * 512 + (2 * (lane & 3) + (u & 1)) * 64 + 16 * warp + (lane >> 2) + 8 * (u >> 1)] = __float2bfloat16_rn(v[u]);
+                    for (int u = 0; u < 4; u++) {
+                        const int at = (i - a) * 512 + (2 * (lane & 3) + (u & 1)) * 64 + 16 * warp + (lane >> 2) + 8 * (u >> 1);
+                        if constexpr (WIDE) wide[at] = v[u];  // (there are two adders or more, so a share is no more than half the pieces, and has room as floats)
+                        else out[at] = __float2bfloat16_rn(v[u]);
+                    }
                 };
                 if (sharers <= 2) dh::add_parts<8, 2>(a, z, first, fin, part, write);
                 else dh::add_parts<4, 4>(a, z, first, fin, part, write);
@@ -281,10 +288,30 @@ __device__ __forceinline__ void tile(const CUtensorMap& xmap, const uint8_t* dat
 #pragma unroll 1
                 for (int i = a; i < z; i++) {
                     const int m = 8 * (i >> 1) + (tid >> 4), o = o0 + 64 * (i & 1) + (tid & 15) * 4;
-                    if (m < M && o < O) *reinterpret_cast<uint2*>(Y + (int64_t)m * O + o) = reinterpret_cast<const uint2*>(out)[(i - a) * 128 + tid];
+                    if (m >= M || o >= O) continue;
+                    if constexpr (WIDE) *reinterpret_cast<float4*>(reinterpret_cast<float*>(Y) + (int64_t)m * O + o) = reinterpret_cast<const float4*>(wide)[(i - a) * 128 + tid];
+                    else *reinterpret_cast<uint2*>(Y + (int64_t)m * O + o) = reinterpret_cast<const uint2*>(out)[(i - a) * 128 + tid];
                 }
                 break;
             }
+        }
+        if constexpr (WIDE) {
+            // (four bytes a sum, so the two row blocks go out one after the other by the memory that holds both in bf16)
+#pragma unroll
+            for (int b = 0; b < 2; b++) {
+#pragma unroll
+                for (int jn = 0; jn < F / 4; jn++)
+#pragma unroll
+                    for (int u = 0; u < 4; u++) wide[(8 * jn + 2 * (lane & 3) + (u & 1)) * 64 + 16 * warp + (lane >> 2) + 8 * (u >> 1)] = d[b][4 * jn + u];
+                glib::bar_sync<128>(2);
+#pragma unroll
+                for (int i = 0; i < F / 4; i++) {
+                    const int id = tid + 128 * i, m = id >> 4, o = o0 + 64 * b + (id & 15) * 4;
+                    if (m < M && o < O) *reinterpret_cast<float4*>(reinterpret_cast<float*>(Y) + (int64_t)m * O + o) = reinterpret_cast<const float4*>(wide)[id];
+                }
+                glib::bar_sync<128>(2);
+            }
+            continue;
         }
 #pragma unroll
         for (int b = 0; b < 2; b++)
@@ -328,3 +355,16 @@ FED_TILE(32l4h, true, 4, 32, 44288)
 FED_TILE(64l4h, true, 4, 64, 68864)
 FED_TILE(96l4h, true, 4, 96, 98048)
 FED_TILE(128l4h, true, 4, 128, 101632)
+
+// The same for an LM head's rows, y [M, N] of floats.
+#define FED_HEAD(NAME, BITS, ROWS) \
+    extern "C" __global__ void __launch_bounds__((fed::Form<false, BITS, ROWS>::THREADS), 2) fedhead##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
+        float* y, int N, int K, int M, float* parts, int* done, int run) { \
+        fed::tile<fed::Form<false, BITS, ROWS>, true>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
+    }
+FED_HEAD(32l4, 4, 32)
+FED_HEAD(64l4, 4, 64)
+FED_HEAD(32l5, 5, 32)
+FED_HEAD(64l5, 5, 64)
+FED_HEAD(32l6, 6, 32)
+FED_HEAD(64l6, 6, 64)

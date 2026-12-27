@@ -1,0 +1,1 @@
+- A draft model that guesses in blocks tries a shorter block for a few rounds only where the rounds it has show that the shorter one makes fewer tokens.

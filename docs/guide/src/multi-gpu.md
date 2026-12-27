@@ -143,7 +143,8 @@ How another machine joins:
 - The codes carried by hand work as before, on any network: press Enter on the first machine for a join code, paste it at `join`'s
   prompt, and paste the approval code back.
 
-- It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
+- It opens a web UI and an API on loopback (port 9750). As `glyd cluster` the API is the whole one that `glyd serve` answers, on every
+  machine: [A cluster's API](cluster.md). The `starlings` program answers `/v1/chat/completions` alone.
 - A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
   layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
   machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
@@ -169,7 +170,8 @@ How another machine joins:
   between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). They may hold
   fewer sessions than before; the requests past those wait their turn. An answer that
   had begun waits and goes on where it was. The machine is planned with again once it has been back for a minute, at most
-  every ten minutes.
+  every ten minutes. A machine that starts later than the others, or is back before the model serves, keeps its place: it
+  serves as soon as its layers are loaded.
 - When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
   there, whose program ended or that the network does not reach is lost after 30 seconds. One whose
   connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
@@ -198,7 +200,7 @@ How another machine joins:
 - Every machine of the cluster answers the API at its own 127.0.0.1:9750 with the cluster's token: one that does not
   coordinate passes the request to the one that does. A client on any of them asks its own machine and changes nothing where
   a standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
-- The chat listener on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
+- The chat listener of `starlings` on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
   first. The first machine accepts TCP 9743 from the others until they have joined, TCP 9741-9742 (the cluster) from every

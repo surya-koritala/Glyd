@@ -1,0 +1,1 @@
+- With a draft model that guesses in blocks, `glyd serve` tries another length of block by turns with the one it keeps, so that the text of the moment does not decide which is kept. Replies are the same as before.

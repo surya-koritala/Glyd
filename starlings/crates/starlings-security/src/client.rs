@@ -16,11 +16,11 @@ const CLIENT_SEND_BUFFER: usize = 64 * 1024;
 
 pub struct ClientListener {
     listener: TcpListener,
-    budget: ListenerBudget,
+    pub(crate) budget: ListenerBudget,
 }
 pub struct IncomingClient {
     pub(crate) socket: TcpStream,
-    _permit: Permit,
+    pub(crate) permit: Permit,
     host: String,
     deadline: Instant,
 }
@@ -77,7 +77,7 @@ impl ClientListener {
         Ok(Some(IncomingClient {
             host: socket.local_addr()?.to_string(),
             socket,
-            _permit: permit,
+            permit,
             deadline: Instant::now() + REQUEST_TIME,
         }))
     }
@@ -263,7 +263,7 @@ impl IncomingClient {
         let grant = admission.grant(&token, scope)?;
         let response = crate::ClientResponse::new(incoming.socket, grant)?;
         // Authenticated responses use the authority's independent 32-grant budget.
-        drop(incoming._permit);
+        drop(incoming.permit);
         Ok((request, response))
     }
     fn read_request(
@@ -272,8 +272,19 @@ impl IncomingClient {
         scope: &Scope,
     ) -> Result<(Self, ClientRequest, ClientToken)> {
         // Authenticate before accepting body size, allocation or application parsing.
-        let (method, path, token, body) =
-            self.read_with(|token| admission.with_access(token, scope, || ()))?;
+        let (method, path, token, body) = self.read_with(|token| {
+            // (a token that has ended is told as one that is none: 401, not a time that ran
+            // out)
+            admission.with_access(token, scope, || ()).map_err(|e| {
+                if e == Error::Expired {
+                    Error::Denied
+                } else {
+                    e
+                }
+            })
+        })?;
+        // (the client has shown a good token)
+        self.permit.uncounted();
         let body = if body.is_empty() {
             serde_json::Value::Null
         } else {
@@ -763,6 +774,47 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(1));
             });
         }
+        assert_eq!(budget.usage().unwrap().connections, 0);
+    }
+    /// All 96 requests with a good token are answered within one second; one without is refused.
+    #[test]
+    fn requests_with_a_good_token_are_answered_however_many_come_in_a_second() {
+        let (_temp, _, mut authority, files) = setup();
+        let controller = enrolled(&mut authority, &files, Role::Controller, "many");
+        let scope = Scope {
+            model: starlings_protocol::byte_digest(b"model"),
+            action: Action::Infer,
+        };
+        let scopes = std::slice::from_ref(&scope);
+        authority
+            .set_permissions(controller.node(), scopes)
+            .unwrap();
+        let token = authority
+            .issue_client_token(controller.node(), scopes, 60)
+            .unwrap()
+            .bearer();
+        let budget = ListenerBudget::with_share(crate::listener::MAX_CONNECTIONS);
+        let listener =
+            ClientListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let ask = |token: &str| {
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .write_all(format!("GET /v1/models HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes())
+                .unwrap();
+            listener
+                .accept()?
+                .serve(&authority, &scope, |_| Ok(b"{}".to_vec()))
+        };
+        budget.one_second();
+        for n in 0..3 * crate::listener::ADMISSIONS_A_SECOND {
+            assert_eq!(ask(&token), Ok(()), "{n}");
+        }
+        assert!(!budget.knows(address.ip()));
+        for n in 0..crate::listener::ADMISSIONS_A_SECOND {
+            assert_eq!(ask(&"0".repeat(64)), Err(Error::Denied), "{n}");
+        }
+        assert_eq!(ask(&token), Err(Error::Capacity));
         assert_eq!(budget.usage().unwrap().connections, 0);
     }
     #[test]

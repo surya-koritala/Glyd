@@ -5,8 +5,8 @@ use starlings_protocol::{
     ChatRequest, ControlRequest, FixtureMode, GenerationId, InvocationId, Operation, RequestId,
 };
 use starlings_security::{
-    Action, Begun, ClientAdmission, ClientResponse, EnrolledWorker, Error, GenerationBinding,
-    GenerationStream, IncomingClient, PassedChat, Scope,
+    Action, Begun, ClientAdmission, ClientRequest, ClientResponse, EnrolledWorker, Error,
+    GenerationBinding, GenerationStream, IncomingClient, PassedChat, Scope,
 };
 use std::{
     sync::mpsc,
@@ -56,69 +56,57 @@ pub fn admit(
     admission: &ClientAdmission,
     binding: &GenerationBinding,
 ) -> Result<(ChatRequest, ClientResponse)> {
-    let (chat, _, response) = admit_from(incoming, admission, binding, false)?;
-    Ok((chat, response))
+    let mut chat = None;
+    let scope = Scope {
+        model: binding.model.clone(),
+        action: Action::Infer,
+    };
+    let (_, response) = incoming.prepare_with_reasons(admission, &scope, |request| {
+        chat = Some(chat_of(request, binding, false)?.0);
+        Ok(())
+    })?;
+    Ok((chat.ok_or(Error::Invalid)?, response))
 }
 /// How a request came: from its client (None), or passed by a machine of the cluster, with what
 /// its client has of the answer where another coordinator began it (#582).
 pub type Passed = Option<Option<Begun>>;
-/// `admit`, of a cluster's API, where the cluster's machines pass requests too (`passes`).
-pub fn admit_from(
-    incoming: IncomingClient,
-    admission: &ClientAdmission,
+/// The chat request `request` is, by its path and its body; of a cluster's API where the cluster's
+/// machines pass requests too (`passes`). Else why not, in words for a client that authenticated.
+pub(crate) fn chat_of(
+    request: &ClientRequest,
     binding: &GenerationBinding,
     passes: bool,
-) -> Result<(ChatRequest, Passed, ClientResponse)> {
-    let mut chat = None;
+) -> std::result::Result<(ChatRequest, Passed), (Error, Option<String>)> {
+    let given;
     let mut passed = None;
-    let (_, response) = incoming.prepare_with_reasons(
-        admission,
-        &Scope {
-            model: binding.model.clone(),
-            action: Action::Infer,
-        },
-        |request| {
-            let given;
-            let body = match request.path.as_str() {
-                "/v1/chat/completions" if request.method == "POST" => &request.body,
-                path if request.method == "POST"
-                    && passes
-                    && starlings_security::is_passed(path) =>
-                {
-                    let PassedChat { request, begun } =
-                        serde_json::from_value(request.body.clone())
-                            .map_err(|e| (Error::from(e), None))?;
-                    (given, passed) = (request, Some(begun));
-                    &given
-                }
-                _ => return Err((Error::Invalid, None)),
-            };
-            // #1316: a field missing or not taken is named (a bare 403 before)
-            if let Some((error, why)) = refused_field(body, binding.model.as_str()) {
-                return Err((error, Some(why)));
-            }
-            let validated: ChatRequest = starlings_protocol::decode(
-                &serde_json::to_vec(body).map_err(|e| (Error::from(e), None))?,
-                FixtureMode::Reject,
-            )
-            .map_err(|e| {
-                (
-                    Error::from(e),
-                    Some(format!(
-                        "a field's value is not one this cluster takes ({FIELDS})"
-                    )),
-                )
-            })?;
-            if let Some(Some(begun)) = &passed
-                && !goes_on(begun, &validated)
-            {
-                return Err((Error::Invalid, None));
-            }
-            chat = Some(validated);
-            Ok(())
-        },
-    )?;
-    Ok((chat.ok_or(Error::Invalid)?, passed, response))
+    let body = match request.path.as_str() {
+        "/v1/chat/completions" if request.method == "POST" => &request.body,
+        path if request.method == "POST" && passes && starlings_security::is_passed(path) => {
+            let PassedChat { request, begun } =
+                serde_json::from_value(request.body.clone()).map_err(|e| (Error::from(e), None))?;
+            (given, passed) = (request, Some(begun));
+            &given
+        }
+        _ => return Err((Error::Invalid, None)),
+    };
+    // #1316: a field missing or not taken is named (a bare 403 before)
+    if let Some((error, why)) = refused_field(body, binding.model.as_str()) {
+        return Err((error, Some(why)));
+    }
+    let chat: ChatRequest = starlings_protocol::decode(
+        &serde_json::to_vec(body).map_err(|e| (Error::from(e), None))?,
+        FixtureMode::Reject,
+    )
+    .map_err(|e| {
+        let why = format!("a field's value is not one this cluster takes ({FIELDS})");
+        (Error::from(e), Some(why))
+    })?;
+    if let Some(Some(begun)) = &passed
+        && !goes_on(begun, &chat)
+    {
+        return Err((Error::Invalid, None));
+    }
+    Ok((chat, passed))
 }
 
 /// Whether `begun` can be the start of a streamed answer to `chat` (its tokens are the first

@@ -9,7 +9,9 @@ use crate::{
     Channel, ClientToken, EnrollmentReader, Error, Identity, IncomingClient, IncomingPeer,
     Invitation, PrivateDir, Result, Role, Trust,
     client::{MAX_BODY, REFUSED_BUSY},
-    send, transport,
+    send,
+    tokens::FRONT_PATH,
+    transport,
 };
 use serde::{Deserialize, Serialize};
 use starlings_protocol::Version;
@@ -29,12 +31,36 @@ const WRITE: Duration = Duration::from_secs(10);
 /// What a request is made of. Its body follows, `body` bytes.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Passed {
-    version: Version,
-    method: String,
-    path: String,
-    token: ClientToken,
-    body: u32,
+pub(crate) struct Passed {
+    pub(crate) version: Version,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// The client's. None: the machine itself asks what the coordinator serves
+    /// (`tokens::FRONT_PATH`), and nothing else.
+    pub(crate) token: Option<ClientToken>,
+    pub(crate) body: u32,
+}
+/// The head of a request put to the coordinator's own API at `api`.
+pub(crate) fn head(
+    api: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &ClientToken,
+    body: usize,
+) -> String {
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {}\r\n",
+        token.bearer()
+    );
+    if body > 0 {
+        head += &format!("Content-Type: application/json\r\nContent-Length: {body}\r\n");
+    }
+    head + "\r\n"
+}
+/// The body of the answer where nothing takes a passed request (`REFUSED_BUSY`).
+pub(crate) fn nobody() -> &'static [u8] {
+    let end = REFUSED_BUSY.windows(4).position(|w| w == b"\r\n\r\n");
+    end.map_or(&[], |end| &REFUSED_BUSY[end + 4..])
 }
 
 /// A peer whose machine lost its power says nothing: the system asks it, and ends the connection
@@ -285,16 +311,16 @@ impl Relay {
     }
 }
 /// A reply's head.
-struct Head {
-    status: u16,
-    streams: bool,
+pub(crate) struct Head {
+    pub(crate) status: u16,
+    pub(crate) streams: bool,
     /// Where the head ends, and the bytes of the body after it.
-    end: usize,
-    body: usize,
+    pub(crate) end: usize,
+    pub(crate) body: usize,
 }
 impl Head {
     /// None until all of it is there.
-    fn of(bytes: &[u8]) -> Result<Option<Self>> {
+    pub(crate) fn of(bytes: &[u8]) -> Result<Option<Self>> {
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut reply = httparse::Response::new(&mut headers);
         let httparse::Status::Complete(end) = reply.parse(bytes).map_err(|_| Error::Invalid)?
@@ -365,7 +391,7 @@ impl IncomingClient {
             version: Version,
             method,
             path: if chat { PASSED_PATH.to_owned() } else { path },
-            token,
+            token: Some(token),
             body: asked.len() as u32,
         };
         self.socket.set_write_timeout(Some(WRITE))?;
@@ -384,7 +410,12 @@ impl IncomingClient {
                 let Ok(mut wire) = connect(state, *address, &request, &asked) else {
                     continue;
                 };
-                match relay.part(&mut wire)? {
+                let part = relay.part(&mut wire)?;
+                // (the client has shown a good token)
+                if matches!(part, Part::Whole | Part::Reply(200..300, _)) {
+                    self.permit.uncounted();
+                }
+                match part {
                     Part::Whole => return Ok(*address),
                     // (one that does not serve the cluster yet)
                     Part::Reply(503 | 504, _) if lost.is_some() => (),
@@ -469,8 +500,14 @@ pub(crate) fn coordinator(
 impl IncomingPeer {
     /// Answers a request that a machine of the cluster passes (`IncomingClient::pass`) with what
     /// this coordinator's API at `api`, on its own loopback, answers. A machine that is no member,
-    /// or is no more, is refused, and its connection ends as it is revoked.
-    pub fn passed(self, reader: &EnrollmentReader, api: SocketAddr) -> Result<()> {
+    /// or is no more, is refused, and its connection ends as it is revoked. `serves`: what this
+    /// coordinator serves, for a machine that asks that for itself.
+    pub fn passed(
+        self,
+        reader: &EnrollmentReader,
+        api: SocketAddr,
+        serves: impl FnOnce() -> Option<crate::tokens::Served>,
+    ) -> Result<()> {
         if !api.ip().is_loopback() {
             return Err(Error::Denied);
         }
@@ -490,6 +527,23 @@ impl IncomingPeer {
         {
             return Err(Error::Invalid);
         }
+        let Some(token) = &request.token else {
+            if request.method != "GET" || request.path != FRONT_PATH || request.body != 0 {
+                return Err(Error::Denied);
+            }
+            match serves() {
+                Some(serves) => {
+                    let body = serde_json::to_vec(&serves)?;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    peer.write_all(&[head.as_bytes(), &body].concat())?;
+                }
+                None => peer.write_all(REFUSED_BUSY)?,
+            }
+            return peer.finish();
+        };
         let mut body = vec![0; request.body as usize];
         peer.frame_until(Instant::now() + crate::listener::REQUEST_TIME, |peer| {
             Ok(peer.read_exact(&mut body)?)
@@ -501,23 +555,12 @@ impl IncomingPeer {
                 return peer.finish();
             }
         };
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {}\r\n",
-            request.method,
-            if request.path == PASSED_PATH {
-                passed_path()
-            } else {
-                &request.path
-            },
-            request.token.bearer()
-        );
-        if !body.is_empty() {
-            head += &format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                body.len()
-            );
-        }
-        head += "\r\n";
+        let path = if request.path == PASSED_PATH {
+            passed_path()
+        } else {
+            &request.path
+        };
+        let head = head(api, &request.method, path, token, body.len());
         asked.set_write_timeout(Some(WRITE))?;
         asked.write_all(head.as_bytes())?;
         asked.write_all(&body)?;
@@ -602,7 +645,16 @@ mod tests {
                 let coordinator = reaches.then(|| {
                     threads.spawn(|| {
                         let reader = self.authority.enrollment_reader().unwrap();
-                        self.peers.accept().unwrap().passed(&reader, api)
+                        // (a machine that refuses its client passes nothing on)
+                        let until = Instant::now() + Duration::from_secs(10);
+                        let peer = loop {
+                            if let Some(peer) = self.peers.try_accept().unwrap() {
+                                break peer;
+                            }
+                            assert!(Instant::now() < until, "nothing was passed on");
+                            std::thread::sleep(Duration::from_millis(5));
+                        };
+                        peer.passed(&reader, api, || None)
                     })
                 });
                 let mut socket = TcpStream::connect(door).unwrap();
@@ -654,10 +706,10 @@ mod tests {
         socket.read_to_string(&mut reply).unwrap();
         reply
     }
-    /// An address nothing listens at.
+    /// An address nothing listens at. The system gives this port to nobody; one that a listener has
+    /// just let go may be another test's a moment later, which then gets this test's request.
     fn closed() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+        ([127, 0, 0, 1], 1).into()
     }
 
     /// A request asked at a machine is answered as at the coordinator's own API, at whichever of
@@ -683,11 +735,36 @@ mod tests {
         );
         assert!(reply.starts_with("HTTP/1.1 401 "), "{reply}");
     }
+    /// The same at a machine that passes them on: all 64 are answered within one second.
+    #[test]
+    fn a_machine_passes_requests_however_many_come_in_a_second() {
+        let cluster = Cluster::new();
+        let ask = |token: &str| {
+            // (a new second at the other two ports for each)
+            cluster.api.budget.one_second();
+            cluster.peers.budget.one_second();
+            let answer = |asked| cluster.answer(asked);
+            cluster.ask(token, &[cluster.here()], answer, whole).0
+        };
+        cluster.door.budget.one_second();
+        for n in 0..2 * crate::listener::ADMISSIONS_A_SECOND {
+            let reply = ask(&cluster.token);
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{n}: {reply}");
+        }
+        let door = cluster.door.local_addr().unwrap();
+        assert!(!cluster.door.budget.knows(door.ip()));
+        for n in 0..crate::listener::ADMISSIONS_PER_ADDRESS {
+            let reply = ask(&"0".repeat(64));
+            assert!(reply.starts_with("HTTP/1.1 401 "), "{n}: {reply}");
+        }
+        let _one_more = TcpStream::connect(door).unwrap();
+        assert!(matches!(cluster.door.accept(), Err(Error::Capacity)));
+    }
     /// Where no machine coordinates, or the one that does serves nothing yet, a client is told to
     /// ask again.
     #[test]
     fn a_client_is_told_where_nothing_coordinates() {
-        let mut cluster = Cluster::new();
+        let cluster = Cluster::new();
         let (reply, machine, _) = cluster.ask(&cluster.token, &[closed(), closed()], |_| (), whole);
         assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
         assert!(reply.contains("\r\nRetry-After: 5\r\n"), "{reply}");
@@ -695,12 +772,7 @@ mod tests {
         let said: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(said["error"]["retryable"], true);
         assert_eq!(machine, Err(Error::Transport));
-        // (the API's listener is gone)
-        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let gone = ClientListener::bind(any, ListenerBudget::default()).unwrap();
-        let api = std::mem::replace(&mut cluster.api, gone);
-        let address = api.local_addr().unwrap();
-        drop(api);
+        // (nothing listens where the coordinator's API should be)
         std::thread::scope(|threads| {
             let machine = threads.spawn(|| {
                 let asked = cluster.door.accept().unwrap();
@@ -708,7 +780,11 @@ mod tests {
             });
             let coordinator = threads.spawn(|| {
                 let reader = cluster.authority.enrollment_reader().unwrap();
-                cluster.peers.accept().unwrap().passed(&reader, address)
+                cluster
+                    .peers
+                    .accept()
+                    .unwrap()
+                    .passed(&reader, closed(), || None)
             });
             let door = cluster.door.local_addr().unwrap();
             let mut socket = TcpStream::connect(door).unwrap();
@@ -837,7 +913,11 @@ mod tests {
             threads.spawn(|| {
                 let reader = cluster.authority.enrollment_reader().unwrap();
                 for _ in 0..3 {
-                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                    let _ = cluster
+                        .peers
+                        .accept()
+                        .unwrap()
+                        .passed(&reader, api, || None);
                 }
             });
             let coordinators = threads.spawn(|| (0..3).map(answer).collect::<Vec<_>>());
@@ -905,7 +985,11 @@ mod tests {
             threads.spawn(|| {
                 let reader = cluster.authority.enrollment_reader().unwrap();
                 for _ in 0..=AGAIN {
-                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                    let _ = cluster
+                        .peers
+                        .accept()
+                        .unwrap()
+                        .passed(&reader, api, || None);
                 }
             });
             threads.spawn(|| (0..=AGAIN).for_each(|_| drop(cluster.api.accept().unwrap())));

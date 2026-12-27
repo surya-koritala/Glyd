@@ -2160,11 +2160,11 @@ mod tests {
             .unwrap();
         assert!(answered.notice.is_none());
     }
-    /// Only a machine that takes work is heard about another coordinator, and only of one that
-    /// there can be: a client, or a number out of all reach, stops nobody.
     fn test_key() -> Key {
         Key::of(b"a test's").unwrap()
     }
+    /// Only a machine that takes work is heard about another coordinator, and only of one that
+    /// there can be: a client, or a number out of all reach, stops nobody.
     #[test]
     fn what_no_machine_can_have_heard_stops_no_coordinator() {
         let (_temp, _path, mut authority, files) = setup();
@@ -2265,7 +2265,7 @@ mod tests {
         let bind = || {
             PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
         };
-        let heard = |listener: &PeerListener, reader| match listener.accept()?.registry(reader)? {
+        let heard = |listener: &PeerListener, reader| match asks_at(listener).registry(reader)? {
             RegistryRequest::Heartbeat(pending) => Ok(pending),
             _ => panic!("wrong ALPN"),
         };
@@ -2343,7 +2343,7 @@ mod tests {
         let asks = |client: &mut RegistryClient| {
             let reader = authority.enrollment_reader().unwrap();
             thread::scope(|s| {
-                let server = s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                let server = s.spawn(|| match asks_at(&listener).registry(reader) {
                     Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
                     _ => panic!("no heartbeat"),
                 });
@@ -2635,7 +2635,7 @@ mod tests {
         let asks = |client: &mut RegistryClient| {
             let reader = authority.enrollment_reader().unwrap();
             thread::scope(|s| {
-                let server = s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                let server = s.spawn(|| match asks_at(&listener).registry(reader) {
                     Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
                     _ => panic!("no heartbeat"),
                 });
@@ -3729,7 +3729,7 @@ mod tests {
                 let reader = authority.enrollment_reader().unwrap();
                 let server = s.spawn(|| {
                     let RegistryRequest::Heartbeat(pending) =
-                        listener.accept().unwrap().registry(reader).unwrap()
+                        asks_at(&listener).registry(reader).unwrap()
                     else {
                         panic!("wrong ALPN")
                     };
@@ -3858,6 +3858,18 @@ mod tests {
             assert!(task.join().unwrap().is_err());
         });
     }
+    /// The machine that asks at `listener`. One that hangs up without a word is none, and none is
+    /// waited for without an end.
+    fn asks_at(listener: &PeerListener) -> crate::IncomingPeer {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(peer) = listener.try_accept().unwrap() {
+                return peer;
+            }
+            assert!(Instant::now() < until, "no machine asked here within 10 s");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     /// A machine says where it is with its heartbeat, and may say it anew; a word that no machine
     /// of a cluster can mean counts as none.
     #[test]
@@ -3882,7 +3894,7 @@ mod tests {
             client.stands_at(ip.map(|ip| ip.parse().unwrap()));
             thread::scope(|s| {
                 let reader = authority.enrollment_reader().unwrap();
-                s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                s.spawn(|| match asks_at(&listener).registry(reader) {
                     Ok(RegistryRequest::Heartbeat(pending)) => pending.respond().unwrap(),
                     _ => panic!("no heartbeat"),
                 });
@@ -3917,7 +3929,7 @@ mod tests {
             let at = listener.local_addr().unwrap();
             thread::scope(|scope| {
                 // (whoever answers there reads what a machine would have sent it)
-                scope.spawn(move || listener.accept().unwrap().registry(reader).err());
+                scope.spawn(move || asks_at(&listener).registry(reader).err());
                 coordinator_answers(&files, at)
             })
         };

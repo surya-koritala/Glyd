@@ -42,8 +42,10 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || matrix.os }}
     # (a pull request runs this only with the full-ci label)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
-    # (GitHub's macOS runner takes 9.5 to 10.5 minutes, the tests' own time: at 10 it was cancelled in the daemon pipeline step every night from 2026-12-09)
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
+    # (well above what each takes, the tests' own time: macOS 13 to 15 minutes, Linux 8 to 10; at 10 a job was cancelled in the daemon pipeline step with no
+    # test failed, on macOS every night from 2026-12-09 and on arm64 on 2026-12-27. As ci.yml's Starlings jobs have it. Linux x64 also runs the clusters whose
+    # machines come and go, minutes each)
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 40 || 20 }}
     defaults:
       run:
         shell: bash
@@ -155,6 +157,11 @@ jobs:
       - name: Daemon pipeline with the stand-in engine
         if: (matrix.partition == 'all' || matrix.partition == 'backend') && runner.os != 'Windows'
         run: rustup run 1.97.1 cargo test -p starlings-cli --all-features --test daemon pipeline_fake_engine --locked --offline -- --nocapture
+      # (several machines' programs, minutes each: a saved restart, a machine that is lost, late or at another address, a standby, five machines of which two are
+      # lost in turn. Marked `ignore` for every pull request; the fault matrix is for by hand)
+      - name: Clusters whose machines come and go, with the stand-in engine
+        if: matrix.os == 'ubuntu-latest'
+        run: rustup run 1.97.1 cargo test -p starlings-cli --all-features --test daemon pipeline_fake_engine --locked --offline -- --ignored --skip phase_fault_matrix
       - name: Catalog lifecycle and recovery cases
         if: matrix.partition == 'lifecycle'
         run: |
