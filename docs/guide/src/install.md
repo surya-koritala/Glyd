@@ -47,8 +47,8 @@ same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--e
 ## On a Mac
 
 `glyd run` and `glyd serve` run a model on the Mac's own GPU, through Metal, with nothing more to install, where the GPU has every kind of its layers: at the
-lossless level (penguin) from the release's own weights, and at kestrel, linnet and wren from the model's packs at that level, which take a half to a third of
-the memory (`glyd run MODEL:kestrel`; the first run packs the model, once).
+lossless level (penguin) from the release's own weights, and at kestrel, linnet and wren, where the family has those levels, from the model's packs, which take
+a half to a third of the memory (`glyd run MODEL:kestrel`; the first run packs the model, once).
 
 The families whose text models run whole on it: Gemma, Llama, Nemotron, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, Ricursive, Nanbeige, MiniCPM, Alpamayo, Ergo, Apertus.
 
