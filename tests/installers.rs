@@ -348,7 +348,7 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
     let install = script("install.sh");
     let start = install.find("\ncli_said() {").expect("install.sh has cli_said");
     let body = &install[start..start + install[start..].find("\n}\n").expect("cli_said ends with a brace at the start of a line") + 3];
-    assert!(install.contains(r#"say "Installing $(cli_said "$plat") (the release's tarball"#), "install_cli says what cli_said says");
+    assert!(install.contains(r#"step "Installing $(cli_said "$plat") (the release's tarball"#), "install_cli says what cli_said says");
     let said = |plat: &str| {
         let out = std::process::Command::new("sh").arg("-c").arg(format!("GLYD_VERSION=0.39.0\n{body}\ncli_said {plat}")).output().expect("sh runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -370,9 +370,9 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
 #[test]
 fn install_sh_names_no_gpu_library() {
     let install = script("install.sh");
-    assert!(install.contains(r#"say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
+    assert!(install.contains(r#"step "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
     assert!(!install.contains("Installing Glyd's engine and its GPU library"), "the engine loads no GPU library");
-    assert!(install.contains(r#"say "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
+    assert!(install.contains(r#"step "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
 }
 
 /// The end of install.sh for a GPU (`ended`), run by sh with a glyd of the test's own: doctor's short form where the release has one, all of doctor where it has
@@ -531,7 +531,7 @@ fn install_ps1_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
     assert!(end.contains("else { Say 'This computer:'; & $exe doctor }") && end.contains("& $exe help doctor | Out-String) -match '--short'"));
     assert!(end.contains("$reached.Source -eq $exe) { 'glyd' }"), "the command works as it is copied");
     let (run, fit) = (at("$glyd run granite4.2:3b\""), at("$glyd fit granite4.2:3b\""));
-    assert!(at("elseif ($gpu)") < run && run < at("else { \"$glyd fit") && fit < at("Say 'Next:'"), "glyd run only where a GPU answers");
+    assert!(at("elseif ($gpu)") < run && run < at("else { \"$glyd fit") && fit < end.rfind("Say 'Next:'").unwrap(), "glyd run only where a GPU answers");
     assert!(!ps1.contains("marked NO"), "doctor marks no line NO");
 }
 

@@ -185,7 +185,7 @@ else {
         # doctor, whose exit code is the last one here, for a script that reads $LASTEXITCODE)
         $gpu = $false
         if (Get-Command nvidia-smi -CommandType Application -ErrorAction SilentlyContinue) { nvidia-smi -L | Out-Null; $gpu = $LASTEXITCODE -eq 0 }
-        if ($Brief) { Say "Glyd $GlydVersion is installed$(if ($added) { ': new windows find glyd' })" }
+        if ($Brief) { Say ("Glyd $GlydVersion is installed" + $(if ($added) { ': new windows find glyd' })) }
         if ($Brief -and -not $gpu) {
             # (Windows knows the card by its maker's number, 10DE, whatever driver it has)
             $card = try { @(([wmisearcher]'SELECT PNPDeviceID FROM Win32_VideoController').Get() | Where-Object { $_.PNPDeviceID -match 'VEN_10DE' }).Count -gt 0 } catch { $false }
@@ -197,6 +197,10 @@ else {
             }
             Say "No NVIDIA card here: Glyd runs models on this computer's processor, which is slow"
         }
+        # What to type for glyd, as it works when it is copied into this window: by its path where typing glyd reaches another program or none ($env:GLYD_NO_PATH)
+        $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $path = $exe -replace "'", "''"
+        $glyd = if ($reached -and $reached.Source -eq $exe) { 'glyd' } else { "& '$path'" }
         # A person at the window, nothing missing, and a glyd whose run needs no model's name: on to the chat.
         $chat = $false
         if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {
@@ -208,18 +212,13 @@ else {
             Write-Host ''
             & $exe run
             Write-Host ''
-            $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            Say "To chat again: $(if ($reached -and $reached.Source -eq $exe) { 'glyd run' } else { "& '$($exe -replace "'", "''")' run" })"
+            Say "To chat again: $glyd run"
             return
         }
         # (a few lines and in full only what there is to fix; all of it from a release that has no short form, up to 0.43.0)
         if ((& $exe help doctor | Out-String) -match '--short') { Say 'This computer (glyd doctor says all of it):'; & $exe doctor --short }
         else { Say 'This computer:'; & $exe doctor }
         $ready = $LASTEXITCODE -eq 0
-        # The command to type next, as it works when it is copied into this window: by its path where typing glyd reaches another program or none ($env:GLYD_NO_PATH)
-        $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        $path = $exe -replace "'", "''"
-        $glyd = if ($reached -and $reached.Source -eq $exe) { 'glyd' } else { "& '$path'" }
         $next, $said = if (-not $ready) { "$glyd doctor", 'Do what each fix: line above says first: this then checks again.' }
             elseif ($gpu) { "$glyd run granite4.2:3b", "glyd ls --all lists the models of the last six months, and glyd pull MODEL`ndownloads one without running it." }
             else { "$glyd fit granite4.2:3b", "It says whether that model fits this computer's memory. glyd run granite4.2:3b`nthen runs it on the CPU (correct and slow), or on an NVIDIA GPU once its driver is here." }
