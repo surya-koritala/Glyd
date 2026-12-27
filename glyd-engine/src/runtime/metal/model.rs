@@ -392,10 +392,10 @@ impl MetalModel {
         }
     }
 
-    /// The eyes `s` given to a model made of parts at hand.
+    /// The eyes it reads pictures with, where it has them.
     #[cfg(test)]
-    pub fn sees(&mut self, s: Sight) {
-        self.sight = Some(s);
+    pub fn eyes(&self) -> Option<&Sight> {
+        self.sight.as_ref()
     }
 
     /// The sequence in `slot` begins with `prompt`, whose images are `images`, in order; none: a text.
@@ -1746,10 +1746,10 @@ pub(crate) mod tests {
     /// The reference `want` run anew on `tokens` with roundings of its own from start to end, beside what `m` holds of them in slot 0 and the logits `got`
     /// it gave of the last: printed and not judged. How many of each layer's kept keys and values are another bf16, and how far the logits are off: what a
     /// step of bf16, right on both sides, comes to over the layers.
-    fn on_its_own(want: &mut RefModel, m: &MetalModel, tokens: &[u32], got: &[f32], what: &str) {
+    fn on_its_own(want: &mut RefModel, m: &MetalModel, (tokens, run): (&[u32], Run), got: &[f32], what: &str) {
         want.clear();
         want.prompt_is(m.seqs[0].prompt.map(|n| n as u32));
-        let a = want.forward_last(tokens, 0).unwrap();
+        let a = run(want, tokens, 0);
         assert_eq!(m.seqs[0].held, tokens.len(), "{what}: the tokens Metal holds");
         let mut moved = Vec::new();
         for ((k, v), (_, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
@@ -1797,7 +1797,7 @@ pub(crate) mod tests {
                 assert_eq!(tg, tw, "qk {qk}, step {step}: the greedy token");
                 if step == 8 {
                     println!("qk {qk}: the largest distance from the f32 reference {:.2e}, from the rounded one {:.2e}", worst.0, worst.1);
-                    on_its_own(&mut want_f32, &m, &tokens, &got, &what);
+                    on_its_own(&mut want_f32, &m, (&tokens, &mut plainly), &got, &what);
                     break;
                 }
                 let pos = prompt.len() + step;
@@ -2092,9 +2092,22 @@ pub(crate) mod tests {
     /// reference's logits.
     #[cfg(feature = "dev")]
     pub fn slot_held_to(want: &mut RefModel, m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str) -> (f32, Vec<f32>) {
+        slot_held_to_by(want, m, s, (text, &mut plainly), got, what)
+    }
+
+    /// The reference run on tokens from a position on: the logits of the last. `plainly`, or on a prompt with pictures (`seen::Looks::run`).
+    pub type Run<'a> = &'a mut dyn FnMut(&mut RefModel, &[u32], u32) -> Vec<f32>;
+
+    fn plainly(r: &mut RefModel, tokens: &[u32], start: u32) -> Vec<f32> {
+        r.forward_last(tokens, start).unwrap()
+    }
+
+    /// `slot_held_to`, the reference run as `run` runs it.
+    #[cfg(feature = "dev")]
+    pub fn slot_held_to_by(want: &mut RefModel, m: &MetalModel, s: usize, (text, run): (&[u32], Run), got: &[f32], what: &str) -> (f32, Vec<f32>) {
         want.clear();
         want.prompt_is(m.seqs[s].prompt.map(|n| n as u32));
-        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| r.forward_last(text, 0).unwrap());
+        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| run(r, text, 0));
         let off = rel(got, &a);
         assert!(off <= 1e-4, "{what}: off the f32 reference by {off:.2e}");
         assert_eq!(crate::runtime::cpu::largest(got).token, crate::runtime::cpu::largest(&a).token, "{what}: the greedy token");
@@ -2170,19 +2183,24 @@ pub(crate) mod tests {
     /// `m` against the reference `want` in f32 arithmetic: a prompt of 37 tokens in passes of 16, then eight decode steps; each step's logits within 1e-4
     /// of the largest and the same greedy token. Returns the largest distance.
     pub fn held_to(m: &mut MetalModel, want: &mut RefModel, what: &str) -> f32 {
+        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+        held_to_by(m, want, (&prompt, &mut plainly), what)
+    }
+
+    /// `held_to` on the tokens `prompt`, the reference run as `run` runs it.
+    pub fn held_to_by(m: &mut MetalModel, want: &mut RefModel, (prompt, run): (&[u32], Run), what: &str) -> f32 {
         want.clear();
         head_in_f32(m);
-        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
         m.chunk = 16;
         let mut got = Vec::new();
         for (i, part) in prompt.chunks(16).enumerate() {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
-        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| run(r, prompt, 0));
         // (the prompt ends here: an attention whose window keeps it reads no other token past the window)
         m.seqs[0].prompt = Some(prompt.len());
         want.prompt_is(Some(prompt.len() as u32));
-        let (mut worst, mut tokens) = (0.0f32, prompt.clone());
+        let (mut worst, mut tokens) = (0.0f32, prompt.to_vec());
         for pos in prompt.len()..prompt.len() + 9 {
             let off = rel(&got, &a);
             worst = worst.max(off);
@@ -2191,10 +2209,10 @@ pub(crate) mod tests {
             assert_eq!(token, crate::runtime::cpu::largest(&a).token, "{what}, position {pos}: the greedy token");
             tokens.push(token);
             got = m.forward_last(0, &[token], pos).unwrap();
-            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| r.forward_last(&[token], pos as u32).unwrap());
+            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| run(r, &[token], pos as u32));
         }
         println!("{what}: the largest distance from the f32 reference {worst:.2e}");
-        on_its_own(want, m, &tokens, &got, what);
+        on_its_own(want, m, (&tokens, run), &got, what);
         worst
     }
 
@@ -2666,7 +2684,7 @@ pub(crate) mod tests {
                 got = m.forward_last(0, &[t], pos).unwrap();
                 a = on_the_kept(&mut want, std::slice::from_ref(&m), 0, pos, what, |r| r.forward_last(&[t], pos as u32).unwrap());
             }
-            on_its_own(&mut want, &m, &tokens, &got, what);
+            on_its_own(&mut want, &m, (&tokens, &mut plainly), &got, what);
             println!("{what}: {} bytes held ({held16} as 16-bit), off the reference by at most {worst:.2e}", m.weights_bytes());
             // (the checkpoint's file changed, then gone)
             let file = src.join("model.safetensors");

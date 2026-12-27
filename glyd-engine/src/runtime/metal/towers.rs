@@ -227,6 +227,9 @@ pub fn way(d: &Described) -> Result<Option<Way>> {
     if turned && (ropes.is_empty() || ropes.iter().any(|r| r.mrope.is_none())) {
         return err(format!("{NOT_READ}their rows turn by three positions, and a rotary of its text has one"));
     }
+    if turned && d.desc.blocks.iter().any(by_place) {
+        return err(format!("{NOT_READ}their rows turn by three positions, and its text scales its queries by one"));
+    }
     if let Some(at) = &before {
         // (the sets go into a residual of one row a token, which nothing at the embedding is made of)
         let plain = |b: &Block| {
@@ -242,6 +245,15 @@ pub fn way(d: &Described) -> Result<Option<Way>> {
         }
     }
     Ok(Some(Way { turned, before }))
+}
+
+/// Whether a block's attention scales what it asks by its token's place in the sequence.
+fn by_place(b: &Block) -> bool {
+    match &b.body {
+        Body::Mixer(Mixer::Attention(a)) => a.q_pos_scale.is_some() || a.log_scale.is_some(),
+        Body::Mixer(Mixer::Mla(m)) => m.pos_scale || m.indexer.as_ref().is_some_and(|x| x.pos_scale),
+        _ => false,
+    }
 }
 
 /// The rotary of a block's attention.
@@ -461,6 +473,70 @@ pub mod tests {
             }
         }
         out
+    }
+
+    /// Which small models that read images do so on a Mac's GPU, and how their rows go into the text (`way`), each that does not with why; and that the ways the
+    /// check on a Mac holds (`seen`) are each one of a model's whose text runs there.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_small_models_that_read_pictures_are_named() {
+        let mut ways = Vec::new();
+        for case in crate::logits::SEEING {
+            let dir = std::env::temp_dir().join(format!("glyd-metal-ways-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::logits::seeing(case, &dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let c = crate::runtime::config::ModelConfig::load(&dir).unwrap();
+            let d = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap().0;
+            std::fs::remove_dir_all(&dir).unwrap();
+            let index: Vec<String> = d.desc.blocks.iter().filter_map(forms).collect();
+            match (super::super::takes::runs_all(&d), way(&d)) {
+                (Ok(()), Ok(Some(w))) => {
+                    println!("WAY {case} | {w:?} | {:?}", index.first());
+                    ways.push(w);
+                }
+                (Err(e), w) => println!("WAY {case} | its text: {} | its pictures: {w:?}", e.msg),
+                (_, Err(e)) => println!("WAY {case} | {}", e.msg),
+                (_, Ok(None)) => panic!("{case}: no tower"),
+            }
+        }
+        let of = |f: &dyn Fn(&Way) -> bool| ways.iter().filter(|w| f(w)).count();
+        let kinds = [of(&|w| w.turned), of(&|w| !w.turned), of(&|w| w.before.is_none()), of(&|w| w.before.as_ref().is_some_and(|b| b.len() > 1))];
+        assert!(kinds.iter().all(|&n| n > 0), "turned by three positions, by one, over the embeddings, before later layers: {kinds:?}");
+    }
+
+    /// An attention's indexer, in words.
+    fn forms(b: &Block) -> Option<String> {
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().map(|x| format!("{:?} of {}", x.form, x.block)),
+            Body::Mixer(Mixer::Mla(a)) => a.indexer.as_ref().map(|x| format!("{:?} of {}, latent", x.form, x.block)),
+            _ => None,
+        }
+    }
+
+    /// Every recorded release with a tower: whether a Mac's GPU reads its pictures, or why not (its text aside).
+    #[test]
+    fn the_releases_whose_pictures_are_read_are_named() {
+        let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut read, mut not) = (0, 0);
+        for (name, c) in crate::addfamily::fixture_configs(engine).expect("the fixtures' configs") {
+            let Ok(d) = crate::runtime::describe::describe(&c) else { continue };
+            if let Some(why) = &d.blind {
+                println!("RELEASE {name} | blind: {why}");
+            }
+            match way(&d) {
+                Ok(None) => {}
+                Ok(Some(w)) => {
+                    read += 1;
+                    println!("RELEASE {name} | reads | {w:?} | {} MB a picture", room(&d, crate::plan::sizing::most_patches(&d)) >> 20);
+                }
+                Err(e) => {
+                    not += 1;
+                    println!("RELEASE {name} | {}", e.msg);
+                }
+            }
+        }
+        println!("{read} releases' pictures are read, {not} are not");
+        assert!(read > 0);
     }
 
     /// Every part the backend says it runs is one of a small tower that its checks hold (`pictured`): with none of them its check would hold nothing. The others are

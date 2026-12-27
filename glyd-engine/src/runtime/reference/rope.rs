@@ -107,6 +107,31 @@ pub fn apply_mrope_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [i32
     turn_at(r, inv, af, x, |i| pos[r.mrope_axis(i)], super::bf16)
 }
 
+/// The three positions of a sequence's tokens while a check runs the reference on a prompt with pictures (`within`): a rotary of M-RoPE turns the token at place
+/// p by them, as `apply_mrope` does, and any other by p.
+#[cfg(test)]
+pub mod places {
+    use super::Rope;
+    use std::cell::RefCell;
+    thread_local!(static AT: RefCell<Vec<[i32; 3]>> = const { RefCell::new(Vec::new()) });
+
+    /// `f` with the tokens at the positions `at`, in this thread.
+    pub fn within<T>(at: &[[i32; 3]], f: impl FnOnce() -> T) -> T {
+        AT.set(at.to_vec());
+        let out = f();
+        AT.take();
+        out
+    }
+
+    pub fn of(r: &Rope, p: u32) -> Option<[i32; 3]> {
+        r.mrope?;
+        AT.with_borrow(|at| match at.is_empty() {
+            true => None,
+            false => Some(*at.get(p as usize).unwrap_or_else(|| panic!("no positions are given for the token at {p}"))),
+        })
+    }
+}
+
 /// The rotation of a head, angle i at the position `pos(i)`.
 fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rd: impl Fn(f32) -> f32) {
     turn_with(r, inv, af, x, pos, &rd, &rd)
@@ -119,6 +144,10 @@ fn turn_at(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) ->
 
 /// `turn` with the cos and sin rounded by `rt` and each product and sum by `rd`.
 fn turn_with(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rt: impl Fn(f32) -> f32, rd: impl Fn(f32) -> f32) {
+    #[cfg(test)]
+    if let Some(three) = places::of(r, pos(0)) {
+        return turned(r, inv, af, x, |i| three[r.mrope_axis(i)] as f32, rt, rd);
+    }
     turned(r, inv, af, x, |i| pos(i) as f32, rt, rd)
 }
 

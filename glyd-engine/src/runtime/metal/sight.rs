@@ -116,6 +116,17 @@ impl Sight {
         Ok(())
     }
 
+    /// The block each set of rows goes before, and the width of a row.
+    #[cfg(test)]
+    pub fn blocks(&self) -> &[usize] {
+        &self.blocks
+    }
+
+    #[cfg(test)]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
     /// The sets of rows that go before block `block`, past the first set, which is written at the embedding.
     pub fn before(&self, block: usize) -> impl Iterator<Item = usize> + '_ {
         self.blocks.iter().enumerate().skip(1).filter(move |s| *s.1 == block).map(|s| s.0)

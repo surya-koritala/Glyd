@@ -45,6 +45,8 @@ pub mod tower;
 mod families;
 #[cfg(all(test, feature = "dev", target_os = "macos"))]
 mod pictured;
+#[cfg(all(test, feature = "dev", target_os = "macos"))]
+mod seen;
 #[cfg(all(test, feature = "dev"))]
 mod small;
 
