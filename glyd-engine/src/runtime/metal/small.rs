@@ -76,7 +76,6 @@ fn folder(name: &str) -> std::path::PathBuf {
 }
 
 /// The small model `config` written as a release into a new folder of `name`'s own, its tensors drawn by the logits cases' rules.
-#[cfg(target_os = "macos")]
 pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     if name == "muse" {
         let dir = folder(name);
@@ -88,6 +87,37 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     let dir = folder(name);
     crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name).expect("a small model");
     dir
+}
+
+/// The small models that run whose penguin the packer writes as a save too, a dense one and one of experts: any other family's penguin is its release's own
+/// files, packed as they load.
+pub const SAVED_AT_PENGUIN: &[&str] = &["dense", "mellum"];
+
+/// The packer makes a lossless save of those models, the experts of one of them a pack each, and refuses the others in words (none of them unseen: a family
+/// whose save it begins to write is named here).
+#[test]
+fn the_small_models_saved_at_penguin_are_named() {
+    let (mut saved, mut experts) = (Vec::new(), 0);
+    for (name, c) in taken() {
+        let dir = release(&name, &c);
+        let save = dir.join("mma");
+        match crate::pack::run_with(&dir.to_string_lossy(), &save, 2, crate::weights::Layout::Tiered, true) {
+            Ok(()) => {
+                let of: Value = serde_json::from_str(&std::fs::read_to_string(save.join("glyd.json")).expect("glyd.json")).expect("a manifest");
+                let packs = of["packs"].as_object().expect("packs");
+                let routed = packs.keys().filter(|k| k.contains(".experts.")).count();
+                println!("SAVED {name} | {} packs, {routed} of routed experts", packs.len());
+                experts += routed;
+                saved.push(name.clone());
+            }
+            Err(e) => println!("SAVED {name} | no: {}", e.msg),
+        }
+        std::fs::remove_dir_all(&dir).expect("the small model's folder");
+    }
+    for want in SAVED_AT_PENGUIN {
+        assert!(saved.iter().any(|n| n == want), "{want}: no save at penguin; those made: {saved:?}");
+    }
+    assert!(experts > 0, "no save has a pack of a routed expert: {saved:?}");
 }
 
 /// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen. Every

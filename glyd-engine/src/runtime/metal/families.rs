@@ -110,8 +110,8 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
     assert!(layers >= of.len(), "{layers} layers of attention");
 }
 
-/// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren; two with experts saved at penguin too: the reference's on the weights
-/// the CPU decodes from the same packs.
+/// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren (and at penguin where the packer makes such a save,
+/// `small::SAVED_AT_PENGUIN`): the reference's on the weights the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
@@ -122,7 +122,7 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
         let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
         penguin.put(dir, &c, &m, off);
-        let penguins = ["qwen35moe", "nemotron_latent"].contains(&name);
+        let penguins = small::SAVED_AT_PENGUIN.contains(&name);
         for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| penguins || l != Layout::Tiered) {
             let save = dir.join(level.name());
             crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap();
