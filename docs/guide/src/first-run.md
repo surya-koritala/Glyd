@@ -8,7 +8,7 @@ glyd fit granite4.2:3b            # the plan for this GPU, before anything is do
 glyd run granite4.2:3b            # download, pack, then a chat in the terminal
 ```
 
-On a Mac the same commands run dense models and plain mixtures of experts on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
+On a Mac the same commands run a model on the Mac's GPU where it has all of the model's layers ([Install](install.md#on-a-mac) names the families). On a machine with no GPU, and on a Mac for a model
 its GPU does not run yet, they run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and slow, the release's weights as
 stored. Take a small model there, of 1B or 2B parameters:
 

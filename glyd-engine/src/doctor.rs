@@ -332,7 +332,7 @@ pub const NO_GPU: &str = "none found: models run on the CPU backend here (correc
 pub const MAC_GPU: &str = "none the engine runs on: on a Mac whose GPU Metal does not name, models run on the CPU backend (correct and slow)";
 
 /// The GPU line's fix on a Mac: nothing to install (no NVIDIA driver is for it); where the Metal backend stands.
-pub const MAC_GPU_FIX: &str = "Nothing to install: a dense model, or a plain mixture of experts, runs on the Apple GPU (the Metal backend) at penguin, kestrel, linnet and wren; the other kinds run on the CPU backend, and --device cpu runs any model there";
+pub const MAC_GPU_FIX: &str = "Nothing to install: a model whose layers are all built for the Apple GPU (the Metal backend) runs there at penguin, kestrel, linnet and wren, any other on the CPU backend; glyd fit MODEL says which before a download, and --device cpu runs any model on the CPU";
 
 /// The GPU line's words where no GPU is usable, and its fix, on the system `os` (`std::env::consts::OS`): a Mac's say the CPU backend runs the models
 /// and Metal runs those it can, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
@@ -341,7 +341,7 @@ pub fn no_gpu_words(os: &str, found: String, apple: Option<&crate::runtime::meta
     match (os == "macos", apple) {
         (true, Some(g)) => (
             format!(
-                "{}; dense models and plain mixtures of experts run on it (the Metal backend), the other kinds on the CPU backend (correct and slow)",
+                "{}; models whose layers are all built for it run on it (the Metal backend), the others on the CPU backend (correct and slow)",
                 g.line(total)
             ),
             MAC_GPU_FIX,
@@ -623,7 +623,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     });
     let metal = match (f.os == "macos", &f.apple) {
         (true, Some(g)) => format!(
-            "detected ({}, working-set limit {}), built: it runs dense models and plain mixtures of experts at penguin, kestrel, linnet and wren; {}",
+            "detected ({}, working-set limit {}), built: it runs the models whose layers are all built for it, at penguin, kestrel, linnet and wren; {}",
             g.name,
             crate::ui::gib(g.working_set),
             crate::runtime::metal::RAISE
@@ -1508,7 +1508,7 @@ mod tests {
         let m = get(&checks(&f), "backend-metal")[0].found.clone();
         assert!(
             m.starts_with("detected (Apple M1 Max, working-set limit 22")
-                && m.contains("built: it runs dense models and plain mixtures of experts at penguin")
+                && m.contains("built: it runs the models whose layers are all built for it, at penguin")
                 && m.contains("iogpu.wired_limit_mb"),
             "{m}"
         );
@@ -1584,7 +1584,7 @@ mod tests {
         assert_eq!(sections.len(), LINES.len(), "docs/doctor.md has a section for a line doctor does not print: {sections:?}");
     }
 
-    /// On a Mac the GPU line is a note that says dense models run on the Apple GPU and the other kinds on the CPU backend, never a fix that installs an
+    /// On a Mac the GPU line is a note that says which models run on the Apple GPU and that the others run on the CPU backend, never a fix that installs an
     /// NVIDIA driver (the audit of 2026-12-09 read `Check nvidia-smi; install a current NVIDIA driver ...` on an M1 Max); the GPU library's is a note too.
     /// Elsewhere, with no GPU, the line is as before.
     #[test]
@@ -1609,7 +1609,8 @@ mod tests {
             g.status == Status::Note && g.found.starts_with("Apple M1 Max (Metal): unified memory (64") && g.found.contains("working-set limit 22"),
             "{g:?}"
         );
-        assert!(g.found.contains("CPU backend") && g.found.contains("dense models and plain mixtures of experts run on it (the Metal backend)"), "{g:?}");
+        // (the release's install check, .github/workflows/release.yml, reads "run on it (the Metal backend)" in this line: other words fail a release)
+        assert!(g.found.contains("CPU backend") && g.found.contains("built for it run on it (the Metal backend)"), "{g:?}");
         let mut f = healthy();
         f.gpus = Ok(Vec::new());
         let g = get(&checks(&f), "gpu")[0].clone();
