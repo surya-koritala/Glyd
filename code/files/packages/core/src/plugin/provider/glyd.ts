@@ -14,10 +14,28 @@ const Info = Schema.Struct({
   limits: Schema.Struct({ context_tokens: Schema.Int }),
   capabilities: Schema.optional(Schema.Array(Schema.String)),
   modalities: Schema.optional(Schema.Struct({ input: Schema.Array(Schema.String) })),
+  chat_template: Schema.optional(
+    Schema.NullOr(Schema.Struct({ text: Schema.optional(Schema.String), enable_thinking: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
 })
 
 /** The most tokens of one reply that are planned for: the rest of the window is the history's. (`reply_room` in Glyd's own code.rs.) */
 export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 8_192 : 16_384)
+
+/**
+ * What can be chosen of a model's thinking, by what its chat template does with a request (`Thinks` in Glyd's own code.rs): how much, whether it does at all, or nothing.
+ * None from a Glyd that says nothing of it: OpenCode's own offer stays.
+ */
+export const choices = (info: typeof Info.Type) => {
+  if (info.capabilities && !info.capabilities.includes("thinking")) return []
+  const template = info.chat_template
+  if (template?.enable_thinking === undefined) return
+  const turned = (id: string, on: boolean) => ({ id: Model.VariantID.make(id), body: { chat_template_kwargs: { enable_thinking: on } } })
+  const off = template.enable_thinking === null ? [] : [turned("none", false)]
+  if (template.text?.includes("reasoning_effort"))
+    return [...off, ...["low", "medium", "high"].map((id) => ({ id: Model.VariantID.make(id), settings: { reasoningEffort: id } }))]
+  return off.length ? [...off, turned("thinking", true)] : []
+}
 
 /**
  * What Glyd says of its models: the context window of each one in memory, and whether it calls tools, reads images and thinks. The settings name the models; how large
@@ -46,8 +64,8 @@ export const make = (interval: Duration.Input = "5 seconds") =>
               input: info.modalities?.input.includes("image") ? ["text", "image"] : ["text"],
               output: ["text"],
             }
-            // (how much a model thinks is asked after it is chosen: not of one that does not think)
-            if (info.capabilities && !info.capabilities.includes("thinking")) model.variants = []
+            // (how a model thinks is asked after it is chosen: not of one that does not think)
+            model.variants = choices(info) ?? model.variants
           })
       })
 

@@ -5,7 +5,7 @@ A few commands (with a source build, `target/release/glyd`):
 ```bash
 glyd doctor                       # what this computer has: GPU, driver, library, disk, Hub
 glyd fit granite4.2:3b            # the plan for this GPU, before anything is downloaded (Granite 4.2 3B, ibm-granite/granite-4.2-3b)
-glyd run granite4.2:3b            # download, pack, then a chat in the terminal and at http://localhost:8000
+glyd run granite4.2:3b            # download, pack, then a chat in the terminal
 ```
 
 On a Mac the same commands run dense models and plain mixtures of experts on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
@@ -322,7 +322,7 @@ from the packed copy.
   line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
   shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
 - `MODEL:LEVEL` picks a level: [Choosing a level](levels.md). `--context N` sets the context.
-- The chat page is at `http://localhost:8000` while it runs: the same server as [serve](serve.md).
+- `glyd serve MODEL` gives a chat page in the browser too, at `http://localhost:8000` ([Serving](serve.md)).
 - A gated model needs a Hugging Face token: `glyd login`, or `HF_TOKEN` in the environment.
 - The packed models are in `$GLYD_CACHE` (default `~/.cache/glyd`), the downloads in the Hub cache (`$HF_HOME`, default
   `~/.cache/huggingface`). Set either to put them on another drive.

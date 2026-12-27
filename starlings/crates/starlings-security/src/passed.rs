@@ -384,7 +384,12 @@ impl IncomingClient {
                 let Ok(mut wire) = connect(state, *address, &request, &asked) else {
                     continue;
                 };
-                match relay.part(&mut wire)? {
+                let part = relay.part(&mut wire)?;
+                // (the client has shown a good token)
+                if matches!(part, Part::Whole | Part::Reply(200..300, _)) {
+                    self.permit.uncounted();
+                }
+                match part {
                     Part::Whole => return Ok(*address),
                     // (one that does not serve the cluster yet)
                     Part::Reply(503 | 504, _) if lost.is_some() => (),
@@ -602,7 +607,16 @@ mod tests {
                 let coordinator = reaches.then(|| {
                     threads.spawn(|| {
                         let reader = self.authority.enrollment_reader().unwrap();
-                        self.peers.accept().unwrap().passed(&reader, api)
+                        // (a machine that refuses its client passes nothing on)
+                        let until = Instant::now() + Duration::from_secs(10);
+                        let peer = loop {
+                            if let Some(peer) = self.peers.try_accept().unwrap() {
+                                break peer;
+                            }
+                            assert!(Instant::now() < until, "nothing was passed on");
+                            std::thread::sleep(Duration::from_millis(5));
+                        };
+                        peer.passed(&reader, api)
                     })
                 });
                 let mut socket = TcpStream::connect(door).unwrap();
@@ -682,6 +696,31 @@ mod tests {
             whole,
         );
         assert!(reply.starts_with("HTTP/1.1 401 "), "{reply}");
+    }
+    /// The same at a machine that passes them on: all 64 are answered within one second.
+    #[test]
+    fn a_machine_passes_requests_however_many_come_in_a_second() {
+        let cluster = Cluster::new();
+        let ask = |token: &str| {
+            // (a new second at the other two ports for each)
+            cluster.api.budget.one_second();
+            cluster.peers.budget.one_second();
+            let answer = |asked| cluster.answer(asked);
+            cluster.ask(token, &[cluster.here()], answer, whole).0
+        };
+        cluster.door.budget.one_second();
+        for n in 0..2 * crate::listener::ADMISSIONS_A_SECOND {
+            let reply = ask(&cluster.token);
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{n}: {reply}");
+        }
+        let door = cluster.door.local_addr().unwrap();
+        assert!(!cluster.door.budget.knows(door.ip()));
+        for n in 0..crate::listener::ADMISSIONS_PER_ADDRESS {
+            let reply = ask(&"0".repeat(64));
+            assert!(reply.starts_with("HTTP/1.1 401 "), "{n}: {reply}");
+        }
+        let _one_more = TcpStream::connect(door).unwrap();
+        assert!(matches!(cluster.door.accept(), Err(Error::Capacity)));
     }
     /// Where no machine coordinates, or the one that does serves nothing yet, a client is told to
     /// ask again.

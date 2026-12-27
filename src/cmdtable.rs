@@ -253,7 +253,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("load-mode", "MODE", "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) direct (the GPU's weights read past the page cache) or stream (run, serve and batch of a model that is not on this computer: its weights read as it loads from the Hub, from s3://BUCKET/DIR or from https://HOST/DIR, and never written to the disk). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct").model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory").on(&["run", "serve", "batch", "service", "fit"]),
     Flag::new("long-prefill-token-threshold", "N", "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("long-prefill-token-threshold-adaptive", "", "with --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)").model("off").on(&["serve", "service"]),
-    Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)").on(&["serve", "batch"]),
+    Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id (for glyd service and glyd code a path is written as one, as in ./NAME); a request whose model is NAME runs with it (once for each adapter)").on(&["serve", "batch"]),
     Flag::new("lora-dir", "DIR", "the directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start").on(&["serve"]),
     Flag::new("lora-min-slot-ms", "MS", "with --max-loras below the adapters given, the least time an adapter stays in its GPU slot once copied there, so that the slots change at most --max-loras times in that time whatever the requests ask (500 where it is not set)").on(&["serve", "batch"]),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on").on(&["fit", "doctor", "bench"]),
@@ -849,8 +849,9 @@ pub const CMDS: &[Cmd] = &[
                  downloaded once, on a yes, and checked as Glyd's other files are; it asks nothing of the network by itself, and keeps its settings and conversations \
                  in folders of its own. An OpenCode that is installed here is opened where Glyd Code is not wanted (say no) or where nobody is there to ask, with the \
                  model given to it and none of its files changed. A server or the background service that runs here already is used, once it has proved that it is \
-                 this account's; else MODEL is served for as long as the agent is open. Glyd Code lists every model of this computer that calls tools, and choosing \
-                 one loads it. WORDS go to the agent as they are (--auto, --prompt TEXT, run TASK), but for those that would replace the model, the server or the \
+                 this account's; else MODEL is served for as long as the agent is open. MODEL is a name; a folder or a file is written as a path, as in ./NAME. With \
+                 none it opens on the model it worked on last, else on one of this computer's, or asks whether to download one. Glyd Code lists every model of \
+                 this computer that calls tools, and choosing one loads it. WORDS go to the agent as they are (--auto, --prompt TEXT, run TASK), but for those that would replace the model, the server or the \
                  folder; -- --session ID goes on with a conversation, and the line to do so is printed when it ends.",
         flags: &[],
         own: &[

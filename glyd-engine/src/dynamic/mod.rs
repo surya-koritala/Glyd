@@ -4780,9 +4780,19 @@ impl Dyn {
         Some((k, p))
     }
 
+    /// The same by the tiles that a thread feeds (`DenseHopper::run_head`), 17 to 64 rows of a head that only make guesses.
+    fn head_fed<'a>(&'a self, w: &'a Mat, m: usize, guess: bool) -> Option<(&'a crate::dense_hopper::DenseHopper, &'a PackBuf)> {
+        let Mat::Packed(p) = w else { return None };
+        let k = self.many.as_ref().filter(|k| !self.even_sums() && p.tp_rows == 0 && k.takes_head_fed(&p.pack, m, guess || p.guesses))?;
+        Some((k, p))
+    }
+
     /// A launch of `lin_wide`; false where the matrix's product only rounds.
     unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<bool> {
         let (s, ws) = (self.dev.stream, (self.ws.ptr, self.ws.bytes, self.done.ptr));
+        if let Some((k, p)) = self.head_fed(w, m, guess) {
+            return k.run_head(s, &p.pack, x, (y, crate::dense_hopper::Leaves::Sums), m, &self.ws, &self.done).map(|_| true);
+        }
         if let Some((k, p)) = self.head_many(w, m) {
             return k.run_wide(s, &p.pack, x, y, m, &self.ws, &self.done).map(|_| true);
         }
@@ -4905,6 +4915,11 @@ impl Dyn {
     /// embedding's pass.
     fn even_sums(&self) -> bool {
         even_sums(rows::exact(), self.exact_pass.get())
+    }
+
+    /// Whether the experts of the pass being made may give a row other bits by how many rows come beside it (`MoeScratch::may_tile`).
+    pub(super) fn experts_beside(&self) -> bool {
+        experts_beside(self.even_sums(), self.prompts_together(), self.dec.get())
     }
 
     /// `lin` where replies are exact (`rows::exact`), of a packed matrix as it is (a slice of one: its rows alone): each row by the kernel of what it is, in launches
@@ -5949,7 +5964,7 @@ impl Dyn {
         }
         // (before the scratch is made none of its calls ran, and it starts with every row's own bits)
         if let Some(sc) = self.moe_sc.get() {
-            sc.may_tile(!self.even_sums());
+            sc.may_tile(self.experts_beside());
         }
         let Some((layer, fc)) = b.resident() else {
             if !plain {
@@ -6024,7 +6039,7 @@ impl Dyn {
             ));
         }
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
-        sc.may_tile(!self.even_sums());
+        sc.may_tile(self.experts_beside());
         let (x, y) = (p.slot(m.x), p.slot(m.y));
         let a = if layer.cache.is_some() { None } else { self.aside_of(Place::SharedExpert, &[&sx.up, &sx.down], n) };
         Aside::beside(
@@ -7809,6 +7824,12 @@ pub(crate) fn even_sums(exact: bool, exact_pass: bool) -> bool {
     exact || exact_pass
 }
 
+/// Whether a pass's experts may take products whose bits turn on how many rows it has: not where every row is to have the bits it has alone (`even`), and where every reply is to be the reply alone with a
+/// prompt a pass (not `together`: GLYD_ENGINE_BATCH_PREFILL=0) not for rows that decode (`dec` of them lead the pass), whose company is another each time. A prompt's pass is then the same one beside others as alone.
+fn experts_beside(even: bool, together: bool, dec: usize) -> bool {
+    !even && (together || dec == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7859,6 +7880,16 @@ mod tests {
         assert!(small_saved(&ck, &format!("{}|{a_log}", conv[0]), true).unwrap_err().msg.contains("read as one"));
         assert_eq!(small_saved(&ck, &a_log, false).unwrap().1.len(), ck.read(&a_log).unwrap().len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where every reply is to be the reply alone, a row that decodes has its experts by the products it has alone; a prompt in a pass of its own may have those of many rows.
+    #[test]
+    fn a_rows_experts_do_not_turn_on_its_company_where_replies_may_not() {
+        for dec in [0, 1, 16, usize::MAX] {
+            assert!(experts_beside(false, true, dec), "{dec}: prompts together");
+            assert_eq!(experts_beside(false, false, dec), dec == 0, "{dec}: a prompt a pass");
+            assert!(!experts_beside(true, true, dec) && !experts_beside(true, false, dec), "{dec}: every row the bits it has alone");
+        }
     }
 
     /// A residual gate's factors as the loader makes them: fp32 (four bytes a value), transformers' (`runtime::reference::residual_gate`), from a gate stored

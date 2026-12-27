@@ -152,6 +152,8 @@ fn serve(s: &mut Step, asks: &[Ask]) -> Result<Vec<Got>> {
             break;
         }
         s.tick()?;
+        // (a client that goes after so many tokens goes in the round that made the last of them, however busy the computer is)
+        s.delivered();
         round += 1;
         if round > 100_000 {
             return err("heldcheck: the requests do not end");
@@ -526,6 +528,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         while !s.idle() {
             s.tick()?;
         }
+        s.delivered();
         let wrote = rider.out.try_iter().filter_map(|ev| if let Ev::Token(t) = ev { Some(t) } else { None });
         let (text, two) = next.as_ref().map_or((&[][..], &[][..]), |(text, two)| (&text[..], &two.tokens[..]));
         // (the first turn's tokens are drawn: past what the client has of them, those a step launched ahead drew)

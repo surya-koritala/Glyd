@@ -26,7 +26,7 @@ struct Plan {
     repeats: u8,
     timeout_ms: u32,
     budget_ms: u32,
-    exo: Endpoint,
+    other: Endpoint,
     glyd: Endpoint,
     cells: Vec<Selection>,
 }
@@ -35,6 +35,27 @@ struct Plan {
 struct Endpoint {
     address: SocketAddr,
     model: String,
+    /// The `object` this server's stream records carry, where it is not the API's own
+    /// (`chat.completion.chunk`). Only the other server's plan may name one.
+    #[serde(default)]
+    stream_object: Option<StreamObject>,
+}
+/// What a chat stream's records may call themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+enum StreamObject {
+    #[default]
+    #[serde(rename = "chat.completion.chunk")]
+    Chunk,
+    #[serde(rename = "chat.completion")]
+    Whole,
+}
+impl StreamObject {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Chunk => "chat.completion.chunk",
+            Self::Whole => "chat.completion",
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +187,7 @@ pub fn collect_file(
     {
         return Err("COLLECT_BUDGET_REFUSED");
     }
-    for endpoint in [&plan.exo, &plan.glyd] {
+    for endpoint in [&plan.other, &plan.glyd] {
         if !endpoint.address.ip().is_loopback()
             || endpoint.address.port() == 0
             || endpoint.model.is_empty()
@@ -176,7 +197,13 @@ pub fn collect_file(
             return Err("COLLECT_LOOPBACK_ENDPOINT_REQUIRED");
         }
     }
-    let programs = [matrix.programs.exo.as_ref(), matrix.programs.glyd.as_ref()];
+    if plan.glyd.stream_object.is_some() {
+        return Err("COLLECT_STREAM_OBJECT_REFUSED");
+    }
+    let programs = [
+        matrix.programs.other.as_ref(),
+        matrix.programs.glyd.as_ref(),
+    ];
     if programs.iter().any(|p| p.is_none()) {
         return Err("COLLECT_PROGRAM_REQUIRED");
     }
@@ -266,7 +293,7 @@ pub fn collect_file(
     }
     // Load credentials before creating output; fixed environment names, never part of records/errors.
     let tokens = [
-        token("STARLINGS_SCOREBOARD_EXO_TOKEN")?,
+        token("STARLINGS_SCOREBOARD_OTHER_TOKEN")?,
         token("STARLINGS_SCOREBOARD_GLYD_TOKEN")?,
     ];
     let collector_digest = starlings_adapters::service::executable_digest(
@@ -290,13 +317,17 @@ pub fn collect_file(
         cell.unavailable = None;
         for repeat in 1..=plan.repeats {
             let systems = if repeat % 2 == 1 {
-                [System::Exo, System::Glyd]
+                [System::Other, System::Glyd]
             } else {
-                [System::Glyd, System::Exo]
+                [System::Glyd, System::Other]
             };
             for (order, system) in systems.into_iter().enumerate() {
                 let (endpoint, program, key) = match system {
-                    System::Exo => (&plan.exo, matrix.programs.exo.as_ref().unwrap(), &tokens[0]),
+                    System::Other => (
+                        &plan.other,
+                        matrix.programs.other.as_ref().unwrap(),
+                        &tokens[0],
+                    ),
                     System::Glyd => (
                         &plan.glyd,
                         matrix.programs.glyd.as_ref().unwrap(),
@@ -316,7 +347,7 @@ pub fn collect_file(
                 let began = Instant::now();
                 let attempt = Attempt {
                     stopped,
-                    stream_object: stream_object(system, &program.source_commit),
+                    stream_object: endpoint.stream_object.unwrap_or_default().as_str(),
                     endpoint,
                     key: key.as_deref(),
                     body: &body,
@@ -419,14 +450,6 @@ fn token(name: &str) -> Result<Option<String>> {
         }
         Err(std::env::VarError::NotPresent) => Ok(None),
         _ => Err("COLLECT_CREDENTIAL_REFUSED"),
-    }
-}
-
-fn stream_object(system: System, source_commit: &str) -> &'static str {
-    if system == System::Exo && source_commit == "bc412e2230f395e652c23426a5eb88dfa515769b" {
-        "chat.completion"
-    } else {
-        "chat.completion.chunk"
     }
 }
 

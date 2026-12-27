@@ -69,7 +69,7 @@ current scope. No throughput, speed, memory-saving percentage or production-read
 claim follows from this table. Historical evidence remains tied to its source,
 runtime, device and workload; a later green CI run does not extend it. The
 [matched scoreboard](scoreboard.md) retains missing, failed and unsupported
-comparisons; no best-working Exo win follows from a source pin or synthetic run.
+comparisons; no win follows from a source pin or synthetic run.
 
 ## Choose the diagnostic output
 

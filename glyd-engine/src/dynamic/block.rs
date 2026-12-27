@@ -514,6 +514,8 @@ pub(super) struct BlockRun {
     /// Whether a block has the rows of the guesses asked of it and no more (`rows_for`), and the rows of each block of the pass that runs.
     cut: bool,
     each: std::cell::Cell<usize>,
+    /// The same while a pass of whole blocks runs, a sequence's each, side by side from the pass's first row on (`Dyn::block_pass`); 0: none does.
+    blocks: std::cell::Cell<usize>,
     /// The rows of the blocks to come where a shorter length than the whole one's was chosen (`Dyn::set_block_length`); 0: whole ones.
     short: std::cell::Cell<usize>,
     /// The guessing rows it has that room for; and the lists of the passes (`lay`), as the host writes them and on the GPU, with how many of their values are taken since the GPU was waited for last. Some
@@ -627,6 +629,7 @@ impl BlockRun {
             cut,
             short: Default::default(),
             each: block.into(),
+            blocks: Default::default(),
             rows,
             host: Pinned::new(listed)?,
             lists: Buf::zeroed(listed)?,
@@ -684,6 +687,11 @@ impl BlockRun {
     /// Whether blocks are cut to the guesses asked of them.
     pub(super) fn is_cut(&self) -> bool {
         self.cut
+    }
+
+    /// How far apart the first rows of the sequences are in the pass that runs, where it is one of whole blocks (`blocks`); 1: they may be anywhere.
+    pub(super) fn apart(&self) -> usize {
+        self.blocks.get().max(1)
     }
 
     /// The rows of each block of the pass that runs, which its convolutions begin again at.
@@ -1153,6 +1161,7 @@ impl Dyn {
         if let Some(b) = &self.kblock {
             b.each.set(each);
             b.moves.set(moves);
+            b.blocks.set(if n % each.max(1) == 0 { each } else { 0 });
         }
         self.both.set(true);
         let r = toks.map_or(Ok(()), |t| self.embed_block(t));
@@ -1162,7 +1171,10 @@ impl Dyn {
         self.lead.set(0);
         self.parts.clear();
         self.guess_rows.clear();
-        self.kblock.iter().for_each(|b| b.moves.set(0));
+        self.kblock.iter().for_each(|b| {
+            b.moves.set(0);
+            b.blocks.set(0);
+        });
         r
     }
 

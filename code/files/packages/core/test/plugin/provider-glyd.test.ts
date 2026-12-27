@@ -3,7 +3,7 @@ import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
-import { make, replyRoom } from "@opencode/core/plugin/provider/glyd"
+import { choices, make, replyRoom } from "@opencode/core/plugin/provider/glyd"
 import { Provider } from "@opencode/core/provider"
 import { Document, Info } from "@opencode/schema/config"
 import { describe, expect } from "bun:test"
@@ -38,7 +38,7 @@ const settings = (origin: string) =>
     }),
   })
 
-type Kept = { status?: string; window: number; images?: boolean; thinks?: boolean }
+type Kept = { status?: string; window: number; images?: boolean; thinks?: boolean; template?: { text: string; enable_thinking: string | null } }
 const server = Effect.acquireRelease(
   Effect.sync(() => {
     const state = { down: false, asked: [] as string[], models: {} as Record<string, Kept> }
@@ -58,6 +58,7 @@ const server = Effect.acquireRelease(
           limits: { context_tokens: kept.window, max_model_len: kept.window },
           capabilities: ["chat", "tools", ...(kept.thinks ? ["thinking"] : [])],
           modalities: { input: kept.images ? ["text", "image"] : ["text"], output: ["text"] },
+          ...(kept.template && { chat_template: kept.template }),
         })
       },
     })
@@ -121,6 +122,23 @@ describe("GlydPlugin", () => {
       const model = yield* start(http.url.origin)
       expect((yield* model("one:wren"))?.variants.map((item) => String(item.id))).toEqual(["low", "medium", "high"])
       expect((yield* model("two:wren"))?.variants).toEqual([])
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("what can be chosen of a model's thinking is what its template can do", () =>
+    Effect.gen(function* () {
+      const { state, http } = yield* server
+      const kept = (enable_thinking: string | null, text = "") => ({ window: 49_152, thinks: true, template: { text, enable_thinking } })
+      state.models = { "one:wren": kept("off"), "two:wren": kept("on", "{{ reasoning_effort }}") }
+      const model = yield* start(http.url.origin)
+      expect((yield* model("one:wren"))?.variants).toEqual([
+        { id: Model.VariantID.make("none"), body: { chat_template_kwargs: { enable_thinking: false } } },
+        { id: Model.VariantID.make("thinking"), body: { chat_template_kwargs: { enable_thinking: true } } },
+      ])
+      expect((yield* model("two:wren"))?.variants.map((item) => String(item.id))).toEqual(["none", "low", "medium", "high"])
+      const none = { limits: { context_tokens: 1 }, capabilities: ["thinking"] }
+      expect(choices({ ...none, chat_template: { text: "", enable_thinking: null } })).toEqual([])
+      expect(choices(none)).toBeUndefined()
     }).pipe(Effect.scoped),
   )
 

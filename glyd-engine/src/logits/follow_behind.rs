@@ -399,20 +399,22 @@ pub(super) fn rows_of(s: &StepMade) -> usize {
     s.rows.len() + s.guesses.iter().sum::<usize>() + s.jobs.iter().map(|j| j.2).sum::<usize>()
 }
 
-/// Whether a row has the same bits in two passes: they are the same pass; or all their rows decode, and both have at most `own` or both more and at most `most` (`few_rows`). In a prompt's pass a row's last bits depend
+/// Whether a row has the same bits in two passes: they are the same pass; or all their rows decode, and both have at most `own` or both more and at most `most`, and where a row alone has its own bits (`alone`), both one or
+/// neither (`few_rows`). In a prompt's pass a row's last bits depend
 /// on its place, which one guess more moves.
-fn same_bits(a: &StepMade, b: &StepMade, (own, most): (usize, usize)) -> bool {
-    let side = |s: &StepMade| (s.jobs.is_empty() && rows_of(s) <= most).then_some(rows_of(s) <= own);
+fn same_bits(a: &StepMade, b: &StepMade, (own, most, alone): (usize, usize, bool)) -> bool {
+    let side = |s: &StepMade| (s.jobs.is_empty() && rows_of(s) <= most).then_some((rows_of(s) <= own, alone && rows_of(s) == 1));
     a == b || side(a).is_some() && side(a) == side(b)
 }
 
-/// The rows of a pass up to which a row has the bits of its own pass, and up to which it has one set of bits past them, as the engine says it: beside experts only the first, where it holds that at all.
-fn few_rows(e: &Dyn) -> (usize, usize) {
-    match (e.has_experts(), e.rows_exact()) {
-        (false, _) => (e.exact_rows_most(), e.same_rows_most()),
-        (true, true) => (crate::dynamic::EXACT_ROWS, crate::dynamic::EXACT_ROWS),
-        (true, false) => (0, 0),
-    }
+/// The rows of a pass up to which a row has the bits of its own pass, and up to which it has one set of bits past them, as the engine says it: beside experts only the first, where it holds that at all;
+/// and whether a row alone has other bits than those (`Dyn::alone_apart`).
+fn few_rows(e: &Dyn) -> Result<(usize, usize, bool)> {
+    Ok(match (e.has_experts(), e.rows_exact()) {
+        (false, _) => (e.exact_rows_most(), e.same_rows_most(), false),
+        (true, true) => (crate::dynamic::EXACT_ROWS, crate::dynamic::EXACT_ROWS, e.alone_apart()?),
+        (true, false) => (0, 0, false),
+    })
 }
 
 /// What is said of a reply where it parts from the one it is held to.
@@ -568,7 +570,7 @@ fn more_of(case: &str, e: &mut Dyn, k: usize, routers: Option<&Routers>, known: 
     ];
     // (the same requests once more, each token's row of scores kept: made where a reply parts)
     let (mut own_rows, mut company_rows): (Option<Served>, Option<Served>) = (None, None);
-    let few = few_rows(e);
+    let few = few_rows(e)?;
     let mut fails = 0;
     for (how, asked) in runs {
         let made;
@@ -913,13 +915,17 @@ mod tests {
             guesses: vec![guesses; rows],
             jobs: if prompt > 0 { vec![(9, 0, prompt, true)] } else { Vec::new() },
         };
-        let same = |a, b| same_bits(&a, &b, (16, 64));
+        let same = |a, b| same_bits(&a, &b, (16, 64, false));
         assert!(same(pass(4, 0, 0), pass(4, 3, 0)), "4 and 16 rows");
         assert!(!same(pass(8, 0, 0), pass(8, 3, 0)), "8 and 32");
         assert!(same(pass(20, 0, 0), pass(20, 2, 0)), "20 and 60");
         assert!(!same(pass(20, 0, 0), pass(20, 3, 0)), "20 and 80");
         // (beside a prompt a row's place counts: only the same pass has the same bits)
         assert!(same(pass(3, 0, 46), pass(3, 0, 46)) && !same(pass(3, 0, 5), pass(3, 1, 5)));
-        assert!(!same_bits(&pass(1, 0, 0), &pass(1, 1, 0), (0, 0)), "where the engine says it of no pass");
+        assert!(!same_bits(&pass(1, 0, 0), &pass(1, 1, 0), (0, 0, false)), "where the engine says it of no pass");
+        // (where a row alone has other bits than one beside others: 1 and 4 rows part, 2 and 16 do not, and one pass of a row is another's)
+        let apart = |a, b| same_bits(&a, &b, (16, 16, true));
+        assert!(same(pass(1, 0, 0), pass(1, 3, 0)) && !apart(pass(1, 0, 0), pass(1, 3, 0)));
+        assert!(apart(pass(2, 0, 0), pass(4, 3, 0)) && apart(pass(1, 0, 0), pass(1, 0, 0)) && !apart(pass(4, 0, 0), pass(5, 3, 0)));
     }
 }
