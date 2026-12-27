@@ -509,7 +509,7 @@ fn the_installers_go_on_to_a_chat_for_a_person_alone() {
     for t in ["[ -n \"${brief:-}\" ]", "\"${GLYD_NO_START:-}\" != 1", "[ -z \"${CI:-}\" ]", "(: </dev/tty) 2>/dev/null", "help run", "'With no MODEL'"] {
         assert!(goes.contains(t), "{t}");
     }
-    assert!(sh_function(&sh, "first_chat").contains("\"$bin/glyd\" run </dev/tty || true"));
+    assert!(sh_function(&sh, "first_chat").contains("\"$bin/glyd\" run \"$@\" </dev/tty || true"));
     assert!(sh_function(&sh, "ended").contains("[ -n \"${found:-}\" ] && goes_on && \"$bin/glyd\" doctor $short"));
     let ps1 = script("install.ps1");
     assert!(
@@ -541,7 +541,7 @@ fn install_ps1_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
 fn install_sh_takes_the_engine_without_its_kernels_and_asks_for_this_gpus() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
-    let funcs = ["fetch", "sha256_of", "verify_signature", "install_engine"].map(|n| sh_function(&install, n)).concat();
+    let funcs = ["step", "fetch", "sha256_of", "verify_signature", "install_engine"].map(|n| sh_function(&install, n)).concat();
     let dir = std::env::temp_dir().join(format!("glyd-install-core-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let release = dir.join("release");
@@ -623,7 +623,8 @@ fn sh_function(text: &str, name: &str) -> String {
 fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
-    let funcs = format!("{}{}", sh_function(&install, "gpu_found"), sh_function(&install, "choose"));
+    // (step: with quietly, the function after it)
+    let funcs = ["step", "gpu_found", "nvidia_card", "choose"].map(|n| sh_function(&install, n)).concat();
     assert!(install.contains("      --engine=*) GLYD_ENGINE=${a#--engine=} ;;"), "install.sh takes --engine=");
     assert!(install.contains("\n  choose\n  if [ \"$choice\" = cpu ]; then"), "main installs by the choice");
     let dir = std::env::temp_dir().join(format!("glyd-install-gpu-{}", std::process::id()));
@@ -643,11 +644,13 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
         let mut c = std::process::Command::new("sh");
         c.arg("-c")
             .arg(format!(
-                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580\n{funcs}\nchoose\necho \"choice=$choice\""
+                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580 GLYD_VERSION=9.9.9\n{funcs}\nchoose\necho \"choice=$choice\""
             ))
             .env("PATH", &path)
             .env_remove("GLYD_ENGINE")
-            .env_remove("GLYD_CPU_ENGINE");
+            .env_remove("GLYD_CPU_ENGINE")
+            .env_remove("brief")
+            .env("GLYD_PCI", &dir);
         for (k, v) in env {
             c.env(k, v);
         }
@@ -675,6 +678,23 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
         );
     }
     assert!(volta.ends_with("choice=none") && volta.lines().count() == 2, "{volta}");
+    // (a person at a terminal gets the engine where no GPU answers, and is told of a card that has no driver yet)
+    let person = [("brief", "1")];
+    let slow = run(&person);
+    assert!(slow.starts_with("==> No NVIDIA card here: installing Glyd to run models on this computer's processor") && slow.ends_with("choice=cpu"), "{slow}");
+    let card = |name: &str, vendor: &str, class: &str| {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join("vendor"), vendor).unwrap();
+        std::fs::write(dir.join(name).join("class"), class).unwrap();
+    };
+    card("0000:01:00.1", "0x10de\n", "0x040300\n");
+    card("0000:0d:00.0", "0x1002\n", "0x030000\n");
+    assert_eq!(run(&person), slow, "the card's sound part and another maker's card are no NVIDIA card");
+    card("0000:01:00.0", "0x10de\n", "0x030000\n");
+    let undriven = run(&person);
+    assert!(undriven.starts_with("==> This computer has an NVIDIA card, but its driver is not installed") && undriven.ends_with("choice=cpu"), "{undriven}");
+    assert_eq!(run(&[]), none, "a log reads what it did");
+    assert_eq!(run(&[ada[0], ada[1], person[0]]), "==> NVIDIA GeForce RTX 4080 SUPER: downloading Glyd 9.9.9 for it\nchoice=gpu");
     // (a driver before R510: no compute capability; the GPU is taken at its word, and doctor says its age)
     let old = run(&[("FAKE_L", "1"), ("FAKE_Q2", "NVIDIA A10, 470.82.01")]);
     assert_eq!(old, "==> GPU: NVIDIA A10, driver 470.82.01: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu");

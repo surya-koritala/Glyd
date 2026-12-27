@@ -184,7 +184,7 @@ goes_on() {
     && "$bin/glyd" help run 2>/dev/null | grep -q 'With no MODEL'
 }
 
-# The last step for a person: glyd run finds a model, asks and opens the chat. What it ends with is not this install's: Glyd is installed either way.
+# The last step for a person (with the options $@): glyd run finds a model, asks and opens the chat. What it ends with is not this install's: Glyd is installed either way.
 first_chat() {
   if glyd_reached; then again="To chat again: glyd run"
   elif on_path; then again="To chat again, in a new terminal: glyd run"
@@ -192,7 +192,7 @@ first_chat() {
   finish
   tmp=
   echo
-  "$bin/glyd" run </dev/tty || true
+  "$bin/glyd" run "$@" </dev/tty || true
   echo
   say "$again"
 }
@@ -310,6 +310,14 @@ gpu_found() {
   printf '%s|%s|%s\n' "${name:-an NVIDIA GPU}" "$driver" "$cc"
 }
 
+# Whether an NVIDIA display controller is on the PCI bus, whatever driver it has (0x10de: NVIDIA; class 0x03: display).
+nvidia_card() {
+  for d in "${GLYD_PCI:-/sys/bus/pci/devices}"/*; do
+    if [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ]; then case $(cat "$d/class" 2>/dev/null) in 0x03*) return 0 ;; esac; fi
+  done
+  return 1
+}
+
 # What this installer puts in on Linux: sets choice to gpu (the compression program and Glyd's engine for an NVIDIA GPU), cpu (the program and the engine,
 # which runs models on the CPU backend) or none (the compression program alone), from the GPU found (gpu_found) or from GLYD_ENGINE (--engine=...), and
 # says in one line what it found and what it installs. A GPU of compute capability under 7.5 (older than Turing) is one the engine does not run on.
@@ -324,7 +332,16 @@ choose() {
   if [ -z "$want" ] && [ -z "$found" ] && [ "${GLYD_CPU_ENGINE:-}" = 1 ]; then want=cpu; fi
   case "$want" in
     '')
-      if [ -z "$found" ]; then
+      if [ -z "$found" ] && [ -n "${brief:-}" ]; then
+        # (a person gets what runs models, whatever the computer has; a log and a script the compression program alone, as they always did)
+        choice=cpu
+        if nvidia_card; then
+          nodriver=1
+          say "This computer has an NVIDIA card, but its driver is not installed: installing Glyd, which uses the card once the driver is there"
+        else
+          say "No NVIDIA card here: installing Glyd to run models on this computer's processor, which is slow"
+        fi
+      elif [ -z "$found" ]; then
         choice=none
         say "GPU: $seen: installing the compression program. --engine=cpu installs Glyd's engine too, which runs models on the CPU backend (correct and slow); with an NVIDIA GPU, install its driver first (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot) and run this again."
       elif case "$gcc" in [1-6].* | 7.[0-4]) true ;; *) false ;; esac; then
@@ -543,6 +560,16 @@ main() {
     engine_follows=1
     install_cli
     install_engine
+    if [ -n "${brief:-}" ]; then installed; fi
+    if [ -n "${nodriver:-}" ]; then
+      next_is "sudo apt install nvidia-driver-$DRIVER_MIN" "That is Ubuntu's; other systems have NVIDIA's driver under another name." "Then restart the computer and type: glyd run granite4.2:3b"
+      return 0
+    fi
+    if goes_on; then
+      # shellcheck disable=SC2086  # (two words, or none)
+      first_chat ${found:+--device cpu}
+      return 0
+    fi
     # (--device cpu where a GPU answered: a run would take the GPU)
     next_is "glyd fit granite4.2:3b${found:+ --device cpu}" "It says whether that model fits this computer's memory." "glyd run granite4.2:3b${found:+ --device cpu} then runs it on the CPU (correct and slow)."
   elif [ "$choice" = none ]; then
