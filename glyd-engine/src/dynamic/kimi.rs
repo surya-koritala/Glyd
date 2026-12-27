@@ -188,6 +188,7 @@ pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
         q_raw: false,
         q_gate: false,
         k_rope_norm: None,
+        kept: false,
     }
 }
 

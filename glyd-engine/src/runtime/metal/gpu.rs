@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::ptr::NonNull;
 
 /// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`), of a mixture of experts, the products
-/// made for speed, attention, and the other layer kinds' (`kinds`).
+/// made for speed, attention, the other layer kinds' (`kinds`), and attention's other forms (`forms`).
 pub const SOURCE: &str = concat!(
     include_str!("kernels.metal"),
     "\n",
@@ -26,7 +26,9 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("attention.metal"),
     "\n",
-    include_str!("kinds.metal")
+    include_str!("kinds.metal"),
+    "\n",
+    include_str!("forms.metal")
 );
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
@@ -150,6 +152,10 @@ pub const KERNELS: &[&str] = &[
     "kind_route",
     "kind_norm_of",
     "kind_itself",
+    "kind_attend",
+    "kind_heads",
+    "kind_mix_heads",
+    "kind_by_pos",
 ];
 
 /// Those of them that only the form with registers has (`Gpu::registers`).
@@ -535,7 +541,7 @@ pub fn cache_rows(ctx: usize) -> usize {
 }
 
 /// Each of the positions `run` in `pos` below `ctx` (read on the CPU from the buffer the kernel reads, written before the pass).
-fn below(pos: &Buf, run: Range<usize>, ctx: usize, kernel: &str) -> Result<()> {
+pub(super) fn below(pos: &Buf, run: Range<usize>, ctx: usize, kernel: &str) -> Result<()> {
     match pos.read::<u32>()[run].iter().find(|&&p| p as usize >= ctx) {
         Some(p) => err(format!("Metal {kernel}: position {p}, where the cache holds {ctx}")),
         None => Ok(()),

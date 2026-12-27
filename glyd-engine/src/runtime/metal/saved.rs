@@ -94,6 +94,22 @@ impl Lin {
         }
     }
 
+    /// The matrix whole as its kernels of a head's own part read it: dense, a pack decoded once on the GPU to bf16.
+    pub fn decoded(self, gpu: &Gpu) -> Result<Mat> {
+        match self {
+            Lin::Dense(m) => Ok(m),
+            Lin::Packed { m, row0, rows } if row0 != 0 || rows != m.rows => err("a pack that is not its own rows, where the whole matrix is asked"),
+            Lin::Packed { m, .. } => {
+                let buf = gpu.buffer(2 * m.rows * m.cols)?;
+                let mut p = gpu.pass()?;
+                m.unpack(&mut p, &buf)?;
+                p.wait()?;
+                Ok(Mat { buf, rows: m.rows, cols: m.cols, bf16: true })
+            }
+            Lin::Affine(_) => err("a matrix held as an MLX checkpoint stores it, where its values are asked"),
+        }
+    }
+
     /// The embedding's rows (`as_embedding`) of the `n` tokens in `tokens`, each times `scale`: x [n, cols].
     pub fn embed(&self, p: &mut Pass, tokens: &Buf, x: &Buf, n: usize, scale: f32) -> Result<()> {
         match self {

@@ -431,6 +431,9 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
                 rope::apply(r, inv, *af, &mut kr_part, pos);
             }
             lat.extend(kr_part);
+            if m.kept {
+                lat.iter_mut().for_each(|v| *v = super::bf16(*v));
+            }
             c.pos.push(pos);
             c.lat.push(lat);
         }
@@ -695,6 +698,7 @@ mod tests {
             q_raw: false,
             lora_scales: None,
             k_rope_norm: None,
+            kept: false,
         };
         let mut p = Params::new();
         for (role, shape, lo, hi) in [
@@ -1041,6 +1045,7 @@ mod tests {
             q_raw: false,
             lora_scales: None,
             k_rope_norm: None,
+            kept: false,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * (nope + rd), D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd]), ("g", [nh, D])] {
@@ -1107,6 +1112,7 @@ mod tests {
             q_raw: false,
             lora_scales: None,
             k_rope_norm: None,
+            kept: false,
         };
         let mut p = Params::new();
         for (role, shape) in [("q_a", [ql, D]), ("q_b", [nh * nope, ql]), ("kv_a", [kr, D]), ("kv_b", [nh * (nope + vd), kr]), ("g", [nh * vd, ql])] {
@@ -1554,6 +1560,7 @@ mod tests {
             window: None,
             lora_scales: None,
             k_rope_norm: None,
+            kept: false,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * 12, D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd])] {

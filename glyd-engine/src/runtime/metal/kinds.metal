@@ -1,7 +1,8 @@
 // The Metal backend's kernels of the layer kinds beside plain attention, SwiGLU and its experts (src/runtime/kinds.rs), written once a kind and named by it:
 // a value put through an activation, with another or with a weight; two values mixed; a part of a row; every norm; a causal convolution a channel; the
-// delta rule of a linear attention; Mamba-2's scan; a router's choice in its other forms. Every kernel is one SIMD group of 32 threads a group, f32 throughout, its sums in the order the CPU
-// reference adds them where a lane has the whole sum. A kind's numbers come in one struct, whose fields the launchers (launch.rs) write in this order.
+// delta rule of a linear attention; Mamba-2's scan; a router's choice in its other forms. Every kernel is one SIMD group of 32 threads a group, f32
+// throughout, its sums in the order the CPU reference adds them where a lane has the whole sum. A kind's numbers come in one struct, whose fields the
+// launchers (launch.rs) write in this order.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -104,7 +105,7 @@ kernel void kind_part(device const float* x [[buffer(0)]], device float* out [[b
 }
 
 // Every norm of a row of D values of x into y (in place where they are one buffer), by its kind: 0 RMS, 1 L2 (the sum's root in the mean's place), 2 LayerNorm
-// (the mean taken away first), 3 none; its weight by `mode`: 0 none, 1 times w, 2 times 1 + w, 3 the input times 1 + w before the norm; `bias`: plus b.
+// (the mean taken away first), 3 none, 4 the row no longer than `eps` (times min(1, eps / (its length + 1e-6))), 5 RMS with eps outside the root; its weight by `mode`: 0 none, 1 times w, 2 times 1 + w, 3 the input times 1 + w before the norm; `bias`: plus b.
 // `many` rows of a token's lie end to end from the start of its own `stride` values; row j of a token has the weights (and biases) of row j % cycle.
 // Groups (tokens many).
 struct NormP { uint D, kind, mode, bias, many, stride, cycle; float eps; };
@@ -129,7 +130,8 @@ kernel void kind_norm(device const float* x [[buffer(0)]], device const float* w
             s = fma(v, v, s);
         }
         s = simd_sum(s);
-        r = 1.0f / sqrt((p.kind == 1 ? s : s / float(p.D)) + p.eps);
+        r = p.kind == 4 ? min(1.0f, p.eps / (sqrt(s) + 1e-6f)) : 1.0f / sqrt((p.kind == 1 ? s : s / float(p.D)) + p.eps);
+        if (p.kind == 5) r = 1.0f / (sqrt(s / float(p.D)) + p.eps);
     }
     for (uint i = l; i < p.D; i += 32) {
         float v = ((p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i]) - mean) * r;
@@ -141,18 +143,20 @@ kernel void kind_norm(device const float* x [[buffer(0)]], device const float* w
 
 // The causal convolution of each of C channels over T tokens of one sequence: y[t, c] = F(bias[c] + sum_j w[c, j] x[t - (K - 1) + j, c]), the taps oldest
 // first, plus x[t, c] over `by` where `residual`; the inputs before the run's first token are the sequence's last K - 1, `from` [C, K - 1] oldest first
-// (`fresh`: its first tokens, before which there is none). F: 0 none, 2 SiLU. Groups (ceil(C / 32), T).
-struct ConvP { uint C, K, T, fresh, act, bias, residual; float by; };
+// (`fresh`: its first tokens, before which there is none). F: 0 none, 2 SiLU. `heads` not 0: each token has taps of its own beside w, own [T, heads, K] the
+// latest first, one for each of the C / heads channels of a head. Groups (ceil(C / 32), T).
+struct ConvP { uint C, K, T, fresh, act, bias, residual, heads; float by; };
 kernel void kind_conv(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* bias [[buffer(2)]],
                       device const float* from [[buffer(3)]], device float* y [[buffer(4)]], constant ConvP& p [[buffer(5)]],
-                      uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+                      device const float* own [[buffer(6)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
     uint c = g.x * 32 + l, t = g.y, h = p.K - 1;
     if (c >= p.C) return;
+    if (p.heads != 0) own += ((ulong)t * p.heads + c / (p.C / p.heads)) * p.K;
     float a = p.bias != 0 ? bias[c] : 0.0f;
     for (uint j = 0; j < p.K; j++) {
         // (tap j reads the token h - j back)
         float v = t + j >= h ? x[(ulong)(t + j - h) * p.C + c] : (p.fresh != 0 ? 0.0f : from[(ulong)c * h + t + j]);
-        a += w[(ulong)c * p.K + j] * v;
+        a += (p.heads != 0 ? w[(ulong)c * p.K + j] + own[h - j] : w[(ulong)c * p.K + j]) * v;
     }
     if (p.act == 2) a = a * sigmoid_of(a);
     y[(ulong)t * p.C + c] = p.residual != 0 ? (a + x[(ulong)t * p.C + c]) / p.by : a;

@@ -32,15 +32,8 @@ impl Lacks {
 pub fn lacks(d: &Described) -> Lacks {
     let mut out = Lacks::default();
     let m = &d.desc;
-    let e = &m.embed;
-    for (is, what) in [
-        (e.norm.is_some(), "a norm of the embedding"),
-        (e.per_layer.is_some(), "inputs a layer made at the embedding"),
-        (e.ngram.is_some(), "n-gram tables averaged with the embedding"),
-    ] {
-        if is {
-            out.put(None, what);
-        }
+    if m.embed.ngram.is_some() {
+        out.put(None, "n-gram tables averaged with the embedding");
     }
     if m.final_norm.kind == NormKind::GatedRms {
         out.put(None, "a final norm with a gate");
@@ -54,9 +47,9 @@ pub fn lacks(d: &Described) -> Lacks {
         let at = Some(i);
         match &b.residual {
             Residual::Add | Residual::AddScaled(_) | Residual::AddThenScale | Residual::Mixed { .. } | Residual::Gated(_) | Residual::Lerp { .. } => {}
+            Residual::Parallel => {}
             Residual::Streams(_) | Residual::GatedStreams(_) => out.put(at, "residual streams"),
             Residual::DepthMix(_) => out.put(at, "a mix over the depth's sums"),
-            Residual::Parallel => out.put(at, "attention and feed-forward side by side"),
         }
         match &b.body {
             Body::Mixer(Mixer::Attention(a)) => attention(a).into_iter().for_each(|w| out.put(at, w)),
@@ -66,7 +59,7 @@ pub fn lacks(d: &Described) -> Lacks {
             Body::Ffn(Ffn::Mlp(_)) => {}
             Body::Ffn(Ffn::Moe(m)) => moe(m).into_iter().for_each(|w| out.put(at, w)),
             Body::Ngram(_) => out.put(at, "an n-gram memory"),
-            Body::PerLayer(_) => out.put(at, "inputs a layer made at the embedding"),
+            Body::PerLayer(_) => {}
         }
     }
     if let Some(l) = &d.looped {
@@ -113,16 +106,7 @@ fn attention(a: &Attn) -> Vec<&'static str> {
         }
     };
     put(a.gate.is_some_and(|g| g.from == GateFrom::Latent), "an output gate made of a query latent");
-    put(a.softcap.is_some(), "attention scores through a soft cap");
-    put(a.q_pos_scale.is_some() || a.log_scale.is_some(), "queries scaled by their position");
-    put(a.v_res, "values that read the embedding");
-    put(a.q_chan.is_some() || a.gate_scale.is_some() || a.o_norm.is_some(), "the normalized attention");
-    put(a.rel.is_some(), "relative-position logits");
-    put(a.conv.is_some() || a.kv_dyn, "convolutions of the keys and values");
-    put(a.clip.is_some(), "queries and keys clipped to a length");
-    put(a.token_sinks, "a sink of each token's own");
     put(a.kv_in, "keys and values of inputs of their own");
-    put(a.prompt_kept, "a window that keeps the prompt");
     put(a.two_sided, "a window on both sides");
     if let Some(x) = &a.indexer {
         put(
@@ -142,16 +126,20 @@ fn attention(a: &Attn) -> Vec<&'static str> {
     let wide = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > 1 << 24);
     let d = a.head_dim.max(a.v_head_dim);
     put(
-        a.heads == 0 || a.kv_heads == 0 || a.head_dim == 0 || a.v_head_dim == 0 || a.heads % a.kv_heads != 0 || a.v_head_dim > 256 || wide(a.heads, d),
-        "heads of another shape than the kernels' (whole groups, values of at most 256)",
+        a.heads == 0 || a.kv_heads == 0 || a.head_dim == 0 || a.v_head_dim == 0 || a.heads % a.kv_heads != 0 || a.v_head_dim > 1024 || wide(a.heads, d),
+        "heads of another shape than the kernels' (whole groups, values of at most 1,024)",
     );
     out
 }
 
 fn latent(a: &Mla) -> Vec<&'static str> {
-    let mut out = vec!["latent attention"];
+    let mut out = Vec::new();
     if a.indexer.is_some() {
         out.push("an indexer of a latent attention's tokens");
+    }
+    out.extend(a.rope.as_ref().and_then(|r| rotary(r, a.rope_dim)));
+    if a.heads == 0 || a.kv_lora == 0 || a.kv_lora > 1024 || a.nope == 0 || a.v_dim == 0 {
+        out.push("latents of another width than the kernels' (1 to 1,024)");
     }
     out
 }
@@ -164,6 +152,7 @@ fn moe(m: &Moe) -> Vec<&'static str> {
         (m.experts_from.is_some(), "experts several layers read"),
         (m.input_of.is_some(), "experts that read an earlier block's input"),
         (m.sink != 0, "experts every token takes"),
+        (m.zero_experts != 0 && m.latent.is_some(), "experts that are the identity on a latent space"),
         (m.out_norm.is_some_and(|n| n.kind != NormKind::Rms || n.weight != NormWeight::Plain), "another norm of each expert's output than RMS times a weight"),
         (m.experts > MOE_EXPERTS || r.top_k > MOE_TOPK || r.top_k == 0 || r.top_k > m.experts, "more experts than a router's kernel takes (1,024, 32 a token)"),
     ] {
