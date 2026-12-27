@@ -5,7 +5,7 @@
 use super::{assistant, draft_model, dyn_opts, level_layout, load_drafting_dyn, load_dyn, random_dyn_with, served_at_once, DynOpts, Hist, CLEAR_LEAD};
 use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The random models `usercheck all --lookup` takes, a case of each family's layout (src/draft.rs).
 pub const LOOKUP_CASES: &[&str] = &[
@@ -342,11 +342,23 @@ pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usi
     if let (By::Head(_), None) = (by, dir) {
         // (the case's random model with its head, which both engines load: the one without it and the one that drafts)
         let made = std::env::temp_dir().join(format!("glyd-usercheck-head-{case}-{}", std::process::id()));
-        let r = draft_model(case, &made).and_then(|()| users_guessed(case, level, users, tokens, by, Some(&made), false));
+        let r = draft_model(case, &made)
+            .and_then(|()| packed_once(case, level, &made))
+            .and_then(|at| users_guessed(case, level, users, tokens, by, Some(&at), false));
         let _ = std::fs::remove_dir_all(&made);
         return r;
     }
     users_guessed(case, level, users, tokens, by, dir, dir.is_some())
+}
+
+/// Where the engines of this check load the case's random model from, which is in `made`. At a lossy level that is a save of it in there, packed once: the check loads it some
+/// thirty times, and packing it anew each time was most of its time. (The release itself is loaded and packed by `draftcheck`.) A draft model of its own beside it is no part of
+/// a save, and the lossless level packs as it loads.
+fn packed_once(case: &str, level: &str, made: &Path) -> Result<PathBuf> {
+    let Some(layout) = level_layout(level)?.filter(|_| !BLOCK_CASES.contains(&case) && !KEYLESS.contains(&case)) else { return Ok(made.to_path_buf()) };
+    let (at, threads) = (made.join("packed"), std::thread::available_parallelism().map_or(4, |n| n.get()));
+    crate::pack::run_with(&made.to_string_lossy(), &at, threads, layout, true)?;
+    Ok(at)
 }
 
 /// The random models whose draft head, or draft model, follows every sequence of the steps.
