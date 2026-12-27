@@ -1,4 +1,4 @@
-use crate::{Error, Identity, Result, Trust, enrollment::Member};
+use crate::{Error, Identity, Result, Trust, enrollment::Member, presence::End};
 use rcgen::PublicKeyData;
 use rustls::{
     ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
@@ -760,6 +760,43 @@ impl Wire {
             Err(e) => Err(e.into()),
         }
     }
+    /// What the other side does with its turn within `wait`.
+    pub(crate) fn turn(&mut self, wait: Duration) -> Turn {
+        let until = Instant::now() + wait;
+        loop {
+            match self
+                .connection
+                .process_new_packets()
+                .map(|s| s.plaintext_bytes_to_read())
+            {
+                Ok(0) => (),
+                Ok(_) => return Turn::Taken,
+                Err(_) => return Turn::Over(End::Closed),
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Turn::Waits;
+            }
+            let socket = &self.socket.socket;
+            if socket.set_read_timeout(Some(left)).is_err() {
+                return Turn::Over(End::Lost);
+            }
+            match socket.peek(&mut [0]) {
+                Ok(0) => return Turn::Over(End::Closed),
+                Ok(_) => return Turn::Taken,
+                Err(e) => match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => (),
+                    // (the system's own asking in vain, `keep_alive`, has this name as well, and
+                    // on Windows the wait set above does: that one is over by now)
+                    io::ErrorKind::TimedOut if Instant::now() >= until => (),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                        return Turn::Over(End::Closed);
+                    }
+                    _ => return Turn::Over(End::Lost),
+                },
+            }
+        }
+    }
     /// Says that nothing more comes, so that the peer's read ends (Ok(0)) and is not cut.
     pub(crate) fn finish(&mut self) -> Result<()> {
         match &mut self.connection {
@@ -768,6 +805,15 @@ impl Wire {
         }
         Ok(self.flush()?)
     }
+}
+/// What a peer does whose turn it is (`Wire::turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// Something of it is here to be read.
+    Taken,
+    /// Nothing yet, over a connection that is open.
+    Waits,
+    Over(End),
 }
 impl Read for Wire {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
