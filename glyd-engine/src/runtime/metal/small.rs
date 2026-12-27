@@ -77,19 +77,24 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     dir
 }
 
-/// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen.
+/// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen. Every
+/// kind the backend says it runs (`takes::RUNS`) is one of a small model that runs: with none its check would hold nothing.
 #[test]
 fn the_small_models_that_run_are_named() {
-    let mut lines = Vec::new();
+    let (mut lines, mut with) = (Vec::new(), vec![0usize; super::takes::RUNS.len()]);
     for (name, c) in configs() {
         let d = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
-        let lacks = super::takes::lacks(&d).names();
-        println!("SMALL {name} | {}", if lacks.is_empty() { "runs".into() } else { lacks.join("; ") });
+        let (kinds, lacks) = (super::takes::kinds(&d).names(), super::takes::lacks(&d).names());
+        println!("SMALL {name} | {} | {}", if lacks.is_empty() { "runs".into() } else { format!("lacks {}", lacks.join("; ")) }, kinds.join("; "));
         if lacks.is_empty() {
             lines.push(name);
+            with.iter_mut().zip(super::takes::RUNS).filter(|(_, k)| kinds.contains(k)).for_each(|(n, _)| *n += 1);
         }
     }
+    super::takes::RUNS.iter().zip(&with).for_each(|(k, n)| println!("KIND {k} | {n} small models"));
     for want in ["dense", "granite_moe", "lfm3", "nemotron", "nemotron_latent", "qwen35", "qwen35_wide", "qwen35moe"] {
         assert!(lines.iter().any(|n| n == want), "{want}: does not run");
     }
+    let none: Vec<_> = super::takes::RUNS.iter().zip(&with).filter(|(_, n)| **n == 0).map(|(k, _)| k).collect();
+    assert!(none.is_empty(), "kinds no small model that runs has: {none:?}");
 }
