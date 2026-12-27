@@ -1,1 +1,2 @@
 - A Mac's GPU runs latent attention, attention and a feed-forward side by side, the other linear attention (Kimi delta), attention whose values are its keys or read the embedding, queries scaled by their position, LayerNorms, experts chosen by groups, a shared expert averaged with the others, MLPs with limits, and residuals of two factors. Models that need them ran on the processor before.
+- A model saved at penguin runs on a Mac's GPU: it ran on the processor.
