@@ -46,6 +46,7 @@ pub const RUNS: &[&str] = &[
     "attention and feed-forward side by side",
     "latent attention",
     "a latent attention's output gate, a value a head",
+    "a latent attention's queries as one product",
     "values wider than 256",
     "queries scaled by their position",
     "values that read the embedding",
