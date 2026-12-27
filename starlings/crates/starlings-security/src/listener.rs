@@ -452,18 +452,26 @@ impl Permit {
     fn approved(&mut self) {
         self.established();
         self.budget.know(self.ip);
-        let Some(window) = self.counted.take() else {
-            return;
-        };
-        if let Ok(mut s) = self.budget.0.lock() {
-            if s.window == window {
-                s.admitted -= 1;
-                if let Some((_, rate)) = s.peers.get_mut(&self.ip) {
-                    *rate -= 1;
-                }
-            }
+        if self.uncounted()
+            && let Ok(mut s) = self.budget.0.lock()
+        {
             s.approved += 1;
         }
+    }
+    /// The connection is not among the second's admissions any more. Whether it was among them.
+    pub(crate) fn uncounted(&mut self) -> bool {
+        let Some(window) = self.counted.take() else {
+            return false;
+        };
+        if let Ok(mut s) = self.budget.0.lock()
+            && s.window == window
+        {
+            s.admitted -= 1;
+            if let Some((_, rate)) = s.peers.get_mut(&self.ip) {
+                *rate -= 1;
+            }
+        }
+        true
     }
 }
 impl Drop for Permit {
@@ -490,7 +498,7 @@ impl Drop for Permit {
 /// LAN binding is explicit. Each accepted socket carries its admission through its lifetime.
 pub struct PeerListener {
     listener: TcpListener,
-    budget: ListenerBudget,
+    pub(crate) budget: ListenerBudget,
     arrived: Mutex<VecDeque<Arrived>>,
 }
 /// A connection that has come in and waits: for its first byte (who connects speaks first), and for a place among the handshakes.
