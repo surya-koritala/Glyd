@@ -92,7 +92,7 @@ failure may leave a partial new file that must not be interpreted as valid JSONL
 Keep separate client/server snapshots, exact source commit/build and approved
 physical hardware/link/OS/power inventory in a run directory. Record failed trials
 as well as successes. No physical-link type, power/radio result, source security
-approval, native readiness or Exo win is established by software tests. RDMA is
+approval or native readiness is established by software tests. RDMA is
 not implemented; custom UDP remains no-go pending contrary measured evidence.
 
 The [transport adapter boundary](transport-adapter-boundary.md) defines the future

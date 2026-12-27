@@ -2222,6 +2222,12 @@ pub fn metal_choice(
     }
 }
 
+/// Why this Mac's GPU does not run the model of config `c` with its weights held as `held` says, in words: the kinds of its layers that have no kernel there, or
+/// its level. None where it does, and on a computer with no Apple GPU.
+pub fn metal_lacks(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Option<String> {
+    crate::runtime::metal::probe().and_then(|_| metal_runs(c, held).err())
+}
+
 /// Whether the Metal backend runs the model of config `c` with its weights held as `held` says, or why not, in words.
 fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Result<(), String> {
     use crate::weights::Layout;

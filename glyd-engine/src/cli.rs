@@ -3193,6 +3193,14 @@ pub(crate) fn no_gpu_here() -> bool {
     }
 }
 
+/// The line that says a model runs on the CPU backend: what a Mac's GPU lacks for it (`lacks`), where that is why, else `why`.
+fn on_the_cpu_line(name: &str, lacks: Option<&str>, why: &str) -> String {
+    match lacks {
+        Some(l) => format!("{name}: {l}, so it runs on {}.", crate::runtime::cpu::SLOW_WORDS),
+        None => format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS),
+    }
+}
+
 /// MODEL in the computer's memory: on a Mac's GPU where the Metal backend runs it (src/runtime/metal), else on the CPU backend (src/runtime/cpu.rs),
 /// where no GPU was found or `--device` asks for it. At penguin the release's own files as stored; at a lossy level its packs, multiplied as they are on
 /// the Mac's GPU, decoded to bf16 on the CPU (hummingbird is an NVIDIA GPU's: refused, naming the run that loads it). Planned in the computer's memory
@@ -3260,6 +3268,11 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
     let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why, asked, users))?;
+    // (a Mac whose GPU does not run this model or level: which part of it, in words)
+    let lacks = match crate::plan::device_asked(a)? {
+        None if metal.is_none() => crate::plan::metal_lacks(&c, crate::plan::HostWeights::of(layout, saved.is_some(), true)),
+        _ => None,
+    };
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
@@ -3270,7 +3283,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     };
     match &metal {
         Some(g) => ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels).", g.name)),
-        None => ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS)),
+        None => ui.borrow_mut().line(&on_the_cpu_line(&name, lacks.as_deref(), &why)),
     }
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
     let line = match packed {

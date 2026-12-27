@@ -1,6 +1,6 @@
 # Architecture and implementation boundary
 
-Current scope (13 October 2026): M0–M6 target the [Exo scoreboard](https://linear.app/getglyd/issue/GLY-234)
+Current scope (13 October 2026): M0–M6 target the [matched scoreboard](https://linear.app/getglyd/issue/GLY-234)
 on NVIDIA-only and Mac-only single machines/same-type clusters. Mixed NVIDIA/Apple,
 mobile and Pi work is parked; merged CPU-policy code remains. M5 covers Mac clusters,
 and GLY-245 establishes the pinned matched scoreboard first in M3 before cluster
@@ -9,7 +9,7 @@ is recorded as not measured; software fixtures are not a scoreboard win. Histori
 scope/progress sections below do not override this boundary.
 
 Starlings is an independent Rust control plane for local devices. It does not
-embed Exo or private Glyd code. The [research architecture](https://linear.app/getglyd/document/glyd-compute-architecture-and-implementation-blueprint-421e922c65bb)
+embed private Glyd code or that of the server it is compared with. The [research architecture](https://linear.app/getglyd/document/glyd-compute-architecture-and-implementation-blueprint-421e922c65bb)
 records source observations and later milestones. This document specifies the
 foundation implemented here; [decisions](decisions.md) records open gates.
 

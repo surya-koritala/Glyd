@@ -1,4 +1,4 @@
-use crate::{Error, Identity, Result, Trust, enrollment::Member};
+use crate::{Error, Identity, Result, Trust, enrollment::Member, presence::End};
 use rcgen::PublicKeyData;
 use rustls::{
     ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
@@ -470,21 +470,7 @@ pub(crate) fn client_until(
         socket = crate::reconnect::client(socket, local, expected.node, deadline)
             .inspect_err(|e| crate::registry_failure("client_proof", e))?;
     }
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots(&trust.ca)?);
-    let mut config = if let Some(identity) = local {
-        builder.with_client_auth_cert(
-            vec![identity.member.certificate.clone().into()],
-            PrivatePkcs8KeyDer::from(identity.key.serialize_der()).into(),
-        )?
-    } else {
-        builder.with_no_client_auth()
-    };
-    config.resumption = Resumption::disabled();
-    config.enable_early_data = false;
-    config.alpn_protocols = vec![alpn.to_vec()];
+    let config = client_config(trust, local, alpn)?;
     let name = ServerName::try_from(expected.name()).map_err(|_| Error::Invalid)?;
     let wire = Wire::handshake_until(
         Connection::Client(ClientConnection::new(Arc::new(config), name)?),
@@ -507,6 +493,29 @@ pub(crate) fn client_until(
         return Err(Error::Denied);
     }
     Ok(wire)
+}
+/// How a client with `local`'s certificate, or with none, makes its handshake.
+pub(crate) fn client_config(
+    trust: &Trust,
+    local: Option<&Identity>,
+    alpn: &[u8],
+) -> Result<ClientConfig> {
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots(&trust.ca)?);
+    let mut config = if let Some(identity) = local {
+        builder.with_client_auth_cert(
+            vec![identity.member.certificate.clone().into()],
+            PrivatePkcs8KeyDer::from(identity.key.serialize_der()).into(),
+        )?
+    } else {
+        builder.with_no_client_auth()
+    };
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Ok(config)
 }
 pub(crate) fn server_until(
     socket: TcpStream,
@@ -760,6 +769,43 @@ impl Wire {
             Err(e) => Err(e.into()),
         }
     }
+    /// What the other side does with its turn within `wait`.
+    pub(crate) fn turn(&mut self, wait: Duration) -> Turn {
+        let until = Instant::now() + wait;
+        loop {
+            match self
+                .connection
+                .process_new_packets()
+                .map(|s| s.plaintext_bytes_to_read())
+            {
+                Ok(0) => (),
+                Ok(_) => return Turn::Taken,
+                Err(_) => return Turn::Over(End::Closed),
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Turn::Waits;
+            }
+            let socket = &self.socket.socket;
+            if socket.set_read_timeout(Some(left)).is_err() {
+                return Turn::Over(End::Lost);
+            }
+            match socket.peek(&mut [0]) {
+                Ok(0) => return Turn::Over(End::Closed),
+                Ok(_) => return Turn::Taken,
+                Err(e) => match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => (),
+                    // (the system's own asking in vain, `keep_alive`, has this name as well, and
+                    // on Windows the wait set above does: that one is over by now)
+                    io::ErrorKind::TimedOut if Instant::now() >= until => (),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                        return Turn::Over(End::Closed);
+                    }
+                    _ => return Turn::Over(End::Lost),
+                },
+            }
+        }
+    }
     /// Says that nothing more comes, so that the peer's read ends (Ok(0)) and is not cut.
     pub(crate) fn finish(&mut self) -> Result<()> {
         match &mut self.connection {
@@ -768,6 +814,15 @@ impl Wire {
         }
         Ok(self.flush()?)
     }
+}
+/// What a peer does whose turn it is (`Wire::turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// Something of it is here to be read.
+    Taken,
+    /// Nothing yet, over a connection that is open.
+    Waits,
+    Over(End),
 }
 impl Read for Wire {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
