@@ -1,0 +1,52 @@
+The page: the same for its list of providers (12-services.patch), and no "Connect" beside the models.
+
+diff --git a/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs b/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
+index e84c47aa..241fd771 100644
+--- a/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
++++ b/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
+@@ -240,7 +240,8 @@ impl PickerHost for App {
+     }
+ 
+     fn picker_model_actions(&self) -> Vec<ModelAction> {
+-        vec![ModelAction::Connect, ModelAction::Manage]
++        // (Glyd Code offers nobody's service by itself: those that the person has set up are in the settings, under Providers)
++        vec![ModelAction::Manage]
+     }
+     fn picker_model_action(&mut self, action: ModelAction, tx: &mut Tx) {
+         if action == ModelAction::Connect {
+diff --git a/packages/desktop/features/settings/src/pages/providers/view.rs b/packages/desktop/features/settings/src/pages/providers/view.rs
+index 0709c95a..46e1d79b 100644
+--- a/packages/desktop/features/settings/src/pages/providers/view.rs
++++ b/packages/desktop/features/settings/src/pages/providers/view.rs
+@@ -218,14 +218,15 @@ fn collect_provider_lists<'a>(
+     };
+     let ids: Vec<&str> = connected.iter().map(|pi| pi.id.as_str()).collect();
+     let popular_order = popular_ids();
++    // (Glyd Code: the server lists those alone that the person has set up, and they are all shown)
+     let mut popular: Vec<(usize, String, String)> = integrations.iter()
+-        .filter(|i| popular_order.contains(&i.id.as_str()))
++        .filter(|i| i.source.as_deref() != Some("mcp"))
+         // OpenCode Go connects through OpenCode, so it is listed only for someone who has saved a Go
+         // key (`providers.tsx` `popular`, opencode#65740).
+         .filter(|i| i.id != "opencode-go" || i.connections.iter().any(|c| c.credential))
+         .filter(|i| if i.id == "opencode" { i.connections.iter().find(|c| c.credential).is_none_or(|c| c.method != "oauth") } else { !ids.contains(&i.id.as_str()) })
+         .enumerate().map(|(seq, i)| (seq, i.id.clone(), i.name.clone())).collect();
+-    popular.sort_unstable_by_key(|(seq, id, _)| (popular_order.iter().position(|p| p == id), *seq));
++    popular.sort_unstable_by_key(|(seq, id, _)| (popular_order.iter().position(|p| p == id).unwrap_or(usize::MAX), *seq));
+     // Claude Agent connects from Anthropic's row while both are still to connect (`providers.tsx`
+     // `popular`, `providers/catalog/order.ts` `listedUnder`, `opencode#70138`).
+     if popular.iter().any(|(_, id, _)| id == "anthropic") {
+@@ -252,9 +253,12 @@ fn providers_page_frame(p: &Pal, switcher: Option<El>, connected_rows: Vec<El>,
+     } else {
+         catalog(p, "connected-providers", connected_rows)
+     };
++    let services = (!popular_rows.is_empty()).then(|| {
++        col().w_full().child(section(p, "popular-providers-section", Some(t!("dialog.provider.group.services")), catalog(p, "popular-providers", popular_rows))).child(more)
++    });
+     let body = col().key("settings-providers").w_full().gap(32.0).mt(8.0)
+         .child(section(p, "connected-providers-section", Some(t!("settings.providers.section.connected")), connected_list))
+-        .child(col().w_full().child(section(p, "popular-providers-section", Some(t!("settings.providers.section.popular")), catalog(p, "popular-providers", popular_rows))).child(more));
++        .children(services);
+     page(p, "settings-providers-page", header_with(p, t!("settings.providers.title"), t!("settings.providers.description"), switcher), body)
+ }
+ 

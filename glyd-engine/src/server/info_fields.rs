@@ -104,6 +104,7 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("limits.stored_responses", V(12)),
     ("limits.wait_cap_seconds", V(20)),
     ("limits.waiting_timeout_seconds", V(10)),
+    ("load.host_weights_bytes", Added),
     ("load.lock", V(7)),
     ("load.lock_limit", V(7)),
     ("load.lock_limit_bytes", V(7)),
