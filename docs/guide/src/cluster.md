@@ -8,7 +8,7 @@ reply is the same whichever machine is asked, and a program on any of them asks 
 
 ```
 READY: open http://127.0.0.1:9751/...
-  API: http://127.0.0.1:9750/v1 (OpenAI's and Anthropic's; Ollama's at /api), model glyd/Qwen3.8-27B-linnet
+  API: http://127.0.0.1:9750/v1 (OpenAI's and Anthropic's; Ollama's at /api), model MODEL
   its key (good while the cluster runs here): .../coordinator/api-key
 ```
 
