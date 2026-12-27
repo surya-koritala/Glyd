@@ -127,24 +127,32 @@ struct Home(PathBuf, Child);
 
 impl Home {
     fn code(name: &str) -> Home {
+        Home::with(name, &["code", "--", "run", "x"], false, &|_| ())
+    }
+
+    /// `glyd WORDS` in the folder `project` of a home of the test `name`, after `first` has put there what is to be there; the agent is Glyd Code (`ours`), or an
+    /// OpenCode on PATH.
+    fn with(name: &str, words: &[&str], ours: bool, first: &dyn Fn(&Path)) -> Home {
         let home = std::env::temp_dir().join(format!("glyd-code-way-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("state/glyd")).unwrap();
         std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(home.join("project")).unwrap();
         std::fs::write(home.join("state/glyd/service.secret"), secret(name)).unwrap();
         // (as npm's: a script that starts the program and waits for it)
         let itself = std::env::current_exe().unwrap();
         let (file, script) = if cfg!(windows) {
-            let script = "@echo off\r\nif \"%1\"==\"--version\" (echo opencode v2.6.7& exit /b 0)\r\nif \"%1\"==\"models\" (echo glyd/model& exit /b 0)\r\n\
+            let script = "@echo off\r\nif \"%1\"==\"--version\" (echo SAYS& exit /b 0)\r\nif \"%1\"==\"models\" (echo glyd/model& exit /b 0)\r\n\
                           if \"%1\"==\"session\" (echo []& exit /b 0)\r\nset \"AS_OPENCODE=HOME\"\r\n\"ITSELF\" as_opencode --exact --nocapture\r\nexit /b 0\r\n";
             ("bin/opencode.cmd", script)
         } else {
-            let script =
-                "#!/bin/sh\ncase \"$1\" in --version) echo 'opencode v2.6.7'; exit;; models) echo glyd/model; exit;; session) echo '[]'; exit;; esac\n\
+            let script = "#!/bin/sh\ncase \"$1\" in --version) echo 'SAYS'; exit;; models) echo glyd/model; exit;; session) echo '[]'; exit;; esac\n\
                           AS_OPENCODE='HOME' 'ITSELF' as_opencode --exact --nocapture\nexit 0\n";
             ("bin/opencode", script)
         };
+        let script = script.replace("SAYS", if ours { "Glyd Code 9.9.9" } else { "opencode v2.6.7" });
         std::fs::write(home.join(file), script.replace("HOME", home.to_str().unwrap()).replace("ITSELF", itself.to_str().unwrap())).unwrap();
+        first(&home);
         #[cfg(unix)]
         for (file, mode) in [(file, 0o755), ("state/glyd/service.secret", 0o600)] {
             std::fs::set_permissions(home.join(file), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
@@ -152,10 +160,25 @@ impl Home {
         let out = std::fs::File::create(home.join("said")).unwrap();
         let path = std::env::join_paths(std::iter::once(home.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_glyd-engine"));
-        c.args(["code", "--", "run", "x"]).current_dir(&home).stdin(Stdio::null()).stdout(out.try_clone().unwrap()).stderr(out);
+        c.args(words).current_dir(home.join("project")).stdin(Stdio::null()).stdout(out.try_clone().unwrap()).stderr(out);
         c.env("PATH", path).env("HOME", &home).env("USERPROFILE", &home).env("XDG_STATE_HOME", home.join("state"));
         c.env("GLYD_API_KEY", KEY).env("GLYD_SERVICE", "0").env_remove("OPENCODE_CONFIG_CONTENT");
+        // (the models: none but what `first` put there, and nothing is asked of the network)
+        c.env("HF_HUB_CACHE", home.join("hub")).env("GLYD_CACHE", home.join("cache")).env("HF_HUB_OFFLINE", "1");
+        if ours {
+            c.env("GLYD_CODE_PROGRAM", home.join(file));
+        }
         Home(home, c.spawn().unwrap())
+    }
+
+    /// What it said, once it has ended by itself.
+    fn said(&mut self) -> String {
+        let until = Instant::now() + Duration::from_secs(120);
+        while self.1.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until, "glyd code did not end: {}", std::fs::read_to_string(self.0.join("said")).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::read_to_string(self.0.join("said")).unwrap()
     }
 
     /// What the file `name` says, once it is there.
@@ -247,7 +270,7 @@ fn as_opencode() {
     say("one", format!("{:?}", ask("the first words")));
     wait_for(&home.join("go"));
     say("two", format!("{:?}", ask("the second words")));
-    if let Some(port) = wait_for(&home.join("stay")) {
+    if let Some(port) = wait_for(&home.join("stay")).filter(|port| port != "0") {
         // (a connection held until this process ends, however it does)
         let _held = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         let (until, mut later) = (Instant::now() + Duration::from_secs(60), std::fs::File::create(home.join("later")).unwrap());
@@ -324,4 +347,63 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
     assert!(left.is_empty(), "{left:?} of {started:?} still run ten seconds after glyd code was killed");
     assert!(TcpListener::bind(&address).is_ok(), "{address} is still held");
     eprintln!("OpenCode ended {ended:?} after glyd code; {} processes, none left; {} requests, {} after it", started.len(), later.lines().count(), after.len());
+}
+
+/// In the home `home`: the model org/model downloaded, and a folder by that name in the project, each with a kind of its own that no engine has. What `glyd code` says
+/// of the kind is which of the two it read.
+fn both(home: &Path) {
+    let revision = "c".repeat(40);
+    let snapshot = home.join("hub/models--org--model/snapshots").join(&revision);
+    for (at, kind) in [(snapshot, "of_the_hub"), (home.join("project/org/model"), "of_the_project")] {
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("config.json"), format!(r#"{{"model_type":"{kind}","architectures":["{kind}"]}}"#)).unwrap();
+        std::fs::write(at.join("tokenizer_config.json"), r#"{"chat_template":"{% for t in tools %}{{ t }}{% endfor %}{{ messages[0].content }}"}"#).unwrap();
+        // (one tensor of four bytes, by the format's own words: the length of its header, the header, the bytes)
+        let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let bytes = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &[0; 4]].concat();
+        std::fs::write(at.join("model.safetensors"), bytes).unwrap();
+    }
+    std::fs::create_dir_all(home.join("hub/models--org--model/refs")).unwrap();
+    std::fs::write(home.join("hub/models--org--model/refs/main"), revision).unwrap();
+}
+
+/// A model is a path only where it is written as one, as in ./NAME: with the name given, and with none, where it is the one of the last time.
+#[test]
+fn a_name_is_the_model_by_that_name_and_a_path_the_folder() {
+    let mut wrong = Vec::new();
+    for (i, ours) in [false, true].into_iter().enumerate() {
+        for (n, words, kept, read, other) in [
+            ("given", &["code", "org/model", "--", "run", "x"][..], "none", "of_the_hub", "of_the_project"),
+            ("last", &["code", "--", "run", "x"][..], "org/model", "of_the_hub", "of_the_project"),
+            ("path", &["code", "./org/model", "--", "run", "x"][..], "none", "of_the_project", "of_the_hub"),
+        ] {
+            let first = |home: &Path| {
+                both(home);
+                std::fs::write(home.join("state/glyd/code.model"), kept).unwrap();
+            };
+            let said = Home::with(&format!("name{i}{n}"), words, ours, &first).said();
+            let told = said.contains("org/model is taken as a model's name; for the folder here: glyd code ./org/model");
+            if !said.contains(read) || said.contains(other) || told != (n == "given") {
+                wrong.push(format!("Glyd Code {ours}, {n}: {}", said.lines().filter(|l| !l.contains("does not prove")).collect::<Vec<_>>().join("\n")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 6:\n{}", wrong.len(), wrong.join("\n\n"));
+}
+
+/// The same where a server runs the model by that name: it is the one that answers, and its name is what is kept for the next time.
+#[test]
+fn a_servers_model_is_kept_by_its_name() {
+    for (n, words) in [("given", &["code", "org/model", "--", "run", "x"][..]), ("none", &["code", "--", "run", "x"][..])] {
+        let name = format!("kept{n}");
+        let _server = Program::server(&name);
+        let mut home = Home::with(&name, words, false, &both);
+        let one = home.file("one");
+        assert!(one.contains("of the model"), "{one}");
+        std::fs::write(home.0.join("go"), "now\n").unwrap();
+        home.file("two");
+        std::fs::write(home.0.join("stay"), "0\n").unwrap();
+        let said = home.said();
+        assert_eq!(std::fs::read_to_string(home.0.join("state/glyd/code.model")).unwrap(), "org/model:wren", "{n}: {said}");
+    }
 }
