@@ -1,15 +1,15 @@
 // The licences of everything in the finished program, from the build's own list of what went in.
 //
-//   bun licences.ts SOURCE INPUTS COLOURS OUT
+//   bun licences.ts SOURCE INPUTS OUT MORE...
 //
-// INPUTS is the build's list of files, COLOURS the licences colours.ts wrote. OUT gets every text. A part whose licence is not in allowed.txt, or that says
+// INPUTS is the build's list of files, MORE the licences that colours.ts and page-licences.ts wrote. OUT gets every text. A part whose licence is not in allowed.txt, or that says
 // none, stops the build. LGPL.txt says where the source of the parts under that licence is; it stops the build when it is about other versions than those
-// that went in. exceptions.tsv names the parts that go in all the same (name, licence, why): one by one, never a licence for all.
+// that went in. mpl.tsv does it for the parts under the MPL. exceptions.tsv names the parts that go in all the same (name, licence, why): one by one, never a licence for all.
 import { readdir, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 
-const [source, inputs, colours, out] = process.argv.slice(2)
-if (!source || !inputs || !colours || !out) throw new Error("usage: bun licences.ts SOURCE INPUTS COLOURS OUT")
+const [source, inputs, out, ...more] = process.argv.slice(2)
+if (!source || !inputs || !out || more.length === 0) throw new Error("usage: bun licences.ts SOURCE INPUTS OUT MORE...")
 const allowed = new Set((await readFile(path.join(import.meta.dirname, "allowed.txt"), "utf8")).split("\n").filter((line) => line && !line.startsWith("#")))
 
 const exceptions = new Map(
@@ -21,12 +21,26 @@ const exceptions = new Map(
 
 type Entry = { name: string; licence: string; text: string }
 
+/** `expression` cut at each `word` that no bracket holds. */
+function cut(expression: string, word: "OR" | "AND"): string[] {
+  const parts = [""]
+  let depth = 0
+  for (const one of expression.split(/([()]|\s+)/)) {
+    if (one === "(") depth++
+    if (one === ")") depth--
+    if (depth === 0 && one.toUpperCase() === word) parts.push("")
+    else parts[parts.length - 1] += one
+  }
+  return parts.map((part) => part.trim())
+}
+
 /** Whether an SPDX expression is one we may ship: one side of each OR, every side of an AND. */
 function fine(expression: string): boolean {
-  const bare = expression.replace(/^\((.*)\)$/, "$1").trim()
-  if (/ OR /i.test(bare)) return bare.split(/ OR /i).some(fine)
-  if (/ AND /i.test(bare)) return bare.split(/ AND /i).every(fine)
-  return allowed.has(bare)
+  const [either, both] = [cut(expression, "OR"), cut(expression, "AND")]
+  if (either.length > 1) return either.some(fine)
+  if (both.length > 1) return both.every(fine)
+  const whole = expression.trim()
+  return whole.startsWith("(") && whole.endsWith(")") ? fine(whole.slice(1, -1)) : allowed.has(whole)
 }
 
 /** The parts that no package.json names: the program that runs it all, and the search tool it carries. */
@@ -63,13 +77,27 @@ for (const input of JSON.parse(await readFile(inputs, "utf8")) as string[]) {
   })
 }
 
-const entries = [...parts, ...new Map([...packages.values()].map((one) => [one.name, one])).values(), ...(JSON.parse(await readFile(colours, "utf8")) as Entry[])].toSorted((a, b) => (a.name < b.name ? -1 : 1))
-const named = (one: Entry) => exceptions.has(`${one.name.replace(/ [^ ]+$/, "").replace(/^(@opentui\/core)-.*/, "$1")}\t${one.licence}`)
+const entries = [...parts, ...new Map([...packages.values()].map((one) => [one.name, one])).values(), ...(await Promise.all(more.map(async (file) => JSON.parse(await readFile(file, "utf8")) as Entry[]))).flat()].toSorted((a, b) => (a.name < b.name ? -1 : 1))
+const named = (one: Entry) => exceptions.has(`${one.name.replace(/ v?\d[^ ]*$/, "").replace(/^(@opentui\/core)-.*/, "$1")}\t${one.licence}`)
 const bad = entries.filter((one) => !fine(one.licence) && !named(one))
 if (bad.length > 0) {
   console.error(`licences: ${bad.length} not on our list:\n${bad.map((one) => `  ${one.name}: ${one.licence}`).join("\n")}`)
   process.exit(1)
 }
+// (the MPL asks for one thing more than its text: where the source of the part is)
+const source_of = new Map(
+  (await readFile(path.join(import.meta.dirname, "mpl.tsv"), "utf8"))
+    .split("\n")
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split("\t") as [string, string]),
+)
+const mpl = entries.filter((one) => /\bMPL\b/.test(one.licence) && !cut(one.licence, "OR").some((side) => !/\bMPL\b/.test(side) && fine(side)))
+const nowhere = mpl.filter((one) => !source_of.has(one.name))
+if (nowhere.length > 0) {
+  console.error(`licences: mpl.tsv does not say where the source of ${nowhere.map((one) => one.name).join(", ")} is`)
+  process.exit(1)
+}
+for (const one of mpl) one.text = `It is in this program unchanged, and its source is at ${source_of.get(one.name)}\n\n${one.text}`
 const lgpl = await readFile(path.join(import.meta.dirname, "LGPL.txt"), "utf8")
 const terminal = entries.find((one) => /^@opentui\/core-/.test(one.name))
 const sources = terminal?.text.match(/https:\/\/ffmpeg\.org\S+|(?<=^- SHA-256: `)[0-9a-f]{64}/gm) ?? []

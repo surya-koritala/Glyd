@@ -10,9 +10,12 @@ This folder is no copy of their source. It says which version of it is taken, wh
 | `patches/` | our changes to their files, in order, each with one purpose, said in its first lines |
 | `files/` | files of our own that go beside theirs: the theme, the panels, what asks Glyd for its models |
 | `colours.ts`, `colours.tsv` | the grammars that colour code, built in (OpenCode fetches them while it runs), each with its source and licence |
-| `build.sh` | fetches, checks, patches, builds and packs the program |
+| `build.sh`, `source.sh` | fetches, checks, patches, builds and packs the program |
+| `page.sh`, `page.sum` | builds the page that `glyd code --web` opens, apart from the program: once for each state of what it is made of (`page.sh key`), and kept; the sum it must have |
+| `page-names.ts`, `page-names.txt`, `page-icons/` | the page's texts say Glyd Code, by rule, and every file of the finished page is read for their name; our icons |
+| `page-licences.ts` | the licence of every part that went into the page, for `licences.ts` |
 | `names.ts`, `names.txt` | the build stops where the program would say a name of theirs that has not been read and agreed to |
-| `licences.ts`, `allowed.txt`, `exceptions.tsv`, `LGPL.txt`, `licences/` | the licence of every part that went in; the build stops at one that is not allowed |
+| `licences.ts`, `allowed.txt`, `exceptions.tsv`, `LGPL.txt`, `mpl.tsv`, `licences/` | the licence of every part that went in; the build stops at one that is not allowed |
 | `sources.sh` | the sources of the parts under the LGPL, as a file of a release |
 | `released.txt` | whether Glyd's releases have the program: no, until the licences of its parts are decided |
 | `test.sh`, `offline.ts`, `packets.ts`, `calls.ts` | a whole task with every call out refused and seen: one call, or one file outside its own folders, fails it |
@@ -20,6 +23,7 @@ This folder is no copy of their source. It says which version of it is taken, wh
 | `tests.sh`, `tests-differ.txt` | OpenCode's own tests and ours on the patched source, and those of theirs that hold what Glyd Code does otherwise |
 
 ```sh
+code/page.sh                                  # the page, on Linux x86_64: long, and once for all systems
 code/build.sh linux-x64                       # or linux-arm64, darwin-arm64, windows-x64: on a machine of that system
 code/test.sh target/glyd-code/glyd-code-v*/glyd-code
 code/tests.sh
@@ -31,4 +35,5 @@ failing test before it goes into its list, and what the version calls by itself:
 
 **A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`), once `released.txt` says
 yes. While it says no, a release has none of it, and `glyd code` opens the OpenCode that is installed.
-`gh workflow run release.yml --ref BRANCH -f task=glyd-code` does the builds and the trials alone.
+`gh workflow run release.yml --ref BRANCH -f task=glyd-code` does the builds and the trials alone. The page is kept and is built again only
+where `page.sh key` has changed or the kept file is gone. Two builds of one key are the same file, byte for byte; `page.sum` has the sum that a release's page must have.

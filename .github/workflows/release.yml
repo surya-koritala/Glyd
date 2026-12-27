@@ -10,7 +10,8 @@ name: Release
 #   engine          Glyd's engine (glyd with the engine linked, CUDA 13 and CUDA 12 kernels) for Linux x86_64 and aarch64 (glibc 2.28), and engine-bundle
 #                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
 #   glyd-code       Glyd Code, the coding agent that `glyd code` opens (code/: OpenCode at a fixed version with our patches), for Linux x86_64 and aarch64, macOS arm64 and
-#                   Windows x86_64, each built and tried with every call out refused on a machine of its own system; and the sources of its parts under the LGPL
+#                   Windows x86_64, each built and tried with every call out refused on a machine of its own system; and the sources of its parts under the LGPL.
+#                   glyd-code-page: its page for the browser, built once for each state of its sources and kept
 #   sign            provenance, SBOM and Sigstore signatures of the compression program's files (this file's identity); sign-engine the engine's, in
 #                   release-gpu.yml (that file's identity, which every released verifier of the engine's files names: see its comment)
 #                   (code/released.txt says whether a release has any of this: while it says no, the job makes nothing in a release and a rehearsal, and the
@@ -870,13 +871,68 @@ jobs:
             out/*.zip.sha256
           if-no-files-found: error
 
+  glyd-code-page:
+    # The page of Glyd Code (code/page.sh: OpenCode's own with our patches), the same for every system. It is built once for each state of what it is made of (its key)
+    # and kept, so a release takes the kept one; code/page.sum has the sum of the page that a release may have, and another one stops here. (Where no release has Glyd
+    # Code the job runs and makes nothing, as the next one.)
+    name: Glyd Code's page
+    needs: plan
+    if: needs.plan.outputs.build == 'true' || needs.plan.outputs.task == 'glyd-code'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      MAKE: ${{ needs.plan.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.MAKE == 'true'
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - id: page
+        if: env.MAKE == 'true'
+        run: |
+          set -euo pipefail
+          key=$(bash code/page.sh key)
+          printf 'key=%s\nfile=target/glyd-code/page-%s.tar.gz\n' "$key" "$key" >> "$GITHUB_OUTPUT"
+      - id: kept
+        if: env.MAKE == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: ${{ steps.page.outputs.file }}
+          key: glyd-code-page-${{ steps.page.outputs.key }}
+      - name: Build
+        if: env.MAKE == 'true' && steps.kept.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash code/bun.sh linux-x64 "$RUNNER_TEMP/bun"
+          PATH="$RUNNER_TEMP/bun:$PATH" bash code/page.sh
+          df -h / | tail -1
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        if: env.MAKE == 'true' && steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.page.outputs.file }}
+          key: glyd-code-page-${{ steps.page.outputs.key }}
+      - name: The sum of code/page.sum
+        if: env.MAKE == 'true'
+        env:
+          FILE: ${{ steps.page.outputs.file }}
+        run: bash code/page.sh sum "$FILE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.MAKE == 'true'
+        with:
+          name: page-of-glyd-code
+          path: ${{ steps.page.outputs.file }}
+          if-no-files-found: error
+
   glyd-code:
     # Glyd Code (code/README.md), on GitHub's own machine of each system, in a release and a rehearsal alike: OpenCode's source and Bun fetched and held to the sums in
     # code/pin, our patches, the build with its checks (names, licences, size), then a whole task on a stand-in model with every call out refused and seen
     # (code/test.sh). No secret, no engine and no GPU here. Where no release has it yet (`plan`: code) the job runs and makes nothing: the jobs after it would be
     # skipped with it.
     name: Glyd Code ${{ matrix.name }}
-    needs: plan
+    needs: [plan, glyd-code-page]
     if: needs.plan.outputs.build == 'true' || needs.plan.outputs.task == 'glyd-code'
     timeout-minutes: 40
     permissions:
@@ -908,6 +964,11 @@ jobs:
         run: |
           bash code/bun.sh "$TARGET" "$RUNNER_TEMP/bun"
           echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.MAKE == 'true'
+        with:
+          name: page-of-glyd-code
+          path: target/glyd-code
       - name: Build
         if: env.MAKE == 'true'
         run: bash code/build.sh "$TARGET"
