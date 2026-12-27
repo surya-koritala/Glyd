@@ -1,11 +1,18 @@
 # First run
 
-A few commands (with a source build, `target/release/glyd`):
+```bash
+glyd run
+```
+
+opens a chat. The first time it says which model runs well on this computer, how large its download is and about how long that takes on your connection, and downloads it
+after a yes; [with no name](#with-no-name), below, has the rest. The other commands name the model.
+
+A few of them (with a source build, `target/release/glyd`):
 
 ```bash
 glyd doctor                       # what this computer has: GPU, driver, library, disk, Hub
 glyd fit granite4.2:3b            # the plan for this GPU, before anything is downloaded (Granite 4.2 3B, ibm-granite/granite-4.2-3b)
-glyd run granite4.2:3b            # download, pack, then a chat in the terminal
+glyd run granite4.2:3b            # download, pack, then a chat in the terminal and at http://localhost:8000
 ```
 
 On a Mac the same commands run dense models and plain mixtures of experts on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
@@ -18,6 +25,18 @@ glyd run LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --prompt "What is the capital of France?
 ```
 
 On the CPU of an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 GiB) loads in 3 seconds and writes about 8 tokens a second.
+
+## With no name
+
+`glyd run` by itself opens a chat with the model of the last time. The first time it takes the model that is on this computer already, and asks which where several run here.
+Where there is none, it offers the largest recent one of Glyd's catalog that runs well here, with its licence and size, and about how long the download takes on your
+connection. Where that is more than about five minutes, a small one that is ready sooner is offered beside it: Enter takes the first, `2` the small one, `n` neither. Nothing
+is downloaded before you say so, but for one thing: to see how fast the connection is, up to 64 MB of the model's file are read, for two seconds at most, and none of it is kept.
+
+When the model is ready, its page opens in your browser, and the same chat is in the terminal. `--no-open` leaves the browser alone; over SSH, and on a computer with no
+screen, no browser is opened. Where nobody is at the terminal (a script, a pipe) nothing is asked and nothing is downloaded, and the last line says what to type.
+
+[`glyd code`](tools.md) with no name finds its model by the same rule. An agent needs a model that calls tools and more context, so the two may offer different ones.
 
 ## Names
 
@@ -322,7 +341,9 @@ from the packed copy.
   line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
   shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
 - `MODEL:LEVEL` picks a level: [Choosing a level](levels.md). `--context N` sets the context.
-- `glyd serve MODEL` gives a chat page in the browser too, at `http://localhost:8000` ([Serving](serve.md)).
+- The chat page is at `http://localhost:8000` while it runs, or at the next free port, which the first line of the chat says: the same page and API as
+  [serve](serve.md), from the one model that is loaded, for this computer alone. `glyd serve MODEL --host ADDRESS` is for other computers too. One answer
+  (`--prompt`), a pipe and a log have no page.
 - A gated model needs a Hugging Face token: `glyd login`, or `HF_TOKEN` in the environment.
 - The packed models are in `$GLYD_CACHE` (default `~/.cache/glyd`), the downloads in the Hub cache (`$HF_HOME`, default
   `~/.cache/huggingface`). Set either to put them on another drive.

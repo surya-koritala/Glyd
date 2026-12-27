@@ -330,6 +330,9 @@ pub fn disk_free(path: &Path) -> Option<u64> {
     Some(s.f_bavail.saturating_mul(if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize }))
 }
 
+/// The most bytes of a file that are read to see how fast the connection is (`Hub::rate`).
+pub const RATE_MOST: u64 = 64_000_000;
+
 impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
@@ -986,6 +989,39 @@ impl Hub {
         resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
     }
 
+    /// The bytes a second that this connection brings of the file `e`: as many connections as a download begins with read its beginning, each a part of its own,
+    /// until the first of them has its part or `most` is over from the first byte that came. Never more than RATE_MOST bytes are asked for, and what is read is kept
+    /// nowhere. None: nothing came.
+    pub fn rate(&self, remote: &Remote, e: &Entry, most: Duration) -> Option<f64> {
+        let url = self.resolve(remote, e).ok()?;
+        let (began, got, over) = (std::sync::OnceLock::new(), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+        let (all, connections) = (e.size.min(RATE_MOST), self.threads as u64);
+        let part = all.div_ceil(connections).max(1);
+        std::thread::scope(|s| {
+            for at in (0..all).step_by(part as usize) {
+                let (url, began, got, over) = (&url, &began, &got, &over);
+                s.spawn(move || {
+                    let Ok(mut resp) = self.get(url, Some((at, (at + part).min(all) - 1))) else { return };
+                    if resp.status().as_u16() != 206 {
+                        return;
+                    }
+                    let (mut r, mut buf) = (resp.body_mut().as_reader(), vec![0u8; 256 << 10]);
+                    while let Some(n) = r.read(&mut buf).ok().filter(|n| *n > 0) {
+                        let began: &std::time::Instant = began.get_or_init(std::time::Instant::now);
+                        got.fetch_add(n as u64, Ordering::Relaxed);
+                        if began.elapsed() >= most || over.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    // (with a connection fewer the others say less than the line brings)
+                    over.store(true, Ordering::Relaxed);
+                });
+            }
+        });
+        let took = began.get()?.elapsed().as_secs_f64().max(1e-3);
+        Some(got.load(Ordering::Relaxed) as f64 / took)
+    }
+
     /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
     pub(crate) fn range(&self, remote: &Remote, e: &Entry, a: u64, b: u64) -> Res<Vec<u8>> {
         if b <= a {
@@ -1571,7 +1607,8 @@ pub(crate) mod tests {
             if auth == path.starts_with("/store/") {
                 return reply(&mut s, "400 Bad Request", "", b"the storage got the token, or the bucket no signature");
             }
-            if b.is_empty() && range.is_some() {
+            let from = range.as_deref().and_then(|r| r.strip_prefix("bytes=")?.split_once('-')?.0.parse::<usize>().ok());
+            if from.is_some_and(|a| a >= b.len()) {
                 return reply(&mut s, "416 Range Not Satisfiable", "", b"");
             }
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
@@ -1642,6 +1679,28 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
         let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), 1024, 4);
         (m, hub, dir)
+    }
+
+    /// What the connection brings is told from the beginning of the file, read and thrown away: nothing of it is kept, of a large file no more than RATE_MOST is asked
+    /// for, and a file that the Hub does not give has no rate.
+    #[test]
+    fn the_rate_of_the_connection_is_seen_and_nothing_is_kept() {
+        let (m, hub, dir) = mock_with(vec![("model.safetensors".to_string(), bytes_of(1, 4 << 20))]);
+        let remote = hub.list("org/model", "main").unwrap();
+        let e = remote.files.iter().find(|e| e.path == "model.safetensors").unwrap();
+        for (size, most) in [(e.size, e.size), (20_000_000_000, RATE_MOST)] {
+            m.log.lock().unwrap().clear();
+            let rate = hub.rate(&remote, &Entry { size, ..e.clone() }, Duration::from_millis(200)).unwrap();
+            assert!(rate > 1e5, "{rate}");
+            let asked: Vec<(u64, u64)> = (m.log.lock().unwrap().iter().filter(|(path, ..)| path.starts_with("/store/")))
+                .filter_map(|(_, range, _)| range.as_deref()?.strip_prefix("bytes=")?.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())))
+                .filter(|r| *r != (0, 0))
+                .collect();
+            assert_eq!((asked.len(), asked.iter().map(|(a, b)| b + 1 - a).sum::<u64>()), (4, most), "{asked:?}");
+        }
+        let gone = Entry { path: "not-there.safetensors".to_string(), ..e.clone() };
+        assert_eq!(hub.rate(&remote, &gone, Duration::from_millis(200)), None);
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "{}", dir.display());
     }
 
     /// #1316: what a download makes loses only the group's and others' write, never gains a

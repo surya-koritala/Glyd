@@ -198,7 +198,11 @@ fn with_shares(open: usize, files: Option<(u64, u64)>, who: &str, bodies: bool) 
         body_per_address: if bodies { body.unwrap_or(BODY_PER_ADDRESS) } else { 0 },
     };
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| eprintln!("{who}: {}", limits_words(&limits, files)));
+    SAID.call_once(|| {
+        if !crate::ui::brief() {
+            eprintln!("{who}: {}", limits_words(&limits, files));
+        }
+    });
     limits
 }
 
