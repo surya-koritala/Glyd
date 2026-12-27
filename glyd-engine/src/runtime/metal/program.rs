@@ -249,11 +249,12 @@ pub fn every_expert(first: &str) -> String {
 }
 
 /// The names in `packed` of the stacks that hold every expert's matrices, `first` the first expert's tensors: one where a pack holds all of an expert's
-/// tensors (a save's), one a tensor where each matrix has a stack of its own (an MLX checkpoint's); None where they are held in none.
+/// tensors (a save's, penguin's decoded to 16 bits), one a tensor where each matrix has a stack of its own (an MLX checkpoint's); None where they are held in
+/// none.
 fn stacks_of(packed: &HashMap<String, Lin>, first: &[String]) -> Option<Vec<String>> {
     let names: Vec<String> = first.iter().map(|n| every_expert(n)).collect();
     match packed.get(names.first()?) {
-        Some(Lin::Packed { .. }) => Some(names[..1].to_vec()),
+        Some(Lin::Packed { .. } | Lin::Dense(_)) => Some(names[..1].to_vec()),
         _ => names.iter().all(|n| packed.contains_key(n)).then_some(names),
     }
 }
