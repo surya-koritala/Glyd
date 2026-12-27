@@ -217,6 +217,7 @@ fn heat() -> Option<i16> {
         .map(|heat| heat.round() as i16)
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const GPU_FIELDS: &str =
     "--query-gpu=name,memory.total,memory.free,utilization.gpu,temperature.gpu,power.draw";
 fn gpus() -> Vec<GpuFacts> {
@@ -242,6 +243,7 @@ fn gpus() -> Vec<GpuFacts> {
 }
 /// Each GPU of `nvidia-smi`'s answer to `GPU_FIELDS`. What a driver does not know of a card it
 /// says in words (`[N/A]`): that number is left out. A line that is not of this kind is skipped.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn nvidia(lines: &str) -> Vec<GpuFacts> {
     let mut found = Vec::new();
     for line in lines.lines() {
