@@ -352,6 +352,8 @@ pub(crate) struct Site<'a> {
     /// The state directory with this machine's identity.
     pub worker: &'a Path,
     pub dir: &'a Path,
+    /// The model's name to a client (`words::told`).
+    pub name: String,
     pub model: &'a Digest,
     pub context: u32,
     pub responses: u32,
@@ -385,7 +387,7 @@ pub(crate) fn open(site: &Site<'_>, places: Vec<SocketAddr>) -> Result<Places, S
     front.asks_at(site.worker, places);
     let listens = opener(Given {
         dir: site.dir.into(),
-        names: vec![super::words::name(site.dir)],
+        names: vec![site.name.clone()],
         context: site.context,
         responses: site.responses,
         listen: site.listen,

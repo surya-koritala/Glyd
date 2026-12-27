@@ -101,6 +101,13 @@ pub(crate) fn name(model: &Path) -> String {
         .or_else(|| of(Some(&model)))
         .unwrap_or_else(|| "model".into())
 }
+/// The name that the cluster's first machine told: the model is named alike on every machine,
+/// also where its files were taken from the first, or are in a folder of another name. By the
+/// files here where it told none, or none that could be one.
+pub(crate) fn told(name: &str, model: &Path) -> String {
+    let one = (1..=200).contains(&name.len()) && !name.contains(char::is_control);
+    if one { name.into() } else { self::name(model) }
+}
 
 #[cfg(test)]
 mod tests {
@@ -141,6 +148,11 @@ mod tests {
             name(&dir.path().join("models--org--a--b")),
             "models--org--a--b"
         );
+        // (as told, wherever the files are; a name that could be none is not taken over)
+        assert_eq!(told("org/b", &snapshot), "org/b");
+        for none in ["", "a\nb", &"a".repeat(201)] {
+            assert_eq!(told(none, &snapshot), "org/a--b");
+        }
         fs::write(
             snapshot.join("config.json"),
             r#"{"text_config":{"vocab_size":300}}"#,

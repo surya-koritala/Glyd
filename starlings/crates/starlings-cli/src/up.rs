@@ -638,6 +638,10 @@ struct PlanCode {
     sessions: u32,
     #[serde(default)]
     most: u32,
+    /// The model's name to a client, the same on every machine wherever its files are there
+    /// (`api::words::told`).
+    #[serde(default)]
+    name: String,
 }
 impl PlanCode {
     fn places(&self) -> Vec<u32> {
@@ -2266,6 +2270,9 @@ struct SavedUp {
     most: u32,
     #[serde(default)]
     named: bool,
+    /// The model's name to a client (`PlanCode::name`).
+    #[serde(default)]
+    name: String,
 }
 impl SavedUp {
     /// `o` of the setup saved: its workload, and its sessions as its plans go by them.
@@ -2370,6 +2377,9 @@ struct SavedJoin {
     /// Where the cluster's coordinator can be (`PlanCode::coordinators`, #582).
     #[serde(default)]
     coordinators: Vec<SocketAddr>,
+    /// `PlanCode::name`.
+    #[serde(default)]
+    name: String,
 }
 
 impl SavedJoin {
@@ -2554,6 +2564,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
     let was_saved = !saved.is_null();
     // The plan, the nodes and the other machines.
     let (me, standby, level);
+    let mut name = crate::api::words::name(&o.model);
     let (ranges, bytes, limits, nodes, remotes, form, roster, places, revision) = if was_saved {
         let saved: SavedUp = serde_json::from_value(saved)
             .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
@@ -2563,6 +2574,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         }
         saved.held(&mut o);
         (me, standby, level) = (saved.me, saved.standby, saved.level.clone());
+        name = crate::api::words::told(&saved.name, &o.model);
         println!("Starlings, the saved setup:");
         summary(&o, Some(layers))?;
         for (k, range) in saved.ranges.iter().enumerate() {
@@ -2768,6 +2780,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             coordinators,
             sessions: o.sessions,
             most: o.most,
+            name: name.clone(),
         })?;
         publish(coordinator, 1, &plan_text)?;
         // Their permissions take once they have joined.
@@ -2859,6 +2872,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             me,
             standby,
             level,
+            name,
         },
         gpus: gpus.len().min(2),
         o,
@@ -3017,6 +3031,10 @@ impl Cluster {
             })
             .collect()
     }
+    /// The model's name to a client, on every machine.
+    fn name(&self) -> String {
+        crate::api::words::told(&self.saved.name, &self.o.model)
+    }
     /// The plan as the other machines are given it (`PlanCode`).
     fn plan_text(&self) -> Result<String> {
         let stages = self.stages();
@@ -3037,6 +3055,7 @@ impl Cluster {
             coordinators: self.coordinators(),
             sessions: self.saved.sessions,
             most: self.saved.most,
+            name: self.name(),
         })
     }
     /// #582: names the standby, and gives it this setup, which it goes on with: each time the
@@ -3532,7 +3551,7 @@ impl Cluster {
             println!(
                 "  API: http://{}/v1 (OpenAI's and Anthropic's; Ollama's at /api), model {}",
                 chat_address(),
-                crate::api::words::name(&self.o.model)
+                self.name()
             );
             println!(
                 "  its key (good while the cluster runs here): {}",
@@ -3770,6 +3789,7 @@ impl Cluster {
             revision: saved.revision,
             member: joined.member.clone(),
             coordinators: self.coordinators(),
+            name: self.saved.name.clone(),
         };
         write(&self.state, "join.json", &stage)?;
         fs::remove_file(self.state.join("up.json")).map_err(|e| e.to_string())?;
@@ -3785,6 +3805,7 @@ impl Cluster {
         let site = crate::api::front::Site {
             worker: &self.local.first()?.0,
             dir: &self.o.model,
+            name: self.name(),
             model: &self.saved.manifest,
             context: self.o.context,
             responses: self.o.responses,
@@ -4792,6 +4813,7 @@ impl Joined {
             revision,
             member: self.member.clone(),
             coordinators: plan.coordinators.clone(),
+            name: plan.name.clone(),
         }))
     }
     fn coordinator(&self) -> PathBuf {
@@ -4814,6 +4836,7 @@ impl Joined {
             let site = crate::api::front::Site {
                 worker: &self.worker,
                 dir: &self.o.model,
+                name: crate::api::words::told(&saved.name, &self.o.model),
                 model: &saved.manifest,
                 context: saved.context,
                 responses: self.o.responses,
@@ -5449,6 +5472,7 @@ mod tests {
             level: None,
             most: 1,
             named: true,
+            name: "org/model".into(),
         };
         saved.validate(&o, 2, 2, host).unwrap();
         // (the saved level is the one named, or none is named)
