@@ -2,7 +2,7 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{f32_reference, held_to, kept_apart};
+use super::model::tests::{f32_reference, held_to, kept_apart, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
@@ -94,8 +94,8 @@ fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
     held.told("as released");
 }
 
-/// Each small model at penguin, packed as it loads, and saved at wren; the ones with experts, with Mamba-2 and with linear attention at the two levels between
-/// too: the reference's on the weights the CPU decodes from the same packs.
+/// Each small model at penguin, packed as it loads, and saved at wren; the ones with experts, with Mamba-2 and with linear attention saved at penguin and at the
+/// two levels between too: the reference's on the weights the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
@@ -106,7 +106,7 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
         let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
         penguin.put(dir, &c, &m, off);
         let every = ["qwen35moe", "nemotron_latent"].contains(&name);
-        for level in [Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| every || l == Layout::Int4) {
+        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| every || l == Layout::Int4) {
             let save = dir.join(level.name());
             crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap();
             let c = ModelConfig::load(&save).unwrap();
@@ -121,17 +121,11 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     wren.told("at wren");
 }
 
-/// How far `a` is from `b`, of the largest of `b`.
-fn off(a: &[f32], b: &[f32]) -> f32 {
-    let most = b.iter().fold(0f32, |m, x| m.max(x.abs()));
-    a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / most.max(f32::MIN_POSITIVE)
-}
-
 /// Three users of one model whose prompts come while the others are answered, their rows and chunks in the same passes; then a conversation that goes on from
-/// inside a reply, and one shared into another slot: each sequence's logits are those of its tokens read alone from the start by a model that has nothing else.
-/// Where every pass is computed one way (exact replies) they are the same to the bit. Where a prompt's pass is computed its own way, its sums differ in their
-/// last bits from a reply's: each key and value kept is then held to the other's, element by element, and the logits are within 1e-4 of the largest while every
-/// one of them is the same bf16. A model with recurrent layers goes on from the marked end of its prompt, any other from where it is asked to.
+/// inside a reply, and one shared into another slot. Where every pass is computed one way (exact replies), each sequence's logits, keys and values are to the
+/// bit those of its tokens read alone from the start by a model that has nothing else. Where a prompt's pass is computed its own way, its sums differ in their
+/// last bits from a reply's: each sequence is then held to the reference on its own tokens and on the keys and values it keeps (`slot_held_to`). A model with
+/// recurrent layers goes on from the marked end of its prompt, any other from where it is asked to.
 #[test]
 fn users_and_talks_on_one_model_are_each_their_own() {
     let gpu = Arc::new(Gpu::open().unwrap());
@@ -141,14 +135,14 @@ fn users_and_talks_on_one_model_are_each_their_own() {
             judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
         }
     });
-    println!("rows held to their own pass: {} to the bit, {} in passes of their own way", judged[1], judged[0]);
+    println!("rows held: {} to the bit to their tokens read alone, {} to the reference", judged[1], judged[0]);
     assert!(judged.iter().all(|&n| n >= 100), "{judged:?}");
 }
 
 /// `users_and_talks_on_one_model_are_each_their_own` for the model in `dir`, every pass one way (`exact`) or each its own; how many rows of logits it judged.
 fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize {
     let mut judged = 0;
-    let (mut worst, mut moved) = (0f32, 0);
+    let mut worst = 0f32;
     let name = &format!("{name}{}", if exact { ", exact" } else { "" });
     let c = ModelConfig::load(dir).unwrap();
     let load = || {
@@ -156,17 +150,22 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
         m.set_exact(exact);
         m
     };
-    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, against those tokens read whole)
-    let mut judge = |m: &MetalModel, s: usize, alone: &mut MetalModel, text: &[u32], got: &[f32], what: &str| -> Vec<f32> {
+    let (mut m, mut alone, mut reference) = (load(), load(), reference(dir, &c));
+    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, against those tokens read whole; the logits those give)
+    let mut judge = |m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str| -> Vec<f32> {
+        let what = format!("{name}, {what}");
+        judged += 1;
+        if !exact {
+            let (off, want) = slot_held_to(&mut reference, m, s, text, got, &what);
+            worst = worst.max(off);
+            return want;
+        }
         let want = alone.forward_last(0, text, 0).unwrap();
-        let far = off(got, &want);
-        let other = kept_apart(m, s, alone, &format!("{name}, {what}"));
-        assert!(!exact || (far == 0.0 && other == 0), "{name}, {what}: off its tokens read whole by {far:.2e}, {other} keys and values another bf16");
-        assert!(far <= 1e-4 || other > 0, "{name}, {what}: off its tokens read whole by {far:.2e} with the same keys and values");
-        (worst, moved, judged) = (worst.max(far), moved + other, judged + 1);
+        let bits = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let other = kept_apart(m, s, &alone, &what);
+        assert!(bits == 0 && other == 0, "{what}: {bits} logits and {other} keys and values are not to the bit those of its tokens read whole");
         want
     };
-    let (mut m, mut alone) = (load(), load());
     m.set_users(4).unwrap();
     let lengths = [23usize, 9, 40];
     let mut text: Vec<Vec<u32>> = lengths.iter().enumerate().map(|(s, &n)| (0..n as u32).map(|i| (i * 37 + 11 * s as u32 + 5) % 4000 + 3).collect()).collect();
@@ -194,7 +193,7 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
         }
         for (row, (s, token)) in heads.into_iter().enumerate() {
             let got = ModelStep::logits(&mut m, row).unwrap();
-            let want = judge(&m, s, &mut alone, &text[s], &got, &format!("round {round}, user {s}"));
+            let want = judge(&m, s, &text[s], &got, &format!("round {round}, user {s}"));
             assert_eq!(token, crate::runtime::cpu::largest(&want).token, "{name}, round {round}, user {s}: the token");
             text[s].push(token);
         }
@@ -206,7 +205,7 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
     let mut next = text[0][..lengths[0] + 5].to_vec();
     next.extend((0..21).map(|i| i * 53 % 4000 + 7));
     let got = m.forward_last(0, &next[from..], from).unwrap();
-    judge(&m, 0, &mut alone, &next, &got, &format!("the talk taken up at {from}"));
+    judge(&m, 0, &next, &got, &format!("the talk taken up at {from}"));
     // (and the third's shared into the fourth slot: none of a recurrent model's before the marked position)
     assert_eq!(m.share(2, 3, lengths[2] - 1).unwrap(), if recurs { 0 } else { lengths[2] - 1 }, "{name}: shared before the mark");
     m.reset(3).unwrap();
@@ -214,12 +213,12 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
     let mut other = text[2][..lengths[2]].to_vec();
     other.extend([9u32, 1234, 77]);
     let got = m.forward_last(3, &other[lengths[2]..], lengths[2]).unwrap();
-    judge(&m, 3, &mut alone, &other, &got, "the shared talk");
+    judge(&m, 3, &other, &got, "the shared talk");
     // (the one it came from goes on as it was)
     let last = text[2].len() - 1;
     let got = m.forward_last(2, &text[2][last..], last).unwrap();
-    judge(&m, 2, &mut alone, &text[2], &got, "the talk that was shared");
-    println!("{name}: {judged} rows, the largest distance {worst:.2e}, keys and values another bf16 {moved}");
+    judge(&m, 2, &text[2], &got, "the talk that was shared");
+    println!("{name}: {judged} rows, the largest distance from the f32 reference {worst:.2e}");
     judged
 }
 

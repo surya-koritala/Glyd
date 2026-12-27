@@ -1531,8 +1531,11 @@ impl<'a> Make<'a> {
         let d = self.d * if matches!(b.body, Body::Ngram(_)) { self.at.rows.rows() } else { 1 };
         let (keep, add, from) = match &b.residual {
             // (a parallel block's output: the next block reads this one's normed input, not the residual)
-            Residual::Add | Residual::Parallel => return Ok(self.ops.push(Op::Add { o, by: 1.0, n: d })),
-            Residual::AddScaled(s) => return Ok(self.ops.push(Op::Add { o, by: *s, n: d })),
+            Residual::Add | Residual::Parallel | Residual::AddScaled(_) => {
+                let by = if let Residual::AddScaled(s) = b.residual { s } else { 1.0 };
+                self.ops.push(Op::Add { o, by, n: d });
+                return Ok(());
+            }
             Residual::Mixed { keep, add } => (vec![*keep], vec![*add], X),
             Residual::AddThenScale => {
                 let s = self.r.vector("res_scale", 1)?;

@@ -730,7 +730,7 @@ impl MetalModel {
     }
 
     /// A check's: every pass computed as a reply's rows are, or each its own way.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dev"))]
     pub(crate) fn set_exact(&mut self, on: bool) {
         self.exact = on;
     }
@@ -1514,41 +1514,48 @@ pub(crate) mod tests {
         t
     }
 
-    /// The largest difference of `got` from `want` over `want`'s largest magnitude.
+    /// The largest difference of `got` from `want` over `want`'s largest magnitude. The entries a head never writes (`Head::masked`) are held to be the same
+    /// ones on both sides and are left out: their fill, some 1e38, would be the magnitude every other difference is nothing beside.
     fn rel(got: &[f32], want: &[f32]) -> f32 {
-        crate::runtime::reference::testing::rel(got, want)
+        let fill = |x: &&f32| **x == crate::runtime::kinds::Head::MASKED;
+        assert!(got.iter().map(|x| fill(&x)).eq(want.iter().map(|x| fill(&x))), "the entries the head never writes");
+        let written = |v: &[f32]| v.iter().filter(|x| !fill(x)).copied().collect::<Vec<f32>>();
+        crate::runtime::reference::testing::rel(&written(got), &written(want))
     }
 
-    /// Where the values of the layer of place `at` (from 0) may lie in f32 on Metal beside the reference's: five products a layer before it, and its own.
+    /// Where the values of the layer of place `at` (from 0, among all layers: attention, linear attention, Mamba-2 and convolutions alike) may lie in f32 on
+    /// Metal beside the reference's: five products a layer before it, and its own.
     fn near(at: usize, hidden: usize, row: &[f32]) -> f32 {
         crate::runtime::reference::testing::f32_sums_apart(5 * at + 1, hidden, row.iter().fold(0f32, |a, x| a.max(x.abs())))
     }
 
-    /// The reference's attention layers' caches of the sequence it runs, in order, with their descriptions.
-    fn caches(want: &mut RefModel) -> impl Iterator<Item = (&crate::runtime::kinds::Attn, &mut crate::runtime::reference::attention::KvCache)> {
-        let slot = want.slot.at;
+    /// The reference's attention layers' caches of the sequence it runs, in order, each with its layer's place among all layers and its description.
+    fn caches(want: &mut RefModel) -> impl Iterator<Item = (usize, &crate::runtime::kinds::Attn, &mut crate::runtime::reference::attention::KvCache)> {
+        let (slot, mut layers) = (want.slot.at, 0);
         want.layers.iter_mut().filter_map(move |l| {
+            let at = layers;
+            layers += matches!(l.block.body, Body::Mixer(_)) as usize;
             let Body::Mixer(Mixer::Attention(a)) = &l.block.body else { return None };
             // (an attention that reads another block's keys has none of its own)
             if a.kv_from.is_some() {
                 return None;
             }
             match l.seqs.entry(slot).or_insert_with(|| crate::runtime::reference::SeqState::Attention(Default::default())) {
-                crate::runtime::reference::SeqState::Attention(c) => Some((a, c)),
+                crate::runtime::reference::SeqState::Attention(c) => Some((at, a, c)),
                 _ => None,
             }
         })
     }
 
-    /// What `run` gives of the reference `want` on the tokens that `ms` (a model whole, or its stages in order) ran last in their slot 0, those from
+    /// What `run` gives of the reference `want` on the tokens that `ms` (a model whole, or its stages in order) ran last in their slot `slot`, those from
     /// position `from` on, where each layer goes on from the keys and values that Metal kept of them. A value that lies as near the middle of two bf16 as
     /// the two sides' f32 sums differ is rounded to one here and to the other there, and both are right; so the reference takes Metal's, and no such step is
     /// carried from layer to layer and from token to token: what is left between the two is their f32 arithmetic. Each value taken is held to be a right
     /// rounding of the one the reference itself made in f32 (`testing::rounds_to`, `near`).
-    fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], from: usize, what: &str, run: impl FnOnce(&mut RefModel) -> T) -> T {
-        let (hidden, held) = (want.desc.hidden, ms[0].seqs[0].held);
-        let mut kv = ms.iter().flat_map(|m| &m.seqs[0].kv);
-        for (a, c) in caches(want) {
+    fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, run: impl FnOnce(&mut RefModel) -> T) -> T {
+        let (hidden, held) = (want.desc.hidden, ms[0].seqs[slot].held);
+        let mut kv = ms.iter().flat_map(|m| &m.seqs[slot].kv);
+        for (_, a, c) in caches(want) {
             let (k, v) = kv.next().expect("a layer's keys and values");
             let (k, v, wk, wv) = (k.read::<u16>(), v.read::<u16>(), a.kv_heads * a.head_dim, a.kv_heads * a.v_head_dim);
             let row = |x: &[u16], w: usize, i: usize| x[i * w..(i + 1) * w].iter().map(|&b| crate::hb_codec::f32_of(b)).collect::<Vec<f32>>();
@@ -1557,7 +1564,7 @@ pub(crate) mod tests {
         }
         assert!(kv.next().is_none(), "{what}: a layer of Metal's the reference has not");
         let out = run(want);
-        for (at, (_, c)) in caches(want).enumerate() {
+        for (at, _, c) in caches(want) {
             let made = c.made.take().unwrap();
             assert_eq!((made.len(), c.kept.len(), c.k.len()), (held - from, 0, held), "{what}, layer {at}: the tokens run");
             for (i, (mk, mv)) in made.iter().enumerate() {
@@ -1586,7 +1593,7 @@ pub(crate) mod tests {
         let a = want.forward_last(tokens, 0).unwrap();
         assert_eq!(m.seqs[0].held, tokens.len(), "{what}: the tokens Metal holds");
         let mut moved = Vec::new();
-        for ((k, v), (_, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
+        for ((k, v), (_, _, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
             let other = |kept: &[u16], rows: &[Vec<f32>]| rows.iter().flatten().zip(kept).filter(|(w, b)| **w != crate::hb_codec::f32_of(**b)).count();
             moved.push((other(k.read::<u16>(), &c.k), other(v.read::<u16>(), &c.v), c.k.iter().map(Vec::len).sum::<usize>()));
         }
@@ -1618,7 +1625,7 @@ pub(crate) mod tests {
                 got = m.forward_last(0, part, i * 16).unwrap();
             }
             let (what, mut tokens) = (format!("qk {qk}"), prompt.clone());
-            let mut a = on_the_kept(&mut want_f32, std::slice::from_ref(&m), 0, &what, |r| r.forward_last(&prompt, 0).unwrap());
+            let mut a = on_the_kept(&mut want_f32, std::slice::from_ref(&m), 0, 0, &what, |r| r.forward_last(&prompt, 0).unwrap());
             let mut b = want_rounded.forward_last(&prompt, 0).unwrap();
             let mut worst = (0.0f32, 0.0f32);
             for step in 0..9 {
@@ -1636,7 +1643,7 @@ pub(crate) mod tests {
                 let pos = prompt.len() + step;
                 tokens.push(tg);
                 got = m.forward_last(0, &[tg], pos).unwrap();
-                a = on_the_kept(&mut want_f32, std::slice::from_ref(&m), pos, &what, |r| r.forward_last(&[tg], pos as u32).unwrap());
+                a = on_the_kept(&mut want_f32, std::slice::from_ref(&m), 0, pos, &what, |r| r.forward_last(&[tg], pos as u32).unwrap());
                 b = want_rounded.forward_last(&[tg], pos as u32).unwrap();
             }
         }
@@ -1910,33 +1917,26 @@ pub(crate) mod tests {
         RefModel::load(&d, &src).unwrap()
     }
 
-    /// The keys and values the sequence in slot `s` of `m` holds beside those of the same tokens in slot 0 of `whole`, element by element: each is the other's
-    /// bf16, or the other rounding of two f32 sums as near each other as two ways of a pass's products leave them (`rounds_to`, `near`). How many are not the
-    /// same bf16.
+    /// How many of the keys and values the sequence in slot `s` of `m` holds are another bf16 than those of the same tokens in slot 0 of `whole`.
+    #[cfg(feature = "dev")]
     pub fn kept_apart(m: &MetalModel, s: usize, whole: &MetalModel, what: &str) -> usize {
         let (a, b) = (&m.seqs[s], &whole.seqs[0]);
         assert_eq!((a.held, a.kv.len()), (b.held, b.kv.len()), "{what}: the tokens held and the layers that keep them");
-        let mut other = 0;
         let widths = m.run.iter().filter_map(|s| m.blocks[s.block].kv).map(|(heads, hd, vd)| (heads * hd, heads * vd));
-        for (at, (((k, v), (wk, wv)), wide)) in a.kv.iter().zip(&b.kv).zip(widths).enumerate() {
-            for (name, x, y, width) in [("key", k, wk, wide.0), ("value", v, wv, wide.1)] {
-                let (x, y) = (x.read::<u16>(), y.read::<u16>());
-                for (i, (x, y)) in x.chunks(width.max(1)).zip(y.chunks(width.max(1))).enumerate().take(a.held) {
-                    let row: Vec<f32> = y.iter().map(|&b| crate::hb_codec::f32_of(b)).collect();
-                    let near = 2.0 * near(at, m.desc.hidden, &row);
-                    for (j, (&x, &y)) in x.iter().zip(y).enumerate().filter(|(_, (x, y))| x != y) {
-                        let (x, y) = (crate::hb_codec::f32_of(x), crate::hb_codec::f32_of(y));
-                        // (one step of bf16 at that size, or, close to 0, what the sums themselves are apart)
-                        assert!(
-                            (x - y).abs() <= y.abs() / 128.0 + near,
-                            "{what}, layer {at}, position {i}: the {name}'s entry {j} is kept as {x:e}, and as {y:e} where the tokens are read whole"
-                        );
-                        other += 1;
-                    }
-                }
-            }
-        }
-        other
+        let other = |x: &Buf, y: &Buf, n: usize| x.read::<u16>()[..n].iter().zip(&y.read::<u16>()[..n]).filter(|(x, y)| x != y).count();
+        a.kv.iter().zip(&b.kv).zip(widths).map(|(((k, v), (wk, wv)), (kw, vw))| other(k, wk, a.held * kw) + other(v, wv, a.held * vw)).sum()
+    }
+
+    /// The logits `got` that the sequence in slot `s` of `m` gave after the tokens `text`, beside the reference `want` on those tokens read whole, on the keys
+    /// and values that slot keeps (`on_the_kept`): within 1e-4 of the largest and the same greedy token. The distance, and the reference's logits.
+    #[cfg(feature = "dev")]
+    pub fn slot_held_to(want: &mut RefModel, m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str) -> (f32, Vec<f32>) {
+        want.clear();
+        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| r.forward_last(text, 0).unwrap());
+        let off = rel(got, &a);
+        assert!(off <= 1e-4, "{what}: off the f32 reference by {off:.2e}");
+        assert_eq!(crate::runtime::cpu::largest(got).token, crate::runtime::cpu::largest(&a).token, "{what}: the greedy token");
+        (off, a)
     }
 
     /// `m` against the reference `want` in f32 arithmetic: a prompt of 37 tokens in passes of 16, then eight decode steps; each step's logits within 1e-4
@@ -1949,7 +1949,7 @@ pub(crate) mod tests {
         for (i, part) in prompt.chunks(16).enumerate() {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
-        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
         let (mut worst, mut tokens) = (0.0f32, prompt.clone());
         for pos in prompt.len()..prompt.len() + 9 {
             let off = rel(&got, &a);
@@ -1959,7 +1959,7 @@ pub(crate) mod tests {
             assert_eq!(token, crate::runtime::cpu::largest(&a).token, "{what}, position {pos}: the greedy token");
             tokens.push(token);
             got = m.forward_last(0, &[token], pos).unwrap();
-            a = on_the_kept(want, std::slice::from_ref(m), pos, what, |r| r.forward_last(&[token], pos as u32).unwrap());
+            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| r.forward_last(&[token], pos as u32).unwrap());
         }
         println!("{what}: the largest distance from the f32 reference {worst:.2e}");
         on_its_own(want, m, &tokens, &got, what);
@@ -2114,7 +2114,7 @@ pub(crate) mod tests {
             _ => None,
         };
         let (mut gm, tm) = run(&mut m, &prompt, 0, true);
-        let mut gf = f32_ref.as_mut().map(|f| on_the_kept(f, std::slice::from_ref(&m), 0, "the prompt", |f| f.forward_last(&prompt, 0).unwrap()));
+        let mut gf = f32_ref.as_mut().map(|f| on_the_kept(f, std::slice::from_ref(&m), 0, 0, "the prompt", |f| f.forward_last(&prompt, 0).unwrap()));
         let (mut gc, tc) = run(&mut r, &prompt, 0, true);
         if let Ok(f) = std::env::var("GLYD_METAL_LOGITS") {
             std::fs::write(&f, gm.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
@@ -2145,7 +2145,7 @@ pub(crate) mod tests {
             let (x, t1) = run(&mut m, &[a.token], at, false);
             let (y, t2) = run(&mut r, &[a.token], at, false);
             let step = format!("step {step}");
-            gf = f32_ref.as_mut().map(|f| on_the_kept(f, std::slice::from_ref(&m), at, &step, |f| f.forward_last(&[a.token], at as u32).unwrap()));
+            gf = f32_ref.as_mut().map(|f| on_the_kept(f, std::slice::from_ref(&m), 0, at, &step, |f| f.forward_last(&[a.token], at as u32).unwrap()));
             (gm, gc, sm, sc) = (x, y, sm + t1, sc + t2);
         }
         println!("greedy: {:?} {out:?}", tok.decode(&out));
@@ -2422,7 +2422,7 @@ pub(crate) mod tests {
             for (i, part) in prompt.chunks(16).enumerate() {
                 got = m.forward_last(0, part, i * 16).unwrap();
             }
-            let mut a = on_the_kept(&mut want, std::slice::from_ref(&m), 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+            let mut a = on_the_kept(&mut want, std::slice::from_ref(&m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
             let (mut worst, mut tokens) = (0.0f32, prompt.clone());
             for step in 0..9 {
                 worst = worst.max(rel(&got, &a));
@@ -2432,7 +2432,7 @@ pub(crate) mod tests {
                 let pos = prompt.len() + step;
                 tokens.push(t);
                 got = m.forward_last(0, &[t], pos).unwrap();
-                a = on_the_kept(&mut want, std::slice::from_ref(&m), pos, what, |r| r.forward_last(&[t], pos as u32).unwrap());
+                a = on_the_kept(&mut want, std::slice::from_ref(&m), 0, pos, what, |r| r.forward_last(&[t], pos as u32).unwrap());
             }
             on_its_own(&mut want, &m, &tokens, &got, what);
             println!("{what}: {} bytes held ({held16} as 16-bit), off the reference by at most {worst:.2e}", m.weights_bytes());
@@ -2683,7 +2683,7 @@ pub(crate) mod tests {
                 // (the reference on what the stages kept and handed on: its residual where a stage begins is the row that stage was given, each value a
                 // right rounding of the reference's own, as a kept key is: `on_the_kept`)
                 let reference = |r: &mut RefModel, ms: &[MetalModel], handed: &[Vec<u16>], toks: &[u32], start: usize| -> Vec<Vec<f32>> {
-                    on_the_kept(r, ms, start, &what, |r| {
+                    on_the_kept(r, ms, 0, start, &what, |r| {
                         let (mut n, hidden) = (0usize, r.desc.hidden);
                         r.forward_seen(toks, start as u32, &mut |x: &mut [f32]| {
                             if let Some(c) = at.iter().position(|&b| b == n) {
