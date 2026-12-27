@@ -1,0 +1,1 @@
+- A Mac's GPU reads images: a model's vision tower runs there beside its text, at every level, through every API that takes an image. The server said that the model reads text alone before. Clips of audio are still refused on a Mac, in words.

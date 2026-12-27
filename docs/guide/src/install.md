@@ -56,7 +56,9 @@ Each kind of layer is held to the engine's reference arithmetic on small models,
 Mellum, Nanbeige and MiniCPM have been run on a Mac's GPU so far.
 `glyd fit MODEL` says before a download what each level needs and which of the two runs the model, the GPU or the CPU backend, and why where it
 is the CPU: a kind of layer the Metal backend does not have yet.
-Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
+Images are read on the Mac's GPU too, at every level: the vision tower runs in the 16-bit weights of the release, each of its stages held to the same
+reference on small models. Not read there yet: clips of audio, and pages read by Unlimited OCR's second release. A model whose tower the GPU does not
+run is served for text, says why as it starts, and refuses an image in words. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
 
 - The model and its keys and values are held in the memory the CPU and the GPU share, within the limit macOS gives the GPU; `glyd doctor` shows
   that limit and how to raise it.
