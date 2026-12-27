@@ -651,6 +651,16 @@ fn the_ladder_takes_its_steps_in_order_and_prices_them() {
     assert!(with.steps[1].cost_pct > CONFIRM_COST_PCT && with.steps[1].confirm, "{:?}", with.steps);
     assert!(with.text().contains("dense layers in the computer's memory: the last 2 layers' matrices (2.0 GiB) there"), "{}", with.text());
     assert_eq!(with.json()["steps"][1]["kind"], "dense_in_ram");
+    // (`glyd code` takes the experts alone, at an agent's pace that the plan knows; with the dense layers there too it takes neither, whatever the pace)
+    let asked = |l: &Ladder| Ladder {
+        steps: l.steps.iter().map(|s| Step { confirm: true, ..s.clone() }).collect(),
+        ..go("linnet", base.context, vec![("linnet", Ok(None))])
+    };
+    let (alone, both) = (asked(&without), asked(&with));
+    assert!(alone.for_an_agent(Some(AGENT_PACE)) && !alone.for_an_agent(Some(AGENT_PACE - 0.1)) && !alone.for_an_agent(None));
+    assert!(!both.for_an_agent(Some(200.0)));
+    let unknown = Ladder { steps: vec![Step { unpriced: true, ..alone.steps[0].clone() }], ..asked(&without) };
+    assert!(!unknown.for_an_agent(Some(200.0)));
     // nothing loads: the first refusal, no plan
     let l = go("linnet", 32768, vec![("linnet", Err("first".into())), ("wren", Err("second".into())), ("hummingbird", Err("third".into()))]);
     assert!(l.plan.is_none() && l.refusal.as_ref().is_some_and(|r| r.what == "first") && l.report().contains("no step loads it (first)"));

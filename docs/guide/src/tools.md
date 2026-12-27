@@ -106,14 +106,26 @@ No release of Glyd has Glyd Code yet. Until one has, `glyd code` opens the OpenC
   where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which level, and with how much context; the
   panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
 - **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
-  an agent best first, and asks which. Where there is none, it finds a recent model of Glyd's catalog that fits this computer, and says its name,
-  its licence, how large the download is and about how long it takes. Nothing is downloaded before you say yes.
+  an agent best first, and asks which. Where there is none, it offers the largest recent model of Glyd's catalog that runs well here and comes within an hour
+  over a line of 100 Mbit/s, and says its name, its licence, how large the download is and about how long it takes. A larger one that runs well here too is named
+  beside it. A model runs well where the plan of `glyd fit` has a working pace for it with 32,768 tokens of context, wherever its weights are. Nothing is
+  downloaded before you say yes.
+- **Part of a model in the computer's memory.** A model with experts can keep some of them there. Where the plan keeps a working pace all the same, `glyd code`
+  loads it so, and says it with the speed that is planned. The plan is made again as the model loads: where it does not keep that pace any more, or
+  whole layers would be there, the model is not loaded, and the screen says why. `GLYD_DEGRADE=yes` takes every such step, and `GLYD_DEGRADE=no` none.
 - **A model of your own folder.** A model is a path only where it is written as one: `glyd code ./NAME`, `../NAME`, `~/models/NAME` or a whole path. Any other
   word is a model's name, whatever folders are here.
 - **More than one window.** A second `glyd code`, in another folder or terminal, works on the model that the first one loaded. It stays until the last of them is
   closed. A window opened with `--context N` has a server of its own.
 - **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
   Where a `glyd serve` of yours answers, its one model is the list.
+- **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
+  the size of its download. Choosing one says its licence, where it runs, where it is kept and about how long it takes, and asks. The screen then shows how far
+  the download is, and the model is loaded when it is here. A download that you stop is kept as far as it came, and goes on from there the next time.
+- **No room for it.** Where another model of yours holds the memory, `glyd code` says which one, how much it holds and what lets go of it, and offers to work on that
+  one instead.
+- **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it
+  again.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. The history is shortened before the window is full.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
