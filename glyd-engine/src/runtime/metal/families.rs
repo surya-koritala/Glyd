@@ -2,7 +2,7 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{f32_reference, held_to, kept_apart, slot_held_to};
+use super::model::tests::{f32_reference, head_in_f32, held_to, kept_apart, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
@@ -148,6 +148,7 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
     let load = || {
         let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
         m.set_exact(exact);
+        head_in_f32(&mut m);
         m
     };
     let (mut m, mut alone, mut reference) = (load(), load(), reference(dir, &c));

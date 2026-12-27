@@ -352,6 +352,8 @@ const ATTENTION_QK_NORMS: &[Child] =
 const QKV: &[&str] = &["q_proj", "k_proj", "v_proj"];
 /// The same three as other families name them: Cosmos 3's, Dory's, Inkling's.
 const OTHER_QKV: &[&[&str]] = &[&["to_q", "to_k", "to_v"], &["wq", "wk", "wv"], &["wq_du", "wk_dv", "wv_dv"]];
+/// The queries and keys with the output gate, where a layer's values are a product of another input: Ricursive's value residual.
+const QKG: &[&str] = &["q_proj", "k_proj", "g_proj"];
 const MLP: &[Child] = &[Linear("gate_proj"), Linear("up_proj"), Linear("down_proj")];
 const GATE_UP: &[&str] = &["gate_proj", "up_proj"];
 /// The same two projections where a family names them w1 (the gate) and w3 (the up projection), with w2 the down projection: LFM3's feed-forward.
@@ -2195,6 +2197,19 @@ fn held<'a>(name: &'a str, e: &'a Value, rows: usize, cols: usize, w: &'a [u16])
     Ok(out)
 }
 
+/// Whether `tensors` are what a pack named `name`, of no stack of experts, holds: its module's .weight alone, or a merged group's, every name the key's (q, k,
+/// v; q, k and the output gate; gate, up; a gated delta rule's qkv, z and b, a; w1, w3; an n-gram block's key, value; q, k alone where a layer's values are its keys,
+/// Gemma 4's global layers).
+pub fn own_tensors(name: &str, tensors: &[&str]) -> bool {
+    let (parent, first) = name.rsplit_once('.').unwrap_or(("", name));
+    let are = |g: &[&str]| g.len() == tensors.len() && g.iter().zip(tensors).all(|(c, t)| *t == format!("{parent}.{c}.weight"));
+    match tensors.len() {
+        0 => false,
+        1 => are(&[first]),
+        n => [QKV, QKG, GATE_UP, W1_W3, KEY_VALUE].iter().chain(IN_PROJ).chain(OTHER_QKV).any(|g| g[0] == first && g.len() >= n && are(&g[..n])),
+    }
+}
+
 /// A pack's tensors against glyd.json's sha256: how many.
 fn hashes_match(name: &str, e: &Value, rows: usize, cols: usize, w: &[u16]) -> io::Result<usize> {
     let ts = held(name, e, rows, cols, w)?;
@@ -2389,21 +2404,8 @@ pub fn verify(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Verif
         buffers.extend(layout.buffers().0.iter().map(|(b, _)| format!("{key}{b}")));
         let ts: Vec<&str> =
             e.get("tensors").and_then(Value::as_array).unwrap_or(&[]).iter().map(|t| t.get("name").and_then(Value::as_str).unwrap_or("")).collect();
-        // its own: an experts' weight's name, its module's .weight, a merged group's (q, k, v; gate, up; a gated delta
-        // rule's qkv, z and b, a; w1, w3; an n-gram block's key, value: every name the key's; q, k alone where a layer's values are its keys, Gemma 4's global layers)
-        let (parent, first) = name.rsplit_once('.').unwrap_or(("", name));
-        let own: Vec<String> = match (e.get("experts"), ts.len()) {
-            (Some(_), _) => vec![name.clone()],
-            (None, 1) => vec![format!("{name}.weight")],
-            _ => [QKV, GATE_UP, W1_W3, KEY_VALUE]
-                .iter()
-                .chain(IN_PROJ)
-                .chain(OTHER_QKV)
-                .filter(|g| g[0] == first && g.len() >= ts.len())
-                .flat_map(|g| g[..ts.len()].iter().map(|c| format!("{parent}.{c}.weight")))
-                .collect(),
-        };
-        if ts != own {
+        let own = if e.get("experts").is_some() { ts == [name.as_str()] } else { own_tensors(name, &ts) };
+        if !own {
             return Err(bad(format!("glyd.json: {name}'s tensors are not its own: {:?}", &ts[..ts.len().min(3)])));
         }
         for t in ts {
@@ -3489,12 +3491,14 @@ mod tests {
         merged_verify("model.layers.0.feed_forward", &["w1", "w3"], "w2");
     }
 
-    /// The same of an attention whose queries, keys and values are named otherwise than q_proj, k_proj and v_proj: Cosmos 3's, Dory's, Inkling's.
+    /// The same of an attention whose queries, keys and values are named otherwise than q_proj, k_proj and v_proj: Cosmos 3's, Dory's, Inkling's; and of one that
+    /// merges its output gate with its queries and keys, its values a product of another input: Ricursive's.
     #[test]
     fn merged_queries_keys_and_values_of_other_names_verify() {
         merged_verify("model.layers.0.self_attn", &["to_q", "to_k", "to_v"], "to_out");
         merged_verify("model.layers.0.attention", &["wq", "wk", "wv"], "wo");
         merged_verify("model.layers.0.attn", &["wq_du", "wk_dv", "wv_dv"], "wo_ud");
+        merged_verify("model.layers.0.self_attn", &["q_proj", "k_proj", "g_proj"], "v_proj");
     }
 
     /// The module `m` of a checkpoint saved with its projections `merged` one pack and `alone` its own, verified; and refused with a member renamed.

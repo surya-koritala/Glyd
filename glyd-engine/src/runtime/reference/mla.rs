@@ -35,7 +35,9 @@ use crate::runtime::kinds::{IndexForm, Indexer, Mla, NormKind, Rope};
 /// picks of the queries to come, each query's in turn, in the place of the indexer's own (a check's: another engine's picks, the entries each
 /// query attends to; an empty list: the indexer's own); `picked`: each query's record in turn (`Picked`), where a check reads them. `pool`: with an
 /// indexer of the grouped form (`IndexForm::Grouped`), each closed group's key in turn, made when the group's last token arrived (the tokens' keys in
-/// `ikey` are then the normed keys as they are, and `igate` holds nothing).
+/// `ikey` are then the normed keys as they are, and `igate` holds nothing). Of an attention that keeps bf16 over f32 sums (`Mla::kept`), where a check asks:
+/// `kept`, the latents another engine kept of the tokens to come, which stand in the place of the rounding of the reference's own (none left: its own), and
+/// `made_f32`, each token's before any rounding (as `attention::KvCache`'s `kept` and `made`).
 #[derive(Default)]
 pub struct LatentCache {
     pub pos: Vec<u32>,
@@ -49,6 +51,8 @@ pub struct LatentCache {
     pub lent: std::collections::VecDeque<Vec<usize>>,
     pub take: std::collections::VecDeque<Vec<usize>>,
     pub picked: Option<Vec<Picked>>,
+    pub kept: std::collections::VecDeque<Vec<f32>>,
+    pub made_f32: Option<Vec<Vec<f32>>>,
 }
 
 /// One query's choice by an indexer of its layer's own: the entries it attended to (`picks`: the indexer's own, unless a check gave others), the
@@ -432,7 +436,14 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
             }
             lat.extend(kr_part);
             if m.kept {
-                lat.iter_mut().for_each(|v| *v = super::bf16(*v));
+                if let Some(made) = c.made_f32.as_mut() {
+                    made.push(lat.clone());
+                }
+                lat = match c.kept.pop_front() {
+                    Some(other) if other.len() == lat.len() => other,
+                    Some(other) => return err(format!("MLA: a kept latent of {} values for {}", other.len(), lat.len())),
+                    None => lat.into_iter().map(super::bf16).collect(),
+                };
             }
             c.pos.push(pos);
             c.lat.push(lat);
