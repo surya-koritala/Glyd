@@ -46,6 +46,9 @@ pub struct Entry {
     pub released: Option<String>,
     /// The published packs the model runs from where no level is asked (`"packs"`), where the manifest names them.
     pub packs: Option<Packs>,
+    /// The license, where the manifest names it, and whether the Hub gives the files only to an account that has asked for them.
+    pub license: Option<String>,
+    pub gated: bool,
 }
 
 /// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
@@ -155,7 +158,15 @@ impl Manifest {
                     Some(_) => return Err(format!("{name}:{size}: \"measured\" is null or a path in the repository")),
                 }
                 let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
-                models.push(Entry { size, repo, default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false), released, packs });
+                models.push(Entry {
+                    size,
+                    repo,
+                    default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false),
+                    released,
+                    packs,
+                    license: m.get("license").and_then(|l| l.as_str()).map(str::to_string),
+                    gated: m.get("gated").is_some_and(|g| g.as_bool() != Some(false)),
+                });
             }
             if models.is_empty() || models.iter().filter(|e| e.default).count() != 1 {
                 return Err(format!("{name}: it needs models, and exactly one of them \"default\""));

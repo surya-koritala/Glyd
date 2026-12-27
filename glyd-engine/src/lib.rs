@@ -129,6 +129,8 @@ pub mod hbd_mat;
 pub mod hbg_store;
 #[cfg(feature = "dev")]
 pub mod hbpack;
+#[cfg(feature = "dev")]
+pub mod headbench;
 pub mod held;
 #[cfg(feature = "dev")]
 pub mod heldcheck;

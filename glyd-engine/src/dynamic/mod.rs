@@ -4780,9 +4780,19 @@ impl Dyn {
         Some((k, p))
     }
 
+    /// The same by the tiles that a thread feeds (`DenseHopper::run_head`), 17 to 64 rows of a head that only make guesses.
+    fn head_fed<'a>(&'a self, w: &'a Mat, m: usize, guess: bool) -> Option<(&'a crate::dense_hopper::DenseHopper, &'a PackBuf)> {
+        let Mat::Packed(p) = w else { return None };
+        let k = self.many.as_ref().filter(|k| !self.even_sums() && p.tp_rows == 0 && k.takes_head_fed(&p.pack, m, guess || p.guesses))?;
+        Some((k, p))
+    }
+
     /// A launch of `lin_wide`; false where the matrix's product only rounds.
     unsafe fn wide_rows(&self, w: &Mat, x: u64, m: usize, y: u64, guess: bool) -> Result<bool> {
         let (s, ws) = (self.dev.stream, (self.ws.ptr, self.ws.bytes, self.done.ptr));
+        if let Some((k, p)) = self.head_fed(w, m, guess) {
+            return k.run_head(s, &p.pack, x, (y, crate::dense_hopper::Leaves::Sums), m, &self.ws, &self.done).map(|_| true);
+        }
         if let Some((k, p)) = self.head_many(w, m) {
             return k.run_wide(s, &p.pack, x, y, m, &self.ws, &self.done).map(|_| true);
         }

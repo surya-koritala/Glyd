@@ -1,0 +1,4 @@
+- `glyd code` needs no model's name. It opens on the model it worked on last; the first time it lists the ones on this computer that call tools and fit it, and asks which. Where there is none, it finds a recent model that fits this computer and says its name, its licence, the size of its download and about how long that takes, and downloads it after a yes. `glyd code -- --continue` goes on with this folder's last conversation, with no name either.
+- A second `glyd code` works on the model that the first one loaded, where each window loaded a model of its own. The model stays until the last window is closed.
+- `glyd fit --json` says the model's parameters (`parameters`).
+- For `glyd code` a model is a path only where it is written as one, as in `./NAME`.
