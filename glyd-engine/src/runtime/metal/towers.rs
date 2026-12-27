@@ -3,7 +3,7 @@
 //! reference stage by stage and whole (a Mac's build), and a part that none of them has is not named in `RUNS`.
 use crate::ffi::{err, Result};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Block, Body, ImagePositions, Mixer, PatchEmbed, Residual, Rope, TowerDesc, TowerMixer, TowerOut, VisionDesc};
+use crate::runtime::kinds::{Block, Body, ImagePositions, IndexForm, Mixer, PatchEmbed, Residual, Rope, TowerDesc, TowerMixer, TowerOut, VisionDesc};
 
 /// The parts of a tower the backend runs, each held to the CPU reference in a small tower that has it.
 pub const RUNS: &[&str] = &[
@@ -230,6 +230,12 @@ pub fn way(d: &Described) -> Result<Option<Way>> {
     if turned && d.desc.blocks.iter().any(by_place) {
         return err(format!("{NOT_READ}their rows turn by three positions, and its text scales its queries by one"));
     }
+    if turned && d.desc.blocks.iter().any(by_regions) {
+        return err(format!("{NOT_READ}their rows turn by three positions, and an indexer of its text turns by one"));
+    }
+    if d.desc.embed.per_layer.is_some() {
+        return err(format!("{NOT_READ}each layer of its text has an input of its own made of the token, and a picture's rows are of no token"));
+    }
     if let Some(at) = &before {
         // (the sets go into a residual of one row a token, which nothing at the embedding is made of)
         let plain = |b: &Block| {
@@ -237,7 +243,7 @@ pub fn way(d: &Described) -> Result<Option<Way>> {
             !own && !matches!(b.residual, Residual::Streams(_) | Residual::GatedStreams(_)) && (at.len() == 1 || !matches!(b.residual, Residual::DepthMix(_)))
         };
         let embed = &d.desc.embed;
-        if at.first() != Some(&0) || embed.streams > 1 || embed.per_layer.is_some() || embed.ngram.is_some() || !d.desc.blocks.iter().all(plain) {
+        if at.first() != Some(&0) || embed.streams > 1 || embed.ngram.is_some() || !d.desc.blocks.iter().all(plain) {
             return err(format!("{NOT_READ}their rows go in after the embedding, which other layers of its text are made of"));
         }
         if at.len() > 1 && d.looped.is_some() {
@@ -254,6 +260,11 @@ fn by_place(b: &Block) -> bool {
         Body::Mixer(Mixer::Mla(m)) => m.pos_scale || m.indexer.as_ref().is_some_and(|x| x.pos_scale),
         _ => false,
     }
+}
+
+/// Whether a block's attention chooses closed regions of the sequence, by keys that turn on a table of the indexer's own of one position a token.
+fn by_regions(b: &Block) -> bool {
+    matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.indexer.as_ref().is_some_and(|x| matches!(x.form, IndexForm::Regions { .. })))
 }
 
 /// The rotary of a block's attention.
@@ -480,7 +491,7 @@ pub mod tests {
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_pictures_are_named() {
-        let mut ways = Vec::new();
+        let (mut ways, mut faults) = (Vec::new(), 0);
         for case in crate::logits::SEEING {
             let dir = std::env::temp_dir().join(format!("glyd-metal-ways-{case}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -492,6 +503,7 @@ pub mod tests {
             match (super::super::takes::runs_all(&d), way(&d)) {
                 (Ok(()), Ok(Some(w))) => {
                     println!("WAY {case} | {w:?} | {:?}", index.first());
+                    faults += refused(&d, w.turned);
                     ways.push(w);
                 }
                 (Err(e), w) => println!("WAY {case} | its text: {} | its pictures: {w:?}", e.msg),
@@ -502,6 +514,37 @@ pub mod tests {
         let of = |f: &dyn Fn(&Way) -> bool| ways.iter().filter(|w| f(w)).count();
         let kinds = [of(&|w| w.turned), of(&|w| !w.turned), of(&|w| w.before.is_none()), of(&|w| w.before.as_ref().is_some_and(|b| b.len() > 1))];
         assert!(kinds.iter().all(|&n| n > 0), "turned by three positions, by one, over the embeddings, before later layers: {kinds:?}");
+        assert!(faults > 0, "no text of three positions whose queries are scaled was refused");
+    }
+
+    /// `d`, whose pictures are read, is refused where its text is given what a picture's rows do not go with; how many of these it has the place for.
+    #[cfg(feature = "dev")]
+    fn refused(d: &Described, turned: bool) -> usize {
+        type Fault = fn(&mut Described) -> bool;
+        fn attention(d: &mut Described, f: fn(&mut crate::runtime::kinds::Attn)) -> bool {
+            let mut has = false;
+            for b in &mut d.desc.blocks {
+                if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                    f(a);
+                    has = true;
+                }
+            }
+            has
+        }
+        let faults: [(Fault, &str); 2] = [
+            (|d| attention(d, |a| a.q_pos_scale = Some((2048.0, 0.1))), "its text scales its queries by one"),
+            (|d| attention(d, |a| a.rope.iter_mut().for_each(|r| r.mrope = None)), "a rotary of its text has one"),
+        ];
+        let mut n = 0;
+        for (fault, want) in faults.iter().filter(|_| turned) {
+            let mut of = d.clone();
+            if fault(&mut of) {
+                let e = way(&of).unwrap_err().msg;
+                assert!(e.starts_with(NOT_READ) && e.contains(want), "{e}");
+                n += 1;
+            }
+        }
+        n
     }
 
     /// An attention's indexer, in words.
