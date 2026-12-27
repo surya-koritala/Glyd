@@ -1008,7 +1008,8 @@ mod tests {
     /// with an older copy than one that a machine whose word it has knew of as it gave it. Once one
     /// has given out plans, since most machines follow it, none with a lower number does, but for
     /// the time a coordinator still counts on machines that have just gone. With the links back, the
-    /// highest alone coordinates, and all the machines hear it.
+    /// highest alone coordinates, and all the machines hear it, those too that had heard a standby
+    /// which fewer than half followed and which stood by again.
     #[test]
     fn whatever_the_links_do_one_coordinates_and_no_number_is_used_twice() {
         struct Machine {
@@ -1047,6 +1048,7 @@ mod tests {
             }
         }
         let (mut changes, mut returned, mut restarts, mut both) = (0, 0, 0, 0);
+        let mut by_few = 0;
         for seed in 1..=300u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let (machines, holders) = [(3, 2), (3, 3), (4, 4), (5, 3), (8, 8)][dice.below(5)];
@@ -1080,6 +1082,8 @@ mod tests {
             let mut used = std::collections::BTreeSet::from([1]);
             // the highest number that gave out plans, and since when
             let mut plans = (0, 0);
+            // the numbers of those that fewer than half followed, and that stood by again
+            let mut few = Vec::new();
             for t in 0..900u64 {
                 let now = from + Duration::from_secs(t);
                 if t < 600 && dice.below(12) == 0 {
@@ -1115,6 +1119,9 @@ mod tests {
                         Some((at, epoch)) if t - at >= follow(holders).as_secs() => {
                             (h.epoch, returned) = (epoch, returned + 1);
                             h.waits(r, holders);
+                            if m.iter().any(|m| m.heard == acts) {
+                                few.push(acts);
+                            }
                         }
                         // what the operator does: a change of what a later coordinator must know
                         None if followed && dice.below(20) == 0 => h.edition.change.0 += 1,
@@ -1245,12 +1252,21 @@ mod tests {
             assert_eq!(acts.len(), 1, "seed {seed}: who coordinates: {acts:?}");
             let hears = m.iter().all(|m| m.heard == acts[0] && m.silent < 10);
             assert!(hears, "seed {seed}: a machine hears none, or another");
+            // (its machines go back to no lower one: another goes on above it, with them)
+            let above = few.iter().all(|few| *few < acts[0]);
+            assert!(
+                above,
+                "seed {seed}: {acts:?} is not above {few:?}, that a few heard"
+            );
+            by_few += few.len();
         }
         assert!(changes > 300, "only {changes} took over");
         assert!(returned > 10, "only {returned} stood by again");
+        assert!(by_few > 10, "only {by_few} of them had been heard by a few");
         assert!(restarts > 1000, "only {restarts} programs started again");
         eprintln!(
-            "{changes} took over, {returned} stood by again, {restarts} programs started again"
+            "{changes} took over, {returned} stood by again ({by_few} that a few machines had \
+             heard), {restarts} programs started again"
         );
         eprintln!("a lower one had not noticed yet in {both} seconds");
     }
