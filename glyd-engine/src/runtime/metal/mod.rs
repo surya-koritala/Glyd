@@ -16,7 +16,11 @@ pub mod gpu;
 #[cfg(target_os = "macos")]
 mod launch;
 #[cfg(target_os = "macos")]
+mod memory;
+#[cfg(target_os = "macos")]
 pub mod model;
+#[cfg(target_os = "macos")]
+mod pools;
 #[cfg(target_os = "macos")]
 mod program;
 #[cfg(target_os = "macos")]
@@ -27,6 +31,8 @@ pub mod saved;
 pub mod seam;
 #[cfg(target_os = "macos")]
 pub mod stage;
+#[cfg(target_os = "macos")]
+mod streams;
 
 #[cfg(all(test, feature = "dev", target_os = "macos"))]
 mod families;

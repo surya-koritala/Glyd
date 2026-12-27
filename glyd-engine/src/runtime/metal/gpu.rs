@@ -14,7 +14,8 @@ use std::ops::Range;
 use std::ptr::NonNull;
 
 /// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`), of a mixture of experts, the products
-/// made for speed, attention, the other layer kinds' (`kinds`), and attention's other forms (`forms`).
+/// made for speed, attention, the other layer kinds' (`kinds`), attention's other forms (`forms`), residuals of several rows (`streams`) and a sparse
+/// attention's choice (`pools`).
 pub const SOURCE: &str = concat!(
     include_str!("kernels.metal"),
     "\n",
@@ -28,7 +29,11 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("kinds.metal"),
     "\n",
-    include_str!("forms.metal")
+    include_str!("forms.metal"),
+    "\n",
+    include_str!("streams.metal"),
+    "\n",
+    include_str!("pools.metal")
 );
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
@@ -156,6 +161,15 @@ pub const KERNELS: &[&str] = &[
     "kind_heads",
     "kind_mix_heads",
     "kind_by_pos",
+    "kind_into",
+    "kind_onto",
+    "kind_stream_weights",
+    "kind_depth",
+    "kind_recall",
+    "kind_keep",
+    "kind_pool",
+    "kind_score",
+    "kind_pick",
 ];
 
 /// Those of them that only the form with registers has (`Gpu::registers`).
@@ -917,14 +931,25 @@ impl Pass<'_> {
         self.run("add_scaled", &[Arg::B(x), Arg::B(o), Arg::U32(u(n)?), Arg::F32(s)], over(n))
     }
 
-    /// The rotary of `heads` heads of `hd` values of each of `tokens` tokens of x, the first `dim` of each head (`inv` [dim / 2]), to the positions in `pos`.
+    /// The rotary of `heads` heads of `hd` values of each of `tokens` tokens of x, `dim` of each head from its `at`th on (`inv` [dim / 2]), to the positions
+    /// in `pos`.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope(&mut self, x: &Buf, pos: &Buf, inv: &Buf, heads: usize, hd: usize, dim: usize, style: u32, af: f32, tokens: usize) -> Result<()> {
-        if dim > hd || dim % 2 != 0 {
-            return err(format!("Metal rope: a rotary of {dim} values in heads of {hd}"));
+    pub fn rope(
+        &mut self,
+        x: &Buf,
+        pos: &Buf,
+        inv: &Buf,
+        (heads, hd, at): (usize, usize, usize),
+        dim: usize,
+        style: u32,
+        af: f32,
+        tokens: usize,
+    ) -> Result<()> {
+        if at.checked_add(dim).is_none_or(|end| end > hd) || dim % 2 != 0 || style > 3 {
+            return err(format!("Metal rope: a rotary of {dim} values from the {at}th on in heads of {hd}, in pairs of style {style}"));
         }
         need("rope", &[(x, 0, sz(&[4, tokens, heads, hd]), "values"), (pos, 0, sz(&[4, tokens]), "positions"), (inv, 0, sz(&[4, (dim / 2)]), "frequencies")])?;
-        let a = [Arg::B(x), Arg::B(pos), Arg::B(inv), Arg::U32(u(heads)?), Arg::U32(u(hd)?), Arg::U32(u(dim)?), Arg::U32(style), Arg::F32(af)];
+        let a = [Arg::At(x, 4 * at), Arg::B(pos), Arg::B(inv), Arg::U32(u(heads)?), Arg::U32(u(hd)?), Arg::U32(u(dim)?), Arg::U32(style), Arg::F32(af)];
         self.run("rope", &a, (heads, tokens, 1))
     }
 

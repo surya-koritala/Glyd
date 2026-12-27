@@ -7,7 +7,8 @@
 //! keys and values for the whole context, made the first time the slot is used, and where the model has recurrent layers their states (`States`).
 use super::gpu::{cache_rows, Buf, Gpu, HeadRule};
 use super::launch::Stretch;
-use super::program::{every_expert, lower, Around, Batch, Block, NormW, Place, Roles, Scratch, Seen, X};
+use super::memory::Memory;
+use super::program::{every_expert, lower, Around, Batch, Block, Many, NormW, Place, Roles, Scratch, Seen, X};
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
@@ -15,7 +16,8 @@ use super::STATE_SETS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{ModelDesc, Rounding};
+use crate::runtime::describe::Source;
+use crate::runtime::kinds::{Body, Collapse, Mixer, ModelDesc, Norm, Rounding};
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
 use crate::sched::{Finish, Launched, ModelStep, PrefillJob, Reply, Row, Sample, Samples};
@@ -88,6 +90,8 @@ struct Flight {
     token: Buf,
     pos: Buf,
     after: Buf,
+    /// The tokens' rows of each of the model's n-gram memories (`Memory::rows`).
+    memo: Vec<Buf>,
     /// The head's products of the rows asked, and the largest logit of each as the GPU found it (`Pass::largest`): the token, the logit.
     logits: Buf,
     chosen: Buf,
@@ -108,13 +112,14 @@ const FLIGHTS: usize = 2;
 const NOT_AFTER: u32 = u32::MAX;
 
 impl Flight {
-    /// Of passes of up to `rows` tokens, `heads` of them asked for logits of `width` entries.
-    fn new(gpu: &Gpu, rows: usize, heads: usize, width: usize) -> Result<Flight> {
+    /// Of passes of up to `rows` tokens, `heads` of them asked for logits of `width` entries; `memo`: the values a token's rows of each n-gram memory take.
+    fn new(gpu: &Gpu, rows: usize, heads: usize, width: usize, memo: &[usize]) -> Result<Flight> {
         let f = |n: usize| gpu.buffer(4 * n.max(1));
         Ok(Flight {
             token: f(rows)?,
             pos: f(rows)?,
             after: f(rows)?,
+            memo: memo.iter().map(|n| f(rows * n)).collect::<Result<_>>()?,
             logits: f(heads * width)?,
             chosen: f(heads)?,
             largest: f(heads)?,
@@ -125,13 +130,16 @@ impl Flight {
     }
 }
 
-/// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), its recurrent layers' states, its
+/// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), what its sparse attentions choose
+/// by (`Block::index`), its recurrent layers' states, its tokens where the model has an n-gram memory (those past `held` of a text it no longer has), its
 /// next position, and the tokens of its prompt, which a window that keeps the prompt reads (`ModelStep::prompt_len`; None: not told, every token the prompt's).
 #[derive(Default)]
 struct Seq {
     held: usize,
     prompt: Option<usize>,
     kv: Vec<(Buf, Buf)>,
+    index: Vec<Buf>,
+    text: Vec<u32>,
     states: States,
 }
 
@@ -254,6 +262,8 @@ pub struct MetalModel {
     /// What a pass runs before the first block and after the last.
     around: Around,
     blocks: Vec<Block>,
+    /// The n-gram memories, each block's and the embedding's.
+    memories: Vec<Memory>,
     /// The blocks in the order a pass runs them: `blocks` in order, a looped run's as often as it runs (each time with keys and values of its own).
     run: Vec<Step>,
     /// The model's layer of each block held (a whole model's: the block's own number).
@@ -282,19 +292,21 @@ pub struct MetalModel {
 }
 
 /// A block a pass of the GPU runs, in order: which of the blocks held, whether the residual goes through the final norm before it (the first block of a
-/// looped run's later pass, `Between::FinalNorm`), which of a sequence's keys and values it reads (`Seq::kv`), and where its states begin among the sequence's.
+/// looped run's later pass, `Between::FinalNorm`), which of a sequence's keys and values it reads (`Seq::kv`), and where its states and its index caches begin
+/// among the sequence's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Step {
     block: usize,
     renorm: bool,
     kv: usize,
     states: usize,
+    index: usize,
 }
 
 /// The steps of `order` (each a block and whether the residual is normed before it): each pass of a block has keys and values, and states, of its own; an attention
 /// that shares an earlier block's reads those of the block's last pass before it.
 fn steps(order: impl Iterator<Item = (usize, bool)>, blocks: &[Block]) -> Result<Vec<Step>> {
-    let (mut kv, mut states, mut last) = (0, 0, std::collections::HashMap::new());
+    let (mut kv, mut states, mut index, mut last) = (0, 0, 0, std::collections::HashMap::new());
     order
         .map(|(block, renorm)| {
             let b = &blocks[block];
@@ -302,10 +314,11 @@ fn steps(order: impl Iterator<Item = (usize, bool)>, blocks: &[Block]) -> Result
                 Some(j) => *last.get(&j).ok_or_else(|| Error(format!("block {block}: no keys and values in block {j}, which it shares")))?,
                 None => kv,
             };
-            let step = Step { block, renorm, kv: at, states };
+            let step = Step { block, renorm, kv: at, states, index };
             last.insert(block, at);
             kv += b.kv.is_some() as usize;
             states += b.states.len();
+            index += b.index.len();
             Ok(step)
         })
         .collect()
@@ -342,7 +355,7 @@ impl MetalModel {
             Weights::Saved => super::saved::packs_of(&gpu, dir, &ck, &places(&d), &|n| keep(n)).map_err(what)?,
             Weights::Penguin => Self::penguin_packs(&gpu, &d, &src, &|n| keep(n)).map_err(|e| e.context(&label))?,
         };
-        let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, cut).map_err(what)?;
+        let mut m = Self::from_parts_cut(gpu, &d, (&src, Some(&ck)), packed, ctx, cut).map_err(what)?;
         m.eos_of(dir, c);
         Ok((m, layouts))
     }
@@ -407,7 +420,7 @@ impl MetalModel {
         d.check(&names, false).map_err(what)?;
         let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
         let src = |name: &str| n.tensor(name);
-        let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
+        let mut m = Self::from_parts_cut(gpu, &d, (&src, None), packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
         m.eos_of(dir, c);
         Ok((m, widths))
     }
@@ -467,15 +480,15 @@ impl MetalModel {
 
     /// `from_described`, the matrices `packed` names (by tensor) taken as they are on the GPU and not read from `src`.
     fn from_parts(gpu: Arc<Gpu>, d: &Described, src: Tensors, packed: std::collections::HashMap<String, Lin>, ctx: usize) -> Result<MetalModel> {
-        Self::from_parts_cut(gpu, d, src, packed, ctx, Cut::WHOLE)
+        Self::from_parts_cut(gpu, d, (src, None), packed, ctx, Cut::WHOLE)
     }
 
     /// `from_parts` of the layers `cut` holds: their blocks' tensors read, the embedding where the stage embeds or its head is tied to it, the final
-    /// norm and the head where it is the last.
+    /// norm and the head where it is the last. An n-gram memory's tables stay in the files of the checkpoint where there is one.
     pub fn from_parts_cut(
         gpu: Arc<Gpu>,
         d: &Described,
-        src: Tensors,
+        (src, ck): (Tensors, Option<&glyd_gpu::safetensors::Checkpoint>),
         mut packed: std::collections::HashMap<String, Lin>,
         ctx: usize,
         cut: Cut,
@@ -549,7 +562,10 @@ impl MetalModel {
             }
             false => None,
         };
+        // (the gated mix norms each stream before it, by the final norm's weight, and nothing after it)
+        let mixed = desc.head.collapse == Collapse::GatedMix;
         let final_norm = match cut.last {
+            true if mixed => Some(NormW::new(&gpu, &Norm::IDENTITY, None, None, dm, 1, dm)?),
             true => {
                 let w = if d.final_norm.is_empty() { None } else { Some(get(&d.final_norm)?.1) };
                 Some(NormW::new(&gpu, &desc.final_norm, w, None, dm, 1, dm).map_err(|e| e.context("the final norm"))?)
@@ -559,19 +575,39 @@ impl MetalModel {
         if !cut.whole() && Around::beside(&desc) {
             return err("a model whose layers read what is made at its embedding, in stages");
         }
-        let own: Vec<_> = d.extra.iter().filter(|(role, _)| !role.starts_with("logit_")).cloned().collect();
+        let mut own: Vec<_> = d.extra.iter().filter(|(role, _)| !role.starts_with("logit_") && role != "ngram").cloned().collect();
+        if mixed && cut.last {
+            own.push(("final_norm".into(), Source::Tensor(d.final_norm.clone())));
+        }
+        let mut memories = Vec::new();
+        if let (Some(g), true) = (&desc.embed.ngram, cut.first) {
+            memories.push(Memory::of_embedding(g, dm, &d.extra, src, ck)?);
+        }
         let around = Around::of(&desc, Roles::new(&gpu, &own, &mut packed, src)?, cut.first, cut.last)?;
         // (each block's launches, its tensors read as they are made; a block of another block's keys names it by its place among those held)
         let first = (0..d.blocks.len()).position(held).unwrap_or(0);
         let mut blocks = Vec::with_capacity(desc.blocks.len());
         let layer_of: Vec<usize> = (0..d.blocks.len()).filter(|&i| held(i)).map(|i| of_layer[i]).collect();
+        // (the choice a latent attention leaves for one after it that shares it: a list for every head, by blocks of so many positions)
+        let mut lent = None;
         for (i, (b, roles)) in desc.blocks.iter().zip(&d.blocks).enumerate().filter(|(i, _)| held(*i)) {
             let what = |e: Error| e.context(&format!("block {i}"));
             let at = Place {
                 after_parallel: i > 0 && desc.blocks[i - 1].residual == crate::runtime::kinds::Residual::Parallel,
                 layered: desc.embed.per_layer.map_or((0, 0), |l| (l.layers, l.dim)),
+                rows: Many::of(&desc, i),
+                ctx,
+                lent,
             };
-            let mut made = lower(dm, b, at, Roles::new(&gpu, roles, &mut packed, src).map_err(what)?).map_err(what)?;
+            // (what an n-gram memory's tables hold is the host's)
+            let on_gpu: Vec<_> = roles.iter().filter(|(r, _)| r != "ngram" && r != "ngram_map").cloned().collect();
+            if let Body::Ngram(n) = &b.body {
+                memories.push(Memory::of_block(blocks.len(), n, roles, src, ck).map_err(what)?);
+            }
+            if let Body::Mixer(Mixer::Mla(a)) = &b.body {
+                lent = a.indexer.as_ref().and_then(|x| if x.shared { lent } else { Some((1, x.block.max(1))) });
+            }
+            let mut made = lower(dm, b, at, Roles::new(&gpu, &on_gpu, &mut packed, src).map_err(what)?).map_err(what)?;
             made.kv_from = match made.kv_from {
                 Some(j) if !held(j) => return err(format!("block {i}: it reads the keys of block {j}, which another stage holds")),
                 j => j.map(|j| j - first),
@@ -604,6 +640,7 @@ impl MetalModel {
             cut,
             around,
             blocks,
+            memories,
             run,
             layer_of,
             embed,
@@ -636,7 +673,8 @@ impl MetalModel {
     }
 
     fn flights_of(&self, rows: usize, heads: usize) -> Result<Vec<Flight>> {
-        (0..FLIGHTS).map(|_| Flight::new(&self.gpu, rows, heads, self.head_width())).collect()
+        let memo: Vec<usize> = self.memories.iter().map(Memory::width).collect();
+        (0..FLIGHTS).map(|_| Flight::new(&self.gpu, rows, heads, self.head_width(), &memo)).collect()
     }
 
     /// Exact replies held on this GPU before anything is served with them: a sequence's logits after a prompt, and after a token of its reply, are to the bit
@@ -708,7 +746,7 @@ impl MetalModel {
         for (i, (b, &at)) in self.blocks.iter().zip(&self.layer_of).enumerate() {
             let passes = self.run.iter().filter(|s| s.block == i).count();
             out[at].0 += b.bytes();
-            out[at].1 += 4 * b.kv_values() * passes;
+            out[at].1 += (4 * b.kv_values() + b.index.iter().map(|&(per, w)| (4 * w).div_ceil(per.max(1))).sum::<usize>()) * passes;
             out[at].2 += b.state_bytes() * passes;
         }
         (out, self.embed.as_ref().map_or(0, Lin::bytes), self.head.as_ref().map_or(0, Lin::bytes))
@@ -717,8 +755,9 @@ impl MetalModel {
     /// The bytes every slot's keys and values hold, and those of their recurrent states.
     pub fn cache_bytes(&self) -> (u64, u64) {
         let bytes = |b: &Buf| b.bytes() as u64;
-        let kv = self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| bytes(k) + bytes(v)).sum();
-        (kv, self.seqs.iter().flat_map(|s| &s.states.sets).flat_map(|s| &s.1).map(bytes).sum())
+        let kv: u64 = self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| bytes(k) + bytes(v)).sum();
+        let index: u64 = self.seqs.iter().flat_map(|s| &s.index).map(bytes).sum();
+        (kv + index, self.seqs.iter().flat_map(|s| &s.states.sets).flat_map(|s| &s.1).map(bytes).sum())
     }
 
     pub fn vocab(&self) -> usize {
@@ -828,6 +867,7 @@ impl MetalModel {
             // (an attention that keeps its latents alone has no values: a buffer cannot be empty)
             let two = |(n, hd, vd): (usize, usize, usize)| Ok((self.gpu.buffer(2 * rows * n * hd)?, self.gpu.buffer((2 * rows * n * vd).max(2))?));
             self.seqs[slot].kv = self.in_order().filter_map(|b| b.kv).map(two).collect::<Result<_>>()?;
+            self.seqs[slot].index = self.in_order().flat_map(|b| b.index_bytes(rows)).map(|n| self.gpu.buffer(n)).collect::<Result<_>>()?;
         }
         if self.recurs() && self.seqs[slot].states.sets.is_empty() {
             let set = || self.in_order().flat_map(|b| &b.states).map(|&n| self.gpu.buffer(4 * n)).collect::<Result<Vec<Buf>>>();
@@ -854,7 +894,8 @@ impl MetalModel {
 
     /// The bytes one slot's keys and values take (made at its first pass: every attention the stage runs, the whole context, bf16), and its recurrent states'.
     pub fn slot_bytes(&self) -> (u64, u64) {
-        let kv = self.in_order().map(|b| (2 * cache_rows(self.ctx) * b.kv_values()) as u64).sum();
+        let rows = cache_rows(self.ctx);
+        let kv = self.in_order().map(|b| (2 * rows * b.kv_values() + b.index_bytes(rows).sum::<usize>()) as u64).sum();
         (kv, (STATE_SETS * self.in_order().map(Block::state_bytes).sum::<usize>()) as u64)
     }
 
@@ -1001,6 +1042,32 @@ impl MetalModel {
                 .collect::<Result<Vec<_>>>()?,
             false => vec![(0, 0); runs.len()],
         };
+        // (the tokens of an n-gram memory: those the sequences hold, and the pass's, which the host has to know)
+        let mut memo = vec![Vec::new(); self.memories.len()];
+        if !self.memories.is_empty() {
+            let StageIn::Tokens(tokens) = &input else { return err("a model with an n-gram memory runs whole: it reads the tokens") };
+            if tokens.len() != t || !after.is_empty() {
+                return err("a pass of a model with an n-gram memory whose tokens the pass before it still chooses");
+            }
+            let mut at = 0;
+            for r in runs {
+                let held = self.seqs[r.slot].text.get(..r.start);
+                let held = held.ok_or_else(|| Error(format!("a pass from position {} on, where the tokens before it are not held", r.start)))?;
+                let text = [held, &tokens[at..at + r.len]].concat();
+                self.memories.iter().zip(&mut memo).try_for_each(|(m, out)| m.rows(&text, r.start, out))?;
+                at += r.len;
+            }
+        }
+        let texts: Vec<Vec<u32>> = match (&input, self.memories.is_empty()) {
+            (StageIn::Tokens(tokens), false) => runs
+                .iter()
+                .scan(0, |at, r| {
+                    *at += r.len;
+                    Some(tokens[*at - r.len..*at].to_vec())
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let s = &mut self.scratch;
         // (what the first launch embeds: None on a later stage, whose residual is the boundary it is given)
         let embed = match (input, self.cut.first, &self.embed) {
@@ -1027,6 +1094,7 @@ impl MetalModel {
             (StageIn::Rows(_), _, _) => return err("the first stage takes tokens, not a boundary"),
         };
         self.flights[now].pos.write(0, &pos);
+        self.flights[now].memo.iter_mut().zip(&memo).for_each(|(b, rows)| b.write(0, rows));
         if !after.is_empty() {
             let mut from = vec![NOT_AFTER; t];
             after.iter().for_each(|&(i, row)| from[i] = row as u32);
@@ -1052,9 +1120,11 @@ impl MetalModel {
                 Some(*at - r.len..*at)
             })
             .collect();
-        let batch = |runs| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs };
+        // (block `at`'s rows of its n-gram memory, or the embedding's)
+        let memo = |at: Option<usize>| self.memories.iter().position(|m| m.block == at).and_then(|i| f.memo.get(i));
+        let batch = |runs, memo| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs, memo };
         if embed.is_some() {
-            self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new())))?;
+            self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new(), memo(None))))?;
         }
         for step in &self.run {
             // (a looped run's next pass: the residual through the final norm, in place)
@@ -1070,13 +1140,15 @@ impl MetalModel {
                     let two = at(from).zip(at(to)).ok_or_else(|| Error("a slot's states for fewer blocks than the model's".into()))?;
                     Ok(Stretch { at: rows.start, tokens: r.len, from: two.0, to: two.1, fresh: r.start == 0 })
                 });
-                seen.push(Seen { rows: rows.clone(), prompt: q.prompt.unwrap_or(ctx), kv: q.kv.get(step.kv), states: states.collect::<Result<_>>()? });
+                let index = q.index.get(step.index..step.index + block.index.len()).unwrap_or(&[]);
+                let (prompt, states) = (q.prompt.unwrap_or(ctx), states.collect::<Result<_>>()?);
+                seen.push(Seen { rows: rows.clone(), start: r.start, prompt, kv: q.kv.get(step.kv), states, index });
             }
-            let batch = batch(seen);
+            let batch = batch(seen, memo(Some(step.block)));
             block.ops.iter().try_for_each(|o| o.launch(&mut p, s, &batch))?;
         }
         if self.cut.last {
-            self.around.last.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new())))?;
+            self.around.last.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new(), None)))?;
         }
         // (the last stage: the rows asked, the final norm, the head's product, and each row's largest where the GPU applies the head's rule)
         if let (true, false, Some(fw)) = (self.cut.last, heads.is_empty(), &self.final_norm) {
@@ -1094,6 +1166,11 @@ impl MetalModel {
         let f = &mut self.flights[now];
         (f.pass, f.heads) = (Some(pass), heads.len());
         self.next = (now + 1) % FLIGHTS;
+        for (r, text) in runs.iter().zip(texts) {
+            let q = &mut self.seqs[r.slot];
+            q.text.truncate(r.start);
+            q.text.extend(text);
+        }
         for (r, (_, to)) in runs.iter().zip(sets) {
             let q = &mut self.seqs[r.slot];
             q.held = r.start + r.len;
@@ -1153,9 +1230,10 @@ impl ModelStep for MetalModel {
         let step = self.launch(rows, jobs)?;
         self.finish(step)
     }
-    /// The next pass is launched while one runs, where the GPU itself finds each row's largest logit (`head_rule`) for the next pass to read.
+    /// The next pass is launched while one runs, where the GPU itself finds each row's largest logit (`head_rule`) for the next pass to read; not where the
+    /// host reads the tokens too (an n-gram memory's rows).
     fn overlaps(&self) -> bool {
-        self.cut.whole() && self.head_rule().is_some()
+        self.cut.whole() && self.head_rule().is_some() && self.memories.is_empty()
     }
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Launched> {
         let (mut tokens, mut runs, mut heads, mut after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1250,6 +1328,12 @@ impl ModelStep for MetalModel {
                 d.write(0, &src.read::<u16>()[..n * width]);
             }
         }
+        // (what a sparse attention chooses by: a row a position, or a pool's whose positions are all shared)
+        let kept: Vec<(usize, usize)> = self.in_order().flat_map(|b| b.index.clone()).collect();
+        for ((src, d), (per, w)) in self.seqs[f].index.iter().zip(dst.index.iter_mut()).zip(kept) {
+            d.write(0, &src.read::<f32>()[..n / per.max(1) * w]);
+        }
+        dst.text = self.seqs[f].text.get(..n).map(<[u32]>::to_vec).unwrap_or_default();
         if let Some(i) = set {
             for (src, d) in self.seqs[f].states.sets[i].1.iter().zip(dst.states.sets[0].1.iter_mut()) {
                 d.write(0, src.read::<f32>());
@@ -2510,7 +2594,7 @@ pub(crate) mod tests {
         bounds
             .iter()
             .map(|&(a, b)| {
-                let mut m = MetalModel::from_parts_cut(gpu.clone(), d, src, HashMap::new(), 256, Cut::of(a, b, nl).unwrap()).unwrap();
+                let mut m = MetalModel::from_parts_cut(gpu.clone(), d, (src, None), HashMap::new(), 256, Cut::of(a, b, nl).unwrap()).unwrap();
                 m.chunk = 16;
                 m
             })
@@ -2668,7 +2752,7 @@ pub(crate) mod tests {
         assert!(msg(st[1].stage(0, StageIn::Rows(&[0; 256 * 16]), 0, HEAD_ROWS + 1)).contains("1 to 8"));
         assert!(st[0].forward_last(0, &[1], 0).unwrap_err().msg.contains("through `stage`"));
         assert!(Cut::of(2, 2, 3).is_err() && Cut::of(1, 4, 3).is_err());
-        assert!(MetalModel::from_parts_cut(gpu.clone(), &d, &src, HashMap::new(), 64, Cut { layers: (2, 5), first: false, last: true }).is_err());
+        assert!(MetalModel::from_parts_cut(gpu.clone(), &d, (&src, None), HashMap::new(), 64, Cut { layers: (2, 5), first: false, last: true }).is_err());
         // (the sequence goes on from where a refused pass left it; a reset starts it again)
         assert!(matches!(st[0].stage(0, StageIn::Tokens(&[1, 2]), 0, 1).unwrap(), StageOut::Rows(r) if r.len() == 512));
         assert_eq!(st[0].held_at(0), 2);

@@ -38,8 +38,17 @@ inline float erfc_of(float z) {
 // tanh, which is 1 to a float's last place long before its argument's exponentials leave a float's range.
 inline float tanh_of(float x) { return tanh(clamp(x, -20.0f, 20.0f)); }
 
+// The E4M3 value nearest x, a tie to the even one: its values from 2^-6 on have three bits after the first, those below are 2^-9 apart, the largest is 448.
+inline float e4m3_of(float x) {
+    float a = fabs(x), step = exp2(-9.0f);
+    if (a >= 448.0f) return copysign(448.0f, x);
+    if (a >= 0.015625f) step = as_type<float>((as_type<uint>(a) & 0x7f800000u) - (3u << 23));
+    return copysign(rint(a / step) * step, x);
+}
+
 // An activation by its number (launch.rs `Through`): 0 the value itself, 1 sigmoid, 2 SiLU, 3 GELU by tanh, 4 GELU, 5 x sigmoid(1.702 x), 6 relu squared,
-// 7 situ's gate factor (beta n[0]), 8 the sharpened SwiGLU's (alpha n[0]), 9 the xIELU (alpha_p, alpha_n, beta, eps).
+// 7 situ's gate factor (beta n[0]), 8 the sharpened SwiGLU's (alpha n[0]), 9 the xIELU (alpha_p, alpha_n, beta, eps), 10 x rounded to
+// bf16, 11 x rounded to E4M3.
 inline float activation(uint f, float x, constant float* n) {
     switch (f) {
         case 1: return sigmoid_of(x);
@@ -60,6 +69,8 @@ inline float activation(uint f, float x, constant float* n) {
             float ap = softplus_of(n[0]), an = n[2] + softplus_of(n[1]);
             return x > 0.0f ? ap * x * x + n[2] * x : (expm1_of(min(x, n[3])) - x) * an + n[2] * x;
         }
+        case 10: return gq_bf(gq_round(x));
+        case 11: return e4m3_of(x);
         default: return x;
     }
 }
@@ -96,12 +107,15 @@ kernel void kind_mix(device const float* a [[buffer(0)]], device const float* p 
     if (i < n) out[i] = a[i % of] * p[i] + b[i % of] * q[i];
 }
 
-// Columns `at` to `at` + W of each of R rows of x [R, S] into the columns from `to` on of out [R, S2]. Groups (ceil(R W / 32)).
-struct PartP { uint rows, wide, stride, at, into, to; };
+// Columns `at` to `at` + W of each of R rows of x [R, S] into the columns from `to` on of out [R, S2] (`plus`: added to what is there). Groups (ceil(R W / 32)).
+struct PartP { uint rows, wide, stride, at, into, to, plus; };
 kernel void kind_part(device const float* x [[buffer(0)]], device float* out [[buffer(1)]], constant PartP& p [[buffer(2)]],
                       uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
     uint i = g.x * 32 + l;
-    if (i < p.rows * p.wide) out[(ulong)(i / p.wide) * p.into + p.to + i % p.wide] = x[(ulong)(i / p.wide) * p.stride + p.at + i % p.wide];
+    if (i >= p.rows * p.wide) return;
+    device float* to = out + (ulong)(i / p.wide) * p.into + p.to + i % p.wide;
+    float v = x[(ulong)(i / p.wide) * p.stride + p.at + i % p.wide];
+    *to = p.plus != 0 ? *to + v : v;
 }
 
 // Every norm of a row of D values of x into y (in place where they are one buffer), by its kind: 0 RMS, 1 L2 (the sum's root in the mean's place), 2 LayerNorm
@@ -141,32 +155,32 @@ kernel void kind_norm(device const float* x [[buffer(0)]], device const float* w
     }
 }
 
-// The causal convolution of each of C channels over T tokens of one sequence: y[t, c] = F(bias[c] + sum_j w[c, j] x[t - (K - 1) + j, c]), the taps oldest
-// first, plus x[t, c] over `by` where `residual`; the inputs before the run's first token are the sequence's last K - 1, `from` [C, K - 1] oldest first
-// (`fresh`: its first tokens, before which there is none). F: 0 none, 2 SiLU. `heads` not 0: each token has taps of its own beside w, own [T, heads, K] the
+// The causal convolution of each of C channels over T tokens of one sequence: y[t, c] = F(bias[c] + sum_j w[c, j] x[t - (K - 1 - j) L, c]), the taps oldest
+// first and L tokens apart, plus x[t, c] over `by` where `residual`; the inputs before the run's first token are the sequence's last (K - 1) L, `from`
+// [C, (K - 1) L] oldest first (`fresh`: its first tokens, before which there is none). F: 0 none, 2 SiLU. `heads` not 0: each token has taps of its own beside w, own [T, heads, K] the
 // latest first, one for each of the C / heads channels of a head. Groups (ceil(C / 32), T).
-struct ConvP { uint C, K, T, fresh, act, bias, residual, heads; float by; };
+struct ConvP { uint C, K, T, fresh, act, bias, residual, heads, L; float by; };
 kernel void kind_conv(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* bias [[buffer(2)]],
                       device const float* from [[buffer(3)]], device float* y [[buffer(4)]], constant ConvP& p [[buffer(5)]],
                       device const float* own [[buffer(6)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    uint c = g.x * 32 + l, t = g.y, h = p.K - 1;
+    uint c = g.x * 32 + l, t = g.y, h = (p.K - 1) * p.L;
     if (c >= p.C) return;
     if (p.heads != 0) own += ((ulong)t * p.heads + c / (p.C / p.heads)) * p.K;
     float a = p.bias != 0 ? bias[c] : 0.0f;
     for (uint j = 0; j < p.K; j++) {
-        // (tap j reads the token h - j back)
-        float v = t + j >= h ? x[(ulong)(t + j - h) * p.C + c] : (p.fresh != 0 ? 0.0f : from[(ulong)c * h + t + j]);
-        a += (p.heads != 0 ? w[(ulong)c * p.K + j] + own[h - j] : w[(ulong)c * p.K + j]) * v;
+        uint back = (p.K - 1 - j) * p.L;
+        float v = t >= back ? x[(ulong)(t - back) * p.C + c] : (p.fresh != 0 ? 0.0f : from[(ulong)c * h + h + t - back]);
+        a += (p.heads != 0 ? w[(ulong)c * p.K + j] + own[p.K - 1 - j] : w[(ulong)c * p.K + j]) * v;
     }
     if (p.act == 2) a = a * sigmoid_of(a);
     y[(ulong)t * p.C + c] = p.residual != 0 ? (a + x[(ulong)t * p.C + c]) / p.by : a;
 }
 
-// The state `kind_conv`'s run leaves: each channel's last K - 1 inputs, oldest first, `to` [C, K - 1], from the run's and, where it is shorter, the state
+// The state `kind_conv`'s run leaves: each channel's last (K - 1) L inputs, oldest first, `to` [C, (K - 1) L], from the run's and, where it is shorter, the state
 // before it. Groups (ceil(C / 32)).
 kernel void kind_conv_keep(device const float* x [[buffer(0)]], device const float* from [[buffer(1)]], device float* to [[buffer(2)]],
                            constant ConvP& p [[buffer(3)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    uint c = g.x * 32 + l, h = p.K - 1;
+    uint c = g.x * 32 + l, h = (p.K - 1) * p.L;
     if (c >= p.C) return;
     for (uint i = 0; i < h; i++)
         to[(ulong)c * h + i] = p.T + i >= h ? x[(ulong)(p.T + i - h) * p.C + c] : (p.fresh != 0 ? 0.0f : from[(ulong)c * h + p.T + i]);

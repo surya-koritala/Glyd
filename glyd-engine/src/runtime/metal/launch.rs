@@ -16,6 +16,10 @@ impl Through {
     /// The value itself.
     pub const ITSELF: Through = Through { f: 0, num: [0.0; 4] };
 
+    /// The bf16 nearest a value, and the E4M3.
+    pub const ROUNDED: Through = Through { f: 10, num: [0.0; 4] };
+    pub const E4M3: Through = Through { f: 11, num: [0.0; 4] };
+
     /// The activation `a` (the xIELU by its four numbers, `xielu`, which are its MLP's roles).
     pub fn of(a: Act, xielu: Option<[f32; 4]>) -> Result<Through> {
         let (f, num) = match a {
@@ -97,19 +101,20 @@ pub struct NormShape {
 }
 
 /// A causal convolution a channel (`kind_conv`): the channels, the taps, what its sum goes through (0 nothing, 2 SiLU); with `residual` the input is added
-/// and the sum divided by it.
+/// and the sum divided by it. The taps read tokens `apart` from one another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConvShape {
     pub channels: usize,
     pub taps: usize,
     pub act: u32,
     pub residual: Option<f32>,
+    pub apart: usize,
 }
 
 impl ConvShape {
     /// The values a sequence keeps: each channel's last inputs.
     pub fn state(&self) -> usize {
-        self.channels * self.taps.saturating_sub(1)
+        self.channels * self.taps.saturating_sub(1) * self.apart
     }
 }
 
@@ -245,13 +250,15 @@ impl Pass<'_> {
         self.run("kind_mix", &[Arg::B(a), Arg::B(p), Arg::B(b), Arg::B(q), Arg::B(out), Arg::U32(u(n)?), Arg::U32(u(of)?)], over(n))
     }
 
-    /// `wide` columns of `rows` rows of x (rows of `from.0` values, the columns from `from.1` on) put into out's (rows of `to.0`, from `to.1` on).
-    pub fn part(&mut self, x: &Buf, from: (usize, usize), out: &Buf, to: (usize, usize), rows: usize, wide: usize) -> Result<()> {
+    /// `wide` columns of `rows` rows of x (rows of `from.0` values, the columns from `from.1` on) put into out's (rows of `to.0`, from `to.1` on); `plus`:
+    /// added to what is there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn part(&mut self, x: &Buf, from: (usize, usize), out: &Buf, to: (usize, usize), rows: usize, wide: usize, plus: bool) -> Result<()> {
         if wide == 0 || [from, to].iter().any(|&(stride, at)| at.checked_add(wide).is_none_or(|e| e > stride)) {
             return err(format!("Metal kind_part: {wide} columns of rows of {from:?} into rows of {to:?}"));
         }
         need("kind_part", &[(x, 0, sz(&[4, rows, from.0]), "input"), (out, 0, sz(&[4, rows, to.0]), "output")])?;
-        let words = [u(rows)?, u(wide)?, u(from.0)?, u(from.1)?, u(to.0)?, u(to.1)?];
+        let words = [u(rows)?, u(wide)?, u(from.0)?, u(from.1)?, u(to.0)?, u(to.1)?, plus as u32];
         self.run("kind_part", &[Arg::B(x), Arg::B(out), Arg::Words(&words)], over(rows * wide))
     }
 
@@ -277,8 +284,8 @@ impl Pass<'_> {
     /// first, one row for all of a head's channels.
     #[allow(clippy::too_many_arguments)]
     pub fn conv(&mut self, c: &ConvShape, x: &Buf, w: &Buf, bias: Option<&Buf>, own: Option<(&Buf, usize)>, y: &Buf, s: &Stretch) -> Result<()> {
-        let ConvShape { channels, taps, act, residual } = *c;
-        if channels == 0 || taps == 0 || !matches!(act, 0 | 2) || residual.is_some_and(|r| r <= 0.0) || std::ptr::eq(x, y) {
+        let ConvShape { channels, taps, act, residual, apart } = *c;
+        if channels == 0 || taps == 0 || apart == 0 || !matches!(act, 0 | 2) || residual.is_some_and(|r| r <= 0.0) || std::ptr::eq(x, y) {
             return err(format!("Metal kind_conv: {c:?} (into its own input: {})", std::ptr::eq(x, y)));
         }
         let (at, n) = (sz(&[4, s.at, channels]), sz(&[4, s.tokens, channels]));
@@ -302,6 +309,7 @@ impl Pass<'_> {
             bias.is_some() as u32,
             residual.is_some() as u32,
             u(heads)?,
+            u(apart)?,
             residual.unwrap_or(1.0).to_bits(),
         ];
         let wide = channels.div_ceil(LANES);

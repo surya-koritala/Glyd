@@ -184,6 +184,15 @@ impl Form {
 }
 
 impl HostTable {
+    /// The table whose rows are those of the checkpoint's tensors `members`, one after another, each of `cols` values (a backend's with no packs of its own
+    /// beside it: Metal's).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn of(ck: &Checkpoint, members: Vec<String>, cols: usize) -> Result<HostTable> {
+        let rows_of = |m: &String| ck.get(crate::formats::q4_beside(ck, m).as_deref().unwrap_or(m)).and_then(|(_, t)| t.shape.first().copied());
+        let rows = members.iter().map(|m| rows_of(m).unwrap_or(0) as usize).sum();
+        Self::open(ck, &Item { members, rows, cols }, &mut HashMap::new())
+    }
+
     /// Item `it` of `ck` (its members matrices of its columns, stacked: each bf16, or at 4 bits beside its name), the files mapped through `maps` (one mapping
     /// a file), their bytes read at random.
     pub(super) fn open(ck: &Checkpoint, it: &Item, maps: &mut HashMap<PathBuf, Arc<Mapping>>) -> Result<HostTable> {
@@ -321,7 +330,7 @@ impl HostTable {
 
     /// Rows `ids` one after another into `out`, bf16 (a stored form decoded). An FP8 row a value of which is not finite (a NaN byte or scale, a product past
     /// bf16's range) is refused, as the GPU's load refuses the table.
-    pub(super) fn gather(&self, ids: &[u64], out: &mut [u8]) -> Result<()> {
+    pub(crate) fn gather(&self, ids: &[u64], out: &mut [u8]) -> Result<()> {
         if let Some(&r) = ids.iter().find(|&&r| r as usize >= self.rows) {
             return err(format!("row {r} of a table of {}", self.rows));
         }
