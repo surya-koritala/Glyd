@@ -92,6 +92,39 @@ pub mod tls {
 }
 
 pub(crate) const PAGE: &str = include_str!("../data/chat.html");
+/// The page's line about where the model runs, as `page_for` finds it.
+const WHERE: &str = "<p id=\"where\"></p>";
+
+/// The chat page for a reader who asked for it at the address `host` (the request's Host). Under its box it says where the model runs, so far as that is known to
+/// be so: on the reader's own computer, which nothing typed leaves, or on the computer of that name. The first is `data-here` alone, which the page's script shows
+/// where the browser has the page open at this computer's own address. It says neither at that address where the server was started over SSH (`far`): that reader
+/// may be at the other end of a tunnel.
+pub(crate) fn page_for(host: &str, far: bool) -> String {
+    let name = hostname(host);
+    let plain = !name.is_empty() && name.len() <= 253 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b));
+    let line = match is_loopback_addr(&name) {
+        true if far => return PAGE.to_string(),
+        true => "<p id=\"where\" data-here=\"The model runs on this computer. Nothing you type leaves it.\"></p>".to_string(),
+        false if plain => format!("<p id=\"where\">The model runs on {}. What you type goes to that computer.</p>", name.trim_matches(['[', ']'])),
+        false => return PAGE.to_string(),
+    };
+    PAGE.replacen(WHERE, &line, 1)
+}
+
+/// Whether this server was started from an SSH session.
+pub(crate) fn over_ssh() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+}
+
+/// The page's letters, those of Glyd Code's page (Inter 4 and OpenMono, their Latin parts; both under the SIL Open Font License, NOTICE): the file at the address
+/// `path`, for the page of a server and of the service.
+pub(crate) fn font(path: &str) -> Option<&'static [u8]> {
+    match path {
+        "/fonts/inter.woff2" => Some(include_bytes!("../data/fonts/inter.woff2")),
+        "/fonts/openmono.woff2" => Some(include_bytes!("../data/fonts/openmono.woff2")),
+        _ => None,
+    }
+}
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
 
@@ -1022,7 +1055,7 @@ fn key_digest(key: &str) -> [u8; 32] {
 }
 
 /// The page's own headers: what a script in it may load and be framed by (itself only), no sniffing, no referrer.
-pub(crate) const PAGE_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
+pub(crate) const PAGE_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; font-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
 
 /// A JSON string literal.
 pub fn jstr(s: &str) -> String {
@@ -1757,12 +1790,15 @@ fn routed(sh: &Shared, images: &[Arc<crate::vision::Image>], said: Option<bool>)
     Ok(())
 }
 
-/// The model as OpenAI's list has it, and as Anthropic's does (`type`, `display_name`, `created_at`): the one object serves the clients of both.
+/// The model as OpenAI's list has it, and as Anthropic's does (`type`, `display_name`, `created_at`): the one object serves the clients of both. The name to
+/// display is the catalog's, where it has one.
 fn model_json(name: &str, window: usize) -> String {
+    static CATALOG: std::sync::OnceLock<crate::models::Manifest> = std::sync::OnceLock::new();
     let created = now();
     format!(
-        "{{\"id\":{0},\"object\":\"model\",\"created\":{created},\"owned_by\":\"glyd\",\"max_model_len\":{window},\"type\":\"model\",\"display_name\":{0},\"created_at\":\"{1}\"}}",
+        "{{\"id\":{},\"object\":\"model\",\"created\":{created},\"owned_by\":\"glyd\",\"max_model_len\":{window},\"type\":\"model\",\"display_name\":{},\"created_at\":\"{}\"}}",
         jstr(name),
+        jstr(&crate::models::shown(name, CATALOG.get_or_init(crate::models::Manifest::load))),
         rfc3339(created)
     )
 }
@@ -5229,16 +5265,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/") | ("GET" | "HEAD", "/index.html") => {
             // (a page given with the server, read for each request: its own headers, since it loads its files from /web/)
             let (page, headers) = match PAGE_DIR.get() {
-                Some(d) => {
-                    (std::fs::read(d.join("chat.html")).unwrap_or_else(|e| format!("<p>{}: {e}</p>", d.join("chat.html").display()).into_bytes()).into(), "")
-                }
-                None => (std::borrow::Cow::Borrowed(PAGE.as_bytes()), PAGE_HEADERS),
+                Some(d) => (std::fs::read(d.join("chat.html")).unwrap_or_else(|e| format!("<p>{}: {e}</p>", d.join("chat.html").display()).into_bytes()), ""),
+                None => (page_for(&req.host, over_ssh()).into_bytes(), PAGE_HEADERS),
             };
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{headers}{cors}Connection: close\r\n\r\n", page.len());
             if s.write_all(head.as_bytes()).is_ok() && req.method == "GET" {
                 s.write_all(&page).ok();
             }
         }
+        ("GET", p) if font(p).is_some() => respond_with(&mut *s, 200, "font/woff2", &cors, font(p).unwrap_or_default()),
         ("GET", p) if p.starts_with("/web/") && PAGE_DIR.get().is_some() => {
             // (a file of the page's: a plain name, no path)
             let f = &p[5..];
@@ -8595,11 +8630,93 @@ pub(crate) mod tests {
         let (st, head, body) = ask(addr, "GET", "/", &[("Host", &host)]);
         assert_eq!(st, 200);
         assert!(body.contains("<html") || body.contains("<!DOCTYPE") || body.contains("<!doctype"));
-        for want in ["content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", "x-content-type-options: nosniff", "referrer-policy: no-referrer"] {
+        assert_eq!(body, page_for(&host, over_ssh()));
+        for want in ["content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; font-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", "x-content-type-options: nosniff", "referrer-policy: no-referrer"] {
             assert!(head.contains(want), "{want} in {head}");
         }
         let (st, head, body) = ask(addr, "HEAD", "/", &[("Host", &host)]);
         assert_eq!((st, body.as_str(), head.contains("content-length")), (200, "", true));
+        // (its letters: each file that the page names is this server's own, and no address of another computer is in the page's style)
+        let style = &PAGE[PAGE.find("<style>").unwrap()..PAGE.find("</style>").unwrap()];
+        let named: Vec<&str> = style.split("url(").skip(1).filter_map(|s| s.split(')').next()).collect();
+        assert_eq!(named, ["/fonts/inter.woff2", "/fonts/openmono.woff2"]);
+        assert!(!style.contains("http"));
+        for f in named {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(format!("GET {f} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            let head = String::from_utf8_lossy(&got[..got.len().min(400)]).to_lowercase();
+            assert!(head.starts_with("http/1.1 200") && head.contains("content-type: font/woff2") && got.ends_with(font(f).unwrap()), "{f}: {head}");
+            assert!(font(f).unwrap().starts_with(b"wOF2"), "{f}");
+        }
+        assert_eq!(ask(addr, "GET", "/fonts/another.woff2", &[("Host", &host)]).0, 404);
+        // (their owners are named where the licence asks for it, with its text)
+        let notice = include_str!("../../NOTICE");
+        for of in ["The Inter Project Authors", "Renzhi Li", "Ahmed Hatem", "2026, Anomaly", "SIL OPEN FONT LICENSE Version 1.1", "PERMISSION AND CONDITIONS"] {
+            assert!(notice.contains(of), "{of}");
+        }
+    }
+
+    /// The page says where the model runs, and that nothing typed leaves the reader's computer only to one who asked at that computer's own address: a reader on
+    /// another computer is told which one has the model, and one who may be at the end of an SSH tunnel is told nothing. A name that is not one is not repeated.
+    #[test]
+    fn the_page_says_where_the_model_runs_to_whoever_reads_it() {
+        let line = |host: &str, far: bool| {
+            let page = page_for(host, far);
+            assert_eq!(page.matches("id=\"where\"").count(), 1);
+            page.split_once("<p id=\"where\"").unwrap().1.split_once("</p>").unwrap().0.to_string()
+        };
+        // (nothing stands there for a reader at this computer until the script has looked at the address in the browser)
+        for here in ["localhost:8000", "127.0.0.1:8000", "[::1]:8000", "localhost"] {
+            assert_eq!(line(here, false), " data-here=\"The model runs on this computer. Nothing you type leaves it.\">", "{here}");
+            assert_eq!(line(here, true), ">", "{here}");
+        }
+        let script = PAGE.split_once("const where = ").unwrap().1;
+        assert!(
+            script.starts_with(
+                "$('#where'), at = location.hostname, here = /^(localhost|.+\\.localhost|127(\\.\\d{1,3}){3}|\\[::1\\])$/.test(at);\n\
+                 if (where.dataset.here) where.textContent = here ? where.dataset.here : 'The model runs on ' + at + '. What you type goes to that computer.';\n"
+            ),
+            "the promise is shown without a look at the address"
+        );
+        assert_eq!(PAGE.matches("dataset.here").count(), 2);
+        for (there, name) in
+            [("gpu-box.lan:8000", "gpu-box.lan"), ("192.168.1.5:8000", "192.168.1.5"), ("[fd00::5]:8000", "fd00::5"), ("glyd.example.com", "glyd.example.com")]
+        {
+            for far in [false, true] {
+                assert_eq!(line(there, far), format!(">The model runs on {name}. What you type goes to that computer."), "{there}");
+            }
+        }
+        for none in ["", "<script>alert(1)</script>", "a b", "x\"y"] {
+            assert_eq!(line(none, false), ">", "{none}");
+        }
+        // (and over the wire, from a server that is open to the network)
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let addr = listen("127.0.0.1:0", "m", 4096, None, false, tx).unwrap();
+        let page = ask(addr, "GET", "/", &[("Host", "192.168.1.5:8000")]).2;
+        assert!(page.contains("The model runs on 192.168.1.5. What") && !page.contains("Nothing you type leaves"));
+    }
+
+    /// The list of models has the catalog's name of the one that is served, for a program and for the page to show; its id is as it was.
+    #[test]
+    fn a_model_is_shown_by_the_catalogs_name() {
+        let shown = |name: &str| {
+            let v = json::parse(&model_json(name, 4096)).unwrap();
+            assert_eq!(v.get("id").and_then(Value::as_str), Some(name));
+            v.get("display_name").and_then(Value::as_str).unwrap().to_string()
+        };
+        for (name, short) in [
+            ("ibm-granite/granite-4.2-3b", "granite4.2:3b"),
+            ("ibm-granite/granite-4.2-3b:wren", "granite4.2:3b:wren"),
+            ("ibm-granite/granite-4.2-3b:penguin", "granite4.2:3b"),
+            ("glyd/granite-4.2-3b-linnet", "granite4.2:3b:linnet"),
+            ("org/another", "org/another"),
+            ("org/another:kestrel", "org/another:kestrel"),
+            ("my-own-name", "my-own-name"),
+        ] {
+            assert_eq!(shown(name), short, "{name}");
+        }
     }
 
     /// A server that is open to the network (a bound address that is not this computer's own, which it needs a key or `--insecure-no-auth` to start on): the Host is any name the computer has, but CORS is off, there is

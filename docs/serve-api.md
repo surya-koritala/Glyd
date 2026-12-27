@@ -526,12 +526,17 @@ nothing is kept for a conversation's next turn.
 
 ## The chat page
 
-`GET /` is a chat page, the one `glyd run` opens: a conversation with the model served, its thinking folded away, and Markdown with tables,
-quotes and lists, drawn as text and never as HTML. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
+`GET /` is a chat page, in the look of Glyd Code's, light or dark as the computer is set: a box to type in with the model's name in it (the
+catalog's, where it has one), a button for a new chat, and one menu for all else (whether the model thinks before it answers, the speed, the
+computer's figures). It says that nothing typed leaves the computer only where it is read at the computer that has the model; opened from another
+one, it names the one that has it. It draws a conversation with the
+model served, its thinking folded away, and Markdown with tables, quotes and lists, as text and never as HTML. Its two typefaces come from the
+same server (`/fonts/`), so it needs no network. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
 Code switch between them); a finished ` ```html ` or ` ```svg ` block has Preview, which runs it in a frame sandboxed to its scripts alone: no
 same origin (it reaches neither the page, its storage nor the server), no network (`connect-src 'none'`, under the page's own policy of inline
-scripts and styles), no forms. A script error in it is said under it, with Ask to fix. Each answer says how long its first words took and its
-tokens a second. Stats shows, once a second while it is open, the tokens written a second, the GPU's load, memory, temperature and power
+scripts and styles), no forms. A script error in it is said under it, with Ask to fix. An answer has Copy under it, and with "Speed under each
+answer" on also how long its first words took and its tokens a second. "The computer's figures, live" shows, once a second while it is on, the
+tokens written a second, the GPU's load, memory, temperature and power
 (through nvidia-smi), the CPU, the RAM and the disk's reads (through /proc, on Linux), each with its last two minutes, and the requests running
 and waiting.
 
@@ -711,7 +716,7 @@ a `thinking` block with an empty signature, which this server cannot make; else 
 server holds of its prompt whatever it marks. A request with a marker has what it leaves held before other requests' for the marker's time (5 minutes, an hour with
 `ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
 `content_block_stop`, `message_delta` (the `stop_reason`: `end_turn`, `max_tokens`, `stop_sequence` with the string, `tool_use`; the usage) and `message_stop`, with a `ping` while a request waits for its turn. Errors are
-`{"type": "error", "error": {"type", "message"}}` (`invalid_request_error`, `authentication_error`, `not_found_error`, `api_error`). `/v1/models` carries `type`, `display_name` and `created_at` beside OpenAI's fields.
+`{"type": "error", "error": {"type", "message"}}` (`invalid_request_error`, `authentication_error`, `not_found_error`, `api_error`). `/v1/models` carries `type`, `display_name` (the catalog's name of the model, where it has one) and `created_at` beside OpenAI's fields.
 
 ## /api (Ollama)
 
