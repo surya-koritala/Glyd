@@ -721,6 +721,18 @@ fn describe(repo: &str, m: &Manifest) -> (String, Option<String>) {
     ("penguin".to_string(), m.name_of(repo))
 }
 
+/// The name that a person is shown for the model `name` (a repo or a short name, with or without a level): the catalog's, with its level where that is not
+/// penguin; `name` as it is where the catalog has none.
+pub fn shown(name: &str, m: &Manifest) -> String {
+    let (repo, tag) = levels::split_tag(name);
+    let (level, short) = describe(repo, m);
+    match (short, tag.unwrap_or(level)) {
+        (None, _) => name.to_string(),
+        (Some(n), level) if level == "penguin" => n,
+        (Some(n), level) => format!("{n}:{level}"),
+    }
+}
+
 /// The models in the Hub's cache `cache`, the least repo first.
 pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
     let Ok(rd) = std::fs::read_dir(cache) else { return Vec::new() };
