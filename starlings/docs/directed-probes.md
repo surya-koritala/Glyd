@@ -2,7 +2,7 @@
 
 GLY-174 adds a real signed-proof/mTLS transfer path with explicit background daemon
 activation/status and typed placement-input fixture replay. This does not close M2.
-It serves NVIDIA-only/Mac-only placement and the later matched Exo scoreboard.
+It serves NVIDIA-only/Mac-only placement and the later matched scoreboard.
 No mixed hardware, mobile or Pi capability is inferred by the protocol.
 
 Use a separately budgeted `PeerListener` for probes; persistent registry heartbeats
@@ -48,8 +48,7 @@ drain, revocation or offline status withdraws them. Server observations retain
 daemon-owned capture age and verify live membership/epoch before publication.
 
 Loopback software tests are actual authenticated socket transfers but do not
-establish physical LAN performance, a new model/backend qualification or an Exo
-scoreboard win. Device/LAN workloads,
+establish physical LAN performance or a new model/backend qualification. Device/LAN workloads,
 downloads and spend require separately reviewed bounded approval.
 
 ## Explicit daemon workflow

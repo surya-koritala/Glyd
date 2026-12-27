@@ -2,7 +2,7 @@
 //! project it is opened in.
 
 use super::Stop;
-use std::ffi::OsString;
+use crate::own_folder::{self, is_a_path};
 use std::path::{Path, PathBuf};
 
 /// A name is a name whatever folders are here; a path is a whole one.
@@ -10,13 +10,6 @@ use std::path::{Path, PathBuf};
 pub(super) enum Model {
     Name(String),
     At(PathBuf),
-}
-
-/// Whether `word` is written as a path: a whole one, or one that begins with `./`, `../` or `~/` (on Windows with a drive, and with `\` for `/` too).
-fn is_a_path(word: &str, windows: bool) -> bool {
-    let word = if windows { word.replace('\\', "/") } else { word.to_string() };
-    let drive = windows && matches!(word.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic());
-    drive || ["/", "./", "../", "~/"].iter().any(|b| word.starts_with(b))
 }
 
 /// `at` is there, with the level that may stand after it (`./NAME:wren`) or without.
@@ -75,92 +68,15 @@ impl Model {
     }
 }
 
-/// The variables that name a folder or a file, besides those of the flags (`GLYD_` and the flag's name).
-const PLACES: [&str; 20] = [
-    "GLYD_CACHE",
-    "GLYD_MODELS",
-    "GLYD_CODE_PROGRAM",
-    "GLYD_GPU_LIB",
-    "GLYD_BESIDE",
-    "GLYD_UPDATE_DIR",
-    "HF_HOME",
-    "HF_HUB_CACHE",
-    "HUGGINGFACE_HUB_CACHE",
-    "HF_TOKEN_PATH",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    "HOME",
-];
-
-/// The variables with a place that is not a whole path, each with the whole one that it is from the folder `from`.
-fn whole(var: &dyn Fn(&str) -> Option<OsString>, from: &Path) -> Vec<(String, OsString)> {
-    let flags = crate::cmdtable::FLAGS.iter().filter(|f| ["FILE", "DIR", "PATH"].contains(&f.value)).map(|f| f.env());
-    let all = PLACES.iter().map(|p| p.to_string()).chain(flags);
-    let one = |k: String| -> Option<(String, OsString)> {
-        let said = var(&k).filter(|v| !v.is_empty())?;
-        let stays = match k.as_str() {
-            // (no file; and a library by its name alone, which the system looks for)
-            "GLYD_CONFIG" => said == "none",
-            "GLYD_GPU_LIB" => Path::new(&said).components().count() == 1,
-            _ => false,
-        };
-        // (SSL_CERT_DIR is a list of folders, as PATH is)
-        let parts: Vec<PathBuf> = if k == "SSL_CERT_DIR" { std::env::split_paths(&said).collect() } else { vec![PathBuf::from(&said)] };
-        if stays || parts.iter().all(|p| p.is_absolute()) {
-            return None;
-        }
-        Some((k, std::env::join_paths(parts.iter().map(|p| from.join(p))).unwrap_or_else(|_| from.join(&said).into())))
-    };
-    all.filter_map(one).collect()
-}
-
 /// This process goes to the folder of this account's own files, and with it all that it starts there: `glyd fit`, `pull`, `serve` and the service take a word for a
-/// path where such a folder is beside them, and beside them is then nothing of the project. The agent alone is started in the project (`Agent::opened`).
-pub(super) fn leave_the_project(from: &Path) -> Result<(), Stop> {
-    for (k, v) in whole(&|k| std::env::var_os(k), from) {
-        std::env::set_var(k, v);
-    }
-    let to = crate::service::state_dir();
-    if !to.is_absolute() {
-        return Err(Stop::Why("this account has no home folder (HOME is not set), and Glyd keeps its own files there".into()));
-    }
-    std::fs::create_dir_all(&to).and_then(|_| std::env::set_current_dir(&to)).map_err(|e| Stop::Why(format!("{}: {e}", to.display())))
+/// path where such a folder is beside them, and beside them is then nothing of the project. The agent alone is started in the project (`Agent::opened`). With a line for the person, where there is one.
+pub(super) fn leave_the_project() -> Result<Option<String>, Stop> {
+    Ok(own_folder::go(&mut [])?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_word_is_a_path_only_where_it_is_written_as_one() {
-        for (word, unix, windows) in [
-            ("Qwen/Qwen4-35B-A3B", false, false),
-            ("qwen3.8:27b", false, false),
-            ("a:8b", false, false),
-            ("models/mine", false, false),
-            (".hidden", false, false),
-            ("~me/x", false, false),
-            ("s3://bucket/model", false, false),
-            ("/models/mine", true, true),
-            ("./mine", true, true),
-            ("../mine:wren", true, true),
-            ("~/mine", true, true),
-            (r".\mine", false, true),
-            (r"..\mine", false, true),
-            (r"C:\models\mine", false, true),
-            ("c:/models/mine", false, true),
-            (r"\\server\models", false, true),
-        ] {
-            assert_eq!((is_a_path(word, false), is_a_path(word, true)), (unix, windows), "{word}");
-        }
-    }
 
     #[test]
     fn a_folder_by_a_models_name_is_only_told_of() {
@@ -188,36 +104,5 @@ mod tests {
         // (a server that calls its model by a path: that one is the server's)
         assert_eq!([name.to_keep(false, &whole), name.to_keep(false, "./mine")], [None, None]);
         assert_eq!((Model::of_kept(&whole), Model::of_kept("./mine")), (Model::At(at), Model::Name("./mine".into())));
-    }
-
-    #[test]
-    fn a_place_said_from_the_folder_here_is_the_same_place_from_another() {
-        let from = std::env::temp_dir();
-        let var = |k: &str| -> Option<OsString> {
-            Some(match k {
-                "HF_HOME" => "models".into(),
-                "GLYD_CACHE" => from.join("kept").into(),
-                "GLYD_CONFIG" => "none".into(),
-                "GLYD_GPU_LIB" => "libglyd.so".into(),
-                "GLYD_CHAT_TEMPLATE" => "t/x.jinja".into(),
-                "GLYD_LORA_DIR" => "adapters".into(),
-                "XDG_STATE_HOME" => "".into(),
-                "SSL_CERT_DIR" => std::env::join_paths([from.join("a"), "b".into()]).unwrap(),
-                _ => return None,
-            })
-        };
-        let mut all = whole(&var, &from);
-        all.sort();
-        let certificates = std::env::join_paths([from.join("a"), from.join("b")]).unwrap();
-        let of = |k: &str, v: OsString| (k.to_string(), v);
-        assert_eq!(
-            all,
-            [
-                of("GLYD_CHAT_TEMPLATE", from.join("t/x.jinja").into()),
-                of("GLYD_LORA_DIR", from.join("adapters").into()),
-                of("HF_HOME", from.join("models").into()),
-                of("SSL_CERT_DIR", certificates)
-            ]
-        );
     }
 }

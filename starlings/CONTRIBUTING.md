@@ -4,7 +4,7 @@ Read the selected Linear issue, docs/architecture.md, docs/decisions.md and
 spec/README.md before editing. Use Ponytail to guide new code from the first line,
 changes and complexity review. Prefer the standard library and direct code;
 use established parsers, canonicalizers and cryptography at trust boundaries.
-Do not copy Exo or private Glyd implementation. Preserve the undecided license.
+Do not copy another project's or private Glyd implementation. Preserve the undecided license.
 
 Work on a task branch from current main, use signed-off commits, review the full
 diff, and open a PR. Require all checks on the latest head and an up-to-date branch.
