@@ -79,7 +79,6 @@ pub fn taken() -> Vec<(String, Value)> {
 }
 
 /// A new folder for the small model `name`.
-#[cfg(target_os = "macos")]
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -100,9 +99,67 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     dir
 }
 
-/// The small models that run whose penguin the packer writes as a save too, a dense one and one of experts: any other family's penguin is its release's own
-/// files, packed as they load.
-pub const SAVED_AT_PENGUIN: &[&str] = &["dense", "mellum"];
+/// Wrong kernels the checks have to see: the small model that has the kind, what is wrong, a kernel's words and what stands in their place.
+pub const PLANTS: &[(&str, &str, &str, &str)] = &[
+    ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
+    ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
+    ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + h + t - back]);", "0.0f : 0.0f);"),
+    ("qwen35", "an L2 norm over the mean", ": 1.0f / sqrt((p.kind == 1 ? s : s / float(p.D))", ": 1.0f / sqrt((s / float(p.D))"),
+    ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
+    ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
+    ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
+    ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
+    ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
+    ("ergo", "every expert's output by the first one's weight", "row[i] * r * w[(ulong)e * D + i]", "row[i] * r * w[i]"),
+    ("ling", "a group of experts too many", "if (before >= p.keep) r[i]", "if (before > p.keep) r[i]"),
+    ("ling", "every head's matrix the first one's", "((ulong)h * p.rows + p.at) * p.K", "((ulong)p.at) * p.K"),
+    ("gemma4", "the values before a larger score at their old weight", "mixed[k] *= before;", "mixed[k] *= 1.0f;"),
+    ("unlimited_ocr", "a window that forgets the prompt", "|| at - j < p.W || j < p.prompt);", "|| at - j < p.W);"),
+    ("beam", "a query's factor by its position upside down", "f = exp(p.b * log1p_of(", "f = exp(-p.b * log1p_of("),
+    ("north", "a LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
+    ("hy4", "what a stream takes of a block's output without its factor", "p.most * sigmoid_of(", "sigmoid_of("),
+    ("hy4", "every stream read at the first one's weight", "weights[s], rows[", "weights[0], rows["),
+    ("glm5_next", "the streams mixed the other way round", "weights[p.comb + j * p.S + k]", "weights[p.comb + k * p.S + j]"),
+    ("inkling2", "a sum of the depth scored without its norm", "dots * r[s / 32] * p.by", "dots * p.by"),
+    ("inkling2", "every key at no distance", "table[(ulong)i * p.extent + far]", "table[(ulong)i * p.extent]"),
+    ("inkling2", "every token at the first one's sink", "sinks[p.sink == 1 ? (ulong)h : (ulong)t * p.H + h]", "sinks[h]"),
+    ("qwen4x", "an n-gram's gate without its root", "sqrt(max(fabs(x), 1e-6f)) * (x < 0.0f ? -1.0f : 1.0f)", "x"),
+    ("qwen4x", "a pool without its first key", "for (uint t = 0; t < p.block; t++) a += keys[", "for (uint t = 1; t < p.block; t++) a += keys["),
+    ("axk2", "a head's score under nothing counted", "a += max(z, 0.0f) *", "a += z *"),
+    ("minimax", "a block by its last key and not its best", "a = max(a, z);", "a = z;"),
+    ("dots3", "the last of the best left out", "&& before < level)", "&& before + 1 < level)"),
+    ("dots3", "one token's index key for a whole pass", "x[(ulong)g.x * W + i];", "x[i];"),
+];
+
+/// Each fault's words are in the kernels once, so that what is planted is that fault alone, and its small model is one the backend runs.
+#[test]
+fn a_planted_faults_words_are_in_the_kernels_once() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime/metal");
+    let files = std::fs::read_dir(&dir).expect("the kernels").map(|f| f.expect("a file").path());
+    let kernels: Vec<String> = files.filter(|f| f.extension().is_some_and(|e| e == "metal")).map(|f| std::fs::read_to_string(f).expect("a file")).collect();
+    assert!(kernels.len() >= 7, "{} files of kernels", kernels.len());
+    let taken = taken();
+    for (name, what, from, to) in PLANTS {
+        assert_eq!(kernels.iter().map(|k| k.matches(from).count()).sum::<usize>(), 1, "{name}, {what}: the words to change");
+        assert!(from != to && taken.iter().any(|(n, _)| n == name), "{name}, {what}");
+    }
+    println!("PLANTS {} in {} files of kernels", PLANTS.len(), kernels.len());
+}
+
+/// The words the packer refuses a save at penguin in, of the models whose penguin is not a save: their release's own files, packed as they load.
+const NO_PENGUIN_SAVE: [&str; 2] = ["its penguin is the release's own files", "a save of experts stacked in one tensor a layer"];
+
+/// The release in `dir` saved at penguin into `save`, true; or refused in one of the words above, false. Any other refusal is a fault.
+pub fn saved_at_penguin(name: &str, dir: &std::path::Path, save: &std::path::Path) -> bool {
+    match crate::pack::run_with(&dir.to_string_lossy(), save, 2, crate::weights::Layout::Tiered, true) {
+        Ok(()) => true,
+        Err(e) => {
+            assert!(NO_PENGUIN_SAVE.iter().any(|w| e.msg.contains(w)), "{name}: no save at penguin: {}", e.msg);
+            println!("SAVED {name} | no: {}", e.msg);
+            false
+        }
+    }
+}
 
 /// Every matrix but the experts' that a level's save of a small model packs is one that a role of its description asks for by the name the save gives it
 /// (`weights::member_of`, `weights::saved_member`): a pack under another name would leave its role without a weight.
@@ -111,8 +168,7 @@ fn a_saves_packs_are_found_by_their_names() {
     let (mut held, mut marked, mut wrong) = (0, 0, Vec::new());
     for (name, c) in taken() {
         let d = crate::runtime::describe::describe(&c).expect("a description");
-        let layers = c.get("text_config").unwrap_or(&c).get("num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let groups = crate::pack::walk(&d, layers, &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
+        let groups = crate::pack::walk(&d, d.desc.blocks.len(), &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
         let groups = groups.unwrap_or_else(|e| panic!("{name}: no plan of a save: {}", e.msg));
         let mut asked: std::collections::BTreeSet<String> = d.head.iter().chain([&d.embed]).cloned().collect();
         for (_, s) in d.blocks.iter().flatten() {
@@ -139,31 +195,30 @@ fn a_saves_packs_are_found_by_their_names() {
     assert!(held >= 100 && marked > 0 && wrong.is_empty(), "{held} held, {marked} marked, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// The packer makes a lossless save of those models, the experts of one of them a pack each, and refuses the others in words (none of them unseen: a family
-/// whose save it begins to write is named here).
+/// The packer makes a lossless save of a small model, those with routed experts a tensor each among them, or says that the model's penguin is its release's
+/// own files.
 #[test]
-fn the_small_models_saved_at_penguin_are_named() {
-    let (mut saved, mut experts) = (Vec::new(), 0);
+fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
+    let (mut saved, mut experts, mut refused) = (Vec::new(), Vec::new(), 0);
     for (name, c) in taken() {
         let dir = release(&name, &c);
         let save = dir.join("mma");
-        match crate::pack::run_with(&dir.to_string_lossy(), &save, 2, crate::weights::Layout::Tiered, true) {
-            Ok(()) => {
-                let of: Value = serde_json::from_str(&std::fs::read_to_string(save.join("glyd.json")).expect("glyd.json")).expect("a manifest");
-                let packs = of["packs"].as_object().expect("packs");
-                let routed = packs.keys().filter(|k| k.contains(".experts.")).count();
-                println!("SAVED {name} | {} packs, {routed} of routed experts", packs.len());
-                experts += routed;
-                saved.push(name.clone());
+        if saved_at_penguin(&name, &dir, &save) {
+            let of: Value = serde_json::from_str(&std::fs::read_to_string(save.join("glyd.json")).expect("glyd.json")).expect("a manifest");
+            let packs = of["packs"].as_object().expect("packs");
+            let routed = packs.keys().filter(|k| k.contains(".experts.")).count();
+            println!("SAVED {name} | {} packs, {routed} of routed experts", packs.len());
+            if routed > 0 {
+                experts.push(name.clone());
             }
-            Err(e) => println!("SAVED {name} | no: {}", e.msg),
+            saved.push(name);
+        } else {
+            refused += 1;
         }
         std::fs::remove_dir_all(&dir).expect("the small model's folder");
     }
-    for want in SAVED_AT_PENGUIN {
-        assert!(saved.iter().any(|n| n == want), "{want}: no save at penguin; those made: {saved:?}");
-    }
-    assert!(experts > 0, "no save has a pack of a routed expert: {saved:?}");
+    println!("SAVED at penguin: {}, {} of them with routed experts; {refused} read as released", saved.len(), experts.len());
+    assert!(saved.len() >= 15 && experts.len() >= 3, "{saved:?}; with routed experts {experts:?}");
 }
 
 /// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen. Every

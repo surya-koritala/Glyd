@@ -111,21 +111,25 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
 }
 
 /// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren (and at penguin where the packer makes such a save,
-/// `small::SAVED_AT_PENGUIN`): the reference's on the weights the CPU decodes from the same packs.
+/// `small::saved_at_penguin`): the reference's on the weights the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut penguin = Held::new();
     let mut lossy = [Layout::Int6, Layout::Int5, Layout::Int4].map(|l| (l, Held::new()));
+    let mut penguins = 0;
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
         let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
         penguin.put(dir, &c, &m, off);
-        let penguins = small::SAVED_AT_PENGUIN.contains(&name);
-        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| penguins || l != Layout::Tiered) {
+        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
             let save = dir.join(level.name());
-            crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap();
+            match level {
+                Layout::Tiered if !small::saved_at_penguin(name, dir, &save) => continue,
+                Layout::Tiered => penguins += 1,
+                _ => crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap(),
+            }
             let c = ModelConfig::load(&save).unwrap();
             let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
             let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
@@ -133,6 +137,8 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
             std::fs::remove_dir_all(&save).unwrap();
         }
     });
+    println!("{penguins} small models held from a save at penguin too");
+    assert!(penguins >= 15, "{penguins} saves at penguin");
     penguin.told("at penguin");
     lossy.iter().for_each(|(l, h)| h.told(&format!("at {}", l.name())));
 }
@@ -253,22 +259,14 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
 /// keys and values kept, the logits, the token) and for nothing else; it passes with the kernels as they are before the faults and after them.
 #[test]
 fn a_wrong_kernel_of_each_kind_is_seen() {
-    // (the model, what is wrong, the kernel's words and what stands in their place)
-    let plants = [
-        ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
-        ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
-        ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
-        ("qwen35", "an L2 norm over the mean", "(p.kind == 1 ? s : s / float(p.D))", "(s / float(p.D))"),
-        ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
-        ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
-        ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
-        ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
-        ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
-    ];
+    let plants = small::PLANTS;
+    let mut of: Vec<&str> = plants.iter().map(|p| p.0).collect();
+    of.sort_unstable();
+    of.dedup();
     let registers = Gpu::open().unwrap().registers;
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut seen = 0;
-    each(Some(&["lfm3", "nemotron", "qwen35"]), |name, dir| {
+    each(Some(&of), |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let mut want = reference(dir, &c);
         let mut check = |gpu: &Arc<Gpu>, what: &str| {
