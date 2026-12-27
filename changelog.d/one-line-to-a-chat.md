@@ -1,0 +1,1 @@
+- Installing on Linux and on a Mac: a person at a terminal reads a few lines instead of every step (`GLYD_VERBOSE=1` has them all, as a log does), and new terminals find `glyd` by themselves: the installer adds one line to the shell's startup file, says so, and `--uninstall` takes it out again (`GLYD_NO_PATH=1` leaves the file as it is).

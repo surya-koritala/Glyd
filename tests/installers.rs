@@ -384,7 +384,7 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
     assert!(install.contains("\n    ended\n"), "main ends an install for a GPU by `ended`");
-    let funcs = ["glyd_reached", "check_first", "next_is", "ended"].map(|n| sh_function(&install, n)).concat();
+    let funcs = ["glyd_reached", "check_first", "path_line", "on_path", "installed", "goes_on", "next_is", "ended"].map(|n| sh_function(&install, n)).concat();
     let dir = std::env::temp_dir().join(format!("glyd-install-end-{}", std::process::id()));
     let (bin, other) = (dir.join("bin"), dir.join("other"));
     let program = |d: &Path, text: &str| {
@@ -404,6 +404,7 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
             .arg(format!("{head}{funcs}\ncheck_first\nended"))
             .env("PATH", format!("{path}/usr/bin:/bin"))
             .envs([("bin", bin.to_str().unwrap()), ("found", found), ("SHELL", shell), ("FORMS", forms), ("MISSING", missing)])
+            .envs([("HOME", dir.to_str().unwrap()), ("GLYD_NO_PATH", "1")])
             .output()
             .expect("sh runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -440,6 +441,62 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
         none.contains("==> No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend") && none.contains("sudo apt install nvidia-driver-580")
     );
     assert!(none.contains("==> Next:\n\n    glyd fit granite4.2:3b\n") && !none.contains("    glyd run"), "{none}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// install.sh makes every new terminal find glyd: one line at the end of the startup file of this account's own shell, once, and `--uninstall` takes that line out
+/// and leaves the rest of the file as it was. Not with GLYD_NO_PATH=1, in a shell it does not know, or for a folder whose name the line would not hold as it is.
+#[cfg(unix)]
+#[test]
+fn install_sh_puts_one_line_in_the_shells_startup_file_and_takes_it_out_again() {
+    let install = script("install.sh");
+    let funcs = ["path_line", "on_path", "off_path"].map(|n| sh_function(&install, n)).concat();
+    assert!(sh_function(&install, "next_is").contains("\n  if on_path; then") && sh_function(&install, "first_chat").contains("elif on_path; then"));
+    assert!(sh_function(&install, "uninstall").contains("&& off_path\n"));
+    let dir = std::env::temp_dir().join(format!("glyd-install-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |what: &str, os: &str, shell: &str, bin: &str, no: &str| {
+        let head = "set -eu\nsay() { printf '==> %s\\n' \"$*\"; }\ngone= tmp=$HOME\n";
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{head}{funcs}\n{what}"))
+            .env_clear()
+            .envs([("PATH", "/usr/bin:/bin"), ("HOME", dir.to_str().unwrap()), ("os", os), ("SHELL", shell), ("bin", bin), ("GLYD_NO_PATH", no)])
+            .output()
+            .expect("sh runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let text = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let line = "export PATH=\"/h/.local/bin:$PATH\"  # Glyd's installer\n";
+    for (os, shell, file, own) in [
+        ("Linux", "/bin/bash", ".bashrc", "alias ll='ls -l'"),
+        ("Darwin", "/bin/bash", ".bash_profile", "export PATH=\"/h/.local/bin:$PATH\""),
+        ("Darwin", "/bin/zsh", ".zshrc", "autoload -U compinit"),
+    ] {
+        // (the last line of the person's file has no end)
+        std::fs::write(dir.join(file), own).unwrap();
+        let (ok, said) = run("on_path", os, shell, "/h/.local/bin", "");
+        assert!(ok && said == format!("==> New terminals find glyd: one line was added to {}/{file}\n", dir.display()), "{said}");
+        assert_eq!(text(file), format!("{own}\n{line}"));
+        assert_eq!(run("on_path", os, shell, "/h/.local/bin", ""), (true, String::new()), "once");
+        assert_eq!(text(file), format!("{own}\n{line}"));
+        assert!(run("off_path; echo \"$gone\"", os, "", "/h/.local/bin", "").1.contains(file));
+        assert_eq!(text(file), format!("{own}\n"), "the person's own lines stay");
+    }
+    // (fish reads a folder of files: one of its own, which goes whole)
+    let fish = ".config/fish/conf.d/glyd.fish";
+    assert!(run("on_path", "Linux", "/usr/bin/fish", "/h/.local/bin", "").0);
+    assert_eq!(text(fish), "fish_add_path --path \"/h/.local/bin\"  # Glyd's installer\n");
+    assert!(run("off_path", "Linux", "", "/h/.local/bin", "").0 && !dir.join(fish).exists());
+    let before = text(".bashrc");
+    for (shell, bin, no) in [("/bin/bash", "/h/.local/bin", "1"), ("/bin/tcsh", "/h/.local/bin", ""), ("", "/h/.local/bin", "")]
+        .into_iter()
+        .chain(["/h/a\"b", "/h/$(id)", "/h/`id`", "/h/a\\b", "/h/a:b", "/h/a\nb"].map(|b| ("/bin/bash", b, "")))
+    {
+        assert!(!run("on_path", "Linux", shell, bin, no).0, "{shell} {bin}");
+    }
+    assert_eq!(text(".bashrc"), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
