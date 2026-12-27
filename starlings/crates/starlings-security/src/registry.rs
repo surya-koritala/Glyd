@@ -3728,6 +3728,7 @@ mod tests {
             newest: None,
             proof: None,
             offer: None,
+            refused: None,
         };
         let boot_id = client.boot_id;
         let first = reply(epoch, false, 1);
@@ -3747,6 +3748,7 @@ mod tests {
             newest: None,
             proof: None,
             offer: None,
+            refused: None,
         };
         assert!(
             client
