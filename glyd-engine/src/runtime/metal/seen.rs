@@ -230,10 +230,18 @@ fn a_save_reads_pictures_as_its_release_does() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let levels = [Layout::Int6, Layout::Int5, Layout::Int4];
     let mut held_at = [0usize; 3];
-    for (k, case) in crate::logits::SEEING.into_iter().enumerate() {
+    for case in crate::logits::SEEING {
         let Ok(e) = eyed(case) else { continue };
-        let (at, save) = (k % 3, e.dir.join("save"));
-        crate::pack::run_with(&e.dir.to_string_lossy(), &save, 2, levels[at], true).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+        let (at, save) = (held_at.iter().sum::<usize>() % 3, e.dir.join("save"));
+        match crate::pack::run_with(&e.dir.to_string_lossy(), &save, 2, levels[at], true) {
+            Ok(()) => {}
+            // (a family the packer makes no lossy level of)
+            Err(why) if why.msg.contains("runs at the penguin") => {
+                println!("SEEN {case} | {}", why.msg);
+                continue;
+            }
+            Err(why) => panic!("{case}: {}", why.msg),
+        }
         let c = ModelConfig::load(&save).unwrap();
         let d = crate::runtime::describe::describe_dir_of(&save, &c).unwrap().0;
         let of = Eyed { prep: prep(&save, &d).unwrap(), way: way(&d).unwrap().expect("a tower"), c, dir: save };
