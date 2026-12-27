@@ -130,7 +130,7 @@ pub fn runs_all(d: &Described) -> Result<()> {
         None => Ok(()),
         Some((at, _)) => {
             let first = at.map_or(String::new(), |b| format!(" (first at block {b})"));
-            err(format!("the Metal backend does not run {} yet{first}", l.names().join(", nor ")))
+            err(format!("a Mac's GPU does not run {} yet{first}", l.names().join(", nor ")))
         }
     }
 }
