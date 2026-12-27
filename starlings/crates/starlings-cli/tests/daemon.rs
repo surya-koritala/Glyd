@@ -5485,6 +5485,38 @@ fn pipeline_fake_engine_an_answer_longer_than_its_lease_goes_on_in_another() {
     assert!(runs.windows(2).all(|w| w[0].1 < w[1].1), "{runs:?}");
 }
 
+/// An answer to these turns, and what its run says: the prompt's tokens, and how many the
+/// stages held.
+#[cfg(feature = "test-backend")]
+fn ask_turns(cluster: &PipelineCluster, turns: &[&str]) -> (String, u64, u64) {
+    let role = |i: usize| {
+        if i.is_multiple_of(2) {
+            "user"
+        } else {
+            "assistant"
+        }
+    };
+    let turns: Vec<_> = (turns.iter().enumerate())
+        .map(|(i, text)| serde_json::json!({"role": role(i), "content": text}))
+        .collect();
+    let (sse, _) = cluster.chat_turns(turns.into(), 20, (0.0, 1.0, 1), true);
+    assert!(
+        sse.trim_end().ends_with("data: [DONE]"),
+        "{sse}\n{}",
+        cluster.logs()
+    );
+    let report = &reports_for(cluster, std::slice::from_ref(&sse))[0];
+    let kept = report["kept_tokens"].as_u64().unwrap();
+    for stage in report["stages"].as_array().unwrap() {
+        assert_eq!(stage["start"], kept, "{stage}");
+        assert_eq!(stage["session_idle"], true, "{stage}");
+    }
+    // (no `cache_salt`: what was held is the stages' to say, not the answer's)
+    assert!(!sse.contains("cached_tokens"), "{sse}");
+    let prompt = report["prompt_tokens"].as_u64().unwrap();
+    (sse_text(&sse), prompt, kept)
+}
+
 /// Conversations found again, with the stand-in engine: a turn goes on from the tokens every stage
 /// holds of the turns before, also where the client changed an answer, each conversation in its
 /// place; its answers are those of a cluster that reads each turn's prompt from its first token
@@ -5507,36 +5539,7 @@ fn pipeline_fake_engine_a_conversations_next_turn_goes_on_from_the_last() {
     );
     let start = || pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
     let cluster = start();
-    // An answer to these turns, and what its run says: the prompt's tokens, and how many the
-    // stages held.
-    let ask = |cluster: &PipelineCluster, turns: &[&str]| -> (String, u64, u64) {
-        let role = |i: usize| {
-            if i.is_multiple_of(2) {
-                "user"
-            } else {
-                "assistant"
-            }
-        };
-        let turns: Vec<_> = (turns.iter().enumerate())
-            .map(|(i, text)| serde_json::json!({"role": role(i), "content": text}))
-            .collect();
-        let (sse, _) = cluster.chat_turns(turns.into(), 20, (0.0, 1.0, 1), true);
-        assert!(
-            sse.trim_end().ends_with("data: [DONE]"),
-            "{sse}\n{}",
-            cluster.logs()
-        );
-        let report = &reports_for(cluster, std::slice::from_ref(&sse))[0];
-        let kept = report["kept_tokens"].as_u64().unwrap();
-        for stage in report["stages"].as_array().unwrap() {
-            assert_eq!(stage["start"], kept, "{stage}");
-            assert_eq!(stage["session_idle"], true, "{stage}");
-        }
-        // (no `cache_salt`: what was held is the stages' to say, not the answer's)
-        assert!(!sse.contains("cached_tokens"), "{sse}");
-        let prompt = report["prompt_tokens"].as_u64().unwrap();
-        (sse_text(&sse), prompt, kept)
-    };
+    let ask = ask_turns;
     // Two conversations, a turn each in turn.
     let (a, b) = ("REPEAT abcdefghabcdefgh", "REPEAT stuvqrpostuvqrpo");
     let (a1, a1_prompt, kept) = ask(&cluster, &[a]);
@@ -5598,6 +5601,91 @@ fn pipeline_fake_engine_a_conversations_next_turn_goes_on_from_the_last() {
         assert_eq!(anew(turns), *answer, "{turns:?}");
     }
     assert_ne!(wrong.0, last, "the planted fault does not show");
+    control.stop();
+}
+
+/// A model whose last stage has recurrent states: a turn that does not begin with the whole of the
+/// one before it goes on from the copy that was made near that one's prompt's end, every stage
+/// from the same place, and one that parts before the copy begins anew; the answers are those of
+/// a cluster that goes on from nothing.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_model_with_states_goes_back_to_near_its_prompts_end() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let environment = [("COMPUTE_FIXTURE_LAYERS".to_owned(), "4".to_owned())].into();
+    let folder = model.join("fixture-model");
+    fs::create_dir_all(&folder).unwrap();
+    let start = || {
+        let (stages, manifest, layers) = pipeline_stages_with(
+            &engine,
+            &model,
+            &environment,
+            &[[0, 1], [1, 3], [3, 4]],
+            (256, 4, 120, 40),
+            3,
+        );
+        pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0)
+    };
+    let states = folder.join("fixture-states-3");
+    fs::write(&states, "").unwrap();
+    let cluster = start();
+    let ask = |turns: &[&str]| ask_turns(&cluster, turns);
+    // (49 tokens: the copy is after 32)
+    let a = "REPEAT abcdefghabcdefghabcdefghabcdefghabcdefgh";
+    let (a1, prompt, kept) = ask(&[a]);
+    assert_eq!((a1.len(), prompt, kept), (20, 49, 0));
+    // Another answer in it than was given: from the copy, and with its own after 48.
+    let mut changed = a1.clone();
+    changed.replace_range(12..13, if &a1[12..13] == "k" { "l" } else { "k" });
+    let (a2, prompt, kept) = ask(&[a, &changed, "q"]);
+    assert_eq!((prompt, kept), (70, 32));
+    // The answer left out: a prompt too short for a copy past that one, which stays.
+    let other = if a1.starts_with('k') { "ll" } else { "kk" };
+    let (a3, prompt, kept) = ask(&[a, other, "w"]);
+    assert_eq!((prompt, kept), (52, 48));
+    // All of it: from its end, and the copy stays.
+    let (a4, prompt, kept) = ask(&[a, other, "w", &a3, "v"]);
+    assert_eq!((prompt, kept), (73, 52 + 19));
+    let (a5, _, kept) = ask(&[a, other, "u"]);
+    assert_eq!(kept, 48);
+    // The first question alone again: its last token is read, after the copy.
+    let (again, prompt, kept) = ask(&[a]);
+    assert_eq!((again.as_str(), prompt, kept), (a1.as_str(), 49, 48));
+    // The planted fault: the last token before the copy is not the one the stage had.
+    let mistakes = folder.join("fixture-mistakes-3");
+    fs::write(&mistakes, "").unwrap();
+    let (wrong, _, kept) = ask(&[a]);
+    assert_eq!(kept, 48);
+    assert_ne!(wrong, a1, "the planted fault does not show");
+    fs::remove_file(&mistakes).unwrap();
+    // The question in other words, which parts from it before the copy: anew.
+    let words = a.replacen("efgh", "hgfe", 1);
+    let (a6, _, kept) = ask(&[&words]);
+    assert_eq!(kept, 0);
+    for worker in &cluster.workers {
+        let state = stage_state(worker);
+        assert_eq!(state["failed_requests"], 0, "{state}");
+    }
+    cluster.stop();
+    // The control: each of those turns to a cluster that goes on from nothing. Its last stage
+    // goes on at a session's end alone, and no turn here begins with all of one before it.
+    fs::remove_file(&states).unwrap();
+    let control = start();
+    fs::write(folder.join("fixture-forgets-3"), "").unwrap();
+    let turns: [(&[&str], &str); 6] = [
+        (&[a, other, "w", &a3, "v"], &a4),
+        (&[a, other, "w"], &a3),
+        (&[a, other, "u"], &a5),
+        (&[a, &changed, "q"], &a2),
+        (&[a], &a1),
+        (&[&words], &a6),
+    ];
+    for (turns, answer) in turns {
+        let (text, _, kept) = ask_turns(&control, turns);
+        assert_eq!((text.as_str(), kept), (answer, 0), "{turns:?}");
+    }
     control.stop();
 }
 
