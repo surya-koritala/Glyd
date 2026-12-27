@@ -170,10 +170,22 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
 
     // the PATH loses the install folder's entry and no other
     let rest = body.lines().find(|l| l.trim_start().starts_with("$rest =")).expect("the PATH without the install folder");
-    assert!(rest.contains("-ne $Home_.TrimEnd('\\')"), "{rest}");
-    let sets: Vec<&str> = body.lines().filter(|l| l.contains("SetEnvironmentVariable")).collect();
-    assert!(sets.len() == 1 && sets[0].contains("'Path', ($rest -join ';'), 'User'"), "one write of the user's PATH from the rest: {sets:?}");
-    assert!(!body.contains("'Machine'"), "the machine's PATH needs administrator rights and is not touched");
+    assert!(rest.contains("Where-Object { -not (Test-Home $_) }"), "{rest}");
+    let is_home = ps1.lines().find(|l| l.starts_with("function Test-Home(")).expect("what the folder's entry is");
+    assert!(is_home.contains("ExpandEnvironmentVariables($Entry).TrimEnd('\\') -eq $Home_.TrimEnd('\\')"), "{is_home}");
+    let sets: Vec<&str> = body.lines().filter(|l| l.contains("Set-UserPath") || l.contains("SetEnvironmentVariable")).collect();
+    assert!(sets.len() == 1 && sets[0].trim() == "Set-UserPath ($rest -join ';')", "one write of the user's PATH from the rest: {sets:?}");
+    // (it is written to this account's part of the registry, as it stands there, and as that value alone)
+    let write = function_body(&ps1, "Set-UserPath([string]$Value)");
+    assert!(write.contains("[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')"), "{write}");
+    let changes: Vec<&str> = write.lines().flat_map(|l| l.match_indices("$k.").map(move |(at, _)| &l[at..])).collect();
+    assert!(
+        changes.iter().filter(|c| c.starts_with("$k.SetValue('Path', ") || c.starts_with("$k.DeleteValue('Path', ")).count() == 2
+            && changes.iter().all(|c| !c.starts_with("$k.Set") && !c.starts_with("$k.Delete") || c.contains("Value('Path', ")),
+        "{changes:?}"
+    );
+    assert!(ps1.contains("DoNotExpandEnvironmentNames") && write.contains("$k.GetValueKind('Path')"), "its names and its kind stay");
+    assert!(!ps1.contains("'Machine'") && !ps1.contains("LocalMachine"), "the machine's PATH needs administrator rights and is not touched");
 }
 
 /// scripts/winget_manifest.sh makes the three manifests from a release's `SHA256SUMS-engine`, and scripts/check_winget.sh holds them to it: their files, their
@@ -348,7 +360,7 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
     let install = script("install.sh");
     let start = install.find("\ncli_said() {").expect("install.sh has cli_said");
     let body = &install[start..start + install[start..].find("\n}\n").expect("cli_said ends with a brace at the start of a line") + 3];
-    assert!(install.contains(r#"say "Installing $(cli_said "$plat") (the release's tarball"#), "install_cli says what cli_said says");
+    assert!(install.contains(r#"step "Installing $(cli_said "$plat") (the release's tarball"#), "install_cli says what cli_said says");
     let said = |plat: &str| {
         let out = std::process::Command::new("sh").arg("-c").arg(format!("GLYD_VERSION=0.39.0\n{body}\ncli_said {plat}")).output().expect("sh runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -370,9 +382,9 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
 #[test]
 fn install_sh_names_no_gpu_library() {
     let install = script("install.sh");
-    assert!(install.contains(r#"say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
+    assert!(install.contains(r#"step "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
     assert!(!install.contains("Installing Glyd's engine and its GPU library"), "the engine loads no GPU library");
-    assert!(install.contains(r#"say "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
+    assert!(install.contains(r#"step "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
 }
 
 /// The end of install.sh for a GPU (`ended`), run by sh with a glyd of the test's own: doctor's short form where the release has one, all of doctor where it has
@@ -384,7 +396,7 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
     assert!(install.contains("\n    ended\n"), "main ends an install for a GPU by `ended`");
-    let funcs = ["glyd_reached", "check_first", "next_is", "ended"].map(|n| sh_function(&install, n)).concat();
+    let funcs = ["glyd_reached", "check_first", "path_line", "on_path", "installed", "goes_on", "next_is", "ended"].map(|n| sh_function(&install, n)).concat();
     let dir = std::env::temp_dir().join(format!("glyd-install-end-{}", std::process::id()));
     let (bin, other) = (dir.join("bin"), dir.join("other"));
     let program = |d: &Path, text: &str| {
@@ -404,6 +416,7 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
             .arg(format!("{head}{funcs}\ncheck_first\nended"))
             .env("PATH", format!("{path}/usr/bin:/bin"))
             .envs([("bin", bin.to_str().unwrap()), ("found", found), ("SHELL", shell), ("FORMS", forms), ("MISSING", missing)])
+            .envs([("HOME", dir.to_str().unwrap()), ("GLYD_NO_PATH", "1")])
             .output()
             .expect("sh runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -443,6 +456,82 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// install.sh makes every new terminal find glyd: one line at the end of the startup file of this account's own shell, once, and `--uninstall` takes that line out
+/// and leaves the rest of the file as it was. Not with GLYD_NO_PATH=1, in a shell it does not know, or for a folder whose name the line would not hold as it is.
+#[cfg(unix)]
+#[test]
+fn install_sh_puts_one_line_in_the_shells_startup_file_and_takes_it_out_again() {
+    let install = script("install.sh");
+    let funcs = ["path_line", "on_path", "off_path"].map(|n| sh_function(&install, n)).concat();
+    assert!(sh_function(&install, "next_is").contains("\n  if on_path; then") && sh_function(&install, "first_chat").contains("elif on_path; then"));
+    assert!(sh_function(&install, "uninstall").contains("&& off_path\n"));
+    let dir = std::env::temp_dir().join(format!("glyd-install-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |what: &str, os: &str, shell: &str, bin: &str, no: &str| {
+        let head = "set -eu\nsay() { printf '==> %s\\n' \"$*\"; }\ngone= tmp=$HOME\n";
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{head}{funcs}\n{what}"))
+            .env_clear()
+            .envs([("PATH", "/usr/bin:/bin"), ("HOME", dir.to_str().unwrap()), ("os", os), ("SHELL", shell), ("bin", bin), ("GLYD_NO_PATH", no)])
+            .output()
+            .expect("sh runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let text = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let line = "export PATH=\"/h/.local/bin:$PATH\"  # Glyd's installer\n";
+    for (os, shell, file, own) in [
+        ("Linux", "/bin/bash", ".bashrc", "alias ll='ls -l'"),
+        ("Darwin", "/bin/bash", ".bash_profile", "export PATH=\"/h/.local/bin:$PATH\""),
+        ("Darwin", "/bin/zsh", ".zshrc", "autoload -U compinit"),
+    ] {
+        // (the last line of the person's file has no end)
+        std::fs::write(dir.join(file), own).unwrap();
+        let (ok, said) = run("on_path", os, shell, "/h/.local/bin", "");
+        assert!(ok && said == format!("==> New terminals find glyd: one line was added to {}/{file}\n", dir.display()), "{said}");
+        assert_eq!(text(file), format!("{own}\n{line}"));
+        assert_eq!(run("on_path", os, shell, "/h/.local/bin", ""), (true, String::new()), "once");
+        assert_eq!(text(file), format!("{own}\n{line}"));
+        assert!(run("off_path; echo \"$gone\"", os, "", "/h/.local/bin", "").1.contains(file));
+        assert_eq!(text(file), format!("{own}\n"), "the person's own lines stay");
+    }
+    // (fish reads a folder of files: one of its own, which goes whole)
+    let fish = ".config/fish/conf.d/glyd.fish";
+    assert!(run("on_path", "Linux", "/usr/bin/fish", "/h/.local/bin", "").0);
+    assert_eq!(text(fish), "fish_add_path --path \"/h/.local/bin\"  # Glyd's installer\n");
+    assert!(run("off_path", "Linux", "", "/h/.local/bin", "").0 && !dir.join(fish).exists());
+    let before = text(".bashrc");
+    for (shell, bin, no) in [("/bin/bash", "/h/.local/bin", "1"), ("/bin/tcsh", "/h/.local/bin", ""), ("", "/h/.local/bin", "")]
+        .into_iter()
+        .chain(["/h/a\"b", "/h/$(id)", "/h/`id`", "/h/a\\b", "/h/a:b", "/h/a\nb"].map(|b| ("/bin/bash", b, "")))
+    {
+        assert!(!run("on_path", "Linux", shell, bin, no).0, "{shell} {bin}");
+    }
+    assert_eq!(text(".bashrc"), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both installers go on with `glyd run` for a person alone (a terminal or a window, no CI, not asked to stop), where nothing is missing and the program installed says
+/// that its run needs no name: the words `With no MODEL` in `glyd help run`. install.sh gives it the terminal, as in `curl ... | sh` the input is the script.
+#[test]
+fn the_installers_go_on_to_a_chat_for_a_person_alone() {
+    let sh = script("install.sh");
+    let goes = sh_function(&sh, "goes_on");
+    for t in ["[ -n \"${brief:-}\" ]", "\"${GLYD_NO_START:-}\" != 1", "[ -z \"${CI:-}\" ]", "(: </dev/tty) 2>/dev/null", "help run", "'With no MODEL'"] {
+        assert!(goes.contains(t), "{t}");
+    }
+    assert!(sh_function(&sh, "first_chat").contains("\"$bin/glyd\" run \"$@\" </dev/tty || true"));
+    assert!(sh_function(&sh, "ended").contains("[ -n \"${found:-}\" ] && goes_on && \"$bin/glyd\" doctor $short"));
+    let ps1 = script("install.ps1");
+    assert!(ps1.contains("if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {"));
+    // (commands of modules that a Windows PowerShell started by a program of PowerShell 7's does not find)
+    for line in ps1.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        assert!(!["Get-FileHash", "Expand-Archive", "Add-Type"].iter().any(|c| line.contains(c)), "{line}");
+    }
+    assert!(ps1.contains("$Brief = -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected"));
+}
+
 /// The end of install.ps1, read as text: the short form where the release has one, doctor's exit code the last there is, and the next command by its path where
 /// typing glyd does not reach the program installed.
 #[test]
@@ -454,7 +543,7 @@ fn install_ps1_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
     assert!(end.contains("else { Say 'This computer:'; & $exe doctor }") && end.contains("& $exe help doctor | Out-String) -match '--short'"));
     assert!(end.contains("$reached.Source -eq $exe) { 'glyd' }"), "the command works as it is copied");
     let (run, fit) = (at("$glyd run granite4.2:3b\""), at("$glyd fit granite4.2:3b\""));
-    assert!(at("elseif ($gpu)") < run && run < at("else { \"$glyd fit") && fit < at("Say 'Next:'"), "glyd run only where a GPU answers");
+    assert!(at("elseif ($gpu)") < run && run < at("else { \"$glyd fit") && fit < end.rfind("Say 'Next:'").unwrap(), "glyd run only where a GPU answers");
     assert!(!ps1.contains("marked NO"), "doctor marks no line NO");
 }
 
@@ -466,7 +555,7 @@ fn install_ps1_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
 fn install_sh_takes_the_engine_without_its_kernels_and_asks_for_this_gpus() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
-    let funcs = ["fetch", "sha256_of", "verify_signature", "install_engine"].map(|n| sh_function(&install, n)).concat();
+    let funcs = ["step", "fetch", "sha256_of", "verify_signature", "install_engine"].map(|n| sh_function(&install, n)).concat();
     let dir = std::env::temp_dir().join(format!("glyd-install-core-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let release = dir.join("release");
@@ -548,7 +637,8 @@ fn sh_function(text: &str, name: &str) -> String {
 fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
-    let funcs = format!("{}{}", sh_function(&install, "gpu_found"), sh_function(&install, "choose"));
+    // (step: with quietly, the function after it)
+    let funcs = ["step", "gpu_found", "nvidia_card", "choose"].map(|n| sh_function(&install, n)).concat();
     assert!(install.contains("      --engine=*) GLYD_ENGINE=${a#--engine=} ;;"), "install.sh takes --engine=");
     assert!(install.contains("\n  choose\n  if [ \"$choice\" = cpu ]; then"), "main installs by the choice");
     let dir = std::env::temp_dir().join(format!("glyd-install-gpu-{}", std::process::id()));
@@ -568,11 +658,13 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
         let mut c = std::process::Command::new("sh");
         c.arg("-c")
             .arg(format!(
-                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580\n{funcs}\nchoose\necho \"choice=$choice\""
+                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580 GLYD_VERSION=9.9.9\n{funcs}\nchoose\necho \"choice=$choice\""
             ))
             .env("PATH", &path)
             .env_remove("GLYD_ENGINE")
-            .env_remove("GLYD_CPU_ENGINE");
+            .env_remove("GLYD_CPU_ENGINE")
+            .env_remove("brief")
+            .env("GLYD_PCI", &dir);
         for (k, v) in env {
             c.env(k, v);
         }
@@ -600,6 +692,25 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
         );
     }
     assert!(volta.ends_with("choice=none") && volta.lines().count() == 2, "{volta}");
+    // (a person at a terminal gets the engine where no GPU answers, and is told of a card that has no driver yet)
+    let person = [("brief", "1")];
+    let slow = run(&person);
+    assert!(slow.starts_with("==> No NVIDIA card here: installing Glyd to run models on this computer's processor") && slow.ends_with("choice=cpu"), "{slow}");
+    let card = |name: &str, vendor: &str, class: &str| {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join("vendor"), vendor).unwrap();
+        std::fs::write(dir.join(name).join("class"), class).unwrap();
+    };
+    card("0000:01:00.1", "0x10de\n", "0x040300\n");
+    card("0000:0d:00.0", "0x1002\n", "0x030000\n");
+    assert_eq!(run(&person), slow, "the card's sound part and another maker's card are no NVIDIA card");
+    card("0000:01:00.0", "0x10de\n", "0x030000\n");
+    let undriven = run(&person);
+    assert!(undriven.starts_with("==> This computer has an NVIDIA card, but its driver is not installed") && undriven.ends_with("choice=cpu"), "{undriven}");
+    let aged = run(&[("FAKE_L", "1"), ("FAKE_Q3", "Tesla V100-SXM2-16GB, 570.86.15, 7.0"), person[0]]);
+    assert!(aged.starts_with("==> Tesla V100-SXM2-16GB is older than Glyd can use") && aged.ends_with("choice=cpu"), "{aged}");
+    assert_eq!(run(&[]), none, "a log reads what it did");
+    assert_eq!(run(&[ada[0], ada[1], person[0]]), "==> NVIDIA GeForce RTX 4080 SUPER: downloading Glyd 9.9.9 for it\nchoice=gpu");
     // (a driver before R510: no compute capability; the GPU is taken at its word, and doctor says its age)
     let old = run(&[("FAKE_L", "1"), ("FAKE_Q2", "NVIDIA A10, 470.82.01")]);
     assert_eq!(old, "==> GPU: NVIDIA A10, driver 470.82.01: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu");

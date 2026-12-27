@@ -3767,13 +3767,18 @@ impl Server {
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
             // (the chat page of glyd serve, which asks /v1/models what there is to choose from: the default model first, else one that is loaded)
             ("GET" | "HEAD", "/chat") => {
-                let page = crate::server::PAGE;
+                let page = crate::server::page_for(req.header("host").unwrap_or(""), crate::server::over_ssh());
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
                     page.len(),
                     crate::server::PAGE_HEADERS
                 );
                 let _ = write_both(&mut s, &head, if req.method == "GET" { page.as_bytes() } else { b"" });
+                let _ = s.flush();
+            }
+            // (the chat page's letters)
+            ("GET", p) if crate::server::font(p).is_some() => {
+                let _ = s.write_all(&crate::server::response_bytes(200, "font/woff2", "", crate::server::font(p).unwrap_or_default()));
                 let _ = s.flush();
             }
             // (Ollama's clients ask HEAD / first, whether a server is up: `ollama pull` and `ollama rm` stop on anything but a 200)
@@ -7615,9 +7620,23 @@ pub(crate) mod tests {
         c.read_to_string(&mut page).unwrap();
         let (head, body) = page.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200") && head.contains("default-src 'none'") && head.contains("frame-ancestors 'none'"), "{head}");
-        assert_eq!(body, crate::server::PAGE);
+        assert_eq!(body, crate::server::page_for("127.0.0.1", crate::server::over_ssh()));
         assert_eq!(http(addr, "GET", "/chat", &[("Host", "evil.example")], "").0, 421);
         assert!(http(addr, "GET", "/", &[], "").1.contains("href=\"/chat\""));
+        // (its letters come from the service too: every file that the page names, with no key)
+        let fonts: Vec<&str> = body.split("url(").skip(1).filter_map(|s| s.split(')').next()).filter(|s| s.starts_with('/')).collect();
+        assert_eq!(fonts.len(), 2, "{fonts:?}");
+        for f in fonts {
+            let mut c = TcpStream::connect(addr).unwrap();
+            write!(c, "GET {f} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            assert!(
+                got.starts_with(b"HTTP/1.1 200") && got.ends_with(crate::server::font(f).unwrap()),
+                "{f}: {}",
+                String::from_utf8_lossy(&got[..got.len().min(200)])
+            );
+        }
         let list: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/v1/models", &auth, "").1).unwrap();
         let marked: Vec<_> =
             list["data"].as_array().unwrap().iter().filter(|m| !m["default"].is_null()).map(|m| (m["id"].clone(), m["default"].clone())).collect();
