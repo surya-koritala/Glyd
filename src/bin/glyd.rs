@@ -370,6 +370,9 @@ mod cluster_api {
         fn ready(&self) -> Result<(), Fault> {
             self.0.ready().map_err(fault)
         }
+        fn view(&self) -> Result<Vec<u8>, Fault> {
+            self.0.view().map(|v| v.to_vec()).map_err(fault)
+        }
         fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> Result<Finish, Fault> {
             let run = Run {
                 prompt: ask.prompt,

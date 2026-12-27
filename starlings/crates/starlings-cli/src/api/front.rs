@@ -41,7 +41,10 @@ pub struct Front {
     line: Line,
     /// What `ready` last heard, and when.
     heard: Mutex<Option<(Instant, Result<(), Fault>)>>,
+    /// The same of `view`.
+    seen: Mutex<Option<(Instant, Seen)>>,
 }
+type Seen = Result<Arc<Vec<u8>>, Fault>;
 /// Within this, `ready` says what it last heard: a probe costs the coordinator no more.
 const HEARD_FOR: Duration = Duration::from_millis(500);
 /// The runs this machine asks for at once: what the coordinator queues of one client. More wait
@@ -141,6 +144,7 @@ impl Front {
             asks: Mutex::default(),
             line: Line::default(),
             heard: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
     fn asks(&self) -> MutexGuard<'_, Asks> {
@@ -242,6 +246,18 @@ impl Front {
         });
         *heard = Some((Instant::now(), said.clone()));
         said
+    }
+    /// The cluster as the machine that coordinates it sees it (`api::view`).
+    pub fn view(&self) -> Seen {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, view)) = &*seen
+            && at.elapsed() < HEARD_FOR
+        {
+            return view.clone();
+        }
+        let view = self.ask(|way| way.view()).map(Arc::new);
+        *seen = Some((Instant::now(), view.clone()));
+        view
     }
     /// Runs `run` for the holder of `token`, each token to `each`, until it ends, `each` says no
     /// or `gone` is set.
@@ -346,6 +362,16 @@ struct Open {
     _listens: Box<dyn std::any::Any + Send>,
 }
 static OPENED: Mutex<Option<Open>> = Mutex::new(None);
+
+/// The cluster this process answers for, as its coordinator sees it.
+pub(crate) fn seen() -> Seen {
+    let front = {
+        let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        opened.as_ref().map(|open| open.front.clone())
+    };
+    let none = || Fault::new(Why::Unreachable, "the cluster starts").after(5);
+    front.ok_or_else(none)?.view()
+}
 
 /// What a cluster's machine answers its API for.
 pub(crate) struct Site<'a> {

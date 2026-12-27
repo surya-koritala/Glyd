@@ -90,6 +90,10 @@ impl Afar for Pretend {
         self.acts.lock().unwrap().iter().find_map(|a| if let Act::Then(0, f) = a { Some(f.clone()) } else { None }).map_or(Ok(()), Err)
     }
 
+    fn view(&self) -> std::result::Result<Vec<u8>, Fault> {
+        self.ready().map(|()| b"{\"machines\":[]}".to_vec())
+    }
+
     fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> std::result::Result<Finish, Fault> {
         if ask.token != TOKEN {
             return Err(Fault::new(Why::Denied, "no token of this cluster"));
@@ -670,4 +674,24 @@ fn a_faults_words_say_its_code_and_its_wait() {
         assert_eq!(after_of(other), None, "{other}");
     }
     assert_eq!(code_of("the server's maximum context length"), None);
+}
+
+/// The cluster itself, for a program: with a token of the cluster's alone, as the machine that coordinates says it, or why nothing says it now.
+#[test]
+fn the_cluster_is_shown_to_who_holds_a_token() {
+    let s = site("shown", drawn(5, 100, vec![]));
+    let bearer = format!("Bearer {TOKEN}");
+    assert_eq!(say(s.at, "GET", "/v1/cluster", &[], "").0, 401);
+    assert_eq!(say(s.at, "GET", "/v1/cluster", &[("Authorization", "Bearer another-token")], "").0, 401);
+    let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    assert_eq!((status, body.as_str()), (200, "{\"machines\":[]}"));
+    assert!(head.contains("application/json"), "{head}");
+    assert_ne!(say(s.at, "POST", "/v1/cluster", &[("Authorization", &bearer)], "{}").0, 200);
+    // (its right has ended since: the yes kept for the body shows nothing)
+    s.cluster.admits.lock().unwrap().push_back(Fault::new(Why::Denied, "this token has ended"));
+    let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    assert!(status == 401 && head.contains("www-authenticate: bearer") && !body.contains("machines"), "{status} {head} {body}");
+    let s = site("unseen", drawn(5, 100, vec![Act::Then(0, Fault::new(Why::Unreachable, "10.0.0.1 does not answer"))]));
+    let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    assert!(status == 503 && head.contains("retry-after: 5") && body.contains("10.0.0.1 does not answer"), "{status} {head} {body}");
 }

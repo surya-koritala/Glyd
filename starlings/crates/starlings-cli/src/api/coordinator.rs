@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use starlings_protocol::{ChatRequest, TokenIds};
 use starlings_security::{
     Action, ClientAdmission, ClientResponse, Error, GenerationBinding, IncomingClient, Scope,
-    tokens::{FRONT_PATH, Fault, PassedTokens, Served, TOKENS_PATH, Why},
+    tokens::{CLUSTER_PATH, FRONT_PATH, Fault, PassedTokens, Served, TOKENS_PATH, Why},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -85,6 +85,8 @@ pub(crate) enum Admitted {
     Tokens(PassedTokens),
     /// What is served here?
     Front,
+    /// The cluster, as this coordinator sees it.
+    View,
 }
 
 /// Admits a request to the pipeline's API: its token first, before its body is read.
@@ -102,6 +104,7 @@ pub(crate) fn admit(
     let (_, response) = incoming.prepare_with_reasons(admission, &scope, |request| {
         came = Some(match (request.method.as_str(), request.path.as_str()) {
             ("GET", FRONT_PATH) => Ok(Admitted::Front),
+            ("GET", CLUSTER_PATH) => Ok(Admitted::View),
             ("POST", TOKENS_PATH) => {
                 taken(&request.body, route, crate::app::release()).map(Admitted::Tokens)
             }
@@ -276,6 +279,8 @@ mod tests {
             stage_profiles: vec![],
             resume_seconds: 0,
             front: Some(PipelineFront {
+                name: "a/b".into(),
+                level: "penguin".into(),
                 words: starlings_protocol::byte_digest(b"words"),
                 vocabulary: 100,
             }),

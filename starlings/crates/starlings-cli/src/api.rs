@@ -4,4 +4,6 @@
 //! (`front`). What the machine read of the model is held to what the coordinator read (`words`).
 pub(crate) mod coordinator;
 pub mod front;
+pub(crate) mod status;
+pub(crate) mod view;
 pub mod words;

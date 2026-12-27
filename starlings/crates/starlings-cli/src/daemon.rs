@@ -1,10 +1,13 @@
 //! Bounded control loop; optional explicitly approved worker warm-up runs separately.
-use crate::cluster::{self, Command, Config, Paths, Reply, Result, role_label, security};
+use crate::{
+    api::view::{Board, Paces},
+    cluster::{self, Command, Config, Paths, Reply, Result, role_label, security},
+};
 use starlings_protocol::NodeId;
 use starlings_security::{
     AdminListener, Authority, Identity, Invitation, InvitationIssuer, ListenerBudget, Notice,
     PeerListener, PendingEnrollment, PrivateDir, RegistryClient, RegistryFence, RegistryRequest,
-    Role, StateLock, heartbeat_delay,
+    Role, StateLock, heartbeat_delay, tokens,
 };
 use std::{
     collections::BTreeMap,
@@ -38,6 +41,8 @@ pub enum Launch {
 }
 /// #450: the model's files as the coordinator gives them.
 struct Giving {
+    /// The model's name, for people.
+    name: String,
     listener: PeerListener,
     files: Arc<starlings_security::ModelFiles>,
 }
@@ -147,6 +152,8 @@ struct Runtime {
     giving: Option<Giving>,
     probe_server: Option<crate::links::Server>,
     probe_worker: Option<crate::links::Worker>,
+    /// The cluster as this coordinator saw it a moment ago.
+    board: Arc<Board>,
 }
 impl Runtime {
     fn invitation_issuer(
@@ -435,6 +442,13 @@ impl Runtime {
                 )
             }
             Command::Topology => topology(self.fence.clone(), self.addresses.clone(), self.mdns)?,
+            Command::View => {
+                let view = self.board.json().ok_or("the coordinator starts")?;
+                PrivateDir::open(&self.state)
+                    .and_then(|d| d.write_atomic_durable(crate::api::status::VIEW_FILE, &view))
+                    .map_err(|_| "STATE_UNAVAILABLE")?;
+                Reply::ok("VIEW", "in the coordinator's directory".into())
+            }
             Command::Nodes => {
                 let nodes = self
                     .authority
@@ -842,6 +856,7 @@ pub fn run(
             giving: None,
             probe_server: None,
             probe_worker: None,
+            board: Arc::default(),
         },
         stopping,
         launch,
@@ -1020,6 +1035,7 @@ fn serve(
         }
         Some(Launch::Files(gives)) => {
             runtime.giving = Some(Giving {
+                name: crate::api::words::name(&gives.model),
                 files: Arc::new(gives.files()?),
                 listener: PeerListener::bind(
                     gives.listen,
@@ -1049,6 +1065,11 @@ fn serve(
         let resource_identity = (runtime.config.role == Role::Worker)
             .then_some((runtime.config.node, runtime.config.cluster));
         let memory = Arc::new(Mutex::new(None));
+        let facts = Arc::new(Mutex::new(None));
+        if resource_identity.is_some() {
+            let models = stage_route.as_ref().map_or(&paths.state, |s| &s.model);
+            tell_of_this_machine(models.clone(), facts.clone(), stopped.clone());
+        }
         if resource_identity.is_some() {
             let memory = memory.clone();
             let stopped = stopped.clone();
@@ -1116,6 +1137,9 @@ fn serve(
                         } else {
                             None
                         };
+                        if let Some(facts) = facts.lock().ok().and_then(|mut f| f.take()) {
+                            registry.say(facts);
+                        }
                         let began = Instant::now();
                         let heartbeat = registry.heartbeat(sample).inspect_err(|_error| {
                             #[cfg(feature = "test-backend")]
@@ -1173,10 +1197,9 @@ fn serve(
         );
     }
     let mut maintained = Instant::now();
-    let mut ui_published = Instant::now();
-    if let (Some(ui), Some(authority)) = (&ui, &runtime.authority) {
-        ui.publish(crate::ui::snapshot(authority, ui_route(&runtime)));
-    }
+    let mut paces = Paces::default();
+    let mut shown = Instant::now();
+    show(&runtime, &mut paces, ui.as_ref());
     let result = (|| -> Result<()> {
         while !runtime.stopping && !signal.load(Ordering::Relaxed) {
             runtime
@@ -1326,12 +1349,13 @@ fn serve(
                 if let Ok(reader) = authority.enrollment_reader() {
                     let admission = authority.client_admission();
                     let (sessions, serving) = (pipeline.sessions.clone(), pipeline.serving.clone());
+                    let board = runtime.board.clone();
                     workers.push(
                         thread::Builder::new()
                             .name("pipeline-generation".into())
                             .spawn(move || {
                                 let _ = crate::pipeline::dispatch(
-                                    incoming, &admission, &reader, &serving, &sessions,
+                                    incoming, &admission, &reader, &serving, &sessions, &board,
                                 )
                                 .inspect_err(|error| {
                                     let _ = writeln!(
@@ -1350,14 +1374,18 @@ fn serve(
                 && let Ok(api) = pipeline.listener.local_addr()
                 && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
             {
-                let serving = pipeline.serving.clone();
+                let (serving, board) = (pipeline.serving.clone(), runtime.board.clone());
                 workers.push(
                     thread::Builder::new()
                         .name("member-request".into())
                         .spawn(move || {
                             // (the request itself is admitted, and said, at the API's listener)
-                            let _ = incoming.passed(&reader, api, || {
-                                crate::pipeline::serves_now(&reader, &serving)
+                            let _ = incoming.passed(&reader, api, |path| match path {
+                                tokens::FRONT_PATH => {
+                                    let served = crate::pipeline::serves_now(&reader, &serving)?;
+                                    serde_json::to_vec(&served).ok()
+                                }
+                                _ => board.json(),
                             });
                         })
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
@@ -1385,15 +1413,12 @@ fn serve(
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
                 );
             }
-            if let Some(ui) = &ui {
-                if ui_published.elapsed() >= Duration::from_secs(1) {
-                    let authority = runtime.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
-                    ui.publish(crate::ui::snapshot(authority, ui_route(&runtime)));
-                    ui_published = Instant::now();
-                }
-                if let Some(job) = ui.try_accept() {
-                    workers.push(job);
-                }
+            if shown.elapsed() >= Duration::from_secs(1) {
+                show(&runtime, &mut paces, ui.as_ref());
+                shown = Instant::now();
+            }
+            if let Some(job) = ui.as_ref().and_then(crate::ui::Ui::try_accept) {
+                workers.push(job);
             }
             match admin.try_accept() {
                 Ok(Some(request)) => {
@@ -1595,9 +1620,38 @@ fn ui_listener(
     let _ = std::io::stdout().flush();
     Ok(ui)
 }
-fn ui_route(runtime: &Runtime) -> Option<(&crate::routes::PipelineRoute, SocketAddr)> {
-    let pipeline = runtime.pipeline.as_ref()?;
-    Some((&pipeline.config, pipeline.listener.local_addr().ok()?))
+/// The cluster as this coordinator sees it now, for whoever asks until the next time.
+fn show(runtime: &Runtime, paces: &mut Paces, ui: Option<&crate::ui::Ui>) {
+    let (Some(authority), Ok(state)) = (&runtime.authority, PrivateDir::open(&runtime.state))
+    else {
+        return;
+    };
+    let runs = runtime.pipeline.as_ref().map(|pipeline| {
+        let (running, waiting) = pipeline.sessions.usage();
+        crate::api::view::Runs {
+            route: &pipeline.config,
+            running: running as u32,
+            waiting: waiting as u32,
+        }
+    });
+    let gives = runtime.giving.as_ref();
+    let gives = gives.map(|g| (g.name.as_str(), g.files.bytes()));
+    let view = crate::api::view::view(
+        authority,
+        &state,
+        &runtime.addresses,
+        runs.as_ref(),
+        gives,
+        paces,
+    );
+    if let Some(ui) = ui {
+        let route = runtime.pipeline.as_ref();
+        let route = route.and_then(|p| Some((&p.config, p.listener.local_addr().ok()?)));
+        ui.publish(crate::ui::snapshot(authority, route, view.as_ref()));
+    }
+    if let Some(view) = &view {
+        runtime.board.put(view);
+    }
 }
 fn topology(
     fence: Option<RegistryFence>,
@@ -1803,6 +1857,41 @@ fn registry_memory(_stopped: &AtomicBool) -> starlings_adapters::resources::Host
         }
     }
     starlings_adapters::resources::HostSnapshot::collect_memory()
+}
+
+/// Asks this machine about itself every other second, for the people who run the cluster. On a
+/// thread nobody waits for: a driver that hangs holds up neither a heartbeat nor the daemon's end.
+fn tell_of_this_machine(
+    models: PathBuf,
+    latest: Arc<Mutex<Option<starlings_protocol::MachineFacts>>>,
+    stopped: Arc<AtomicBool>,
+) {
+    let _ = thread::Builder::new()
+        .name("machine-facts".into())
+        .spawn(move || {
+            let mut machine =
+                starlings_adapters::machine::Machine::new(crate::app::release(), &models);
+            while !stopped.load(Ordering::Relaxed) {
+                let addresses: Vec<_> = starlings_security::network::interfaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| (i.name, i.address))
+                    .collect();
+                let facts = machine.facts(&addresses);
+                // (several machines of a test are one computer: each has a name of its own there)
+                #[cfg(feature = "test-backend")]
+                let facts = match std::env::var("STARLINGS_TEST_NAME") {
+                    Ok(name) => starlings_protocol::MachineFacts { name, ..facts },
+                    Err(_) => facts,
+                };
+                let Ok(mut latest) = latest.lock() else {
+                    return;
+                };
+                *latest = Some(facts);
+                drop(latest);
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
 }
 
 fn dispatch_client(
@@ -2047,6 +2136,7 @@ mod tests {
             giving: None,
             probe_server: None,
             probe_worker: None,
+            board: Arc::default(),
         };
         let budget = ListenerBudget::default();
         let status = runtime
@@ -2138,6 +2228,7 @@ mod tests {
             giving: None,
             probe_server: None,
             probe_worker: None,
+            board: Arc::default(),
         };
         // Exercise the actual admin dispatch with host queries forbidden on this thread.
         let (topology_reply, topology_result) = mpsc::sync_channel(1);

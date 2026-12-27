@@ -5,6 +5,9 @@ COUNT), so a token dropped, doubled or out of its place changes all that follow.
 
     python3 tests/clients/cluster_check.py --key-file FILE --letters FIRST COUNT URL [URL ...] [--only NAME]
 
+With `--glyd GLYD --states DIR ... --pages URL ...` what each machine says of the cluster is checked too: `glyd cluster status`, `GET /v1/cluster` and the page's own record of it.
+With `--lost` the last machine has just ended, and only what is said of that is checked.
+
 With `--real URL0` in place of `--letters` the stages are the engine's own: a reply is held to what `glyd serve` at URL0 answers for the same model (greedy), and past the
 first run, where a prompt read in one go rounds otherwise than a token at a time, each token to the most likely one there after the same tokens.
 
@@ -14,6 +17,7 @@ import argparse
 import http.client
 import json
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +31,10 @@ p.add_argument("--letters", nargs=2, type=int)
 p.add_argument("--real")
 p.add_argument("--long", type=int, default=2500, help="the tokens of a reply made in several runs")
 p.add_argument("--only", action="append", default=[])
+p.add_argument("--glyd")
+p.add_argument("--states", nargs="+", default=[])
+p.add_argument("--pages", nargs="+", default=[])
+p.add_argument("--lost", action="store_true")
 args = p.parse_args()
 with open(args.key_file) as f:
     TOKEN = f.read().strip()
@@ -34,8 +42,8 @@ NOTHINK = {"chat_template_kwargs": {"enable_thinking": False}}
 failures = []
 
 
-def check(fn):
-    if args.only and not any(o in fn.__name__ for o in args.only):
+def check(fn, lost=False):
+    if lost != args.lost or args.only and not any(o in fn.__name__ for o in args.only):
         return fn
     began = time.time()
     try:
@@ -401,6 +409,130 @@ def the_prompt_is_counted_before_it_is_run():
         v = ok(url, "/v1/messages", {"messages": [{"role": "user", "content": "Count me"}], "max_tokens": 1})
         assert v["usage"]["input_tokens"] == counted, (v["usage"], counted)
 
+
+def status(state, *more):
+    """What `glyd cluster status` says on the machine that keeps `state`."""
+    r = subprocess.run([args.glyd, "cluster", "--state-dir", state, "status", *more], capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    return r.stdout
+
+
+def paged(page, secret=None):
+    """The record a machine's page is drawn of: (status, record)."""
+    url, _, key = page.partition("/#k=")
+    code, _, text = ask(url, "/ui/v1/state", token=None, headers={"X-Starlings-UI": secret or key})
+    return code, json.loads(text) if code == 200 else text
+
+
+def views():
+    """The cluster as every machine says it, each way there is to ask."""
+    for url in args.urls:
+        yield f"GET /v1/cluster at {url}", ok(url, "/v1/cluster")
+    for state in args.states:
+        yield f"status in {state}", json.loads(status(state, "--json"))
+    for page in args.pages:
+        code, state = paged(page)
+        assert code == 200 and not state.get("fault"), (code, state)
+        yield f"the page at {page.partition('#')[0]}", state["view"]
+
+
+def steady(view):
+    """What does not change from one second to the next."""
+    machines = [(m["nodes"], m["facts"]["name"], m["facts"]["release"], m["state"]) for m in view["machines"]]
+    return view["cluster"], view["release"], machines, [{k: v for k, v in m.items() if k not in ("running", "waiting")} for m in view["models"]]
+
+
+@check
+def every_machine_shows_the_same_cluster():
+    seen = {}
+    for who, view in views():
+        seen[who] = steady(view)
+        assert len(view["machines"]) == len(args.urls), (who, view["machines"])
+        for k, m in enumerate(sorted(view["machines"], key=lambda m: m["facts"]["name"])):
+            f = m["facts"]
+            assert m["state"] == "alive" and f["name"] == f"machine{k + 1}" and m["heard_ms"] < 12_000, (who, m)
+            assert 0 < f["memory"]["free"] <= f["memory"]["total"] and f["disk"]["free"] > 0 and f["release"] == view["release"], (who, f)
+            assert [(g["name"], g["memory"]["total"], g["load"], g["heat"], g["watts"]) for g in f["gpus"]] == [("NVIDIA L4", 24576 << 20, 30 + k, 41, 23)], (who, f["gpus"])
+        (model,) = view["models"]
+        assert model["phase"] == {"state": "ready"} and model["sessions"] >= 1 and model["context"] >= 1024, (who, model)
+        at = 0
+        for part in model["parts"]:
+            assert part["layers"][0] == at < part["layers"][1] and part["bytes"] > 0 and part["ready"], (who, model)
+            assert part["node"] in view["machines"][part["machine"]]["nodes"], (who, part)
+            at = part["layers"][1]
+        assert at == model["layers"], (who, model)
+        assert len({p["machine"] for p in model["parts"]}) == len(args.urls), (who, model)
+        listed = ok(args.urls[0], "/v1/models")["data"][0]["id"]
+        assert listed.startswith(model["model"]), (listed, model["model"])
+    first = next(iter(seen.values()))
+    for who, view in seen.items():
+        assert view == first, f"{who}: {view} is not {first}"
+    for state in args.states:
+        said = status(state)
+        assert "ready" in said and all(f"machine{k + 1}" in said for k in range(len(args.urls))) and "NVIDIA L4" in said, said
+
+
+@check
+def a_request_is_seen_while_it_runs():
+    """The coordinator makes its record anew each second, and a reply here can be shorter than that: one follows another until every way there is to ask has shown it."""
+    path, body = chat("Count for a while", args.long, True)
+    done, codes = threading.Event(), []
+
+    def client():
+        while not done.is_set():
+            codes.append(ask(args.urls[-1], path, body)[0])
+
+    runs = threading.Thread(target=client)
+    runs.start()
+    try:
+        end, shown, ways = time.time() + 60, set(), {who for who, _ in views()}
+        while shown != ways and time.time() < end:
+            shown |= {who for who, view in views() if view["models"][0]["running"] == 1}
+    finally:
+        done.set()
+        runs.join()
+    assert set(codes) == {200}, codes
+    assert shown == ways, f"never shown by {sorted(ways - shown)}, of {len(codes)} replies"
+    end = time.time() + 60
+    while (left := ok(args.urls[0], "/v1/cluster")["models"][0]["running"]) and time.time() < end:
+        time.sleep(0.5)
+    assert left == 0, left
+
+
+@check
+def the_cluster_is_shown_to_who_holds_a_key():
+    for url in args.urls:
+        for wrong in (None, "0" * 64, "x"):
+            code, head, text = ask(url, "/v1/cluster", token=wrong)
+            assert code == 401 and "Bearer" in head.get("WWW-Authenticate", "") and "machine1" not in text, f"{code} {text}"
+        code, _, text = ask(url, "/v1/cluster", headers={"Origin": "https://example.com"})
+        assert code == 403, f"{code} {text}"
+    for page in args.pages:
+        for wrong in ("x", "0" * 64):
+            code, text = paged(page, wrong)
+            assert code in (401, 403) and "machine1" not in text, (code, text)
+        code, _, text = ask(page.partition("/#k=")[0], "/ui/v1/state", token=None, headers={"X-Starlings-UI": page.partition("/#k=")[2], "Host": "example.com"})
+        assert code in (400, 401, 403, 421) and "machine1" not in text, (code, text)
+
+
+def a_lost_machine_is_told():
+    """The last machine ended: the others say which, and that the model does not run."""
+    gone, end, view = f"machine{len(args.urls)}", time.time() + 60, {}
+    while time.time() < end:
+        view = ok(args.urls[0], "/v1/cluster")
+        lost = [m for m in view["machines"] if m["facts"]["name"] == gone and m["state"] == "silent"]
+        if lost and view["models"] and view["models"][0]["phase"]["state"] == "lost":
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(view)
+    names = [view["machines"][at]["facts"]["name"] for at in view["models"][0]["phase"]["machines"]]
+    assert names == [gone], view["models"][0]["phase"]
+    said = status(args.states[0])
+    assert f"{gone} does not answer" in said and "silent for" in said, said
+
+
+check(a_lost_machine_is_told, lost=True)
 
 print(f"{len(failures)} failed: {', '.join(failures)}" if failures else "0 failed")
 sys.exit(len(failures))

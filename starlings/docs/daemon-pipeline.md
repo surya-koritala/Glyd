@@ -446,14 +446,19 @@ no more requests until the daemon restarts; the daemon still stops on request.
 page (plain `daemon --ui ...` serves it without chat). The daemon prints
 `UI_READY: http://127.0.0.1:PORT/#k=SECRET`; open that address.
 
-- Cluster: the stages in plan order, each node's memory pools, state and sample age, the layer
-  split with the embedding and head owners, link RTT and bandwidth when a resource sample carries
-  them, other nodes, and the join commands while fewer than two workers are online.
-- Chat: system prompt, history, temperature and seed. Under each answer: tokens, decode tok/s,
+- Cluster: the cluster as the coordinator sees it (`view` in the state, the record that
+  `GET /v1/cluster` answers and `cluster status` prints): the model with its phase and which
+  machine holds which layers; each machine by its name, with what it says of itself (memory,
+  GPUs with load, heat and power, disk, networks), its downloads and what needs a hand; what was
+  measured between them. The members of one computer, one for each GPU, are one machine.
+- Chat, where `--ui-client` is given: system prompt, history, temperature and seed. Under each answer: tokens, decode tok/s,
   time to first text, setup, engine time per stage, the rest (pipeline time minus engine time),
   drafts held, and whether both stages reported the same tokens.
 - Requests: the last 50 `PIPELINE_REPORT` records (they now carry `id`, `at` and
-  `first_text_ms`). The page polls every 2 s, not while its tab is hidden.
+  `first_text_ms`). The page polls every 2 s, not while its tab is hidden, and one poll at a time.
+
+A machine that joined serves the same page at the same address of its own, without chat and
+requests: it asks the coordinator for the view over the cluster's channel, as the member it is.
 
 Security. The listener binds loopback only. It takes `Host` only as `127.0.0.1:PORT` (or the
 bound address) or `localhost:PORT`, refuses any other `Origin` or a cross-site `Sec-Fetch-Site`,
@@ -483,7 +488,5 @@ machine reaches neither the listener nor the token, and the client listener stil
   for an optional cuBLAS (a CUDA build loads no GPU library unless `GLYD_GPU_LIB` names
   one). A host that ships cuBLAS beside the engine sets `GLYD_CUBLAS` in the stage
   environment (not checked).
-- Web UI: samples carry no GPU or machine names, so nodes show their ID, address and device
-  ID. Worker heartbeats send no link samples yet, so a link shows "no link sample" and, after a
-  request, its time outside both engines per step. Requests lists answered requests only; a
-  refused or failed one shows only in the chat. No GPU use or temperature.
+- Web UI: a link is there once it was measured. Requests lists answered requests only; a
+  refused or failed one shows only in the chat.
