@@ -47,6 +47,18 @@ pub const RUNS: &[&str] = &[
     "a norm of the embedding",
     "attention and feed-forward side by side",
     "latent attention",
+    "a latent attention's output gate",
+    "a latent attention's output gate, a value a head",
+    "a latent attention's output gate among its queries",
+    "a latent attention's queries as one product",
+    "a query latent read beside its norm",
+    "latents times a factor",
+    "a norm of a latent attention's rotary keys",
+    "rotary frequencies that were learned",
+    "a latent attention's queries scaled by their position",
+    "a latent attention's sinks",
+    "a latent attention within a window",
+    "latents of another layer",
     "values wider than 256",
     "queries scaled by their position",
     "values that read the embedding",
@@ -60,6 +72,11 @@ pub const RUNS: &[&str] = &[
     "keys and values of inputs of their own",
     "an n-gram memory",
     "an indexer of a latent attention's tokens",
+    "an indexer of pools of latent tokens",
+    "an indexer of closed groups of latent tokens",
+    "an indexer's choice that later layers share",
+    "an indexer's queries of the layer's input",
+    "an indexer's rotary on the last channels",
     "an indexer of pools of keys",
     "an indexer of blocks by their best key",
     "an indexer of closed regions",
@@ -292,9 +309,44 @@ fn linear(l: &Linear) -> &'static str {
 
 fn latent(a: &Mla) -> Vec<&'static str> {
     let mut out = vec!["latent attention"];
+    let from = a.gate.map(|g| g.from);
+    for (is, what) in [
+        (matches!(from, Some(GateFrom::Own | GateFrom::OwnBias)), "a latent attention's output gate"),
+        (from == Some(GateFrom::InQuery), "a latent attention's output gate among its queries"),
+        (from == Some(GateFrom::Latent), "an output gate made of a query latent"),
+        (from == Some(GateFrom::Head), "a latent attention's output gate, a value a head"),
+        (a.gate.is_some_and(|g| g.norm.is_some()), "a norm of a latent attention's heads"),
+        (a.q_lora.is_none(), "a latent attention's queries as one product"),
+        (a.q_raw, "a query latent read beside its norm"),
+        (a.lora_scales.is_some(), "latents times a factor"),
+        (a.k_rope_norm.is_some(), "a norm of a latent attention's rotary keys"),
+        (a.rope_learned, "rotary frequencies that were learned"),
+        (a.pos_scale, "a latent attention's queries scaled by their position"),
+        (a.sinks, "a latent attention's sinks"),
+        (a.window.is_some(), "a latent attention within a window"),
+        (a.kv_from.is_some(), "latents of another layer"),
+        (a.head_mix != 0 || a.mix_whole, "a latent attention's heads mixed with each other"),
+    ] {
+        if is {
+            out.push(what);
+        }
+    }
     if let Some(x) = &a.indexer {
-        out.push("an indexer of a latent attention's tokens");
         let grouped = matches!(x.form, IndexForm::Grouped { .. });
+        out.push(match (grouped, x.block > 1) {
+            (true, _) => "an indexer of closed groups of latent tokens",
+            (false, true) => "an indexer of pools of latent tokens",
+            (false, false) => "an indexer of a latent attention's tokens",
+        });
+        for (is, what) in [
+            (x.shared, "an indexer's choice that later layers share"),
+            (x.q_in.is_some(), "an indexer's queries of the layer's input"),
+            (x.rope_tail, "an indexer's rotary on the last channels"),
+        ] {
+            if is {
+                out.push(what);
+            }
+        }
         let form = grouped || matches!(x.form, IndexForm::Gated { .. });
         let more = x.q_in.is_some() || x.pos_scale || a.rope_learned || a.window.is_some();
         if !form || (grouped && more) || (a.window.is_some() && x.block > 1) || (x.q_in.is_none() && a.q_lora.is_none()) {

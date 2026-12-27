@@ -1922,7 +1922,7 @@ impl<'a> Make<'a> {
 
     /// `Make::index` of a latent attention: the index queries of its query latent, or of the block's input through a norm of their own, the heads' scores
     /// weighed by a product of that input. An indexer that shares the choice of the latent attention before it makes none: the addends are still there.
-    fn index_latent(&mut self, x: &Indexer, a: &Mla, h: Reg) -> Result<(usize, usize)> {
+    fn index_latent(&mut self, x: &Indexer, a: &Mla, h: Reg, turns: Option<&RopeW>) -> Result<(usize, usize)> {
         let (n, dim, block, d, ctx) = (x.heads, x.head_dim, x.block.max(1), self.d, self.at.ctx);
         if x.shared {
             return match self.at.lent {
@@ -1948,13 +1948,15 @@ impl<'a> Make<'a> {
             of.push(("indexer_pool_gate", dim, d, h, IG));
         }
         self.products(&of)?;
-        let rope = match &a.rope {
+        // (the attention's angles, those a layer learned too; the channels they pair may be the indexer's own)
+        let rope = match turns {
             _ if x.rope == 0 => None,
-            Some(r) if r.dim == x.rope && x.rope <= dim => {
-                let own = Rope { style: x.rope_style.unwrap_or(r.style), ..r.clone() };
-                Some((Arc::new(rope_w(gpu, &own)?), if x.rope_tail || grouped { dim - x.rope } else { 0 }))
+            Some(r) if r.dim as usize == x.rope && x.rope <= dim => {
+                let style = x.rope_style.map_or(r.style, |s| (s == RopeStyle::Interleaved) as u32);
+                let own = RopeW { inv: r.inv.clone(), dim: r.dim, style, af: r.af };
+                Some((Arc::new(own), if x.rope_tail || grouped { dim - x.rope } else { 0 }))
             }
-            r => return err(format!("an indexer that turns {} channels by a rotary of {:?}", x.rope, r.as_ref().map(|r| r.dim))),
+            r => return err(format!("an indexer that turns {} channels by a rotary of {:?}", x.rope, r.map(|r| r.dim))),
         };
         if x.pos_scale {
             let mut s = self.r.vector("indexer_scale_s", n)?;
@@ -2121,7 +2123,7 @@ impl<'a> Make<'a> {
             }
         }
         let chosen = match &a.indexer {
-            Some(x) => Some(self.index_latent(x, a, h)?),
+            Some(x) => Some(self.index_latent(x, a, h, rope.as_deref())?),
             None => None,
         };
         let sinks = if a.sinks { Some(In::Weight(self.r.upload("sinks", nh)?)) } else { None };

@@ -8,7 +8,7 @@ use super::small;
 use super::takes::{kinds, RUNS};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Act, Attn, Between, Block, Body, Ffn, Mixer, Mlp, Moe, Norm, NormKind, NormWeight, Residual, RouterScore};
+use crate::runtime::kinds::{Act, Attn, Between, Block, Body, Ffn, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight, Residual, RouterScore};
 use crate::runtime::reference::model::RefModel;
 use crate::sched::{ModelStep, PrefillJob, Row};
 use crate::weights::Layout;
@@ -308,6 +308,14 @@ fn attentions(d: &mut Described, f: impl Fn(&mut Attn)) {
     })
 }
 
+fn latents(d: &mut Described, f: impl Fn(&mut Mla)) {
+    blocks(d, |b| {
+        if let Body::Mixer(Mixer::Mla(a)) = &mut b.body {
+            f(a)
+        }
+    })
+}
+
 fn mixtures(d: &mut Described, f: impl Fn(&mut Moe)) {
     blocks(d, |b| {
         if let Body::Ffn(Ffn::Moe(m)) = &mut b.body {
@@ -422,6 +430,32 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         }
         "attention and feed-forward side by side" => blocks(d, plain),
         "latent attention" => return turned(d, &["kv_b"]),
+        "a latent attention's output gate" | "a latent attention's output gate, a value a head" | "a latent attention's output gate among its queries" => {
+            latents(d, |a| a.gate.iter_mut().for_each(|g| another(&mut g.act)))
+        }
+        "a latent attention's queries as one product" => return turned(d, &["q"]),
+        "a query latent read beside its norm" => return turned(d, &["q_b"]),
+        "latents times a factor" => latents(d, |a| a.lora_scales = None),
+        "a norm of a latent attention's rotary keys" => latents(d, |a| a.k_rope_norm = None),
+        "rotary frequencies that were learned" => latents(d, |a| a.rope_learned = false),
+        "a latent attention's queries scaled by their position" => latents(d, |a| a.pos_scale = false),
+        "a latent attention's sinks" => latents(d, |a| a.sinks = false),
+        "a latent attention within a window" => latents(d, |a| a.window = None),
+        // (those of the layer before the one it reads, of the same shape)
+        "latents of another layer" => {
+            let own: Vec<_> = d.desc.blocks.iter().map(|b| if let Body::Mixer(Mixer::Mla(a)) = &b.body { Some(a.clone()) } else { None }).collect();
+            let of = |j: usize| own[j].as_ref().map(|a| (a.kv_lora, a.rope_dim, a.rope.is_some()));
+            let mut moved = 0;
+            blocks(d, |b| {
+                if let Body::Mixer(Mixer::Mla(a)) = &mut b.body {
+                    let Some(j) = a.kv_from else { return };
+                    if let Some(i) = (0..j).rev().find(|&i| of(i) == of(j) && own[i].as_ref().is_some_and(|a| a.kv_from.is_none())) {
+                        (a.kv_from, moved) = (Some(i), moved + 1);
+                    }
+                }
+            });
+            assert!(moved > 0, "{kind}: no other layer's latents of the same shape");
+        }
         "values wider than 256" => attentions(d, |a| a.v_scale *= if a.v_head_dim > 256 { 0.5 } else { 1.0 }),
         "attention scores through a soft cap" => attentions(d, |a| a.softcap = None),
         "queries scaled by their position" => attentions(d, |a| (a.q_pos_scale, a.log_scale) = (None, None)),
@@ -438,11 +472,12 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         "keys and values of inputs of their own" => return own(d, "k_in_norm"),
         "an n-gram memory" | "n-gram tables averaged with the embedding" => return own(d, "ngram"),
         // (every pool and every key kept)
-        "an indexer of a latent attention's tokens" => blocks(d, |b| {
-            if let Body::Mixer(Mixer::Mla(a)) = &mut b.body {
-                a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128);
-            }
-        }),
+        "an indexer of a latent attention's tokens" | "an indexer of pools of latent tokens" | "an indexer of closed groups of latent tokens" => {
+            latents(d, |a| a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128))
+        }
+        "an indexer's choice that later layers share" => latents(d, |a| a.indexer = a.indexer.clone().filter(|x| !x.shared)),
+        "an indexer's queries of the layer's input" => return turned(d, &["indexer_wq_b"]),
+        "an indexer's rotary on the last channels" => latents(d, |a| a.indexer.iter_mut().for_each(|x| x.rope_tail = false)),
         "an indexer of pools of keys" | "an indexer of blocks by their best key" | "an indexer of closed regions" => {
             attentions(d, |a| a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128))
         }

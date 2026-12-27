@@ -36,6 +36,14 @@ fn narrow(c: &mut Value) {
     }
 }
 
+/// An indexer that keeps more tokens than a check's sequences have chooses nothing: at most twelve kept.
+fn choosy(c: &mut Value) {
+    let t: &mut Value = if c.get("text_config").is_some_and(Value::is_object) { &mut c["text_config"] } else { &mut *c };
+    if t["index_topk"].as_u64().is_some_and(|k| k > 12) {
+        t["index_topk"] = 12.into();
+    }
+}
+
 /// Every small model by its name, its config.
 pub fn configs() -> Vec<(String, Value)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -56,7 +64,10 @@ pub fn configs() -> Vec<(String, Value)> {
     out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
     out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
     // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws)
-    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| narrow(c));
+    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| {
+        narrow(c);
+        choosy(c);
+    });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
