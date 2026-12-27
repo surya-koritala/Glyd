@@ -55,7 +55,7 @@ The families whose text models run whole on it: Gemma, Qwen, Llama, Mistral, Nem
 Each kind of layer is held to the engine's reference arithmetic on small models, at each of the four levels. Of the releases themselves, ones of Granite,
 Mellum, Nanbeige and MiniCPM have been run on a Mac's GPU so far.
 `glyd fit MODEL` says before a download what each level needs and which of the two runs the model, the GPU or the CPU backend, and why where it
-is the CPU: a kind of layer the Metal backend does not have yet, or a save of the model at penguin (the release itself runs on the GPU).
+is the CPU: a kind of layer the Metal backend does not have yet.
 Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
 
 - The model and its keys and values are held in the memory the CPU and the GPU share, within the limit macOS gives the GPU; `glyd doctor` shows
