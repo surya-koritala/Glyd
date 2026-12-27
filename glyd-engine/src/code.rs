@@ -220,7 +220,7 @@ impl Agent {
 
 const PROGRAM: &str = if cfg!(windows) { "glyd-code.exe" } else { "glyd-code" };
 /// What the question says of the download (`code/build.sh` stops where an archive is far from it).
-const SIZE: &str = "about 110 MB";
+const SIZE: &str = "about 130 MB";
 /// Whether Glyd's releases have Glyd Code's files, as the release's own job reads it.
 const RELEASED: &str = include_str!("../../code/released.txt");
 
@@ -273,8 +273,8 @@ fn answered() -> Result<Option<String>, Stop> {
 
 /// The agent for this command: the one of GLYD_CODE_PROGRAM; the Glyd Code kept here, one of another version replaced by this Glyd's own first; else, once the
 /// person has said yes, the one that is downloaded now. An OpenCode that is installed is opened where the person said no (which is remembered), where nobody is
-/// there to ask, on a system that Glyd Code is not made for, while no release has it (`released`), and for its page (`web`).
-fn agent_here(web: bool, note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
+/// there to ask, on a system that Glyd Code is not made for, and while no release has it (`released`).
+fn agent_here(note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
     if let Some(p) = std::env::var_os("GLYD_CODE_PROGRAM").filter(|p| !p.is_empty()).map(PathBuf::from) {
         let mut c = Command::new(&p);
         c.arg("--version");
@@ -289,12 +289,6 @@ fn agent_here(web: bool, note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
     let here = !at.is_empty();
     let theirs = || opencode_of(at.clone());
     let found = |x: Result<(PathBuf, String), Stop>| x.map(|(program, version)| Agent { program, version, ours: false });
-    if web {
-        return found(theirs()).map_err(|e| match e {
-            Stop::Why(why) => Stop::Why(format!("Glyd Code has no page of its own yet, and --web opens the one of an OpenCode that is installed here. {why}")),
-            e => e,
-        });
-    }
     let kept = programs_kept();
     let (own, other) = kept_here(&kept);
     if let Some(own) = own {
@@ -1260,7 +1254,7 @@ fn needs_no_model(words: &[String]) -> bool {
 /// page's address (`web`: the words are for the page's server). All others go on as they are, those OpenCode does not know too: it says so itself. `ours`: they
 /// are for Glyd Code, which has commands of its own that need no model.
 fn refused(words: &[String], web: bool, ours: bool) -> Option<String> {
-    if ours && needs_no_model(words) {
+    if ours && !web && needs_no_model(words) {
         return None;
     }
     let sub = !web && words.first().is_some_and(|w| SUBS.contains(&w.as_str()));
@@ -1274,7 +1268,9 @@ fn refused(words: &[String], web: bool, ours: bool) -> Option<String> {
             "--model" => "the model is the one Glyd runs, named before the --: glyd code MODEL",
             _ if short.contains('m') => "the model is the one Glyd runs, named before the --: glyd code MODEL",
             "--server" | "--standalone" | "--no-standalone" => "the agent is opened with a server of its own, which alone has Glyd's settings",
-            "--port" | "--hostname" | "--service" | "--stdio" => "OpenCode's page stays on this computer's own address, on a free port and behind its password",
+            "--port" | "--hostname" | "--service" | "--stdio" => {
+                "the agent's page stays on this computer's own address, on a free port and behind its password"
+            }
             _ if name.starts_with('-') || value || sub => {
                 value = name.starts_with('-') && !w.contains('=') && !["--auto", "--continue", "-c", "--print-logs"].contains(&name);
                 continue;
@@ -1504,10 +1500,12 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
     }
 }
 
-/// `opencode serve`: OpenCode's own server, which has its page, on a port of 127.0.0.1. Its password is always on: the page can run commands. It is made for this
+/// `serve`: the agent's own server, which has its page, on a port of 127.0.0.1. Its password is always on: the page can run commands. It is made for this
 /// start and never the person's own (OPENCODE_PASSWORD): once the server has ended, another program can have its port, and a page that is still open in the
 /// browser sends its password there, where it then opens nothing.
 struct Page {
+    /// Glyd Code or OpenCode (`Agent::name`)
+    name: &'static str,
     child: Child,
     port: u16,
     password: String,
@@ -1515,14 +1513,14 @@ struct Page {
 }
 
 impl Page {
-    fn start(mut c: Command, words: &[String], held: &std::net::TcpListener) -> Result<Page, Stop> {
+    fn start(name: &'static str, mut c: Command, words: &[String], held: &std::net::TcpListener) -> Result<Page, Stop> {
         let password = service::random_hex(16);
         c.args(["serve", "--hostname", "127.0.0.1", "--port", "0"]).args(words).env("OPENCODE_PASSWORD", &password).stdin(Stdio::null()).stdout(Stdio::piped());
         let mut guard = Guard::stand(held)?;
-        let mut child = crate::os::spawn_holding(&mut c, held).map_err(|e| format!("OpenCode did not start: {e}"))?;
+        let mut child = crate::os::spawn_holding(&mut c, held).map_err(|e| format!("{name} did not start: {e}"))?;
         guard.watch(&child);
         let out = child.stdout.take().expect("the output is a pipe");
-        let mut page = Page { child, port: 0, password, guard: Some(guard) };
+        let mut page = Page { name, child, port: 0, password, guard: Some(guard) };
         let (tx, rx) = std::sync::mpsc::channel();
         // (read to its end, not only to the line that is wanted: a pipe nobody reads fills up and stops the program that writes to it)
         std::thread::spawn(move || {
@@ -1538,7 +1536,7 @@ impl Page {
                 Ok(p) => page.port = p,
                 Err(_) if sig::asked() => return Err(Stop::CtrlC),
                 Err(_) if Instant::now() > until || !matches!(page.child.try_wait(), Ok(None)) => {
-                    return Err(Stop::Why("OpenCode's server did not say where it listens; glyd code without --web opens its screen in this terminal".into()));
+                    return Err(Stop::Why(format!("{name}'s server did not say where it listens; glyd code without --web opens its screen in this terminal")));
                 }
                 Err(_) => {}
             }
@@ -1546,7 +1544,7 @@ impl Page {
         Ok(page)
     }
 
-    /// A link that opens the page signed in: OpenCode's own, good once and for five minutes, given to whoever has the password.
+    /// A link that opens the page signed in: the agent's own, good once and for five minutes, given to whoever has the password.
     fn link(&self) -> Result<String, String> {
         let at = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
         let who = base64(format!("opencode:{}", self.password).as_bytes());
@@ -1557,11 +1555,11 @@ impl Page {
             s.write_all(format!("{head}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).map_err(|e| e.to_string())?;
             service::read_answer(&mut s, Instant::now() + ANSWER, 64 << 10).map(|(_, body, _)| body)
         };
-        let said = ask().map_err(|e| format!("OpenCode's server did not answer: {e}"))?;
+        let said = ask().map_err(|e| format!("{}'s server did not answer: {e}", self.name))?;
         let code = said.split_once("\"code\":\"").and_then(|(_, r)| r.split_once('"')).map(|(c, _)| c);
         match code.filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))) {
             Some(c) => Ok(format!("http://127.0.0.1:{}/auth/connect/{c}", self.port)),
-            None => Err("this version of OpenCode gives no link to its page; glyd code without --web opens its screen in this terminal".into()),
+            None => Err(format!("this version of {} gives no link to its page; glyd code without --web opens its screen in this terminal", self.name)),
         }
     }
 }
@@ -1685,18 +1683,18 @@ fn is_mine(table: &str, from: std::net::SocketAddr, to: std::net::SocketAddr, ui
         .any(|f| f.len() > 7 && f[1] == from && f[2] == to && uid.is_some() && f[7].parse().ok() == uid)
 }
 
-/// `--web`: OpenCode's page in the browser, for as long as this command runs.
-fn on_a_page(c: Command, words: &[String], held: &std::net::TcpListener) -> Result<i32, Stop> {
-    let mut page = Page::start(c, words, held)?;
+/// `--web`: the agent's page in the browser, for as long as this command runs.
+fn on_a_page(name: &'static str, c: Command, words: &[String], held: &std::net::TcpListener) -> Result<i32, Stop> {
+    let mut page = Page::start(name, c, words, held)?;
     let opened = open_browser(&page.link()?);
     let link = page.link()?;
     match opened {
-        true => eprintln!("glyd: OpenCode's page opens in your browser. Where it does not, this link opens it, once and within five minutes:\n\n    {link}\n"),
+        true => eprintln!("glyd: {name}'s page opens in your browser. Where it does not, this link opens it, once and within five minutes:\n\n    {link}\n"),
         false => eprintln!(
-            "glyd: no browser could be opened from here. This link opens OpenCode's page on this computer, once and within five minutes:\n\n    {link}\n"
+            "glyd: no browser could be opened from here. This link opens {name}'s page on this computer, once and within five minutes:\n\n    {link}\n"
         ),
     }
-    eprintln!("glyd: Ctrl-C here ends OpenCode.");
+    eprintln!("glyd: Ctrl-C here ends {name}.");
     loop {
         if sig::asked() {
             return Ok(0);
@@ -1704,7 +1702,7 @@ fn on_a_page(c: Command, words: &[String], held: &std::net::TcpListener) -> Resu
         if let Ok(Some(status)) = page.child.try_wait() {
             // (its Ctrl-C and this one's come together)
             std::thread::sleep(Duration::from_millis(100));
-            return if sig::asked() { Ok(0) } else { Err(Stop::Code("OpenCode's server ended".into(), code_of(status).max(1))) };
+            return if sig::asked() { Ok(0) } else { Err(Stop::Code(format!("{name}'s server ended"), code_of(status).max(1))) };
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1766,7 +1764,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let web = a.has("web");
     // (all that can be refused is, before a program is downloaded or a model is loaded)
     let words = a.handed_on();
-    if let Some(why) = refused(&words, web, !web) {
+    if let Some(why) = refused(&words, web, true) {
         return Err(Stop::Why(why));
     }
     // (`run TASK` prints its answer, and needs no screen)
@@ -1790,7 +1788,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     if let Some(line) = named::leave_the_project()? {
         note(line);
     }
-    let agent = agent_here(web, &mut note)?;
+    let agent = agent_here(&mut note)?;
     if let Some(why) = refused(&words, web, agent.ours) {
         return Err(Stop::Why(why));
     }
@@ -1877,7 +1875,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let since = now_ms();
     let mut c = agent.opened(&folder, env.clone());
     let code = match web {
-        true => on_a_page(c, &words, &way.held)?,
+        true => on_a_page(agent.name(), c, &words, &way.held)?,
         false => {
             c.arg("--standalone").args(&words);
             on_this_terminal(agent.name(), c, Some(&way.held))?
@@ -2282,6 +2280,8 @@ mod tests {
             assert!(why(w, true).contains("this computer's own address"), "{w:?}");
         }
         assert!(why(&["run", "x"], true).contains("takes no such word"));
+        assert!(refused(&words(&["mcp", "list"]), true, true)
+            .is_some_and(|w| w.starts_with("mcp is not handed on to Glyd Code") && w.contains("takes no such word")));
         assert_eq!(refused(&words(&["--log-level", "debug"]), true, false), None);
         // Glyd Code has a few commands of its own beside, which need no model; the rest holds for it too
         for w in [&["mcp", "list"][..], &["session", "list"], &["--version"], &["run", "--help"]] {
@@ -2436,7 +2436,7 @@ mod tests {
             });
             // (any program: the page's own is not started here)
             let child = Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-            let link = Page { child, port, password: "pw".into(), guard: None }.link();
+            let link = Page { name: "OpenCode", child, port, password: "pw".into(), guard: None }.link();
             (link, t.join().unwrap(), port)
         };
         let (l, asked, port) = link(r#"{"code":"8fpJq7A-xY_n","expires_in":300}"#);
@@ -2623,14 +2623,14 @@ mod tests {
             // (the password is of this start alone: the person's own is not given to a page that outlives its server)
             let mut c = Command::new(&p);
             c.env("OPENCODE_PASSWORD", "the person's own");
-            let page = Page::start(c, &words(&["--log-level", "debug"]), &held).map_err(why).unwrap();
+            let page = Page::start("OpenCode", c, &words(&["--log-level", "debug"]), &held).map_err(why).unwrap();
             assert_eq!((page.port, page.password.len()), (4096, 32));
             assert_eq!(f.read("args").trim(), format!("serve --hostname 127.0.0.1 --port 0 --log-level debug {}", page.password));
             let t0 = Instant::now();
             drop(page);
             assert!(t0.elapsed() < Duration::from_secs(4), "it ends when it is asked to");
             let mute = f.program("mute", "exit 1");
-            assert!(why(Page::start(Command::new(&mute), &[], &held).err().unwrap()).contains("did not say where it listens"));
+            assert!(why(Page::start("Glyd Code", Command::new(&mute), &[], &held).err().unwrap()).contains("did not say where it listens"));
         }
     }
 }

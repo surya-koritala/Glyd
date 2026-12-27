@@ -13676,7 +13676,7 @@ pub(crate) mod tests {
         // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
         let load = at(&d, &["load"]);
         assert!(at(load, &["mode"]).as_str().is_some_and(|m| crate::load_mode::Mode::parse(m).is_some()), "{load:?}");
-        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "lock_limit", "warnings"] {
+        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "host_weights_bytes", "lock_limit", "warnings"] {
             assert!(!matches!(at(load, &[k]), Value::Null), "load.{k}: {load:?}");
         }
         // a client's own render of the template the info gave is the server's rendered prompt
