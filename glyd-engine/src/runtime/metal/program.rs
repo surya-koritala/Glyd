@@ -753,7 +753,6 @@ impl<'a> Roles<'a> {
                 // (experts held as stacks: a save's packs, the gate's and up's rows in one (`model::places`), or an MLX checkpoint's, a stack a matrix
                 // (`MetalModel::affine_packs`); any others are read as tensors)
                 Source::Experts(v) => v.first().is_some_and(|e| stacks_of(packed, e).is_some()),
-                _ => false,
             };
             if !held {
                 read.insert(role.as_str(), crate::runtime::reference::model::load(src, role, s)?);
