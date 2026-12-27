@@ -6,10 +6,10 @@ import { Spinner } from "./spinner"
 
 /**
  * A model of this computer on its way into memory: what is loading and for how long. `onReady` is called when it is there and the program works with the context
- * window it got (`window`: the one the program has for it, a guess until it has read Glyd's); closed before that, the model from before stays. What Glyd says of a
- * model it cannot load stays on the screen.
+ * window it got (`window`: the one the program has for it, a guess until it has read Glyd's; `listed`: it has the model at all); closed before that, the model from
+ * before stays. What Glyd says of a model it cannot load stays on the screen.
  */
-export function DialogGlydLoad(props: { at: Where; window: number | undefined; onReady: () => void }) {
+export function DialogGlydLoad(props: { at: Where; listed: boolean; window: number | undefined; onReady: () => void }) {
   const theme = useTheme().surface("dialog")
   const [seconds, setSeconds] = createSignal(0)
   const [state, setState] = createSignal<"loading" | "there" | "late">("loading")
@@ -30,8 +30,8 @@ export function DialogGlydLoad(props: { at: Where; window: number | undefined; o
     setState("there")
     late = setTimeout(() => setState("late"), 15_000)
   })
-  const known = () => got() === undefined || got() === props.window
-  createEffect(on([state, known], ([now, known]) => (now === "late" || (now === "there" && known)) && props.onReady()))
+  const known = () => props.listed && (state() === "late" || (state() === "there" && (got() === undefined || got() === props.window)))
+  createEffect(on(known, (known) => known && props.onReady()))
 
   return (
     <DialogLayout header={<DialogHeader title={trouble() ? "Not loaded" : "Loading"} />}>
