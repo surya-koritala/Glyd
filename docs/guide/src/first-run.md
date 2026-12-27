@@ -190,7 +190,7 @@ MLX's channels last is read at the release's shape; and the norms that the Qwen3
 value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
 mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
 
-On a Mac, a model the Metal backend runs (dense attention, MLP and mixture-of-experts blocks) is not decoded: its GPU multiplies by the codes, scales and
+On a Mac, a dense model or a plain mixture of experts is not decoded: its GPU multiplies by the codes, scales and
 biases as the files store them, each matrix at its own bits. The model takes the memory its files take, `glyd fit` counts the same bytes, and no copy is
 written to the cache (a small folder there points at the checkpoint, which must stay where it is). `--device cpu`, a lossy level (`:kestrel`) and
 `glyd cluster` still make the 16-bit copy.
