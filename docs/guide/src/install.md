@@ -22,12 +22,15 @@ curl -LsSf https://getglyd.com/install.sh | sh
 
 On Linux x86_64 with an NVIDIA GPU, the script installs `glyd` with the engine in one folder (its kernels are in the program: no GPU library)
 (about 100 MB, no Python, no PyTorch), checks each download against the release's sha256, and ends with what `glyd doctor` finds, in short, and
-the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, the line that puts it there comes right before that command. It
+the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, it adds one line to your shell's startup file (`~/.bashrc`, `~/.zshrc`, or a
+file of its own for fish), says so, and takes that line out again with `--uninstall`; `GLYD_NO_PATH=1` leaves the file as it is. At a terminal it prints a few lines; a log
+and `GLYD_VERBOSE=1` have every step. It
 also sets up the background service as a user unit of your account (see [Serving](serve.md)); `GLYD_NO_SERVICE=1` in front of
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
 On a Mac it installs the release's `glyd` for the Mac, with the engine linked in ([On a Mac](#on-a-mac)). On Linux with no NVIDIA GPU, or one older than Turing, it installs the file compression program, and with `--engine=cpu` the engine too,
-which runs models there on the CPU backend.
+which runs models there on the CPU backend. At a terminal it installs the engine there without being asked, and says so where the computer has an NVIDIA card
+whose driver is not installed.
 
 On Linux its first line says the GPU it found and what it installs for it, from `nvidia-smi`: the GPU's name, its driver and its compute capability.
 
