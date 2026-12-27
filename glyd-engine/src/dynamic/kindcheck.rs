@@ -118,11 +118,12 @@ impl Line {
 /// other way, which changes the output by far more than its arithmetic does.
 pub(crate) const NEAR: f32 = 1e-2;
 
-/// Whether a comparison of `rows` rows may leave `left` of them out as near a tie: one row in sixteen at most (and one where it has fewer than
-/// sixteen). The runs `runtime::reference`'s table records left out 1 row of a body's 52 to 66, and 2 and 3 of five bodies' 260 and 330;
-/// a body whose rows were mostly left out was compared with nothing, so it fails.
+/// Whether a comparison of `rows` rows may leave `left` of them out as near a tie: one row in eight at most (and one where it has fewer than
+/// eight). A body whose rows were mostly left out was compared with nothing, so it fails. NVIDIA's GPUs leave out 1 row of a body's 52 to 66, and 2
+/// and 3 of five bodies' 260 and 330; an AMD GPU, whose compiler fuses other products and sums, orders other near pairs the other way and left out 4 of 52
+/// where a router picks 8 of 64 experts, the case with the most scores close to the last one picked, with every row that was compared as near as elsewhere.
 fn near_within(left: usize, rows: usize) -> bool {
-    left <= (rows / 16).max(1)
+    left <= (rows / 8).max(1)
 }
 
 /// The largest difference over `want`'s largest magnitude (infinite where either has a value that is not finite: a reference that is not a
@@ -1476,7 +1477,7 @@ fn case(
             } else if near_within(x.near.len(), x.rows) {
                 format!("; past the bound near a tie, not compared: {}", x.near.join(", "))
             } else {
-                format!("; {} of its {} rows past the bound near a tie and not compared, more than one in sixteen: {}", x.near.len(), x.rows, x.near.join(", "))
+                format!("; {} of its {} rows past the bound near a tie and not compared, more than one in eight: {}", x.near.len(), x.rows, x.near.join(", "))
             };
             let apart = if x.apart.is_empty() {
                 String::new()
@@ -1890,6 +1891,13 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Few of a body's rows may go uncompared, and one always: a tie in a body of four rows is no fault, half of them are not compared for one.
+    #[test]
+    fn few_rows_are_left_out_as_near_a_tie() {
+        assert!(near_within(4, 52) && near_within(6, 52) && !near_within(7, 52));
+        assert!(near_within(1, 4) && !near_within(2, 4));
+    }
 
     /// kindcheck's reading of the reference on the depth mix, on the host: every layer of AliceAI's small model given a residual of its own as a GPU's
     /// run gives it (the groups closed before the layer drawn as sources, the row's state its partial sum), each block's input made as `pre` makes it
