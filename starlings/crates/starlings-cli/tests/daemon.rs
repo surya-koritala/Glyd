@@ -6065,10 +6065,13 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         // The ended session held the kept positions and the last step's rows past them.
         assert!((u64::from(prompt_len + tokens - 1)..=rows).contains(&ended));
     }
-    // (the same tokens are the same text; that they are the whole model's that goes on so: below)
+    // (the same tokens are the same text, and others may be too; that they are the whole model's
+    // that goes on so: below)
     let again = reports[1]["stages"][0]["tokens_sha256"].clone();
     let content = &body["choices"][0]["message"]["content"];
-    assert_eq!(again == head["tokens_sha256"], content == answer.as_str());
+    if again == head["tokens_sha256"] {
+        assert_eq!(content, answer.as_str());
+    }
     // (all of the prompt but its last token, or none of it where the model goes on at a session's
     // end alone)
     let kept = number(&reports[1]["kept_tokens"]);
@@ -6112,6 +6115,13 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
             );
             assert_eq!(sse_text(b), sse_text(a));
         }
+        // (by their tokens: a random model's text can be empty)
+        let reports = reports_of(&cluster, 2 + 2 * texts.len());
+        let (among, alone) = reports[2..].split_at(texts.len());
+        for head in alone.iter().map(|r| &r["stages"][0]) {
+            let beside = tokens_of(among, head["prompt_sha256"].as_str().unwrap());
+            assert_eq!(beside, [head["tokens_sha256"].as_str().unwrap()], "{head}");
+        }
         eprintln!(
             "AT_ONCE users={sessions} ms={at_once_ms:.0} one_by_one_ms={one_by_one_ms:.0} \
              rows_a_pass={rows:?}"
@@ -6119,11 +6129,9 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         together = serde_json::json!({"users": sessions, "at_once_ms": at_once_ms,
             "one_by_one_ms": one_by_one_ms, "rows_a_pass": rows, "answers_equal": true});
     }
-    let every = reports_of(&cluster, 2 + if sessions > 1 { 2 * texts.len() } else { 0 });
-    assert!(
-        every[2..].iter().all(|r| r["kept_tokens"] == 0),
-        "{every:?}"
-    );
+    // (these alone: the first of the prompts was asked before them too, and gone on from)
+    let every = &reports_of(&cluster, 2 + if sessions > 1 { 2 * texts.len() } else { 0 })[2..];
+    assert!(every.iter().all(|r| r["kept_tokens"] == 0), "{every:?}");
     // That conversation's next turn goes on from what the stages hold of it; under a salt of its own
     // it reads all of the prompt (the control). Each answer is the whole model's that runs so (below).
     let ask = |turns: serde_json::Value, salt: &str| {
@@ -6202,8 +6210,8 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
             (temperature, top_p, seed),
             &stop_tokens,
         );
-        let runs = tokens_of(&every, &digest(&prompt).to_string());
-        assert!(runs.len() >= 2, "{} runs of {text}", runs.len());
+        let runs = tokens_of(every, &digest(&prompt).to_string());
+        assert_eq!(runs.len(), 2, "{text}");
         whole_equal += u32::from(runs.iter().all(|t| *t == digest(&reference).to_string()));
     }
     let equal = equal && (sessions == 1 || whole_equal == sessions);
@@ -9465,10 +9473,12 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         "token.json",
     )
     .unwrap();
-    let ask = |text: &str| -> String {
+    // (each prompt under a salt of its own: every one is read from its first token, as the whole
+    // model reads it below)
+    let ask = |text: &str, salt: &str| -> String {
         let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
             "messages": [{"role": "user", "content": text}], "max_tokens": new,
-            "temperature": 0.0, "top_p": 1.0, "seed": 7, "stream": true}))
+            "temperature": 0.0, "top_p": 1.0, "seed": 7, "stream": true, "cache_salt": salt}))
         .unwrap();
         let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
         let mut socket = TcpStream::connect(&chat).unwrap();
@@ -9486,10 +9496,10 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         );
         reply
     };
-    let reply = ask(text);
+    let reply = ask(text, "first");
     let texts = texts_of(text, if sessions > 1 { sessions } else { 0 });
     let started = Instant::now();
-    all_at_once(&texts, ask);
+    all_at_once(&texts, |text| ask(text, &format!("at once {}", text.len())));
     let at_once_ms = started.elapsed().as_secs_f64() * 1e3;
     // (each report is logged after its answer has gone out)
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -9499,6 +9509,8 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         reports = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ");
     }
     assert_eq!(reports.len(), 1 + texts.len(), "{reports:?}");
+    let anew = reports.iter().all(|r| r["kept_tokens"] == 0);
+    assert!(anew, "{reports:?}");
     let head = reports[0]["stages"][0].clone();
     let rows = (sessions > 1).then(|| rows_a_pass(&reports[1..]));
     let stage: starlings_cli::routes::StageRoute =
