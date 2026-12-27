@@ -3183,8 +3183,9 @@ mod tests {
     }
 
     /// A 4-bit MLX checkpoint of a model with a kind of layer that no check has run from its own codes is unpacked first, on a Mac's GPU too, and planned at
-    /// the bytes of its 16-bit weights, not of its file (two recorded headers): the plan's weights are those of the matrices it reads, over twice what
-    /// they take as stored, and the line that says so gives the 16-bit file's bytes.
+    /// the bytes of its 16-bit weights, not of its file (two recorded headers, one with its embedding, head and states' matrices left in 16 bits): the plan's
+    /// weights are those of the matrices it reads, more than they take as stored by what the coded ones save there (a third of their 16-bit bytes at the
+    /// least, as 8-bit codes with their scales save 15 of 32), and the line that says so gives the 16-bit file's bytes.
     #[test]
     fn a_4_bit_file_that_is_unpacked_first_is_planned_at_its_16_bit_bytes() {
         let root = std::env::temp_dir().join(format!("glyd-mlx-unpacked-{}", std::process::id()));
@@ -3212,9 +3213,11 @@ mod tests {
             let table = table_of(&outs);
             let unpacked: u64 = table.rows.iter().filter(|r| read.contains(&r.name)).map(|r| r.bytes).sum();
             let stored = held_as_stored(&outs, &tensors, &d);
-            println!("{name}: planned at {weights} bytes, {unpacked} unpacked, {stored} as stored");
+            let coded: u64 =
+                outs.iter().filter(|o| read.contains(&o.name) && as_stored(o, &tensors).is_some()).map(|o| 2 * o.shape.iter().product::<u64>()).sum();
+            println!("{name}: planned at {weights} bytes, {unpacked} unpacked, {stored} as stored; {coded} unpacked of the coded matrices alone");
             assert!(weights.abs_diff(unpacked) * 100 < unpacked, "{name}: planned at {weights} bytes, {unpacked} as 16-bit weights");
-            assert!(weights > 2 * stored, "{name}: planned at {weights} bytes, {stored} as the file stores them");
+            assert!(coded > 0 && weights > stored + coded / 3, "{name}: planned at {weights} bytes, {stored} as the file stores them, {coded} of them coded");
             let need = format!("They are unpacked first and need {} as 16-bit weights", crate::ui::gib(table.total_bytes()));
             assert!(said.borrow().contains(&need), "{}", said.borrow());
         }
