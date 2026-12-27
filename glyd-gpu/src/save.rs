@@ -350,8 +350,8 @@ const ATTENTION: &[Child] = &[Linear("q_proj"), Linear("k_proj"), Linear("v_proj
 const ATTENTION_QK_NORMS: &[Child] =
     &[Linear("q_proj"), Linear("k_proj"), Linear("v_proj"), Linear("o_proj"), Plain("q_norm.weight", ""), Plain("k_norm.weight", "")];
 const QKV: &[&str] = &["q_proj", "k_proj", "v_proj"];
-/// The same three as other families name them: Cosmos 3's, Dory's, Inkling's, whose relative states' projection is the fourth.
-const OTHER_QKV: &[&[&str]] = &[&["to_q", "to_k", "to_v"], &["wq", "wk", "wv"], &["wq_du", "wk_dv", "wv_dv", "wr_du"]];
+/// The same three as other families name them: Cosmos 3's, Inkling's, whose relative states' projection is the fourth.
+const OTHER_QKV: &[&[&str]] = &[&["to_q", "to_k", "to_v"], &["wq_du", "wk_dv", "wv_dv", "wr_du"]];
 /// The queries and keys with the output gate, where a layer's values are a product of another input: Ricursive's value residual.
 const QKG: &[&str] = &["q_proj", "k_proj", "g_proj"];
 const MLP: &[Child] = &[Linear("gate_proj"), Linear("up_proj"), Linear("down_proj")];
@@ -3494,12 +3494,11 @@ mod tests {
         merged_verify("model.layers.0.feed_forward", &["w1", "w3"], "w2");
     }
 
-    /// The same of an attention whose queries, keys and values are named otherwise than q_proj, k_proj and v_proj: Cosmos 3's, Dory's, Inkling's; and of one that
+    /// The same of an attention whose queries, keys and values are named otherwise than q_proj, k_proj and v_proj: Cosmos 3's, Inkling's; and of one that
     /// merges its output gate with its queries and keys, its values a product of another input: Ricursive's.
     #[test]
     fn merged_queries_keys_and_values_of_other_names_verify() {
         merged_verify("model.layers.0.self_attn", &["to_q", "to_k", "to_v"], "to_out");
-        merged_verify("model.layers.0.attention", &["wq", "wk", "wv"], "wo");
         merged_verify("model.layers.0.attn", &["wq_du", "wk_dv", "wv_dv", "wr_du"], "wo_ud");
         merged_verify("model.layers.0.self_attn", &["q_proj", "k_proj", "g_proj"], "v_proj");
     }
