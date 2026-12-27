@@ -350,8 +350,8 @@ const ATTENTION: &[Child] = &[Linear("q_proj"), Linear("k_proj"), Linear("v_proj
 const ATTENTION_QK_NORMS: &[Child] =
     &[Linear("q_proj"), Linear("k_proj"), Linear("v_proj"), Linear("o_proj"), Plain("q_norm.weight", ""), Plain("k_norm.weight", "")];
 const QKV: &[&str] = &["q_proj", "k_proj", "v_proj"];
-/// The same three as other families name them: Cosmos 3's, Dory's, Inkling's.
-const OTHER_QKV: &[&[&str]] = &[&["to_q", "to_k", "to_v"], &["wq", "wk", "wv"], &["wq_du", "wk_dv", "wv_dv"]];
+/// The same three as other families name them: Cosmos 3's, Dory's, Inkling's, whose relative states' projection is the fourth.
+const OTHER_QKV: &[&[&str]] = &[&["to_q", "to_k", "to_v"], &["wq", "wk", "wv"], &["wq_du", "wk_dv", "wv_dv", "wr_du"]];
 /// The queries and keys with the output gate, where a layer's values are a product of another input: Ricursive's value residual.
 const QKG: &[&str] = &["q_proj", "k_proj", "g_proj"];
 const MLP: &[Child] = &[Linear("gate_proj"), Linear("up_proj"), Linear("down_proj")];
@@ -2198,8 +2198,8 @@ fn held<'a>(name: &'a str, e: &'a Value, rows: usize, cols: usize, w: &'a [u16])
 }
 
 /// Whether `tensors` are what a pack named `name`, of no stack of experts, holds: its module's .weight alone, or a merged group's, every name the key's (q, k,
-/// v; q, k and the output gate; gate, up; a gated delta rule's qkv, z and b, a; w1, w3; an n-gram block's key, value; q, k alone where a layer's values are its keys,
-/// Gemma 4's global layers).
+/// v; q, k and the output gate; gate, up; a gated delta rule's qkv, z and b, a; w1, w3; an n-gram block's key, value; Inkling's q, k, v and relative states;
+/// q, k alone where a layer's values are its keys, Gemma 4's global layers).
 pub fn own_tensors(name: &str, tensors: &[&str]) -> bool {
     // (its path up to the last point, that point with it: none for a pack of the model's own, as lm_head)
     let (parent, first) = name.split_at(name.rfind('.').map_or(0, |at| at + 1));
@@ -2407,7 +2407,7 @@ pub fn verify(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Verif
             e.get("tensors").and_then(Value::as_array).unwrap_or(&[]).iter().map(|t| t.get("name").and_then(Value::as_str).unwrap_or("")).collect();
         let own = if e.get("experts").is_some() { ts == [name.as_str()] } else { own_tensors(name, &ts) };
         if !own {
-            return Err(bad(format!("glyd.json: {name}'s tensors are not its own: {:?}", &ts[..ts.len().min(3)])));
+            return Err(bad(format!("glyd.json: {name}'s tensors are not its own: {:?}, {} in all", &ts[..ts.len().min(6)], ts.len())));
         }
         for t in ts {
             if !members.insert(t.to_string()) {
@@ -3498,7 +3498,7 @@ mod tests {
     fn merged_queries_keys_and_values_of_other_names_verify() {
         merged_verify("model.layers.0.self_attn", &["to_q", "to_k", "to_v"], "to_out");
         merged_verify("model.layers.0.attention", &["wq", "wk", "wv"], "wo");
-        merged_verify("model.layers.0.attn", &["wq_du", "wk_dv", "wv_dv"], "wo_ud");
+        merged_verify("model.layers.0.attn", &["wq_du", "wk_dv", "wv_dv", "wr_du"], "wo_ud");
         merged_verify("model.layers.0.self_attn", &["q_proj", "k_proj", "g_proj"], "v_proj");
     }
 

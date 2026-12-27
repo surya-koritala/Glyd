@@ -4785,12 +4785,17 @@ pub fn inkling2_vl_random(out: &Path) -> Result<()> {
 pub fn step5_vl_random(out: &Path) -> Result<()> {
     step5_random(out)?;
     let mut c = config_of(out)?;
+    step5_tower(&mut c);
+    with_tower(out, &c, STEP5_VL_SEED)
+}
+
+/// The small tower of `step5_vl_random` in the config `c`.
+pub fn step5_tower(c: &mut Value) {
     c["image_token_id"] = json!(4001);
     (c["image_token_len"], c["patch_token_len"]) = (json!(16), json!(4));
     c["vision_config"] = json!({"model_type": "perception_encoder", "image_size": 224, "patch_size": 14, "width": 128, "layers": 2, "heads": 2,
         "mlp_ratio": 2.0, "pool_type": "none", "output_dim": null, "use_cls_token": false, "ls_init_value": 0.1, "use_ln_post": false,
         "hidden_act": "quick_gelu"});
-    with_tower(out, &c, STEP5_VL_SEED)
 }
 
 /// dots3.note's small model for its images (`logitsmodel dots-vl`, not a case of the logits checks): `dots3_random`'s text model with a small tower of the
