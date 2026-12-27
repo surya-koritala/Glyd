@@ -2691,7 +2691,10 @@ impl Dyn {
     /// sequence no longer has, whatever it runs next. (What else names a place of a sequence: the rows it holds beside its states reach no further back than their own count,
     /// `held_rows::Held::reaches`; the states kept at boundaries, on the GPU and in the computer's memory, are found by their block's name, which carries the text, and `Pages::shrink` takes the name
     /// off the block the end is in; keys and values, the drafting head's and 12-bit pages' too, are written again from the end on before a row reads them.)
+    /// How far its rings were written stays as it was, with the rows past its end that a verify pass or a step launched ahead may have written (`pages::Written`).
     pub(super) fn set_seq_n(&mut self, slot: usize, n: usize) {
+        let had = if slot == self.seq { self.n } else { self.seqs.get(slot).and_then(Option::as_ref).map_or(0, |s| s.n) };
+        self.written.holds(slot, had + self.checked, n);
         if let Some(m) = self.snap_n.get_mut(slot).filter(|m| **m > n) {
             *m = 0;
         }
@@ -5811,10 +5814,18 @@ impl ModelStep for Dyn {
             _ => 0,
         };
         let chunk = self.one;
+        // (not paged: every ring still holds the window behind the place, whatever was written into it past the sequence's end; a ring of the whole context holds all)
+        let end = self.written.end(s, n + self.checked).min(self.ctx);
+        let rings = |to: usize| {
+            self.every_ring().zip(&self.ring_cap).all(|(r, &cap)| {
+                let slides = r.window > 0 && !r.by_position;
+                cap == 0 || if slides { super::pages::ring_holds(cap, r.window, end, to) } else { n <= cap }
+            })
+        };
         let kept = match (&self.paged, to) {
             (_, 0) => 0,
             (Some(pg), _) => pg.pages.cut_len(s, to, chunk),
-            (None, _) if self.ring_cap.iter().all(|&cap| cap == 0 || n <= cap) => to,
+            (None, _) if rings(to) => to,
             (None, _) => 0,
         };
         if kept == 0 || (kept != to && !self.cuts()) {

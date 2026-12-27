@@ -242,15 +242,17 @@ scheduler's pages, each session's whole context reserved for it; elsewhere each 
 
 ### A session that goes on from another: begin_session's from
 
-`from` {`session`, `keep`}: that open session ends and a new one goes on in its place, on its room, after its first `keep`
-tokens (1 to the tokens it holds). Nothing is copied or computed: their keys and values are where they were, and the next
-chunk's `position_start` is the reply's `tokens`. That is `keep`, or a place before it the model can go back to, or 0 where
-there is none (the session then begins as any other): keys and values are kept by position, so an attention model goes back
-to any place; recurrent states are what they are after the last token, and a window that slid on has given up what is behind
-it, so such a model goes on at the session's end alone, or among the rows of a verify chunk that was its last. The old handle
-is not valid any more, and the new session is not cancelled and has no draft on the way. A `from` that is refused (a session
-that is not open, one that was cancelled, a `keep` of 0 or past what it holds) leaves the session as it was. The tokens
-themselves are the caller's to remember: the worker does not hold them, and the caller says how many are the same.
+`from` {`session`, `keep`}: that open session ends and a new one goes on in its place, on its room, after its first
+`keep` tokens (1 to the tokens it holds). Nothing is copied or computed: their keys and values are where they were, and
+the next chunk's `position_start` is the reply's `tokens`. That is `keep`, or a place before it the model can go back
+to, or 0 where there is none (the session then begins as any other): keys and values are kept by position, so an
+attention model goes back to any place, and one with sliding windows to any place whose windows all its layers still
+hold, which is about a chunk before the session's end; recurrent states are what they are after the last token, so a
+model with them goes on at the session's end alone, or among the rows of a verify chunk that was its last. The old
+handle is not valid any more, and the new session is not cancelled and has no draft on the way. A `from` that is refused
+(a session that is not open, one that was cancelled, a `keep` of 0 or past what it holds) leaves the session as it was.
+The tokens themselves are the caller's to remember: the worker does not hold them, and the caller says how many are the
+same.
 
 ### A step of several sessions: run_step
 
@@ -280,7 +282,7 @@ linear-attention) a session is 64 KiB a token and 147 MiB of states for the whol
 
 ```
 glyd-engine rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D] [--no-graph] [--workers [--worker-exe PATH] [--sessions 2]]
-glyd-engine rangecheck MODEL[:level] --steps N [--plant swapped] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D]
+glyd-engine rangecheck MODEL[:level] --steps N [--plant swapped|another|window] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D]
 ```
 
 A development build's command (it loads the model three times and is a proof, not a tool). `--worker-exe`: the workers
@@ -331,12 +333,14 @@ be the whole model's, to the bit. `run_chunk` with the phase `prefill` takes a p
 (kestrel, linnet, wren) 17 to 64 rows that decode can have a kernel of their own, so there, and not at penguin, a chunk run as
 decoding rows fails this check: run it with `DIR:linnet` too.
 
-Then each conversation's next turn, all at once: every other one goes on at its session's end (`begin_session`'s `from`), the
-others from inside their answer, each with new tokens and an answer of 8. On an NVIDIA GPU the tokens the session held, and
-every token with its logit, must be the whole model's that went on in the same way in one process, to the bit (a model that
-cannot go back to a place says so on every stage, and the whole model too); one next turn is run twice there (the control).
-`--plant another` lets a conversation go on in another's place, and the check then fails; workers with that mistake must also
-differ in every run.
+Then each conversation's next turn, all at once: every other one goes on at its session's end (`begin_session`'s
+`from`), the others from inside their answer, one from early in its prompt and one that goes back twice, the second time
+after a few new tokens, each with new tokens and an answer of 8. On an NVIDIA GPU the tokens the session held, and every
+token with its logit, must be the whole model's that went on in the same way in one process, to the bit (a model that
+cannot go back to a place says so on every stage, and the whole model too); one next turn is run twice there (the
+control). `--plant another` lets a conversation go on in another's place, and `--plant window` from a place whose
+sliding window is given up: the check then fails. Workers with the first mistake must also differ in every run, and
+workers with the second in every run of a model whose window does not reach back to the early place.
 
 ## Macs and NVIDIA GPUs in one pipeline: `--boundary residual`
 

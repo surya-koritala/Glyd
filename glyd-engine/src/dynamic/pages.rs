@@ -465,6 +465,46 @@ pub struct Pages {
     most: usize,
 }
 
+/// The first token a step at `upto` reads through a window of `window` tokens. A sequence goes on from a place before its end where every layer still holds what is read
+/// from here on, and nowhere else, however its keys and values are held: in blocks (`Pages::cut_len`) or in a ring of its own (`ring_holds`).
+pub(crate) fn reads_from(upto: usize, window: usize) -> usize {
+    upto.saturating_sub(window)
+}
+
+/// Whether a ring of `cap` rows still holds what a step at `upto` reads through its window, where the furthest token ever written into it is the one before `end` (`Written`):
+/// token p is at row p modulo `cap`, so a row further on than a turn of the ring is gone, also where the sequence was cut back since to before what took its place.
+pub(crate) fn ring_holds(cap: usize, window: usize, end: usize, upto: usize) -> bool {
+    end <= reads_from(upto, window) + cap
+}
+
+/// How far each slot's rings were ever written while its sequence was not begun anew: the tokens it held before a cut, and the rows a pass wrote past its end (guesses that
+/// were let go, a pass that failed), stay in a ring after the sequence holds fewer.
+#[derive(Default)]
+pub(crate) struct Written(Vec<usize>);
+
+impl Written {
+    /// Slot `slot`'s rings are written up to token `end`.
+    pub fn to(&mut self, slot: usize, end: usize) {
+        if self.0.len() <= slot {
+            self.0.resize(slot + 1, 0);
+        }
+        self.0[slot] = self.0[slot].max(end);
+    }
+
+    /// The sequence of `slot`, whose rings were written up to token `end`, holds `n` tokens now. With none it begins anew: every row it reads from then on it has written since.
+    pub fn holds(&mut self, slot: usize, end: usize, n: usize) {
+        self.to(slot, end);
+        if n == 0 {
+            self.0[slot] = 0;
+        }
+    }
+
+    /// The end of what was written into the rings of `slot`, whose sequence has written up to token `end` as it is.
+    pub fn end(&self, slot: usize, end: usize) -> usize {
+        self.0.get(slot).map_or(end, |&far| far.max(end))
+    }
+}
+
 impl Pages {
     /// Pools of `blocks[g]` blocks (block 0 among them) for the groups, each keeping `keep[g]` tokens behind (None: all), for `slots` sequences of at most `ctx` tokens.
     pub fn new(blocks: &[u32], keep: &[Option<usize>], slots: usize, ctx: usize) -> Pages {
@@ -770,7 +810,7 @@ impl Pages {
     /// a full group's first.
     fn reach(&self, g: usize, upto: usize, slack: usize) -> usize {
         match self.pools[g].keep {
-            Some(k) => upto.saturating_sub(k.saturating_sub(slack)) / self.pools[g].covers,
+            Some(k) => reads_from(upto, k.saturating_sub(slack)) / self.pools[g].covers,
             None => 0,
         }
     }
@@ -797,6 +837,10 @@ impl Pages {
 
     /// Whether sequence `slot` holds, in every group, the blocks a step at `upto` reads (a sliding group's from its window on; `slack` as `shrink`'s).
     fn reads_held(&self, slot: usize, upto: usize, slack: usize) -> bool {
+        // (a development build's planted mistake: every window is said to be held, `rangecheck --steps --plant window`)
+        if crate::tune!("GLYD_ENGINE_STEP_FAULT").is_some_and(|v| v == "window") {
+            return true;
+        }
         (0..self.pools.len()).all(|g| {
             let hi = upto.div_ceil(self.pools[g].covers);
             (self.reach(g, upto, slack).min(hi)..hi).all(|b| self.tabs[slot][g][b] != 0)
@@ -1781,6 +1825,88 @@ mod tests {
         assert_eq!(all.len(), 32);
         p.release(0);
         assert_eq!((p.held(0), p.held(1), p.free(0).0, p.free(1).0), (0, 0, 199, 199));
+    }
+
+    /// A ring and blocks of the same window say that a sequence goes back to a place only where the rows a step there reads are still the tokens it has: both are written
+    /// token after token (each token a number of its own) and looked at, as the sequence grows, and again after it was cut back and grew by other tokens. A ring that was
+    /// never cut says so wherever it is so, and blocks go back wherever a ring does.
+    #[test]
+    fn a_place_is_gone_back_to_where_the_window_behind_it_is_held() {
+        struct Both {
+            cap: usize,
+            chunk: usize,
+            next: usize,
+            tokens: Vec<usize>,
+            ring: Vec<usize>,
+            blocks: Vec<usize>,
+            pages: Pages,
+        }
+        impl Both {
+            /// The sequence grows to `n` tokens in passes of a chunk, and `past` rows more are written that it does not keep.
+            fn grow(&mut self, n: usize, past: usize) {
+                while self.tokens.len() < n {
+                    let (at, upto) = (self.tokens.len(), n.min(self.tokens.len() + self.chunk));
+                    assert!(self.pages.grow_from(0, at, upto, self.chunk));
+                    for t in at..upto {
+                        self.next += 1;
+                        self.tokens.push(self.next);
+                        self.ring[t % self.cap] = self.next;
+                        self.blocks[self.pages.table(0, 1)[t / BLOCK] as usize * BLOCK + t % BLOCK] = self.next;
+                    }
+                }
+                (n..n + past).for_each(|t| self.ring[t % self.cap] = usize::MAX);
+            }
+            /// Whether the ring, and whether the blocks, hold the tokens `from` to `upto`.
+            fn held(&self, from: usize, upto: usize) -> (bool, bool) {
+                let tab = self.pages.table(0, 1);
+                let block = |t: usize| tab[t / BLOCK] != 0 && self.blocks[tab[t / BLOCK] as usize * BLOCK + t % BLOCK] == self.tokens[t];
+                ((from..upto).all(|t| self.ring[t % self.cap] == self.tokens[t]), (from..upto).all(block))
+            }
+        }
+        let (mut yes, mut no, mut again) = (0, 0, 0);
+        for (window, chunk) in [(8, 32), (8, 64), (64, 32), (5, 16), (40, 8)] {
+            let cap = window + chunk;
+            for (n, past) in (1..3 * cap).step_by(11).flat_map(|n| [(n, 0), (n, 8)]) {
+                for (cut, more) in (1..n).step_by(7).flat_map(|cut| [0, 1, 4, chunk, cap + 3].map(|more| (cut, more))) {
+                    let pages = Pages::new(&[200, 200], &[None, Some(cap)], 1, 1024);
+                    let mut x = Both { cap, chunk, next: 0, tokens: vec![], ring: vec![0; cap], blocks: vec![0; 200 * BLOCK], pages };
+                    let mut far = Written::default();
+                    x.grow(n, past);
+                    let says = |x: &Both, far: &Written, upto| {
+                        (ring_holds(cap, window, far.end(0, x.tokens.len() + past), upto), x.pages.cut_len(0, upto, chunk) == upto)
+                    };
+                    if more == 0 {
+                        for upto in 1..n {
+                            let (held, blocks) = (x.held(reads_from(upto, window), upto), says(&x, &far, upto));
+                            assert_eq!(blocks.0, held.0, "a ring: window {window}, chunk {chunk}, {n} tokens and {past}, back to {upto}");
+                            assert!((held.1 || !blocks.1) && (blocks.1 || !blocks.0), "blocks: window {window}, chunk {chunk}, {n} tokens, back to {upto}");
+                            (yes, no) = (yes + (held.0 && n > cap) as usize, no + !held.0 as usize);
+                        }
+                    }
+                    if !says(&x, &far, cut).0 {
+                        continue;
+                    }
+                    assert_eq!(x.pages.shrink(0, cut, chunk), cut);
+                    far.holds(0, n + past, cut);
+                    x.tokens.truncate(cut);
+                    x.grow(cut + more, past);
+                    for upto in 1..cut + more {
+                        let (held, says) = (x.held(reads_from(upto, window), upto), says(&x, &far, upto));
+                        let what = format!("window {window}, chunk {chunk}, {n} tokens and {past}, cut to {cut}, {more} more, back to {upto}");
+                        assert!(held.0 || !says.0, "a ring: {what}");
+                        assert!((held.1 || !says.1) && (says.1 || !says.0), "blocks: {what}");
+                        again += (says.0 && n > cap) as usize;
+                    }
+                }
+            }
+        }
+        assert!(yes > 0 && no > 0 && again > 0);
+        // (a slot begun anew has nothing of the sequence before it)
+        let mut far = Written::default();
+        far.holds(1, 500, 300);
+        assert_eq!((far.end(1, 310), far.end(0, 310), far.end(7, 3)), (500, 310, 3));
+        far.holds(1, 310, 0);
+        assert_eq!(far.end(1, 20), 20);
     }
 
     /// A sequence cut back holds what one that grew no further holds where a step can read, and gives the rest back; it cannot be cut to where a sliding group has given blocks back.

@@ -375,8 +375,9 @@ it, so two conversations that share no more than a system prompt keep a slot eac
 `Go` carries that find to every stage, which goes back to it (the engine's `begin_session` with
 `from`, [range-worker.md](../../docs/range-worker.md)) and answers how many tokens it then holds.
 Where all hold the same number the run begins after them. Where one holds fewer (a model with
-recurrent states goes on at a session's end alone, a stage may have started again meanwhile), the
-run begins anew on all of them and the kept sessions end. The answer is the same either way. The
+recurrent states goes on at a session's end alone, a sliding window from where all its layers still
+hold it, a stage may have started again meanwhile), the run begins anew on all of them and the kept
+sessions end. The answer is the same either way. The
 report has `kept_tokens`.
 
 A scope is a request's credential (its client token) and its `cache_salt` together. `Claim` gives it

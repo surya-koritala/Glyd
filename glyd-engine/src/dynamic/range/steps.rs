@@ -1,11 +1,12 @@
-//! `rangecheck MODEL[:level] --steps N` (docs/range-worker.md): the workers' steps of several sessions, `run_step`, held to the bits of each session's own passes. The model
-//! cut at `--cuts` into worker processes that hold N sessions; N prompts of different lengths, each answered by itself first (`run_chunk`; on an NVIDIA GPU its tokens
-//! and logits are the whole model's in one process, bit for bit), then all at once: every session past its prompt one row of a step, the prompts' chunks between the
-//! steps, sessions joining late and sitting steps out, one drawn by a request's sampler, one cancelled on its way. What every stage hands on for every row, and every
+//! `rangecheck MODEL[:level] --steps N` (docs/range-worker.md): the workers' steps of several sessions, `run_step`, held to the bits of each session's own passes. The
+//! model cut at `--cuts` into worker processes that hold N sessions; N prompts of different lengths, each answered by itself first (`run_chunk`; on an NVIDIA GPU its
+//! tokens and logits are the whole model's in one process, bit for bit), then all at once: every session past its prompt one row of a step, the prompts' chunks between
+//! the steps, sessions joining late and sitting steps out, one drawn by a request's sampler, one cancelled on its way. What every stage hands on for every row, and every
 //! token with its logit, is what the session's own passes gave, to the bit. Then each conversation's next turn (`begin_session`'s `from`): every other session goes on at
-//! its end, the others from inside their answer, all at once; on an NVIDIA GPU held to the whole model that went on in the same way. In the same run: a session's own
-//! passes twice (the control: the same bits), and workers with a planted mistake (two sessions' caches swapped in a step; a conversation that goes on in another's
-//! place), which have to differ. `--plant swapped` or `--plant another` puts the mistake in the first workers: the check then fails.
+//! its end, the others from inside their answer, one from early in its prompt (where layers with a sliding window may hold no more what is read) and one that goes back
+//! twice, all at once; on an NVIDIA GPU held to the whole model that went on in the same way. In the same run: a session's own passes twice (the control: the same bits),
+//! and workers with a planted mistake (two sessions' caches swapped in a step; a conversation that goes on in another's place; one that goes on where its window is given
+//! up), which have to differ. `--plant swapped`, `another` or `window` puts the mistake in the first workers: the check then fails.
 use super::*;
 
 /// One pass of a session: every stage's reply to it (the boundary rows it handed on, as bytes), and on the last stage the token and its logit.
@@ -234,11 +235,18 @@ fn all_at_once(ws: &mut [Client], prompts: &[(Vec<u32>, Option<&'static Draw>)],
     Ok(ran)
 }
 
-/// A conversation's next turn: after how many of its tokens it goes on, and the tokens that follow.
+/// A conversation's next turn: after how many of its tokens it goes on, and the tokens that follow. `before`: a turn that was read and left before this one, the same of it.
 struct Next {
+    before: Option<(usize, Vec<u32>)>,
     keep: usize,
     more: Vec<u32>,
 }
+
+/// The conversation whose next turn is asked for from a quarter of its prompt.
+const EARLY: usize = 3;
+
+/// The conversation that goes back twice: near its end first, then, after fewer new tokens than that took away, to where its window was given up before.
+const TWICE: usize = 5;
 
 /// The tokens of a next turn's answer.
 const NEXT_NEW: usize = 8;
@@ -246,8 +254,9 @@ const NEXT_NEW: usize = 8;
 /// A next turn's answer: how many tokens the session held as it began, and its tokens with their logits' bits.
 type Turned = (usize, Vec<(u32, u32)>);
 
-/// `begin_session` in the place of `r`'s session on every worker, after its first `keep` tokens; the tokens each worker says it then holds.
-fn go_on(ws: &mut [Client], r: &mut Row, keep: usize) -> Result<Vec<usize>> {
+/// `begin_session` in the place of `r`'s session on every worker, after its first `keep` tokens: the tokens the workers then hold. Where they do not all hold the same (a
+/// stage of layers with a sliding window may hold none where one that reads the whole context holds all), the conversation begins anew on every one, as the daemons have it.
+fn go_on(ws: &mut [Client], r: &mut Row, keep: usize) -> Result<usize> {
     let mut held = Vec::new();
     for (w, on) in ws.iter_mut().zip(&mut r.on) {
         let from = obj(vec![("session", text(on)), ("keep", num(keep))]);
@@ -255,20 +264,32 @@ fn go_on(ws: &mut [Client], r: &mut Row, keep: usize) -> Result<Vec<usize>> {
         *on = get_str(&got.head, "session").unwrap_or("").to_string();
         held.push(get_u64(&got.head, "tokens").ok_or_else(|| Error("begin_session: no tokens in the reply".into()))? as usize);
     }
-    Ok(held)
+    if held.iter().any(|&h| h != held[0]) {
+        end_all(ws, &r.on)?;
+        r.on = begin_all(ws)?;
+        return Ok(0);
+    }
+    Ok(held[0])
 }
 
 /// The next turn of every conversation: each goes on in its place, its new tokens read a chunk a session in turn, then all answer in steps of all of them.
 fn next_turns(ws: &mut [Client], rows: &mut [Row], next: &[Next], chunk: usize) -> Result<Vec<Turned>> {
     let mut held = Vec::new();
+    // (the tokens before the place it goes on from are read by nothing here; the ones past it are the turn's)
+    let turn = |r: &mut Row, at: usize, more: &[u32]| {
+        *r = Row { prompt: [&vec![0; at][..], more].concat(), draw: None, at, passes: Vec::new(), on: std::mem::take(&mut r.on) };
+    };
     for (r, x) in rows.iter_mut().zip(next) {
-        let on = go_on(ws, r, x.keep)?;
-        if on.iter().any(|&h| h != on[0]) {
-            return err(format!("the stages hold {on:?} tokens of one conversation"));
+        if let Some((keep, more)) = &x.before {
+            let at = go_on(ws, r, *keep)?;
+            turn(r, at, more);
+            while !r.prompted() {
+                alone(ws, r, chunk)?;
+            }
         }
-        // (the tokens before the place it goes on from are read by nothing here; the ones past it are the turn's)
-        let at = on[0];
-        *r = Row { prompt: [vec![0; at], x.more.clone()].concat(), draw: None, at, passes: Vec::new(), on: std::mem::take(&mut r.on) };
+        let keep = if x.before.is_some() { x.keep.min(r.at) } else { x.keep };
+        let at = go_on(ws, r, keep)?;
+        turn(r, at, &x.more);
         held.push(at);
     }
     while rows.iter().any(|r| !r.prompted()) {
@@ -285,13 +306,23 @@ fn next_turns(ws: &mut [Client], rows: &mut [Row], next: &[Next], chunk: usize) 
 
 /// The whole model's next turn after `greedy` left it at the end of the conversation.
 fn whole_next(r: &mut Run, x: &Next) -> Result<Turned> {
-    let held = match r {
-        Run::One(e) => StageEngine::resume(e, x.keep)?,
-        _ => return err("the whole model is on one GPU"),
+    let back = |r: &mut Run, keep: usize| {
+        let held = match r {
+            Run::One(e) => StageEngine::resume(e, keep)?,
+            _ => return err("the whole model is on one GPU"),
+        };
+        if held == 0 {
+            r.reset()?;
+        }
+        Ok(held)
     };
-    if held == 0 {
-        r.reset()?;
+    let mut keep = x.keep;
+    if let Some((first, more)) = &x.before {
+        let n = back(r, *first)? + more.len();
+        r.prefill(more)?;
+        keep = keep.min(n);
     }
+    let held = back(r, keep)?;
     let mut s = r.prefill(&x.more)?;
     let mut out = Vec::new();
     for i in 0..NEXT_NEW {
@@ -372,8 +403,10 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     if !(2..=MAX_SESSIONS).contains(&n) {
         return err(format!("--steps {n}: 2 to {MAX_SESSIONS} sessions"));
     }
-    if a.flag("plant").is_some_and(|p| !["swapped", "another"].contains(&p)) {
-        return err("--plant: swapped (two sessions' caches in a step) or another (a conversation goes on in another's place)");
+    if a.flag("plant").is_some_and(|p| !["swapped", "another", "window"].contains(&p)) {
+        return err(
+            "--plant: swapped (two sessions' caches in a step), another (a conversation goes on in another's place) or window (one goes on where its window is given up)",
+        );
     }
     let (dir, layout) = resolve(a.need(1, "MODEL[:level]")?)?;
     let np = a.num("prompt", 256usize)?.max(n);
@@ -392,8 +425,20 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     let all = crate::report::random_prompt(np + 7 * n + chunk + 5, vocab);
     let prompts: Vec<(Vec<u32>, Option<&'static Draw>)> =
         (0..n).map(|i| (all[7 * i..7 * i + lengths[i]].to_vec(), (i + 1 == n).then_some(&SAMPLED[0]))).collect();
+    // (the one that goes back twice asks the second time for a place more than a pass and a block before the end it had first: a short window there is given up, whatever
+    // the conversation has become since)
+    let end = |i: usize| lengths[i] + new - 1;
+    let few = |i: usize| all.iter().skip(i).take(5).copied().collect::<Vec<u32>>();
     let next: Vec<Next> = (0..n)
-        .map(|i| Next { keep: lengths[i] + if i % 2 == 0 { new - 1 } else { new / 2 }, more: all.iter().rev().skip(i).take(more(i)).copied().collect() })
+        .map(|i| {
+            let (before, keep) = match i {
+                EARLY => (None, lengths[i] / 4),
+                TWICE if chunk >= 48 => (Some((end(i).saturating_sub(40).max(1), few(i))), end(i).saturating_sub(chunk + 16).max(1)),
+                _ if i % 2 == 0 => (None, end(i)),
+                _ => (None, lengths[i] + new / 2),
+            };
+            Next { before, keep, more: all.iter().rev().skip(i).take(more(i)).copied().collect() }
+        })
         .collect();
     println!(
         "rangecheck, steps of {n} sessions: {} at {}, layers {bounds:?}, prompts of {:?} tokens, {new} tokens each, ctx {ctx}, passes of {} tokens",
@@ -511,7 +556,8 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
     for (i, (want, got)) in turns.iter().zip(&got).enumerate() {
         let d = turned_apart(want, got);
         let to = format!("{NEXT_NEW} tokens and their logits the whole model's that went on so, to the bit");
-        say(d.is_none(), format!("conversation {i} goes on after {} of {} tokens: {}", got.0, lengths[i] + new - 1, d.unwrap_or(to)));
+        let twice = next[i].before.as_ref().map_or(String::new(), |b| format!(", and back to {} and {} more since", b.0, b.1.len()));
+        say(d.is_none(), format!("conversation {i} goes on after {} of {} tokens{twice}: {}", got.0, end(i), d.unwrap_or(to)));
     }
     // (a run in which none went on would have proved nothing)
     let on = got.iter().zip(&next).filter(|(g, x)| g.0 == x.keep).count();
@@ -536,6 +582,15 @@ pub(super) fn check(a: &Args, n: usize) -> Result<()> {
         let got = next_turns(&mut ws, &mut bad.rows, &next, o.chunk)?;
         let off = turns.iter().zip(&got).filter(|(w, g)| turned_apart(w, g).is_some()).count();
         say(off > 0, format!("a planted mistake, conversations that go on in another's place: {off} of {} are not the whole model's", turns.len()));
+        gone(ws)?;
+    }
+    // (where the whole model goes back within an answer and not to the early place: a window there is given up; one with recurrent states goes back to neither)
+    if turns.get(EARLY).is_some_and(|t| t.0 == 0 && turns[1].0 > 0) && got[EARLY].0 == 0 {
+        let mut ws = ready(&exe, &dir, &bounds, &o, n, &ram, Some("window"))?;
+        let mut bad = all_at_once(&mut ws, &prompts, o.chunk, new)?;
+        let got = next_turns(&mut ws, &mut bad.rows, &next, o.chunk)?;
+        let d = turned_apart(&turns[EARLY], &got[EARLY]);
+        say(d.is_some(), format!("a planted mistake, a conversation that goes on where its window is given up: {}", d.unwrap_or("not seen".into())));
         gone(ws)?;
     }
     if failed > 0 {
