@@ -1,7 +1,7 @@
 //! The models that are not on this computer and that a person can have from inside Glyd Code, at the end of its list of models: the catalog's recent ones that this
 //! computer runs, each with the size of its download. They are looked for when the list is first opened; one is downloaded only when it is asked for by its name.
 
-use super::{in_a_query, which, Asker, ANSWER};
+use super::{in_a_query, which, Asker, Stop, ANSWER};
 use crate::service::Role;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -46,15 +46,17 @@ impl Downloads {
             return Err(format!("nothing is downloaded offline ({by})"));
         }
         let manifest = crate::models::Manifest::load();
-        let ranked = which::ranked(&manifest, None, self.room()).map_err(|_| "it could not be worked out what this computer runs".to_string())?;
+        let room = self.room();
+        let ranked = which::ranked(&manifest, None, room).map_err(|_| "it could not be worked out what this computer runs".to_string())?;
         let mut why = Ok(());
         for (fits, e) in ranked.into_iter().filter(|(f, _)| f.grade() > 0) {
-            match which::on_the_hub(&e.repo, &fits.level()) {
-                Ok(Some(bytes)) if bytes > 0 && which::goes_on(which::room_on_the_disk(&self.cache), bytes) => {
+            match which::as_downloaded(fits, e, None, room) {
+                Ok(Some((fits, bytes))) if bytes > 0 && which::goes_on(which::room_on_the_disk(&self.cache), bytes) => {
                     self.looked().found.push(which::Offer::of(fits, e, bytes, &self.cache));
                 }
                 Ok(_) => {}
-                Err(w) => why = Err(w),
+                Err(Stop::Why(w) | Stop::Code(w, _) | Stop::Room(w, _)) => why = Err(w),
+                Err(Stop::CtrlC) => return Err("it was stopped".into()),
             }
         }
         why
@@ -92,7 +94,7 @@ impl crate::service::More for Downloads {
         let of = |o: &which::Offer| {
             json!({
                 "id": o.fits.name, "repo": o.repo, "released": o.released, "license": o.license, "bytes": o.bytes, "into": o.into,
-                "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbit/s", which::how_long(o.bytes, 100.0)),
+                "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbit/s", which::how_long(o.bytes, which::LINE)),
             })
         };
         json!({"object": "glyd.more", "looking": looked.on, "why": looked.why, "data": looked.found.iter().map(of).collect::<Vec<_>>()})

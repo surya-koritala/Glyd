@@ -1098,7 +1098,7 @@ pub fn need_of_fit(json: &str) -> Option<Need> {
 /// the operator's word (dense layers or experts in the computer's memory, a lower level) is one: each of its steps is for memory the GPU does not have.
 pub fn for_memory(why: &str) -> bool {
     let w = why.to_lowercase();
-    ["out of memory", "does not fit", "nothing fits", "holds more than the gpu", "gpu has", "gpu memory", "the steps above, which need your word"]
+    ["out of memory", "does not fit", "nothing fits", "holds more than the gpu", "gpu has", "gpu memory", crate::cli::NEED_YOUR_WORD]
         .iter()
         .any(|k| w.contains(k))
 }
@@ -1145,6 +1145,8 @@ pub struct Processes {
     pub stop: Duration,
     /// Whether each of them ends with this service in whatever way that ends (`code::when_starter_ends`): `glyd code`'s own.
     pub held: bool,
+    /// The value of GLYD_DEGRADE that they are started with. None: this service's own.
+    pub degrade: Option<&'static str>,
 }
 
 impl Processes {
@@ -1391,6 +1393,7 @@ impl Processes {
         if self.held {
             cmd.env(crate::code::LIFELINE, "1").stdin(std::process::Stdio::piped());
         }
+        cmd.envs(self.degrade.map(|v| ("GLYD_DEGRADE", v)));
         let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0, grace: self.stop };
         let t0 = Instant::now();
         loop {
@@ -4801,7 +4804,7 @@ pub fn run(a: &Args) -> i32 {
     };
     let launcher: Box<dyn Launcher> = match for_agent {
         true => Box::new(crate::code::ForAgent::new(stop_grace)),
-        false => Box::new(Processes { stop: stop_grace, held: false }),
+        false => Box::new(Processes { stop: stop_grace, held: false, degrade: None }),
     };
     let pool = Pool::new(launcher, Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout })
         .with_sleep(sleep_memory);
