@@ -215,7 +215,8 @@ fn request(method: &str, path: &str, token: Option<ClientToken>, body: &[u8]) ->
 }
 impl Coordinator<'_> {
     fn line(&self) -> std::result::Result<Line, Fault> {
-        let wire = passed::coordinator(self.state, self.address, Channel::Api).map_err(nobody)?;
+        let wire =
+            passed::coordinator(self.state, self.address, Channel::Api.alpn()).map_err(nobody)?;
         Ok(Line::Channel(Box::new(wire)))
     }
     /// What the cluster serves, by this coordinator's word, for the holder of `token`; for this
