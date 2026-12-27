@@ -3485,7 +3485,7 @@ mod tests {
     }
 
     /// A feed-forward whose gate and up projections are named w1 and w3 (LFM3's), saved as the engine's level plans merge them (one pack under w1's name), is the
-    /// save's own to verify; a member renamed in glyd.json (w3) is refused.
+    /// save's own to verify; a member renamed in glyd.json is refused.
     #[test]
     fn a_feed_forwards_merged_w1_and_w3_verify() {
         merged_verify("model.layers.0.feed_forward", &["w1", "w3"], "w2");
