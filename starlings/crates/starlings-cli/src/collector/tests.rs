@@ -9,10 +9,11 @@ use std::{
 };
 
 #[test]
-fn pinned_exo_stream_object_is_validated_in_process() {
+fn a_streams_object_is_the_one_the_plan_names() {
     let endpoint = Endpoint {
         address: "127.0.0.1:1".parse().unwrap(),
         model: "synthetic-shared".into(),
+        stream_object: None,
     };
     let chat: ChatRequest = serde_json::from_value(serde_json::json!({
         "model":"synthetic-shared", "messages":[{"role":"user","content":"fixture"}],
@@ -28,7 +29,7 @@ fn pinned_exo_stream_object_is_validated_in_process() {
     let began = Instant::now();
     let attempt = Attempt {
         stopped: false,
-        stream_object: stream_object(System::Exo, "bc412e2230f395e652c23426a5eb88dfa515769b"),
+        stream_object: StreamObject::Whole.as_str(),
         endpoint: &endpoint,
         key: None,
         body: b"fixture",
@@ -62,14 +63,21 @@ fn pinned_exo_stream_object_is_validated_in_process() {
     assert_eq!(record.output_tokens, Some(2));
     assert!(record.first_content_ms.is_some());
 
-    // No sockets or service: test the same parser and pin policy used by collection.
-    for (system, commit) in [
-        (System::Exo, "bc412e2230f395e652c23426a5eb88dfa515769b"),
-        (System::Exo, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        (System::Glyd, "bc412e2230f395e652c23426a5eb88dfa515769b"),
-    ] {
+    // No sockets or service: the parser collection uses, for what a plan names and for one that names nothing.
+    let named = |object: Value| {
+        let mut server = serde_json::json!({"address":"127.0.0.1:1","model":"m"});
+        if !object.is_null() {
+            server["stream_object"] = object;
+        }
+        serde_json::from_value::<Endpoint>(server)
+            .map(|e| e.stream_object.unwrap_or_default().as_str())
+    };
+    assert!(named("other".into()).is_err());
+    assert_eq!(named(Value::Null).unwrap(), "chat.completion.chunk");
+    for object in ["chat.completion", "chat.completion.chunk"] {
+        assert_eq!(named(object.into()).unwrap(), object);
         let attempt = Attempt {
-            stream_object: stream_object(system, commit),
+            stream_object: object,
             ..attempt
         };
         for tag in ["chat.completion", "chat.completion.chunk", "other"] {
@@ -240,7 +248,7 @@ fn fixture(address: SocketAddr, stream: bool) -> (tempfile::TempDir, Value) {
         "identity.txt",
         b"synthetic identities - no hardware/model claim",
     );
-    matrix["programs"] = serde_json::json!({"exo":{"repository":"https://github.com/exo-explore/exo","source_commit":"a".repeat(40),"build":identity,"recipe":identity},"glyd":{"repository":"https://github.com/Sigbound/starlings","source_commit":"b".repeat(40),"build":identity,"recipe":identity}});
+    matrix["programs"] = serde_json::json!({"other":{"repository":"https://github.com/example/other","source_commit":"a".repeat(40),"build":identity,"recipe":identity},"glyd":{"repository":"https://github.com/Sigbound/starlings","source_commit":"b".repeat(40),"build":identity,"recipe":identity}});
     let metric = if stream {
         "ttft_milliseconds"
     } else {
@@ -271,7 +279,7 @@ fn fixture(address: SocketAddr, stream: bool) -> (tempfile::TempDir, Value) {
         serde_json::to_vec(&matrix).unwrap(),
     )
     .unwrap();
-    let plan = serde_json::json!({"version":1,"fixture":true,"repeats":5,"timeout_ms":1000,"budget_ms":10000,"exo":{"address":address,"model":"exo-alias"},"glyd":{"address":address,"model":"glyd-alias"},"cells":[{"id":id,"request_path":"request.json","cancel_after_content":false}]});
+    let plan = serde_json::json!({"version":1,"fixture":true,"repeats":5,"timeout_ms":1000,"budget_ms":10000,"other":{"address":address,"model":"other-alias"},"glyd":{"address":address,"model":"glyd-alias"},"cells":[{"id":id,"request_path":"request.json","cancel_after_content":false}]});
     (temp, plan)
 }
 fn collect(root: &Path, plan: &Value) -> Result<scoreboard::Report> {
@@ -313,7 +321,7 @@ fn paired_json_and_fragmented_sse_produce_replayable_redacted_records() {
         );
         for (i, t) in trials.iter().enumerate() {
             let repeat = i / 2 + 1;
-            let first = if repeat % 2 == 1 { "exo" } else { "glyd" };
+            let first = if repeat % 2 == 1 { "other" } else { "glyd" };
             assert_eq!(t["repeat"], repeat);
             assert_eq!(t["order"], i % 2);
             assert_eq!(t["system"] == first, i % 2 == 0);
@@ -332,7 +340,7 @@ fn paired_json_and_fragmented_sse_produce_replayable_redacted_records() {
             "private prompt",
             "private generated text",
             "response-private-id",
-            "exo-alias",
+            "other-alias",
             "glyd-alias",
             "logical-model",
         ] {
@@ -392,7 +400,10 @@ fn admission_and_deadline_controls_send_no_unapproved_request() {
     let (temp, plan) = fixture(server.address, true);
     for change in [
         serde_json::json!({"repeats":4}),
-        serde_json::json!({"exo":{"address":"192.0.2.1:80","model":"x"}}),
+        serde_json::json!({"other":{"address":"192.0.2.1:80","model":"x"}}),
+        // (Glyd's stream is the API's: its plan names no other object)
+        serde_json::json!({"glyd":{"address":"127.0.0.1:1","model":"x","stream_object":"chat.completion"}}),
+        serde_json::json!({"other":{"address":"127.0.0.1:1","model":"x","stream_object":"text"}}),
         serde_json::json!({"unexpected":true}),
         serde_json::json!({"fixture":false}),
         serde_json::json!({"timeout_ms":30001}),
@@ -471,6 +482,7 @@ fn admission_and_deadline_controls_send_no_unapproved_request() {
     let endpoint = Endpoint {
         address: server.address,
         model: "x".into(),
+        stream_object: None,
     };
     let chat: ChatRequest = serde_json::from_value(
         serde_json::json!({"model":"x","messages":[{"role":"user","content":"x"}],"max_tokens":4}),
