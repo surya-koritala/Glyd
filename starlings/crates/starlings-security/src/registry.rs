@@ -2086,11 +2086,11 @@ mod tests {
             .unwrap();
         assert!(answered.notice.is_none());
     }
-    /// Only a machine that takes work is heard about another coordinator, and only of one that
-    /// there can be: a client, or a number out of all reach, stops nobody.
     fn test_key() -> Key {
         Key::of(b"a test's").unwrap()
     }
+    /// Only a machine that takes work is heard about another coordinator, and only of one that
+    /// there can be: a client, or a number out of all reach, stops nobody.
     #[test]
     fn what_no_machine_can_have_heard_stops_no_coordinator() {
         let (_temp, _path, mut authority, files) = setup();
