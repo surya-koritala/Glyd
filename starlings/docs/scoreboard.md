@@ -117,32 +117,23 @@ ASCII; values are between zero and 10^15, counts/bytes integral, fractions at mo
 one, reliability at most 20, speed values positive and perplexity at least one.
 Validation errors exit nonzero and print a static error code without evidence data.
 
-## Exo candidate and collection boundary
+## The other server and the collection boundary
 
-The research candidate is commit
-`bc412e2230f395e652c23426a5eb88dfa515769b` (2026-10-13). The immutable source
-file hashes and links are in `benchmarks/upstream/exo-bc412e2.json`. This candidate
-has not been built or run here; there is no approved best-working recipe yet.
-Its [package metadata](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/pyproject.toml)
-requires Python 3.13 and includes pinned MLX sources/wheels and mlx-lm dependencies;
-the [lockfile](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/uv.lock)
-must be preserved with any eventual build receipt. The
-[README](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/README.md)
-lists CUDA installation extras while
-[PLATFORMS](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/PLATFORMS.md)
-still lists Linux as planned. This documentation discrepancy establishes neither
-working support nor lack of support; qualification must test the selected build.
+The candidate that Glyd is compared with is pinned to one commit. It has not been
+built or run here; there is no approved best-working recipe yet. Its lockfile must
+be preserved with any eventual build receipt. Its documents disagree on whether
+Linux is supported; that establishes neither working support nor lack of support,
+and qualification must test the selected build.
 
-Exo's [benchmark methodology](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/bench/METHODOLOGY.md)
-uses a dedicated benchmark endpoint with prefix cache disabled by default,
-EOS suppressed for fixed output and raw output. Its server decode rate uses
+Its benchmark method uses a dedicated benchmark endpoint with prefix cache disabled
+by default, EOS suppressed for fixed output and raw output. Its server decode rate is
 `(completion_tokens - 1) / (last_token_time - first_token_time)`. Client elapsed
 time includes network and other phases. Never substitute client HTTP duration
 for that server metric or count SSE chunks as tokens. The existing
 `spec/benchmark-run.schema.json` client-monotonic record may be referenced as an
 artifact where appropriate; it does not supply missing server phase measurements.
 
-Actual collection still needs pinned working Exo/Glyd builds, approved 2026 model
+Actual collection still needs pinned working builds of both servers, approved 2026 model
 assets/workloads, matched definitions and reviewed raw logs. Two-node comparisons
 need two qualified same-type machines. Mixed hardware, Raspberry Pi and mobile
-qualification remain parked. This document includes no copied Exo implementation.
+qualification remain parked. Another project's code is not copied.
