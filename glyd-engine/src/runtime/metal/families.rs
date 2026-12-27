@@ -50,12 +50,18 @@ fn each(of: Option<&[&str]>, mut f: impl FnMut(&str, &Path)) {
 }
 
 /// How many models were held to the reference with each kind the backend says it runs (`RUNS`), and how far the furthest was. A kind that none of them had is
-/// one whose check held nothing.
-struct Held(Vec<(usize, f32)>);
+/// one whose check held nothing, unless each model with it is of a family that has no such level on any GPU (`none`).
+struct Held(Vec<(usize, f32)>, Vec<usize>);
 
 impl Held {
     fn new() -> Held {
-        Held(vec![(0, 0.0); RUNS.len()])
+        Held(vec![(0, 0.0); RUNS.len()], vec![0; RUNS.len()])
+    }
+
+    /// The model in `dir` has no save to hold: its family has no such level.
+    fn none(&mut self, dir: &Path, c: &ModelConfig) {
+        let of = kinds(&crate::runtime::describe::describe_dir_of(dir, c).unwrap().0).names();
+        self.1.iter_mut().zip(RUNS).filter(|(_, k)| of.contains(k)).for_each(|(n, _)| *n += 1);
     }
 
     /// The model in `dir` was held, `off` its largest distance.
@@ -71,10 +77,10 @@ impl Held {
     }
 
     fn told(&self, what: &str) {
-        for ((n, off), k) in self.0.iter().zip(RUNS) {
-            println!("KIND {k} | {what}: {n} small models, the largest distance {off:.2e}");
+        for (((n, off), left), k) in self.0.iter().zip(&self.1).zip(RUNS) {
+            println!("KIND {k} | {what}: {n} small models, the largest distance {off:.2e}; {left} of families without the level");
         }
-        let none: Vec<_> = self.0.iter().zip(RUNS).filter(|(h, _)| h.0 == 0).map(|(_, k)| k).collect();
+        let none: Vec<_> = self.0.iter().zip(&self.1).zip(RUNS).filter(|((h, left), _)| h.0 == 0 && **left == 0).map(|(_, k)| k).collect();
         assert!(none.is_empty(), "{what}: no model was held with {none:?}");
     }
 }
@@ -111,7 +117,7 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
 }
 
 /// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren (and at penguin where the packer makes such a save,
-/// `small::saved_at_penguin`): the reference's on the weights the CPU decodes from the same packs.
+/// `small::saved_at_penguin`; a family that the engine runs at penguin alone has no others): the reference's on the weights the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
@@ -123,7 +129,12 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
         let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
         penguin.put(dir, &c, &m, off);
+        let has_them = small::lossy(&c);
         for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+            if level != Layout::Tiered && !has_them {
+                lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.none(dir, &c));
+                continue;
+            }
             let save = dir.join(level.name());
             match level {
                 Layout::Tiered if !small::saved_at_penguin(name, dir, &save) => continue,
