@@ -160,23 +160,19 @@ class Next(argparse.Action):
         namespace.said = said
 
 
-def main():
-    argv = sys.argv[1:]
-    if "--" not in argv:
-        sys.exit("as_a_person: -- COMMAND... is missing")
-    cut = argv.index("--")
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--see", action=Next, metavar="TEXT")
-    ap.add_argument("--type", action=Next, metavar="KEYS")
-    ap.add_argument("--size", default="100x30")
-    ap.add_argument("--seconds", type=float, default=600)
-    ap.add_argument("--out")
-    a = ap.parse_args(argv[:cut])
-    command = argv[cut + 1 :]
-    if not command:
-        sys.exit("as_a_person: no command after --")
-    cols, rows = (int(n) for n in a.size.split("x"))
-    term = (Windows if os.name == "nt" else Unix)(command, cols, rows)
+def run(command, said=(), size="100x30", seconds=600.0, env=None):
+    """`command` in a terminal of its own, with `said` as (--see or --type, text) in their order: its exit code (None where the seconds ran out), what it was sent,
+    and the text that was never shown, if one was not."""
+    cols, rows = (int(n) for n in size.split("x"))
+    kept = dict(os.environ)
+    if env is not None:
+        os.environ.clear()
+        os.environ.update(env)
+    try:
+        term = (Windows if os.name == "nt" else Unix)(command, cols, rows)
+    finally:
+        os.environ.clear()
+        os.environ.update(kept)
     shown, new = bytearray(), threading.Condition()
     ended = []
 
@@ -198,9 +194,9 @@ def main():
 
     reader = threading.Thread(target=reads, daemon=True)
     reader.start()
-    end = time.monotonic() + a.seconds
+    end = time.monotonic() + seconds
     seen, missing = 0, None
-    for option, value in getattr(a, "said", None) or []:
+    for option, value in said:
         if option == "--type":
             term.write(value.encode().decode("unicode_escape").encode("latin-1"))
             continue
@@ -225,10 +221,29 @@ def main():
         term.wait(10)
     term.close()
     reader.join(10)
+    return code, bytes(shown), missing
+
+
+def main():
+    argv = sys.argv[1:]
+    if "--" not in argv:
+        sys.exit("as_a_person: -- COMMAND... is missing")
+    cut = argv.index("--")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--see", action=Next, metavar="TEXT")
+    ap.add_argument("--type", action=Next, metavar="KEYS")
+    ap.add_argument("--size", default="100x30")
+    ap.add_argument("--seconds", type=float, default=600)
+    ap.add_argument("--out")
+    a = ap.parse_args(argv[:cut])
+    command = argv[cut + 1 :]
+    if not command:
+        sys.exit("as_a_person: no command after --")
+    code, shown, missing = run(command, getattr(a, "said", None) or [], a.size, a.seconds)
     if a.out:
         with open(a.out, "wb") as f:
             f.write(shown)
-    sys.stdout.buffer.write((plain(bytes(shown)).rstrip("\n") + "\n").encode())
+    sys.stdout.buffer.write((plain(shown).rstrip("\n") + "\n").encode())
     sys.stdout.flush()
     if missing is not None:
         print(f"as_a_person: never shown: {missing}", file=sys.stderr)
