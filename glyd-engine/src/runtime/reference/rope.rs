@@ -117,10 +117,16 @@ pub mod places {
 
     /// `f` with the tokens at the positions `at`, in this thread.
     pub fn within<T>(at: &[[i32; 3]], f: impl FnOnce() -> T) -> T {
+        // (put back where `f` stops with a panic that a check catches too)
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                AT.take();
+            }
+        }
+        let _back = Back;
         AT.set(at.to_vec());
-        let out = f();
-        AT.take();
-        out
+        f()
     }
 
     pub fn of(r: &Rope, p: u32) -> Option<[i32; 3]> {
@@ -274,6 +280,19 @@ mod tests {
             // (an angle of the row's or the column's differs where its turn is past f32's last place: every one of the faster ones)
             assert!(if axis == 0 { same } else { !same || i >= 24 }, "angle {i}");
         }
+        // (a token at place 1 of a sequence whose places are given turns as `apply_mrope` at them, a rotary of one position as ever, and nothing is left after)
+        let at = [[0; 3], [5, 9, 2]];
+        let (mut given, mut one) = (x.clone(), x.clone());
+        places::within(&at, || {
+            apply(&r, &inv, af, &mut given, 1);
+            apply(&Rope::plain(1e8, 128), &inv, af, &mut one, 1);
+        });
+        let (mut after, mut own) = (x.clone(), x.clone());
+        apply(&r, &inv, af, &mut after, 1);
+        apply(&Rope::plain(1e8, 128), &inv, af, &mut own, 1);
+        assert!(given == m && given != after && after == own && one == own);
+        assert!(std::panic::catch_unwind(|| places::within(&at[..1], || places::of(&Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, 128) }, 1))).is_err());
+        assert_eq!(places::of(&r, 1), None, "the places of a check that stopped");
     }
 
     /// The bf16 form: each pair as bf16(bf16(a c) - bf16(b s)) and bf16(bf16(b c) + bf16(a s)) with bf16 cos and sin, by hand; and not the

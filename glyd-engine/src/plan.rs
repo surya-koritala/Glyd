@@ -10873,6 +10873,37 @@ mod tests {
         assert!(goal(&["fit", "m", "--goal", "cheap"]).unwrap_err().fix.contains("latency (the fastest level for one user), throughput"));
     }
 
+    /// A Mac's GPU holds the vision tower of a model whose pictures it reads from the load on: the plan of every recorded release counts the tower's own bytes and
+    /// the room of a picture of the most pixels, and of a model whose pictures it does not read neither.
+    #[test]
+    fn a_models_vision_tower_is_planned_on_the_apple_gpu() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+        let (mut read, mut blind) = (0, 0);
+        for f in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "json")) {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let (Some(text), Some(groups)) = (v["config"].as_str(), crate::sizes::groups_of(&v)) else { continue };
+            let (Ok(c), Ok(sh)) = (crate::runtime::config::ModelConfig::parse(text), Shape::from_config(text)) else { continue };
+            let table = crate::sizes::Table::expand(&groups);
+            let sh = sh.with_table(&table);
+            let own = |sh: &Shape| metal_shape(sh, &c, None).own.unwrap();
+            let (with, without) = (own(&sh), own(&Shape { pictures: 0.0, ..sh.clone() }));
+            let Some(room) = crate::runtime::metal::pictures(&c) else {
+                assert_eq!(with, without, "{}", f.display());
+                blind += 1;
+                continue;
+            };
+            // (the tensors classed as a tower's: its sound's among them, where the release has both)
+            let of = |r: &&crate::sizes::Row| crate::sizes::classify(&r.name, sh.layers) == crate::sizes::Part::Vision;
+            let stored: u64 = table.rows.iter().filter(of).map(|r| r.bytes).sum();
+            let planned = with - without;
+            println!("PICTURES {} | {} MB of tower stored, {} planned, {} for a picture", f.display(), stored >> 20, planned >> 20, room >> 20);
+            assert!(room > 0 && stored > 0 && planned >= stored && planned <= 5 * stored, "{}: {planned} planned for {stored} stored", f.display());
+            read += 1;
+        }
+        println!("{read} releases with pictures, {blind} without");
+        assert!(read >= 5 && blind > 0, "{read}, {blind}");
+    }
+
     /// The plan of a model on the Apple GPU is what it loads there (#188; measured on an M1 Max, 2026-12-19): a tied head that the release's file
     /// stores beside the embedding is counted once, the server's own memory is the measured figure and not the rule for experts kept in the
     /// computer's memory, and a release that is not bf16 is held as f32. A head that is not tied, or not the embedding's size, is counted.
