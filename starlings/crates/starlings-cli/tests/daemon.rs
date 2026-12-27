@@ -7223,6 +7223,11 @@ impl<A: Fn(u16, &str, u32) -> String> Machines<'_, A> {
     fn said(&self, machine: usize, words: &str, times: usize) {
         self.one(&[machine], words, times);
     }
+    /// All machines run one release here: none may name another one as the reason of a wait.
+    fn of_one_release(&self) {
+        let named = |log: &&PathBuf| log_text(log).contains("another release");
+        assert_eq!(self.logs.iter().find(named), None, "{}", self.told());
+    }
     fn served(&self, front: u16) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -7340,6 +7345,7 @@ fn stand_in_turns<P>(
     all.said(leads, "READY again.", 1);
     all.served(fronts[0]);
     all.served(fronts[leads]);
+    all.of_one_release();
     drop(first);
 }
 
@@ -7468,6 +7474,7 @@ fn stand_in<P>(
     let second = start(1, &logs[1]);
     said(1, "Another machine coordinates the cluster now", 1);
     said(1, "STANDING BY to coordinate the cluster", 1);
+    all.of_one_release();
     drop((first, second));
 }
 

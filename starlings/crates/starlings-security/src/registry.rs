@@ -278,6 +278,28 @@ struct HeartbeatReply {
     /// A standby's answer, which is no coordinator's: nothing else in it counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offer: Option<Offer>,
+    /// The heartbeat does not count, and nothing else in the answer does either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<Refused>,
+}
+/// Why a coordinator that heard a machine does not take it in now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refused {
+    /// Another machine started again less than `REGISTRY_TTL` ago: this one is next, or after it.
+    Turn,
+    /// Most machines of the cluster do not follow this coordinator, or none does any more.
+    Unfollowed,
+    Other,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Turn => "another machine started again just now, this one waits its turn",
+            Self::Unfollowed => "most machines do not follow that coordinator",
+            Self::Other => "that coordinator does not take what this machine says",
+        })
+    }
 }
 impl HeartbeatReply {
     fn new(request: &Heartbeat, epoch: AuthorityEpoch, status: NodeStatus) -> Self {
@@ -296,6 +318,7 @@ impl HeartbeatReply {
             newest: None,
             proof: None,
             offer: None,
+            refused: None,
         }
     }
 }
@@ -335,6 +358,8 @@ pub(crate) struct Registry {
     pub epoch: AuthorityEpoch,
     nodes: BTreeMap<NodeId, Observation>,
     last_worker_restart: Option<Instant>,
+    /// Why the latest heartbeat was refused, where it was.
+    refuses: Refused,
     pub notice: Option<Notice>,
     /// #582: the machines that hold what this coordinator is, with its own among them; the
     /// machines enrolled, their words while this one waits, and whether one of them named a later
@@ -391,6 +416,7 @@ impl Registry {
             epoch,
             nodes: BTreeMap::new(),
             last_worker_restart: None,
+            refuses: Refused::Other,
             notice: None,
             holders: crate::standby::holders(database)?,
             machines: 0,
@@ -423,6 +449,7 @@ impl Registry {
             epoch,
             nodes: BTreeMap::new(),
             last_worker_restart: None,
+            refuses: Refused::Other,
             notice: Notice::load(directory)?,
             holders: crate::standby::holders(database)?,
             machines: 0,
@@ -465,6 +492,7 @@ impl Registry {
         request: &Heartbeat,
         now: Instant,
     ) -> Result<HeartbeatReply> {
+        self.refuses = Refused::Other;
         if request.boot.0 == 0 || request.boot_id.is_nil() || request.sequence.0 == 0 {
             return Err(Error::Invalid);
         }
@@ -510,6 +538,7 @@ impl Registry {
                     .asked
                     .by(member.node, (self.machines, self.holders.len()), now))
         {
+            self.refuses = Refused::Unfollowed;
             return Err(Error::Denied);
         }
         let saved: Option<(String, String)> = database
@@ -541,6 +570,7 @@ impl Registry {
                 .last_worker_restart
                 .is_some_and(|at| now.saturating_duration_since(at) < REGISTRY_TTL)
         {
+            self.refuses = Refused::Turn;
             return Err(Error::Capacity);
         }
         if previous.is_none_or(|(counter, _)| request.boot.0 > counter) {
@@ -913,6 +943,8 @@ pub struct PendingHeartbeat {
     /// This connection among all of this process, and how it ended if it ends now.
     connection: u64,
     end: End,
+    /// Why this heartbeat is refused, for the machine to be told.
+    refused: Option<Refused>,
 }
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 /// The system asks a machine that says nothing whether it is still there, and gives the connection
@@ -1007,6 +1039,7 @@ impl EnrollmentReader {
             certificate: None,
             connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
             end: End::Closed,
+            refused: None,
         })))
     }
 }
@@ -1109,6 +1142,14 @@ impl PendingHeartbeat {
             trace = Some(phases);
         }
         let result = self.reply_measured(&mut trace);
+        // (one of another release gets no answer: it could not read this one either)
+        if let Some(refused) = self.refused.take() {
+            let reply = HeartbeatReply {
+                refused: Some(refused),
+                ..HeartbeatReply::new(&self.request, self.request.epoch, NodeStatus::Offline)
+            };
+            let _ = send(&mut self.stream, &reply);
+        }
         #[cfg(debug_assertions)]
         if let Some(trace) = &mut trace {
             trace.push((
@@ -1153,7 +1194,11 @@ impl PendingHeartbeat {
                         return Err(Error::Denied);
                     }
                     let reply =
-                        registry.heartbeat(database, &self.member, &self.request, self.received)?;
+                        registry.heartbeat(database, &self.member, &self.request, self.received);
+                    if reply.is_err() && self.member.role == Role::Worker {
+                        self.refused = Some(registry.refuses);
+                    }
+                    let reply = reply?;
                     if reply.offer.is_some() {
                         return Ok(reply);
                     }
@@ -1348,7 +1393,8 @@ impl RegistryFence {
         Ok(state.routes.iter().map(|r| r.0.destination.ip()).collect())
     }
     /// Whether the coordinator is there and gives this machine no answer, however often it is
-    /// asked. One of another release does so: it cannot read what this one says, or refuses it.
+    /// asked. One of another release does so: it cannot read what this one says. One of this
+    /// release says so where it refuses a machine (`Refused`).
     pub fn turned_away(&self) -> Result<bool> {
         Ok(self.lock()?.unanswered >= TURNED_AWAY)
     }
@@ -1427,6 +1473,7 @@ pub struct RegistryClient {
     asked: Instant,
     /// Which of those that can coordinate has this machine's word, where none does.
     choice: Choice,
+    refused: Option<Refused>,
     stream: Option<transport::Wire>,
     _lock: crate::authorization::FileLock,
 }
@@ -1498,6 +1545,7 @@ impl RegistryClient {
             silence: Duration::ZERO,
             asked: Instant::now(),
             choice: Choice::new(lot(), None),
+            refused: None,
             stream: None,
             invitation,
             saved,
@@ -1514,6 +1562,10 @@ impl RegistryClient {
     }
     pub fn enable_persistent(&mut self) {
         self.persistent = true;
+    }
+    /// Why the coordinator that was asked last does not take this machine in, where it said so.
+    pub fn refused(&self) -> Option<Refused> {
+        self.refused
     }
     /// Asks for a notice later than revision `held` (0: none held) from the next heartbeat on.
     pub fn ask_notice(&mut self, held: u64) {
@@ -1622,6 +1674,7 @@ impl RegistryClient {
             let fence = self.fence.0.lock().map_err(|_| Error::Denied)?;
             (fence.draining, fence.again)
         };
+        self.refused = None;
         let vote = self.vote(started.monotonic)?;
         let request = Heartbeat {
             version: Version,
@@ -1692,6 +1745,13 @@ impl RegistryClient {
                 return Err(Error::Replay);
             }
             self.choice.offered(route, offer, given);
+            return Err(Error::Denied);
+        }
+        if let Some(refused) = reply.refused {
+            if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
+                return Err(Error::Replay);
+            }
+            self.refused = Some(refused);
             return Err(Error::Denied);
         }
         let mut copy = None;
@@ -2079,6 +2139,9 @@ mod tests {
         }
         assert_eq!(says(&worker, later, ran, false), Err(Error::Denied));
         assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
+        let state = authority.access.lock().unwrap();
+        let refuses = state.registry.as_ref().unwrap().refuses;
+        assert_eq!(refuses, Refused::Unfollowed);
     }
     /// A machine that was taken out may still know the key of the numbers. At the coordinator and
     /// at a standby, the two that are told a number, it hears that it was taken out, and nothing
@@ -2228,6 +2291,59 @@ mod tests {
         }
         client.configure_routes(vec![at], None).unwrap();
         assert!(asks(&mut client));
+    }
+    /// A machine that starts again right after another one did is not taken in for a while. It is
+    /// told that it waits, however often it asks, and is taken in when its turn comes.
+    #[test]
+    fn a_machine_that_waits_its_turn_is_told_so() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "member");
+        worker.save(&files, "worker.json").unwrap();
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        authority
+            .invite(
+                &files,
+                "pin.json",
+                listener.local_addr().unwrap(),
+                Role::Worker,
+            )
+            .unwrap();
+        authority.start_registry().unwrap();
+        let device = path.parent().unwrap().join("device");
+        let started = || {
+            let identity = Identity::load(&files, "worker.json").unwrap();
+            let invite = Invitation::load(&files, "pin.json").unwrap();
+            RegistryClient::open(&device, identity, invite).unwrap()
+        };
+        let asks = |client: &mut RegistryClient| {
+            let reader = authority.enrollment_reader().unwrap();
+            thread::scope(|s| {
+                let server = s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                    Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
+                    _ => panic!("no heartbeat"),
+                });
+                let said = client.heartbeat(None);
+                (server.join().unwrap(), said, client.refused())
+            })
+        };
+        for start in 1..=2 {
+            assert_eq!(asks(&mut started()), (Ok(()), Ok(()), None), "{start}");
+        }
+        let mut third = started();
+        for asked in 1..=4 {
+            let waits = (
+                Err(Error::Capacity),
+                Err(Error::Denied),
+                Some(Refused::Turn),
+            );
+            assert_eq!(asks(&mut third), waits, "asked {asked} times");
+            assert!(!third.fence().turned_away().unwrap(), "asked {asked} times");
+        }
+        let mut state = authority.access.lock().unwrap();
+        state.registry.as_mut().unwrap().last_worker_restart = None;
+        drop(state);
+        assert_eq!(asks(&mut third), (Ok(()), Ok(()), None), "its turn");
     }
     #[test]
     fn reply_phase_output_is_opt_in_bounded_redacted_and_preserves_results() {

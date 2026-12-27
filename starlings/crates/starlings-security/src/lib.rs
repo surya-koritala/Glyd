@@ -32,8 +32,8 @@ mod standby;
 mod votes;
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
-    RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
-    coordinator_answers, heartbeat_delay,
+    Refused, RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView,
+    RouteSummary, coordinator_answers, heartbeat_delay,
 };
 pub use standby::{Copy as CoordinatorCopy, Duty, Standing};
 pub use votes::{MOST_HOLDERS, SILENT};

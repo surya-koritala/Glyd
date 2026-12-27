@@ -1103,6 +1103,7 @@ fn serve(
                 .name("registry-heartbeat".into())
                 .spawn(move || {
                     let mut sample_sequence = 0u64;
+                    let mut refused = None;
                     // (#1316: whether the last sample advertised the stage; a change is sent at once)
                     let advertised = || stage_report.as_deref().map(crate::stage::advertised);
                     while !stopped.load(Ordering::Relaxed) {
@@ -1145,6 +1146,12 @@ fn serve(
                             #[cfg(feature = "test-backend")]
                             let _ = writeln!(std::io::stderr(), "REGISTRY_HEARTBEAT_FAILED reason={_error:?}");
                         });
+                        // (once for each reason, not with every heartbeat)
+                        let why = registry.refused();
+                        if let Some(why) = why.filter(|_| why != refused) {
+                            eprintln!("NOT_TAKEN_IN: {why}");
+                        }
+                        refused = why.or(refused.filter(|_| heartbeat.is_err()));
                         // (#582: kept for the `join` that runs this daemon, which acts on it)
                         if let Some(notice) = registry.take_notice() {
                             match notice.save(&kept) {
