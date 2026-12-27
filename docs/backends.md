@@ -30,8 +30,8 @@ AMD's GPUs have packages of their own. No release has them yet, as no AMD card h
 They need AMD's HIP runtime, of ROCm 6.4 or newer. The driver itself is in Linux. Where the system has the runtime, as a package
 (`hip-runtime-amd`) or in `/opt/rocm`, Glyd uses that one. Where it has none, Glyd brings it: the release has the runtime as a file
 (`glyd-hip-runtime-vX.Y.Z-linux-x86_64.tar.gz`, 76 MB), which `install.sh`, the first `glyd run` or `glyd backend fetch` downloads
-once, checks against the SHA-256 in the program, and unpacks into a folder `hip-...` beside the packages. No administrator rights are
-needed, and nothing is put into the system. The files are AMD's own, unchanged, with their licences beside them; the sources of the
+once, checks against the SHA-256 in the program, and unpacks into a folder `hip-...` beside the packages. Each start checks every file
+in it against the program again before it is opened. No administrator rights are needed, and nothing is put into the system. The files are AMD's own, unchanged, with their licences beside them; the sources of the
 parts under the LGPL are in the release too (`...-sources.tar.gz`). For a computer with no network, `glyd backend install FILE` takes the
 file as it takes a package, or a folder with both. `glyd backend remove --old` deletes the runtimes that other versions of Glyd brought.
 

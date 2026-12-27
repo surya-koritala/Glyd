@@ -58,15 +58,18 @@ done
 mkdir "$w/src" "$w/numactl-libs" "$w/libdrm"
 cd "$w/src"
 dnf download -q --source numactl-libs elfutils-libelf libdrm
+# (dnf checks the signature of what it installs, not of what it downloads)
+rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-rockyofficial
 for p in numactl elfutils libdrm; do
-    compgen -G "$p-*.src.rpm" > /dev/null || { echo "no source of $p" >&2; exit 1; }
+    [ "$(ls "$p"-*.src.rpm | wc -l)" = 1 ] || { echo "not one source of $p" >&2; exit 1; }
+    rpmkeys --checksig "$p"-*.src.rpm | grep -q ': digests signatures OK$' || { echo "the source of $p is not signed by Rocky Linux" >&2; exit 1; }
 done
 cd "$w/numactl-libs"
-rpm2cpio "$w"/src/numactl-*.src.rpm | cpio -id --quiet
+rpm2cpio "$w"/src/numactl-*.src.rpm | cpio -id --quiet --no-absolute-filenames
 tar -xf numactl-*.tar.gz --wildcards --strip-components=1 '*/LICENSE.LGPL2.1'
 # (libdrm's stands at the head of its files alone)
 cd "$w/libdrm"
-rpm2cpio "$w"/src/libdrm-*.src.rpm | cpio -id --quiet
+rpm2cpio "$w"/src/libdrm-*.src.rpm | cpio -id --quiet --no-absolute-filenames
 tar -xf libdrm-*.tar.* --wildcards --strip-components=1 '*/xf86drm.c' '*/amdgpu/amdgpu_device.c'
 for f in xf86drm.c amdgpu/amdgpu_device.c; do sed '/^#/,$d' "$f"; done > LICENSE
 grep -q 'Permission is hereby granted' LICENSE

@@ -515,7 +515,8 @@ fn write_packages(out_dir: &Path, packages: &[Built], core: bool) {
     std::fs::write(out_dir.join("packages.rs"), t).unwrap();
 }
 
-/// `HIP`, AMD's runtime as the release has it (GLYD_HIP_RUNTIME, a file of scripts/hip_runtime.sh's): its version, by the file's name, its sha256 and size, and the bytes its tar has.
+/// `HIP`, AMD's runtime as the release has it (GLYD_HIP_RUNTIME, a file of scripts/hip_runtime.sh's): its version, by the file's name, its sha256 and size, the bytes its tar has, and
+/// the sha256 of each file in it.
 fn hip_runtime() -> String {
     use sha2::Digest as _;
     let Some(file) = env::var_os("GLYD_HIP_RUNTIME").filter(|f| !f.is_empty()).map(PathBuf::from) else {
@@ -526,10 +527,20 @@ fn hip_runtime() -> String {
     let version = name.strip_prefix("hip-runtime-").and_then(|n| n.strip_suffix(".tar.gz"));
     let version = version.unwrap_or_else(|| panic!("GLYD_HIP_RUNTIME={}: scripts/hip_runtime.sh makes hip-runtime-VERSION.tar.gz", file.display()));
     let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("GLYD_HIP_RUNTIME={}: {e}", file.display()));
-    // (gzip's last four bytes are the size of what it holds, below 4 GB)
-    let unpacked = bytes.last_chunk::<4>().map(|b| u32::from_le_bytes(*b)).unwrap_or(0);
-    let sha: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    format!("pub static HIP: Option<Hip> = Some(Hip {{ version: {version:?}, sha256: {sha:?}, size: {}, unpacked: {unpacked} }});\n", bytes.len())
+    let sum = |b: &[u8]| sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut tar = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut tar).unwrap_or_else(|e| panic!("GLYD_HIP_RUNTIME={}: {e}", file.display()));
+    // (a ustar of plain files, as the script writes it: a header of 512 bytes, the file, and what fills its last 512)
+    let (mut files, mut at) = (Vec::new(), 0);
+    while tar.get(at).is_some_and(|b| *b != 0) {
+        let text = |a: usize, n: usize| String::from_utf8_lossy(&tar[at + a..at + a + n]).trim_matches(|c| c == '\0' || c == ' ').to_string();
+        let (name, size) = (text(0, 100), usize::from_str_radix(&text(124, 12), 8).expect("a size in the runtime's tar"));
+        assert!(tar[at + 156] == b'0' && !name.contains('/'), "GLYD_HIP_RUNTIME={}: {name} is not a plain file", file.display());
+        files.push((name, sum(&tar[at + 512..at + 512 + size])));
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    let (sha, size, unpacked) = (sum(&bytes), bytes.len(), tar.len());
+    format!("pub static HIP: Option<Hip> = Some(Hip {{ version: {version:?}, sha256: {sha:?}, size: {size}, unpacked: {unpacked}, files: &{files:?} }});\n")
 }
 
 /// The sha256 of the kernels' sources (the files' names and bytes, in order of name), which a package's manifest names.

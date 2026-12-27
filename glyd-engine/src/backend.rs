@@ -37,13 +37,14 @@ pub struct Made {
 }
 
 /// AMD's HIP runtime as a release has it beside the packages (`HIP`, None in a build that was given none: build.rs, GLYD_HIP_RUNTIME): its version, the sha256 and size of
-/// its archive, and the bytes it unpacks to. src/amd.rs brings it where an AMD GPU waits for it.
+/// its archive, the bytes it unpacks to, and each file in it with its sha256. src/amd.rs brings it where an AMD GPU waits for it, and opens it as it is known here.
 #[derive(Debug)]
 pub struct Hip {
     pub version: &'static str,
     pub sha256: &'static str,
     pub size: u64,
     pub unpacked: u64,
+    pub files: &'static [(&'static str, &'static str)],
 }
 
 include!(concat!(env!("OUT_DIR"), "/packages.rs"));

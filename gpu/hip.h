@@ -23,6 +23,23 @@ typedef __hip_bfloat162 __nv_bfloat162;
 __device__ __forceinline__ __nv_bfloat16 __float2bfloat16_rn(float x) { return __float2bfloat16(x); }
 __device__ __forceinline__ __nv_bfloat162 __floats2bfloat162_rn(float lo, float hi) { return __float22bfloat162_rn(make_float2(lo, hi)); }
 
+// A sum, a difference, a product and a quotient rounded by themselves, as CUDA's of these names are. HIP's headers have plain operators under the names, and the
+// compiler makes one fused operation, rounded once, of a product and the sum it goes into: a draw's weights (engine.cu) were then not the host's to the bit.
+#define GLYD_ROUNDED(NAME, OP)                                               \
+    __device__ __forceinline__ float glyd_##NAME(float a, float b) {         \
+        _Pragma("clang fp contract(off)") const float r = a OP b;            \
+        return r;                                                            \
+    }
+GLYD_ROUNDED(fadd_rn, +)
+GLYD_ROUNDED(fsub_rn, -)
+GLYD_ROUNDED(fmul_rn, *)
+GLYD_ROUNDED(fdiv_rn, /)
+#undef GLYD_ROUNDED
+#define __fadd_rn glyd_fadd_rn
+#define __fsub_rn glyd_fsub_rn
+#define __fmul_rn glyd_fmul_rn
+#define __fdiv_rn glyd_fdiv_rn
+
 #if defined(GLYD_WAVE64)
 // A wave of 64 lanes is two warps of the kernels': threads 64 w to 64 w + 31 and the 32 after them. A shuffle stays in its own half (HIP's `width`, as CUDA's), a
 // vote is its half's word of the wave's, a reduction five exchanges in the half. The two run in step, one branch at a time where they part, so a warp never

@@ -147,25 +147,50 @@ fn folder_name(h: &Hip) -> String {
     format!("hip-{}-{}", h.version, &h.sha256[..16.min(h.sha256.len())])
 }
 
-/// Whether `dir`'s files are this user's or the system's alone to write: a library that another user could change is not opened.
-#[cfg(unix)]
-fn ours(dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
+/// The library of the runtime in folder `dir`, where that is the runtime `h` and nothing else: its files alone, each with the sha256 the program knows, the folder and
+/// they this user's or the system's alone to write. The path is through the folder as it was opened here (/proc/self/fd), which stays open while the program runs:
+/// what is loaded is what was read, whatever is put in the folder's place.
+#[cfg(target_os = "linux")]
+fn whole(dir: &Path, h: &Hip) -> Option<PathBuf> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     // SAFETY: geteuid takes nothing and cannot fail.
     let me = unsafe { libc::geteuid() };
-    let held = |p: &Path| p.metadata().is_ok_and(|m| (m.uid() == me || m.uid() == 0) && m.mode() & 0o022 == 0);
-    held(dir) && held(&dir.join(LIBRARY))
+    let held = |m: &std::fs::Metadata| (m.uid() == me || m.uid() == 0) && m.mode() & 0o022 == 0;
+    let open = |p: &Path, flags: i32| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | flags).open(p).ok();
+    let folder = open(dir, libc::O_DIRECTORY)?;
+    if !held(&folder.metadata().ok()?) {
+        return None;
+    }
+    let at = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+    let known = |(name, sha): &(&str, &str)| {
+        let Some(mut f) = open(&at.join(name), 0) else { return false };
+        let mut b = Vec::new();
+        f.metadata().is_ok_and(|m| m.is_file() && held(&m)) && f.read_to_end(&mut b).is_ok() && crate::backend::sha256_of(&b) == *sha
+    };
+    let alone = std::fs::read_dir(&at).ok()?.count() == h.files.len();
+    if !(alone && h.files.iter().any(|f| f.0 == LIBRARY) && h.files.iter().all(known)) {
+        return None;
+    }
+    let _ = folder.into_raw_fd();
+    Some(at.join(LIBRARY))
 }
 
-#[cfg(not(unix))]
-fn ours(_: &Path) -> bool {
-    false
+#[cfg(not(target_os = "linux"))]
+fn whole(_: &Path, _: &Hip) -> Option<PathBuf> {
+    None
 }
 
-/// The runtime that was brought for this program, where it is here.
+/// The runtime that was brought for this program, where it is here (looked for until it is: `bring` puts it there).
 pub fn brought() -> Option<PathBuf> {
+    static FOUND: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let h = crate::backend::HIP.as_ref()?;
-    crate::backend::folders().iter().map(|d| d.join(folder_name(h))).find(|d| ours(d)).map(|d| d.join(LIBRARY))
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if found.is_none() {
+        *found = crate::backend::folders().iter().find_map(|d| whole(&d.join(folder_name(h)), h));
+    }
+    found.clone()
 }
 
 /// The files of the runtime's archive put in `dir`, all of them or none.
@@ -190,7 +215,7 @@ fn unpack(archive: &[u8], h: &Hip, dir: &Path) -> std::result::Result<PathBuf, S
         return Err(format!("it holds no {LIBRARY}"));
     }
     shut(&new).map_err(said)?;
-    // (a folder that is there and was not taken is one that another user could write to: put aside by its removal, never written into)
+    // (a folder that is there and was not taken is not the runtime as it is known, or another user could write to it: removed, never written into)
     let _ = std::fs::remove_dir_all(&to);
     std::fs::rename(&new, &to).map_err(said)?;
     Ok(to)
@@ -314,7 +339,7 @@ mod tests {
         assert!([State::Small, State::Other].iter().all(|s| s.trouble(false).is_some() && s.trouble(true).is_none() && !s.mends()));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_runtime_is_put_in_whole_and_only_where_it_is_the_one_known() {
         use std::io::Write;
@@ -324,22 +349,51 @@ mod tests {
             z.write_all(&crate::backend::tar(files)).unwrap();
             z.finish().unwrap()
         };
-        let known = |archive: &[u8]| Hip {
-            version: "7.2.1",
-            sha256: Box::leak(crate::backend::sha256_of(archive).into_boxed_str()),
-            size: archive.len() as u64,
-            unpacked: 4096,
-        };
+        let sum = |b: &[u8]| -> &'static str { Box::leak(crate::backend::sha256_of(b).into_boxed_str()) };
+        let files: &'static [_] = Box::leak(Box::new([(LIBRARY, sum(b"the library")), ("LICENSES.txt", sum(b"its licences"))]));
+        let known = |archive: &[u8]| Hip { version: "7.2.1", sha256: sum(archive), size: archive.len() as u64, unpacked: 4096, files };
         let dir = std::env::temp_dir().join(format!("glyd-hip-{}", std::process::id()));
         let good = packed(&[(LIBRARY, b"the library"), ("LICENSES.txt", b"its licences")]);
         let h = known(&good);
         let to = unpack(&good, &h, &dir).unwrap();
         assert_eq!(std::fs::read(to.join(LIBRARY)).unwrap(), b"the library");
-        assert!(to.join("LICENSES.txt").is_file() && ours(&to));
-        // (again over the one that is there; and one that others may write to is not taken)
-        assert_eq!(unpack(&good, &h, &dir).unwrap(), to);
-        std::fs::set_permissions(to.join(LIBRARY), std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(!ours(&to));
+        // (what is opened is the folder that was read, also where another is put in its place)
+        let lib = whole(&to, &h).unwrap();
+        let aside = dir.join("aside");
+        std::fs::rename(&to, &aside).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(to.join(LIBRARY), b"another library").unwrap();
+        assert_eq!(std::fs::read(&lib).unwrap(), b"the library");
+        assert!(whole(&to, &h).is_none());
+        std::fs::remove_dir_all(&aside).unwrap();
+        // (again over the one that is there; and one that others may write to, or that is not the known files and those alone, is not taken)
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let anew = || {
+            assert_eq!(unpack(&good, &h, &dir).unwrap(), to);
+            assert!(whole(&to, &h).is_some());
+        };
+        for spoil in [
+            &|| mode(&to.join(LIBRARY), 0o775) as (),
+            &|| mode(&to.join("LICENSES.txt"), 0o666),
+            &|| mode(&to, 0o777),
+            &|| std::fs::write(to.join(LIBRARY), b"the librarY").unwrap(),
+            &|| std::fs::write(to.join("libnuma.so.1"), b"one more").unwrap(),
+            &|| std::fs::remove_file(to.join("LICENSES.txt")).unwrap(),
+            &|| {
+                std::fs::rename(to.join(LIBRARY), dir.join("elsewhere")).unwrap();
+                std::os::unix::fs::symlink(dir.join("elsewhere"), to.join(LIBRARY)).unwrap();
+            },
+        ] as [&dyn Fn(); 7]
+        {
+            anew();
+            spoil();
+            assert!(whole(&to, &h).is_none());
+        }
+        std::fs::remove_file(dir.join("elsewhere")).unwrap();
+        anew();
+        std::os::unix::fs::symlink(&to, dir.join("link")).unwrap();
+        assert!(whole(&dir.join("link"), &h).is_none());
+        std::fs::remove_file(dir.join("link")).unwrap();
 
         let other = packed(&[(LIBRARY, b"another library")]);
         assert!(unpack(&other, &h, &dir).unwrap_err().contains("not the file this Glyd was built with"));
