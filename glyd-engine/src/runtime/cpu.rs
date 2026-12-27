@@ -103,17 +103,13 @@ impl CpuModel {
     /// with the reference's arithmetic; its memory is not the level's: the weights are held decoded, as bf16, and while they load the decoded tensors and the
     /// reference's copy are both held (`plan::HostWeights::Decoded`).
     pub fn load_saved(dir: &Path, c: &ModelConfig, ctx: usize, threads: usize) -> Result<CpuModel> {
-        use std::collections::HashMap;
         let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
-        let mut held: HashMap<String, (Vec<usize>, glyd_gpu::save::Values)> = HashMap::new();
+        let mut held = Decoded::new();
         glyd_gpu::save::decoded_each(dir, threads.max(1), &glyd_gpu::save::Decoder::Cpu, &mut |n, s, v| {
             held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
         })
         .map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        // (a stack's rows a pack an expert are saved as the module `STACK[r0..r1]`'s weight, `STACK[r0..r1].weight`, which the description names as rows
-        // of the stack, `STACK[r0..r1]`: Granite Swash's experts)
-        let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
-        let m = RefModel::load(&d, &src).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
+        let m = RefModel::load(&d, &|n| saved_tensor(&held, n)).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
         drop(held);
         Self::held(m, dir, c, ctx)
     }
@@ -349,9 +345,52 @@ impl crate::conv::Gen for CpuModel {
     }
 }
 
+/// A save's tensors by name, each its shape and the values its pack decodes to (`glyd_gpu::save::decoded_each`).
+pub(crate) type Decoded = std::collections::HashMap<String, (Vec<usize>, glyd_gpu::save::Values)>;
+
+/// The tensor `n` of a description, of what the save `held` holds. A pack's is the weight of a module, `n.weight`, where the description names a matrix alone (a
+/// stack's rows a pack an expert, `STACK[r0..r1]`). One that the release stores turned, or with its rows two halves interleaved, its pack holds as the product
+/// reads it (`weights::turned_member`, `weights::halves_member`): put back as the release stores it, which is how the description's reader takes it.
+pub(crate) fn saved_tensor(held: &Decoded, n: &str) -> Option<(Vec<usize>, Vec<f32>)> {
+    let of = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
+    let matrix = |s: &[usize]| <[usize; 2]>::try_from(s).ok();
+    if let Some(t) = of(n) {
+        return Some(t);
+    }
+    if let Some((s, v)) = of(&crate::weights::turned_member(n)) {
+        let [r, c] = matrix(&s)?;
+        return Some((vec![c, r], (0..c).flat_map(|j| (0..r).map(move |i| i * c + j)).map(|at| v[at]).collect()));
+    }
+    let (s, v) = of(&crate::weights::halves_member(n))?;
+    let [r, c] = matrix(&s)?;
+    (r % 2 == 0).then(|| (s, (0..r).flat_map(|i| (i / 2 + i % 2 * (r / 2)) * c..(i / 2 + i % 2 * (r / 2) + 1) * c).map(|at| v[at]).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A matrix that a save holds as the product reads it, the release's stored turned or its rows two halves interleaved, is read by the description's source to
+    /// that matrix, and a module's weight by its module's name; a tensor that no pack holds is none.
+    #[test]
+    fn a_saves_turned_and_halved_matrices_are_read_as_the_release_stores_them() {
+        use crate::runtime::describe::Source;
+        let (r, c) = (4usize, 3usize);
+        let bits: Vec<u16> = (0..r * c).map(|i| ((i as f32 + 1.0).to_bits() >> 16) as u16).collect();
+        let want: Vec<f32> = (0..r * c).map(|i| i as f32 + 1.0).collect();
+        for (saved, source) in [
+            ("up[T].weight", Source::Transposed("up".into())),
+            ("up.weight[T].weight", Source::Transposed("up.weight".into())),
+            ("up[~].weight", Source::Deinterleaved("up".into())),
+            ("up.weight", Source::Tensor("up".into())),
+            ("up[0..4].weight", Source::Tensor("up[0..4]".into())),
+        ] {
+            let held = Decoded::from([(saved.to_string(), (vec![r, c], glyd_gpu::save::Values::Bf16(bits.clone())))]);
+            let got = crate::runtime::reference::model::load(&|n| saved_tensor(&held, n), "up", &source).unwrap_or_else(|e| panic!("{saved}: {}", e.msg));
+            assert_eq!(got, (vec![r, c], want.clone()), "{saved}");
+            assert!(saved_tensor(&held, "down").is_none());
+        }
+    }
 
     /// A step's sample is its row's largest logit, the smaller token of equals (as a draw's candidates are ordered), with no log-probability.
     #[test]
