@@ -1,0 +1,1 @@
+- `glyd cluster` answers more than 32 requests a second from the programs of one computer. Short requests that followed one another quickly were refused with "Too many connections at once".
