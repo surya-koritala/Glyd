@@ -59,8 +59,12 @@ impl Held {
     }
 
     /// The model in `dir` was held, `off` its largest distance.
-    fn put(&mut self, dir: &Path, c: &ModelConfig, off: f32) {
-        let of = kinds(&crate::runtime::describe::describe_dir_of(dir, c).unwrap().0).names();
+    fn put(&mut self, dir: &Path, c: &ModelConfig, m: &MetalModel, off: f32) {
+        let d = crate::runtime::describe::describe_dir_of(dir, c).unwrap().0;
+        // (what a plan counts of its index caches is what they hold, a pool begun counted whole)
+        let (held, planned) = (m.index_bytes() as f64, super::takes::beside(&d).0 * super::gpu::cache_rows(128) as f64);
+        assert!(held >= planned - 1.0 && held <= planned * 1.05, "{}: {held} bytes of index caches, {planned} planned", dir.display());
+        let of = kinds(&d).names();
         for (h, _) in self.0.iter_mut().zip(RUNS).filter(|(_, k)| of.contains(k)) {
             *h = (h.0 + 1, h.1.max(off));
         }
@@ -84,7 +88,8 @@ fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
-        held.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), name));
+        let off = held_to(&mut m, &mut reference(dir, &c), name);
+        held.put(dir, &c, &m, off);
     });
     held.told("as released");
 }
@@ -98,7 +103,8 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
-        penguin.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})")));
+        let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
+        penguin.put(dir, &c, &m, off);
         let every = ["qwen35moe", "nemotron_latent"].contains(&name);
         for level in [Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| every || l == Layout::Int4) {
             let save = dir.join(level.name());
@@ -107,7 +113,7 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
             let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
             let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
             if level == Layout::Int4 {
-                wren.put(&save, &c, off);
+                wren.put(&save, &c, &m, off);
             }
         }
     });
@@ -307,6 +313,10 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         assert!(!names.is_empty(), "{kind}: none of the roles {roles:?}");
         names
     };
+    let own = |d: &Described, role: &str| -> Vec<String> {
+        let of = d.blocks.iter().flatten().chain(&d.extra).filter(|(r, _)| r == role);
+        of.flat_map(|(_, s)| s.names()).collect()
+    };
     let plain = |b: &mut Block| b.residual = Residual::Add;
     match kind {
         "a norm after a block" => blocks(d, |b| b.norm_out = None),
@@ -396,6 +406,20 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         "queries and keys clipped to a length" => attentions(d, |a| a.clip = None),
         "a sink of each token's own" => attentions(d, |a| a.token_sinks = false),
         "a window that keeps the prompt" => attentions(d, |a| a.prompt_kept = false),
+        "residual streams" => return turned(d, &["hc_fn", "mix_down"]),
+        // (every block's query: the first ones have one sum to read and no choice)
+        "a mix over the depth's sums" => return [own(d, "mix_proj"), own(d, "mix_query")].concat(),
+        "keys and values of inputs of their own" => return own(d, "k_in_norm"),
+        "an n-gram memory" | "n-gram tables averaged with the embedding" => return own(d, "ngram"),
+        // (every pool and every key kept)
+        "an indexer of a latent attention's tokens" => blocks(d, |b| {
+            if let Body::Mixer(Mixer::Mla(a)) = &mut b.body {
+                a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128);
+            }
+        }),
+        "an indexer of pools of keys" | "an indexer of blocks by their best key" | "an indexer of closed regions" => {
+            attentions(d, |a| a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128))
+        }
         _ => panic!("{kind}: no fault is planted for it"),
     }
     Vec::new()

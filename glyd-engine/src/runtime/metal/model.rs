@@ -495,6 +495,10 @@ impl MetalModel {
     ) -> Result<MetalModel> {
         let desc = d.desc.clone();
         super::takes::runs_all(d)?;
+        // (an indexer whose key norm's epsilon the family's readers differ on is one model as far as it keeps every key)
+        if let Some(most) = crate::dynamic::lower::whole_within(d).filter(|&most| ctx > most) {
+            return err(crate::dynamic::lower::past_whole(ctx, most, crate::dynamic::lower::whole_why(d)));
+        }
         if d.looped.is_some() && !cut.whole() {
             return err(crate::runtime::kinds::Looped::SPLIT_NOT_RUN);
         }
@@ -758,6 +762,12 @@ impl MetalModel {
         let kv: u64 = self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| bytes(k) + bytes(v)).sum();
         let index: u64 = self.seqs.iter().flat_map(|s| &s.index).map(bytes).sum();
         (kv + index, self.seqs.iter().flat_map(|s| &s.states.sets).flat_map(|s| &s.1).map(bytes).sum())
+    }
+
+    /// The bytes a sequence's index caches take (`Block::index`).
+    #[cfg(test)]
+    pub fn index_bytes(&self) -> usize {
+        self.in_order().map(|b| b.index_bytes(cache_rows(self.ctx)).sum::<usize>()).sum()
     }
 
     pub fn vocab(&self) -> usize {

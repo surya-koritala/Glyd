@@ -4,7 +4,7 @@
 use crate::ffi::{err, Result};
 use crate::runtime::describe::Described;
 use crate::runtime::kinds::{
-    Act, Attn, Between, Body, Clamp, Collapse, Ffn, GateFrom, IndexForm, Linear, LinearKind, Looped, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight,
+    Act, Attn, Between, Body, Clamp, Collapse, Ffn, GateFrom, IndexForm, Indexer, Linear, LinearKind, Looped, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight,
     PassCache, Residual, Rope, RopeScaling, RouterScore,
 };
 
@@ -71,6 +71,15 @@ pub const RUNS: &[&str] = &[
     "queries and keys clipped to a length",
     "a sink of each token's own",
     "a window that keeps the prompt",
+    "residual streams",
+    "a mix over the depth's sums",
+    "keys and values of inputs of their own",
+    "an n-gram memory",
+    "n-gram tables averaged with the embedding",
+    "an indexer of a latent attention's tokens",
+    "an indexer of pools of keys",
+    "an indexer of blocks by their best key",
+    "an indexer of closed regions",
 ];
 
 /// Kinds of a description, each once, with the first block that has it (None: the model's own, outside its blocks).
@@ -149,6 +158,9 @@ pub fn kinds(d: &Described) -> Kinds {
         }
     }
     if let Some(l) = &d.looped {
+        if m.blocks.iter().any(|b| matches!(b.residual, Residual::Streams(_) | Residual::GatedStreams(_) | Residual::DepthMix(_))) {
+            out.put(None, "looped depth of several residual rows");
+        }
         match (l.between, l.cache) {
             (_, PassCache::Last) => out.put(None, "looped depth over the last pass's keys"),
             (Between::AsIs | Between::FinalNorm, PassCache::Own) => out.put(None, "looped depth"),
@@ -156,6 +168,33 @@ pub fn kinds(d: &Described) -> Kinds {
         }
     }
     out
+}
+
+/// What the backend holds of a model beside its weights at their level and its keys and values: the bytes a position of a sequence takes in what its sparse
+/// attentions choose by (`program::Block::index`), and those of the matrices it holds in 16 bits at every level (`program::Roles::dense`).
+pub fn beside(d: &Described) -> (f64, u64) {
+    let index = |x: &Indexer| -> f64 {
+        let whole = match x.form {
+            _ if x.shared => 0.0,
+            IndexForm::Mean { .. } => 1.0 + 1.0 / x.block.max(1) as f64,
+            IndexForm::Gated { .. } if x.block <= 1 => 1.0,
+            IndexForm::Gated { .. } | IndexForm::Grouped { .. } | IndexForm::Regions { .. } => 2.0 + 1.0 / x.block.max(1) as f64,
+            IndexForm::Max { .. } | IndexForm::Dash(_) => 1.0,
+        };
+        4.0 * x.head_dim as f64 * whole
+    };
+    let mixer = |b: usize| if let Body::Mixer(m) = &d.desc.blocks[b].body { Some(m) } else { None };
+    let kept = d.order().into_iter().filter_map(|(b, _)| match mixer(b)? {
+        Mixer::Attention(a) => a.indexer.as_ref().map(index),
+        Mixer::Mla(a) => a.indexer.as_ref().map(index),
+        _ => None,
+    });
+    let dense = (0..d.desc.blocks.len()).filter_map(|b| match mixer(b)? {
+        Mixer::Mla(a) => Some((2 * a.heads * (a.nope + a.v_dim) * a.kv_lora) as u64),
+        _ => None,
+    });
+    let averaged = if d.desc.embed.ngram.is_some() { 2 * (d.desc.hidden * d.desc.hidden) as u64 } else { 0 };
+    (kept.sum(), dense.sum::<u64>() + averaged)
 }
 
 /// Whether the Metal backend runs the model `d`, or every kind of it that it does not, in words.
@@ -234,6 +273,7 @@ fn attention(a: &Attn) -> Vec<&'static str> {
                 IndexForm::Gated { .. } | IndexForm::Grouped { .. } => "an indexer of an attention's keys",
             },
         );
+        put(a.window.is_some() || a.kv_from.is_some() || x.shared, "an indexer within a window, over another layer's keys or of another layer's choice");
     }
     for n in [&a.q_norm, &a.k_norm].into_iter().flatten() {
         put(n.kind != NormKind::Rms || n.weight == NormWeight::InputPlusOne, "queries and keys normed by another norm than RMS");
@@ -260,8 +300,14 @@ fn linear(l: &Linear) -> &'static str {
 
 fn latent(a: &Mla) -> Vec<&'static str> {
     let mut out = vec!["latent attention"];
-    if a.indexer.is_some() {
+    if let Some(x) = &a.indexer {
         out.push("an indexer of a latent attention's tokens");
+        let grouped = matches!(x.form, IndexForm::Grouped { .. });
+        let form = grouped || matches!(x.form, IndexForm::Gated { .. });
+        let more = x.q_in.is_some() || x.pos_scale || a.rope_learned || a.window.is_some();
+        if !form || (grouped && more) || (a.window.is_some() && x.block > 1) || (x.q_in.is_none() && a.q_lora.is_none()) {
+            out.push("an indexer of another form than the latent attention's kernels take");
+        }
     }
     out.extend(a.rope.as_ref().and_then(|r| rotary(r, a.rope_dim)));
     if a.heads == 0 || a.kv_lora == 0 || a.kv_lora > 1024 || a.nope == 0 || a.v_dim == 0 {

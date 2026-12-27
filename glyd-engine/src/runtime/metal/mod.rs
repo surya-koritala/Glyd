@@ -84,6 +84,11 @@ pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
     }
 }
 
+/// What the backend holds of the model of config `c` beside its weights and its keys and values (`takes::beside`): bytes a position, and bytes.
+pub fn beside(c: &crate::runtime::config::ModelConfig) -> (f64, u64) {
+    crate::runtime::describe::describe_config(c).map_or((0.0, 0), |d| takes::beside(&d))
+}
+
 /// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone: a release's own
 /// tensors, a save's packs where it is one (glyd.json: a lossy level's), or, of a directory that stands for an MLX checkpoint (`quantized::Native::open`),
 /// the checkpoint's own matrices as its files store them.
