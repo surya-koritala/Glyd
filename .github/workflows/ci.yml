@@ -547,7 +547,7 @@ jobs:
           # (the Metal backend's tests on GitHub's macOS: where a change reaches the backend, its kernels or what it runs (the descriptions, the layer kinds'
           # reference it is held to, the CPU backend beside it, the scheduler's rows its steps take, the macOS bindings in the manifests); on a landing batch and a push, not on a pull request
           # outside its batch, as the other builds and tests)
-          if has '^glyd-engine/(src/(sched\.rs$|runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/))|Cargo\.toml$)' || [ "$lock_engine" = true ]; then out metal true; else out metal false; fi
+          if has '^glyd-engine/(src/(sched\.rs$|runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/))|Cargo\.toml$)|^(scripts/ci_serve_mac\.sh|tests/clients/small_check\.py)$' || [ "$lock_engine" = true ]; then out metal true; else out metal false; fi
           # (the three systems' job without the rest of the full run: a pull request labeled `platforms`)
           if [ "$full" = true ] || [ "$PLATFORMS_LABEL" = true ]; then out platforms true; else out platforms false; fi
 
@@ -2094,7 +2094,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.metal == 'true'
     runs-on: macos-15
-    timeout-minutes: 85
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2122,6 +2122,13 @@ jobs:
       - name: The Metal backend's tests
         timeout-minutes: 40
         run: cargo test --profile ci -p glyd-engine --lib runtime::metal -- --test-threads=1 --nocapture
+      # (the program itself, as a person starts it: `serve` of small random models on the Metal device, and of one it lacks a kind of on the processor)
+      - name: The program is built, with its development commands
+        timeout-minutes: 30
+        run: cargo build --profile ci -p glyd-engine --bin glyd-engine
+      - name: Small random models served on the Metal device (scripts/ci_serve_mac.sh, tests/clients/small_check.py)
+        timeout-minutes: 20
+        run: bash scripts/ci_serve_mac.sh target/ci/glyd-engine
 
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):
   # compiled and unit-tested, no kernels (no nvcc: the CUDA paths report that the build has none), no GPU. Windows x86_64 on the AWS Windows pool (the jobs
