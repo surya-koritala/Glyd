@@ -110,31 +110,31 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
     assert!(layers >= of.len(), "{layers} layers of attention");
 }
 
-/// Each small model at penguin, packed as it loads, and saved at wren; the ones with experts, with Mamba-2 and with linear attention saved at penguin and at the
-/// two levels between too: the reference's on the weights the CPU decodes from the same packs.
+/// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren; two with experts saved at penguin too: the reference's on the weights
+/// the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
-    let (mut penguin, mut wren) = (Held::new(), Held::new());
+    let mut penguin = Held::new();
+    let mut lossy = [Layout::Int6, Layout::Int5, Layout::Int4].map(|l| (l, Held::new()));
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
         let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
         penguin.put(dir, &c, &m, off);
-        let every = ["qwen35moe", "nemotron_latent"].contains(&name);
-        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| every || l == Layout::Int4) {
+        let penguins = ["qwen35moe", "nemotron_latent"].contains(&name);
+        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().filter(|&l| penguins || l != Layout::Tiered) {
             let save = dir.join(level.name());
             crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap();
             let c = ModelConfig::load(&save).unwrap();
             let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
             let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
-            if level == Layout::Int4 {
-                wren.put(&save, &c, &m, off);
-            }
+            lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.put(&save, &c, &m, off));
+            std::fs::remove_dir_all(&save).unwrap();
         }
     });
     penguin.told("at penguin");
-    wren.told("at wren");
+    lossy.iter().for_each(|(l, h)| h.told(&format!("at {}", l.name())));
 }
 
 /// Three users of one model whose prompts come while the others are answered, their rows and chunks in the same passes; then a conversation that goes on from
