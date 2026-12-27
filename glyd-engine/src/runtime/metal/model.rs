@@ -569,7 +569,7 @@ impl MetalModel {
         // (the gated mix norms each stream before it, by the final norm's weight, and nothing after it)
         let mixed = desc.head.collapse == Collapse::GatedMix;
         let final_norm = match cut.last {
-            true if mixed => Some(NormW::new(&gpu, &Norm::IDENTITY, None, None, dm, 1, dm)?),
+            true if mixed => Some(NormW::new(&gpu, &Norm::identity(), None, None, dm, 1, dm)?),
             true => {
                 let w = if d.final_norm.is_empty() { None } else { Some(get(&d.final_norm)?.1) };
                 Some(NormW::new(&gpu, &desc.final_norm, w, None, dm, 1, dm).map_err(|e| e.context("the final norm"))?)
