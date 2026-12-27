@@ -5946,7 +5946,7 @@ mod tests {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
         let h: serde_json::Value = serde_json::from_str(&text).unwrap();
         let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
-        let lacks = crate::runtime::metal::runs(&c).unwrap_err().msg;
+        let lacks = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
         let line = on_the_cpu_line("m", Some(&lacks), "no GPU was found");
         assert!(line.starts_with("m runs on the processor, which is slower: a Mac's GPU does not run "), "{line}");
         assert!(line.matches("several routers").count() == 1 && line.contains("(first at block ") && line.ends_with(").") && !line.contains('\n'), "{line}");

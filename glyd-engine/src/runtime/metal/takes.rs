@@ -65,6 +65,15 @@ pub const RUNS: &[&str] = &[
     "an indexer of closed regions",
 ];
 
+/// Those of `RUNS` that were held to the reference in a model that runs from an MLX checkpoint's own codes (`model::tests::an_mlx_checkpoint_on_metal...`). A
+/// checkpoint of a model with another kind is decoded to its 16-bit copy first, as on every other computer, and the GPU runs that.
+pub const AS_STORED: &[&str] = &["looped depth"];
+
+/// Whether an MLX checkpoint of the model `d` runs from its own codes: the backend runs the model, and each kind of it has been shown to (`AS_STORED`).
+pub fn runs_as_stored(d: &Described) -> bool {
+    runs_all(d).is_ok() && kinds(d).names().iter().all(|k| AS_STORED.contains(k))
+}
+
 /// Kinds of a description, each once, with the first block that has it (None: the model's own, outside its blocks).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Kinds(pub Vec<(Option<usize>, &'static str)>);
@@ -364,6 +373,20 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fmt::Write;
 
+    /// An MLX checkpoint of a dense model, of plain experts and of a loop of layers runs from its own codes; one of linear attention is decoded first, though
+    /// the backend runs it: no check has held that kind in MLX's codes.
+    #[test]
+    fn an_mlx_checkpoint_runs_from_its_codes_where_its_kinds_were_shown_to() {
+        let of: BTreeMap<String, bool> = super::super::small::taken()
+            .into_iter()
+            .map(|(n, c)| (n, runs_as_stored(&crate::runtime::describe::describe(&c).expect("a description"))))
+            .collect();
+        for (name, want) in [("dense", true), ("granite_moe", true), ("lfm3", false), ("nemotron", false), ("qwen35", false), ("qwen35moe", false)] {
+            assert_eq!(of.get(name), Some(&want), "{name}: {of:?}");
+        }
+        assert!(AS_STORED.iter().all(|k| RUNS.contains(k)));
+    }
+
     /// Every recorded release (`addfamily::fixture_configs`) under its family of the README: what of it the Metal backend lacks. The record
     /// tests/fixtures/metal_families.txt says so line by line, so that a family the Mac's GPU runs never falls back to the processor unseen, and a kind that is
     /// built is seen to open what it opens. GLYD_BLESS_METAL=1 writes it anew.
@@ -375,9 +398,13 @@ mod tests {
         let families = crate::addfamily::readme_families(&readme);
         assert!(families.len() >= 40, "{families:?}");
         let (mut text, mut kinds) = (String::new(), BTreeMap::<&'static str, Vec<&str>>::new());
+        let mut whole: Vec<&str> = Vec::new();
         for f in &families {
             let of: Vec<_> = configs.iter().filter(|(_, c)| crate::addfamily::is_of(f, c)).collect();
             assert!(!of.is_empty(), "{f}: no recorded release");
+            if of.iter().all(|(_, c)| crate::runtime::describe::describe(c).is_ok_and(|d| runs_all(&d).is_ok())) {
+                whole.push(f);
+            }
             for (name, c) in of {
                 let said = match crate::runtime::describe::describe(c) {
                     Ok(d) => {
@@ -411,6 +438,10 @@ mod tests {
         if std::env::var_os("GLYD_BLESS_METAL").is_some() {
             std::fs::write(&path, &text).expect("the record");
         }
+        // (the guide names the families that run whole, these and no others)
+        let guide = std::fs::read_to_string(engine.join("../docs/guide/src/install.md")).expect("the guide");
+        let said = format!("The families whose text models run whole on it: {}.", whole.join(", "));
+        assert!(guide.lines().any(|l| l == said), "docs/guide/src/install.md is to say: {said}");
         let want = std::fs::read_to_string(&path).unwrap_or_default();
         for (a, b) in text.lines().zip(want.lines()) {
             assert_eq!(a, b, "tests/fixtures/metal_families.txt (GLYD_BLESS_METAL=1 writes it anew)");
