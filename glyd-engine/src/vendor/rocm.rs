@@ -298,8 +298,27 @@ fn libraries() -> Vec<String> {
     v
 }
 
+/// What the runtime is told before it is opened (it reads its environment once, then), where the person has not said it: every launch ends with the GPU's cache written
+/// out to memory, so that its results are there for whatever reads them next. By itself the runtime writes it out where the computer reads the results, not between
+/// launches; the graphics of a Ryzen (gfx1036) need it between them too.
+const TOLD: [(&str, &str); 1] = [("AMD_OPT_FLUSH", "0")];
+
+/// Those of `TOLD` that are not said yet, by `said`.
+fn to_tell(said: &dyn Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    TOLD.into_iter().filter(|(k, _)| !said(k)).collect()
+}
+
+/// `TOLD` put into this program's environment. The program does it as it starts, before it has a second thread that could read the environment; opening the driver
+/// does it again for a program that did not, and changes nothing where it is done.
+pub fn tell() {
+    for (k, v) in to_tell(&|k| std::env::var_os(k).is_some()) {
+        std::env::set_var(k, v);
+    }
+}
+
 /// The driver's table, the first HIP runtime opened that has all of it (one before ROCm 6.4 has not); the reason there is none.
 pub fn driver() -> std::result::Result<Driver, String> {
+    tell();
     let mut why = Vec::new();
     for lib in libraries() {
         match dl::open(&lib) {
@@ -342,6 +361,13 @@ mod tests {
         // (and the four behind the adapters)
         assert_eq!(got.borrow().len(), super::NAMES.len() + 4);
         assert!(["hipDeviceGetAttribute", "hipGetDeviceCount", "hipDeviceGet", "hipHostMalloc"].iter().all(|n| got.borrow().iter().any(|g| g == n)));
+    }
+
+    /// The runtime is told to write the cache out after each launch, and what a person says themself stays.
+    #[test]
+    fn the_runtime_is_told_what_nobody_said() {
+        assert_eq!(super::to_tell(&|_| false), [("AMD_OPT_FLUSH", "0")]);
+        assert!(super::to_tell(&|k| k == "AMD_OPT_FLUSH").is_empty());
     }
 
     /// Every allocation of pinned memory asks HIP for coherent memory, whatever else it is asked to be, and never for the other kind beside it.

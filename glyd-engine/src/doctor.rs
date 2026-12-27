@@ -1531,7 +1531,12 @@ mod tests {
         }
         let (status, found, _) = gpu(State::Small, false);
         assert!(status == Status::Note && found.contains("inside this processor"), "{found}");
-        assert_eq!((gpu(State::Small, true).1, gpu(State::None, false).1), (NO_GPU.to_string(), NO_GPU.to_string()));
+        // (a container that the kernel tells nothing of the GPU: a note with the same step, for it may be those units)
+        let (status, found, said) = gpu(State::Closed, false);
+        assert!(status == Status::Note && found.contains("was not given it") && said.contains("--device /dev/kfd"), "{found}: {said}");
+        for (state, nvidia) in [(State::Closed, true), (State::Small, true), (State::None, false)] {
+            assert_eq!(gpu(state, nvidia).1, NO_GPU, "{state:?}");
+        }
     }
 
     #[test]

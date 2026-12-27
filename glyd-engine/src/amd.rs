@@ -34,6 +34,8 @@ pub enum State {
     Other,
     /// The kernel lists one, and /dev/kfd is not here: a container that was not given it.
     NoDevice,
+    /// The kernel lists one and does not say to this program what it is: a container that was not given it, and nothing here asks for it by name.
+    Closed,
     /// The user may not open /dev/kfd or the GPU's render node.
     Shut,
     /// All a program needs but AMD's runtime, which this computer has not and Glyd has not brought.
@@ -53,6 +55,16 @@ pub fn cards(sys: &Path) -> Vec<Card> {
         .collect();
     at.sort();
     at.iter().filter_map(|(_, p)| card(&std::fs::read_to_string(p).ok()?)).collect()
+}
+
+/// Whether the kernel lists a GPU of AMD's under `sys` whose properties it keeps from this program: a container's that was not given the GPU (a processor's node is open to
+/// every program).
+fn closed(sys: &Path) -> bool {
+    let nodes = std::fs::read_dir(sys.join("class/kfd/kfd/topology/nodes"));
+    nodes.into_iter().flatten().flatten().any(|n| {
+        let told = std::fs::read(n.path().join("properties"));
+        told.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    })
 }
 
 /// A GPU by its node's properties; None for a processor's node, which has no compute units.
@@ -104,8 +116,19 @@ pub fn state() -> State {
     if !cfg!(target_os = "linux") || !crate::backend::makes(crate::plan::Vendor::Amd) {
         return State::None;
     }
+    let (sys, named) = (Path::new("/sys"), named());
+    let cards = cards(sys);
+    if cards.is_empty() && closed(sys) {
+        // (beside a card of NVIDIA's it is most likely the processor's own)
+        let nvidia = || crate::topology::probe().gpus.iter().any(|g| g.vendor == "NVIDIA");
+        return match named {
+            true => State::NoDevice,
+            false if nvidia() => State::None,
+            false => State::Closed,
+        };
+    }
     let opens = |f: &str| std::fs::OpenOptions::new().read(true).write(true).open(f).map(|_| ());
-    state_of(&cards(Path::new("/sys")), named(), &crate::backend::runs_on_amd, &opens, &|| (crate::vendor::of(crate::plan::Vendor::Amd).driver)().is_ok())
+    state_of(&cards, named, &crate::backend::runs_on_amd, &opens, &|| (crate::vendor::of(crate::plan::Vendor::Amd).driver)().is_ok())
 }
 
 impl State {
@@ -114,7 +137,7 @@ impl State {
     pub fn trouble(self, nvidia: bool) -> Option<(&'static str, &'static str)> {
         Some(match self {
             State::None | State::Ready => return None,
-            State::Small | State::Other if nvidia => return None,
+            State::Small | State::Other | State::Closed if nvidia => return None,
             State::Small => (
                 "only the small AMD GPU inside this processor: the processor is faster, and models run on it",
                 "Nothing to fix; GLYD_BACKEND with a package's name (glyd backend list) uses that GPU all the same",
@@ -123,13 +146,18 @@ impl State {
                 "an AMD GPU that Glyd has no kernels for: models run on the processor (correct and slow)",
                 "Radeon RX 6000, 7000 and 9000, Ryzen AI's larger GPUs and Instinct MI300 and later have kernels",
             ),
-            State::NoDevice => (
+            State::NoDevice | State::Closed => (
                 "an AMD GPU, but this program was not given it (/dev/kfd is not here)",
                 "In a container: --device /dev/kfd --device /dev/dri; else a Linux whose amdgpu driver has its compute part",
             ),
             State::Shut => ("an AMD GPU that this user may not open (/dev/kfd)", "sudo usermod -aG render,video \"$USER\", then sign out and in again"),
             State::NoRuntime => ("an AMD GPU, but AMD's runtime (HIP) is not here", "glyd backend fetch brings it (no administrator rights needed)"),
         })
+    }
+
+    /// `trouble` where a step of the user's would put a GPU to work, or may.
+    pub fn step(self) -> Option<(&'static str, &'static str)> {
+        self.trouble(false).filter(|_| self.mends() || self == State::Closed)
     }
 
     /// Whether what stands in the way can be put right, and a GPU that Glyd runs on is waiting.
@@ -309,8 +337,17 @@ mod tests {
             std::fs::write(d.join("properties"), p).unwrap();
         }
         assert_eq!(cards(&sys).iter().map(|c| c.units).collect::<Vec<_>>(), [96, 2], "the kernel's order is by number");
+        assert!(!closed(&sys));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kept = sys.join("class/kfd/kfd/topology/nodes/2/properties");
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // (root reads it all the same)
+            assert_eq!(closed(&sys), std::fs::read(&kept).is_err());
+        }
         std::fs::remove_dir_all(&sys).unwrap();
-        assert!(cards(&sys).is_empty());
+        assert!(cards(&sys).is_empty() && !closed(&sys));
     }
 
     #[test]
@@ -336,7 +373,11 @@ mod tests {
         assert!([State::None, State::Ready].iter().all(|s| s.trouble(false).is_none() && !s.mends()));
         assert!([State::NoDevice, State::Shut, State::NoRuntime].iter().all(|s| s.trouble(true).is_some() && s.mends()));
         // (a desktop with a card of NVIDIA's and no driver for it yet: its processor's two units are not what is said)
-        assert!([State::Small, State::Other].iter().all(|s| s.trouble(false).is_some() && s.trouble(true).is_none() && !s.mends()));
+        // (nor is a GPU that the kernel does not describe to a container, which may be those two)
+        assert!([State::Small, State::Other, State::Closed].iter().all(|s| s.trouble(false).is_some() && s.trouble(true).is_none() && !s.mends()));
+        assert_eq!(State::Closed.trouble(false), State::NoDevice.trouble(false));
+        assert!([State::Small, State::Other, State::None, State::Ready].iter().all(|s| s.step().is_none()));
+        assert!([State::Closed, State::NoDevice, State::Shut, State::NoRuntime].iter().all(|s| s.step() == s.trouble(false)));
     }
 
     #[cfg(target_os = "linux")]

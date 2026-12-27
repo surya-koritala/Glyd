@@ -75,6 +75,7 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     #[cfg(windows)]
     crate::os::win::read_escape_codes();
     keep_buffers();
+    crate::vendor::tell_runtimes();
     if let Err(e) = run(prog, Args::from(args), dev) {
         // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)
         if e.msg.starts_with(&format!("{prog} ")) {

@@ -1203,7 +1203,7 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
             } else if names.is_empty() {
                 let gpus: Vec<On> = (0..crate::dev::Dev::count().unwrap_or(0)).filter_map(|i| crate::dev::Dev::seen(i).ok()).collect();
                 if gpus.is_empty() {
-                    if let Some((what, fix)) = Some(crate::amd::state()).filter(|s| s.mends()).and_then(|s| s.trouble(false)) {
+                    if let Some((what, fix)) = crate::amd::state().step() {
                         return Err(format!("{what}. {fix}"));
                     }
                     println!("No GPU here that this Glyd has kernels for: there are none to fetch (glyd doctor says what is found).");

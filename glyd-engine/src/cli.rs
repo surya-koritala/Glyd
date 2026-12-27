@@ -3208,7 +3208,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     }
     // (a GPU of AMD's that is here and would run it, but for one step)
     if a.flag("device").is_none() {
-        if let Some((what, fix)) = Some(crate::amd::state()).filter(|s| s.mends()).and_then(|s| s.trouble(false)) {
+        if let Some((what, fix)) = crate::amd::state().step() {
             ui.borrow_mut().line(&format!("This computer has {what}: the model runs on the processor for now. {fix}."));
         }
     }

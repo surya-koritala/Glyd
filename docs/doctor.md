@@ -138,8 +138,9 @@ runtime shows no GPU; or not used, where the program has both vendors' kernels a
 
 On Linux the `GPU` line says why an AMD GPU that is here is not used. A problem (counted), with its fix, where Glyd has kernels for
 the GPU and one step is missing: the user may not open it, AMD's runtime is not here ([AMD's runtime](backends.md#amds-runtime)), or
-a container was not given it. A note, where Glyd has no kernels for it, or where it is the two compute units inside a desktop Ryzen,
-which the processor is faster than.
+a container that asks for it by name (`GLYD_BACKEND`, `HIP_VISIBLE_DEVICES`) was not given it. A note, where another container was not
+given it, where Glyd has no kernels for it, or where it is the two compute units inside a desktop Ryzen, which the processor is faster
+than.
 
 ## backend Metal (`backend-metal`)
 
