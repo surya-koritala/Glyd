@@ -5071,6 +5071,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     v["model"] = serde_json::json!(given);
     v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
     v["positions"] = serde_json::json!(f.positions);
+    v["parameters"] = serde_json::json!(f.shape.params().round());
     v["pack_level"] = serde_json::json!(f.packed);
     v["host"] = serde_json::json!({
         "ram_free_bytes": f.machine.ram_free, "ram_total_bytes": f.machine.ram_total, "margin_bytes": f.margin,

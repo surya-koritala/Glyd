@@ -420,7 +420,7 @@ pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (a message or a response as the chat its own route makes of it)
     let chat = path != "/v1/completions/render";
     let v = match path {
-        "/v1/messages/render" => anthropic::openai_of(&v).map(|o| with_model(o, &v)).map_err(|why| (400, why)),
+        "/v1/messages/render" => anthropic::chat_of(sh.chat.as_ref(), &v).map(|o| with_model(o, &v)).map_err(|why| (400, why)),
         "/v1/responses/render" => responses::prior_of(sh, req, &v).and_then(|prior| responses::whole_of(&v, &prior)),
         _ if chat != v.get("messages").is_some() => Err((
             400,

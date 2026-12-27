@@ -3835,6 +3835,15 @@ impl<B: ModelStep> Sched<B> {
         }
     }
 
+    /// Returns once every request has what the rounds so far gave it: `flush` hands that to a thread of its own, which may come later than the next round.
+    #[cfg(feature = "dev")]
+    pub fn delivered(&self) {
+        let (last, came) = std::sync::mpsc::channel();
+        if self.emit.send(vec![(last, Ev::End(Ok(Finish::Stopped)))]).is_ok() {
+            let _ = came.recv();
+        }
+    }
+
     /// Every sequence ended with `msg`, the pages all free again.
     pub fn fail(&mut self, err: &crate::ffi::Error) {
         // (its GPU current for what it lets go: where that fails, the error the sequences end with says what went wrong)

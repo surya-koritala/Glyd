@@ -160,8 +160,8 @@ Request qualification does not qualify service/device cleanup or escaped descend
 durable local cleanup receipt; it cannot clear legacy/unknown work. Native catalog/precision/memory/drain checks,
 qualified service cleanup/recovery, general native profiles, two-real-worker
 benchmarks and the full M2 review remain open. Directed probe software acceptance
-is recorded in GLY-174; model-free two-process routing is not native performance
-or an Exo win. Independent M3 planning, framing/flow and diagnostic software is
+is recorded in GLY-174; model-free two-process routing is not native performance.
+Independent M3 planning, framing/flow and diagnostic software is
 implemented; it does not qualify a deployed native single-model pipeline. See the
 [partial-worker boundary](partial-worker-contract.md) and
 [token-link diagnostic limits](token-link-profile.md). Parked scope remains excluded.

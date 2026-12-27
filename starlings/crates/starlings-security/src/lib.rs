@@ -22,6 +22,7 @@ pub use passed::{Begun, PassedChat, is_passed};
 mod enrollment;
 pub mod network;
 pub mod pairing;
+mod presence;
 pub mod probes;
 mod reconnect;
 mod registry;
@@ -36,6 +37,7 @@ pub use registry::{
 };
 pub use standby::{Copy as CoordinatorCopy, Duty, SILENT, Standing};
 mod transport;
+pub use presence::{Patience, Presence, State as PresenceState, Why};
 pub use runtime::StateLock;
 
 pub use authorization::{

@@ -17,6 +17,106 @@ pub fn openai_of(v: &Value) -> std::result::Result<Value, String> {
     openai_of_with(v, crate::vision::PREP.get().is_some())
 }
 
+/// `openai_of` for the model served. Where its template has no place for a system message after the first turn (`Chat::later_system`), the text goes to the end of the user's turn before it, or is
+/// a user's turn after a tool's result. It stays where it was said: put into the system prompt, it would change the prompt's beginning, and nothing read before would be found in the cache.
+pub(super) fn chat_of(chat: Option<&Chat>, v: &Value) -> std::result::Result<Value, String> {
+    let o = openai_of(v)?;
+    let later = o.get("messages").and_then(Value::as_array).is_some_and(|m| m.iter().skip(1).any(|m| is_from(m, "system")));
+    let fields = match o {
+        Value::Object(fields) if later && chat.is_some_and(|c| !c.later_system()) => fields,
+        o => return Ok(o),
+    };
+    let fields = fields.into_iter().map(|(k, x)| match x {
+        Value::Array(list) if k == "messages" => (k, Value::Array(in_turn(list))),
+        x => (k, x),
+    });
+    Ok(Value::Object(fields.collect()))
+}
+
+/// The messages with each system message after the first put into the user's turn before it, or, after anything else, a user's turn of its own (`chat_of`).
+fn in_turn(list: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(list.len());
+    for m in list {
+        let text = match m.get("content").and_then(Value::as_str) {
+            Some(t) if !out.is_empty() && is_from(&m, "system") => t.to_string(),
+            _ => {
+                out.push(m);
+                continue;
+            }
+        };
+        let said = out.last_mut().filter(|u| is_from(u, "user")).and_then(|u| match u {
+            Value::Object(fields) => fields.iter_mut().find(|(k, _)| k == "content"),
+            _ => None,
+        });
+        match said {
+            Some((_, Value::String(said))) => said.extend(["\n\n", text.as_str()]),
+            Some((_, Value::Array(parts))) => parts.push(obj(vec![("type", Value::from("text")), ("text", Value::String(format!("\n\n{text}")))])),
+            _ => out.push(obj(vec![("role", Value::from("user")), ("content", Value::String(text))])),
+        }
+    }
+    out
+}
+
+fn is_from(m: &Value, role: &str) -> bool {
+    m.get("role").and_then(Value::as_str) == Some(role)
+}
+
+/// The system messages of a request's list, read in their order (`text`). As the Messages API has them: an instruction from there on, which stands after a user's turn (or an assistant's that ends in the
+/// result of a tool run by the server) and before an assistant's or at the end; several side by side are judged together. The list is walked once, however many there are.
+struct LaterSystem<'a> {
+    list: &'a [Value],
+    last_user: Option<usize>,
+    /// Whether the run of system messages that is being read stands where one may.
+    stands: bool,
+}
+
+impl<'a> LaterSystem<'a> {
+    fn of(list: &'a [Value]) -> LaterSystem<'a> {
+        LaterSystem { list, last_user: list.iter().rposition(|m| is_from(m, "user")), stands: false }
+    }
+
+    /// The text of the message at `at`, a system's; None where there is none to write. One with nothing in it, which sets `output_config.effort` (not read here, as at the top), may stand anywhere. With
+    /// `clear_at: "next_user_message"` the text is there only until a user's message follows. A change of the tools (`tool_addition`, `tool_removal`) is refused by name: left out, the model would be
+    /// offered a tool that was withdrawn, or not told of a new one.
+    fn text(&mut self, at: usize) -> std::result::Result<Option<String>, String> {
+        let before = at.checked_sub(1).map(|i| &self.list[i]);
+        if !before.is_some_and(|m| is_from(m, "system")) {
+            let ran_here = |m: &Value| {
+                let last = m.get("content").and_then(Value::as_array).and_then(|b| b.last());
+                is_from(m, "assistant") && last.and_then(|b| b.get("type")).and_then(Value::as_str).is_some_and(|t| t.ends_with("_tool_result"))
+            };
+            let after = self.list[at..].iter().find(|m| !is_from(m, "system"));
+            self.stands = before.is_some_and(|m| is_from(m, "user") || ran_here(m)) && after.map_or(true, |m| is_from(m, "assistant"));
+        }
+        let m = &self.list[at];
+        let texts = match m.get("content") {
+            Some(Value::String(t)) => vec![t.clone()],
+            Some(Value::Array(blocks)) => {
+                let text = |b: &Value| match b.get("type").and_then(Value::as_str) {
+                    Some("text") => Ok(b.get("text").and_then(Value::as_str).unwrap_or("").to_string()),
+                    kind => Err(format!("messages.{at}: a content block of type {:?} in a system message: this server reads text there", kind.unwrap_or(""))),
+                };
+                blocks.iter().map(text).collect::<std::result::Result<_, _>>()?
+            }
+            _ => return Err("messages: a system message whose content is neither text nor a list of blocks".to_string()),
+        };
+        let text = texts.join("\n");
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if !self.stands {
+            return Err(format!(
+                "messages.{at}: a system message stands after a user's turn, and before an assistant's or at the end; what holds from the start goes in `system`"
+            ));
+        }
+        match m.get("clear_at").map(|c| c.as_str()) {
+            None | Some(Some("never")) => Ok(Some(text)),
+            Some(Some("next_user_message")) => Ok(self.last_user.map_or(true, |u| u < at).then_some(text)),
+            Some(_) => Err(format!("messages.{at}.clear_at: Input should be 'next_user_message' or 'never'")),
+        }
+    }
+}
+
 /// The longest time a request's `cache_control` markers ask for (on a system block, a tool, a block of a message): 300 seconds, or 3,600 with `ttl: "1h"`. None: no marker.
 /// The marker's place is not read: the server keeps the whole of what a request leaves, and a later request finds as much of it as it begins with.
 fn cache_pin(v: &Value) -> Option<u64> {
@@ -53,10 +153,15 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
     if list.is_empty() {
         return Err("messages: at least one message is required".to_string());
     }
-    for m in list {
+    let mut later = LaterSystem::of(list);
+    for (at, m) in list.iter().enumerate() {
         let role = m.get("role").and_then(Value::as_str).ok_or("messages: a message with no role")?;
+        if role == "system" {
+            msgs.extend(later.text(at)?.map(|t| obj(vec![("role", Value::from("system")), ("content", Value::String(t))])));
+            continue;
+        }
         if role != "user" && role != "assistant" {
-            return Err(format!("messages: a message with the role `{role}`: Input should be 'user' or 'assistant'"));
+            return Err(format!("messages: a message with the role `{role}`: Input should be 'user', 'assistant' or 'system'"));
         }
         let blocks = match m.get("content") {
             Some(Value::Array(b)) => b.as_slice(),
@@ -343,7 +448,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if let Some(m) = (!count).then(|| max_tokens_ok(&v).err()).flatten() {
         return fail(s, cors, 400, &m);
     }
-    let o = match openai_of(&v) {
+    let o = match chat_of(sh.chat.as_ref(), &v) {
         Ok(o) => super::with_model(o, &v),
         Err(m) => return fail(s, cors, 400, &m),
     };
@@ -582,7 +687,7 @@ mod tests {
         for (bad, want) in [
             (r#"{"max_tokens":9}"#, "messages: Field required"),
             (r#"{"max_tokens":9,"messages":[]}"#, "at least one message"),
-            (r#"{"max_tokens":9,"messages":[{"role":"system","content":"x"}]}"#, "Input should be 'user' or 'assistant'"),
+            (r#"{"max_tokens":9,"messages":[{"role":"tool","content":"x"}]}"#, "Input should be 'user', 'assistant' or 'system'"),
             (r#"{"max_tokens":9,"messages":[{"role":"user","content":5}]}"#, "neither text nor a list of blocks"),
         ] {
             let e = openai_of(&parse(bad)).unwrap_err();
@@ -658,6 +763,252 @@ mod tests {
         let c = parse(&ask(addr, &q(&next)).1);
         assert!(usage(&c, "cache_read_input_tokens") > found, "{} found at the next turn, {found} at the first", usage(&c, "cache_read_input_tokens"));
         assert_eq!(usage(&c, "cache_creation_input_tokens"), 0);
+    }
+
+    /// A request as Claude Code 2.1.358 sends it at its first turn, and at its second (recorded; the words are ours): what it says of its surroundings is a system message behind the user's words,
+    /// a block of text at first and a string after.
+    fn coder(turn: usize, extra: &str) -> String {
+        let surroundings = "# Environment\\nThe folder is /w and the shell is bash. Read a file before you change it, and say what you changed.";
+        let (then, next) = match turn {
+            1 => (format!(r#"[{{"type":"text","text":"{surroundings}","cache_control":{{"type":"ephemeral"}}}}]"#), ""),
+            _ => (
+                format!(r#""{surroundings}""#),
+                r#",{"role":"assistant","content":[{"type":"text","text":"donea514"}]},{"role":"user","content":[{"type":"text","text":"Say it once more.","cache_control":{"type":"ephemeral"}}]}"#,
+            ),
+        };
+        format!(
+            r#"{{"model":"claude-x","max_tokens":4,"temperature":0,"metadata":{{"user_id":"u"}},"output_config":{{"effort":"high"}},"context_management":{{"edits":[{{"type":"clear_thinking_20251015","keep":"all"}}]}},
+            "system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.358.71e; cc_entrypoint=sdk-cli;"}},{{"type":"text","text":"You are an agent for software work.","cache_control":{{"type":"ephemeral"}}}}],
+            "messages":[{{"role":"user","content":[{{"type":"text","text":"Answer in one line. "}},{{"type":"text","text":"What is the word in notes.txt?"}}]}},{{"role":"system","content":{then},"output_config":{{"effort":"medium"}}}}{next}]{extra}}}"#
+        )
+    }
+
+    fn roles(o: &Value) -> Vec<&str> {
+        at(o, &["messages"]).as_array().unwrap().iter().filter_map(|m| m.get("role").and_then(Value::as_str)).collect()
+    }
+
+    /// A system message in the conversation is taken where the Messages API has one, reads the same as a block and as a string, and is refused with its place or its block named elsewhere;
+    /// one that ends with its turn (`clear_at`) is gone once the user has said more.
+    #[test]
+    fn a_system_message_in_a_conversation_is_an_instruction_from_there_on() {
+        let of = |body: &str| openai_of(&parse(body)).unwrap();
+        let (one, two) = (of(&coder(1, "")), of(&coder(2, "")));
+        assert_eq!((roles(&one), roles(&two)), (vec!["system", "user", "system"], vec!["system", "user", "system", "assistant", "user"]));
+        assert_eq!(at(&two, &["messages"]).as_array().unwrap()[..3], *at(&one, &["messages"]).as_array().unwrap());
+        assert!(at(&one, &["messages", "2", "content"]).as_str().unwrap().starts_with("# Environment\nThe folder is /w"));
+        // (what each message says, the system's marked)
+        let says = |messages: &str| -> std::result::Result<String, String> {
+            let o = openai_of(&parse(&format!(r#"{{"max_tokens":9,"messages":[{messages}]}}"#)))?;
+            let all = at(&o, &["messages"]).as_array().unwrap().iter();
+            Ok(all
+                .map(|m| {
+                    format!(
+                        "{}{}",
+                        if m.get("role").and_then(Value::as_str) == Some("system") { "!" } else { "" },
+                        m.get("content").and_then(Value::as_str).unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" "))
+        };
+        const ASK: &str = r#"{"role":"user","content":"a"}"#;
+        const SAID: &str = r#"{"role":"assistant","content":"b"}"#;
+        let sys = |more: &str| format!(r#"{{"role":"system","content":"s"{more}}}"#);
+        let (s, once) = (sys(""), sys(r#","clear_at":"next_user_message""#));
+        const EFFORT: &str = r#"{"role":"system","content":[],"output_config":{"effort":"low"}}"#;
+        const RESULT: &str = r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"r"}]}"#;
+        const SEARCHED: &str =
+            r#"{"role":"assistant","content":[{"type":"text","text":"f"},{"type":"web_search_tool_result","tool_use_id":"w","content":[]}]}"#;
+        for (messages, want) in [
+            (format!("{ASK},{s}"), "a !s"),
+            (format!("{ASK},{s},{s},{SAID},{ASK}"), "a !s !s b a"),
+            (format!("{ASK},{SAID},{RESULT},{s}"), "a b r !s"),
+            (format!("{ASK},{SEARCHED},{s}"), "a f !s"),
+            (format!(r#"{ASK},{{"role":"system","content":[{{"type":"text","text":"s"}},{{"type":"text","text":"t"}}]}}"#), "a !s\nt"),
+            // (one with nothing in it writes nothing, wherever it is)
+            (format!("{EFFORT},{ASK},{SAID},{EFFORT},{ASK}"), "a b a"),
+            (format!("{ASK},{},{SAID},{ASK}", sys(r#","clear_at":"never""#)), "a !s b a"),
+            (format!("{ASK},{once},{once}"), "a !s !s"),
+            (format!("{ASK},{once},{SAID},{RESULT},{once}"), "a b r !s"),
+        ] {
+            assert_eq!(says(&messages).as_deref(), Ok(want), "{messages}");
+        }
+        for (messages, want) in [
+            (format!("{s},{ASK}"), "messages.0: a system message stands after a user's turn"),
+            (format!("{ASK},{s},{ASK}"), "messages.1: a system message stands after"),
+            (format!("{ASK},{SAID},{s}"), "messages.2: a system message stands after"),
+            (format!("{ASK},{SAID},{EFFORT},{s}"), "messages.3: a system message stands after"),
+            (format!("{ASK},{once},{ASK}"), "messages.1: a system message stands after"),
+            (format!("{ASK},{}", sys(r#","clear_at":"soon""#)), "messages.1.clear_at: Input should be"),
+            (format!("{ASK},{}", sys(r#","clear_at":5"#)), "messages.1.clear_at: Input should be"),
+            (
+                format!(r#"{ASK},{{"role":"system","content":[{{"type":"tool_removal","tool":{{"type":"tool_reference","name":"x"}}}}]}}"#),
+                "\"tool_removal\" in a system message",
+            ),
+            (format!(r#"{ASK},{{"role":"system"}}"#), "neither text nor a list of blocks"),
+        ] {
+            let e = says(&messages).unwrap_err();
+            assert!(e.contains(want), "{messages}: {e}");
+        }
+    }
+
+    /// With each chat template the repository holds, a system message in the conversation is in the prompt, behind the user's words and before the answer: by the template where it has a place
+    /// for one, else in the user's turn. A next turn's prompt begins with the last one's in both, so it is found in the cache.
+    #[test]
+    fn a_system_message_in_a_conversation_reaches_every_template() {
+        let chat =
+            |name: &str| Chat::from_template(&std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let text = |c: &Chat, o: &Value, reply: bool| c.render_json(at(o, &["messages"]), &crate::chat::Options::new(reply));
+        let (mut own, mut folded) = (Vec::new(), Vec::new());
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if !(name.starts_with("chat_") && name.ends_with(".jinja")) {
+                continue;
+            }
+            let c = chat(&name);
+            let two = parse(&coder(2, ""));
+            // (a template that does not write even the same conversation without the message says nothing of it)
+            let bare = openai_of(&parse(&coder(2, "").replace(r#""role":"system","content":"#, r#""role":"system","content":[],"was":"#))).unwrap();
+            assert_eq!(roles(&bare), ["system", "user", "assistant", "user"]);
+            if !text(&c, &bare, true).is_ok_and(|t| t.contains("notes.txt") && t.contains("donea514")) {
+                continue;
+            }
+            let o = chat_of(Some(&c), &two).unwrap();
+            let t = text(&c, &o, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let at: Vec<Option<usize>> = ["agent for software", "notes.txt", "The folder is /w", "donea514", "once more"].iter().map(|w| t.find(w)).collect();
+            assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{name}: {at:?} in {t}");
+            assert_eq!(t.matches("The folder is /w").count(), 1, "{name}");
+            match c.later_system() {
+                true => own.push(name),
+                false => folded.push(name),
+            }
+        }
+        assert!(own.len() + folded.len() >= 20 && !own.is_empty() && !folded.is_empty(), "written in place by {own:?}, in the user's turn by {folded:?}");
+        for (c, places) in [(Chat::from_template(&crate::server::tests::qwen3_template()).unwrap(), true), (chat("chat_qwen35_tools.jinja"), false)] {
+            assert_eq!(c.later_system(), places);
+            let of = |turn| chat_of(Some(&c), &parse(&coder(turn, ""))).unwrap();
+            let (one, two) = (text(&c, &of(1), false).unwrap(), text(&c, &of(2), false).unwrap());
+            assert!(two.starts_with(&one), "{one}\n--\n{two}");
+        }
+        // (after a tool's result it is a turn of its own, and an image stays where it was)
+        let image = r#"{"type":"image_url","image_url":{"url":"u"}}"#;
+        let list = parse(&format!(
+            r#"[{{"role":"system","content":"p"}},{{"role":"user","content":[{image}]}},{{"role":"system","content":"s"}},{{"role":"assistant","content":"b"}},{{"role":"tool","content":"r"}},{{"role":"system","content":"t"}},{{"role":"system","content":"u"}}]"#
+        ));
+        let want = format!(
+            r#"[{{"role":"system","content":"p"}},{{"role":"user","content":[{image},{{"type":"text","text":"\n\ns"}}]}},{{"role":"assistant","content":"b"}},{{"role":"tool","content":"r"}},{{"role":"user","content":"t\n\nu"}}]"#
+        );
+        assert_eq!(Value::Array(in_turn(list.as_array().unwrap().to_vec())), parse(&want));
+    }
+
+    /// The server itself takes Claude Code's first request as it is sent, with a template that has a place for its system message and with one that has none; the second turn finds the first in the
+    /// cache, and `count_tokens` counts what is read.
+    #[test]
+    fn claude_codes_first_request_is_taken_and_its_next_turn_found() {
+        let refuses = include_str!("../../tests/fixtures/chat_qwen35_tools.jinja");
+        for template in [crate::server::tests::qwen3_template(), refuses.to_string()] {
+            let addr = serve_script_with("donea514", &template);
+            let usage = |body: &str| {
+                let (st, b) = ask(addr, body);
+                assert_eq!(st, 200, "{b}");
+                let d = parse(&b);
+                let of = |k: &str| at(&d, &["usage", k]).as_u64().unwrap();
+                let (counted, count) = call(addr, "/v1/messages/count_tokens", body);
+                let (found, new) = (of("cache_read_input_tokens"), of("input_tokens"));
+                assert_eq!((counted, at(&parse(&count), &["input_tokens"]).as_u64()), (200, Some(found + new)));
+                (found, found + new)
+            };
+            let salt = r#","cache_salt":"one""#;
+            let (none, first) = usage(&coder(1, salt));
+            let bare = usage(&coder(1, r#","cache_salt":"two""#).replace(r#""role":"system","content":"#, r#""role":"system","content":[],"was":"#)).1;
+            assert!(none == 0 && first > bare + 10, "{first} tokens, {bare} without the message");
+            let (found, _) = usage(&coder(2, salt));
+            assert!(found + 2 * crate::kv::PAGE as u64 > first, "the next turn found {found} of {first}");
+        }
+    }
+
+    /// Claude Code writes a line before its system prompt that is another in each session, and in some releases in each request (`tools::without_client_line`). A second session finds the
+    /// agent's instructions in the cache all the same, and a next turn the turn before, on this route in each form of the line and on chat completions from a gateway; the prompt has as
+    /// many tokens as with no line at all, and `count_tokens` says as many. The control: a line that is not of the known form is part of the prompt, and there next to nothing is found.
+    #[test]
+    fn a_clients_own_line_does_not_lose_what_was_read() {
+        const SYSTEM: &str = "You are a command line tool for software engineering. Follow the conventions of the repository you are in. Read a file before you change it, and say what you changed. Ask before you delete anything, and keep an answer to what was asked.";
+        const ASKED: &str = "list the files in src and tell me which of them is the largest and which one was changed last";
+        // (a session's line, and a request's: what changes is a word the server's small tokenizer knows, a piece of its reply, and then one it does not)
+        const REPLY: &str = "donea514";
+        const NEW: [&str; 2] = ["a514", "b7c2"];
+        let session = |n: usize| format!("x-anthropic-billing-header: cc_version=2.1.358.{}; cc_entrypoint=sdk-cli;", NEW[n - 1]);
+        let line = |turn: usize| format!("x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch={};", NEW[turn - 1]);
+        let turns = |turns: usize| {
+            let mut m = format!(r#"{{"role":"user","content":"{ASKED}"}}"#);
+            for _ in 1..turns {
+                m.push_str(&format!(r#",{{"role":"assistant","content":"{REPLY}"}},{{"role":"user","content":"and the smallest"}}"#));
+            }
+            m
+        };
+        let sessions = |n: usize| format!(r#"{{"role":"user","content":"{}"}}"#, [ASKED, "why does the second test fail when the first is left out"][n - 1]);
+        // (the forms: the request's system prompt at a turn)
+        type System = fn(&str) -> String;
+        let joined: System = |line| format!(r#""{line}{SYSTEM}""#);
+        let next_line: System = |line| match line {
+            "" => format!(r#""{SYSTEM}""#),
+            _ => format!(r#""{line}\n{SYSTEM}""#),
+        };
+        let block: System = |line| match line {
+            "" => format!(r#"[{{"type":"text","text":"{SYSTEM}"}}]"#),
+            _ => format!(r#"[{{"type":"text","text":"{line}"}},{{"type":"text","text":"{SYSTEM}","cache_control":{{"type":"ephemeral"}}}}]"#),
+        };
+        let addr = serve_script(REPLY);
+        let usage = |route: &str, body: &str| {
+            let (st, b) = call(addr, route, body);
+            assert_eq!(st, 200, "{b}");
+            let d = parse(&b);
+            let of = |keys: &[&str]| keys.iter().try_fold(&d, |d, k| d.get(k)).and_then(Value::as_u64).unwrap_or(0);
+            match route {
+                "/v1/messages" => {
+                    let found = of(&["usage", "cache_read_input_tokens"]);
+                    (found, found + of(&["usage", "input_tokens"]))
+                }
+                "/v1/messages/count_tokens" => (0, of(&["input_tokens"])),
+                _ => (of(&["usage", "prompt_tokens_details", "cached_tokens"]), of(&["usage", "prompt_tokens"])),
+            }
+        };
+        let mut scope = 0;
+        // two requests, each with its own line and messages: (what the second found, the first's prompt, the second's prompt)
+        let mut two = |route: &str, form: System, line: &dyn Fn(usize) -> String, says: &dyn Fn(usize) -> String| {
+            scope += 1;
+            let ask = |n: usize| {
+                let (system, said) = (form(&line(n)), says(n));
+                match route {
+                    "/v1/chat/completions" => {
+                        format!(
+                            r#"{{"model":"m","max_tokens":4,"temperature":0,"cache_salt":"{scope}","messages":[{{"role":"system","content":{system}}},{said}]}}"#
+                        )
+                    }
+                    _ => format!(r#"{{"model":"m","max_tokens":4,"temperature":0,"cache_salt":"{scope}","system":{system},"messages":[{said}]}}"#),
+                }
+            };
+            let ((nothing, first), (found, second)) = (usage(route, &ask(1)), usage(route, &ask(2)));
+            assert_eq!(nothing, 0);
+            if route == "/v1/messages" {
+                assert_eq!((usage("/v1/messages/count_tokens", &ask(1)).1, usage("/v1/messages/count_tokens", &ask(2)).1), (first, second));
+            }
+            (found, first, second)
+        };
+        for route in ["/v1/messages", "/v1/chat/completions"] {
+            for (name, form) in [("the prompt right behind it", joined), ("on the next line", next_line), ("a block of its own", block)] {
+                for (says, line) in [(&turns as &dyn Fn(usize) -> String, &line as &dyn Fn(usize) -> String), (&sessions, &session)] {
+                    let none = two(route, form, &|_| String::new(), says);
+                    let some = two(route, form, line, says);
+                    assert_eq!(some, none, "{route}, {name}: another prompt than with no line");
+                    let kept = two(route, form, &|n| format!("{} user=me;", line(n)), says);
+                    assert!(2 * kept.0 < some.0 && kept.1 > some.1, "{route}, {name}, a line that is not the client's: {kept:?}, and {some:?} without it");
+                }
+                // (of a turn, all but its last pages, which the template ends in another way than it goes on)
+                let turn = two(route, form, &line, &turns);
+                assert!(turn.0 + 2 * crate::kv::PAGE as u64 > turn.1, "{route}, {name}: the next turn found {} of the {} tokens read before", turn.0, turn.1);
+            }
+        }
     }
 
     /// `cache_control` asks for what the request leaves to be held: 5 minutes, an hour with `ttl: "1h"`, the longest of a request's markers, wherever they are (a system
