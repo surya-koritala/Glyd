@@ -147,8 +147,9 @@ fn users_and_talks_on_one_model_are_each_their_own() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut judged = [0usize; 2];
     // (each state a sequence has of its own: keys and values, a convolution's rows, Mamba-2's, the two delta rules', latents, a cache a pass of looped depth, the
-    // prompt's end that a window reads)
-    each(Some(&["dense", "lfm3", "ling", "ling_looped", "nemotron", "qwen35", "qwen35moe", "unlimited_ocr"]), |name, dir| {
+    // prompt's end that a window reads, the last tokens an n-gram memory reads, an indexer's keys and its pools)
+    let of = ["dense", "hunyuan", "inkling2", "lfm3", "ling", "ling_looped", "minimax", "nemotron", "qwen35", "qwen35moe", "qwen4x", "step5", "unlimited_ocr"];
+    each(Some(&of), |name, dir| {
         for exact in [true, false] {
             judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
         }
