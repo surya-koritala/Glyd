@@ -290,24 +290,23 @@ fn squashed(s: &str) -> String {
     s.chars().filter(|c| !matches!(c, ' ' | '.' | '-' | '_')).flat_map(char::to_lowercase).collect()
 }
 
-/// README.md's families against the fixture configs (`configs`): a family no config a row of src/support.rs runs is of (by its word in the config's model
-/// type, its text model's or its architecture's; `README_WORDS` where the word is another).
+/// Whether the config `c` is a release of the README's family `f`: the family's word (`README_WORDS` where it is another) in its model type, its text model's
+/// or its architecture's.
+#[cfg(feature = "dev")]
+pub fn is_of(f: &str, c: &Value) -> bool {
+    let text_type = c.get("text_config").and_then(|t| t.get("model_type")).and_then(Value::as_str).unwrap_or("");
+    let arch: Vec<&str> = c.get("architectures").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let said = squashed(&format!("{} {text_type} {}", c.get("model_type").and_then(Value::as_str).unwrap_or(""), arch.join(" ")));
+    let word = README_WORDS.iter().find(|w| w.0 == f).map_or_else(|| squashed(f), |w| w.1.to_string());
+    said.contains(&word)
+}
+
+/// README.md's families against the fixture configs (`configs`): a family no config a row of src/support.rs runs is of (`is_of`).
 #[cfg(feature = "dev")]
 pub fn readme_and_rows(families: &[String], configs: &[(String, Value)]) -> Vec<String> {
-    let names: Vec<(String, &Value)> = configs
-        .iter()
-        .map(|(_, c)| {
-            let text_type = c.get("text_config").and_then(|t| t.get("model_type")).and_then(Value::as_str).unwrap_or("");
-            let arch: Vec<&str> = c.get("architectures").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-            (squashed(&format!("{} {text_type} {}", c.get("model_type").and_then(Value::as_str).unwrap_or(""), arch.join(" "))), c)
-        })
-        .collect();
     families
         .iter()
-        .filter(|f| {
-            let word = README_WORDS.iter().find(|w| w.0 == f.as_str()).map_or_else(|| squashed(f), |w| w.1.to_string());
-            !names.iter().any(|(n, c)| n.contains(&word) && crate::support::family(&c.to_string(), "m").is_ok())
-        })
+        .filter(|f| !configs.iter().any(|(_, c)| is_of(f, c) && crate::support::family(&c.to_string(), "m").is_ok()))
         .map(|f| {
             format!(
                 "README.md lists the family {f}, and no fixture config of it (its word in a model type or an architecture) is one a row of src/support.rs runs: record a release's header (`glyd-engine intake ORG/NAME --record glyd-engine/tests/fixtures/headers`), or take the row out"

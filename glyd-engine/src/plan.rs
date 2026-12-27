@@ -2247,7 +2247,9 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let tied = [&c.text, &c.top].iter().any(|m| m.get("tie_word_embeddings").and_then(|v| v.as_bool()) == Some(true));
     let head = if tied && (sh.head - sh.embed).abs() < 1.0 { 0.0 } else { sh.head };
     let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
-    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, ..sh.clone() }
+    // (its recurrent states at the positions it keeps at once: the last pass's two and the marked one's)
+    let state = sh.state * crate::runtime::metal::STATE_SETS as f64;
+    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, state, ..sh.clone() }
 }
 
 /// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an

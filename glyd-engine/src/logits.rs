@@ -32,6 +32,7 @@ mod priced;
 mod promptlp;
 pub mod read_rows;
 mod remade;
+pub mod small;
 pub mod sums;
 mod written;
 
@@ -4291,19 +4292,7 @@ pub fn qwen38moe_random(out: &Path) -> Result<()> {
 
 /// `qwen35moe_random`'s draw of the model of config `text`, its LM head `head` times the manifest's rule.
 fn qwen35moe_draw(text: &str, out: &Path, head: f64) -> Result<()> {
-    let d = crate::runtime::describe::describe(&serde_json::from_str(text).map_err(|e| Error(e.to_string()))?)?;
-    let tensors = d
-        .names()
-        .into_iter()
-        .map(|n| d.shapes.get(&n).map(|s| json!([n, "BF16", s])).ok_or_else(|| Error(format!("the description has no shape for {n}"))))
-        .collect::<Result<Vec<Value>>>()?;
-    manifest_random(
-        &json!({"config": text, "tensors": tensors, "head": head}).to_string(),
-        out,
-        0x2026_1124_0000_0333,
-        false,
-        "Qwen3.5-family mixture of experts",
-    )
+    small::drawn(text, out, 0x2026_1124_0000_0333, head, false, "Qwen3.5-family mixture of experts")
 }
 
 /// A case that is another case's model in another stored form (the same weights): that case. `qwen35moe-st`: the Qwen3.5 layout with experts, each layer's

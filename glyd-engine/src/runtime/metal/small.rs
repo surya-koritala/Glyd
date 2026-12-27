@@ -1,0 +1,95 @@
+//! The small models the Metal backend is held to the CPU reference on: every family's small config of the fixtures (tests/fixtures/*_tiny_*.json) and those
+//! that are no file, the widest cut down further. The kinds a model has are its description's, so a kind that is built opens the models that need it here too.
+use serde_json::{json, Value};
+
+/// A Nemotron-H of 256: Mamba-2, attention and mixtures of experts beside a shared one, on a latent space of `latent` values (0: none).
+fn nemotron(latent: usize) -> Value {
+    json!({
+        "architectures": ["NemotronHForCausalLM"], "model_type": "nemotron_h", "hidden_size": 256, "num_hidden_layers": 4, "hybrid_override_pattern": "M*ME",
+        "vocab_size": 4096, "layer_norm_epsilon": 1e-5, "max_position_embeddings": 8192, "mamba_num_heads": 8, "mamba_head_dim": 64, "n_groups": 4,
+        "ssm_state_size": 32, "conv_kernel": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "n_routed_experts": 8,
+        "num_experts_per_tok": 3, "moe_intermediate_size": 128, "moe_shared_expert_intermediate_size": 256,
+        "moe_latent_size": if latent > 0 { json!(latent) } else { Value::Null }, "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1,
+        "topk_group": 1, "n_shared_experts": 1, "mlp_hidden_act": "relu2", "tie_word_embeddings": false, "eos_token_id": 2
+    })
+}
+
+/// `c`'s text model cut to 256 wide where it is wider than 512: its heads' own widths as they are, their numbers fewer in the same ratios.
+fn narrow(c: &mut Value) {
+    let t: &mut Value = if c.get("text_config").is_some_and(Value::is_object) { &mut c["text_config"] } else { &mut *c };
+    let Some(d) = t["hidden_size"].as_u64().filter(|&d| d > 512) else { return };
+    let mut put = |k: &str, v: u64| {
+        if t.get(k).is_some_and(Value::is_u64) {
+            t[k] = v.into();
+        }
+    };
+    [("hidden_size", 256), ("intermediate_size", 512), ("num_experts", 8), ("num_experts_per_tok", 3)].iter().for_each(|&(k, v)| put(k, v));
+    for (q, k) in [("num_attention_heads", "num_key_value_heads"), ("linear_num_value_heads", "linear_num_key_heads")] {
+        if let (Some(many), Some(few)) = (t[q].as_u64(), t[k].as_u64()) {
+            (t[q], t[k]) = ((many / few.max(1)).max(2).into(), if many == few { 2 } else { 1 }.into());
+        }
+    }
+    for tower in ["vision_config", "audio_config"] {
+        if let Some(v) = c.get_mut(tower).filter(|v| v.get("out_hidden_size").and_then(Value::as_u64) == Some(d)) {
+            v["out_hidden_size"] = 256.into();
+        }
+    }
+}
+
+/// Every small model by its name, its config.
+pub fn configs() -> Vec<(String, Value)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let parse = |t: &str| serde_json::from_str::<Value>(t).expect("a fixture");
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for f in std::fs::read_dir(&dir).expect("the fixtures").map(|f| f.expect("a file").path()) {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let Some(id) = name.strip_suffix("_tiny_manifest.json").or(name.strip_suffix("_tiny_config.json")) else { continue };
+        let v = parse(&std::fs::read_to_string(&f).expect("a fixture"));
+        let c = match v.get("tensors").and(v.get("config")) {
+            Some(Value::String(t)) => parse(t),
+            Some(c) => c.clone(),
+            None => v,
+        };
+        out.push((id.to_string(), c));
+    }
+    out.extend([("nemotron".to_string(), nemotron(0)), ("nemotron_latent".to_string(), nemotron(64))]);
+    out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
+    out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
+    out.iter_mut().for_each(|(_, c)| narrow(c));
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The small models the backend runs whole (`takes::runs_all`).
+pub fn taken() -> Vec<(String, Value)> {
+    let runs = |c: &Value| crate::runtime::describe::describe(c).is_ok_and(|d| super::takes::runs_all(&d).is_ok());
+    configs().into_iter().filter(|(_, c)| runs(c)).collect()
+}
+
+/// The small model `config` written as a release into a new folder of `name`'s own, its tensors drawn by the logits cases' rules.
+#[cfg(target_os = "macos")]
+pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
+    let d = crate::runtime::describe::describe(config).expect("a description");
+    let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
+    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name).expect("a small model");
+    dir
+}
+
+/// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen.
+#[test]
+fn the_small_models_that_run_are_named() {
+    let mut lines = Vec::new();
+    for (name, c) in configs() {
+        let d = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let lacks = super::takes::lacks(&d).names();
+        println!("SMALL {name} | {}", if lacks.is_empty() { "runs".into() } else { lacks.join("; ") });
+        if lacks.is_empty() {
+            lines.push(name);
+        }
+    }
+    for want in ["dense", "granite_moe", "lfm3", "nemotron", "nemotron_latent", "qwen35", "qwen35_wide", "qwen35moe"] {
+        assert!(lines.iter().any(|n| n == want), "{want}: does not run");
+    }
+}

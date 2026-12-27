@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::ptr::NonNull;
 
 /// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`), of a mixture of experts, the products
-/// made for speed and attention.
+/// made for speed, attention, and the other layer kinds' (`kinds`).
 pub const SOURCE: &str = concat!(
     include_str!("kernels.metal"),
     "\n",
@@ -24,7 +24,9 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("products.metal"),
     "\n",
-    include_str!("attention.metal")
+    include_str!("attention.metal"),
+    "\n",
+    include_str!("kinds.metal")
 );
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
@@ -136,6 +138,18 @@ pub const KERNELS: &[&str] = &[
     "turns_5_32",
     "turns_4_64",
     "turns_4_32",
+    "kind_map",
+    "kind_mix",
+    "kind_part",
+    "kind_norm",
+    "kind_conv",
+    "kind_conv_keep",
+    "kind_decay",
+    "kind_delta",
+    "kind_mamba",
+    "kind_route",
+    "kind_norm_of",
+    "kind_itself",
 ];
 
 /// Those of them that only the form with registers has (`Gpu::registers`).
@@ -173,9 +187,14 @@ impl Gpu {
 
     /// The GPU with its kernels in one of their two forms.
     pub(super) fn built(registers: bool) -> Result<Gpu> {
+        Gpu::built_from(registers, SOURCE)
+    }
+
+    /// `built` with the kernels of `source` (a test's: the engine's own with a fault put in, which the test's check then has to find).
+    pub(super) fn built_from(registers: bool, source: &str) -> Result<Gpu> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| Error("Metal names no GPU on this computer".into()))?;
         let queue = device.newCommandQueue().ok_or_else(|| Error("Metal: no command queue".into()))?;
-        let lib = library(&device, &format!("#define GLYD_REGISTERS {}\n{SOURCE}", registers as u8))?;
+        let lib = library(&device, &format!("#define GLYD_REGISTERS {}\n{source}", registers as u8))?;
         let mut pipes = HashMap::new();
         for &k in KERNELS.iter().filter(|k| registers || !REGISTERS_ONLY.contains(k)) {
             let f = lib.newFunctionWithName(&NSString::from_str(k)).ok_or_else(|| Error(format!("Metal: no kernel {k}")))?;
@@ -284,6 +303,8 @@ pub enum Arg<'a> {
     At(&'a Buf, usize),
     U32(u32),
     F32(f32),
+    /// A kernel's struct of numbers of four bytes each, in order.
+    Words(&'a [u32]),
 }
 
 /// An attention's shape: query heads, key heads, a key's and a value's width, the scores' factor.
@@ -366,8 +387,8 @@ fn plan_runs(pairs: usize, experts: usize) -> usize {
 
 /// The pairs of a pass by their experts (`Pass::moe_plan`), for up to the pairs it was made for.
 pub struct Plan {
-    list: Buf,
-    runs: Buf,
+    pub(super) list: Buf,
+    pub(super) runs: Buf,
     /// The pairs and the experts of the last plan a pass was given.
     held: std::sync::Mutex<(usize, usize)>,
 }
@@ -375,6 +396,11 @@ pub struct Plan {
 impl Plan {
     pub fn new(gpu: &Gpu, pairs: usize) -> Result<Plan> {
         Ok(Plan { list: gpu.buffer(4 * pairs)?, runs: gpu.buffer(12 * pairs)?, held: Default::default() })
+    }
+
+    /// It holds `pairs` pairs over `experts` experts from here on.
+    pub(super) fn made(&self, pairs: usize, experts: usize) {
+        *self.held.lock().unwrap() = (pairs, experts);
     }
 }
 
@@ -484,17 +510,17 @@ pub fn over(n: usize) -> (usize, usize, usize) {
 }
 
 /// The product of sizes, or usize::MAX where it does not fit (then no buffer holds it).
-fn sz(parts: &[usize]) -> usize {
+pub(super) fn sz(parts: &[usize]) -> usize {
     parts.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).unwrap_or(usize::MAX)
 }
 
 /// A count as the kernels' u32.
-fn u(n: usize) -> Result<u32> {
+pub(super) fn u(n: usize) -> Result<u32> {
     u32::try_from(n).map_err(|_| Error(format!("Metal: a count of {n}, past what a kernel takes")))
 }
 
 /// Each buffer (read from byte `at`) holds the bytes the kernel reaches, or the refusal naming it.
-fn need(kernel: &str, bufs: &[(&Buf, usize, usize, &str)]) -> Result<()> {
+pub(super) fn need(kernel: &str, bufs: &[(&Buf, usize, usize, &str)]) -> Result<()> {
     for &(b, at, bytes, what) in bufs {
         if at.checked_add(bytes).is_none_or(|end| end > b.bytes) {
             return err(format!("Metal {kernel}: its {what} needs {bytes} bytes from byte {at}, where its buffer holds {}", b.bytes));
@@ -597,9 +623,7 @@ fn affine_reach(kernel: &'static str, p: &AfRef) -> Result<()> {
     need(kernel, &[(codes, 0, sz(&[4, rows, cols / 32, bits as usize]), "codes"), (scales, 0, runs, "scales"), (biases, 0, runs, "biases")])
 }
 
-/// The most experts a router's choice takes, and the most it chooses (`moe_route`: a lane holds a thirty-second of the scores, and every choice's).
-pub const MOE_EXPERTS: usize = 1024;
-pub const MOE_TOPK: usize = 32;
+pub use super::takes::{MOE_EXPERTS, MOE_TOPK};
 
 /// A pack's steps, each of its buffers held to what its format's kernels reach over them: the steps' bytes in `data`; a block layout's scales (128 bytes
 /// a pair of steps) in `aux`; a tiered, compact or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
@@ -731,7 +755,7 @@ impl Pass<'_> {
     /// Kernel `name` on `groups` (x, y, z) groups of `LANES` threads, its arguments bound at indices 0, 1, ... in order. Kernels of a pass run one after
     /// another (a barrier before each, but for those `beside` one another), so each reads what the ones before it wrote. Private: a Metal kernel checks
     /// no bound, so every launch goes through one of the checked launchers below, which hold each buffer to the sizes the kernel's loops reach.
-    fn run(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize)) -> Result<()> {
+    pub(super) fn run(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize)) -> Result<()> {
         self.run_wide(name, args, groups, 1)
     }
 
@@ -767,6 +791,7 @@ impl Pass<'_> {
                     Arg::At(b, off) => self.enc.setBuffer_offset_atIndex(Some(&b.raw), *off, i),
                     Arg::U32(v) => self.enc.setBytes_length_atIndex(NonNull::from(v).cast(), 4, i),
                     Arg::F32(v) => self.enc.setBytes_length_atIndex(NonNull::from(v).cast(), 4, i),
+                    Arg::Words(v) => self.enc.setBytes_length_atIndex(NonNull::from(*v).cast(), 4 * v.len(), i),
                 }
             }
         }
@@ -1120,7 +1145,7 @@ impl Pass<'_> {
         need("moe_plan", &[(ids, 0, sz(&[4, n]), "experts"), (&plan.list, 0, sz(&[4, n]), "list"), (&plan.runs, 0, sz(&[12, runs]), "runs")])?;
         let a = [Arg::B(ids), Arg::B(&plan.list), Arg::B(&plan.runs), Arg::U32(u(n)?), Arg::U32(u(experts)?), Arg::U32(u(runs)?)];
         self.run_with("moe_plan", &a, (1, 1, 1), 1, 4 * (experts + 1))?;
-        *plan.held.lock().unwrap() = (n, experts);
+        plan.made(n, experts);
         Ok(())
     }
 
@@ -1311,7 +1336,7 @@ impl Pass<'_> {
         }
         self.run("moe_route", &a, (tokens, 1, 1))?;
         match (alone, plan) {
-            (Some(plan), _) => *plan.held.lock().unwrap() = (topk, experts),
+            (Some(plan), _) => plan.made(topk, experts),
             (None, Some(plan)) => self.moe_plan(ids, plan, sz(&[tokens, topk]), experts)?,
             (None, None) => {}
         }
