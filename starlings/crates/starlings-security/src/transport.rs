@@ -470,21 +470,7 @@ pub(crate) fn client_until(
         socket = crate::reconnect::client(socket, local, expected.node, deadline)
             .inspect_err(|e| crate::registry_failure("client_proof", e))?;
     }
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots(&trust.ca)?);
-    let mut config = if let Some(identity) = local {
-        builder.with_client_auth_cert(
-            vec![identity.member.certificate.clone().into()],
-            PrivatePkcs8KeyDer::from(identity.key.serialize_der()).into(),
-        )?
-    } else {
-        builder.with_no_client_auth()
-    };
-    config.resumption = Resumption::disabled();
-    config.enable_early_data = false;
-    config.alpn_protocols = vec![alpn.to_vec()];
+    let config = client_config(trust, local, alpn)?;
     let name = ServerName::try_from(expected.name()).map_err(|_| Error::Invalid)?;
     let wire = Wire::handshake_until(
         Connection::Client(ClientConnection::new(Arc::new(config), name)?),
@@ -507,6 +493,29 @@ pub(crate) fn client_until(
         return Err(Error::Denied);
     }
     Ok(wire)
+}
+/// How a client with `local`'s certificate, or with none, makes its handshake.
+pub(crate) fn client_config(
+    trust: &Trust,
+    local: Option<&Identity>,
+    alpn: &[u8],
+) -> Result<ClientConfig> {
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots(&trust.ca)?);
+    let mut config = if let Some(identity) = local {
+        builder.with_client_auth_cert(
+            vec![identity.member.certificate.clone().into()],
+            PrivatePkcs8KeyDer::from(identity.key.serialize_der()).into(),
+        )?
+    } else {
+        builder.with_no_client_auth()
+    };
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Ok(config)
 }
 pub(crate) fn server_until(
     socket: TcpStream,
