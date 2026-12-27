@@ -1787,7 +1787,9 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     if let Some(line) = beside.flatten() {
         note(line);
     }
-    named::leave_the_project(&from)?;
+    if let Some(line) = named::leave_the_project()? {
+        note(line);
+    }
     let agent = agent_here(web, &mut note)?;
     if let Some(why) = refused(&words, web, agent.ours) {
         return Err(Stop::Why(why));

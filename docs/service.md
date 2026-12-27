@@ -22,6 +22,7 @@ glyd tray                                      # an icon in the menu bar or the 
 
 The service is a supervisor: each model is a `glyd serve` of its own on a loopback port, so a model has the server's behaviour as it is (constrained decoding, tools, the
 kept KV cache) and leaves the GPU by its program ending, which frees all of its memory. The service passes the request through and streams the answer back.
+It has the same models by their names, whatever folder it was started in. It needs a home folder for its own files, or `XDG_STATE_HOME` set to a whole path.
 
 | | |
 |---|---|

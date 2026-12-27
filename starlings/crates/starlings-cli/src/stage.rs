@@ -390,13 +390,24 @@ fn supervise(
     Ok(())
 }
 
-/// How a stage's sample says the places of its `StageRoute::reach` it has not reached (#1310).
+/// What one execution profile of a sample holds (`Backend` in `spec/control.schema.json`). A sample
+/// with a longer one is no sample, and the heartbeat it is in does not count.
+const PROFILE_MOST: usize = 128;
+/// How a stage's sample says the places of its `StageRoute::reach` it has not reached (#1310): the
+/// first of them, as many as a profile holds. There is one for each session.
 pub fn reach_profile(unreached: &[std::net::SocketAddr]) -> String {
-    if unreached.is_empty() {
+    let Some((first, more)) = unreached.split_first() else {
         return crate::routes::REACH_PROFILE.into();
+    };
+    let mut said = format!("{}{first}", crate::routes::UNREACHED_PROFILE);
+    for place in more {
+        let place = format!(",{place}");
+        if said.len() + place.len() > PROFILE_MOST {
+            break;
+        }
+        said += &place;
     }
-    let places: Vec<String> = unreached.iter().map(ToString::to_string).collect();
-    format!("{}{}", crate::routes::UNREACHED_PROFILE, places.join(","))
+    said
 }
 /// How a stage's sample names the plan it serves (`StageRoute::plan`) and what it loaded: its
 /// layers, layout and whether FP8 matrices are held coded (#1297), and the places of a layer's
@@ -500,6 +511,41 @@ fn may_ask(ip: std::net::IpAddr, coordinators: &[std::net::IpAddr]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// #1310: a stage of the most sessions, whose next stage is not there yet, has a sample that
+    /// the coordinator takes, whatever the addresses are.
+    #[test]
+    fn a_stage_that_reached_no_place_yet_has_a_sample() {
+        use starlings_protocol::{FixtureMode, NodeCapabilities, byte_digest, decode, encode};
+        let example = include_bytes!("../../../examples/node-capabilities.json");
+        let mut node: NodeCapabilities = decode(example, FixtureMode::Simulation).unwrap();
+        node.fixture = false;
+        let digest = byte_digest(b"a test's record, not evidence");
+        node.backends[0].build_digest = digest.clone();
+        let kept = crate::cluster_plan::Kept {
+            places: u32::MAX,
+            host_bytes: 0,
+        };
+        let loaded = super::plan_profiles(&digest, [u32::MAX; 2], "mma12", true, Some(kept));
+        let mut takes = |profile: String| {
+            node.backends[0].execution_profiles = vec![profile];
+            node.backends[0].execution_profiles.extend(loaded.clone());
+            encode(&node, FixtureMode::Reject).is_ok()
+        };
+        let longest = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:6";
+        for at in ["10.0.0.4:1", "192.168.100.100:2", longest] {
+            for sessions in 1..=crate::pipeline::MAX_SESSIONS {
+                let places: Vec<std::net::SocketAddr> = (0..sessions)
+                    .map(|k| format!("{at}{:04}", 5000 + k).parse().unwrap())
+                    .collect();
+                let said = super::reach_profile(&places);
+                let named = format!("{}{}", crate::routes::UNREACHED_PROFILE, places[0]);
+                assert!(said.starts_with(&named), "{said}");
+                assert!(takes(said.clone()), "{sessions} sessions: {said}");
+            }
+        }
+        assert!(takes("x".repeat(super::PROFILE_MOST)));
+        assert!(!takes("x".repeat(super::PROFILE_MOST + 1)));
+    }
     /// #582: the first machine and the standby open requests on a stage, and no other machine.
     /// (Every machine of the daemon tests is at 127.0.0.1, which always may.)
     #[test]

@@ -106,7 +106,7 @@ separate pool budgets. Predicted memory/storage/copy/RTT costs retain evidence
 digests. Sorting is cost then variant digest then ordered node/range; equivalent
 profile/configuration/range choices do not fill both output slots. Refusal counts
 count attempted evaluations, not unique causes. This is no executable placement,
-measured throughput, native memory guarantee or Exo result.
+measured throughput or native memory guarantee.
 
 GLY-239 remains open for delivered GLY-236 data, approved native calibration,
 predicted-versus-measured records including failures, and integration into trusted

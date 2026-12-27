@@ -111,6 +111,16 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             return err(u.refusal(prog, c));
         }
     }
+    // the service has each model by its name: it runs in the account's own folder, whatever folder it was started in (src/own_folder.rs)
+    if a.pos.first().is_some_and(|c| c == "service") && crate::config::read_by(&a) {
+        match crate::own_folder::go_as_service(&mut a.flags) {
+            Ok(line) => line.iter().for_each(|l| eprintln!("{prog}: {l}")),
+            Err(e) => {
+                eprintln!("{prog}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     // a panic or an engine error that ends `run`, `serve` or `service` is written down in the state folder, for `glyd doctor --report` (src/crash.rs; off with GLYD_NO_CRASH_RECORD=1)
     crate::crash::install(&a);
     // (a server that `glyd code` started ends when that does: from the first, while its model is still looked for)

@@ -4714,6 +4714,7 @@ pub fn run(a: &Args) -> i32 {
     }
     // (and each model's section of the config file, for the same)
     let mut models = Models::of(crate::config::current(), a);
+    crate::own_folder::of_the_file(&mut models.file);
     if for_agent {
         // (it is started for one model, not for those a service of every day begins with)
         models.file.models.iter_mut().for_each(|m| m.load_on_startup = None);

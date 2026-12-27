@@ -168,7 +168,8 @@ How another machine joins:
   between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). They may hold
   fewer sessions than before; the requests past those wait their turn. An answer that
   had begun waits and goes on where it was. The machine is planned with again once it has been back for a minute, at most
-  every ten minutes.
+  every ten minutes. A machine that starts later than the others, or is back before the model serves, keeps its place: it
+  serves as soon as its layers are loaded.
 - When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
   there, whose program ended or that the network does not reach is lost after 30 seconds. One whose
   connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
