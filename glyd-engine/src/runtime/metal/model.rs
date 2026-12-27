@@ -687,6 +687,12 @@ impl MetalModel {
         self.chunk = n.min(self.chunk).max(1);
     }
 
+    /// A check's: every pass computed as a reply's rows are, or each its own way.
+    #[cfg(test)]
+    pub(crate) fn set_exact(&mut self, on: bool) {
+        self.exact = on;
+    }
+
     /// The bytes the weights hold on the GPU.
     pub fn weights_bytes(&self) -> usize {
         self.blocks.iter().map(Block::bytes).sum::<usize>()
@@ -1810,9 +1816,39 @@ pub(crate) mod tests {
         RefModel::load(&d, &src).unwrap()
     }
 
+    /// The keys and values the sequence in slot `s` of `m` holds beside those of the same tokens in slot 0 of `whole`, element by element: each is the other's
+    /// bf16, or the other rounding of two f32 sums as near each other as two ways of a pass's products leave them (`rounds_to`, `near`). How many are not the
+    /// same bf16.
+    pub fn kept_apart(m: &MetalModel, s: usize, whole: &MetalModel, what: &str) -> usize {
+        let (a, b) = (&m.seqs[s], &whole.seqs[0]);
+        assert_eq!((a.held, a.kv.len()), (b.held, b.kv.len()), "{what}: the tokens held and the layers that keep them");
+        let mut other = 0;
+        let widths = m.run.iter().filter_map(|s| m.blocks[s.block].kv).map(|(heads, hd, vd)| (heads * hd, heads * vd));
+        for (at, (((k, v), (wk, wv)), wide)) in a.kv.iter().zip(&b.kv).zip(widths).enumerate() {
+            for (name, x, y, width) in [("key", k, wk, wide.0), ("value", v, wv, wide.1)] {
+                let (x, y) = (x.read::<u16>(), y.read::<u16>());
+                for (i, (x, y)) in x.chunks(width.max(1)).zip(y.chunks(width.max(1))).enumerate().take(a.held) {
+                    let row: Vec<f32> = y.iter().map(|&b| crate::hb_codec::f32_of(b)).collect();
+                    let near = 2.0 * near(at, m.desc.hidden, &row);
+                    for (j, (&x, &y)) in x.iter().zip(y).enumerate().filter(|(_, (x, y))| x != y) {
+                        let (x, y) = (crate::hb_codec::f32_of(x), crate::hb_codec::f32_of(y));
+                        // (one step of bf16 at that size, or, close to 0, what the sums themselves are apart)
+                        assert!(
+                            (x - y).abs() <= y.abs() / 128.0 + near,
+                            "{what}, layer {at}, position {i}: the {name}'s entry {j} is kept as {x:e}, and as {y:e} where the tokens are read whole"
+                        );
+                        other += 1;
+                    }
+                }
+            }
+        }
+        other
+    }
+
     /// `m` against the reference `want` in f32 arithmetic: a prompt of 37 tokens in passes of 16, then eight decode steps; each step's logits within 1e-4
     /// of the largest and the same greedy token. Returns the largest distance.
     pub fn held_to(m: &mut MetalModel, want: &mut RefModel, what: &str) -> f32 {
+        want.clear();
         let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
         m.chunk = 16;
         let mut got = Vec::new();

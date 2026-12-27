@@ -45,10 +45,10 @@ pub fn configs() -> Vec<(String, Value)> {
         let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let Some(id) = name.strip_suffix("_tiny_manifest.json").or(name.strip_suffix("_tiny_config.json")) else { continue };
         let v = parse(&std::fs::read_to_string(&f).expect("a fixture"));
-        let c = match v.get("tensors").and(v.get("config")) {
+        let c = match v.get("config") {
             Some(Value::String(t)) => parse(t),
-            Some(c) => c.clone(),
-            None => v,
+            Some(c) if v.get("tensors").is_some() => c.clone(),
+            _ => v,
         };
         out.push((id.to_string(), c));
     }
