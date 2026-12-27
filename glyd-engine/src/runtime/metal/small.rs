@@ -50,6 +50,17 @@ pub fn configs() -> Vec<(String, Value)> {
             Some(c) if v.get("tensors").is_some() => c.clone(),
             _ => v,
         };
+        // (the towers a fixture has at the release's size, gigabytes of them that no text reads, are the small ones of the images' logits)
+        let c = match id {
+            "step5" => {
+                let mut c = c;
+                crate::logits::step5_tower(&mut c);
+                c
+            }
+            "unlimited_ocr" => crate::logits::unlimited_vl_config(false),
+            "unlimited_ocr_2" => crate::logits::unlimited_vl_config(true),
+            _ => c,
+        };
         out.push((id.to_string(), c));
     }
     out.extend([("nemotron".to_string(), nemotron(0)), ("nemotron_latent".to_string(), nemotron(64))]);
@@ -88,8 +99,14 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
     let d = crate::runtime::describe::describe(config)?;
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
     let dir = folder(name);
-    crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name)?;
-    Ok(dir)
+    match crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name) {
+        Ok(()) => Ok(dir),
+        Err(e) => {
+            // (half a model left behind takes the room of those after it)
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
 }
 
 /// Wrong kernels the checks have to see: the small model that has the kind, what is wrong, a kernel's words and what stands in their place.
@@ -202,23 +219,26 @@ fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
     assert!(saved.len() >= 15 && experts.len() >= 3, "{saved:?}; with routed experts {experts:?}");
 }
 
-/// Every save the packer makes of a small model, of each family and at each level, is one that `glyd verify` takes (`glyd_gpu::save::verify`): the names of each
-/// pack its own, every matrix decoded to the release's or the level's own bytes. What the packer writes no save of is said, and never one of a model the backend
-/// runs at a lossy level.
+/// Every save the packer makes of a small model, of each family, at penguin and at one of the lossy levels in turn (their packs have the same names), is one that
+/// `glyd verify` takes (`glyd_gpu::save::verify`): the names of each pack its own, every matrix decoded to the release's or the level's own bytes. What the packer
+/// writes no save of is said, and never one of a model the backend runs at a lossy level; a model that is not drawn is one whose description leaves a shape open.
 #[test]
 fn every_save_of_the_small_models_verifies() {
+    let began = std::time::Instant::now();
     let (mut wrong, mut unsaved) = (Vec::new(), Vec::new());
     let runs: Vec<String> = taken().into_iter().map(|(n, _)| n).collect();
     let mut made = std::collections::BTreeMap::<&str, Vec<String>>::new();
-    for (name, c) in configs() {
+    let lossy = [crate::weights::Layout::Int6, crate::weights::Layout::Int5, crate::weights::Layout::Int4];
+    for ((name, c), lossy) in configs().into_iter().zip(lossy.into_iter().cycle()) {
         let dir = match written(&name, &c) {
             Ok(dir) => dir,
-            Err(e) => {
+            Err(e) if e.msg.starts_with("the description has no shape for") => {
                 println!("VERIFY {name} | not drawn: {}", e.msg);
                 continue;
             }
+            Err(e) => panic!("{name}: {}", e.msg),
         };
-        for level in [crate::weights::Layout::Tiered, crate::weights::Layout::Int6, crate::weights::Layout::Int5, crate::weights::Layout::Int4] {
+        for level in [crate::weights::Layout::Tiered, lossy] {
             let save = dir.join(level.name());
             match crate::pack::run_with(&dir.to_string_lossy(), &save, 4, level, true) {
                 Ok(()) => match glyd_gpu::save::verify(&save, 4, &glyd_gpu::save::Decoder::Cpu) {
@@ -238,9 +258,10 @@ fn every_save_of_the_small_models_verifies() {
         std::fs::remove_dir_all(&dir).expect("the small model's folder");
     }
     made.iter().for_each(|(l, n)| println!("VERIFIED at {l}: the saves of {} small models", n.len()));
-    println!("{} saves refused by verify", wrong.len());
+    println!("{} saves refused by verify, in {} s", wrong.len(), began.elapsed().as_secs());
     assert!(wrong.is_empty(), "{} saves refused:\n{}", wrong.len(), wrong.join("\n"));
     assert!(unsaved.is_empty() && !runs.is_empty(), "models that run and were not saved: {unsaved:?}");
+    assert!(made.values().map(Vec::len).sum::<usize>() >= 60 && made.len() == 4, "{made:?}");
 }
 
 /// Every small config is described, and those that run are the ones the record's kinds leave (`takes::tests`): no model that ran stops running unseen. Every
