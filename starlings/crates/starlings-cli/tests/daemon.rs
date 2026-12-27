@@ -4454,12 +4454,11 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         let (made, end) = run(&ask);
         assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
         let (chat, _) = cluster.chat("REPEAT abc abd", 30, (0.0, 1.0, 1), true);
-        let letters = |ids: &[u32]| -> String {
-            ids.iter()
-                .map(|id| char::from(b'a' + (id % 26) as u8))
-                .collect()
-        };
-        assert_eq!((made.len(), letters(&made)), (30, sse_text(&chat)));
+        // (the stand-in writes a token as the character that reads as it: after the prompt's two marks)
+        assert_eq!(
+            (made.len(), &made[..]),
+            (30, &repeat_prompt(&sse_text(&chat))[2..])
+        );
         // goes on after the tokens it is given, wherever that is: the same reply
         for cut in [1, 2, 17, 29] {
             let mut on = ask.clone();
@@ -4532,7 +4531,7 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         assert!((33..256 - 30).contains(&past.prompt.len()));
         let (chat, _) = cluster.chat(words, 30, (0.0, 1.0, 1), true);
         assert!(chat.starts_with("HTTP/1.1 503"), "{chat}");
-        assert!(chat.contains("capacity_unavailable") && !chat.contains("data:"));
+        assert!(chat.contains("CAPACITY_UNAVAILABLE") && !chat.contains("data:"));
         let (got, end) = run(&past);
         assert_eq!((got.len(), end), (30, Ok(Ended::Length)));
         past.most = 257 - past.prompt.len() as u32;
