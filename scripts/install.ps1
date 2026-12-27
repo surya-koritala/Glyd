@@ -113,9 +113,14 @@ else {
             }
         }
         $want = ((Get-Content -LiteralPath (Join-Path $Tmp "$Name.zip.sha256") -TotalCount 1) -split '\s+')[0].ToLower()
-        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Tmp "$Name.zip")).Hash.ToLower()
+        # (.NET's own hash and unzip: Get-FileHash and Expand-Archive are not found in a Windows PowerShell that a program of PowerShell 7's has started, which hands
+        # it the other one's folders of modules)
+        $zip = Join-Path $Tmp "$Name.zip"
+        $open = [IO.File]::OpenRead($zip); $sha = [Security.Cryptography.SHA256]::Create()
+        try { $got = -join ($sha.ComputeHash($open) | ForEach-Object { $_.ToString('x2') }) } finally { $open.Dispose(); $sha.Dispose() }
         if (-not $want -or $got -ne $want) { throw "the download is not the file the release lists (its sha256 is $got, the release says '$want'). Run this again; if it happens again, tell the Glyd project." }
-        Expand-Archive -LiteralPath (Join-Path $Tmp "$Name.zip") -DestinationPath $Tmp -Force
+        [void][Reflection.Assembly]::LoadWithPartialName('System.IO.Compression.FileSystem')
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Tmp)
         $src = Join-Path $Tmp $Name
         foreach ($f in 'glyd.exe', 'LICENSE') {
             if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "the zip is not laid out as this installer expects ($Name\$f is missing): run this again, or take it from $Repo/releases." }
@@ -162,9 +167,20 @@ else {
         $gpu = $false
         if (Get-Command nvidia-smi -CommandType Application -ErrorAction SilentlyContinue) { nvidia-smi -L | Out-Null; $gpu = $LASTEXITCODE -eq 0 }
         if ($Brief) { Say "Glyd $GlydVersion is installed$(if ($added) { ': new windows find glyd' })" }
-        # A person at the window, a card that answers, nothing missing, and a glyd whose run needs no model's name: on to the chat.
+        if ($Brief -and -not $gpu) {
+            # (Windows knows the card by its maker's number, 10DE, whatever driver it has)
+            $card = try { @(([wmisearcher]'SELECT PNPDeviceID FROM Win32_VideoController').Get() | Where-Object { $_.PNPDeviceID -match 'VEN_10DE' }).Count -gt 0 } catch { $false }
+            if ($card) {
+                Say 'This computer has an NVIDIA card, but its driver is not installed. Glyd uses the card once it is.'
+                Say 'Next:'
+                Write-Host "`n    Install the driver from https://www.nvidia.com/drivers and restart the computer.`n    Then type: glyd run granite4.2:3b"
+                return
+            }
+            Say "No NVIDIA card here: Glyd runs models on this computer's processor, which is slow"
+        }
+        # A person at the window, nothing missing, and a glyd whose run needs no model's name: on to the chat.
         $chat = $false
-        if ($Brief -and $gpu -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {
+        if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {
             & $exe doctor --short | Out-Null
             $chat = $LASTEXITCODE -eq 0
         }
@@ -190,7 +206,7 @@ else {
             else { "$glyd fit granite4.2:3b", "It says whether that model fits this computer's memory. glyd run granite4.2:3b`nthen runs it on the CPU (correct and slow), or on an NVIDIA GPU once its driver is here." }
         Say 'Next:'
         Write-Host "`n    $next`n`n$said"
-        if ($added) { Write-Host "Where glyd is not found, open a new terminal: $Home_ is on your user PATH now." }
+        if ($added -and -not $Brief) { Write-Host "Where glyd is not found, open a new terminal: $Home_ is on your user PATH now." }
     }
     finally {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp

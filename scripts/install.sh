@@ -549,8 +549,8 @@ main() {
     step "This computer is a Mac: Glyd runs dense models on its GPU (Metal; nothing more to install) and the others on the CPU backend (correct and slow), and compresses files."
     engine_follows=1
     install_cli
+    if [ -n "$brief" ]; then installed; fi
     if goes_on; then
-      installed
       first_chat
     elif "$bin/glyd" --version 2>/dev/null | grep -q '^engine: linked'; then
       next_is "glyd fit granite4.2:3b" "It says whether that model fits this Mac's memory, and whether the Apple GPU or" "the CPU runs it. glyd run granite4.2:3b then runs it."

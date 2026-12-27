@@ -512,9 +512,11 @@ fn the_installers_go_on_to_a_chat_for_a_person_alone() {
     assert!(sh_function(&sh, "first_chat").contains("\"$bin/glyd\" run \"$@\" </dev/tty || true"));
     assert!(sh_function(&sh, "ended").contains("[ -n \"${found:-}\" ] && goes_on && \"$bin/glyd\" doctor $short"));
     let ps1 = script("install.ps1");
-    assert!(
-        ps1.contains("if ($Brief -and $gpu -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {")
-    );
+    assert!(ps1.contains("if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {"));
+    // (commands of modules that a Windows PowerShell started by a program of PowerShell 7's does not find)
+    for line in ps1.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        assert!(!["Get-FileHash", "Expand-Archive", "Add-Type"].iter().any(|c| line.contains(c)), "{line}");
+    }
     assert!(ps1.contains("$Brief = -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected"));
 }
 
