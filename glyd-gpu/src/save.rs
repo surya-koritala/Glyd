@@ -2199,11 +2199,13 @@ fn held<'a>(name: &'a str, e: &'a Value, rows: usize, cols: usize, w: &'a [u16])
 
 /// Whether `tensors` are what a pack named `name`, of no stack of experts, holds: its module's .weight alone, or a merged group's, every name the key's (q, k,
 /// v; q, k and the output gate; gate, up; a gated delta rule's qkv, z and b, a; w1, w3; an n-gram block's key, value; Inkling's q, k, v and relative states;
-/// q, k alone where a layer's values are its keys, Gemma 4's global layers).
+/// q, k alone where a layer's values are its keys, Gemma 4's global layers). A pack of a part of a tensor, an expert's rows of one that holds a layer's experts
+/// (`moe.gate_proj.weight[0..128]`), has the same part of each: Step 5's gate and up.
 pub fn own_tensors(name: &str, tensors: &[&str]) -> bool {
     // (its path up to the last point, that point with it: none for a pack of the model's own, as lm_head)
-    let (parent, first) = name.split_at(name.rfind('.').map_or(0, |at| at + 1));
-    let are = |g: &[&str]| g.len() == tensors.len() && g.iter().zip(tensors).all(|(c, t)| *t == format!("{parent}{c}.weight"));
+    let (module, part) = name.split_at(name.find(".weight[").unwrap_or(name.len()));
+    let (parent, first) = module.split_at(module.rfind('.').map_or(0, |at| at + 1));
+    let are = |g: &[&str]| g.len() == tensors.len() && g.iter().zip(tensors).all(|(c, t)| *t == format!("{parent}{c}{part}.weight"));
     match tensors.len() {
         0 => false,
         1 => are(&[first]),
@@ -3500,6 +3502,17 @@ mod tests {
         merged_verify("model.layers.0.attention", &["wq", "wk", "wv"], "wo");
         merged_verify("model.layers.0.attn", &["wq_du", "wk_dv", "wv_dv", "wr_du"], "wo_ud");
         merged_verify("model.layers.0.self_attn", &["q_proj", "k_proj", "g_proj"], "v_proj");
+    }
+
+    /// The same of an expert whose gate and up are rows of two tensors that hold a layer's experts one after another: Step 5's. Another expert's rows beside them
+    /// are not its own.
+    #[test]
+    fn an_experts_merged_rows_of_a_layers_tensors_verify() {
+        merged_verify("model.layers.1.moe", &["gate_proj.weight[0..128]", "up_proj.weight[0..128]"], "down_proj.weight[0..64]");
+        let of = |up: &str| ["model.layers.1.moe.gate_proj.weight[0..128].weight".to_string(), format!("model.layers.1.moe.{up}.weight")];
+        let own = |up: &str| own_tensors("model.layers.1.moe.gate_proj.weight[0..128]", &of(up).iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(own("up_proj.weight[0..128]"));
+        assert!(!own("up_proj.weight[128..256]") && !own("up_proj"));
     }
 
     /// The module `m` of a checkpoint saved with its projections `merged` one pack and `alone` its own, and a matrix of no module (`lm_head`), verified; and
