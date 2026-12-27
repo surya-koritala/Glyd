@@ -1,0 +1,2 @@
+outcome: refused: config keys final_logit_softcapping, hidden_activation
+why: a soft-capped head, an output multiplier, norms of one plus their weight: the family's own keys
