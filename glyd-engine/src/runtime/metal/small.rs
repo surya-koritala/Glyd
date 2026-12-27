@@ -55,7 +55,8 @@ pub fn configs() -> Vec<(String, Value)> {
     out.extend([("nemotron".to_string(), nemotron(0)), ("nemotron_latent".to_string(), nemotron(64))]);
     out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
     out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
-    out.iter_mut().for_each(|(_, c)| narrow(c));
+    // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws)
+    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| narrow(c));
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -66,13 +67,25 @@ pub fn taken() -> Vec<(String, Value)> {
     configs().into_iter().filter(|(_, c)| runs(c)).collect()
 }
 
+/// A new folder for the small model `name`.
+#[cfg(target_os = "macos")]
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 /// The small model `config` written as a release into a new folder of `name`'s own, its tensors drawn by the logits cases' rules.
 #[cfg(target_os = "macos")]
 pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
+    if name == "muse" {
+        let dir = folder(name);
+        crate::muse_ref::random(&dir).expect("a small model");
+        return dir;
+    }
     let d = crate::runtime::describe::describe(config).expect("a description");
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
-    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder(name);
     crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name).expect("a small model");
     dir
 }
@@ -97,4 +110,33 @@ fn the_small_models_that_run_are_named() {
     }
     let none: Vec<_> = super::takes::RUNS.iter().zip(&with).filter(|(_, n)| **n == 0).map(|(k, _)| k).collect();
     assert!(none.is_empty(), "kinds no small model that runs has: {none:?}");
+}
+
+/// What a save of each small model at a level packs together (`pack::walk`) is what `glyd verify` takes as a pack's own (`save::own_tensors`): a family whose
+/// merged matrices have names of their own would be saved and then refused.
+#[test]
+fn a_small_models_merged_packs_are_ones_verify_knows() {
+    let (mut held, mut wrong) = (0, Vec::new());
+    for (name, c) in configs() {
+        let d = crate::runtime::describe::describe(&c).unwrap();
+        let layers = c.get("text_config").unwrap_or(&c).get("num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let groups = match crate::pack::walk(&d, layers, &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false) {
+            Ok(g) => g,
+            Err(e) => {
+                println!("MERGED {name} | no save: {}", e.msg);
+                continue;
+            }
+        };
+        for (p, own) in groups.iter().flat_map(|g| &g.packs) {
+            let tensors: Vec<&str> = p.parts.iter().map(|(n, _)| n.as_str()).collect();
+            if tensors.len() > 1 && matches!(own, crate::pack::Own::Rest(_)) {
+                held += 1;
+                if !glyd_gpu::save::own_tensors(&p.key, &tensors) {
+                    wrong.push(format!("{name}: {} of {tensors:?}", p.key));
+                }
+            }
+        }
+    }
+    println!("MERGED {held} packs of several matrices");
+    assert!(held >= 50 && wrong.is_empty(), "{held} held, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
