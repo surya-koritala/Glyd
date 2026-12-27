@@ -960,7 +960,7 @@ fn a_mac_names_the_kind_its_gpu_lacks() {
     let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
     let held = HostWeights::of(crate::weights::Layout::Int6, false, true);
     let why = metal_runs(&c, held).unwrap_err();
-    assert!(why.starts_with("the Metal backend does not run ") && why.contains("several routers") && why.contains("(first at block "), "{why}");
+    assert!(why.starts_with("a Mac's GPU does not run ") && why.contains("several routers") && why.contains("(first at block "), "{why}");
     assert!(!why.contains('\n') && why.len() < 300, "{why}");
     assert_eq!(metal_lacks(&c, held), crate::runtime::metal::probe().map(|_| why));
 }
