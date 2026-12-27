@@ -460,6 +460,12 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             refused.answer(&mut wr, code, &extra, &body, &h).await;
             return drain(&mut rd, &mut wr).await;
         }
+        // (and where the model runs on a cluster, a token the cluster does not take: src/server/afar.rs)
+        if let Some((code, extra, body)) = super::afar::before_the_body(&h, &ctx).await {
+            ctx.rt.figures.refused(code);
+            refused.answer(&mut wr, code, &extra, &body, &h).await;
+            return drain(&mut rd, &mut wr).await;
+        }
         // (the client the request is counted as: the caller `glyd service` verified for a request it passes on, from this computer's own address with this
         // account's secret (#1130), else the connection's own address; the connection's place and the body's bytes go to that client's share, past it 503)
         let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
