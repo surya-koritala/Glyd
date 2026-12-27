@@ -9,7 +9,7 @@
 use crate::device::TensorMap;
 use crate::ffi::{dl, err, CuFunction, Driver, Result, Stream};
 use crate::plan::Vendor;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
 /// Whose GPUs these are.
@@ -114,7 +114,7 @@ const LIBS: [&str; 2] = ["amdhip64_7.dll", "amdhip64_6.dll"];
 const LIBS: [&str; 2] = ["libamdhip64", "libamdhip64"];
 
 /// The driver table's functions by HIP's names (ROCm 6.4 on: hipEventRecordWithFlags), all but the adapters' below.
-const NAMES: [(&str, &str); 53] = [
+const NAMES: [(&str, &str); 52] = [
     ("cuInit", "hipInit"),
     ("cuDriverGetVersion", "hipDriverGetVersion"),
     ("cuDeviceGetName", "hipDeviceGetName"),
@@ -141,7 +141,6 @@ const NAMES: [(&str, &str); 53] = [
     ("cuMemcpyDtoDAsync_v2", "hipMemcpyDtoDAsync"),
     ("cuMemsetD8_v2", "hipMemsetD8"),
     ("cuMemsetD8Async", "hipMemsetD8Async"),
-    ("cuMemHostAlloc", "hipHostMalloc"),
     ("cuMemHostRegister_v2", "hipHostRegister"),
     ("cuMemHostUnregister", "hipHostUnregister"),
     ("cuMemFreeHost", "hipHostFree"),
@@ -174,6 +173,8 @@ const NAMES: [(&str, &str); 53] = [
 static GET_ATTRIBUTE: OnceLock<usize> = OnceLock::new();
 static GET_COUNT: OnceLock<usize> = OnceLock::new();
 static GET_DEVICE: OnceLock<usize> = OnceLock::new();
+/// HIP's function behind the adapter `host_alloc`.
+static HOST_MALLOC: OnceLock<usize> = OnceLock::new();
 /// The GPUs that are shown, by HIP's numbers, once HIP has counted them.
 static SHOWN: OnceLock<Vec<c_int>> = OnceLock::new();
 
@@ -240,6 +241,26 @@ unsafe extern "C" fn get_attribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_
     }
 }
 
+/// hipHostMalloc of coherent memory (hipHostMallocCoherent), what cuMemHostAlloc's always is: the host reads what a kernel or a copy left there once an event after
+/// it is done, and a GPU what the host wrote before the launch. HIP's own default is memory that is held to neither before the stream or the device is waited for.
+unsafe extern "C" fn host_alloc(p: *mut *mut c_void, bytes: usize, flags: c_uint) -> c_int {
+    match HOST_MALLOC.get() {
+        // SAFETY: hipHostMalloc's address, of this signature, and the caller's out-pointer.
+        Some(&f) => coherent(std::mem::transmute::<usize, HostMalloc>(f), p, bytes, flags),
+        None => 1,
+    }
+}
+
+type HostMalloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int;
+
+/// `host_alloc` by `malloc`.
+///
+/// # Safety
+/// `malloc` is hipHostMalloc or takes the same arguments, and `p` is a host out-pointer.
+unsafe fn coherent(malloc: HostMalloc, p: *mut *mut c_void, bytes: usize, flags: c_uint) -> c_int {
+    malloc(p, bytes, flags | 0x4000_0000)
+}
+
 unsafe extern "C" fn set_func_attribute(_f: *mut c_void, _attr: c_int, _v: c_int) -> c_int {
     0
 }
@@ -261,6 +282,7 @@ unsafe fn table(sym: &dyn Fn(&str) -> *mut c_void) -> std::result::Result<Driver
         "cuDeviceGetAttribute" if has("hipDeviceGetAttribute") => get_attribute as *mut c_void,
         "cuDeviceGetCount" if has("hipGetDeviceCount") => get_count as *mut c_void,
         "cuDeviceGet" if has("hipDeviceGet") => get_device as *mut c_void,
+        "cuMemHostAlloc" if has("hipHostMalloc") => host_alloc as *mut c_void,
         "cuFuncSetAttribute" => set_func_attribute as *mut c_void,
         "cuFuncGetAttribute" => get_func_attribute as *mut c_void,
         _ => NAMES.iter().find(|p| p.0 == n).map_or(std::ptr::null_mut(), |p| sym(p.1)),
@@ -284,7 +306,12 @@ pub fn driver() -> std::result::Result<Driver, String> {
             // SAFETY: the runtime's own functions by their names.
             Ok(h) => match unsafe { table(&|n| dl::sym(h, &format!("{n}\0"))) } {
                 Ok(d) => {
-                    for (at, name) in [(&GET_ATTRIBUTE, "hipDeviceGetAttribute\0"), (&GET_COUNT, "hipGetDeviceCount\0"), (&GET_DEVICE, "hipDeviceGet\0")] {
+                    for (at, name) in [
+                        (&GET_ATTRIBUTE, "hipDeviceGetAttribute\0"),
+                        (&GET_COUNT, "hipGetDeviceCount\0"),
+                        (&GET_DEVICE, "hipDeviceGet\0"),
+                        (&HOST_MALLOC, "hipHostMalloc\0"),
+                    ] {
                         // SAFETY: as above.
                         let _ = at.set(unsafe { dl::sym(h, name) } as usize);
                     }
@@ -312,9 +339,25 @@ mod tests {
             })
         };
         assert!(t.is_ok(), "{:?}", t.err());
-        // (and the three behind the adapters)
-        assert_eq!(got.borrow().len(), super::NAMES.len() + 3);
-        assert!(["hipDeviceGetAttribute", "hipGetDeviceCount", "hipDeviceGet"].iter().all(|n| got.borrow().iter().any(|g| g == n)));
+        // (and the four behind the adapters)
+        assert_eq!(got.borrow().len(), super::NAMES.len() + 4);
+        assert!(["hipDeviceGetAttribute", "hipGetDeviceCount", "hipDeviceGet", "hipHostMalloc"].iter().all(|n| got.borrow().iter().any(|g| g == n)));
+    }
+
+    /// Every allocation of pinned memory asks HIP for coherent memory, whatever else it is asked to be, and never for the other kind beside it.
+    #[test]
+    fn pinned_memory_is_coherent() {
+        static ASKED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn malloc(_: *mut *mut std::ffi::c_void, _: usize, flags: std::ffi::c_uint) -> std::ffi::c_int {
+            ASKED.lock().unwrap().push(flags);
+            0
+        }
+        let mut p = std::ptr::null_mut();
+        for kind in 0..4 {
+            // SAFETY: the function above, which writes nothing.
+            assert_eq!(unsafe { super::coherent(malloc, &mut p, 64, kind) }, 0);
+        }
+        assert_eq!(*ASKED.lock().unwrap(), [0, 1, 2, 3].map(|kind| kind | 0x4000_0000));
     }
 
     /// A desktop Ryzen's one pair of compute units is not shown, alone or beside a card, unless it is asked for; a card and a processor's larger GPU always are.
