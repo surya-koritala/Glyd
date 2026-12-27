@@ -2647,6 +2647,8 @@ fn messages_for_place(
     keep_last: bool,
     place: &str,
 ) -> std::result::Result<Vec<Value>, String> {
+    let own = tools::without_client_line(v);
+    let v = own.as_ref().unwrap_or(v);
     // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image; a clip likewise)
     let with_images = media.as_ref().is_some_and(|m| m.sees) && c.is_some_and(|c| c.writes_image_as(place));
     // (a template that writes every part as a turn of its own, Inkling 2's, writes a tool's message's images so too: a place inside its text would open
