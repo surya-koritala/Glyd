@@ -1,1 +1,1 @@
-- `glyd verify` takes the saves of Cosmos, Dory, Inkling, Ricursive and Step at every level they are saved at. Their matrices have names of their own, or are one expert's rows of a larger one, and a save that keeps them together was refused as if it were damaged.
+- `glyd verify` takes the packs that glyd makes of Cosmos, Inkling, Ricursive and Step models at kestrel, linnet and wren. It refused them before, as if they were damaged ("tensors are not its own"). The packs were right, and nothing has to be downloaded or compressed again.
