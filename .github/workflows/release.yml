@@ -1569,12 +1569,50 @@ jobs:
           # found, which GitHub's virtual Macs have too, or says that there is none and the CPU backend runs the models)
           rc=0; doc=$(glyd doctor 2>&1) || rc=$?
           if [ "$RUNNER_OS" = macOS ]; then
-            [ "$rc" = 0 ] && grep -qE '^  GPU +(none the engine runs on|.*dense models run on it)' <<< "$doc" || { echo "$doc" | head -6; echo "::error::glyd doctor (exit $rc): no GPU line of the Metal or the CPU backend"; exit 1; }
+            [ "$rc" = 0 ] && grep -qE '^  GPU +(none the engine runs on|.*run on it \(the Metal backend\))' <<< "$doc" || { echo "$doc" | head -6; echo "::error::glyd doctor (exit $rc): no GPU line of the Metal or the CPU backend"; exit 1; }
           else
             grep -q '^==> GPU: none answered here (nvidia-smi): installing the compression program' install.log || { echo "::error::install.sh did not say the GPU it found and its choice"; exit 1; }
             [ "$rc" = 127 ] && grep -q 'not installed here' <<< "$doc" || { echo "$doc" | head -4; echo "::error::glyd doctor (exit $rc) does not match install.sh's choice (the compression program)"; exit 1; }
           fi
           echo "install.sh: glyd $SEMVER, a round trip, glyd run says what it needs, glyd doctor as install.sh chose"
+
+  install-person:
+    # The one-line install as a person has it, in a terminal of its own (scripts/person_installs.py): both PowerShells of Windows, zsh and bash. A log, as the jobs above
+    # keep one, takes the installers' other path. The same releases as `install`: this run's files in a rehearsal, else the published ones.
+    name: A person installs (${{ matrix.os }})
+    needs: [plan, release]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.task == 'release' && needs.plan.outputs.publish != 'true'
+        with:
+          pattern: "{tarballs-*,signatures,engine-bundle-*}"
+          path: rel
+          merge-multiple: true
+      - name: Installed, found, installed again, taken out
+        env:
+          V: ${{ needs.plan.outputs.version }}
+          SEMVER: ${{ needs.plan.outputs.semver }}
+          SIGNER: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+          PYTHONUTF8: "1"
+        run: |
+          [ -f scripts/person_installs.py ] || { echo "v$V is from before this check"; exit 0; }
+          py=python3; [ "$RUNNER_OS" = Windows ] && py=python
+          if [ -d rel ]; then set -- --files rel --signer "$SIGNER"; else set --; fi
+          "$py" scripts/person_installs.py "$V" --says "$SEMVER" "$@"
 
   install-gpu:
     # The Rust-only install on the GPU machine (GPU_TEST_RUNNER's pool, else GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
@@ -1699,7 +1737,7 @@ jobs:
           echo "$out" | head -4
           if [ "$RUNNER_OS" = macOS ] && grep -q '^engine: linked' <<< "$(glyd --version)"; then
             # (the Mac's release tarball has the engine linked: doctor's GPU line says that the Metal backend or the CPU backend runs the models, exit 0)
-            [ "$rc" = 0 ] && grep -qE '^  GPU +(none the engine runs on|.*dense models run on it)' <<< "$out" || { echo "::error::glyd doctor (exit $rc): no GPU line of the Metal or the CPU backend"; exit 1; }
+            [ "$rc" = 0 ] && grep -qE '^  GPU +(none the engine runs on|.*run on it \(the Metal backend\))' <<< "$out" || { echo "::error::glyd doctor (exit $rc): no GPU line of the Metal or the CPU backend"; exit 1; }
           else
             # (the compression program alone: doctor says where the engine is and how to get it, exit 127)
             [ "$rc" = 127 ] && grep -qE 'not installed here.*https://getglyd.com/install.sh' <<< "$out" || { echo "::error::glyd doctor (exit $rc) did not say how to get the engine"; exit 1; }
