@@ -4347,8 +4347,7 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
     }
     // (a model whose published packs are here and whose release is not: the config.json beside the packs' weights, the release's own)
     if store::looks_like_repo(model) {
-        let packed = Source::find(&packed_repo(levels::split_tag(model).0, "hummingbird")).ok().map(|s| s.dir.join("model").join("config.json"));
-        if let Some(p) = packed.filter(|p| p.exists()) {
+        if let Some(p) = config_of_a_pack(&|repo| Source::find(repo).ok().map(|s| s.dir), levels::split_tag(model).0) {
             return read(p);
         }
     }
@@ -4369,6 +4368,16 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
         format!("{model}: no such directory, and not a model on the Hugging Face Hub"),
         "Give a directory with the model, or its Hub name (ORG/NAME)",
     ))
+}
+
+/// The config.json beside a pack of `model` that `held` has (by its repo's name), at whichever level.
+fn config_of_a_pack(held: &dyn Fn(&str) -> Option<PathBuf>, model: &str) -> Option<PathBuf> {
+    levels::LEVELS.iter().find_map(|l| {
+        let dir = held(&packed_repo(model, l.name))?;
+        // (the published packs of a hummingbird have the release's small files in a folder of their own)
+        let at = if l.name == "hummingbird" { dir.join("model") } else { dir };
+        Some(at.join("config.json")).filter(|p| p.exists())
+    })
 }
 
 /// MODEL's config.json (`config_text`) parsed once a process: every step of a command that reads it (its family, its level, its plan, its refusals) shares the one
@@ -5243,6 +5252,22 @@ mod tests {
         let e = expert_cache(&src, &room, "tiny", &kv_layers, Some(crate::plan::HOST_MARGIN), true).unwrap_err();
         assert!(e.what.contains("in the computer's memory and on the disk"), "{}", e.what);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A model of which a pack is here and the release is not has its config.json from beside the pack, at whichever level: it runs by its name with no connection.
+    #[test]
+    fn a_downloaded_pack_tells_its_models_description() {
+        let root = std::env::temp_dir().join(format!("glyd-cli-packconfig-{}", std::process::id()));
+        let held = |repo: &str| Some(root.join(repo.replace('/', "--"))).filter(|d| d.is_dir());
+        for (repo, at) in [("glyd/a-8B-wren", ""), ("glyd/b-8B-kestrel", ""), ("glyd/c-8B-hummingbird", "model"), ("glyd/d-8B-linnet", "elsewhere")] {
+            let dir = root.join(repo.replace('/', "--")).join(at);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), repo).unwrap();
+        }
+        let found =
+            ["org/a-8B", "org/b-8B", "org/c-8B", "org/d-8B", "org/e-8B"].map(|m| config_of_a_pack(&held, m).map(|p| std::fs::read_to_string(p).unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found.map(|f| f.unwrap_or_default()), ["glyd/a-8B-wren", "glyd/b-8B-kestrel", "glyd/c-8B-hummingbird", "", ""]);
     }
 
     /// wren on a QAT checkpoint: the exact four-bit layout, its pre-packed repo by its short name, and a saved i4x directory taken as wren.
