@@ -1319,6 +1319,7 @@ impl crate::conv::Gen for MetalModel {
 pub(crate) mod tests {
     use super::*;
     use crate::runtime::describe::Source;
+    use crate::runtime::kinds::{Body, Ffn, Mixer};
     use crate::runtime::reference::model::RefModel;
     use crate::runtime::reference::testing::fill;
     use std::collections::HashMap;
