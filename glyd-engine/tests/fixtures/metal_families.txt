@@ -1,0 +1,185 @@
+Gemma | gemma4_12b_config | lacks a norm of the values; a residual scaled after its add; values that are the keys; heads of another shape than the kernels' (whole groups, values of at most 256)
+Gemma | gemma-4-12B-it | lacks a norm of the values; a residual scaled after its add; values that are the keys; heads of another shape than the kernels' (whole groups, values of at most 256)
+Gemma | runtime/gemma4_model | lacks a norm of the values; a residual scaled after its add; values that are the keys
+Qwen | qwen35_configs.json:Qwen/Qwen3.5-0.8B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.5-2B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.5-4B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.5-9B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.5-27B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.6-27B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.5-35B-A3B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.8-27B | runs
+Qwen | qwen35_configs.json:Qwen/Qwen3.8-2.4T-A95B | runs
+Qwen | qwen35moe_tiny_config | runs
+Qwen | qwen4x_config | lacks residual streams; an n-gram memory; an indexer of pools of keys
+Qwen | Cosmos3-Nano | runs
+Qwen | MiniCPM-OCR-1.0 | runs
+Qwen | MiniCPM-V-4.7-1B-4bit | runs
+Qwen | MiniCPM-V-4.7-1B | runs
+Qwen | MiniCPM-V-4.7-35B-A3B-4bit | runs
+Qwen | MiniCPM-V-4.7-35B-A3B | runs
+Qwen | Qwen3.8-2.4T-A95B | runs
+Qwen | Qwen3.8-27B | runs
+Qwen | Qwen3.8-Flash-Next | lacks residual streams; an n-gram memory; an indexer of pools of keys
+Qwen | Qwen4-35B-A3B | lacks residual streams; an n-gram memory; an indexer of pools of keys
+Qwen | runtime/qwen38_model | runs
+Qwen | runtime/qwen38_moe_model | runs
+Llama | MiniCPM5-2B-mlx-4Bit | runs
+Llama | runtime/llama_model | runs
+Mistral | Mistral-Large-4-1T-A52B | lacks latent attention; an indexer of a latent attention's tokens
+Mistral | Nemotron-3.5-Rerank-1B-BF16 | runs
+Nemotron | nemotron_bolt_config | runs
+Nemotron | nemotron_h_config | runs
+Nemotron | nemotron_h_moetoy_config | runs
+Nemotron | NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 | runs
+Nemotron | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 | runs
+Nemotron | NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | runs
+Kimi | Kimi-K3.1-Pro | lacks a mix over the depth's sums; linear attention (Kimi delta); latent attention; an indexer of a latent attention's tokens
+Kimi | Kimi-K3 | lacks a mix over the depth's sums; linear attention (Kimi delta); latent attention
+GLM | glm5_next_config | lacks residual streams; linear attention (Kimi delta); an MLP with limits; latent attention; an indexer of a latent attention's tokens
+GLM | glm5_next_tiny_config | lacks residual streams; linear attention (Kimi delta); an MLP with limits; latent attention; an indexer of a latent attention's tokens
+GLM | glm5_next_toy_config | lacks residual streams; linear attention (Kimi delta); an MLP with limits; latent attention; an indexer of a latent attention's tokens
+GLM | glm_moe_dsa_config | lacks latent attention; an indexer of a latent attention's tokens
+GLM | glm_moe_dsa_toy_config | lacks latent attention; an indexer of a latent attention's tokens
+GLM | GLM-5.3-Flash-4bit | lacks residual streams; linear attention (Kimi delta); an MLP with limits; latent attention; an indexer of a latent attention's tokens
+GLM | GLM-5.3-Flash | lacks residual streams; linear attention (Kimi delta); an MLP with limits; latent attention; an indexer of a latent attention's tokens
+GLM | GLM-5.3 | lacks latent attention; an indexer of a latent attention's tokens
+GLM | runtime/glm53_model | lacks latent attention; an indexer of a latent attention's tokens; experts chosen by groups
+GLM | runtime/glm53flash_model | lacks residual streams; linear attention (Kimi delta); an MLP with limits; latent attention; an indexer of a latent attention's tokens
+DeepSeek | deepseek_v41_config | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; an MLP with limits; an n-gram memory
+DeepSeek | deepseek_v41_tiny_config | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; an MLP with limits; an n-gram memory
+DeepSeek | DeepSeek-V4-Flash-0731 | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table; an MLP with limits
+DeepSeek | DeepSeek-V4-Flash-DSpark | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table; an MLP with limits
+DeepSeek | DeepSeek-V4-Pro-DSpark | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table; an MLP with limits
+DeepSeek | DeepSeek-V4.1-Flash-1017 | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; an MLP with limits; an n-gram memory
+DeepSeek | runtime/dsv4_model | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table; an MLP with limits
+Muse | Muse-Glimmer-30B | lacks a norm of the embedding
+Muse | Muse-Spark-Open-816B-A42B | lacks a norm of the embedding; a norm of the heads' outputs; a router's logits times a factor
+Domyn Edge | Domyn-Edge-Base | runs
+Granite | granite-4.1-8b-llmon-preview | runs
+Granite | granite-4.2-30b | runs
+Granite | granite-4.2-3b-MLX-w4e8 | runs
+Granite | granite-4.2-3b-MXFP4A16-GPTQ | runs
+Granite | granite-4.2-3b | runs
+Granite | granite-4.2-8b | runs
+Granite | granite-docling-v2-2b-FP8 | runs
+Granite | granite-docling-v2-2b-W8A8-INT8 | runs
+Granite | granite-docling-v2-2b | runs
+Granite | granite-docling-v2-500m | runs
+Granite | granite-speech-5.0-2b | runs
+Granite | granite-swash-2b | runs
+Granite | granite-swash-3b-a600m | runs
+Granite | granite-vision-5.0-4b | runs
+Mellum | Mellum2.1-12B-A2.5B-Instruct | runs
+Mellum | Mellum2.1-12B-A2.5B-Thinking-6bit | runs
+Aion | Aion-1.0-Instruct-2.3B-NVFP4A16 | runs
+Aion | Aion-1.0-Instruct-2.3B | runs
+LFM | LFM3-1.7B-OptiQ-4bit | runs
+LFM | LFM3-1.7B | runs
+LFM | LFM3-VL-2B | runs
+MiMo | MiMo-V2.6-Flash-RL | runs
+MiniMax | MiniMax-M3.1-Flash | lacks an indexer of blocks by their best key; an MLP with limits
+ERNIE | ERNIE-5.5-Flash-Preview-BF16 | lacks residual streams; compressed attention; several routers; a router's learned factors; latent attention; an indexer of a latent attention's tokens
+Hunyuan | Hy4-flash | lacks residual streams; latent attention; an indexer of a latent attention's tokens; an n-gram memory; an MLP with limits
+Hunyuan | Hy4-preview | lacks residual streams; latent attention; an indexer of a latent attention's tokens; an MLP with limits
+Hunyuan | Hy4 | lacks residual streams; latent attention; an indexer of a latent attention's tokens; an MLP with limits
+Ling | Ling-3.0-tiny | lacks linear attention (Kimi delta); experts chosen by groups; latent attention
+Ling | Ling-3.2-air-yarn | lacks linear attention (Kimi delta); experts chosen by groups; latent attention; an MLP with limits
+Ling | Ling-3.2-air | lacks linear attention (Kimi delta); experts chosen by groups; latent attention; an MLP with limits
+Flint | flint | runs
+Cosmos | Cosmos3-Edge-FP8 | runs
+Cosmos | Cosmos3-Edge-NF4-bnb | runs
+Cosmos | Cosmos3-Edge | runs
+Cosmos | Cosmos3-Nano | runs
+Cohere | North-Micro-Vision-Instruct | lacks a LayerNorm; attention and feed-forward side by side; a block with no norm before it
+Cohere | North-Mini-Code-1.0 | lacks attention and feed-forward side by side; a block with no norm before it
+Bienenelfe | Kolibri-1 | runs
+Beam | Beam-1.0-501B-A23B | lacks a residual of two factors; experts chosen by groups; queries scaled by their position
+A.X | A.X-K2 | lacks an RMS norm with a gate; latent attention; an indexer of a latent attention's tokens; experts chosen by groups
+AliceAI | AliceAI-Foundation-80B-A3B-Base | lacks a mix over the depth's sums; linear attention (Kimi delta)
+Ricursive | Ripple-65B-Preview | lacks values that read the embedding; an MLP with limits
+Nanbeige | Nanbeige4.2-3B | runs
+Nanbeige | Nanbeige4.3-3B-FP8 | runs
+Nanbeige | Nanbeige4.3-3B-oQ8e | runs
+Nanbeige | Nanbeige4.3-3B | runs
+Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 | lacks an L2 norm; the normalized residual; the normalized attention; queries and keys normed by another norm than RMS; the normalized MLP; looped depth that starts again from its entry
+Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8 | lacks an L2 norm; the normalized residual; the normalized attention; queries and keys normed by another norm than RMS; the normalized MLP; looped depth that starts again from its entry
+Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4 | lacks an L2 norm; the normalized residual; the normalized attention; queries and keys normed by another norm than RMS; the normalized MLP; looped depth that starts again from its entry
+LongCat | LongCat-Flash-Chat | lacks latent attention; a block with no norm before it; experts that are the identity; experts that read an earlier block's input
+LongCat | LongCat-Flash-Lite | lacks n-gram tables averaged with the embedding; latent attention; a block with no norm before it; experts that are the identity; experts that read an earlier block's input
+Inkling | Inkling-2-Mini | lacks a norm of the embedding; a mix over the depth's sums; a norm of the values; relative-position logits; convolutions of the keys and values; queries and keys clipped to a length; a sink of each token's own; a convolution after a feed-forward; queries scaled by their position; keys and values of inputs of their own; looped depth that starts again from its entry
+Inkling | Inkling-2-Small-MXFP8 | lacks a norm of the embedding; a mix over the depth's sums; a norm of the values; relative-position logits; convolutions of the keys and values; queries and keys clipped to a length; a sink of each token's own; a convolution after a feed-forward; queries scaled by their position; keys and values of inputs of their own
+Inkling | Inkling-Small | lacks a norm of the embedding; relative-position logits; convolutions of the keys and values; an MLP times a learned factor; a convolution after a feed-forward; a router's learned factors; experts every token takes; queries scaled by their position
+Inkling | Inkling | lacks a norm of the embedding; relative-position logits; convolutions of the keys and values; an MLP times a learned factor; a convolution after a feed-forward; a router's learned factors; experts every token takes; queries scaled by their position
+dots | dots3-note-prev | lacks latent attention; an indexer of a latent attention's tokens
+MiniCPM | MiniCPM-OCR-1.0 | runs
+MiniCPM | MiniCPM-V-4.7-1B-4bit | runs
+MiniCPM | MiniCPM-V-4.7-1B | runs
+MiniCPM | MiniCPM-V-4.7-35B-A3B-4bit | runs
+MiniCPM | MiniCPM-V-4.7-35B-A3B | runs
+Alpamayo | Alpamayo2-Edge-Robotics | runs
+Alpamayo | Alpamayo2-Edge | runs
+Alpamayo | Alpamayo2-Super | runs
+Ergo | Ergo-bf16 | runs
+Ergo | Ergo-mxfp8 | runs
+Intern | Intern-S2-Mobius | lacks more experts than a router's kernel takes (1,024, 32 a token); experts several layers read
+Unlimited OCR | Unlimited-OCR-2 | lacks a window that keeps the prompt; an indexer by the entmax of its blocks
+Unlimited OCR | Unlimited-OCR-W4A16-GPTQ | lacks a window that keeps the prompt
+Unlimited OCR | Unlimited-OCR | lacks a window that keeps the prompt
+Step | Step-5-Preview | lacks an MLP with limits; an indexer of closed regions
+Apertus | apertus1p5_config | runs
+ModernBERT | multilingual-reranker-small | lacks a norm of the embedding; a LayerNorm; a block with no norm before it; a window on both sides
+
+# A kind the Mac's GPU lacks, and the README's families with a release of it
+9 | latent attention | Mistral, Kimi, GLM, ERNIE, Hunyuan, Ling, A.X, LongCat, dots
+7 | an MLP with limits | GLM, DeepSeek, MiniMax, Hunyuan, Ling, Ricursive, Step
+7 | an indexer of a latent attention's tokens | Mistral, Kimi, GLM, ERNIE, Hunyuan, A.X, dots
+5 | residual streams | Qwen, GLM, DeepSeek, ERNIE, Hunyuan
+4 | experts chosen by groups | GLM, Ling, Beam, A.X
+4 | linear attention (Kimi delta) | Kimi, GLM, Ling, AliceAI
+3 | a block with no norm before it | Cohere, LongCat, ModernBERT
+3 | a mix over the depth's sums | Kimi, AliceAI, Inkling
+3 | a norm of the embedding | Muse, Inkling, ModernBERT
+3 | an n-gram memory | Qwen, DeepSeek, Hunyuan
+2 | a LayerNorm | Cohere, ModernBERT
+2 | a norm of the values | Gemma, Inkling
+2 | a router's learned factors | ERNIE, Inkling
+2 | compressed attention | DeepSeek, ERNIE
+2 | looped depth that starts again from its entry | Dory, Inkling
+2 | queries scaled by their position | Beam, Inkling
+1 | a convolution after a feed-forward | Inkling
+1 | a norm of the heads' outputs | Muse
+1 | a residual of two factors | Beam
+1 | a residual scaled after its add | Gemma
+1 | a router of another score than softmax or sigmoid | DeepSeek
+1 | a router's logits times a factor | Muse
+1 | a sink of each token's own | Inkling
+1 | a window on both sides | ModernBERT
+1 | a window that keeps the prompt | Unlimited OCR
+1 | an L2 norm | Dory
+1 | an MLP times a learned factor | Inkling
+1 | an RMS norm with a gate | A.X
+1 | an indexer by the entmax of its blocks | Unlimited OCR
+1 | an indexer of blocks by their best key | MiniMax
+1 | an indexer of closed regions | Step
+1 | an indexer of pools of keys | Qwen
+1 | attention and feed-forward side by side | Cohere
+1 | convolutions of the keys and values | Inkling
+1 | experts chosen by a table | DeepSeek
+1 | experts every token takes | Inkling
+1 | experts several layers read | Intern
+1 | experts that are the identity | LongCat
+1 | experts that read an earlier block's input | LongCat
+1 | heads of another shape than the kernels' (whole groups, values of at most 256) | Gemma
+1 | keys and values of inputs of their own | Inkling
+1 | more experts than a router's kernel takes (1,024, 32 a token) | Intern
+1 | n-gram tables averaged with the embedding | LongCat
+1 | queries and keys clipped to a length | Inkling
+1 | queries and keys normed by another norm than RMS | Dory
+1 | relative-position logits | Inkling
+1 | several routers | ERNIE
+1 | the normalized MLP | Dory
+1 | the normalized attention | Dory
+1 | the normalized residual | Dory
+1 | values that are the keys | Gemma
+1 | values that read the embedding | Ricursive

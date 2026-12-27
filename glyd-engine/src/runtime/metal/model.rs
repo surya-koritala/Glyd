@@ -1529,6 +1529,20 @@ pub(crate) mod tests {
         crate::runtime::reference::testing::f32_sums_apart(5 * at + 1, hidden, row.iter().fold(0f32, |a, x| a.max(x.abs())))
     }
 
+    /// A dense model's limits (`near`) are the numbers they were when a layer's place was counted among the attention layers alone: all its layers are attention
+    /// layers. A mixed model's are of its layers before it, whatever they are.
+    #[test]
+    fn a_dense_models_limits_are_what_they_were() {
+        for qk in [false, true] {
+            let d = crate::runtime::describe::describe(&config(qk)).unwrap();
+            let t = tensors(&d, 704);
+            let mut want = RefModel::load(&d, &|n: &str| t.get(n).cloned()).unwrap();
+            let limits: Vec<f32> = caches(&mut want).map(|(at, _)| near(at, 256, &[-2.0, 1.0])).collect();
+            // (one, six and eleven products of 256 terms, of a row whose largest is 2)
+            assert_eq!(limits, [1.9073486e-6, 1.1444092e-5, 2.0980835e-5], "queries and keys normed {qk}");
+        }
+    }
+
     /// What one of the reference's layers keeps of a sequence's tokens in bf16: an attention's keys and values, or a latent attention's latents (its cache then
     /// stands where another's keys do, and it has no values).
     enum Kept<'a> {
@@ -1558,6 +1572,15 @@ pub(crate) mod tests {
             match self {
                 Kept::Keys(c, _) => (c.made.take().unwrap().into_iter().map(|(k, v)| [k, v]).collect(), c.kept.len()),
                 Kept::Latents(c, _) => (c.made_f32.take().unwrap().into_iter().map(|k| [k, Vec::new()]).collect(), c.kept.len()),
+            }
+        }
+
+        /// The keys (a latent attention's latents) the reference has made of the tokens since `go_on_from`, before any rounding.
+        #[cfg(feature = "dev")]
+        fn keys_made(&self) -> Vec<Vec<f32>> {
+            match self {
+                Kept::Keys(c, _) => c.made.iter().flatten().map(|x| x.0.clone()).collect(),
+                Kept::Latents(c, _) => c.made_f32.iter().flatten().cloned().collect(),
             }
         }
 
@@ -1991,6 +2014,60 @@ pub(crate) mod tests {
     /// each to bf16 (`Head::rounding`), a step some forty times the bound. (The rounding itself is the reference's own function, `Logits::one_at`.)
     pub fn head_in_f32(m: &mut MetalModel) {
         m.logits.as_mut().unwrap().head.rounding = Rounding::F32;
+    }
+
+    /// One key of each attention layer of `m` moved a single bf16 step, where the f32 value is far from the middle of two: the check of the kept keys
+    /// (`on_the_kept`) stops at that layer, token and entry, and passes with the key as it was before and after. How many layers were tried. Printed: of all the
+    /// keys, how many a step up and a step down would both be seen in, by the limit of the layer's place among all layers and by the one of its place among
+    /// the attention layers.
+    #[cfg(feature = "dev")]
+    pub fn a_step_is_seen(m: &mut MetalModel, want: &mut RefModel, what: &str) -> usize {
+        use crate::runtime::reference::testing::rounds_to;
+        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+        m.chunk = 16;
+        for (i, part) in prompt.chunks(16).enumerate() {
+            m.forward_last(0, part, i * 16).unwrap();
+        }
+        let hidden = want.desc.hidden;
+        let mut made = Vec::new();
+        want.clear();
+        on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| {
+            r.forward_last(&prompt, 0).unwrap();
+            made.extend(caches(r).map(|(at, c)| (at, c.keys_made())));
+        });
+        let step = |x: f32, by: i32| f32::from_bits(((x.to_bits() >> 16) as i32 + by) as u32 * 65536);
+        for (layer, (at, rows)) in made.iter().enumerate() {
+            let (mut all, mut seen, mut before, mut best) = (0, 0, 0, (1.0f32, 0, 0));
+            for (t, row) in rows.iter().enumerate() {
+                let largest = row.iter().fold(0f32, |a, x| a.max(x.abs()));
+                let told = |x: f32, near: f32| [-1, 1].iter().all(|&by| !rounds_to(step(crate::runtime::reference::bf16(x), by), x, near));
+                for (j, &x) in row.iter().enumerate().filter(|(_, x)| **x != 0.0) {
+                    (all, seen, before) = (all + 1, seen + told(x, near(*at, hidden, row)) as usize, before + told(x, near(layer, hidden, row)) as usize);
+                    let kept = crate::runtime::reference::bf16(x);
+                    let from_it = (x - kept).abs() / (step(kept, 1) - kept).abs();
+                    if x.abs() >= largest / 2.0 && from_it < best.0 {
+                        best = (from_it, t, j);
+                    }
+                }
+            }
+            println!("{what}, layer {at}: a step is seen in {seen} of {all} keys, by the attention layers' count in {before}");
+            let (_, t, j) = best;
+            let entry = t * rows[t].len() + j;
+            let was = m.seqs[0].kv[layer].0.read::<u16>()[entry];
+            m.seqs[0].kv[layer].0.write(entry, &[was + 1]);
+            want.clear();
+            let run = std::panic::AssertUnwindSafe(|| {
+                on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+            });
+            let why = std::panic::catch_unwind(run).err().and_then(|e| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+            println!("a key one step off: {why}");
+            let place = format!("layer {at}, position {t}: the key's entry {j} is kept as");
+            assert!(why.contains(&place), "{what}: a key moved one step at {place}: {why:?}");
+            m.seqs[0].kv[layer].0.write(entry, &[was]);
+        }
+        want.clear();
+        on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        made.len()
     }
 
     /// `m` against the reference `want` in f32 arithmetic: a prompt of 37 tokens in passes of 16, then eight decode steps; each step's logits within 1e-4
