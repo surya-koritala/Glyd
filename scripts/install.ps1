@@ -31,6 +31,24 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne
 $Home_ = if ($env:GLYD_HOME) { $env:GLYD_HOME } else { Join-Path $env:LOCALAPPDATA 'Glyd' }
 $Name = "glyd-engine-v$GlydVersion-windows-x86_64"
 $Base = if ($env:GLYD_RELEASE_URL) { $env:GLYD_RELEASE_URL.TrimEnd('\', '/') } else { "$Repo/releases/download/v$GlydVersion" }
+# The user's PATH as it is written in the registry: its %NAMES% stay names, and its kind stays what it was ([Environment]'s own two calls write the names out).
+function Get-UserPath {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    if (-not $k) { return '' }
+    try { [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $k.Close() }
+}
+function Set-UserPath([string]$Value) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        if (-not $Value) { $k.DeleteValue('Path', $false) }
+        else { $k.SetValue('Path', $Value, $(if ($k.GetValueNames() -contains 'Path') { $k.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString })) }
+    }
+    finally { $k.Close() }
+    # (what is open is told that a variable changed: taking out one that is not there says so)
+    [Environment]::SetEnvironmentVariable('GLYD_PATH_CHANGED', $null, 'User')
+}
+function Test-Home([string]$Entry) { [Environment]::ExpandEnvironmentVariables($Entry).TrimEnd('\') -eq $Home_.TrimEnd('\') }
+
 # What the install below puts in, taken out again, and nothing else: the files this installer writes in the install folder (never the folder as a whole, and never with
 # -Recurse: GLYD_HOME may be a folder that holds other programs), its entry on the user PATH, and the folder where it is then empty. What the models need stays: the Hub's
 # downloads, Glyd's cache and the config file.
@@ -70,10 +88,10 @@ function Uninstall-Glyd {
         try { Remove-Item -Recurse -Force -LiteralPath $d; $gone += $d }
         catch { $stuck += $d }
     }
-    $entries = @(([Environment]::GetEnvironmentVariable('Path', 'User')) -split ';' | Where-Object { $_ })
-    $rest = @($entries | Where-Object { $_.TrimEnd('\') -ne $Home_.TrimEnd('\') })
+    $entries = @((Get-UserPath) -split ';')
+    $rest = @($entries | Where-Object { -not (Test-Home $_) })
     if ($rest.Count -ne $entries.Count) {
-        [Environment]::SetEnvironmentVariable('Path', ($rest -join ';'), 'User')
+        Set-UserPath ($rest -join ';')
         $gone += "$Home_ (on your user PATH)"
     }
     if ((Test-Path -LiteralPath $Home_) -and -not (Get-ChildItem -Force -LiteralPath $Home_ | Select-Object -First 1)) {
@@ -154,9 +172,10 @@ else {
             if ($LASTEXITCODE) { Say "This GPU's kernels were not fetched (above): the first glyd run does it, or glyd backend fetch." }
         }
         if ($env:GLYD_NO_PATH -ne '1') {
-            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-            if (($userPath -split ';') -notcontains $Home_) {
-                [Environment]::SetEnvironmentVariable('Path', (($userPath, $Home_) -join ';').Trim(';'), 'User')
+            $userPath = Get-UserPath
+            if (-not ($userPath -split ';' | Where-Object { Test-Home $_ })) {
+                # (one that ends in a semicolon ends in one again, so that -Uninstall gives it back as it was)
+                Set-UserPath $(if (-not $userPath) { $Home_ } elseif ($userPath.EndsWith(';')) { "$userPath$Home_;" } else { "$userPath;$Home_" })
                 $added = $true
             }
             if (($env:Path -split ';') -notcontains $Home_) { $env:Path = "$env:Path;$Home_" }
