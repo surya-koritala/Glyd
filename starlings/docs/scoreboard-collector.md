@@ -29,13 +29,14 @@ Strict JSON rejects unknown fields and duplicate keys. The collection plan is:
   "repeats": 5,
   "timeout_ms": 1000,
   "budget_ms": 10000,
-  "exo": {"address": "127.0.0.1:9743", "model": "synthetic-exo"},
+  "other": {"address": "127.0.0.1:9743", "model": "synthetic-other"},
   "glyd": {"address": "127.0.0.1:9740", "model": "synthetic-glyd"},
   "cells": [{"id": "ttft_1024", "request_path": "private/request.json", "cancel_after_content": false}]
 }
 ```
 
-This is a synthetic configuration illustration, not a runnable native benchmark.
+`other` is any server that answers `/v1/chat/completions`; `glyd` is Glyd's. This is
+a synthetic configuration illustration, not a runnable native benchmark.
 Use cell IDs actually present in the matrix. Each selected cell needs verified
 program/build/recipe and matched model/profile/hardware/workload/definition/
 parameters receipts, and zero existing observations. Other planned cells and
@@ -53,7 +54,7 @@ to both systems, changing only model to the endpoint's explicit alias and adding
 body's hash. Same asset/template/precision/sampling semantics and best-working
 builds still require review; matching labels or hashes do not establish them.
 
-Optional bearer credentials come only from `STARLINGS_SCOREBOARD_EXO_TOKEN` and
+Optional bearer credentials come only from `STARLINGS_SCOREBOARD_OTHER_TOKEN` and
 `STARLINGS_SCOREBOARD_GLYD_TOKEN`. Never place credentials in plan/evidence files or
 command arguments. Endpoints are numeric loopback addresses with nonzero ports;
 proxies and redirects are disabled. POST target is `/v1/chat/completions`.
@@ -80,22 +81,17 @@ message/delta, a stop/length finish and coherent usage matching the expected
 prompt count with positive completion count no greater than max_tokens. SSE must
 include usage and `[DONE]`. Wrong IDs/models, missing/malformed usage, duplicate
 keys, unsupported events, incomplete streams and non-200 statuses are failures.
-For the audited Exo source pin `bc412e2230f395e652c23426a5eb88dfa515769b` only,
-stream records must carry `object: "chat.completion"`: its
-[response type](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/src/exo/api/types/api.py#L153)
-is also used by its [stream adapter](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/src/exo/api/adapters/chat_completions.py#L203).
-The collector selects this one spelling from the matrix's existing system/source
-identity. Glyd and other Exo pins still require `chat.completion.chunk` for SSE;
-JSON always requires `chat.completion`. There is no auto-detection, new user flag
-or broader response fallback. Source hashes are retained in the upstream pin
-record. This compatibility rule is source-audited and synthetic-tested, not proof
-that the pinned build/model works or is the best-working configuration.
+Stream records must carry `object: "chat.completion.chunk"`, and a JSON reply
+`object: "chat.completion"`. Where the other server's stream says `chat.completion`,
+its plan says so: `"other": {..., "stream_object": "chat.completion"}`. Those two are
+the only values, Glyd's own plan may name neither, and nothing is detected or
+guessed: a stream that says another object than the plan's is a failure.
 No server error body, prompt, generated content, returned ID, alias or credential
 is persisted by the collector. Error codes are static; HTTP status is numeric.
 
 ## Trials, limits and failure retention
 
-Every cell runs 5..8 paired repeats, alternating Exo/Glyd then Glyd/Exo. Within a
+Every cell runs 5..8 paired repeats, alternating other/Glyd then Glyd/other. Within a
 batch, scoped threads issue the specified concurrency; thread creation is part
 of batch timing. There is no synchronized server arrival or warmup. Separate
 native preparation must establish warmup/cache/EOS policy and system isolation;

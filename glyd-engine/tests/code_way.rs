@@ -3,6 +3,8 @@
 //! the prompt, and what it answers is taken for the model's.)
 #![cfg(any(unix, windows))]
 
+mod two_models;
+
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -11,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use two_models::both;
 
 /// The server's key, made up.
 const KEY: &str = "sk-of-the-server";
@@ -347,24 +350,6 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
     assert!(left.is_empty(), "{left:?} of {started:?} still run ten seconds after glyd code was killed");
     assert!(TcpListener::bind(&address).is_ok(), "{address} is still held");
     eprintln!("OpenCode ended {ended:?} after glyd code; {} processes, none left; {} requests, {} after it", started.len(), later.lines().count(), after.len());
-}
-
-/// In the home `home`: the model org/model downloaded, and a folder by that name in the project, each with a kind of its own that no engine has. What `glyd code` says
-/// of the kind is which of the two it read.
-fn both(home: &Path) {
-    let revision = "c".repeat(40);
-    let snapshot = home.join("hub/models--org--model/snapshots").join(&revision);
-    for (at, kind) in [(snapshot, "of_the_hub"), (home.join("project/org/model"), "of_the_project")] {
-        std::fs::create_dir_all(&at).unwrap();
-        std::fs::write(at.join("config.json"), format!(r#"{{"model_type":"{kind}","architectures":["{kind}"]}}"#)).unwrap();
-        std::fs::write(at.join("tokenizer_config.json"), r#"{"chat_template":"{% for t in tools %}{{ t }}{% endfor %}{{ messages[0].content }}"}"#).unwrap();
-        // (one tensor of four bytes, by the format's own words: the length of its header, the header, the bytes)
-        let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-        let bytes = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &[0; 4]].concat();
-        std::fs::write(at.join("model.safetensors"), bytes).unwrap();
-    }
-    std::fs::create_dir_all(home.join("hub/models--org--model/refs")).unwrap();
-    std::fs::write(home.join("hub/models--org--model/refs/main"), revision).unwrap();
 }
 
 /// A model is a path only where it is written as one, as in ./NAME: with the name given, and with none, where it is the one of the last time.

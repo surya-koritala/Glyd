@@ -107,7 +107,7 @@ Release remains gated on:
 - Independent review of these entry points and findings; critical unresolved
   findings must block release with rationale and a named owning issue.
 - Existing lockfile/advisory/license policy plus the actual distributable SBOM,
-  executable/dependency/model/provenance inventory; no private/Exo source or secrets.
+  executable/dependency/model/provenance inventory; no private source, no other project's source and no secrets.
 - Supported-platform authorization/redaction/key/revocation/recovery regressions,
   approved parser instrumentation and native/service/device evidence. Existing CI
   is evidence for its selected software cases, not all operational guarantees.

@@ -1897,7 +1897,8 @@ mod tests {
         assert_eq!(recent_cutoff("2028-08-31"), "2028-02-29");
         assert_eq!(recent_cutoff("2027-03-31"), "2026-09-30");
         assert_eq!(recent_cutoff("2027-01-15"), "2026-07-15");
-        for day in [manifest().updated, "2026-12-08".to_string(), "2027-03-01".to_string(), "2027-12-31".to_string()] {
+        // (from the manifest's own date on: a day before it still has the families the manifest marks)
+        for day in [manifest().updated, "2027-01-15".to_string(), "2027-03-01".to_string(), "2027-12-31".to_string()] {
             let cut = recent_cutoff(&day);
             for f in manifest().aged(&day).families {
                 let released = f.models.iter().find(|e| e.default).and_then(|e| e.released.clone()).unwrap();
@@ -1979,12 +1980,30 @@ mod tests {
             );
         }
         let recent: Vec<&str> = m.families.iter().filter(|f| !f.legacy).map(|f| f.name.as_str()).collect();
-        for want in ["granite4.2", "qwen3.8", "glm", "kimi", "muse"] {
+        for want in ["qwen4", "qwen3.8", "nemotron3.5", "muse-glimmer", "muse-spark", "granite4.2", "glm"] {
             assert!(recent.contains(&want), "{want}");
         }
         // the unversioned names point at the recent ones
-        assert_eq!(resolve("qwen", &m).unwrap().unwrap().name, "qwen3.8:27b");
+        let of = |name: &str| resolve(name, &m).unwrap().map(|r| (r.name, r.repo)).unwrap();
+        let is = |name: &str, repo: &str| (name.to_string(), repo.to_string());
+        for name in ["qwen", "qwen4", "qwen-4", "qwen:35b", "qwen4-35b-a3b"] {
+            assert_eq!(of(name), is("qwen4:35b-a3b", "Qwen/Qwen4-35B-A3B"), "{name}");
+        }
+        for name in ["nemotron", "nemotron3.5", "nemotron-3.5-lightning", "nemotron:30b", "nemotron-3.5-lightning-30b-a3b"] {
+            assert_eq!(of(name), is("nemotron3.5:30b-a3b", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"), "{name}");
+        }
+        for name in ["muse", "muse-glimmer", "muse-glimmer-1.5", "muse:1.5", "muse-glimmer-1.5-30b"] {
+            assert_eq!(of(name), is("muse-glimmer:1.5-30b", "meta-models/Muse-Glimmer-1.5-30B"), "{name}");
+        }
         assert_eq!(resolve("gemma", &m).unwrap().unwrap().name, "gemma4:12b");
+        // (Muse-Glimmer-30B is another release than 1.5's: its name is not taken for it, and a size of the family the name was of before is refused with the sizes)
+        assert!(resolve("muse-glimmer-30b", &m).is_err());
+        assert!(resolve("muse:816b-a42b", &m).unwrap_err().contains("muse-glimmer has no size 816b-a42b. Its sizes: 1.5-30b."));
+        // (the versions before them keep their own names)
+        assert_eq!(of("qwen3.8"), is("qwen3.8:27b", "Qwen/Qwen3.8-27B"));
+        assert_eq!(of("muse-spark"), is("muse-spark:816b-a42b", "meta-models/Muse-Spark-Open-816B-A42B"));
+        assert_eq!(of("nemotron-3"), is("nemotron3:120b-a12b", "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"));
+        assert_eq!(of("kimi"), is("kimi:k3", "moonshotai/Kimi-K3"));
         assert_eq!(resolve("muse-spark-open", &m).unwrap().unwrap().repo, "meta-models/Muse-Spark-Open-816B-A42B");
         assert_eq!(resolve("qwen3.8:flash-next", &m).unwrap().unwrap().repo, "Qwen/Qwen3.8-Flash-Next");
         // the older ones still resolve, by their own names
@@ -2035,7 +2054,7 @@ mod tests {
         for name in ["Qwen3.5", "qwen-3.5", "QWEN_3.5:9B", "qwen35"] {
             assert_eq!(resolve(name, &m).unwrap().unwrap().name, "qwen3.5:9b", "{name}");
         }
-        assert_eq!(resolve("nemotron", &m).unwrap().unwrap().repo, "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16");
+        assert_eq!(resolve("nemotron:kestrel", &m).unwrap().unwrap().model(), "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16:kestrel");
     }
 
     /// A model with published packs: its name as one word, its modes as tags, the first mode where none is tagged, and `--pack MODE` on the commands that load it.
@@ -2047,7 +2066,7 @@ mod tests {
             (r.name.clone(), r.model(), r.mode)
         };
         let flash = |mode: &str| ("qwen3.8:flash-next".to_string(), "Qwen/Qwen3.8-Flash-Next:hummingbird".to_string(), Some(mode.to_string()));
-        for name in ["qwen3.8-flash-next", "Qwen3.8-Flash-Next", "qwen3.8:flash-next", "qwen-flash-next", "qwen3.8-flash-next:hummingbird"] {
+        for name in ["qwen3.8-flash-next", "Qwen3.8-Flash-Next", "qwen3.8:flash-next", "qwen-3.8-flash-next", "qwen3.8-flash-next:hummingbird"] {
             assert_eq!(of(name), flash("precise"), "{name}");
         }
         assert_eq!(of("qwen3.8-flash-next:fast"), flash("fast"));
@@ -2115,7 +2134,7 @@ mod tests {
         assert!(
             e.contains("Did you mean qwen3.5?")
                 && e.contains("granite4.2 (3b, 8b, 30b)")
-                && e.contains("older ones also resolve: gemma4, qwen3.6, qwen3.5, qwen3"),
+                && e.contains("older ones also resolve: gemma4, kimi, qwen3.6, qwen3.5, qwen3"),
             "{e}"
         );
         let e = resolve("llama", &m).unwrap_err();
@@ -2643,6 +2662,13 @@ mod tests {
         assert!(Manifest::parse("{\"version\":1,\"updated\":\"yesterday\",\"families\":[]}").unwrap_err().contains("YYYY-MM-DD"));
     }
 
+    /// The program's own manifest, dated `day`.
+    fn dated(day: &str) -> String {
+        let own = format!("\"updated\": \"{}\"", manifest().updated);
+        assert_eq!(EMBEDDED.matches(&own).count(), 1);
+        EMBEDDED.replace(&own, &format!("\"updated\": \"{day}\""))
+    }
+
     fn sha(b: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
@@ -2653,7 +2679,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-names-refresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("models.json");
-        let body = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2026-12-24\"");
+        let body = dated("2099-01-01");
         assert_ne!(body, EMBEDDED);
         let url = "https://example.test/models.json";
         let served = |body: String, sum: String| {
@@ -2674,12 +2700,12 @@ mod tests {
         let junk = "{\"version\":9}".to_string();
         assert!(refresh_with(&served(junk.clone(), sha(junk.as_bytes())), url, &dest, "").unwrap_err().contains("update glyd") && !dest.exists());
         // the same date as the one in use: up to date, nothing written
-        assert_eq!(refresh_with(&served(EMBEDDED.to_string(), sha(EMBEDDED.as_bytes())), url, &dest, "2026-12-08"), Ok(Refreshed::UpToDate));
+        assert_eq!(refresh_with(&served(EMBEDDED.to_string(), sha(EMBEDDED.as_bytes())), url, &dest, &manifest().updated), Ok(Refreshed::UpToDate));
         assert!(!dest.exists());
         // later, and listed: kept
         assert_eq!(
-            refresh_on(&served(body.clone(), sha(body.as_bytes())), url, &dest, "2026-11-20", "2027-01-01"),
-            Ok(Refreshed::Updated { from: "2026-11-20".into(), to: "2026-12-24".into() })
+            refresh_on(&served(body.clone(), sha(body.as_bytes())), url, &dest, "2026-11-20", "2099-01-01"),
+            Ok(Refreshed::Updated { from: "2026-11-20".into(), to: "2099-01-01".into() })
         );
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), body);
         assert!(!dest.with_extension("json.part").exists());
@@ -2693,7 +2719,7 @@ mod tests {
     fn a_manifest_dated_in_the_future_is_not_kept() {
         let dir = std::env::temp_dir().join(format!("glyd-names-future-{}", std::process::id()));
         let dest = dir.join("models.json");
-        let body = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2099-01-01\"");
+        let body = dated("2099-01-01");
         let sum = sha(body.as_bytes());
         let fetch = |u: &str| -> Result<Vec<u8>, String> {
             Ok(if u.ends_with(".sha256") { format!("{sum}  models.json").into_bytes() } else { body.clone().into_bytes() })
@@ -2701,7 +2727,7 @@ mod tests {
         let e = refresh_on(&fetch, "https://x.test/models.json", &dest, "2026-11-20", "2026-12-01").unwrap_err();
         assert!(e.contains("which is after 2026-12-01") && !dest.exists(), "{e}");
         // tomorrow is allowed (a release made in another time zone)
-        let near = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2026-12-02\"");
+        let near = dated("2026-12-02");
         let sum2 = sha(near.as_bytes());
         let fetch2 = |u: &str| -> Result<Vec<u8>, String> { Ok(if u.ends_with(".sha256") { sum2.clone().into_bytes() } else { near.clone().into_bytes() }) };
         assert!(matches!(refresh_on(&fetch2, "https://x.test/models.json", &dest, "2026-11-20", "2026-12-01"), Ok(Refreshed::Updated { .. })));

@@ -11,7 +11,7 @@ that same response object for delta chunks and final usage. Compute's collector
 required `chat.completion.chunk` for every stream and therefore rejected this
 audited candidate before any measurement could complete. Official upstream main
 was re-read on16October2026 and still pointed to the same candidate. Source links
-and exact file hashes are in [the upstream pin record](../../benchmarks/upstream/exo-bc412e2.json).
+and exact file hashes are in [the upstream pin record](exo-bc412e2.json).
 No upstream implementation was copied or executed.
 
 The collector now derives the required stream object from the existing matrix
