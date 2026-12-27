@@ -52,15 +52,23 @@ failed() {
     exit 1
 }
 
-n=0
+n=0 wanted=0
 for c in "$@"; do
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
-    # (each lossy level in turn: three models hold all three)
+    # (each lossy level in turn: three models hold all three; the packer makes no lossy level of these families)
+    case $c in
+        qwen4x* | glm-* | kimi*) lossy="" ;;
+        *)
+            # shellcheck disable=SC2086
+            set -- $levels
+            shift $((n % 3))
+            n=$((n + 1)) lossy=$1
+            ;;
+    esac
     # shellcheck disable=SC2086
-    set -- $levels
-    shift $((n % 3))
-    n=$((n + 1))
-    for level in penguin "$1"; do
+    set -- penguin $lossy
+    wanted=$((wanted + $#))
+    for level in "$@"; do
         echo "== $c at $level"
         served "$c-$level" "$tmp/$c:$level" metal || failed "$c at $level: failed"
         grep -q "runs on the Metal backend of the" "$log" || failed "$c at $level: the start does not say that it runs on the Metal backend"
@@ -79,4 +87,4 @@ if "$E" serve "$tmp/$LACKS:penguin" --port "$PORT" --ctx 1024 --device metal > "
     failed "$LACKS with --device metal: it was not refused"
 fi
 echo "ok   $done_ starts of small models served on the Mac's GPU, and one on the processor in words"
-[ "$done_" = $((n * 2)) ] && [ "$n" -gt 0 ]
+[ "$done_" = "$wanted" ] && [ "$done_" -gt 0 ]
