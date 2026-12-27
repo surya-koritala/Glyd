@@ -160,6 +160,7 @@ fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
 /// runs at a lossy level.
 #[test]
 fn every_save_of_the_small_models_verifies() {
+    let began = std::time::Instant::now();
     let (mut wrong, mut unsaved) = (Vec::new(), Vec::new());
     let runs: Vec<String> = taken().into_iter().map(|(n, _)| n).collect();
     let mut made = std::collections::BTreeMap::<&str, Vec<String>>::new();
@@ -191,7 +192,7 @@ fn every_save_of_the_small_models_verifies() {
         std::fs::remove_dir_all(&dir).expect("the small model's folder");
     }
     made.iter().for_each(|(l, n)| println!("VERIFIED at {l}: the saves of {} small models", n.len()));
-    println!("{} saves refused by verify", wrong.len());
+    println!("{} saves refused by verify, in {} s", wrong.len(), began.elapsed().as_secs());
     assert!(wrong.is_empty(), "{} saves refused:\n{}", wrong.len(), wrong.join("\n"));
     assert!(unsaved.is_empty() && !runs.is_empty(), "models that run and were not saved: {unsaved:?}");
 }
