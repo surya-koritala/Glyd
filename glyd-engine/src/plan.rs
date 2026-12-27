@@ -1982,9 +1982,6 @@ pub const CPU_NO_HUMMINGBIRD: &str =
 pub const METAL_NO_HUMMINGBIRD: &str =
     "the Metal backend runs penguin, kestrel, linnet and wren: hummingbird's experts in codebook rows are read by an NVIDIA GPU's kernels alone";
 
-/// Why a Mac's GPU does not run a directory saved at penguin (its packs read an order of magnitude slower than the release's 16-bit weights there).
-pub const METAL_NO_PENGUIN_SAVE: &str = "the Metal backend runs penguin from the release's own weights, not from a save of its packs";
-
 /// Why a plan on a Mac's GPU gives no speed: no record of it stands behind the planner's figures.
 pub const METAL_UNMODELLED: &str = "a Mac's GPU's speed is not predicted";
 
@@ -2233,7 +2230,6 @@ fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Res
     use crate::weights::Layout;
     match held {
         HostWeights::Packed(Layout::Hummingbird) => Err(METAL_NO_HUMMINGBIRD.to_string()),
-        HostWeights::Packed(Layout::Tiered) => Err(METAL_NO_PENGUIN_SAVE.to_string()),
         _ => crate::runtime::metal::runs(c).map_err(|e| e.msg),
     }
 }
