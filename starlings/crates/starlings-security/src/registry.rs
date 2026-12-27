@@ -2191,7 +2191,7 @@ mod tests {
         let bind = || {
             PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
         };
-        let heard = |listener: &PeerListener, reader| match listener.accept()?.registry(reader)? {
+        let heard = |listener: &PeerListener, reader| match asks_at(listener).registry(reader)? {
             RegistryRequest::Heartbeat(pending) => Ok(pending),
             _ => panic!("wrong ALPN"),
         };
@@ -2269,7 +2269,7 @@ mod tests {
         let asks = |client: &mut RegistryClient| {
             let reader = authority.enrollment_reader().unwrap();
             thread::scope(|s| {
-                let server = s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                let server = s.spawn(|| match asks_at(&listener).registry(reader) {
                     Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
                     _ => panic!("no heartbeat"),
                 });
@@ -2322,7 +2322,7 @@ mod tests {
         let asks = |client: &mut RegistryClient| {
             let reader = authority.enrollment_reader().unwrap();
             thread::scope(|s| {
-                let server = s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                let server = s.spawn(|| match asks_at(&listener).registry(reader) {
                     Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
                     _ => panic!("no heartbeat"),
                 });
@@ -3409,7 +3409,7 @@ mod tests {
                 let reader = authority.enrollment_reader().unwrap();
                 let server = s.spawn(|| {
                     let RegistryRequest::Heartbeat(pending) =
-                        listener.accept().unwrap().registry(reader).unwrap()
+                        asks_at(&listener).registry(reader).unwrap()
                     else {
                         panic!("wrong ALPN")
                     };
