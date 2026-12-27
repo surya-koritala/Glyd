@@ -2519,7 +2519,7 @@ mod tests {
             let asks = |former: &mut RegistryClient| {
                 let reader = authority.enrollment_reader().unwrap();
                 thread::scope(|s| {
-                    s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                    s.spawn(|| match asks_at(&listener).registry(reader) {
                         Ok(RegistryRequest::Heartbeat(pending)) => pending.respond().unwrap(),
                         _ => panic!("no heartbeat"),
                     });
