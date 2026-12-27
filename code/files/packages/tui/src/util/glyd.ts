@@ -20,6 +20,8 @@ export type Said =
       readonly cards: number
       /** the card's whole memory, where it is on one card */
       readonly card?: number
+      /** bytes of its weights that the computer's memory holds for the cards */
+      readonly ram?: number
     }
 
 type Ask = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>
@@ -77,6 +79,7 @@ export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
       held: number(memory.engine_bytes) || undefined,
       cards,
       card: cards === 1 ? number(memory.device_total_bytes) : undefined,
+      ram: cards ? number(info.load?.host_weights_bytes) || undefined : undefined,
     }
   } catch {
     return { state: "silent" }
@@ -108,10 +111,11 @@ export function short(name: string, level?: string) {
 
 const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
 
-/** "9.4 of 16.0 GiB on the graphics card"; nothing where the server does not say. */
+/** "9.4 of 16.0 GiB on the graphics card, 15.2 GiB in the computer's memory"; nothing where the server does not say. */
 export function memory(said: Said): string | undefined {
   if ((said.state !== "ready" && said.state !== "failed") || said.held === undefined) return
   if (said.cards === 0) return `${gib(said.held)} GiB of memory`
-  if (said.cards > 1) return `${gib(said.held)} GiB on ${said.cards} graphics cards`
-  return said.card ? `${gib(said.held)} of ${gib(said.card)} GiB on the graphics card` : `${gib(said.held)} GiB on the graphics card`
+  const rest = said.ram ? `, ${gib(said.ram)} GiB in the computer's memory` : ""
+  if (said.cards > 1) return `${gib(said.held)} GiB on ${said.cards} graphics cards${rest}`
+  return `${said.card ? `${gib(said.held)} of ${gib(said.card)}` : gib(said.held)} GiB on the graphics card${rest}`
 }
