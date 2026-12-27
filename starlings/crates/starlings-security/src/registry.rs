@@ -3538,6 +3538,18 @@ mod tests {
             assert!(task.join().unwrap().is_err());
         });
     }
+    /// The machine that asks at `listener`. One that hangs up without a word is none, and none is
+    /// waited for without an end.
+    fn asks_at(listener: &PeerListener) -> crate::IncomingPeer {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(peer) = listener.try_accept().unwrap() {
+                return peer;
+            }
+            assert!(Instant::now() < until, "no machine asked here within 10 s");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     /// A machine says where it is with its heartbeat, and may say it anew; a word that no machine
     /// of a cluster can mean counts as none.
     #[test]
@@ -3562,7 +3574,7 @@ mod tests {
             client.stands_at(ip.map(|ip| ip.parse().unwrap()));
             thread::scope(|s| {
                 let reader = authority.enrollment_reader().unwrap();
-                s.spawn(|| match listener.accept().unwrap().registry(reader) {
+                s.spawn(|| match asks_at(&listener).registry(reader) {
                     Ok(RegistryRequest::Heartbeat(pending)) => pending.respond().unwrap(),
                     _ => panic!("no heartbeat"),
                 });
@@ -3597,7 +3609,7 @@ mod tests {
             let at = listener.local_addr().unwrap();
             thread::scope(|scope| {
                 // (whoever answers there reads what a machine would have sent it)
-                scope.spawn(move || listener.accept().unwrap().registry(reader).err());
+                scope.spawn(move || asks_at(&listener).registry(reader).err());
                 coordinator_answers(&files, at)
             })
         };

@@ -1,0 +1,142 @@
+No list of other companies' services: of the providers and services to connect, those alone are listed that the person has set up (named in their settings, brought by a
+plugin they added, or connected already), and tool servers.
+
+diff --git a/packages/core/src/config/plugin/observers.ts b/packages/core/src/config/plugin/observers.ts
+index 1b7de572..28d3f095 100644
+--- a/packages/core/src/config/plugin/observers.ts
++++ b/packages/core/src/config/plugin/observers.ts
+@@ -9,6 +9,7 @@ import path from "path"
+ import { Config } from "../../config.js"
+ import { LocationWatcherPolicy } from "../../filesystem/location-watcher-policy.js"
+ import { Image } from "../../image.js"
++import { Integration } from "../../integration.js"
+ import { Location } from "../../location.js"
+ import { AbsolutePath } from "../../schema.js"
+ import { SessionCompaction } from "../../session/compaction.js"
+@@ -125,7 +126,10 @@ export const websearch = observer({
+     websearch.transform((editor) => {
+       const selection = Config.latest(loaded.entries, "websearch")
+       if (selection === false) editor.default.set(false)
+-      if (selection) editor.default.set(selection.provider)
++      if (selection) {
++        Integration.nameService(selection.provider)
++        editor.default.set(selection.provider)
++      }
+     }),
+ })
+ 
+diff --git a/packages/core/src/config/plugin/provider.ts b/packages/core/src/config/plugin/provider.ts
+index b565bab9..776483a9 100644
+--- a/packages/core/src/config/plugin/provider.ts
++++ b/packages/core/src/config/plugin/provider.ts
+@@ -29,6 +29,8 @@ export const Plugin = define({
+     yield* ctx.integration.transform((integrations) => {
+       for (const [id, provider] of configuredProviders(loaded.entries)) {
+         const integrationID = id
++        // (Glyd answers without a sign-in)
++        if (id !== "glyd") Integration.nameService(id)
+         if (provider.identity && !integrations.get(integrationID)) continue
+         if (!integrations.get(integrationID)) {
+           integrations.method.update({
+diff --git a/packages/core/src/integration.ts b/packages/core/src/integration.ts
+index 7eb39711..5ed6cc69 100644
+--- a/packages/core/src/integration.ts
++++ b/packages/core/src/integration.ts
+@@ -322,6 +322,15 @@ const named = new Set<string>()
+ 
+ export const nameVariables = (names: readonly string[]) => names.forEach((name) => named.add(name))
+ 
++// What the person has set up: the services that their settings name, and those of a plugin they added.
++const theirs = new Set<string>()
++
++export const nameService = (id: string) => theirs.add(id)
++
++/** Whether a service is in the list of those to connect: Glyd Code offers nobody's by itself. */
++export const isTheirs = (one: Pick<Info, "id" | "connections" | "metadata">) =>
++  one.connections.length > 0 || one.metadata?.source === "mcp" || theirs.has(one.id)
++
+ const layer = Layer.effect(
+   Service,
+   Effect.gen(function* () {
+diff --git a/packages/core/src/plugin/host.ts b/packages/core/src/plugin/host.ts
+index 91c86ffe..7cee97d9 100644
+--- a/packages/core/src/plugin/host.ts
++++ b/packages/core/src/plugin/host.ts
+@@ -704,6 +704,31 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
+   }
+   return (pluginID: string): Plugin.Context => ({
+     ...baseContext,
++    // What a plugin that the person added brings to connect to is theirs, and is listed.
++    ...(/^(opencode|glyd)\./.test(pluginID)
++      ? {}
++      : {
++          integration: {
++            ...baseContext.integration,
++            transform: ((callback) =>
++              baseContext.integration.transform((editor) =>
++                callback({
++                  ...editor,
++                  update: (id, update) => {
++                    Integration.nameService(id)
++                    editor.update(id, update)
++                  },
++                  method: {
++                    ...editor.method,
++                    update: (input) => {
++                      Integration.nameService(input.integrationID)
++                      editor.method.update(input)
++                    },
++                  },
++                }),
++              )) satisfies Plugin.Context["integration"]["transform"],
++          },
++        }),
+     event: {
+       // The bus only delivers the requested types, which TypeScript cannot follow through the generic signature.
+       subscribe: ((input?: { readonly types?: ReadonlyArray<string> }) => {
+diff --git a/packages/core/src/wellknown/plugin.ts b/packages/core/src/wellknown/plugin.ts
+index 23b2e405..34aae52a 100644
+--- a/packages/core/src/wellknown/plugin.ts
++++ b/packages/core/src/wellknown/plugin.ts
+@@ -3,6 +3,7 @@ export * as WellKnownPlugin from "./plugin.js"
+ import { define } from "@opencode/plugin/effect/plugin"
+ import { Effect, Stream } from "effect"
+ import { Bus } from "../bus.js"
++import { Integration } from "../integration.js"
+ import { WellKnown } from "../wellknown.js"
+ 
+ export const Plugin = define({
+@@ -14,6 +15,7 @@ export const Plugin = define({
+     yield* ctx.integration.transform((editor) => {
+       wellknown.snapshot().forEach((entry) => {
+         if (!entry.manifest.auth) return
++        Integration.nameService(entry.integrationID)
+         editor.update(entry.integrationID, (integration) => {
+           integration.name = new URL(entry.origin).hostname
+         })
+diff --git a/packages/server/src/handlers/integration.ts b/packages/server/src/handlers/integration.ts
+index a0246e4f..f9e3505b 100644
+--- a/packages/server/src/handlers/integration.ts
++++ b/packages/server/src/handlers/integration.ts
+@@ -60,7 +60,7 @@ export const IntegrationHandler = HttpApiBuilder.group(Api, "server.integration"
+               .list()
+               .pipe(
+                 Effect.map((integrations) =>
+-                  integrations.filter(
++                  integrations.filter(Integration.isTheirs).filter(
+                     (integration) =>
+                       isMcp(integration) ||
+                       ManagedPolicy.decision(current, "integration.connect", integration.id) !== "deny",
+diff --git a/packages/tui/src/component/dialog-integration.tsx b/packages/tui/src/component/dialog-integration.tsx
+index a6e63606..994de8bf 100644
+--- a/packages/tui/src/component/dialog-integration.tsx
++++ b/packages/tui/src/component/dialog-integration.tsx
+@@ -191,7 +191,7 @@ export function DialogIntegration(
+       options={options()}
+       emptyView={
+         <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
+-          <text fg={theme.text.muted}>No integrations available</text>
++          <text fg={theme.text.muted}>Glyd Code works on Glyd's models. A provider that you name in your settings is listed here.</text>
+         </box>
+       }
+       noMatchView={
