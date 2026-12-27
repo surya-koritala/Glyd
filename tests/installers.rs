@@ -170,10 +170,22 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
 
     // the PATH loses the install folder's entry and no other
     let rest = body.lines().find(|l| l.trim_start().starts_with("$rest =")).expect("the PATH without the install folder");
-    assert!(rest.contains("-ne $Home_.TrimEnd('\\')"), "{rest}");
-    let sets: Vec<&str> = body.lines().filter(|l| l.contains("SetEnvironmentVariable")).collect();
-    assert!(sets.len() == 1 && sets[0].contains("'Path', ($rest -join ';'), 'User'"), "one write of the user's PATH from the rest: {sets:?}");
-    assert!(!body.contains("'Machine'"), "the machine's PATH needs administrator rights and is not touched");
+    assert!(rest.contains("Where-Object { -not (Test-Home $_) }"), "{rest}");
+    let is_home = ps1.lines().find(|l| l.starts_with("function Test-Home(")).expect("what the folder's entry is");
+    assert!(is_home.contains("ExpandEnvironmentVariables($Entry).TrimEnd('\\') -eq $Home_.TrimEnd('\\')"), "{is_home}");
+    let sets: Vec<&str> = body.lines().filter(|l| l.contains("Set-UserPath") || l.contains("SetEnvironmentVariable")).collect();
+    assert!(sets.len() == 1 && sets[0].trim() == "Set-UserPath ($rest -join ';')", "one write of the user's PATH from the rest: {sets:?}");
+    // (it is written to this account's part of the registry, as it stands there, and as that value alone)
+    let write = function_body(&ps1, "Set-UserPath([string]$Value)");
+    assert!(write.contains("[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')"), "{write}");
+    let changes: Vec<&str> = write.lines().flat_map(|l| l.match_indices("$k.").map(move |(at, _)| &l[at..])).collect();
+    assert!(
+        changes.iter().filter(|c| c.starts_with("$k.SetValue('Path', ") || c.starts_with("$k.DeleteValue('Path', ")).count() == 2
+            && changes.iter().all(|c| !c.starts_with("$k.Set") && !c.starts_with("$k.Delete") || c.contains("Value('Path', ")),
+        "{changes:?}"
+    );
+    assert!(ps1.contains("DoNotExpandEnvironmentNames") && write.contains("$k.GetValueKind('Path')"), "its names and its kind stay");
+    assert!(!ps1.contains("'Machine'") && !ps1.contains("LocalMachine"), "the machine's PATH needs administrator rights and is not touched");
 }
 
 /// scripts/winget_manifest.sh makes the three manifests from a release's `SHA256SUMS-engine`, and scripts/check_winget.sh holds them to it: their files, their
