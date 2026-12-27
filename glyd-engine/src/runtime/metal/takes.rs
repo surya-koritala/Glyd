@@ -206,7 +206,18 @@ pub fn beside(d: &Described) -> (f64, u64) {
     (kept.sum(), dense.sum::<u64>() + averaged)
 }
 
-/// Whether the Metal backend runs the model `d`, or every kind of it that it does not, in words.
+/// The kinds `names` that a Mac's GPU does not run, in one line a person reads: the first three by name, and how many more there are.
+fn not_run(names: &[&str]) -> String {
+    let (said, more) = names.split_at(names.len().min(3));
+    let more = match more.len() {
+        0 => String::new(),
+        1 => format!(", nor {}", more[0]),
+        n => format!(", nor {n} other kinds of its layers"),
+    };
+    format!("a Mac's GPU does not run {}{more} yet", said.join(", nor "))
+}
+
+/// Whether the Metal backend runs the model `d`, or the kinds of it that it does not, in words.
 pub fn runs_all(d: &Described) -> Result<()> {
     if let Some(l) = &d.looped {
         l.held_by(d.desc.blocks.len())?;
@@ -219,7 +230,7 @@ pub fn runs_all(d: &Described) -> Result<()> {
         None => Ok(()),
         Some((at, _)) => {
             let first = at.map_or(String::new(), |b| format!(" (first at block {b})"));
-            err(format!("a Mac's GPU does not run {} yet{first}", l.names().join(", nor ")))
+            err(format!("{}{first}", not_run(&l.names())))
         }
     }
 }

@@ -89,6 +89,15 @@ pub fn taken() -> Vec<(String, Value)> {
     configs().into_iter().filter(|(_, c)| runs(c)).collect()
 }
 
+/// Whether the engine runs the family of the small model `config` at the lossy levels, on any GPU: the packer makes no save of the others.
+pub fn lossy(config: &crate::runtime::config::ModelConfig) -> bool {
+    crate::support::check_in(config, "m", "m", "kestrel").is_ok()
+}
+
+fn parsed(config: &Value) -> crate::runtime::config::ModelConfig {
+    crate::runtime::config::ModelConfig::parse(&config.to_string()).expect("a small model's config")
+}
+
 /// A new folder for the small model `name`.
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
@@ -187,7 +196,7 @@ pub fn saved_at_penguin(name: &str, dir: &std::path::Path, save: &std::path::Pat
 #[test]
 fn a_saves_packs_are_found_by_their_names() {
     let (mut held, mut marked, mut wrong) = (0, 0, Vec::new());
-    for (name, c) in taken() {
+    for (name, c) in taken().into_iter().filter(|(_, c)| lossy(&parsed(c))) {
         let d = crate::runtime::describe::describe(&c).expect("a description");
         let groups = crate::pack::walk(&d, d.desc.blocks.len(), &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
         let groups = groups.unwrap_or_else(|e| panic!("{name}: no plan of a save: {}", e.msg));
@@ -245,7 +254,7 @@ fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
 /// Every save the packer makes of a small model, of each family, at penguin and at one of the lossy levels in turn (their packs have the same names), is one that
 /// `glyd verify` takes (`glyd_gpu::save::verify`): the names of each pack its own, every matrix decoded to the release's or the level's own bytes; and one that the
 /// processor runs (`CpuModel::load_saved`): every tensor of its description found in it. What the packer writes no save of is said, and never one of a model the
-/// backend runs at a lossy level; a model that is not drawn is one whose description leaves a shape open.
+/// backend runs whose family has the lossy levels; a model that is not drawn is one whose description leaves a shape open.
 #[test]
 fn every_save_of_the_small_models_verifies_and_runs_on_the_processor() {
     let began = std::time::Instant::now();
@@ -286,7 +295,8 @@ fn every_save_of_the_small_models_verifies_and_runs_on_the_processor() {
                 },
                 Err(e) => {
                     println!("VERIFY {name} at {} | no save: {}", level.name(), e.msg);
-                    unsaved.extend((level != crate::weights::Layout::Tiered && runs.contains(&name)).then(|| format!("{name} at {}", level.name())));
+                    let wanted = level != crate::weights::Layout::Tiered && runs.contains(&name) && self::lossy(&parsed(&c));
+                    unsaved.extend(wanted.then(|| format!("{name} at {}", level.name())));
                 }
             }
             let _ = std::fs::remove_dir_all(&save);
