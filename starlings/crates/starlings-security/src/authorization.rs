@@ -611,9 +611,9 @@ impl State {
         self.token_memo(&owner.0, &plan.manifest_digest, Action::Infer)?;
         for stage in &plan.stages {
             if self.registry.as_ref().is_some_and(|registry| {
-                !registry.eligible(
+                !registry.gives(
+                    crate::registry::Given::Lease(plan.authority_epoch),
                     stage.node_id,
-                    plan.authority_epoch,
                     std::time::Instant::now(),
                 )
             }) {

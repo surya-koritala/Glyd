@@ -5207,13 +5207,12 @@ impl Joined {
         loop {
             if planned_again(&self.worker, revision) {
                 println!("The cluster is planned again.");
-                daemons.end(&self.worker);
                 let plan;
                 (revision, plan) = kept_plan(&self.worker)?;
-                // (its worker goes on answering while the plan is worked out here: a machine that
-                // is not heard for so long is counted as lost)
-                set_routes(&self.worker, &plan.coordinators, self.host)?;
-                daemons.start(&self.worker, &[])?;
+                // (the worker that was given the plan goes on answering with the stage it has while
+                // the plan is worked out here, however long that takes: a machine that is not heard
+                // is counted as lost after a while. Then it starts again, once, with its new stage)
+                self.answers(daemons, &plan.coordinators)?;
                 // (made before the one that coordinates knew of this machine's address)
                 let me = plan.nodes.iter().position(|n| *n == self.node);
                 let old = me
@@ -5226,6 +5225,7 @@ impl Joined {
                     );
                     saved.coordinators = plan.coordinators;
                     placed = false;
+                    daemons.end(&self.worker);
                     continue;
                 }
                 match self.placed(revision, &plan)? {
@@ -5242,6 +5242,7 @@ impl Joined {
                         );
                         saved.coordinators = plan.coordinators;
                         placed = false;
+                        daemons.end(&self.worker);
                     }
                 }
             }
@@ -5253,10 +5254,7 @@ impl Joined {
                 self.serve_one(&saved, daemons, stop)?
             } else {
                 // (its worker goes on answering, and takes the next plan)
-                if !daemons.runs(&self.worker) {
-                    set_routes(&self.worker, &saved.coordinators, self.host)?;
-                    daemons.start(&self.worker, &[])?;
-                }
+                self.answers(daemons, &saved.coordinators)?;
                 self.wait(&saved, revision, daemons, stop)?
             };
             match went {
@@ -5287,6 +5285,14 @@ impl Joined {
                 }
             }
         }
+    }
+    /// Starts this machine's worker without a stage, where none runs.
+    fn answers(&self, daemons: &mut Daemons, coordinators: &[SocketAddr]) -> Result<()> {
+        if daemons.runs(&self.worker) {
+            return Ok(());
+        }
+        set_routes(&self.worker, coordinators, self.host)?;
+        daemons.start(&self.worker, &[])
     }
     /// Serves one plan's stage.
     fn serve_one(

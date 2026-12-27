@@ -166,8 +166,12 @@ silently reapproved. The ports are fixed:
 
 The machines of a saved cluster may be started in any order: a stage waits for the first
 machine's coordinator as long as it runs (it is refused only if the coordinator has revoked it).
-Each restarted stage's first heartbeat starts a new registry epoch (the coordinator admits one such
-restart every 6 seconds), which withdraws every other stage's standing until its next heartbeat;
+Stages that start again together come into the registry's epoch as it is. Once the coordinator has
+given something in that epoch (a request's lease, a control stream, a link's measurement), the next
+stage that starts again opens a new one (one such start every 6 seconds), which ends all that was
+given and withdraws every other stage's standing until its next heartbeat. Where a stage's former
+program did not say that it stops, its machine is given nothing until that program no longer counts
+itself as online, about 6 seconds after it was last answered.
 `up` prints READY only once one view of the registry would schedule every stage.
 
 ### A machine lost, and one that is back
