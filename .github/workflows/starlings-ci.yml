@@ -43,8 +43,9 @@ jobs:
     # (a pull request runs this only with the full-ci label)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     # (well above what each takes, the tests' own time: macOS 13 to 15 minutes, Linux 8 to 10; at 10 a job was cancelled in the daemon pipeline step with no
-    # test failed, on macOS every night from 2026-12-09 and on arm64 on 2026-12-27. As ci.yml's Starlings jobs have it)
-    timeout-minutes: 20
+    # test failed, on macOS every night from 2026-12-09 and on arm64 on 2026-12-27. As ci.yml's Starlings jobs have it. Linux x64 also runs the clusters whose
+    # machines come and go, minutes each)
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 40 || 20 }}
     defaults:
       run:
         shell: bash
