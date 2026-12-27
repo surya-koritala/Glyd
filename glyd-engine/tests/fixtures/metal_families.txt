@@ -53,6 +53,7 @@ DeepSeek | DeepSeek-V4-Flash-DSpark | lacks residual streams; compressed attenti
 DeepSeek | DeepSeek-V4-Pro-DSpark | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table; an MLP with limits
 DeepSeek | DeepSeek-V4.1-Flash-1017 | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; an MLP with limits; an n-gram memory
 DeepSeek | runtime/dsv4_model | lacks residual streams; compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table; an MLP with limits
+Muse | Muse-Glimmer-1.5-30B | lacks a norm of the embedding
 Muse | Muse-Glimmer-30B | lacks a norm of the embedding
 Muse | Muse-Spark-Open-816B-A42B | lacks a norm of the embedding; a norm of the heads' outputs; a router's logits times a factor
 Domyn Edge | Domyn-Edge-Base | runs
