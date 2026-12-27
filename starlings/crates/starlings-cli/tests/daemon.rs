@@ -6930,6 +6930,17 @@ fn pipeline_fake_engine_a_lost_machine_is_planned_without_and_with_again() {
     onboarding_with(3, Tamper::Lost);
 }
 
+/// #200: a saved cluster of three starts again, the last machine 45 s after the others, which is
+/// longer than one whose program ended is waited for, and then it loads for 45 s. Until it starts
+/// the second one is ready and reaches none of its eight places. All three serve, and each loads
+/// its layers once.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; three interactive processes"]
+fn pipeline_fake_engine_a_machine_that_starts_later_serves_with_the_others() {
+    onboarding_with(3, Tamper::Later);
+}
+
 /// #582: the machine that runs `up` is killed: its standby, machine 2, coordinates in its place,
 /// with the API and its token as they were. The first machine, started again, gives no answer of
 /// its own: it follows, is planned with again, and stands by; and coordinates again where machine
@@ -7009,12 +7020,24 @@ fn lose_a_machine<P>(
     };
     // Machine 2's worker says nothing for longer than any lost machine is waited for, over a
     // connection that is open: it is busy, and nothing is planned again.
+    // (`up` says so at its third look, 5 s apart, after the 6 s its last word counts for: 14 to
+    // 21 s after the stop, and it is waited for 24 s here)
+    let stopped = Instant::now();
     signal_all_of(&lost.join("stage"), "-STOP");
-    thread::sleep(Duration::from_secs(17));
+    let busy = "the machine is there, and busy or stuck";
+    while stopped.elapsed() < Duration::from_secs(17) || !log_text(up_log).contains(busy) {
+        assert!(
+            stopped.elapsed() < Duration::from_secs(23),
+            "FAIL a-busy-machine-is-said-to-be-busy: {}",
+            log_text(up_log)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
     signal_all_of(&lost.join("stage"), "-CONT");
+    println!("a busy machine goes on after {:?}", stopped.elapsed());
     let log = log_text(up_log);
     assert!(
-        !log.contains("PLANNING AGAIN") && log.contains("the machine is there, and busy or stuck"),
+        !log.contains("PLANNING AGAIN"),
         "FAIL a-busy-machine-keeps-its-layers: {log}"
     );
     said(up_log, "BACK: machine 2 ", 1);
@@ -7288,6 +7311,9 @@ enum Tamper {
     Between,
     /// #200: nothing is changed; sixteen sessions, and requests that begin together at both machines.
     Together,
+    /// #200: a saved cluster starts again, and its last machine does so later than the others and
+    /// loads for longer.
+    Later,
 }
 
 /// The check words a program shows last, and how many times it showed any.
@@ -7856,6 +7882,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         if tamper == Tamper::Together {
             cmd.args(["--sessions", "16"]);
         }
+        if tamper == Tamper::Later {
+            cmd.args(["--sessions", "8"]);
+        }
         cmd
     };
     struct Up(Child);
@@ -7901,9 +7930,17 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         // fixed 15 s its stage once gave the first machine's registry, which failed it; a saved
         // cluster's machines start in any order. Three restart together, as before.)
         let late = machines == 2 && !fresh;
+        if tamper == Tamper::Later && !fresh {
+            fs::create_dir(model.join("fixture")).unwrap();
+            fs::write(model.join("fixture/prepare-ms-2"), "45000").unwrap();
+        }
         let mut up = (!late).then(spawn_up);
         let mut peers = Vec::new();
         for k in 1..machines {
+            if tamper == Tamper::Later && !fresh && k + 1 == machines {
+                // (longer than a machine whose program ended is waited for)
+                thread::sleep(Duration::from_secs(45));
+            }
             let code_file = state.join(format!("join-code-{k}.json"));
             if fresh {
                 let deadline = Instant::now() + Duration::from_secs(30);
@@ -7933,7 +7970,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 | Tamper::Finds
                 | Tamper::Between
                 | Tamper::Takes
-                | Tamper::Together => None,
+                | Tamper::Together
+                | Tamper::Later => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
                 }
@@ -8141,10 +8179,21 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 return;
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let loads = if tamper == Tamper::Later { 120 } else { 45 };
+        let begun = Instant::now();
+        let deadline = begun + Duration::from_secs(loads);
         loop {
             let text = log_text(&log_path);
             if text.contains("READY: open ") {
+                if tamper == Tamper::Later && !fresh {
+                    // (what this case is about: the late machine is slow to load as well)
+                    let loaded = begun.elapsed();
+                    println!("the late machine served after {loaded:?}");
+                    assert!(
+                        loaded > Duration::from_secs(40),
+                        "it loaded no 45 s: {text}"
+                    );
+                }
                 if finds {
                     // (all are here: no other is heard)
                     joining("closed");
@@ -8271,6 +8320,41 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             "{planned}"
         );
         assert_eq!(planned["ranges"][stages - 1][1], layer_count, "{planned}");
+        if tamper == Tamper::Later && !fresh {
+            // (until the late one was heard for a minute and counts like the others)
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                let text = log_text(&log_path);
+                assert!(
+                    !text.contains("LOST: ") && !text.contains("PLANNING AGAIN"),
+                    "FAIL a-late-machine-serves-with-the-others: {text}"
+                );
+                let nodes = said("nodes").concat();
+                let list = nodes.trim().strip_prefix("NODES: ").unwrap_or("null");
+                let list: serde_json::Value = serde_json::from_str(list).unwrap_or_default();
+                let steady = list.as_array().is_some_and(|all| {
+                    let workers = all.iter().filter(|n| n["role"] == "worker");
+                    let steady = |n: &serde_json::Value| {
+                        n["presence"]["state"] == "here" && n["presence"]["away_ms"] == "0"
+                    };
+                    workers.clone().count() == machines as usize && workers.clone().all(steady)
+                });
+                if steady {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{nodes}\n{}", logs());
+                thread::sleep(Duration::from_secs(1));
+            }
+            let text = log_text(&log_path);
+            assert_eq!(text.matches("Loading the model...").count(), 1, "{text}");
+            for (_, log) in &peers {
+                let text = log_text(log);
+                assert_eq!(text.matches("Loading layers ").count(), 1, "{text}");
+            }
+            let reply = ask("hello", 8);
+            assert_eq!(sse_text(&reply), "ffffffff", "{reply}\n{}", logs());
+            return;
+        }
         if tamper == Tamper::Together {
             begin_together(&coordinator, [front, second], ask_at, logs);
             return;
