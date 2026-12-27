@@ -1955,6 +1955,23 @@ fn wait(
     }
     Ok(())
 }
+/// `wait`, ended as well by what `trouble` says meanwhile, which is then the error.
+fn wait_unless(
+    stop: &AtomicBool,
+    limit: Duration,
+    what: &str,
+    trouble: &mut dyn FnMut() -> Option<String>,
+    done: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    let mut said = None;
+    wait(stop, limit, what, || {
+        said = trouble();
+        said.is_some() || done()
+    })?;
+    said.map_or(Ok(()), Err)
+}
+/// How long each stage of a plan has to start, and then to load.
+const LOAD: Duration = Duration::from_secs(900);
 /// Why the stage whose daemon wrote `log` did not load, from its last start: the engine's words
 /// where it refused, the file that is not the approved one, else what the engine last wrote before
 /// it ended.
@@ -3268,14 +3285,8 @@ impl Cluster {
         let (stages, nodes, ranges) = (self.stages(), &self.saved.nodes, &self.saved.ranges);
         let endpoints = &records.pipeline.stages;
         let mut until = |limit: Duration, what: &str, done: &mut dyn FnMut() -> bool| {
-            let mut said = None;
-            wait(stop, limit, what, || {
-                said = trouble();
-                said.is_some() || done()
-            })?;
-            said.map_or(Ok(()), Err)
+            wait_unless(stop, limit, what, &mut trouble, done)
         };
-        const LOAD: Duration = Duration::from_secs(900);
         // #1316: this machine's path to each other machine's stage is tried as soon as that
         // stage's daemon has taken its ports, before any engine loads (a closed port was named
         // only after the loads, 128 s on the second run, and minutes for a larger release).
@@ -3416,6 +3427,26 @@ impl Cluster {
                 "",
             )
             .is_ok()
+    }
+    /// Whether stage `k` says that it is loaded, for this plan (#200). That its machine is heard is
+    /// not enough: its program may have begun anew. A new registry epoch withdraws every stage's
+    /// word until its next heartbeat (#1297), so where there is none it is asked for again `until`
+    /// then. That is one time for all the machines of a look: seven that say nothing, each waited
+    /// for by itself, would take longer than a machine that is gone is waited for.
+    fn loaded(&self, k: usize, until: Instant, stop: &AtomicBool) -> bool {
+        let (saved, form) = (&self.saved, &self.o.form);
+        let mut sample = serde_json::Value::Null;
+        let left = until.saturating_duration_since(Instant::now());
+        let said = wait(stop, left, "a stage's sample", || {
+            sample = sample_of(&self.coordinator(), &saved.nodes[k]);
+            !sample.is_null()
+        });
+        if said.is_err() {
+            // (at a stop nothing is planned any more)
+            return stop.load(Ordering::Relaxed);
+        }
+        plan_check(&saved.form, &saved.ranges, &self.hosts(), &saved.manifest)
+            .is_ok_and(|check| says_loaded(&sample, (&check, saved.ranges[k], form, form.kept(k))))
     }
     /// Whether a machine of the plan does not answer now.
     fn missing(&self) -> bool {
@@ -3618,8 +3649,7 @@ impl Cluster {
             }
             let view = standing(&self.coordinator())?;
             let seen = self.seen(&view);
-            let gone = |m: &usize| matches!(seen.get(*m), Some(p) if lost(p));
-            let one = self.serving().into_iter().find(gone)?;
+            let one = gone_while_it_loads(&self.serving(), &seen)?;
             let why = seen[one].as_ref().map(away_words).unwrap_or_default();
             Some(format!("machine {} stopped answering: {why}", one + 1))
         })
@@ -3767,7 +3797,9 @@ impl Cluster {
                 );
             }
             split = cut;
-            let Some(set) = roll.next(&serving, &seen, now) else {
+            let until = Instant::now() + HEALTH_EVERY;
+            let loaded = |k: usize| self.loaded(k, until, stop);
+            let Some(set) = roll.next(&serving, &seen, loaded, now) else {
                 continue;
             };
             // (#582: the others may be with the standby by now, which plans then)
@@ -3861,9 +3893,36 @@ fn standing_in(said: &str) -> Option<BTreeMap<String, Standing>> {
         })
         .collect()
 }
-/// Whether a machine is lost to the plan it is in: it is gone, or was and is not back for long.
+/// Whether a machine is not to be planned with: it is gone, or was and is not back for long.
 fn lost(seen: &Option<Presence>) -> bool {
     seen.is_none_or(|p| matches!(p.state, PresenceState::Gone | PresenceState::Returning))
+}
+/// The machine that a plan whose stages still load has lost, if there is one: it is gone (or no
+/// member any more). One that was gone and is back is waited for: that its stage is not loaded
+/// says nothing yet, no other's may be, and it has as long for that as they have (`LOAD`).
+fn gone_while_it_loads(serving: &[usize], seen: &[Option<Presence>]) -> Option<usize> {
+    let gone = |p: &Option<Presence>| p.is_none_or(|p| p.state == PresenceState::Gone);
+    let mut serving = serving.iter().copied();
+    serving.find(|&m| seen.get(m).is_some_and(gone))
+}
+/// Whether a machine is lost to the plan that serves: it is gone, or was, and its stage is not
+/// `loaded` for that plan. One that started later than the others, or came back while they still
+/// loaded, serves like them: a plan without it would load every stage again for nothing.
+fn lost_to_plan(seen: &Option<Presence>, loaded: impl FnOnce() -> bool) -> bool {
+    let returning = seen.is_some_and(|p| p.state == PresenceState::Returning);
+    lost(seen) && !(returning && loaded())
+}
+/// Whether a stage's sample says that it is loaded, and with what `planned` gave it.
+fn says_loaded(
+    sample: &serde_json::Value,
+    planned: (
+        &Digest,
+        [u32; 2],
+        &cluster_plan::Form,
+        Option<cluster_plan::Kept>,
+    ),
+) -> bool {
+    sample["state"] == "ready" && same_plan(sample, planned, "").is_ok()
 }
 /// Why a machine is not heard, for the operator.
 fn away_words(p: &Presence) -> String {
@@ -3922,11 +3981,14 @@ impl Roll {
     /// The machines to plan with now, where they are not those of `serving`: without the lost
     /// ones (and with any other that is here, since every stage loads again anyway), or with one
     /// that has been here a while. Where one is lost and another of the plan is still waited for,
-    /// that one's wait is over first: a plan with it could not load.
+    /// that one's wait is over first: a plan with it could not load. One that was gone and is back
+    /// with its stage `loaded` (by its place in the plan) keeps the plan as it is, and is chosen
+    /// for no other before it has stayed.
     fn next(
         &mut self,
         serving: &[usize],
         seen: &[Option<Presence>],
+        loaded: impl Fn(usize) -> bool,
         now: Instant,
     ) -> Option<Vec<usize>> {
         // (one machine, or a setup saved before its machines were kept)
@@ -3935,6 +3997,11 @@ impl Roll {
         }
         let state = |m: usize| seen.get(m).copied().flatten().map(|p| p.state);
         let without = serving.iter().any(|&m| seen.get(m).is_none_or(lost));
+        let gone =
+            |(k, &m): (usize, &usize)| seen.get(m).is_none_or(|p| lost_to_plan(p, || loaded(k)));
+        if without && !serving.iter().enumerate().any(gone) {
+            return None;
+        }
         if without
             && serving
                 .iter()
@@ -5028,42 +5095,174 @@ mod tests {
             states.iter().map(one).collect()
         };
         let (here, quiet, gone) = ((Here, 90), (Quiet, 0), (Gone, 0));
+        let not_loaded = |_| false;
         let mut r = Roll::new(t0);
         let all = [0, 1, 2, 3];
-        assert_eq!(r.next(&all, &see(&[here; 4]), at(900)), None);
-        assert_eq!(r.next(&all, &see(&[here, quiet, here, here]), at(39)), None);
+        assert_eq!(r.next(&all, &see(&[here; 4]), not_loaded, at(900)), None);
+        assert_eq!(
+            r.next(&all, &see(&[here, quiet, here, here]), not_loaded, at(39)),
+            None
+        );
         let without_one = see(&[here, gone, here, here]);
-        assert_eq!(r.next(&all, &without_one, at(75)), Some(vec![0, 2, 3]));
+        assert_eq!(
+            r.next(&all, &without_one, not_loaded, at(75)),
+            Some(vec![0, 2, 3])
+        );
         // (the planner gave none: asked again only with another set)
         r.refused = Some(vec![0, 2, 3]);
-        assert_eq!(r.next(&all, &without_one, at(80)), None);
+        assert_eq!(r.next(&all, &without_one, not_loaded, at(80)), None);
         // (a second one is quiet: what becomes of it is waited for)
-        assert_eq!(r.next(&all, &see(&[here, gone, here, quiet]), at(85)), None);
+        assert_eq!(
+            r.next(&all, &see(&[here, gone, here, quiet]), not_loaded, at(85)),
+            None
+        );
         let two_gone = see(&[here, gone, here, gone]);
-        assert_eq!(r.next(&all, &two_gone, at(111)), Some(vec![0, 2]));
+        assert_eq!(
+            r.next(&all, &two_gone, not_loaded, at(111)),
+            Some(vec![0, 2])
+        );
         // (one that was gone and is back is not counted on before it has stayed)
         let comes_and_goes = see(&[here, (Returning, 5), here, here]);
-        let without = Roll::new(t0).next(&all, &comes_and_goes, at(111));
+        let without = Roll::new(t0).next(&all, &comes_and_goes, not_loaded, at(111));
         assert_eq!(without, Some(vec![0, 2, 3]));
         // (nor asked about again where there is no plan without it: the old plan may yet serve)
-        assert_eq!(r.next(&all, &comes_and_goes, at(111)), None);
+        assert_eq!(r.next(&all, &comes_and_goes, not_loaded, at(111)), None);
         r.planned(at(111));
         let left = [0, 2];
-        assert_eq!(r.next(&left, &two_gone, at(115)), None);
+        assert_eq!(r.next(&left, &two_gone, not_loaded, at(115)), None);
         // (machine 2 is back: with it once it has been here for a minute, and ten since the plan)
         let back = |s: u64| see(&[here, (Here, s), here, gone]);
-        assert_eq!(r.next(&left, &back(80), at(200)), None);
-        assert_eq!(r.next(&left, &back(59), at(711)), None);
-        assert_eq!(r.next(&left, &back(60), at(711)), Some(vec![0, 1, 2]));
+        assert_eq!(r.next(&left, &back(80), not_loaded, at(200)), None);
+        assert_eq!(r.next(&left, &back(59), not_loaded, at(711)), None);
+        assert_eq!(
+            r.next(&left, &back(60), not_loaded, at(711)),
+            Some(vec![0, 1, 2])
+        );
         // (one more lost before then: every stage loads again anyway, so with it at once)
         let one_more = see(&[here, (Here, 5), gone, gone]);
-        assert_eq!(r.next(&left, &one_more, at(160)), Some(vec![0, 1]));
+        assert_eq!(
+            r.next(&left, &one_more, not_loaded, at(160)),
+            Some(vec![0, 1])
+        );
         // (a machine that is no member any more is lost as well)
         let mut revoked = see(&[here, here]);
         revoked[1] = None;
-        assert_eq!(r.next(&[0, 1], &revoked, at(161)), Some(vec![0]));
+        assert_eq!(
+            r.next(&[0, 1], &revoked, not_loaded, at(161)),
+            Some(vec![0])
+        );
         // (one machine alone, or an older setup, has no roster)
-        assert_eq!(Roll::new(t0).next(&[0, 1], &[], at(900)), None);
+        assert_eq!(Roll::new(t0).next(&[0, 1], &[], not_loaded, at(900)), None);
+    }
+    /// #200: a machine that was gone and is back with its stage loaded for the plan it is in keeps
+    /// that plan as it is. It is still chosen for no other before it has stayed, no other machine
+    /// is taken in meanwhile, and one that is gone is lost whatever its stage said last.
+    #[test]
+    fn a_machine_that_is_back_with_its_stage_loaded_keeps_the_plan() {
+        use PresenceState::{Gone, Here, Quiet, Returning};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let see = |states: &[PresenceState]| -> Vec<Option<Presence>> {
+            let one = |&state: &PresenceState| {
+                Some(Presence {
+                    state,
+                    why: None,
+                    away_ms: starlings_protocol::Decimal(45_000),
+                    steady_ms: starlings_protocol::Decimal(90_000),
+                    split: false,
+                })
+            };
+            states.iter().map(one).collect()
+        };
+        // (machine 1 is not in the plan, whose second place is machine 2)
+        let serving = [0, 2, 3];
+        let loaded = |k: usize| k == 1;
+        let mut r = Roll::new(t0);
+        let late = see(&[Here, Gone, Returning, Here]);
+        assert_eq!(r.next(&serving, &late, loaded, at(20)), None);
+        // (its stage is not loaded, or is of another plan)
+        assert_eq!(r.next(&serving, &late, |_| false, at(20)), Some(vec![0, 3]));
+        // (one that is not in the plan would be taken in by now: not beside one that may go again)
+        let other = see(&[Here, Here, Returning, Here]);
+        assert_eq!(r.next(&serving, &other, loaded, at(700)), None);
+        let steady = see(&[Here, Here, Here, Here]);
+        assert_eq!(
+            r.next(&serving, &steady, loaded, at(700)),
+            Some(vec![0, 1, 2, 3])
+        );
+        // (and never one that is itself only just back)
+        let back = see(&[Here, Returning, Here, Here]);
+        assert_eq!(r.next(&serving, &back, |_| true, at(700)), None);
+        // (another is lost: every stage loads again, and only with those that stayed)
+        let two = see(&[Here, Gone, Returning, Gone]);
+        assert_eq!(r.next(&serving, &two, loaded, at(20)), Some(vec![0]));
+        let waits = see(&[Here, Gone, Returning, Quiet]);
+        assert_eq!(r.next(&serving, &waits, loaded, at(20)), None);
+        // (gone while the plan serves: lost, though its stage was loaded)
+        let gone = see(&[Here, Gone, Gone, Here]);
+        assert_eq!(r.next(&serving, &gone, |_| true, at(20)), Some(vec![0, 3]));
+    }
+    /// #200: while a plan loads, a machine that was gone and is back is waited for like the others,
+    /// though its stage is not loaded: until that is, or until the time for it is over, where its
+    /// stage never starts. One that is gone ends the wait at once.
+    #[test]
+    fn a_machine_that_is_back_while_a_plan_loads_has_as_long_as_the_others() {
+        use PresenceState::{Gone, Here, Quiet, Returning};
+        let see = |states: &[PresenceState]| -> Vec<Option<Presence>> {
+            let one = |&state: &PresenceState| {
+                Some(Presence {
+                    state,
+                    why: None,
+                    away_ms: starlings_protocol::Decimal(45_000),
+                    steady_ms: starlings_protocol::Decimal(8_000),
+                    split: false,
+                })
+            };
+            states.iter().map(one).collect()
+        };
+        // (machine 1 is not in the plan)
+        let lost = |seen: &[Option<Presence>]| gone_while_it_loads(&[0, 2, 3], seen);
+        let back = see(&[Here, Gone, Returning, Quiet]);
+        assert_eq!(lost(&back), None);
+        assert_eq!(lost(&see(&[Here, Here, Returning, Gone])), Some(3));
+        let mut removed = back.clone();
+        removed[2] = None;
+        assert_eq!(lost(&removed), Some(2));
+        let (stop, begun) = (AtomicBool::new(false), Instant::now());
+        let until = |limit, seen: &[Option<Presence>], done: &mut dyn FnMut() -> bool| {
+            let mut trouble = || lost(seen).map(|m| format!("machine {m} is gone"));
+            wait_unless(&stop, limit, "its stage", &mut trouble, done)
+        };
+        let mut looks = 0;
+        let mut loads = || {
+            looks += 1;
+            looks == 3
+        };
+        assert_eq!(until(LOAD, &back, &mut loads), Ok(()));
+        let never = until(Duration::from_secs(1), &back, &mut || false);
+        assert_eq!(never, Err("its stage timed out".into()));
+        let gone = until(LOAD, &see(&[Here, Here, Here, Gone]), &mut || false);
+        assert_eq!(gone, Err("machine 3 is gone".into()));
+        assert!(begun.elapsed() < Duration::from_secs(30));
+    }
+    /// #200: only a stage that is ready, with the layers of this plan, says that it is loaded.
+    #[test]
+    fn a_stage_is_loaded_only_for_the_plan_it_names() {
+        let form = cluster_plan::Form::default();
+        let [this, other] = [b"this", b"that"].map(|b| starlings_protocol::byte_digest(b));
+        let sample = |state: &str, plan: &Digest, range| {
+            let said = crate::stage::plan_profiles(plan, range, &form.layout, form.fp8_coded, None);
+            serde_json::json!({"state": state, "backends": [{"execution_profiles": said}]})
+        };
+        let loaded = |s: serde_json::Value| says_loaded(&s, (&this, [4, 8], &form, None));
+        assert!(loaded(sample("ready", &this, [4, 8])));
+        assert!(!loaded(sample("unavailable", &this, [4, 8])));
+        assert!(!loaded(sample("ready", &other, [4, 8])));
+        assert!(!loaded(sample("ready", &this, [4, 7])));
+        assert!(!loaded(
+            serde_json::json!({"state": "ready", "backends": []})
+        ));
+        assert!(!loaded(serde_json::Value::Null));
     }
     /// #200: a stage out of one view is not said to be out (a heartbeat between epochs); out of
     /// three in a row it is, once; back, it is said to be back with the time it was out.

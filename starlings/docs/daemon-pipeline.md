@@ -166,6 +166,8 @@ silently reapproved. The ports are fixed:
 
 The machines of a saved cluster may be started in any order: a stage waits for the first
 machine's coordinator as long as it runs (it is refused only if the coordinator has revoked it).
+One that starts later than the others keeps its place in the plan, however late: it serves once its
+stage says that it is loaded for that plan.
 Each restarted stage's first heartbeat starts a new registry epoch (the coordinator admits one such
 restart every 6 seconds), which withdraws every other stage's standing until its next heartbeat;
 `up` prints READY only once one view of the registry would schedule every stage.
@@ -187,6 +189,12 @@ with (or the best they hold, where none was named), from the GPUs they reported 
   another machine than before.
 - With none (the machines left do not hold the model, or only the first is left), it says so once.
   The plan before stays and serves again when its machines are back.
+
+A machine that is heard again before the cluster was planned without it stays in the plan. While the
+stages load it is waited for like the others, each for 15 minutes to start and as long to load.
+Once the plan serves, its stage has to say, in the registry's present epoch, that it is loaded for
+this plan; that the machine is heard is not enough. It is chosen for another plan only once it has
+answered for a minute.
 
 A lost machine that answers again (its `join` still ran, or was started again with the same
 `--state-dir`) is told it is not in the plan. It frees its GPU and waits. Once it has answered for
