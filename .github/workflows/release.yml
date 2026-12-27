@@ -40,6 +40,8 @@ name: Release
 #   -f task=rocm                   glyd for AMD GPUs (Linux x86_64) and its image alone, built and checked with no AMD GPU, kept as the run's artifact. No release has it:
 #                                  it is published once it has passed on AMD's cards (job rocm).
 #   -f task=glyd-code              Glyd Code alone, built and tried on the four systems, kept as the run's artifacts; nothing is signed or published
+#   -f task=windows-checks         the development build of the engine for Windows (kernels of the RTX 30 and 40 series), kept as the run's artifact: with it, scripts/card_checks.py
+#                                  runs CI's graphics card checks on a Windows computer. It is in no release; nothing is signed or published
 #   -f task=consumer-bench         the consumer benchmarks of the ref against llama.cpp and Ollama on the GPU machine (by hand only)
 #
 # Where the jobs run: a release on GitHub's fresh machines, every job: its files are signed and published, and the project's own machines keep state between
@@ -57,7 +59,7 @@ on:
       task:
         description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. install-check: a published release installed as users install it. glyd-code: Glyd Code alone, built and tried. consumer-bench: the consumer benchmarks on the GPU machine"
         type: choice
-        options: [release, install-check, rocm, glyd-code, consumer-bench]
+        options: [release, install-check, rocm, glyd-code, consumer-bench, windows-checks]
         default: release
       tag:
         description: "install-check: the release to check, vX.Y.Z (default: the latest release)"
@@ -135,7 +137,7 @@ jobs:
           case "$EVENT/$task" in
             push/*) tag=$REF_NAME; publish=true ;;
             workflow_dispatch/release) if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; publish=true; fi ;;
-            workflow_dispatch/install-check | workflow_dispatch/rocm | workflow_dispatch/glyd-code | workflow_dispatch/consumer-bench) build=false ;;
+            workflow_dispatch/install-check | workflow_dispatch/rocm | workflow_dispatch/glyd-code | workflow_dispatch/consumer-bench | workflow_dispatch/windows-checks) build=false ;;
             *) fail "release.yml does not run on $EVENT ($task)" ;;
           esac
           sha=$GITHUB_SHA
@@ -779,6 +781,61 @@ jobs:
         with:
           name: engine-bundle-packages-windows
           path: packages/*.tar.gz
+          if-no-files-found: error
+
+  # The engine's development build for Windows, which has the checks' commands (a release's program has none): by hand alone (-f task=windows-checks).
+  # scripts/card_checks.py runs CI's graphics card checks with it on a Windows computer; here, on a machine with no GPU, that it starts and that the script reads
+  # the steps and calls it.
+  windows-checks:
+    name: Development build for Windows (the card checks')
+    needs: plan
+    if: needs.plan.outputs.task == 'windows-checks'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GLYD_ENGINE_ARCHS: "86 89"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: The CUDA toolkit (13.0.3; the compiler and the runtime)
+        run: ./.github/scripts/cuda-windows.ps1 -Version 13.0.3 -Sha256 6b544a8cfea2ca18cc816dacda92064dcf821a201b35185e6c14ca17ccbc026f
+      - name: Build glyd-engine.exe (MSVC's environment)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && set" | ForEach-Object { if ($_ -match '^(.*?)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
+          $env:NVCC_APPEND_FLAGS = '-allow-unsupported-compiler'
+          $env:NVCC = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\nvcc.exe'
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup default 1.98.1
+          cargo build --release --locked -p glyd-engine
+          if ($LASTEXITCODE) { throw 'cargo build glyd-engine failed' }
+      - name: It starts, and the script reads the steps and calls it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target\release\glyd-engine.exe'
+          & $exe --version
+          if ($LASTEXITCODE) { throw 'glyd-engine.exe does not start' }
+          foreach ($part in 1, 2) { python scripts\card_checks.py --part $part --list; if ($LASTEXITCODE) { throw "card_checks.py --list, part $part" } }
+          # (no GPU here: the step has to end red, by the engine's own words)
+          python scripts\card_checks.py --part 1 --engine $exe --only 'Kernel checks' --out card-checks
+          if ($LASTEXITCODE -ne 1) { throw "card_checks.py ended with $LASTEXITCODE on a machine with no GPU" }
+          Get-Content card-checks\part1-01.txt
+          if (-not (Select-String -Quiet 'glyd-engine' card-checks\part1-01.txt)) { throw 'the engine was not called' }
+          $global:LASTEXITCODE = 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-checks-windows
+          path: target/release/glyd-engine.exe
           if-no-files-found: error
 
   engine-windows:
