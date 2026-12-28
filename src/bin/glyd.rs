@@ -370,6 +370,9 @@ mod cluster_api {
         fn ready(&self) -> Result<(), Fault> {
             self.0.ready().map_err(fault)
         }
+        fn view(&self) -> Result<Vec<u8>, Fault> {
+            self.0.view_for_a_client().map_err(fault)
+        }
         fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> Result<Finish, Fault> {
             let run = Run {
                 prompt: ask.prompt,
@@ -381,6 +384,8 @@ mod cluster_api {
                 top_k: ask.top_k,
                 min_p: ask.min_p,
                 seed: ask.seed,
+                scope: ask.scope,
+                kept: ask.kept,
             };
             let ended = self.0.run(ask.token, &run, ask.gone, each).map_err(fault)?;
             Ok(match ended {

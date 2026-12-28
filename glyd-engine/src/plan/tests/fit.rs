@@ -651,6 +651,16 @@ fn the_ladder_takes_its_steps_in_order_and_prices_them() {
     assert!(with.steps[1].cost_pct > CONFIRM_COST_PCT && with.steps[1].confirm, "{:?}", with.steps);
     assert!(with.text().contains("dense layers in the computer's memory: the last 2 layers' matrices (2.0 GiB) there"), "{}", with.text());
     assert_eq!(with.json()["steps"][1]["kind"], "dense_in_ram");
+    // (`glyd code` takes the experts alone, at an agent's pace that the plan knows; with the dense layers there too it takes neither, whatever the pace)
+    let asked = |l: &Ladder| Ladder {
+        steps: l.steps.iter().map(|s| Step { confirm: true, ..s.clone() }).collect(),
+        ..go("linnet", base.context, vec![("linnet", Ok(None))])
+    };
+    let (alone, both) = (asked(&without), asked(&with));
+    assert!(alone.for_an_agent(Some(AGENT_PACE)) && !alone.for_an_agent(Some(AGENT_PACE - 0.1)) && !alone.for_an_agent(None));
+    assert!(!both.for_an_agent(Some(200.0)));
+    let unknown = Ladder { steps: vec![Step { unpriced: true, ..alone.steps[0].clone() }], ..asked(&without) };
+    assert!(!unknown.for_an_agent(Some(200.0)));
     // nothing loads: the first refusal, no plan
     let l = go("linnet", 32768, vec![("linnet", Err("first".into())), ("wren", Err("second".into())), ("hummingbird", Err("third".into()))]);
     assert!(l.plan.is_none() && l.refusal.as_ref().is_some_and(|r| r.what == "first") && l.report().contains("no step loads it (first)"));
@@ -949,6 +959,20 @@ fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
             assert!(metal_choice(&a(Some("metal")), &dense, penguin).unwrap_err().what.contains("Metal names no GPU"));
         }
     }
+}
+
+/// A model with a kind of layer the Metal backend has no kernel for is refused by that kind's name, with the block it is first at, on every system: what a
+/// Mac says as it runs the model on its processor instead (`metal_lacks`), where it said that no GPU was found.
+#[test]
+fn a_mac_names_the_kind_its_gpu_lacks() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+    let h: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+    let why = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
+    assert!(why.starts_with("a Mac's GPU does not run ") && why.contains("several routers"), "{why}");
+    assert!(!why.contains('\n') && why.len() < 300, "{why}");
+    let held = HostWeights::of(crate::weights::Layout::Int6, false, true);
+    assert_eq!(metal_lacks(&c, held), crate::runtime::metal::probe().map(|_| why));
 }
 
 /// A Mac's GPU plans each level it runs in the memory it shares with the CPU, at the level's own size: the most faithful that fits is chosen, so a model

@@ -502,6 +502,11 @@ pub struct PipelineRoute {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineFront {
+    /// The model as people name it, and its level.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub level: String,
     /// What it read of the model (`api::words`).
     pub words: Digest,
     /// Every token of a request is below it.

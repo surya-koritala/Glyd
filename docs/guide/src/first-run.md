@@ -8,7 +8,7 @@ glyd fit granite4.2:3b            # the plan for this GPU, before anything is do
 glyd run granite4.2:3b            # download, pack, then a chat in the terminal
 ```
 
-On a Mac the same commands run dense models and plain mixtures of experts on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
+On a Mac the same commands run a model on the Mac's GPU where it has all of the model's layers ([Install](install.md#on-a-mac) names the families). On a machine with no GPU, and on a Mac for a model
 its GPU does not run yet, they run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and slow, the release's weights as
 stored. Take a small model there, of 1B or 2B parameters:
 
@@ -190,7 +190,7 @@ MLX's channels last is read at the release's shape; and the norms that the Qwen3
 value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
 mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
 
-On a Mac, a model the Metal backend runs (dense attention, MLP and mixture-of-experts blocks) is not decoded: its GPU multiplies by the codes, scales and
+On a Mac, a dense model or a plain mixture of experts is not decoded: its GPU multiplies by the codes, scales and
 biases as the files store them, each matrix at its own bits. The model takes the memory its files take, `glyd fit` counts the same bytes, and no copy is
 written to the cache (a small folder there points at the checkpoint, which must stay where it is). `--device cpu`, a lossy level (`:kestrel`) and
 `glyd cluster` still make the 16-bit copy.

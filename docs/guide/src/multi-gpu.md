@@ -135,7 +135,8 @@ How another machine joins:
 - While the first machine waits for others, and only then, it is announced by multicast DNS on its private networks and listens
   on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks, so
   anyone there sees which release waits. Where the machine's own name is not for them, give `--cluster NAME`, or start `up`
-  with `--no-announce`. Once all are there both end. `glyd cluster status` says whether it is open; `glyd cluster ls` has it as `joining` in each entry.
+  with `--no-announce`. Once all are there both end. `glyd cluster status` on the first machine says
+  so while it is open; `glyd cluster ls` has it as `joining` in each entry.
 - Where nothing is found, the likely reasons are a Mac that has not let the program onto the local network (System Settings >
   Privacy & Security > Local Network), a firewall or a network that stops multicast (guest Wi-Fi, most VPNs), and an `up` that does
   not wait for machines. `join --at ADDRESS`, the address the first machine shows, needs no multicast.
@@ -160,8 +161,20 @@ How another machine joins:
   of its GPU, and while one machine runs some of them the next runs the others. A new prompt is read in chunks between those
   passes, so a long prompt holds the others up by one chunk at a time. Each request gets the answer it gets by itself, to the
   bit at every level. Guessed tokens (`--drafts`) are for a request that is alone.
-- An answer may take longer than the 60 seconds for which a machine's room is given to a request: it then goes on after the
-  tokens it has, in the same stream. Reading a prompt has to end within them.
+- A conversation's next turn goes on from what the machines still hold of it: only the new tokens are read. Each session keeps
+  its last conversation until another takes its place, and a prompt that begins as an earlier one did (the same instructions
+  and files, say) goes on from there too. As with `glyd serve` without `--exact-replies`, such an answer can part from the one
+  a prompt read from its first token gets, where two tokens are nearly as likely. A model with recurrent states goes on at a
+  conversation's end alone, and one with a sliding window near its end, from a place where all its layers still hold their
+  window; where the client changed an earlier turn, or left the reasoning out, they read the prompt again.
+- What one token's requests leave is found by that token's requests alone, and ends when the token is withdrawn or runs out.
+  Callers who share a token and are not to learn of each other's prompts each send a `cache_salt` (any string that is not
+  empty; a gateway before the callers sets it): a request with one finds only what requests with the same one left. The usage
+  says how many tokens were found (`prompt_tokens_details.cached_tokens`) only where the request has a `cache_salt`. By how
+  soon its first token comes, a caller can still tell whether a prompt that begins as its own was run before in the same
+  scope.
+- An answer, or the reading of a prompt, may take longer than the 60 seconds for which a machine's room is given to a request:
+  it then goes on after the tokens it has, in the same stream.
 - A client that closes its connection ends only its own request: the stage finishes the step it is on (a prompt's chunk) and
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.

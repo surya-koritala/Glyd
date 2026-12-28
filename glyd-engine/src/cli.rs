@@ -1198,23 +1198,32 @@ fn table_check(model: &str, layout: Option<Layout>) -> Done<()> {
 }
 
 /// What a command does with the degrade steps the ladder asks about (src/plan.rs `ladder`): take them (`--yes`, or `GLYD_DEGRADE=yes`), ask (a terminal, `run` alone;
-/// the default), or refuse (`GLYD_DEGRADE=no`, or no one to ask: `serve`, the service, a run with no terminal).
+/// the default), or refuse (`GLYD_DEGRADE=no`, or no one to ask: `serve`, the service, a run with no terminal). `GLYD_DEGRADE=experts` is `glyd code`'s word to the
+/// servers it starts: the steps it takes with no question (`plan::taken_for_an_agent`), as the plan is when the model loads, and no other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Degrade {
     Take,
+    Experts,
     Ask,
     Refuse,
 }
 
-/// `yes`: the flag `--yes`; `config`: GLYD_DEGRADE's value (`yes`, `ask`, `no`); `can_ask`: this command may stop for an answer and has a terminal for it.
+/// The value of `GLYD_DEGRADE` that is `Degrade::Experts`.
+pub(crate) const EXPERTS: &str = "experts";
+
+/// `yes`: the flag `--yes`; `config`: GLYD_DEGRADE's value (`yes`, `ask`, `no`, `experts`); `can_ask`: this command may stop for an answer and has a terminal for it.
 pub(crate) fn degrade_decision(yes: bool, config: Option<&str>, can_ask: bool) -> Degrade {
     match (yes, config.map(str::to_ascii_lowercase).as_deref()) {
         (true, _) | (_, Some("yes" | "y" | "true" | "1")) => Degrade::Take,
         (_, Some("no" | "n" | "false" | "0" | "refuse")) => Degrade::Refuse,
+        (_, Some(EXPERTS)) => Degrade::Experts,
         _ if can_ask => Degrade::Ask,
         _ => Degrade::Refuse,
     }
 }
+
+/// How a load that was refused for want of a yes says it (`degrade_gate`): what a program that started the server knows it by.
+pub(crate) const NEED_YOUR_WORD: &str = "the steps above, which need your word";
 
 /// Before the model is loaded: the ladder from the level asked for (src/plan.rs), said in the first lines where a step is taken, and the steps the user must agree to
 /// asked about (a step over a third of the speed, experts in the computer's memory that are copied in, or, where no level was named, a lower level): taken
@@ -1223,6 +1232,19 @@ pub(crate) fn degrade_decision(yes: bool, config: Option<&str>, can_ask: bool) -
 /// status `run` gave before the ladder, so a program that started the engine can run the model another way). `interactive`: `run`, which may ask.
 /// Returns the arguments and level the load goes on with: the lower level a step took, else those it was given.
 pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &Asked, interactive: bool, ui: &RefCell<Ui>) -> Done<(Args, Option<Layout>)> {
+    gate_by(std::env::var("GLYD_DEGRADE").ok().as_deref(), a, model, layout, how, interactive, ui)
+}
+
+/// `degrade_gate`, by the value `word` of GLYD_DEGRADE.
+fn gate_by(
+    word: Option<&str>,
+    a: &Args,
+    model: &str,
+    layout: Option<Layout>,
+    how: &Asked,
+    interactive: bool,
+    ui: &RefCell<Ui>,
+) -> Done<(Args, Option<Layout>)> {
     let same = || Ok((a.clone(), layout));
     // (the CPU backend, asked for: its one level is no GPU's ladder; `load_cpu` plans it in the computer's memory)
     if crate::plan::device_asked(a)?.is_some_and(crate::plan::RunsOn::in_host) {
@@ -1246,7 +1268,7 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
         return same();
     }
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a).unwrap_or(1) } else { 1 };
-    let Some((_, target, devs, reach)) = crate::plan::sizing_inputs(a, &machine, true) else { return same() };
+    let Some((main, target, devs, reach)) = crate::plan::sizing_inputs(a, &machine, true) else { return same() };
     // (the context wanted: `--context`, or `--ctx`, its other name)
     let want = a.flag("context").or(a.flag("ctx")).and_then(|c| c.parse().ok()).unwrap_or_else(|| row.default_ctx.unwrap_or(LOSSY_CTX).min(sh.max_ctx));
     let size = |l: &'static str, ctx: usize| {
@@ -1285,8 +1307,13 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     }
     let chosen = ladder.plan.as_ref().map(|p| p.level).unwrap_or(asked);
     let can_ask = interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let take = match degrade_decision(a.has("yes"), std::env::var("GLYD_DEGRADE").ok().as_deref(), can_ask) {
+    let take = match degrade_decision(a.has("yes"), word, can_ask) {
         Degrade::Take => true,
+        // (this plan, not the one that `glyd code` made before: another program may have taken memory since)
+        Degrade::Experts => {
+            let pace = ladder.plan.as_ref().and_then(|p| crate::plan::pace_of(p, &sh, &machine, main, model, !a.has("machine")));
+            ladder.for_an_agent(pace)
+        }
         Degrade::Ask => {
             eprint!("Take these steps? [y/N] ");
             let mut answer = String::new();
@@ -1298,9 +1325,9 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     if !take {
         return Err(Refusal::unsupported(
             if chosen == asked {
-                format!("{name} loads at the {asked} level on this machine only with the steps above, which need your word")
+                format!("{name} loads at the {asked} level on this machine only with {NEED_YOUR_WORD}")
             } else {
-                format!("{name} does not load at the {asked} level on this machine; it loads at {chosen} with the steps above, which need your word")
+                format!("{name} does not load at the {asked} level on this machine; it loads at {chosen} with {NEED_YOUR_WORD}")
             },
             if chosen == asked {
                 "Take them: add --yes (or set GLYD_DEGRADE=yes)".to_string()
@@ -3193,6 +3220,14 @@ pub(crate) fn no_gpu_here() -> bool {
     }
 }
 
+/// The line that says a model runs on the CPU backend: in plain words what a Mac's GPU lacks for it (`lacks`), where that is why, else `why`.
+fn on_the_cpu_line(name: &str, lacks: Option<&str>, why: &str) -> String {
+    match lacks {
+        Some(l) => format!("{name} runs on the processor, which is slower: {l}."),
+        None => format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS),
+    }
+}
+
 /// MODEL in the computer's memory: on a Mac's GPU where the Metal backend runs it (src/runtime/metal), else on the CPU backend (src/runtime/cpu.rs),
 /// where no GPU was found or `--device` asks for it. At penguin the release's own files as stored; at a lossy level its packs, multiplied as they are on
 /// the Mac's GPU, decoded to bf16 on the CPU (hummingbird is an NVIDIA GPU's: refused, naming the run that loads it). Planned in the computer's memory
@@ -3258,8 +3293,14 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && !packed && crate::quantized::native_held(p).is_some());
-    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
+    let made = Some(Path::new(&base)).filter(|p| native.is_some() || !packed && crate::quantized::lossy_source(&p.to_string_lossy()).is_some());
+    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, made) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, held, users).map_err(|why| crate::plan::cpu_refusal(&name, &why, asked, users))?;
+    // (a Mac whose GPU does not run this model or level: which part of it, in words)
+    let lacks = match crate::plan::device_asked(a)? {
+        None if metal.is_none() => crate::plan::metal_lacks(&c, crate::plan::HostWeights::of(layout, saved.is_some(), true)),
+        _ => None,
+    };
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
@@ -3270,7 +3311,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     };
     match &metal {
         Some(g) => ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels).", g.name)),
-        None => ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS)),
+        None => ui.borrow_mut().line(&on_the_cpu_line(&name, lacks.as_deref(), &why)),
     }
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
     let line = match packed {
@@ -5926,6 +5967,21 @@ mod tests {
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
     }
 
+    /// On a Mac whose GPU lacks a kind of the model's layers the line names that kind, once, and what happens instead; it said that no GPU was found. Anywhere
+    /// else it says why as before.
+    #[test]
+    fn a_mac_says_why_a_model_runs_on_its_processor() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+        let h: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+        let lacks = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
+        let line = on_the_cpu_line("m", Some(&lacks), "no GPU was found");
+        assert!(line.starts_with("m runs on the processor, which is slower: a Mac's GPU does not run "), "{line}");
+        assert!(line.matches("several routers").count() == 1 && line.ends_with('.') && !line.contains('\n'), "{line}");
+        assert!(!line.contains("no GPU was found"), "{line}");
+        assert!(on_the_cpu_line("m", None, "no GPU was found").ends_with("(no GPU was found)."));
+    }
+
     /// The CPU backend does not hold exact replies: `--exact-replies` there is refused in words that name the backend and the flag to leave out, for `serve` and
     /// `run`, before the model's weights are read. Before, the server started, said `Exact replies: a request's reply is the same bits alone, beside other
     /// requests` and `/v1/glyd/info` said true, and nothing there held it. A Mac's GPU holds them, checked as the weights are loaded: it goes on to them.
@@ -6289,6 +6345,44 @@ mod tests {
         );
         assert!(heard.contains(&format!("Name a level to hold it: {}:linnet", crate::plan::typed_name(m))), "{heard}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `glyd code` says a model with part of its experts in the computer's memory before it loads it, and its server takes that step by the plan of the load, not by the
+    /// one that was said (`GLYD_DEGRADE=experts`). From two releases' recorded headers, at wren: Nemotron 3.5 Lightning on the 16 GB preset is experts alone, at 71
+    /// tokens a second, and is taken. On the 8 GB one, as where another program took the rest since, its experts are copied as they are read and nobody knows the
+    /// speed; Qwen3.8-27B on the 16 GB one has whole layers there: each is refused, in the words of a server with no word at all. A `no` refuses all three, a `yes`
+    /// takes them.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn what_glyd_code_said_of_a_model_is_held_to_when_it_loads() {
+        let release = |tag: &str, header: &str| {
+            let v: serde_json::Value = serde_json::from_str(header).unwrap();
+            let dir = dir_with(tag, v["config"].as_str().unwrap());
+            crate::sizes::Table::expand(&crate::sizes::groups_of(&v).unwrap()).write(&dir.join(crate::sizes::GGUF_TENSORS));
+            dir
+        };
+        let moe = release("said-lightning", include_str!("../tests/fixtures/headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json"));
+        let dense = release("said-dense", include_str!("../tests/fixtures/headers/Qwen3.8-27B.json"));
+        let gate = |word: Option<&str>, dir: &std::path::Path, machine: &str| {
+            let m = dir.to_str().unwrap();
+            let model = format!("{m}:wren");
+            let words = ["serve", model.as_str(), "--users", "2", "--context", "32768", "--machine", machine];
+            let ui = RefCell::new(Ui::listening());
+            let a = Args::from(words.iter().map(|s| s.to_string()));
+            let r = tagged(&a).and_then(|(a, l, how)| gate_by(word, &a, m, l, &how, false, &ui).map(|x| x.1));
+            r.map_err(|r| (r.code, r.to_string()))
+        };
+        let taken = Ok(levels::layout_of("wren"));
+        for (dir, machine, by_glyd_code) in [(&moe, "rtx4080s", true), (&moe, "rtx4060-laptop", false), (&dense, "rtx4080s", false)] {
+            let asks = gate(None, dir, machine);
+            assert!(asks.as_ref().is_err_and(|(code, why)| *code == CANNOT && why.contains(NEED_YOUR_WORD)), "{machine}: {asks:?}");
+            assert_eq!(gate(Some("experts"), dir, machine), if by_glyd_code { taken.clone() } else { asks.clone() }, "{machine}");
+            assert_eq!(gate(Some("no"), dir, machine), asks, "{machine}");
+            assert_eq!(gate(Some("yes"), dir, machine), taken, "{machine}");
+        }
+        for dir in [moe, dense] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A model given as a GGUF repo's file, read from a folder of the cache: the line that says which lossy level a run takes names it as it was given, with
@@ -6881,6 +6975,7 @@ mod tests {
         assert_eq!(degrade_decision(false, Some("ask"), false), Refuse);
         assert_eq!(degrade_decision(false, Some("no"), true), Refuse, "the config says never");
         assert_eq!(degrade_decision(true, Some("no"), true), Take, "the flag is this run's word");
+        assert_eq!(degrade_decision(false, Some("experts"), true), Experts, "glyd code's word to its servers");
     }
 
     /// The plan of a model on a GPU is a status 3 wherever it fails for the computer or the model (not for what the user typed): the memory, the context, the shape.

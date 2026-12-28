@@ -103,7 +103,7 @@ impl Config {
             .map_err(security_fs)
     }
 }
-fn security_fs(_: impl std::fmt::Display) -> String {
+pub(crate) fn security_fs(_: impl std::fmt::Display) -> String {
     "PRIVATE_STATE_REQUIRED: unsafe or existing state refused".into()
 }
 pub fn read<T: DeserializeOwned>(directory: &PrivateDir, name: &str) -> Result<T> {
@@ -232,6 +232,8 @@ pub enum Command {
         text: String,
     },
     Standing,
+    /// The cluster as this coordinator sees it, left in its directory (`api::status`).
+    View,
     Drain,
     Stop,
     /// `Stop`, for a daemon that is started again at once.
@@ -478,6 +480,24 @@ pub fn run(args: &[OsString]) -> Result<()> {
     {
         return crate::up::join(&paths.state, rest);
     }
+    if let [cmd, rest @ ..] = args
+        && cmd == "status"
+    {
+        let json = match rest {
+            [] => false,
+            [flag] if flag == "--json" => true,
+            _ => return Err("status takes --json, and --state-dir".into()),
+        };
+        // (a daemon's own directory: what it says of itself, as before)
+        if json || crate::api::status::is_ours(&paths.state) || !paths.state.exists() {
+            return crate::api::status::run(&paths.state, json);
+        }
+    }
+    let own = [OsString::from("cluster"), "status".into()];
+    let args = match args {
+        [cmd] if cmd == "status" => &own,
+        args => args,
+    };
     let [prefix, rest @ ..] = args else {
         return Err(USAGE.into());
     };

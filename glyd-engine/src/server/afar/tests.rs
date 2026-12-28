@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 /// What the pretended cluster does with its next run in place of running it to its end.
 enum Act {
+    /// No machine takes it.
+    Refuses(Fault),
     /// So many tokens are made, then this happens.
     Then(usize, Fault),
     /// It forgets this many of the reply's last tokens as the run begins: the fault the checks must see.
@@ -33,12 +35,16 @@ struct Pretend {
     began: Mutex<(u64, Vec<u32>)>,
     admits: Mutex<VecDeque<Fault>>,
     asked: Mutex<Vec<String>>,
+    /// The scopes that asked before, whose prompts are held but for their last token.
+    scopes: Mutex<std::collections::BTreeSet<u64>>,
     /// Each token takes so long.
     slow: Duration,
     left: AtomicU32,
 }
 
 const TOKEN: &str = "a-token-of-the-cluster";
+/// What a machine of the cluster says where it reaches no coordinator.
+const NOBODY: &str = "the machine that coordinates did not answer, see `glyd cluster status`";
 
 impl Pretend {
     fn new(next: Next, run: usize, acts: Vec<Act>) -> Pretend {
@@ -50,6 +56,7 @@ impl Pretend {
             began: Default::default(),
             admits: Default::default(),
             asked: Default::default(),
+            scopes: Default::default(),
             slow: Duration::ZERO,
             left: AtomicU32::new(0),
         }
@@ -90,23 +97,35 @@ impl Afar for Pretend {
         self.acts.lock().unwrap().iter().find_map(|a| if let Act::Then(0, f) = a { Some(f.clone()) } else { None }).map_or(Ok(()), Err)
     }
 
+    fn view(&self) -> std::result::Result<Vec<u8>, Fault> {
+        self.ready().map(|()| b"{\"machines\":[]}".to_vec())
+    }
+
     fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> std::result::Result<Finish, Fault> {
         if ask.token != TOKEN {
             return Err(Fault::new(Why::Denied, "no token of this cluster"));
+        }
+        let act = self.acts.lock().unwrap().pop_front();
+        if let Some(Act::Refuses(f)) = act {
+            return Err(f);
         }
         self.runs.lock().unwrap().push((ask.made.len(), ask.most));
         if ask.made.is_empty() {
             *self.began.lock().unwrap() = (ask.seed, ask.prompt.to_vec());
         }
+        // (a run that goes on holds the reply too: no count of a prompt's)
+        let held = if ask.made.is_empty() { ask.prompt.len() - 1 } else { ask.prompt.len() + ask.made.len() };
+        if !self.scopes.lock().unwrap().insert(ask.scope) {
+            ask.kept.store(held as u32, Ordering::Relaxed);
+        }
         let mut sofar = ask.made.to_vec();
-        let act = self.acts.lock().unwrap().pop_front();
         let (until, then) = match act {
             Some(Act::Then(n, f)) => (n, Some(f)),
             Some(Act::Forgets(n)) => {
                 sofar.truncate(sofar.len().saturating_sub(n));
                 (usize::MAX, None)
             }
-            None => (usize::MAX, None),
+            Some(Act::Refuses(_)) | None => (usize::MAX, None),
         };
         for n in 0..ask.most.min(self.run) {
             if n == until {
@@ -314,6 +333,33 @@ fn a_reply_goes_on_over_runs_and_lost_machines_in_every_api() {
     }
 }
 
+/// A request's `cache_salt` goes to the cluster with each of its runs as a digest, another for each, and the usage says what the first run found, only to a request that
+/// has one.
+#[test]
+fn a_cache_salt_is_the_runs_scope_and_its_usage_says_what_was_held() {
+    let s = site("scope", drawn(61, 7, vec![]));
+    let ask = |s: &Site, salt: &str| {
+        let body = format!(r#"{{"prompt":"Hello there","max_tokens":20,"seed":7{salt}}}"#);
+        let (status, _, got) = post(s, "/v1/completions", &body);
+        assert_eq!(status, 200, "{got}");
+        let usage = json::parse(&got).unwrap();
+        let found = at(&usage, &["usage"]).get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")).map(|v| f64_of(v) as usize);
+        (found.filter(|n| *n > 0), f64_of(at(&usage, &["usage", "prompt_tokens"])) as usize)
+    };
+    let (a, b) = (r#","cache_salt":"tenant-a""#, r#","cache_salt":"tenant-b""#);
+    let (_, prompt) = ask(&s, "");
+    assert_eq!(ask(&s, "").0, None, "a request without a salt is told what was held");
+    assert_eq!((ask(&s, a).0, ask(&s, b).0), (None, None), "a salt's first request finds something");
+    assert_eq!((ask(&s, a).0, ask(&s, b).0), (Some(prompt - 1), Some(prompt - 1)));
+    let scopes = s.cluster.scopes.lock().unwrap().clone();
+    assert_eq!((scopes.len(), scopes.contains(&0)), (3, true), "{scopes:?}");
+    // The first run finds nothing and is lost before its first token: what the next one finds is not the reply's. One that no machine took is not the first.
+    let s = site("scope-lost", drawn(61, 7, vec![Act::Then(0, lost())]));
+    assert_eq!(ask(&s, a).0, None, "the second run's count is told");
+    s.cluster.acts.lock().unwrap().push_back(Act::Refuses(Fault::new(Why::NotReady, "a machine loads")));
+    assert_eq!(ask(&s, a).0, Some(prompt - 1));
+}
+
 /// The reply above is read by a check that sees a token dropped at a join: the same with that fault planted is another reply.
 #[test]
 fn a_token_dropped_at_a_join_is_seen() {
@@ -376,7 +422,7 @@ fn a_request_waits_for_a_model_that_loads_and_is_told_why_not() {
             (false, Fault::new(Why::Failed, "out of memory on 10.0.0.2"), "model_not_ready", 10, false),
             (true, Fault::new(Why::Failed, "out of memory on 10.0.0.2"), "model_not_ready", 10, false),
             (false, Fault::new(Why::Busy, "8 answers run and 16 wait"), "busy", 1, false),
-            (false, Fault::new(Why::Unreachable, "10.0.0.1 does not answer"), "machine_unreachable", 5, true),
+            (false, Fault::new(Why::Unreachable, NOBODY), "machine_unreachable", 5, true),
         ] {
             let s = site("never", drawn(9, 100, (0..2000).map(|_| Act::Then(0, fault.clone())).collect()));
             let t = Instant::now();
@@ -448,7 +494,7 @@ fn a_token_is_asked_of_the_cluster_before_the_body() {
     assert_eq!(say(s.at, "GET", "/v1/models", &[("Origin", "https://example.com"), ("Authorization", &format!("Bearer {TOKEN}"))], "").0, 403);
     // (no coordinator for a moment: the request waits for the next one)
     let s = site("nobody", drawn(5, 100, vec![]));
-    s.cluster.admits.lock().unwrap().extend((0..5).map(|_| Fault::new(Why::Unreachable, "10.0.0.1 does not answer")));
+    s.cluster.admits.lock().unwrap().extend((0..5).map(|_| Fault::new(Why::Unreachable, NOBODY)));
     assert_eq!(post(&s, path, &body).0, 200);
     let s = site("forbidden", drawn(5, 100, vec![]));
     s.cluster.admits.lock().unwrap().push_back(Fault::new(Why::Forbidden, "this token may not ask for replies"));
@@ -670,4 +716,38 @@ fn a_faults_words_say_its_code_and_its_wait() {
         assert_eq!(after_of(other), None, "{other}");
     }
     assert_eq!(code_of("the server's maximum context length"), None);
+}
+
+/// The cluster itself, for a program: with a token of the cluster's alone, as the machine that coordinates says it, or why nothing says it now.
+#[test]
+fn the_cluster_is_shown_to_who_holds_a_token() {
+    let s = site("shown", drawn(5, 100, vec![]));
+    let bearer = format!("Bearer {TOKEN}");
+    assert_eq!(say(s.at, "GET", "/v1/cluster", &[], "").0, 401);
+    assert_eq!(say(s.at, "GET", "/v1/cluster", &[("Authorization", "Bearer another-token")], "").0, 401);
+    let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    assert_eq!((status, body.as_str()), (200, "{\"machines\":[]}"));
+    assert!(head.contains("application/json"), "{head}");
+    assert_ne!(say(s.at, "POST", "/v1/cluster", &[("Authorization", &bearer)], "{}").0, 200);
+    // (its right has ended since: the yes kept for the body shows nothing)
+    s.cluster.admits.lock().unwrap().push_back(Fault::new(Why::Denied, "this token has ended"));
+    let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    assert!(status == 401 && head.contains("www-authenticate: bearer") && !body.contains("machines"), "{status} {head} {body}");
+    let s = site("unseen", drawn(5, 100, vec![Act::Then(0, Fault::new(Why::Unreachable, NOBODY))]));
+    let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    assert!(status == 503 && head.contains("retry-after: 5") && body.contains(NOBODY), "{status} {head} {body}");
+}
+
+/// Where no coordinator answers, a client is told that and where to look, with a key and, by `/ready`, without one; the server adds nothing of its own, an address least of all.
+#[test]
+fn a_client_is_told_where_to_look_and_no_address() {
+    let nobody = || vec![Act::Then(0, Fault::new(Why::Unreachable, NOBODY))];
+    let words = format!("No machine that coordinates the cluster is reached: {NOBODY}; try again in 5 s");
+    let (status, _, body) = say(site("unready", drawn(5, 100, nobody())).at, "GET", "/ready", &[], "");
+    assert_eq!((status, body), (503, format!("{{\"status\":\"machine_unreachable\",\"message\":\"{words}\"}}")));
+    let bearer = format!("Bearer {TOKEN}");
+    let (status, _, body) = say(site("unshown", drawn(5, 100, nobody())).at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");
+    let v = json::parse(&body).unwrap();
+    assert_eq!((status, at(&v, &["error", "message"]).as_str()), (503, Some(words.as_str())), "{body}");
+    assert!(!body.contains("127.0.0.1"), "{body}");
 }

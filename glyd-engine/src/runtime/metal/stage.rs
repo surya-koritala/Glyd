@@ -84,19 +84,19 @@ impl StageEngine for MetalStage {
 
     fn layer_costs(&self) -> (Vec<(usize, usize, usize)>, usize, usize, usize) {
         let (layers, embed, head) = self.m.layer_costs();
-        (layers.into_iter().map(|(w, kv)| (w, kv, 0)).collect(), embed, head, 0)
+        (layers, embed, head, 0)
     }
 
     fn state_bytes(&self) -> usize {
-        0
+        self.m.slot_bytes().1 as usize
     }
 
     fn allocated(&self) -> Vec<(&'static str, Value)> {
         let g = super::probe();
-        let (weights, kv) = (self.m.weights_bytes() as u64, self.m.cache_bytes());
-        // (the process's bytes on the GPU, Metal's count: the rest beyond the weights and the keys and values is the scratch; the parts sum to the whole)
-        let scratch = g.as_ref().map_or(0, |g| g.allocated).saturating_sub(weights + kv);
-        let engine = weights + kv + scratch;
+        let (weights, (kv, states)) = (self.m.weights_bytes() as u64, self.m.cache_bytes());
+        // (the process's bytes on the GPU, Metal's count: the rest beyond the weights, the keys and values and the states is the scratch; the parts sum to the whole)
+        let scratch = g.as_ref().map_or(0, |g| g.allocated).saturating_sub(weights + kv + states);
+        let engine = weights + kv + states + scratch;
         // (the GPU's room as an NVIDIA member's is said: its memory in all the working set, free what a stage may take of the computer's available memory)
         let avail = crate::os::meminfo()
             .unwrap_or_default()
@@ -108,7 +108,7 @@ impl StageEngine for MetalStage {
         vec![
             ("weights_bytes", n(weights)),
             ("kv_bytes", n(kv)),
-            ("state_bytes", n(0)),
+            ("state_bytes", n(states)),
             ("scratch_bytes", n(scratch)),
             ("engine_bytes", n(engine)),
             ("peak_bytes", n(engine)),
@@ -141,7 +141,7 @@ impl StageEngine for MetalStage {
     }
 
     fn session_bytes(&self) -> (u64, u64) {
-        (self.m.kv_bytes_per_slot(), 0)
+        self.m.slot_bytes()
     }
 
     fn capacity(&self) -> usize {
@@ -154,6 +154,13 @@ impl StageEngine for MetalStage {
 
     fn rewind(&mut self, _keep: usize) -> Result<()> {
         err("keep_previous: no verify chunks on the Metal backend yet")
+    }
+
+    /// (every layer's keys and values are the whole context's, and no layer has a state: any place before the end is as good as the end)
+    fn resume(&mut self, keep: usize) -> Result<usize> {
+        self.head.clear();
+        self.m.back_to(self.slot, keep)?;
+        Ok(keep)
     }
 
     fn verify_rows(&mut self, _tokens: &[u32], _at: usize, _io: &mut Vec<u16>, _head: usize) -> Result<()> {

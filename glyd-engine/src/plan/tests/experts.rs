@@ -611,6 +611,27 @@ fn a_named_level_of_the_bolt_release_is_that_level_or_a_refusal() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// The pace that a load is held to (`pace_of`, the gate's) is the one that `fit` says of the same plan, which `glyd code` read before it: Nemotron 3.5 Lightning's
+/// release (its recorded header) on the 16 GB preset, and none on the 8 GB one, whose experts are copied as they are read.
+#[test]
+fn the_pace_of_a_plan_is_what_fit_says_of_it() {
+    let name = "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16";
+    let (config, table) = recorded_release(name);
+    let dir = model_dir("lightning-pace", name, &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    for (machine, known) in [("rtx4080s", true), ("rtx4060-laptop", false)] {
+        let model = format!("{}:wren", dir.to_str().unwrap());
+        let words = ["fit", &model, "--users", "2", "--context", "32768", "--machine", machine, "--json"];
+        let (f, said) = (planned(&args(&words)).unwrap(), fit_report(&args(&words)).unwrap().json);
+        let ladder = f.ladder.as_ref().expect("a ladder");
+        let pace = pace_of(ladder.plan.as_ref().expect("a plan"), &f.shape, &f.machine, 0, &f.model, false);
+        assert_eq!(pace.map(|p| (p * 10.0).round() / 10.0), said["tokens_per_second"].as_f64(), "{machine}");
+        assert_eq!((pace.is_some(), ladder.for_an_agent(pace)), (known, known), "{machine}: {}", ladder.text());
+        assert!(ladder.needs_confirmation(), "{machine}: {}", ladder.text());
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 /// `fit` says the policy the server takes for the experts the GPU does not hold, by the server's own decision (`CachePlan::copies`), and gives no
 /// speed where they are copied. Nemotron 3.5 Bolt's release (its recorded header) on the 16 GB preset, 56 GiB of memory free: at linnet and wren the
 /// memory holds the experts (42.4 and 34.7 GiB) and not the CPU's copies besides, the server copies every miss, and `fit` says so: the placement's

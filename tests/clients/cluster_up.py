@@ -8,9 +8,10 @@ little of the GPU free that the planner puts a part of the model on each.
     python3 tests/clients/cluster_up.py --glyd GLYD --engine STARLINGS --model MODEL [--machines 2] -- \\
         python3 tests/clients/cluster_check.py --key-file {key} --letters {letters} {urls}
 
-`{key}`, `{urls}`, `{url1}` (the first machine's), `{url2}`..., `{letters}` in the command are filled in. `--fault forget` plants one: each run that goes on with a reply has
-lost the reply's last token; `--fault key-ends` another: the API's key, good for half a minute at a time here, is not renewed. The command's exit status is this program's; 97
-where that is 0 and a run was lost although every machine was there.
+`{key}`, `{urls}`, `{url1}` (the first machine's), `{url2}`..., `{letters}`, `{states}` (each machine's directory), `{pages}` (the address of each machine's page) and `{glyd}`
+in the command are filled in. `--fault forget` plants one: each run that goes on with a reply has lost the reply's last token; `--fault key-ends` another: the API's key, good
+for half a minute at a time here, is not renewed. `--lose` ends the last machine once the command is done, and runs it again with `--lost`. The command's exit status is this
+program's; 97 where that is 0 and a run was lost although every machine was there.
 """
 import argparse
 import json
@@ -33,6 +34,7 @@ p.add_argument("--ctx", type=int, default=4096)
 p.add_argument("--drafts", type=int, default=0)
 p.add_argument("--sessions", type=int, help="the requests the cluster runs at once; its own choice where it is left out")
 p.add_argument("--fault", choices=["forget", "key-ends"])
+p.add_argument("--lose", action="store_true")
 p.add_argument("--wait", type=int, default=180, help="the seconds until the cluster must serve")
 p.add_argument("command", nargs="+")
 args = p.parse_args()
@@ -117,7 +119,10 @@ for k, free in enumerate(frees):
     os.mkdir(os.path.join(root, f"gpu{k + 1}"))
     driver = os.path.join(root, f"gpu{k + 1}", "nvidia-smi")
     with open(driver, "w") as f:
-        f.write(f"#!/bin/sh\nprintf 'NVIDIA L4, 8.9, 24576, {free}, 580.0\\n'\n")
+        f.write(
+            f"#!/bin/sh\ncase \"$1\" in\n  *utilization.gpu*) echo 'NVIDIA L4, 24576, {free}, {30 + k}, 41, 22.70';;\n"
+            f"  *) echo 'NVIDIA L4, 8.9, 24576, {free}, 580.0';;\nesac\n"
+        )
     os.chmod(driver, 0o755)
 # (a key that is good for half a minute at a time: every check that lasts longer needs it renewed)
 env["STARLINGS_TEST_KEY_SECONDS"] = "30"
@@ -127,12 +132,14 @@ if args.fault == "key-ends":
     env["STARLINGS_TEST_KEY_ENDS"] = "1"
 base = ports()
 env["STARLINGS_TEST_PORT_BASE"] = str(base)
+# (the command's own environment, in which `glyd cluster status` finds this cluster's ports)
+told = {**os.environ, "STARLINGS_TEST_PORT_BASE": str(base)}
 running = []
 
 
 def start(k, words, front=None):
     who = f"machine{k}"
-    own = {**env, "PATH": os.path.join(root, f"gpu{k}") + os.pathsep + env["PATH"], **({"STARLINGS_TEST_FRONT_PORT": str(front)} if front else {})}
+    own = {**env, "STARLINGS_TEST_NAME": who, "PATH": os.path.join(root, f"gpu{k}") + os.pathsep + env["PATH"], **({"STARLINGS_TEST_FRONT_PORT": str(front)} if front else {})}
     log = os.path.join(root, f"{who}.log")
     engine = ["--engine", args.engine] if args.engine else []
     with open(log, "w") as out:
@@ -184,7 +191,7 @@ try:
     until("the first machine hears others", lambda: "this machine hears those that ask" in read(first_log))
     fronts = {}
     for k in reversed(range(1, args.machines)):  # (each is given the last free place)
-        fronts[k] = base + 49 + k
+        fronts[k] = base + 9 + 2 * k  # (its page is at the next port)
         # (the last machine to come names no model, and takes the files from the first one)
         named = ["--model", NAMED] if k > 1 or args.machines == 2 else ["--from-first"]
         c, log = start(k + 1, ["join", "--at", f"127.0.0.1:{base + 2}", *named], fronts[k])
@@ -199,10 +206,12 @@ try:
     until("the cluster", lambda: "READY: open " in read(first_log))
     for k in range(1, args.machines):
         until("a machine's API", lambda: "The cluster's API is " in read(os.path.join(root, f"machine{k + 1}.log")), 30)
-    fill = {"key": [os.path.join(root, "machine1", "coordinator", "api-key")], "urls": urls, "letters": [str(FIRST), str(COUNT)]}
+    pages = [re.search(r"http://\S+/#k=[0-9a-f]+", read(os.path.join(root, f"machine{k + 1}.log")))[0] for k in range(args.machines)]
+    fill = {"key": [os.path.join(root, "machine1", "coordinator", "api-key")], "urls": urls, "letters": [str(FIRST), str(COUNT)], "glyd": [args.glyd]}
+    fill.update(states=[os.path.join(root, f"machine{k + 1}") for k in range(args.machines)], pages=pages)
     fill.update({f"url{i + 1}": [u] for i, u in enumerate(urls)})
     command = [w for word in args.command for w in (fill.get(word[1:-1], [word]) if word[:1] == "{" else [word])]
-    status = subprocess.run(command).returncode
+    status = subprocess.run(command, env=told).returncode
     dead = [c for c in running if c.poll() is not None]
     if dead:
         print("a machine of the cluster ended under the check", file=sys.stderr)
@@ -210,6 +219,11 @@ try:
     elif lost():
         print(f"FAIL no_run_is_lost_while_every_machine_is_there: {lost()} runs got no connection from one machine to the next, and were asked for again")
         status = status or 97
+    if args.lose and not status:
+        last = running.pop(1)  # (they came in the order of their places from the end)
+        last.send_signal(signal.SIGINT)
+        last.wait(60)
+        status = subprocess.run([*command, "--lost"], env=told).returncode
 except Exception as e:
     print(e, file=sys.stderr)
 finally:

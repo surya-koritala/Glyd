@@ -2222,6 +2222,12 @@ pub fn metal_choice(
     }
 }
 
+/// Why this Mac's GPU does not run the model of config `c` with its weights held as `held` says, in words: the kinds of its layers that have no kernel there, or
+/// its level. None where it does, and on a computer with no Apple GPU.
+pub fn metal_lacks(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Option<String> {
+    crate::runtime::metal::probe().and_then(|_| metal_runs(c, held).err())
+}
+
 /// Whether the Metal backend runs the model of config `c` with its weights held as `held` says, or why not, in words.
 fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Result<(), String> {
     use crate::weights::Layout;
@@ -2234,12 +2240,14 @@ fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Res
 
 /// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
 /// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are bf16, half the CPU backend's (`cpu_bytes`). The release's tensors say
-/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`. An MLX checkpoint held as stored takes what its
+/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`; a directory made of quantized weights holds bf16
+/// whatever its config says. An MLX checkpoint held as stored takes what its
 /// codes, scales and biases do (`Shape::held`).
 pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
     let dtype = |m: &serde_json::Map<String, serde_json::Value>| m.get("torch_dtype").or(m.get("dtype")).and_then(|v| v.as_str()).map(str::to_string);
     let bf16 = match dir.and_then(crate::runtime::metal::wide_matrices) {
         Some(wide) => !wide,
+        None if dir.is_some_and(|d| crate::quantized::lossy_source(&d.to_string_lossy()).is_some()) => true,
         None => dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16"),
     };
     // (a tied head that the release's file stores beside the embedding all the same, as Qwen3-0.6B's does: the backend holds the one matrix for both,
@@ -2247,7 +2255,9 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let tied = [&c.text, &c.top].iter().any(|m| m.get("tie_word_embeddings").and_then(|v| v.as_bool()) == Some(true));
     let head = if tied && (sh.head - sh.embed).abs() < 1.0 { 0.0 } else { sh.head };
     let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
-    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, ..sh.clone() }
+    // (its recurrent states at the positions it keeps at once: the last pass's two and the marked one's)
+    let state = sh.state * crate::runtime::metal::STATE_SETS as f64;
+    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, state, ..sh.clone() }
 }
 
 /// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an
@@ -3269,6 +3279,29 @@ pub enum StepKind {
     LowerLevel,
 }
 
+impl StepKind {
+    /// Its name in `fit --json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            StepKind::ShorterContext => "shorter_context",
+            StepKind::ExpertsInRam => "experts_in_ram",
+            StepKind::DenseInRam => "dense_in_ram",
+            StepKind::LowerLevel => "lower_level",
+        }
+    }
+}
+
+/// The slowest that `glyd code` offers a model at, or loads one at with no question, tokens a second as the planner says them. An edit with a word on it is about a
+/// thousand tokens, which is a minute at this speed, and a task has several of them.
+pub const AGENT_PACE: f64 = 15.0;
+
+/// Whether `glyd code` takes a step of the ladder (`kind`: `StepKind::name`) without the user's yes: one that nobody is asked about (`asked`), or part of the experts in
+/// the computer's memory at a cost that the planner knows (`priced`), where the plan keeps `AGENT_PACE` all the same (`pace`: its tokens a second). Whole layers there,
+/// and a lower level, are the user's to take. It is read of the plan that `glyd code` makes, and again of the one that its server then loads (`Ladder::for_an_agent`).
+pub fn taken_for_an_agent(kind: &str, asked: bool, priced: bool, pace: Option<f64>) -> bool {
+    !asked || kind == StepKind::ExpertsInRam.name() && priced && pace.is_some_and(|p| p >= AGENT_PACE)
+}
+
 /// One step of the ladder: what it does, what it costs of the speed (percent, negative where it is faster), and whether it is asked about first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -3315,6 +3348,11 @@ impl Ladder {
         self.steps.iter().any(|s| s.confirm)
     }
 
+    /// Whether `glyd code` takes every step of it with no question (`taken_for_an_agent`), its plan at `pace` tokens a second (`pace_of`).
+    pub fn for_an_agent(&self, pace: Option<f64>) -> bool {
+        self.steps.iter().all(|s| taken_for_an_agent(s.kind.name(), s.confirm, !s.unpriced, pace))
+    }
+
     /// The ladder as `fit --json` has it: every step with its cost, and the plan it loads (`degrade` of `glyd-plan/1`).
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -3327,12 +3365,7 @@ impl Ladder {
             "named": self.named,
             "lower": self.lower.map(|l| l.0),
             "steps": self.steps.iter().map(|s| serde_json::json!({
-                "kind": match s.kind {
-                    StepKind::ShorterContext => "shorter_context",
-                    StepKind::ExpertsInRam => "experts_in_ram",
-                    StepKind::DenseInRam => "dense_in_ram",
-                    StepKind::LowerLevel => "lower_level",
-                },
+                "kind": s.kind.name(),
                 "what": s.what, "cost_percent": if s.unpriced { serde_json::Value::Null } else { serde_json::json!((s.cost_pct * 10.0).round() / 10.0) }, "confirm": s.confirm,
             })).collect::<Vec<_>>(),
             "refusal": self.refusal.as_ref().map(|r| r.what.clone()),
@@ -4697,14 +4730,29 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
 fn measured_here(root: &std::path::Path, model: &str, gpu: &str, p: &mut Plan) -> Vec<&'static str> {
     let mut ran = Vec::new();
     for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
-        let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
-        if let Some((b, n)) = observed_for(root, model, o.level, gpu, copied) {
-            (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
-            o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+        if measured_on(root, model, gpu, o) {
             ran.push(o.level);
         }
     }
     ran
+}
+
+/// `measured_here` of one plan: whether the model ran at its level on the GPU `gpu` before.
+fn measured_on(root: &std::path::Path, model: &str, gpu: &str, o: &mut Candidate) -> bool {
+    let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+    let Some((b, n)) = observed_for(root, model, o.level, gpu, copied) else { return false };
+    (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
+    o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+    true
+}
+
+/// The tokens a second of the plan `lp` of `model`, on the GPU `main` first, as `fit --json` says them of it: by the model's own runs at the level where it ran here
+/// (`here`: the machine is this computer), else the planner's. None where the planner has no figure.
+pub(crate) fn pace_of(lp: &LoadPlan, sh: &Shape, m: &Machine, main: usize, model: &str, here: bool) -> Option<f64> {
+    let mut c = candidate_of(lp.clone(), sh, m, main, POSITIONS);
+    let ran = here && m.devices.get(main).is_some_and(|d| measured_on(&crate::store::cache_root(), model, &d.name, &mut c));
+    let copied = matches!(c.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+    (ran || sh.unmodelled.is_none() && !copied).then_some(c.tok_s)
 }
 
 /// What a level that loads with weights in the computer's memory takes of it and leaves: the bytes it keeps there (experts, and dense layers where

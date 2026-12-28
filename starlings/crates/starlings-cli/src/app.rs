@@ -83,8 +83,9 @@ pub(crate) fn default_engine() -> Option<PathBuf> {
 /// meet: `join` with `--model` or `--from-first` is the two-machine `starlings join`, else it is `cluster join INVITATION`; `ls` is `cluster nodes`; words that
 /// already begin with `cluster` (this program calling itself) are left as they are.
 pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
-    const TOP: [&str; 9] = [
+    const TOP: [&str; 10] = [
         "up",
+        "status",
         "daemon",
         "doctor",
         "probe",
@@ -380,6 +381,9 @@ pub(crate) fn help() {
     );
     println!(
         "  starlings join --model glyd/Qwen3.8-27B-linnet            or: with this copy of the model (none: its own, or the first machine's files)"
+    );
+    println!(
+        "  starlings status                                          on any of them: the machines, what each holds and does (--json)"
     );
     println!(
         "  (options: --cluster NAME --no-announce --ctx N --sessions 1-16 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"

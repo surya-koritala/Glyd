@@ -67,6 +67,7 @@ fn run() -> Result<(), &'static str> {
         top_p: Some(1.0),
         seed: Some(BoundedU32::new(1).map_err(|_| "INVALID_SEED")?),
         stream: Some(false),
+        cache_salt: None,
     };
     if cancel {
         request.stream = Some(true);

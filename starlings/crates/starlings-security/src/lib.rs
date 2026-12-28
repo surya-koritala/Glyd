@@ -12,7 +12,7 @@ pub use files::{
 };
 pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
-pub use streaming::{ClientResponse, ClientStream, ClientWatch};
+pub use streaming::{ClientResponse, ClientStream, ClientWatch, Credential, ScopeKey};
 mod listener;
 mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
