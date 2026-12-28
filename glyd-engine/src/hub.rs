@@ -127,6 +127,8 @@ pub struct Hub {
     stop: Option<Arc<AtomicBool>>,
     /// The bytes of its downloads taken from packs on this computer in place of the network (`fetch`).
     copied: AtomicU64,
+    /// The bytes that the present download, or the last one, did not have to fetch: what was here already (`here`).
+    here: AtomicU64,
 }
 
 /// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
@@ -330,6 +332,9 @@ pub fn disk_free(path: &Path) -> Option<u64> {
     Some(s.f_bavail.saturating_mul(if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize }))
 }
 
+/// The most bytes of a file that are read to see how fast the connection is (`Hub::rate`).
+pub const RATE_MOST: u64 = 64_000_000;
+
 impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
@@ -361,6 +366,7 @@ impl Hub {
             threads: threads.max(1),
             stop: None,
             copied: AtomicU64::new(0),
+            here: AtomicU64::new(0),
         }
     }
 
@@ -573,6 +579,7 @@ impl Hub {
         own_dirs(&snap).map_err(other)?;
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let done = AtomicU64::new(0);
+        self.here.store(0, Ordering::Relaxed);
         // (a pack's list of its pieces first, where it has one: those that a pack here holds already are copied from it, src/chunks.rs)
         let (first, rest): (Vec<&Entry>, Vec<&Entry>) = wanted.iter().partition(|e| e.path == chunks::FILE);
         let mut here: Option<(chunks::List, chunks::Here)> = None;
@@ -585,7 +592,7 @@ impl Hub {
                 here = Some((list, held));
             }
             if std::fs::metadata(&link).is_ok_and(|m| m.len() == e.size) {
-                done.fetch_add(e.size, Ordering::Relaxed);
+                self.is_here(&done, e.size);
                 continue;
             }
             if self.stopped() {
@@ -644,6 +651,16 @@ impl Hub {
         self.copied.load(Ordering::Relaxed)
     }
 
+    /// The bytes that the download counts as done and did not fetch: they are no measure of the connection.
+    pub fn here(&self) -> u64 {
+        self.here.load(Ordering::Relaxed)
+    }
+
+    fn is_here(&self, done: &AtomicU64, n: u64) {
+        self.here.fetch_add(n, Ordering::Relaxed);
+        done.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// The pieces of a weight file that packs here hold (`known`: its pieces, and what is here), written into the file being downloaded, `lacks` saying
     /// whether any of a piece is still to come: the spans written, in their order. A piece is held to its hash as it is read; one that is not its hash's is left.
     fn copy_known(&self, file: &std::fs::File, known: (&chunks::Pieces, &chunks::Here), lacks: &dyn Fn(u64, u64) -> bool) -> Res<Vec<(u64, u64)>> {
@@ -679,7 +696,7 @@ impl Hub {
     ) -> Res<PathBuf> {
         let blob = blobs.join(&e.blob);
         if std::fs::metadata(&blob).is_ok_and(|m| m.len() == e.size) {
-            done.fetch_add(e.size, Ordering::Relaxed);
+            self.is_here(done, e.size);
             return Ok(blob);
         }
         let part = blobs.join(format!("{}.incomplete", e.blob));
@@ -702,7 +719,7 @@ impl Hub {
             let _ = std::fs::remove_file(&map_path);
         }
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
-        done.fetch_add(have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum::<u64>(), Ordering::Relaxed);
+        self.is_here(done, have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum());
         // (what packs here hold of it, then of each range the parts they do not: `parts`)
         let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
             Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
@@ -711,7 +728,7 @@ impl Hub {
         let parts = |i: usize| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), &spans);
         let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
         let copied = todo.iter().map(|&i| range_len(i) - parts(i).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
-        done.fetch_add(copied, Ordering::Relaxed);
+        self.is_here(done, copied);
         self.copied.fetch_add(copied, Ordering::Relaxed);
         if !todo.is_empty() {
             let map = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&map_path).map_err(other)?);
@@ -984,6 +1001,39 @@ impl Hub {
             return Err(net(format!("{} for a range", resp.status().as_u16())));
         }
         resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
+    }
+
+    /// The bytes a second that this connection brings of the file `e`: as many connections as a download begins with read its beginning, each a part of its own,
+    /// until the first of them has its part or `most` is over from the first byte that came. Never more than RATE_MOST bytes are asked for, and what is read is kept
+    /// nowhere. None: nothing came.
+    pub fn rate(&self, remote: &Remote, e: &Entry, most: Duration) -> Option<f64> {
+        let url = self.resolve(remote, e).ok()?;
+        let (began, got, over) = (std::sync::OnceLock::new(), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+        let (all, connections) = (e.size.min(RATE_MOST), self.threads as u64);
+        let part = all.div_ceil(connections).max(1);
+        std::thread::scope(|s| {
+            for at in (0..all).step_by(part as usize) {
+                let (url, began, got, over) = (&url, &began, &got, &over);
+                s.spawn(move || {
+                    let Ok(mut resp) = self.get(url, Some((at, (at + part).min(all) - 1))) else { return };
+                    if resp.status().as_u16() != 206 {
+                        return;
+                    }
+                    let (mut r, mut buf) = (resp.body_mut().as_reader(), vec![0u8; 256 << 10]);
+                    while let Some(n) = r.read(&mut buf).ok().filter(|n| *n > 0) {
+                        let began: &std::time::Instant = began.get_or_init(std::time::Instant::now);
+                        got.fetch_add(n as u64, Ordering::Relaxed);
+                        if began.elapsed() >= most || over.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    // (with a connection fewer the others say less than the line brings)
+                    over.store(true, Ordering::Relaxed);
+                });
+            }
+        });
+        let took = began.get()?.elapsed().as_secs_f64().max(1e-3);
+        Some(got.load(Ordering::Relaxed) as f64 / took)
     }
 
     /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
@@ -1571,7 +1621,8 @@ pub(crate) mod tests {
             if auth == path.starts_with("/store/") {
                 return reply(&mut s, "400 Bad Request", "", b"the storage got the token, or the bucket no signature");
             }
-            if b.is_empty() && range.is_some() {
+            let from = range.as_deref().and_then(|r| r.strip_prefix("bytes=")?.split_once('-')?.0.parse::<usize>().ok());
+            if from.is_some_and(|a| a >= b.len()) {
                 return reply(&mut s, "416 Range Not Satisfiable", "", b"");
             }
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
@@ -1642,6 +1693,28 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
         let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), 1024, 4);
         (m, hub, dir)
+    }
+
+    /// What the connection brings is told from the beginning of the file, read and thrown away: nothing of it is kept, of a large file no more than RATE_MOST is asked
+    /// for, and a file that the Hub does not give has no rate.
+    #[test]
+    fn the_rate_of_the_connection_is_seen_and_nothing_is_kept() {
+        let (m, hub, dir) = mock_with(vec![("model.safetensors".to_string(), bytes_of(1, 4 << 20))]);
+        let remote = hub.list("org/model", "main").unwrap();
+        let e = remote.files.iter().find(|e| e.path == "model.safetensors").unwrap();
+        for (size, most) in [(e.size, e.size), (20_000_000_000, RATE_MOST)] {
+            m.log.lock().unwrap().clear();
+            let rate = hub.rate(&remote, &Entry { size, ..e.clone() }, Duration::from_millis(200)).unwrap();
+            assert!(rate > 1e5, "{rate}");
+            let asked: Vec<(u64, u64)> = (m.log.lock().unwrap().iter().filter(|(path, ..)| path.starts_with("/store/")))
+                .filter_map(|(_, range, _)| range.as_deref()?.strip_prefix("bytes=")?.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())))
+                .filter(|r| *r != (0, 0))
+                .collect();
+            assert_eq!((asked.len(), asked.iter().map(|(a, b)| b + 1 - a).sum::<u64>()), (4, most), "{asked:?}");
+        }
+        let gone = Entry { path: "not-there.safetensors".to_string(), ..e.clone() };
+        assert_eq!(hub.rate(&remote, &gone, Duration::from_millis(200)), None);
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "{}", dir.display());
     }
 
     /// #1316: what a download makes loses only the group's and others' write, never gains a
@@ -1808,7 +1881,7 @@ pub(crate) mod tests {
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[0].1);
-        assert_eq!(ranges(), 100 - kept);
+        assert_eq!((ranges(), hub.here()), (100 - kept, kept as u64 * 1024));
         // and one told to stop before it begins asks for nothing
         std::fs::remove_dir_all(&dir).unwrap();
         stop.store(true, Ordering::SeqCst);

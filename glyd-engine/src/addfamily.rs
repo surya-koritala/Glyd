@@ -153,9 +153,10 @@ pub const HOLDS_MORE: &[(&str, &str)] = &[
     ("minicpm", "a tensor of the vision tower and one of the merger beside the text model, to hold that the description leaves them; the Qwen3.5 loader's case"),
 ];
 
-/// The README's families whose word is in none of their releases' model types or architectures, with the word that is.
+/// The README's families whose word is in none of their releases' model types or architectures, with the word that is; and those whose word is in another's
+/// too (Ling's in Inkling's and in Docling's, A.X's in MiniMax's), with one that is theirs alone.
 #[cfg(feature = "dev")]
-const README_WORDS: &[(&str, &str)] = &[("Hunyuan", "hyv4"), ("Bienenelfe", "kolibri1")];
+const README_WORDS: &[(&str, &str)] = &[("Hunyuan", "hyv4"), ("Bienenelfe", "kolibri1"), ("Ling", "bailing"), ("A.X", "axk")];
 
 /// The fixtures of tests/logits against the cases (`cases`: each id, and whether it wants a reference fixture: a random model with a CPU reference): a
 /// case that wants one and has none, and a fixture of no case.
@@ -271,7 +272,7 @@ pub fn small_models(cases: &[crate::logits::Case]) -> Vec<String> {
     out
 }
 
-/// The families README.md's table lists (`| Family | Levels |`), in order.
+/// The families README.md's table lists (`| Family | Levels |`), in order, without the logo before a name.
 #[cfg(feature = "dev")]
 pub fn readme_families(readme: &str) -> Vec<String> {
     let Some((_, after)) = readme.split_once("| Family | Levels |") else { return Vec::new() };
@@ -279,7 +280,7 @@ pub fn readme_families(readme: &str) -> Vec<String> {
         .lines()
         .skip(2)
         .take_while(|l| l.starts_with('|'))
-        .filter_map(|l| l.split('|').nth(1).map(|n| n.trim().to_string()))
+        .filter_map(|l| l.split('|').nth(1)?.rsplit('>').next().map(|n| n.trim().to_string()))
         .filter(|n| !n.is_empty())
         .collect()
 }
@@ -290,24 +291,23 @@ fn squashed(s: &str) -> String {
     s.chars().filter(|c| !matches!(c, ' ' | '.' | '-' | '_')).flat_map(char::to_lowercase).collect()
 }
 
-/// README.md's families against the fixture configs (`configs`): a family no config a row of src/support.rs runs is of (by its word in the config's model
-/// type, its text model's or its architecture's; `README_WORDS` where the word is another).
+/// Whether the config `c` is a release of the README's family `f`: the family's word (`README_WORDS` where it is another) in its model type, its text model's
+/// or its architecture's.
+#[cfg(feature = "dev")]
+pub fn is_of(f: &str, c: &Value) -> bool {
+    let text_type = c.get("text_config").and_then(|t| t.get("model_type")).and_then(Value::as_str).unwrap_or("");
+    let arch: Vec<&str> = c.get("architectures").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let said = squashed(&format!("{} {text_type} {}", c.get("model_type").and_then(Value::as_str).unwrap_or(""), arch.join(" ")));
+    let word = README_WORDS.iter().find(|w| w.0 == f).map_or_else(|| squashed(f), |w| w.1.to_string());
+    said.contains(&word)
+}
+
+/// README.md's families against the fixture configs (`configs`): a family no config a row of src/support.rs runs is of (`is_of`).
 #[cfg(feature = "dev")]
 pub fn readme_and_rows(families: &[String], configs: &[(String, Value)]) -> Vec<String> {
-    let names: Vec<(String, &Value)> = configs
-        .iter()
-        .map(|(_, c)| {
-            let text_type = c.get("text_config").and_then(|t| t.get("model_type")).and_then(Value::as_str).unwrap_or("");
-            let arch: Vec<&str> = c.get("architectures").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-            (squashed(&format!("{} {text_type} {}", c.get("model_type").and_then(Value::as_str).unwrap_or(""), arch.join(" "))), c)
-        })
-        .collect();
     families
         .iter()
-        .filter(|f| {
-            let word = README_WORDS.iter().find(|w| w.0 == f.as_str()).map_or_else(|| squashed(f), |w| w.1.to_string());
-            !names.iter().any(|(n, c)| n.contains(&word) && crate::support::family(&c.to_string(), "m").is_ok())
-        })
+        .filter(|f| !configs.iter().any(|(_, c)| is_of(f, c) && crate::support::family(&c.to_string(), "m").is_ok()))
         .map(|f| {
             format!(
                 "README.md lists the family {f}, and no fixture config of it (its word in a model type or an architecture) is one a row of src/support.rs runs: record a release's header (`glyd-engine intake ORG/NAME --record glyd-engine/tests/fixtures/headers`), or take the row out"
@@ -496,7 +496,7 @@ mod tests {
         have.insert("model.vision_tower.patch.weight".into());
         assert_eq!(not_read(&d, &have), ["model.vision_tower.patch.weight"]);
 
-        let readme = "# x\n\n| Family | Levels |\n| :--- | :--- |\n| Llama | penguin |\n| Nothing | penguin |\n\nmore\n";
+        let readme = "# x\n\n| Family | Levels |\n| :--- | :--- |\n| <img src=\"a.png\" alt=\"\"> Llama | penguin |\n| Nothing | penguin |\n\nmore\n";
         assert_eq!(readme_families(readme), ["Llama", "Nothing"]);
         let llama = serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama"});
         let found = readme_and_rows(&readme_families(readme), &[("runtime/llama_model.json".into(), llama)]);

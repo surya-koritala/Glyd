@@ -213,7 +213,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("collectives", "WHICH", "for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own").global("own").on(&["run", "serve", "batch", "fit"]),
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
-    Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the dense models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
+    Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
@@ -228,7 +228,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
     Flag::new("goal", "WORD", "what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)").model("the highest level that loads").on(&["run", "serve", "fit"]),
     Flag::new("grpc-port", "N", "also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate").global("none").on(&["serve"]),
-    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["run", "serve", "service", "connect", "broker"]),
+    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["serve", "service", "connect", "broker"]),
     Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare"]),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "bench"]),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
@@ -382,11 +382,13 @@ const COST_RAM_EXPERTS: Flag = Flag::new("ram-experts", "X", "the share of the e
 pub const CMDS: &[Cmd] = &[
     Cmd {
         name: "run",
-        args: "MODEL[:LEVEL]",
+        args: "[MODEL[:LEVEL]]",
         summary: "chat with a model in the terminal and at one URL",
         detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
                  said in a line where it is a lossy one. \
-                 --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
+                 With no MODEL it opens the one of the last time, or one of those on this computer; where none runs here it offers one, with its size and how long the \
+                 download takes, and downloads it only after a yes. At a terminal the same model has a page in the browser too, for this computer alone: http://localhost:8000, \
+                 or the next free port. --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
                  (--reasoning-budget N: that many, -1 no bound; --no-think: none). Where the service is running the chat goes through it.",
         flags: &[],
         own: &[
@@ -403,6 +405,7 @@ pub const CMDS: &[Cmd] = &[
             LOSSY,
             Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
             NO_DRAFT,
+            Flag::new("no-open", "", "with no MODEL: the page is not opened in the browser; its address is said"),
             OFFLOAD_MODE,
             OFFLOAD_PROMOTE,
             OFFLOAD_WINDOW,
@@ -1259,7 +1262,7 @@ const FIRST: &[(&str, &[(&str, &str, &str)])] = &[
     (
         "Run a model",
         &[
-            ("run", "MODEL", "chat with a model, in this terminal and in a browser"),
+            ("run", "", "chat with a model, in this terminal and in a browser"),
             ("serve", "MODEL", "the OpenAI-compatible API and the chat page"),
             ("code", "[MODEL]", "a coding agent in this folder, on a local model"),
             ("connect", "[TOOL]", "what to give a program so that it uses that server"),
@@ -1346,6 +1349,12 @@ fn capital(s: &str) -> String {
 pub fn refuse_flag(prog: &str, command: &str, given: &[&str]) -> Option<String> {
     let c = cmd(command)?;
     let f = *given.iter().find(|f| !f.is_empty() && !c.takes(f))?;
+    if (command, f) == ("run", "host") {
+        return Some(format!(
+            "{prog} run: --host is not a flag of this command, whose page is for this computer alone. {prog} serve MODEL --host ADDRESS gives other computers the page and \
+             the API. {prog} help run lists this command's flags"
+        ));
+    }
     let takes: Vec<&Cmd> = CMDS.iter().filter(|o| o.takes(f)).collect();
     // (what the flag does: the shared row's words, else those of the first command that takes it)
     let what = FLAGS.iter().find(|x| x.is(f)).or_else(|| takes.first().and_then(|o| o.all_flags().find(|x| x.is(f)))).map(|x| x.text);
@@ -1809,6 +1818,13 @@ mod tests {
         assert!(old.is_empty(), "{}", old.join("\n"));
     }
 
+    /// The installers (scripts/install.sh, scripts/install.ps1) look for these words in `glyd help run` before they open a chat with no model named: a version that
+    /// does not have them needs a name.
+    #[test]
+    fn the_help_of_run_has_the_words_that_the_installers_look_for() {
+        assert!(help("run").unwrap().contains("With no MODEL"));
+    }
+
     /// A flag of another command is refused, naming the commands that take it (`fit --port`, `run --users`, `pull --context` and `ls --lora` were taken and did
     /// nothing), and the program's name is said once.
     #[test]
@@ -1830,6 +1846,9 @@ mod tests {
             assert!(e.starts_with(&format!("glyd {command}: --{f} is not a flag of this command (")), "{e}");
             assert!(e.contains(&format!("Those that take it: {takes}. glyd help {command} lists")), "{command} --{f}: {e}");
         }
+        // (the page of a chat is for this computer; the command that opens one to others is named)
+        let e = refuse_flag("glyd", "run", &["host"]).unwrap();
+        assert!(e.starts_with("glyd run: --host is not a flag of this command") && e.contains("glyd serve MODEL --host ADDRESS"), "{e}");
         // (a flag no command of the table takes: a development command's)
         assert!(refuse_flag("glyd-engine", "serve", &["steps"])
             .unwrap()

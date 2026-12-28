@@ -324,7 +324,9 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
     let r = hub.fetch(remote, entries, &|done, _| {
         if need > 0 {
             shown.set(true);
-            bar.borrow_mut().update(&mut ui.borrow_mut(), done, false);
+            let mut bar = bar.borrow_mut();
+            bar.here = hub.here();
+            bar.update(&mut ui.borrow_mut(), done, false);
         }
     });
     match r {
@@ -345,8 +347,8 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
             0 => String::new(),
             n => format!("; {} of it from packs already on this computer", gb(n)),
         };
-        ui.borrow_mut().line(&format!("Downloaded {name} ({}{copied}).", gb(total)));
-        ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+        ui.borrow_mut().tell(&format!("Downloaded {name} ({}{copied}).", gb(total)));
+        ui.borrow_mut().tell(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
     } else {
         ui.borrow_mut().line(&format!("{name} is downloaded already."));
     }

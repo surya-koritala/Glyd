@@ -14,17 +14,33 @@ for each version of CUDA its driver may be of.
 
 The `cuda13` packages need a driver of the 580 series or newer, the `cuda12` ones an older driver (525 or newer; 570 for Blackwell).
 
-AMD's GPUs have packages of their own. No release has them yet, as no AMD card has run them: they are made from source
-(`GLYD_HIP=1`, or `GLYD_HIP=also` for one program with both vendors' packages).
+AMD's GPUs have packages of their own. They are a preview: they were tried on one small GPU inside a desktop Ryzen (`rocm-rdna2`), and on
+no card yet. On Windows there are the three for Radeon. From source, `GLYD_HIP=1` makes a program with them alone, `GLYD_HIP=also` one with
+both vendors'.
 
 | Package | GPUs |
 |---|---|
-| `rocm-rdna3` | RX 7000 series, Strix Halo |
+| `rocm-rdna2` | RX 6000 series |
+| `rocm-rdna3` | RX 7000 series, Strix Halo and the other GPUs inside Ryzen AI processors |
 | `rocm-rdna4` | RX 9000 series |
 | `rocm-cdna3` | MI300A, MI300X, MI325X |
 | `rocm-cdna4` | MI350X, MI355X |
 
-They need AMD's HIP runtime, of ROCm 6.4 or newer, which the system has as a package (`hip-runtime-amd`), as it has NVIDIA's driver.
+### AMD's runtime
+
+They need AMD's HIP runtime, of ROCm 6.4 or newer. The driver itself is in Linux. Where the system has the runtime, as a package
+(`hip-runtime-amd`) or in `/opt/rocm`, Glyd uses that one. Where it has none, Glyd brings it: the release has the runtime as a file
+(`glyd-hip-runtime-vX.Y.Z-linux-x86_64.tar.gz`, 76 MB), which `install.sh`, the first `glyd run` or `glyd backend fetch` downloads
+once, checks against the SHA-256 in the program, and unpacks into a folder `hip-...` beside the packages. Each start checks every file
+in it against the program again before it is opened. No administrator rights are needed, and nothing is put into the system. The files are AMD's own, unchanged, with their licences beside them; the sources of the
+parts under the LGPL are in the release too (`...-sources.tar.gz`). For a computer with no network, `glyd backend install FILE` takes the
+file as it takes a package, or a folder with both. `glyd backend remove --old` deletes the runtimes that other versions of Glyd brought.
+
+Your user has to be allowed to open the GPU. Most desktops do that for whoever is signed in. Elsewhere `glyd doctor` says what to
+type: `sudo usermod -aG render,video "$USER"`, then sign out and in again.
+
+A desktop Ryzen has a GPU of two compute units inside it, for a screen. The processor itself is faster, so Glyd leaves that one
+alone, and does not share a model between it and a card. `GLYD_BACKEND=rocm-rdna2` uses it all the same.
 
 The program is the same for both vendors. It finds which GPUs are here when it starts, and takes a package for those. On a computer
 with an NVIDIA GPU and an AMD one it uses NVIDIA's; `GLYD_BACKEND=rocm-rdna3` uses AMD's.

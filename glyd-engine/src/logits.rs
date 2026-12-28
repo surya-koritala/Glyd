@@ -32,6 +32,7 @@ mod priced;
 mod promptlp;
 pub mod read_rows;
 mod remade;
+pub mod small;
 pub mod sums;
 mod written;
 
@@ -4291,19 +4292,7 @@ pub fn qwen38moe_random(out: &Path) -> Result<()> {
 
 /// `qwen35moe_random`'s draw of the model of config `text`, its LM head `head` times the manifest's rule.
 fn qwen35moe_draw(text: &str, out: &Path, head: f64) -> Result<()> {
-    let d = crate::runtime::describe::describe(&serde_json::from_str(text).map_err(|e| Error(e.to_string()))?)?;
-    let tensors = d
-        .names()
-        .into_iter()
-        .map(|n| d.shapes.get(&n).map(|s| json!([n, "BF16", s])).ok_or_else(|| Error(format!("the description has no shape for {n}"))))
-        .collect::<Result<Vec<Value>>>()?;
-    manifest_random(
-        &json!({"config": text, "tensors": tensors, "head": head}).to_string(),
-        out,
-        0x2026_1124_0000_0333,
-        false,
-        "Qwen3.5-family mixture of experts",
-    )
+    small::drawn(text, out, 0x2026_1124_0000_0333, head, false, "Qwen3.5-family mixture of experts")
 }
 
 /// A case that is another case's model in another stored form (the same weights): that case. `qwen35moe-st`: the Qwen3.5 layout with experts, each layer's
@@ -4796,12 +4785,17 @@ pub fn inkling2_vl_random(out: &Path) -> Result<()> {
 pub fn step5_vl_random(out: &Path) -> Result<()> {
     step5_random(out)?;
     let mut c = config_of(out)?;
+    step5_tower(&mut c);
+    with_tower(out, &c, STEP5_VL_SEED)
+}
+
+/// The small tower of `step5_vl_random` in the config `c`.
+pub fn step5_tower(c: &mut Value) {
     c["image_token_id"] = json!(4001);
     (c["image_token_len"], c["patch_token_len"]) = (json!(16), json!(4));
     c["vision_config"] = json!({"model_type": "perception_encoder", "image_size": 224, "patch_size": 14, "width": 128, "layers": 2, "heads": 2,
         "mlp_ratio": 2.0, "pool_type": "none", "output_dim": null, "use_cls_token": false, "ls_init_value": 0.1, "use_ln_post": false,
         "hidden_act": "quick_gelu"});
-    with_tower(out, &c, STEP5_VL_SEED)
 }
 
 /// dots3.note's small model for its images (`logitsmodel dots-vl`, not a case of the logits checks): `dots3_random`'s text model with a small tower of the
@@ -5250,6 +5244,21 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             };
             let s = part / (cols as f64).sqrt();
             (0..n).map(|_| (gauss(&mut u01) * s) as f32).collect()
+        } else if m["any"] == true {
+            // (a small model of any config, `small::drawn`: a bias a tenth of what it is added to, another vector about 1, a convolution about its inputs' count's
+            // root)
+            let bias = name.ends_with("bias");
+            let inputs = shape.iter().skip(1).product::<u64>() as f64;
+            let mut one = || {
+                if bias {
+                    gauss(&mut u01) * 0.1
+                } else if shape.len() < 2 {
+                    u01() + 0.5
+                } else {
+                    gauss(&mut u01) / inputs.sqrt()
+                }
+            };
+            (0..n).map(|_| one() as f32).collect()
         } else {
             return err(format!("no rule for {name} {shape:?}"));
         };

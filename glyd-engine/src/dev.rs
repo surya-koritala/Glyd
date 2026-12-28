@@ -982,6 +982,14 @@ thread_local! {
     pub(crate) static REFUSE_NEXT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// A check's: the byte that new memory is filled with, a GPU's and pinned (`GLYD_ENGINE_FILL_NEW=171`). A driver that hands out zeroed pages hides a buffer that is read
+/// before it is written; with a byte that means nothing the check's own comparison sees it.
+#[cfg(feature = "dev")]
+fn new_is_filled_with() -> Option<u8> {
+    static BYTE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *BYTE.get_or_init(|| std::env::var("GLYD_ENGINE_FILL_NEW").ok().and_then(|v| v.parse().ok()))
+}
+
 impl Buf {
     /// `bytes` bytes of device memory in the context current on this thread.
     pub fn new(bytes: usize) -> Result<Buf> {
@@ -996,7 +1004,12 @@ impl Buf {
         // (at least one byte is taken)
         let p = D::alloc(bytes)?;
         held_add(ctx, bytes as u64, false);
-        Ok(Buf { ptr: p, bytes, at: p, len: bytes, ctx, lent: false, whole: None })
+        let b = Buf { ptr: p, bytes, at: p, len: bytes, ctx, lent: false, whole: None };
+        #[cfg(feature = "dev")]
+        if let Some(v) = new_is_filled_with() {
+            b.fill(v)?;
+        }
+        Ok(b)
     }
 
     /// `bytes` bytes at `at` in the context current on this thread, memory another process holds and shares (src/kept.rs): read and written as this one's own, and
@@ -1183,6 +1196,11 @@ pub fn pinned_bytes() -> u64 {
 impl Pinned {
     fn counted(ptr: *mut c_void, bytes: usize) -> Pinned {
         PINNED_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "dev")]
+        if let Some(v) = new_is_filled_with() {
+            // SAFETY: the allocation's own bytes, which nothing else has yet.
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, v, bytes) };
+        }
         Pinned { ptr, bytes }
     }
 

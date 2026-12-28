@@ -23,14 +23,15 @@ duplicates of a key and caches of merged pull requests first) before evictions s
   `quantized.rs`, `net.rs`, `glyd-net/`, or a `cfg(windows)`/`cfg(unix)` line in a Rust file's diff), it runs the Windows release build's tests of the
   changed modules (GitHub's Windows machine, about 13 minutes: most of it the engine's build).
 - **After the merge** (the push a batch's merge makes to main): the slow checks, by the paths main got since its last push whose run passed: the GPU tests
-  (both parts; every family's logits where a family, a kernel or the logits' fixtures changed), the engine's tests of minutes (its ignored tests that hold
+  (left to main's next full run, which has them whole; on the push itself where no timer's run of main began in the last three hours, or a run of main
+  failed in them), the engine's tests of minutes (its ignored tests that hold
   a rule and `glyd-engine/tests/after-merge.txt`; the job also saves main's incremental build state of the engine, which the gate's engine parts restore on
   GitHub's runners), the recorded plans, the kernels' compile for every architecture and for AMD (HIP), the Metal backend on GitHub's
   macOS and the fuzz targets' build. Each push to main starts its run at once, beside an earlier push's run still going; it reads its changes against the newest earlier
   push whose run passed or is still going, so every commit is in one run's range. The GPU
   job waits for a GPU machine rather than being skipped. A failure opens or adds to the issue "Main: slow checks failing" with the pull requests landed since
   main's last run that passed; the lander stops while it is open. What a batch changes is therefore on main, checked by the gate alone, for the length of one
-  such run (about 30 minutes with two GPU machines online, longer while the GPU job waits for one).
+  such run, and for the GPU tests until the next full run has ended: three hours at most, and always before a release.
 - **The full run** (every two hours when main changed, nightly, by hand, `full-ci`): everything, including Windows, macOS and aarch64 Linux. A release needs
   one that passed on its commit.
 

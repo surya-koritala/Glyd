@@ -1,0 +1,1 @@
+- `glyd fit MODEL --cluster 16,16,24` on a Mac plans for the machines that are named. It planned for the Mac's own GPU where that runs the model.

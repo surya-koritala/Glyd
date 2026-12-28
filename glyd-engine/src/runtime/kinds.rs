@@ -1045,6 +1045,9 @@ pub struct Mla {
     /// The shared key part RMS-normed by a weight of its own before its rotary (dots3.note's `k_rope_only_layernorm`, role `k_rope_norm` [rope_dim]): the
     /// key-value latent's product's last `rope_dim` values normed, then turned and cached. None elsewhere.
     pub k_rope_norm: Option<Norm>,
+    /// The latents and their shared key part kept bf16, each value rounded once as it is cached, over f32 arithmetic (`AttnRounding::Kept`'s of keys and
+    /// values: the Metal backend's caches). No description says it: a check's copy of one does (`ModelDesc::f32_over_bf16_keys`).
+    pub kept: bool,
 }
 
 impl Mla {
@@ -1093,6 +1096,9 @@ impl std::fmt::Debug for Mla {
         }
         if let Some(n) = &self.k_rope_norm {
             s.field("k_rope_norm", n);
+        }
+        if self.kept {
+            s.field("kept", &self.kept);
         }
         s.finish()
     }
@@ -3843,15 +3849,17 @@ impl ModelDesc {
     pub fn f32_over_bf16_keys(&mut self) {
         self.f32_arithmetic();
         for b in self.blocks.iter_mut().chain(self.mtp.iter_mut().flat_map(|m| m.blocks.iter_mut())) {
-            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
-                a.rounding = AttnRounding::Kept;
+            match &mut b.body {
+                Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::Kept,
+                Body::Mixer(Mixer::Mla(a)) => a.kept = true,
+                _ => {}
             }
         }
     }
 
     /// Every rounding point a description names in f32: the attentions' (`AttnRounding::F32`), the residual streams', the norms' (the blocks', the final
-    /// one, the latent attentions' q and key-value latents', a latent block of experts'), the head's (`Head::rounding`): the description as transformers
-    /// runs it in float32, which the fixtures of `tests/runtime` were recorded in.
+    /// one, an attention's of its queries, keys, values and output, the latent attentions' q and key-value latents', a latent block of experts'), the
+    /// head's (`Head::rounding`): the description as transformers runs it in float32, which the fixtures of `tests/runtime` were recorded in.
     pub fn f32_arithmetic(&mut self) {
         self.final_norm.rounding = Rounding::F32;
         for b in self.blocks.iter_mut().chain(self.mtp.iter_mut().flat_map(|m| m.blocks.iter_mut())) {
@@ -3860,7 +3868,12 @@ impl ModelDesc {
                 n.rounding = Rounding::F32;
             }
             match &mut b.body {
-                Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::F32,
+                Body::Mixer(Mixer::Attention(a)) => {
+                    a.rounding = AttnRounding::F32;
+                    let gate = a.gate.as_mut().and_then(|g| g.norm.as_mut());
+                    let own = [&mut a.q_norm, &mut a.k_norm, &mut a.v_norm, &mut a.o_norm];
+                    own.into_iter().flatten().chain(gate).for_each(|n| n.rounding = Rounding::F32);
+                }
                 Body::Mixer(Mixer::Linear(l)) => l.rounding = LinearRounding::F32,
                 Body::Mixer(Mixer::Mla(m)) => (m.q_norm.rounding, m.kv_norm.rounding) = (Rounding::F32, Rounding::F32),
                 // (a latent block's norms: Kimi-K3's on the weighed sum, Muse Spark's on the projected input and each expert's output)

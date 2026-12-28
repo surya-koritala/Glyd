@@ -1,0 +1,6 @@
+- `glyd run` needs no model's name. It opens a chat with the model of the last time; the first time with the one on this computer, or it asks which. Where there is none it offers a recent one that runs well here, with its size and about how long the download takes on this connection, and a small one that is ready sooner beside it where that takes more than about five minutes. Before a yes nothing is downloaded but up to 64 MB of the model's file, read to see how fast the connection is and not kept. `glyd code` with no name offers in the same words.
+- The chat of `glyd run` at a terminal has a page in the browser and the API beside it, from the same loaded model, for this computer alone; its first line says the address. With no model named the page opens by itself (`--no-open`: it does not).
+- `glyd run` does not take `--host`: `glyd serve MODEL --host ADDRESS` gives other computers the page and the API.
+- While models are looked at and while one is loaded, a line in the terminal says what is done now and for how long. With no model named the lines about the plan are left out unless the model does not start; `glyd fit MODEL` and `glyd run MODEL` say them.
+- A model whose pack is on this computer runs by its name with no connection to the Hugging Face Hub, at every level.
+- What `glyd code` offers is said with the context that the model is started with.

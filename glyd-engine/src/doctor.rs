@@ -146,8 +146,10 @@ pub struct Facts {
     pub packed_models: Vec<Cached>,
     /// The GPUs this program runs on here are AMD's, through HIP's runtime (src/vendor).
     pub hip: bool,
-    /// This program has kernels for AMD's GPUs (GLYD_HIP at its build; no release has them yet).
+    /// This program has kernels for AMD's GPUs (GLYD_HIP at its build).
     pub amd_kernels: bool,
+    /// What of AMD's is on this computer, by Linux's own list, and what stands between it and Glyd (src/amd.rs).
+    pub amd: crate::amd::State,
     /// A GPU of the machine runs under Windows' WDDM (dev.rs `Dev::wddm`).
     pub wddm: bool,
     /// What all programs hold of the GPU a run takes, where it is under WDDM (dev.rs `Dev::held`).
@@ -288,6 +290,7 @@ impl Facts {
             packed_models,
             hip: crate::vendor::amd(),
             amd_kernels: crate::backend::makes(plan::Vendor::Amd),
+            amd: crate::amd::state(),
             wddm,
             held,
             memlock: crate::os::lock_limit(),
@@ -332,7 +335,7 @@ pub const NO_GPU: &str = "none found: models run on the CPU backend here (correc
 pub const MAC_GPU: &str = "none the engine runs on: on a Mac whose GPU Metal does not name, models run on the CPU backend (correct and slow)";
 
 /// The GPU line's fix on a Mac: nothing to install (no NVIDIA driver is for it); where the Metal backend stands.
-pub const MAC_GPU_FIX: &str = "Nothing to install: a dense model, or a plain mixture of experts, runs on the Apple GPU (the Metal backend) at penguin, kestrel, linnet and wren; the other kinds run on the CPU backend, and --device cpu runs any model there";
+pub const MAC_GPU_FIX: &str = "Nothing to install: a model whose layers are all built for the Apple GPU (the Metal backend) runs there at penguin, kestrel, linnet and wren, any other on the CPU backend; glyd fit MODEL says which before a download, and --device cpu runs any model on the CPU";
 
 /// The GPU line's words where no GPU is usable, and its fix, on the system `os` (`std::env::consts::OS`): a Mac's say the CPU backend runs the models
 /// and Metal runs those it can, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
@@ -341,7 +344,7 @@ pub fn no_gpu_words(os: &str, found: String, apple: Option<&crate::runtime::meta
     match (os == "macos", apple) {
         (true, Some(g)) => (
             format!(
-                "{}; dense models and plain mixtures of experts run on it (the Metal backend), the other kinds on the CPU backend (correct and slow)",
+                "{}; models whose layers are all built for it run on it (the Metal backend), the others on the CPU backend (correct and slow)",
                 g.line(total)
             ),
             MAC_GPU_FIX,
@@ -408,7 +411,7 @@ pub const MATRIX: &[Failure] = &[
     Failure {
         class: "AMD or Apple GPU, or an Arm computer",
         check: "machine",
-        fix: "The engine runs on NVIDIA GPUs on x86-64 (AMD: GLYD_HIP=1 development build; Apple and Arm: ROADMAP V3 and P18)",
+        fix: "The engine runs on NVIDIA GPUs on x86-64 (AMD: a preview; Apple and Arm: ROADMAP V3 and P18)",
     },
     Failure {
         class: "the computer's memory is too small for a mixture of experts' experts",
@@ -551,10 +554,17 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             ));
         }
         // (no GPU at all: the CPU backend runs the models here, said as a note with what a GPU needs)
-        (Ok(all), None) if all.is_empty() => {
-            let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string(), f.apple.as_ref(), f.ram.map(|r| r.0));
-            v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
-        }
+        (Ok(all), None) if all.is_empty() => match f.amd.trouble(f.topology.gpus.iter().any(|g| g.vendor == "NVIDIA")) {
+            // (one of AMD's that would run them, but for what the fix puts right; or one that is not used, and why)
+            Some((what, fix)) => {
+                let (status, word) = if f.amd.mends() { (Status::Fail, "none usable") } else { (Status::Note, "none used") };
+                v.push(check("gpu", "GPU", status, format!("{word}: {what}"), Some(fix)))
+            }
+            None => {
+                let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string(), f.apple.as_ref(), f.ram.map(|r| r.0));
+                v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
+            }
+        },
         // (a Mac's is no failure: the CPU backend is what runs its models)
         _ if f.os == "macos" => {
             let (found, fix) = no_gpu_words(&f.os, String::new(), f.apple.as_ref(), f.ram.map(|r| r.0));
@@ -588,42 +598,37 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     // the backends: each one detected or not, its version, and accepted or rejected with the reason (the refusal `run` gives)
     let refusal = crate::support::machine(&m);
     let cuda_seen = main.is_some() && !f.hip;
+    let cuda = crate::vendor::of(crate::plan::Vendor::Nvidia).runs;
     v.push(match (&main, &refusal) {
-        (Some(g), None) if cuda_seen => {
-            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", (crate::vendor::here().runs)(g.driver)), None)
+        (Some(g), None) if cuda_seen => check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", cuda(g.driver)), None),
+        (Some(g), Some(r)) if cuda_seen => {
+            check("backend-cuda", "backend CUDA", Status::Note, format!("detected (driver {}), rejected: {}", cuda(g.driver), r.what), Some(&r.fix))
         }
-        (Some(g), Some(r)) if cuda_seen => check(
-            "backend-cuda",
-            "backend CUDA",
-            Status::Note,
-            format!("detected (driver {}), rejected: {}", (crate::vendor::here().runs)(g.driver), r.what),
-            Some(&r.fix),
-        ),
         _ => check("backend-cuda", "backend CUDA", Status::Note, "not detected", None),
     });
     v.push(if f.hip && main.is_some() {
         match &refusal {
-            None => check("backend-rocm", "backend ROCm", Status::Ok, "detected (development build), accepted", None),
-            Some(r) => check("backend-rocm", "backend ROCm", Status::Note, format!("detected (development build), rejected: {}", r.what), Some(&r.fix)),
+            None => check("backend-rocm", "backend ROCm", Status::Ok, "detected, accepted (a preview: docs/backends.md)", None),
+            Some(r) => check("backend-rocm", "backend ROCm", Status::Note, format!("detected, rejected: {}", r.what), Some(&r.fix)),
         }
     } else if f.hip {
-        check("backend-rocm", "backend ROCm", Status::Note, "not detected: this build has the kernels for AMD GPUs, and the HIP runtime shows none", None)
+        check(
+            "backend-rocm",
+            "backend ROCm",
+            Status::Note,
+            "not detected: this build has the kernels for AMD GPUs, and none answers here (the line of the GPU says why)",
+            None,
+        )
     } else if f.amd_kernels {
         // (AMD's runtime is not looked for beside an NVIDIA GPU: vendor::here)
         let why = if cuda_seen { "the NVIDIA GPU here is used" } else { "no AMD GPU was found" };
         check("backend-rocm", "backend ROCm", Status::Note, format!("not used: this program has kernels for AMD GPUs too, and {why}"), None)
     } else {
-        check(
-            "backend-rocm",
-            "backend ROCm",
-            Status::Note,
-            "not in this build: the releases have kernels for NVIDIA's GPUs only so far (AMD's are built from source: docs/backends.md)",
-            None,
-        )
+        check("backend-rocm", "backend ROCm", Status::Note, "not in this build: it has no kernels for AMD GPUs (docs/backends.md)", None)
     });
     let metal = match (f.os == "macos", &f.apple) {
         (true, Some(g)) => format!(
-            "detected ({}, working-set limit {}), built: it runs dense models and plain mixtures of experts at penguin, kestrel, linnet and wren; {}",
+            "detected ({}, working-set limit {}), built: it runs the models whose layers are all built for it, at penguin, kestrel, linnet and wren; {}",
             g.name,
             crate::ui::gib(g.working_set),
             crate::runtime::metal::RAISE
@@ -1237,6 +1242,7 @@ mod tests {
             packed_models: vec![],
             hip: false,
             amd_kernels: false,
+            amd: crate::amd::State::None,
             wddm: false,
             held: None,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
@@ -1491,6 +1497,37 @@ mod tests {
         assert!(get(&checks(&healthy()), "backend-rocm")[0].found.starts_with("not in this build"));
     }
 
+    /// A GPU of AMD's that is here and cannot be used is a failure with the one step that mends it; the few units of a processor are a note, and nothing is said of them
+    /// beside a card of NVIDIA's that has no driver yet.
+    #[test]
+    fn an_amd_gpu_that_waits_for_something_is_named_with_its_fix() {
+        use crate::amd::State;
+        let gpu = |amd: State, nvidia: bool| {
+            let mut f = healthy();
+            (f.gpus, f.amd_kernels, f.amd) = (Ok(Vec::new()), true, amd);
+            f.topology.gpus = Vec::new();
+            if nvidia {
+                f.topology.gpus.push(crate::topology::GpuLink { address: "0000:01:00.0".into(), vendor: "NVIDIA", now: None, most: None, numa: None });
+            }
+            let c = checks(&f).into_iter().find(|c| c.id == "gpu").unwrap();
+            (c.status, c.found, c.fix.unwrap_or_default())
+        };
+        for (state, fix) in [(State::Shut, "usermod -aG render,video"), (State::NoRuntime, "glyd backend fetch"), (State::NoDevice, "--device /dev/kfd")] {
+            for nvidia in [false, true] {
+                let (status, found, said) = gpu(state, nvidia);
+                assert!(status == Status::Fail && found.starts_with("none usable: an AMD GPU") && said.contains(fix), "{found}: {said}");
+            }
+        }
+        let (status, found, _) = gpu(State::Small, false);
+        assert!(status == Status::Note && found.contains("inside this processor"), "{found}");
+        // (a container that the kernel tells nothing of the GPU: a note with the same step, for it may be those units)
+        let (status, found, said) = gpu(State::Closed, false);
+        assert!(status == Status::Note && found.contains("was not given it") && said.contains("--device /dev/kfd"), "{found}: {said}");
+        for (state, nvidia) in [(State::Closed, true), (State::Small, true), (State::None, false)] {
+            assert_eq!(gpu(state, nvidia).1, NO_GPU, "{state:?}");
+        }
+    }
+
     #[test]
     #[cfg(not(kernels12))] // (CUDA 12.7 is a rejected driver only for a build with CUDA 13's kernels alone)
     fn the_backends_say_detected_version_and_why_rejected() {
@@ -1508,7 +1545,7 @@ mod tests {
         let m = get(&checks(&f), "backend-metal")[0].found.clone();
         assert!(
             m.starts_with("detected (Apple M1 Max, working-set limit 22")
-                && m.contains("built: it runs dense models and plain mixtures of experts at penguin")
+                && m.contains("built: it runs the models whose layers are all built for it, at penguin")
                 && m.contains("iogpu.wired_limit_mb"),
             "{m}"
         );
@@ -1584,7 +1621,7 @@ mod tests {
         assert_eq!(sections.len(), LINES.len(), "docs/doctor.md has a section for a line doctor does not print: {sections:?}");
     }
 
-    /// On a Mac the GPU line is a note that says dense models run on the Apple GPU and the other kinds on the CPU backend, never a fix that installs an
+    /// On a Mac the GPU line is a note that says which models run on the Apple GPU and that the others run on the CPU backend, never a fix that installs an
     /// NVIDIA driver (the audit of 2026-12-09 read `Check nvidia-smi; install a current NVIDIA driver ...` on an M1 Max); the GPU library's is a note too.
     /// Elsewhere, with no GPU, the line is as before.
     #[test]
@@ -1609,7 +1646,8 @@ mod tests {
             g.status == Status::Note && g.found.starts_with("Apple M1 Max (Metal): unified memory (64") && g.found.contains("working-set limit 22"),
             "{g:?}"
         );
-        assert!(g.found.contains("CPU backend") && g.found.contains("dense models and plain mixtures of experts run on it (the Metal backend)"), "{g:?}");
+        // (the release's install check, .github/workflows/release.yml, reads "run on it (the Metal backend)" in this line: other words fail a release)
+        assert!(g.found.contains("CPU backend") && g.found.contains("built for it run on it (the Metal backend)"), "{g:?}");
         let mut f = healthy();
         f.gpus = Ok(Vec::new());
         let g = get(&checks(&f), "gpu")[0].clone();

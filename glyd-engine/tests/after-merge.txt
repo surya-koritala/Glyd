@@ -12,3 +12,4 @@ cli::tests::a_models_config_is_parsed_once_by_fit_run_and_serve
 pack::tests::a_dense_loaders_save_loads_as_its_source
 pack::tests::every_save_is_the_one_recorded
 quantized::tests::mlx_releases_decode_to_their_text_models
+runtime::metal::small::every_save_of_the_small_models_verifies_and_runs_on_the_processor

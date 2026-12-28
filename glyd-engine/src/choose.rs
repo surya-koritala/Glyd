@@ -4,6 +4,9 @@
 //!
 //! The floors: 10 tokens a second (a reader's pace, with room), and 8,192 tokens of context (the plan's preferred floor: a chat that holds a conversation). Where no size reaches both, the fastest that fits is taken and
 //! the line says so; where none fits, the refusal says why for each size.
+//!
+//! Where the plan has no speed (a Mac, a computer with no graphics card) the size is the one that `glyd run` with no name would take of them, by the same function (`crate::code::first_of`): the largest that
+//! a Mac's memory keeps up with, at a lower level where that helps, else the smallest.
 
 use crate::args::Args;
 use crate::models::{Entry, Family};
@@ -23,6 +26,7 @@ pub struct Row {
     /// The level the plan takes for it.
     pub level: &'static str,
     pub context: usize,
+    /// 0: the plan has no speed (a Mac's, the CPU backend's).
     pub tok_s: f64,
     /// Whether the entry is the manifest's default (it wins a tie).
     pub default: bool,
@@ -42,10 +46,15 @@ pub struct Choice {
     pub floors_met: bool,
     /// The other sizes, by size: what the plan gave them (`4 tokens/s`) or why they do not fit.
     pub others: Vec<(String, String)>,
+    /// The level that the pick is taken at, where that is not the plan's own of it.
+    pub tag: Option<String>,
 }
 
 fn short(r: &Row) -> String {
-    format!("{:.0} tokens/s, {} context", r.tok_s, r.context)
+    match r.tok_s > 0.0 {
+        true => format!("{:.0} tokens/s, {} context", r.tok_s, r.context),
+        false => format!("{} context", r.context),
+    }
 }
 
 /// The pick among each size's plan (`rows`: a size and its plan, or why it has none).
@@ -64,8 +73,11 @@ pub fn pick(rows: Vec<(String, Result<Row, String>)>) -> Result<Choice, String> 
             }
         },
     };
-    let others = rows
-        .into_iter()
+    Ok(Choice { others: others(rows, &picked), picked, floors_met, tag: None })
+}
+
+fn others(rows: Vec<(String, Result<Row, String>)>, picked: &Row) -> Vec<(String, String)> {
+    rows.into_iter()
         .filter(|(s, _)| *s != picked.size)
         .map(|(s, r)| {
             let said = match r {
@@ -74,9 +86,25 @@ pub fn pick(rows: Vec<(String, Result<Row, String>)>) -> Result<Choice, String> 
             };
             (s, said)
         })
-        .collect();
-    Ok(Choice { picked, floors_met, others })
+        .collect()
 }
+
+/// The pick among `rows` where the plan has a speed for none of them, by `first`: of the sizes' names (`REPO[:tag]`) the one to take (`crate::code::first_of`). None: a size
+/// has a speed, or none fits.
+fn unpaced(rows: &[(String, Result<Row, String>)], tag: Option<&str>, first: First) -> Option<Choice> {
+    let fit: Vec<&Row> = rows.iter().filter_map(|(_, r)| r.as_ref().ok()).filter(|r| r.tok_s == 0.0).collect();
+    if rows.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| r.tok_s > 0.0)) {
+        return None;
+    }
+    let names: Vec<String> = fit.iter().map(|r| tag.map_or_else(|| r.repo.clone(), |t| format!("{}:{t}", r.repo))).collect();
+    let (i, name, context, well) = first(&names)?;
+    let took = crate::levels::split_tag(&name).1;
+    let level = took.as_deref().and_then(|t| crate::levels::LEVELS.iter().find(|l| l.name == t)).map_or("penguin", |l| l.name);
+    let picked = Row { level, context, ..fit[i].clone() };
+    Some(Choice { others: others(rows.to_vec(), &picked), picked, floors_met: well, tag: took })
+}
+
+type First<'a> = &'a mut dyn FnMut(&[String]) -> Option<(usize, String, usize, bool)>;
 
 /// The one line that says what was chosen and how to choose otherwise.
 pub fn explain(family: &str, c: &Choice, machine: &str) -> String {
@@ -84,12 +112,14 @@ pub fn explain(family: &str, c: &Choice, machine: &str) -> String {
     let floors = format!("{MIN_TOK_S:.0} tokens/s and {MIN_CONTEXT} tokens of context");
     let others: Vec<String> = c.others.iter().map(|(s, w)| format!("{s}: {w}")).collect();
     let rest = if others.is_empty() { String::new() } else { format!("; the others: {}", others.join("; ")) };
-    let why = if c.floors_met {
-        format!("the largest size that gets {floors} on {machine}")
-    } else {
-        format!("no size gets {floors} on {machine}: the fastest that fits")
+    let got = if p.tok_s > 0.0 { format!("about {}", short(p)) } else { format!("{} tokens of context", p.context) };
+    let why = match (c.floors_met, p.tok_s > 0.0) {
+        (true, true) => format!("the largest size that gets {floors} on {machine}"),
+        (false, true) => format!("no size gets {floors} on {machine}: the fastest that fits"),
+        (true, false) => format!("the largest size that is quick enough on {machine}"),
+        (false, false) => format!("every size is slow on {machine}: the smallest"),
     };
-    format!("{family} is {family}:{} ({}) at {}: {why}, about {}{rest}. To choose another: {family}:SIZE[:LEVEL]", p.size, p.repo, p.level, short(p))
+    format!("{family} is {family}:{} ({}) at {}: {why}, {got}{rest}. To choose another: {family}:SIZE[:LEVEL]", p.size, p.repo, p.level)
 }
 
 /// The plan of every size of `fam` (at `tag`, a level asked, where there is one) on the machine `a` names (`--machine`, else this computer) with its `--context` and `--users`, through `fit`'s own
@@ -104,16 +134,16 @@ pub fn rows(fam: &Family, tag: Option<&str>, a: &Args) -> (Vec<(String, Result<R
                 Some(t) => format!("{}:{t}", e.repo),
                 None => e.repo.clone(),
             };
-            let mut words = vec!["fit".to_string(), model];
-            for f in ["machine", "context", "users"] {
-                if let Some(v) = a.flag(f) {
-                    words.extend([format!("--{f}"), v.to_string()]);
-                }
-            }
-            (e.size.clone(), row_of(e, &words, &mut machine))
+            (e.size.clone(), row_of(e, &words(&model, a), &mut machine))
         })
         .collect();
     (rows, machine)
+}
+
+/// The words of the plan of `model` with those flags of `a` that a plan reads.
+fn words(model: &str, a: &Args) -> Vec<String> {
+    let flags = ["machine", "context", "users", "device"].into_iter().filter_map(|f| Some([format!("--{f}"), a.flag(f)?.to_string()]));
+    ["fit".to_string(), model.to_string()].into_iter().chain(flags.flatten()).collect()
 }
 
 fn row_of(e: &Entry, words: &[String], machine: &mut String) -> Result<Row, String> {
@@ -142,7 +172,15 @@ fn row_of(e: &Entry, words: &[String], machine: &mut String) -> Result<Row, Stri
 /// The size of `fam` for this computer, or the refusal; with the line that says it.
 pub fn choose(fam: &Family, tag: Option<&str>, a: &Args) -> Result<(Choice, String), String> {
     let (rows, machine) = rows(fam, tag, a);
-    let c = pick(rows).map_err(|why| format!("{}: no size fits {}: {why}", fam.name, if machine.is_empty() { "this computer" } else { &machine }))?;
+    let mut plan = |name: &str, context: Option<usize>| {
+        let a = context.map_or_else(|| a.clone(), |n| a.with(&["context"], n.to_string()));
+        crate::plan::fit_report(&Args::from(words(name, &a))).ok().map(|r| r.json)
+    };
+    let context = a.flag("context").and_then(|c| c.parse().ok());
+    let unpaced = unpaced(&rows, tag, &mut |names| crate::code::first_of(names, context, &mut plan));
+    let c = unpaced
+        .map_or_else(|| pick(rows), Ok)
+        .map_err(|why| format!("{}: no size fits {}: {why}", fam.name, if machine.is_empty() { "this computer" } else { &machine }))?;
     let line = explain(&fam.name, &c, if machine.is_empty() { "this computer" } else { &machine });
     Ok((c, line))
 }
@@ -174,6 +212,41 @@ mod tests {
         assert!(pick(vec![row("12b", 12.0, MIN_TOK_S, MIN_CONTEXT, true)]).unwrap().floors_met);
         // a tie in size: the manifest's default
         assert_eq!(pick(vec![row("a", 8.0, 50.0, 8192, false), row("b", 8.0, 50.0, 8192, true)]).unwrap().picked.size, "b");
+    }
+
+    /// A Mac's plan has no speed: the size is the one that a chat with no name takes of them, at the level it takes, and its line says no speed.
+    #[test]
+    fn a_mac_takes_the_size_that_it_would_be_offered() {
+        // (each size's plan as a Mac makes it, slow at the levels above `quick`)
+        let choice = |quick: &[(&str, &str)], tag: Option<&str>| {
+            let levels = ["penguin", "kestrel", "linnet", "wren"];
+            let mut plan = |name: &str, context: Option<usize>| {
+                let (repo, level) = crate::levels::split_tag(name);
+                let level = level.unwrap_or_else(|| "penguin".into());
+                let at = |l: &str| levels.iter().position(|x| *x == l);
+                let slow = !quick.iter().any(|(r, l)| *r == repo && at(l) <= at(&level));
+                let billions = if repo == "o/27b" { 27e9 } else { 3e9 };
+                Some(serde_json::json!({"level": level, "context": context.unwrap_or(8192), "parameters": billions, "tokens_per_second": null,
+                                        "placement": {"kind": "metal", "slow": slow}, "degrade": {"loads": true, "steps": []}}))
+            };
+            let rows = [row("3b", 3.0, 0.0, 8192, false), row("27b", 27.0, 0.0, 8192, true), no("70b", "does not fit")];
+            unpaced(&rows, tag, &mut |names| crate::code::first_of(names, None, &mut plan)).unwrap()
+        };
+        let took = |c: &Choice| (c.picked.size.clone(), c.picked.level, c.tag.clone(), c.floors_met);
+        let c = choice(&[("o/3b", "penguin")], None);
+        assert_eq!(took(&c), ("3b".into(), "penguin", None, true));
+        assert_eq!(c.others, [("27b".to_string(), "8192 context".to_string()), ("70b".to_string(), "does not fit".to_string())]);
+        let line = explain("fam", &c, "this computer");
+        assert!(line.contains("the largest size that is quick enough on this computer, 8192 tokens of context") && !line.contains("tokens/s"), "{line}");
+        // a lower level of the larger one, where that is quick; every one slow: the smallest, at the level that reads the least
+        assert_eq!(took(&choice(&[("o/3b", "penguin"), ("o/27b", "wren")], None)), ("27b".into(), "wren", Some("wren".into()), true));
+        let slow = choice(&[], None);
+        assert_eq!(took(&slow), ("3b".into(), "wren", Some("wren".into()), false));
+        assert!(explain("fam", &slow, "this computer").contains("every size is slow on this computer: the smallest"));
+        // a level that is asked of every size stays
+        assert_eq!(took(&choice(&[("o/3b", "penguin"), ("o/27b", "wren")], Some("kestrel"))), ("3b".into(), "kestrel", Some("kestrel".into()), true));
+        // where a plan has a speed the floors are what counts
+        assert!(unpaced(&[row("3b", 3.0, 90.0, 8192, true)], None, &mut |_| unreachable!()).is_none());
     }
 
     /// Where no size reaches the floors the fastest that fits is taken, and the line says so; where none fits it is a refusal that says why for each.
