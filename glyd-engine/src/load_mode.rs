@@ -121,6 +121,8 @@ pub fn lock_room(want: u64, held: u64, limit: &LockLimit, what: &str) -> Result<
 #[derive(Clone, Debug, Default)]
 struct State {
     choice: Choice,
+    /// The weights the plan keeps in the computer's memory for the GPU's use (`HostLoad::pinned`).
+    host: u64,
     locked: u64,
     refused: u64,
     warnings: Vec<String>,
@@ -154,9 +156,9 @@ pub fn begin(a: &Args, plan: &crate::plan::LoadPlan) -> Done<Vec<String>> {
         return Err(r);
     }
     let choice = choose(mode, plan.host_tier());
-    let mut st = State { choice, ..State::default() };
-    glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
     let load = plan.host_load(choice);
+    let mut st = State { choice, host: load.pinned, ..State::default() };
+    glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
     let mut lines = Vec::new();
     if mode == Mode::Stream {
         // (a model already on this computer is read from here)
@@ -288,14 +290,16 @@ impl HostLoad {
 }
 
 /// /v1/glyd/info's `load`: the mode asked for and what it chose (reads past the page cache, locks), the bytes locked in RAM by the load's locks and those a lock
-/// was refused for, the pinned memory the process holds now (the driver's, page-locked), the system's limit of locked memory, and the load's warnings. Before
-/// a load (a made-up server) the default mode with nothing done.
+/// was refused for, the pinned memory the process holds now (the driver's, page-locked), the weights the plan keeps in the computer's memory (experts and dense
+/// layers; part of the pinned memory), the system's limit of locked memory, and the load's warnings. Before a load (a made-up server) the default mode with
+/// nothing done.
 pub fn report() -> serde_json::Value {
     let st = state().clone().unwrap_or_default();
     let limit = crate::os::lock_limit();
     json!({
         "mode": st.choice.mode.name(), "uncached": st.choice.uncached, "lock": st.choice.lock,
         "locked_bytes": st.locked, "lock_refused_bytes": st.refused, "pinned_bytes": crate::dev::pinned_bytes(),
+        "host_weights_bytes": st.host,
         "lock_limit_bytes": limit.bytes, "lock_limit": limit.what,
         "streamed": crate::stream::read_so_far().map(|(bytes, requests)| json!({ "bytes": bytes, "requests": requests })),
         "warnings": st.warnings,
