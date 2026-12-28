@@ -7893,6 +7893,12 @@ fn between_the_two(
         same
     };
     assert_eq!(words(&at, 1), Ok(()));
+    // (an address has one place in the line: the next asks once the first is seen to be gone)
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !log_text(up_log).contains(" asks no longer.") {
+        assert!(Instant::now() < deadline, "{}", log_text(up_log));
+        thread::sleep(Duration::from_millis(100));
+    }
     let (relay_at, relay) = between(door);
     let failed = words(&relay_at.to_string(), 2).unwrap_err();
     assert!(failed.starts_with("FAIL check-words: "), "{failed}");
@@ -7978,7 +7984,8 @@ fn onboarding(machines: u32) {
 fn onboarding_with(machines: u32, tamper: Tamper) {
     use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
+    // `up` uses fixed operator ports. (Free as well after a test that failed with them.)
+    let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
     // ... at offsets (`UP_PORTS`) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
     let base = test_ports(UP_PORTS).to_string();
