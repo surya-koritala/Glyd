@@ -2,7 +2,7 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, kept_apart, recurs, slot_held_to};
+use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, keeps_prompt, kept_apart, recurs, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
@@ -234,9 +234,11 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
         }
     }
     let recurs = recurs(&m);
+    // (a token written under a window that keeps the prompt is not what it is in a longer prompt: the talk goes on from the prompt's end)
+    let windowed = keeps_prompt(&m);
     // (the first user's talk taken up five tokens into the reply, with other words from there)
     let from = m.resume(0, lengths[0] + 5).unwrap();
-    assert_eq!(from, lengths[0] + if recurs { 0 } else { 5 }, "{name}: where the talk goes on from");
+    assert_eq!(from, lengths[0] + if recurs || windowed { 0 } else { 5 }, "{name}: where the talk goes on from");
     let mut next = text[0][..lengths[0] + 5].to_vec();
     next.extend((0..21).map(|i| i * 53 % 4000 + 7));
     m.prompt_len(0, next.len()).unwrap();
@@ -255,6 +257,10 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
     let last = text[2].len() - 1;
     let got = m.forward_last(2, &text[2][last..], last).unwrap();
     judge(&m, 2, &text[2], lengths[2], &got, "the talk that was shared");
+    // (nor is a written token shared with another prompt)
+    m.reset(3).unwrap();
+    let (all, whole) = (text[2].len(), if windowed { lengths[2] } else { text[2].len() });
+    assert_eq!(m.share(2, 3, all).unwrap(), whole, "{name}: shared with what was written");
     println!("{name}: {judged} rows, the largest distance from the f32 reference {worst:.2e}");
     judged
 }
@@ -363,7 +369,14 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
                 b.norm_in = Norm::rms_bare(1e-6);
             }
         }),
-        "a gated residual" | "a residual scaled after its add" | "a residual of two factors" | "the normalized residual" => blocks(d, plain),
+        "a gated residual" | "a residual scaled after its add" | "the normalized residual" => blocks(d, plain),
+        // (its two factors the other way round. Left out, the model would be the same: the factors of all adds together scale the whole residual, and every
+        // reader of it norms it first)
+        "a residual of two factors" => blocks(d, |b| {
+            if let Residual::Mixed { keep, add } = &mut b.residual {
+                std::mem::swap(keep, add);
+            }
+        }),
         "looped depth" => {
             let l = d.looped.as_mut().expect("a loop");
             l.between = if l.between == Between::AsIs { Between::FinalNorm } else { Between::AsIs };

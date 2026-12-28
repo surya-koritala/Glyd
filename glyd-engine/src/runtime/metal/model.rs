@@ -15,7 +15,7 @@ use super::STATE_SETS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{ModelDesc, Rounding};
+use crate::runtime::kinds::{Body, Mixer, ModelDesc, Rounding};
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
 use crate::sched::{Finish, Launched, ModelStep, PrefillJob, Reply, Row, Sample, Samples};
@@ -782,6 +782,21 @@ impl MetalModel {
         s.states.back_to(None);
     }
 
+    /// How many of the first `upto` tokens of the sequence in slot `s` are what they would be in a later request's prompt: all of them, but where a window keeps the
+    /// prompt (`kinds::Attn::prompt_kept`) those of its prompt alone. A token of a prompt reads every token before it, as it does in any longer prompt; one the
+    /// model wrote read the prompt and its last positions.
+    fn lasting(&self, s: usize, upto: usize) -> usize {
+        match self.seqs[s].prompt {
+            Some(p) if self.keeps_prompt() => upto.min(p),
+            _ => upto,
+        }
+    }
+
+    /// Whether an attention's window keeps the prompt (`kinds::Attn::prompt_kept`).
+    fn keeps_prompt(&self) -> bool {
+        self.desc.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.prompt_kept))
+    }
+
     /// Whether a sequence has states a later token is made of (`States`): it is cut back only to a position whose states are held.
     fn recurs(&self) -> bool {
         self.blocks.iter().any(|b| !b.states.is_empty())
@@ -1197,10 +1212,12 @@ impl ModelStep for MetalModel {
     fn keeps(&self) -> bool {
         self.cut.whole()
     }
-    /// Cut back anywhere: a position's keys and values are its own row of the caches, and the rows past `upto` are written again as the sequence goes on. A model
-    /// with recurrent layers goes on from the last position up to `upto` whose states are held (`States`): its end, or its mark.
+    /// Cut back anywhere among the tokens that last (`lasting`): a position's keys and values are its own row of the caches, and the rows past `upto` are written
+    /// again as the sequence goes on. A model with recurrent layers goes on from the last position up to `upto` whose states are held (`States`): its end, or its
+    /// mark.
     fn resume(&mut self, slot: i32, upto: usize) -> Result<usize> {
         let s = self.slot(&[slot])?;
+        let upto = self.lasting(s, upto);
         if self.recurs() {
             let q = &mut self.seqs[s];
             let Some(i) = q.states.nearest(upto) else { return Ok(0) };
@@ -1231,6 +1248,7 @@ impl ModelStep for MetalModel {
     /// recurrent model those up to the last position whose states are held, with the states.
     fn share(&mut self, from: i32, to: i32, upto: usize) -> Result<usize> {
         let (f, t) = (self.slot(&[from])?, self.slot(&[to])?);
+        let upto = self.lasting(f, upto);
         let set = self.seqs[f].states.nearest(upto);
         let n = match (self.recurs(), set) {
             (false, _) => upto.min(self.seqs[f].held),
@@ -1922,6 +1940,12 @@ pub(crate) mod tests {
     #[cfg(feature = "dev")]
     pub fn recurs(m: &MetalModel) -> bool {
         m.recurs()
+    }
+
+    /// Whether a window of `m`'s keeps the prompt: a sequence of it goes on from a place in its prompt, or from its prompt's end.
+    #[cfg(feature = "dev")]
+    pub fn keeps_prompt(m: &MetalModel) -> bool {
+        m.keeps_prompt()
     }
 
     /// `m`'s logits as the head's products, its factor and its soft cap make them, rounded nowhere, as the reference's in f32 are: a release's head may round
