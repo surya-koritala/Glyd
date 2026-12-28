@@ -61,6 +61,13 @@
     "stream": {
       "type": "boolean",
       "default": false
+    },
+    "cache_salt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
     }
   },
   "required": [

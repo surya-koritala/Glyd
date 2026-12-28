@@ -2854,8 +2854,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 .chain(o.standbys.iter().copied())
                 .collect(),
         };
-        let name = || o.cluster.clone().unwrap_or_else(crate::nearby::own_name);
-        (announced, moved) = (o.announce.then(name), false);
+        let called = || o.cluster.clone().unwrap_or_else(crate::nearby::own_name);
+        (announced, moved) = (o.announce.then(called), false);
         if !o.standbys.is_empty() {
             println!("  standby  {}", standby_words(&o.standbys));
         }
