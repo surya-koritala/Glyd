@@ -75,6 +75,7 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     #[cfg(windows)]
     crate::os::win::read_escape_codes();
     keep_buffers();
+    crate::vendor::tell_runtimes();
     if let Err(e) = run(prog, Args::from(args), dev) {
         // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)
         if e.msg.starts_with(&format!("{prog} ")) {
@@ -160,6 +161,13 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     // repo or a quantized checkpoint (read below) is looked for in the Hub's cache alone: `fit MODEL --offline` listed the Hub for a GGUF repo
     if a.has("offline") {
         crate::net::set_offline();
+    }
+    // a GPU of AMD's that lacks nothing but AMD's runtime: brought before the first question to a driver, which settles whose GPUs this process runs on (src/amd.rs)
+    if matches!(a.pos.first().map(String::as_str), Some("run" | "serve")) && !a.has("help") && !a.has("version") && a.flag("device").is_none_or(|d| d == "gpu")
+    {
+        if let Err(e) = crate::amd::bring(&|line| eprintln!("{prog}: {line}")) {
+            eprintln!("{prog}: {}", e.msg);
+        }
     }
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {

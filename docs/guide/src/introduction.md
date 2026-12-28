@@ -40,7 +40,7 @@ fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other p
 - Apple silicon: the text models of many families on the Mac's GPU, a preview ([Install](install.md#on-a-mac) names them).
 - A machine with no GPU: every family on the CPU backend, correct and slow.
 
-Windows is a preview and aarch64 is built but not yet measured. AMD is a development build.
+Windows is a preview and aarch64 is built but not yet measured. AMD is a preview: it was tried on one small GPU inside a Ryzen, and on no card yet.
 
 ## Pages
 

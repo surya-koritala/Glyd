@@ -12,6 +12,11 @@ use crate::plan::Vendor;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
+/// What a vendor's runtime reads from this program's environment, set as the program starts, before it has a second thread.
+pub fn tell_runtimes() {
+    rocm::tell();
+}
+
 /// One vendor's answers. What each says is told where the two give it (cuda.rs, rocm.rs).
 pub struct Side {
     pub vendor: Vendor,
@@ -117,6 +122,11 @@ fn choose(nvidia: bool, amd: bool, named: Option<Vendor>, gpus: &dyn Fn(Vendor) 
         (true, true) if gpus(first) || !gpus(other) => first,
         (true, true) => other,
     }
+}
+
+/// Whether a GPU of NVIDIA's is here that its driver shows, asked without settling whose GPUs this process runs on.
+pub fn nvidia_here() -> bool {
+    has_gpus(&NVIDIA)
 }
 
 /// Whether the vendor's driver is here, starts and has a GPU.
