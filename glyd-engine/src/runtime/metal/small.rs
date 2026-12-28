@@ -39,8 +39,31 @@ fn narrow(c: &mut Value) {
 /// An indexer that keeps more tokens than a check's sequences have chooses nothing: at most twelve kept.
 fn choosy(c: &mut Value) {
     let t: &mut Value = if c.get("text_config").is_some_and(Value::is_object) { &mut c["text_config"] } else { &mut *c };
-    if t["index_topk"].as_u64().is_some_and(|k| k > 12) {
-        t["index_topk"] = 12.into();
+    if let Some(k) = t["index_topk"].as_u64().filter(|&k| k > 12) {
+        // (ERNIE's latent layers read a window beside their indexer's choice, which has to be the larger)
+        let window = if t["model_type"] == "ernie5_5_moe" { t["sliding_window"].as_u64().unwrap_or(0) } else { 0 };
+        t["index_topk"] = k.min(12.max(window + 1)).into();
+    }
+    // (Step's keeps regions of positions, 255 of them in its fixture: three)
+    if let Some(s) = t.get_mut("sparse_config").filter(|s| s["topk"].as_u64().is_some_and(|k| k > 3)) {
+        s["topk"] = 3.into();
+    }
+}
+
+/// What a fixture's config says that a small random model of it cannot be, or that leaves one of its kinds with nothing to show.
+fn drawable(name: &str, c: &mut Value) {
+    match name {
+        // (the config its own generator writes, `written`: matrices of bf16, not the release's FP8)
+        "glm5_next" => {
+            *c = serde_json::from_str(include_str!("../../../tests/fixtures/glm5_next_toy_config.json")).expect("a fixture");
+            c.as_object_mut().expect("a config").remove("quantization_config");
+        }
+        // (the last layer reads layer 6's latents, before which there are others of the same shape: `families::without` has it read those)
+        "mistral" => {
+            c["no_rope_layers"][7] = 1.into();
+            c["kv_source_layers"][7] = 6.into();
+        }
+        _ => {}
     }
 }
 
@@ -75,9 +98,10 @@ pub fn configs() -> Vec<(String, Value)> {
     out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
     out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
     // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws)
-    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| {
+    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(n, c)| {
         narrow(c);
         choosy(c);
+        drawable(n, c);
     });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
@@ -117,6 +141,11 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
     if name == "muse" {
         let dir = folder(name);
         crate::muse_ref::random(&dir)?;
+        return Ok(dir);
+    }
+    if name == "glm5_next" {
+        let dir = folder(name);
+        crate::glm::random(&dir, false, None)?;
         return Ok(dir);
     }
     let d = crate::runtime::describe::describe(config)?;
