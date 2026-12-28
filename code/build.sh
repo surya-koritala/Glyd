@@ -3,11 +3,12 @@
 #
 #   code/build.sh [TARGET]      linux-x64, linux-arm64, darwin-arm64 or windows-x64: the machine it runs on
 #
-# Fetches the source and checks its sum, applies patches/ in their order (one purpose each, said in its first lines), copies files/ in, builds the
-# colouring files in (colours.ts), builds the program, looks at the names it says (names.ts) and at the licences of all that went in (licences.ts), and
-# packs it under the name and with the layout that `glyd update --glyd-code` expects (src/bin/glyd/update.rs: code_asset): target/glyd-code/
-# glyd-code-vVERSION-SYSTEM.tar.gz (.zip for Windows), with its .sha256. Any step that fails stops it. Needs git, curl, tar and the Bun named in pin.
-# BUN_PROGRAM and OPENTUI_LIBRARY name copies of your own (LGPL.txt). GLYD_CODE_RELEASE names another version of Glyd than Cargo.toml's (release.yml).
+# Fetches the source and checks its sum, applies patches/ in their order (one purpose each, said in its first lines), copies files/ in (source.sh), builds
+# the colouring files in (colours.ts), puts the page in, which is built apart (page.sh; GLYD_CODE_PAGE names a copy), builds the program, looks at the
+# names it says (names.ts) and at the licences of all that went in (licences.ts), and packs it under the name and with the layout that
+# `glyd update --glyd-code` expects (src/bin/glyd/update.rs: code_asset): target/glyd-code/glyd-code-vVERSION-SYSTEM.tar.gz (.zip for Windows), with its
+# .sha256. Any step that fails stops it. Needs git, curl, tar and the Bun named in pin. BUN_PROGRAM and OPENTUI_LIBRARY name copies of your own (LGPL.txt).
+# GLYD_CODE_RELEASE names another version of Glyd than Cargo.toml's (release.yml).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -22,38 +23,15 @@ case $target in
   windows-x64) system=windows-x86_64 ;;
   *) echo "glyd code: no target $target" >&2; exit 2 ;;
 esac
-bun=${BUN_PROGRAM:-bun}
-
-say() { echo "glyd code: $*"; }
-stop() { say "$*" >&2; exit 1; }
-sum() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
-
-have=$("$bun" --version 2> /dev/null || true)
-[ "$have" = "$BUN" ] || stop "needs Bun $BUN, and this is ${have:-none}"
-[ -n "$version" ] || stop "no version in Cargo.toml"
-mkdir -p "$work"
-
-archive=$work/source-$COMMIT.tar.gz
-[ -f "$archive" ] || { curl -fsSL --retry 3 -o "$archive.part" "https://codeload.github.com/anomalyco/opencode/tar.gz/$COMMIT" && mv "$archive.part" "$archive"; }
-got=$(gzip -dc "$archive" | sum)
-[ "$got" = "$SOURCE" ] || { rm -f "$archive"; stop "the source of OpenCode $TAG has the sha256 $got, not $SOURCE"; }
-
-src=$work/src
-rm -rf "$src"
-mkdir -p "$src"
-tar -xzf "$archive" -C "$src" --strip-components 1
-for patch in "$here"/patches/*.patch; do
-  # (without the ceiling git takes the tree for a part of the repository around it and skips every file)
-  GIT_CEILING_DIRECTORIES=$work git -C "$src" apply --whitespace=nowarn "$patch" || stop "$(basename "$patch") does not apply to OpenCode $TAG"
-  say "$(basename "$patch") applied"
-done
-if [ -d "$here/files" ]; then
-  (cd "$here/files" && find . -type f) | while read -r file; do
-    [ ! -e "$src/$file" ] || stop "files/$file is in OpenCode's own source: that is a patch's work"
-    mkdir -p "$(dirname "$src/$file")"
-    cp "$here/files/$file" "$src/$file"
-  done
-fi
+[ -n "$version" ] || { echo "glyd code: no version in Cargo.toml" >&2; exit 1; }
+. "$here/source.sh"
+# (the page is built apart and kept: page.sh)
+key=$(bash "$here/page.sh" key)
+page=${GLYD_CODE_PAGE:-$work/page-$key.tar.gz}
+[ -f "$page" ] || stop "no page: $page is not there. code/page.sh builds it"
+rm -rf "$work/page"
+mkdir -p "$work/page"
+tar -xzf "$page" -C "$work/page"
 "$bun" "$here/colours.ts" "$src" "$work/colours"
 
 export CI=1 HUSKY=0 OPENCODE_CHANNEL=latest OPENCODE_VERSION=${TAG#v} OPENCODE_TARGET=$target GLYD_CODE_VERSION=$version
@@ -66,7 +44,7 @@ if [ -n "${OPENTUI_LIBRARY:-}" ]; then
   cp "$OPENTUI_LIBRARY" "$library"
   say "the terminal library is $OPENTUI_LIBRARY"
 fi
-(cd "$src/packages/cli" && "$bun" run script/build.ts --skip-web-ui --skip-install)
+(cd "$src/packages/cli" && OPENCODE_WEB_DIR=$work/page/web "$bun" run script/build.ts --skip-install)
 
 dist=$src/packages/cli/dist
 program=$(find "$dist" -path '*/bin/glyd-code*' -type f)
@@ -83,7 +61,7 @@ cp "$src/LICENSE" "$out/LICENSE-OpenCode"
 licence=$work/bun-licence-$BUN.md
 [ -f "$licence" ] || { curl -fsSL --retry 3 -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }
 [ "$(sum < "$licence")" = "$BUN_LICENCE_SUM" ] || { rm -f "$licence"; stop "the licence of Bun $BUN is another than the one read"; }
-BUN_LICENCE=$licence "$bun" "$here/licences.ts" "$src" "$dist/inputs.json" "$work/colours/licences.json" "$out/LICENSES.txt"
+BUN_LICENCE=$licence "$bun" "$here/licences.ts" "$src" "$dist/inputs.json" "$out/LICENSES.txt" "$work/colours/licences.json" "$work/page/licences.json"
 if [ "$target" = windows-x64 ]; then
   packed=$out.zip
   rm -f "$packed"

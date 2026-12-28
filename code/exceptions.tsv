@@ -12,3 +12,9 @@ tar	BlueOak-1.0.0	permissive; of the npm library
 spdx-exceptions	CC-BY-3.0	a list of names, unchanged; of the npm library
 spdx-license-ids	CC0-1.0	a list of names, in the public domain; of the npm library
 caniuse-lite	CC-BY-4.0	a table of browsers, unchanged; of the library that compiles a plugin's screen parts
+The page's fonts: Inter, OpenMono, and the icons of Nerd Fonts in it	OFL-1.1 AND MIT AND CC-BY-4.0 AND Apache-2.0	the page's letters and the terminal's in it: fonts that may be passed on with a program, unchanged and with their texts
+The page's font CommitMono	OFL-1.1	a font for code to choose; unchanged, with its text
+The page's fonts for documents	OFL-1.1	the letters of a Word, Excel or PowerPoint file that is looked at in the page; unchanged, with their texts
+The page's fonts for formulas, KaTeX's	OFL-1.1 AND MIT	the letters of a formula in an answer; unchanged, with their texts
+The page's dictionary, en-US	SCOWL AND BSD-3-Clause	the list of English words that the page checks spelling with; its lists may be copied for any use with their notices, which are in its text
+rune-text-fonts	MIT AND OFL-1.1	the same fonts, as the page's engine carries them
