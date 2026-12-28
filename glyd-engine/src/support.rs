@@ -1129,8 +1129,15 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
         let (_, after) = readme.split_once("| Family | Levels |").unwrap();
-        let listed: Vec<&str> =
-            after.lines().skip(2).take_while(|l| l.starts_with('|')).filter_map(|l| l.split('|').nth(1)).map(str::trim).filter(|n| !n.is_empty()).collect();
+        // (a logo stands before each name)
+        let listed: Vec<&str> = after
+            .lines()
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .filter_map(|l| l.split('|').nth(1)?.rsplit('>').next())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect();
         assert_eq!(GGUF.iter().map(|g| g.family).collect::<Vec<_>>(), listed, "the GGUF column's families are README.md's, in its order");
         let rows: std::collections::BTreeSet<&str> = crate::gguf_arch::ROWS.iter().flat_map(|r| r.archs.iter().copied()).collect();
         let refused: std::collections::BTreeSet<&str> = crate::gguf_arch::REFUSED.iter().flat_map(|r| r.0.iter().copied()).collect();
