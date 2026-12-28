@@ -2,13 +2,13 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{a_step_is_seen, f32_reference, held_to, kept_apart, slot_held_to};
+use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, keeps_prompt, kept_apart, recurs, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Act, Attn, Between, Block, Body, Ffn, Mixer, Mlp, Moe, Norm, NormKind, NormWeight, Residual, RouterScore};
+use crate::runtime::kinds::{Act, Attn, Between, Block, Body, Ffn, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight, Residual, RouterScore};
 use crate::runtime::reference::model::RefModel;
 use crate::sched::{ModelStep, PrefillJob, Row};
 use crate::weights::Layout;
@@ -50,12 +50,18 @@ fn each(of: Option<&[&str]>, mut f: impl FnMut(&str, &Path)) {
 }
 
 /// How many models were held to the reference with each kind the backend says it runs (`RUNS`), and how far the furthest was. A kind that none of them had is
-/// one whose check held nothing.
-struct Held(Vec<(usize, f32)>);
+/// one whose check held nothing, unless each model with it is of a family that has no such level on any GPU (`none`).
+struct Held(Vec<(usize, f32)>, Vec<usize>);
 
 impl Held {
     fn new() -> Held {
-        Held(vec![(0, 0.0); RUNS.len()])
+        Held(vec![(0, 0.0); RUNS.len()], vec![0; RUNS.len()])
+    }
+
+    /// The model in `dir` has no save to hold: its family has no such level.
+    fn none(&mut self, dir: &Path, c: &ModelConfig) {
+        let of = kinds(&crate::runtime::describe::describe_dir_of(dir, c).unwrap().0).names();
+        self.1.iter_mut().zip(RUNS).filter(|(_, k)| of.contains(k)).for_each(|(n, _)| *n += 1);
     }
 
     /// The model in `dir` was held, `off` its largest distance.
@@ -67,10 +73,10 @@ impl Held {
     }
 
     fn told(&self, what: &str) {
-        for ((n, off), k) in self.0.iter().zip(RUNS) {
-            println!("KIND {k} | {what}: {n} small models, the largest distance {off:.2e}");
+        for (((n, off), left), k) in self.0.iter().zip(&self.1).zip(RUNS) {
+            println!("KIND {k} | {what}: {n} small models, the largest distance {off:.2e}; {left} of families without the level");
         }
-        let none: Vec<_> = self.0.iter().zip(RUNS).filter(|(h, _)| h.0 == 0).map(|(_, k)| k).collect();
+        let none: Vec<_> = self.0.iter().zip(&self.1).zip(RUNS).filter(|((h, left), _)| h.0 == 0 && **left == 0).map(|(_, k)| k).collect();
         assert!(none.is_empty(), "{what}: no model was held with {none:?}");
     }
 }
@@ -106,7 +112,7 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
 }
 
 /// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren (and at penguin where the packer makes such a save,
-/// `small::saved_at_penguin`): the reference's on the weights the CPU decodes from the same packs.
+/// `small::saved_at_penguin`; a family that the engine runs at penguin alone has no others): the reference's on the weights the CPU decodes from the same packs.
 #[test]
 fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let gpu = Arc::new(Gpu::open().unwrap());
@@ -117,7 +123,12 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
         let c = ModelConfig::load(dir).unwrap();
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
         penguin.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})")));
+        let has_them = small::lossy(&c);
         for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+            if level != Layout::Tiered && !has_them {
+                lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.none(dir, &c));
+                continue;
+            }
             let save = dir.join(level.name());
             match level {
                 Layout::Tiered if !small::saved_at_penguin(name, dir, &save) => continue,
@@ -146,7 +157,9 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
 fn users_and_talks_on_one_model_are_each_their_own() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut judged = [0usize; 2];
-    each(Some(&["dense", "lfm3", "nemotron", "qwen35", "qwen35moe"]), |name, dir| {
+    // (each state a sequence has of its own: keys and values, a convolution's rows, Mamba-2's, the two delta rules', latents, a cache a pass of looped depth, the
+    // prompt's end that a window reads)
+    each(Some(&["dense", "lfm3", "ling", "ling_looped", "nemotron", "qwen35", "qwen35moe", "unlimited_ocr"]), |name, dir| {
         for exact in [true, false] {
             judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
         }
@@ -164,11 +177,13 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
     let load = || {
         let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
         m.set_exact(exact);
+        head_in_f32(&mut m);
         m
     };
     let (mut m, mut alone, mut reference) = (load(), load(), reference(dir, &c));
-    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, against those tokens read whole; the logits those give)
-    let mut judge = |m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str| -> Vec<f32> {
+    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, the first `prompt` its prompt, against those tokens read whole; the
+    // logits those give)
+    let mut judge = |m: &MetalModel, s: usize, text: &[u32], prompt: usize, got: &[f32], what: &str| -> Vec<f32> {
         let what = format!("{name}, {what}");
         judged += 1;
         if !exact {
@@ -176,6 +191,7 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
             worst = worst.max(off);
             return want;
         }
+        alone.prompt_len(0, prompt).unwrap();
         let want = alone.forward_last(0, text, 0).unwrap();
         let bits = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let other = kept_apart(m, s, &alone, &what);
@@ -198,6 +214,9 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
             .zip(&ends)
             .map(|(&s, &e)| PrefillJob { pages: &slots[s], start: read[s], tokens: &text[s][read[s]..e], last: e == lengths[s] })
             .collect();
+        for &s in &coming {
+            m.prompt_len(s as i32, lengths[s]).unwrap();
+        }
         let (a, b) = ModelStep::round(&mut m, &rows, &jobs).unwrap();
         let mut heads: Vec<(usize, u32)> = going.iter().zip(&a).map(|(&s, x)| (s, x.token)).collect();
         for ((&s, &e), x) in coming.iter().zip(&ends).zip(&b) {
@@ -209,31 +228,39 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
         }
         for (row, (s, token)) in heads.into_iter().enumerate() {
             let got = ModelStep::logits(&mut m, row).unwrap();
-            let want = judge(&m, s, &text[s], &got, &format!("round {round}, user {s}"));
+            let want = judge(&m, s, &text[s], lengths[s], &got, &format!("round {round}, user {s}"));
             assert_eq!(token, crate::runtime::cpu::largest(&want).token, "{name}, round {round}, user {s}: the token");
             text[s].push(token);
         }
     }
-    let recurs = !name.starts_with("dense");
+    let recurs = recurs(&m);
+    // (a token written under a window that keeps the prompt is not what it is in a longer prompt: the talk goes on from the prompt's end)
+    let windowed = keeps_prompt(&m);
     // (the first user's talk taken up five tokens into the reply, with other words from there)
     let from = m.resume(0, lengths[0] + 5).unwrap();
-    assert_eq!(from, lengths[0] + if recurs { 0 } else { 5 }, "{name}: where the talk goes on from");
+    assert_eq!(from, lengths[0] + if recurs || windowed { 0 } else { 5 }, "{name}: where the talk goes on from");
     let mut next = text[0][..lengths[0] + 5].to_vec();
     next.extend((0..21).map(|i| i * 53 % 4000 + 7));
+    m.prompt_len(0, next.len()).unwrap();
     let got = m.forward_last(0, &next[from..], from).unwrap();
-    judge(&m, 0, &next, &got, &format!("the talk taken up at {from}"));
+    judge(&m, 0, &next, next.len(), &got, &format!("the talk taken up at {from}"));
     // (and the third's shared into the fourth slot: none of a recurrent model's before the marked position)
     assert_eq!(m.share(2, 3, lengths[2] - 1).unwrap(), if recurs { 0 } else { lengths[2] - 1 }, "{name}: shared before the mark");
     m.reset(3).unwrap();
     assert_eq!(m.share(2, 3, lengths[2]).unwrap(), lengths[2], "{name}: shared at the mark");
     let mut other = text[2][..lengths[2]].to_vec();
     other.extend([9u32, 1234, 77]);
+    m.prompt_len(3, other.len()).unwrap();
     let got = m.forward_last(3, &other[lengths[2]..], lengths[2]).unwrap();
-    judge(&m, 3, &other, &got, "the shared talk");
+    judge(&m, 3, &other, other.len(), &got, "the shared talk");
     // (the one it came from goes on as it was)
     let last = text[2].len() - 1;
     let got = m.forward_last(2, &text[2][last..], last).unwrap();
-    judge(&m, 2, &text[2], &got, "the talk that was shared");
+    judge(&m, 2, &text[2], lengths[2], &got, "the talk that was shared");
+    // (nor is a written token shared with another prompt)
+    m.reset(3).unwrap();
+    let (all, whole) = (text[2].len(), if windowed { lengths[2] } else { text[2].len() });
+    assert_eq!(m.share(2, 3, all).unwrap(), whole, "{name}: shared with what was written");
     println!("{name}: {judged} rows, the largest distance from the f32 reference {worst:.2e}");
     judged
 }
@@ -242,22 +269,14 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
 /// keys and values kept, the logits, the token) and for nothing else; it passes with the kernels as they are before the faults and after them.
 #[test]
 fn a_wrong_kernel_of_each_kind_is_seen() {
-    // (the model, what is wrong, the kernel's words and what stands in their place)
-    let plants = [
-        ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
-        ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
-        ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
-        ("qwen35", "an L2 norm over the mean", "(p.kind == 1 ? s : s / float(p.D))", "(s / float(p.D))"),
-        ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
-        ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
-        ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
-        ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
-        ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
-    ];
+    let plants = small::PLANTS;
+    let mut of: Vec<&str> = plants.iter().map(|p| p.0).collect();
+    of.sort_unstable();
+    of.dedup();
     let registers = Gpu::open().unwrap().registers;
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut seen = 0;
-    each(Some(&["lfm3", "nemotron", "qwen35"]), |name, dir| {
+    each(Some(&of), |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let mut want = reference(dir, &c);
         let mut check = |gpu: &Arc<Gpu>, what: &str| {
@@ -292,6 +311,14 @@ fn norms(d: &mut Described, f: impl Fn(&mut Norm)) {
 fn attentions(d: &mut Described, f: impl Fn(&mut Attn)) {
     blocks(d, |b| {
         if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+            f(a)
+        }
+    })
+}
+
+fn latents(d: &mut Described, f: impl Fn(&mut Mla)) {
+    blocks(d, |b| {
+        if let Body::Mixer(Mixer::Mla(a)) = &mut b.body {
             f(a)
         }
     })
@@ -342,7 +369,14 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
                 b.norm_in = Norm::rms_bare(1e-6);
             }
         }),
-        "a gated residual" | "a residual scaled after its add" | "a residual of two factors" | "the normalized residual" => blocks(d, plain),
+        "a gated residual" | "a residual scaled after its add" | "the normalized residual" => blocks(d, plain),
+        // (its two factors the other way round. Left out, the model would be the same: the factors of all adds together scale the whole residual, and every
+        // reader of it norms it first)
+        "a residual of two factors" => blocks(d, |b| {
+            if let Residual::Mixed { keep, add } = &mut b.residual {
+                std::mem::swap(keep, add);
+            }
+        }),
         "looped depth" => {
             let l = d.looped.as_mut().expect("a loop");
             l.between = if l.between == Between::AsIs { Between::FinalNorm } else { Between::AsIs };
@@ -395,6 +429,54 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         "a norm of each expert's output" => mixtures(d, |m| m.out_norm = None),
         "a shared expert's gate" => mixtures(d, |m| m.shared_gate = false),
         "a shared expert averaged with the others" => mixtures(d, |m| m.shared_average = false),
+        "a norm of the embedding" => d.desc.embed.norm = None,
+        // (the layers' own inputs in the opposite order)
+        "inputs a layer made at the embedding" => {
+            let layers = d.desc.embed.per_layer.expect("the inputs").layers;
+            blocks(d, |b| {
+                if let Body::PerLayer(x) = &mut b.body {
+                    x.layer = layers - 1 - x.layer;
+                }
+            })
+        }
+        "attention and feed-forward side by side" => blocks(d, plain),
+        "latent attention" => return turned(d, &["kv_b"]),
+        "a latent attention's output gate" | "a latent attention's output gate, a value a head" | "a latent attention's output gate among its queries" => {
+            latents(d, |a| a.gate.iter_mut().for_each(|g| another(&mut g.act)))
+        }
+        "a latent attention's queries as one product" => return turned(d, &["q"]),
+        "a query latent read beside its norm" => return turned(d, &["q_b"]),
+        "latents times a factor" => latents(d, |a| a.lora_scales = None),
+        "a norm of a latent attention's rotary keys" => latents(d, |a| a.k_rope_norm = None),
+        "rotary frequencies that were learned" => latents(d, |a| a.rope_learned = false),
+        "a latent attention's queries scaled by their position" => latents(d, |a| a.pos_scale = false),
+        "a latent attention's sinks" => latents(d, |a| a.sinks = false),
+        "a latent attention within a window" => latents(d, |a| a.window = None),
+        // (those of the layer before the one it reads, of the same shape)
+        "latents of another layer" => {
+            let own: Vec<_> = d.desc.blocks.iter().map(|b| if let Body::Mixer(Mixer::Mla(a)) = &b.body { Some(a.clone()) } else { None }).collect();
+            let of = |j: usize| own[j].as_ref().map(|a| (a.kv_lora, a.rope_dim, a.rope.is_some()));
+            let mut moved = 0;
+            blocks(d, |b| {
+                if let Body::Mixer(Mixer::Mla(a)) = &mut b.body {
+                    let Some(j) = a.kv_from else { return };
+                    if let Some(i) = (0..j).rev().find(|&i| of(i) == of(j) && own[i].as_ref().is_some_and(|a| a.kv_from.is_none())) {
+                        (a.kv_from, moved) = (Some(i), moved + 1);
+                    }
+                }
+            });
+            assert!(moved > 0, "{kind}: no other layer's latents of the same shape");
+        }
+        "values wider than 256" => attentions(d, |a| a.v_scale *= if a.v_head_dim > 256 { 0.5 } else { 1.0 }),
+        "attention scores through a soft cap" => attentions(d, |a| a.softcap = None),
+        "queries scaled by their position" => attentions(d, |a| (a.q_pos_scale, a.log_scale) = (None, None)),
+        "values that read the embedding" => attentions(d, |a| a.v_res = false),
+        "the normalized attention" => attentions(d, |a| (a.q_chan, a.gate_scale, a.o_norm) = (None, None, None)),
+        "relative-position logits" => attentions(d, |a| a.rel = None),
+        "convolutions of the keys and values" => attentions(d, |a| (a.conv, a.kv_dyn) = (None, false)),
+        "queries and keys clipped to a length" => attentions(d, |a| a.clip = None),
+        "a sink of each token's own" => attentions(d, |a| a.token_sinks = false),
+        "a window that keeps the prompt" => attentions(d, |a| a.prompt_kept = false),
         _ => panic!("{kind}: no fault is planted for it"),
     }
     Vec::new()

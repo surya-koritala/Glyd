@@ -10,6 +10,8 @@
 pub mod takes;
 
 #[cfg(target_os = "macos")]
+mod forms;
+#[cfg(target_os = "macos")]
 pub mod gpu;
 #[cfg(target_os = "macos")]
 mod launch;
