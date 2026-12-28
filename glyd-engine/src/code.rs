@@ -1078,8 +1078,8 @@ pub fn end_with_starter() {
 
 /// The words after `glyd` for the model's server: on this computer's own address, a port the system gives, plain HTTP whatever the config file has for
 /// `glyd serve`; and two users at once, since OpenCode asks for a session's title while the first task runs.
-fn serve_words(model: &str, context: Option<usize>) -> Vec<String> {
-    let mut w: Vec<String> = ["serve", model, "--host", "127.0.0.1", "--port", "0", "--users", USERS].map(String::from).to_vec();
+fn serve_words(model: &str, context: Option<usize>, users: &str) -> Vec<String> {
+    let mut w: Vec<String> = ["serve", model, "--host", "127.0.0.1", "--port", "0", "--users", users].map(String::from).to_vec();
     w.extend(["--drain-delay", "0", "--drain-timeout", "1"].map(String::from));
     w.extend(["--uds=", "--tls-cert=", "--tls-key=", "--tls-client-ca=", "--tls-client-auth="].map(String::from));
     if let Some(n) = context {
@@ -1089,6 +1089,8 @@ fn serve_words(model: &str, context: Option<usize>) -> Vec<String> {
 }
 
 const USERS: &str = "2";
+/// The users of a server that answers one request at a time (`Start::alone`).
+const ALONE: &str = "1";
 
 /// The person's own word on the steps that a model takes to load (`GLYD_DEGRADE`), where they have set one.
 fn own_word() -> Option<String> {
@@ -1140,6 +1142,8 @@ struct Start {
     experts: Option<f64>,
     /// Whether the plan says that this computer is slow with it (a Mac's).
     slow: bool,
+    /// Whether it answers one request at a time, where the memory for two at once leaves too short a context (`given_here`).
+    alone: bool,
 }
 
 impl Start {
@@ -1147,7 +1151,7 @@ impl Start {
     fn of(context: Option<usize>, v: &Value) -> Start {
         let steps = || v["degrade"]["steps"].as_array().into_iter().flatten();
         let asked = steps().any(|s| s["confirm"] == true) && steps().all(|s| takes(v, s));
-        Start { context, experts: v["tokens_per_second"].as_f64().filter(|_| asked), slow: v["placement"]["slow"] == true }
+        Start { context, experts: v["tokens_per_second"].as_f64().filter(|_| asked), slow: v["placement"]["slow"] == true, alone: false }
     }
 }
 
@@ -1159,22 +1163,67 @@ fn says_where(model: &str, pace: f64) -> String {
 /// The context the model's server is started with: the longest of `CONTEXTS` that costs nothing else, by the plans `glyd fit` makes (`plan(None)`: with no context
 /// named). A plan that takes a lower level, or keeps layers in the computer's memory, where the shorter one did not, is not taken.
 fn given_by(plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
+    // (a plan in the computer's memory, a Mac's GPU's or the processor's, has no steps: its level, and its context)
     let costs = |v: &Value| -> Option<(String, Vec<String>)> {
         let d = &v["degrade"];
+        if in_host(v) {
+            return Some((v["level"].as_str()?.to_string(), Vec::new()));
+        }
         let steps = d["steps"].as_array()?;
         let kinds = steps.iter().filter_map(|s| s["kind"].as_str()).filter(|k| *k != "shorter_context").map(str::to_string).collect();
         (d["loads"] == true && steps.iter().all(|s| takes(v, s))).then(|| Some((d["level"].as_str()?.to_string(), kinds)))?
     };
     let Some(short) = plan(None)? else { return Ok(Start::default()) };
-    let Some((first, least)) = costs(&short).and_then(|c| Some((c, short["degrade"]["context"].as_u64()? as usize))) else { return Ok(Start::default()) };
+    let Some((first, least)) = costs(&short).zip(planned_context(&short)) else { return Ok(Start::default()) };
     for n in CONTEXTS.into_iter().filter(|n| *n > least) {
         let Some(v) = plan(Some(n))? else { continue };
-        let context = v["degrade"]["context"].as_u64().map_or(0, |c| c as usize);
-        if context > least && costs(&v).as_ref() == Some(&first) {
+        let context = planned_context(&v).unwrap_or(0);
+        // (in the computer's memory a lower level is taken for the least that an agent works with: with less it cannot begin)
+        let lower = in_host(&v) && n == TIGHT && context >= TIGHT;
+        if context > least && (lower || costs(&v).as_ref() == Some(&first)) {
             return Ok(Start::of(Some(context), &v));
         }
     }
     Ok(Start::of(None, &short))
+}
+
+/// Whether `v`, what `glyd fit` says, is of a model in the computer's own memory (a Mac's GPU, or the processor): such a plan has no steps.
+fn in_host(v: &Value) -> bool {
+    v["degrade"].is_null()
+}
+
+/// The context of what `glyd fit` says. None: nothing loads.
+fn planned_context(v: &Value) -> Option<usize> {
+    let of = if in_host(v) { v } else { &v["degrade"] };
+    of["context"].as_u64().map(|c| c as usize)
+}
+
+/// `given_by`, and in the computer's own memory a server that answers one request at a time where the memory for two at once does not leave the context that an
+/// agent needs (`plan(N, true)`: for one).
+fn given_here(plan: &mut dyn FnMut(Option<usize>, bool) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
+    let mut short = None;
+    let two = given_by(&mut |n| {
+        let v = plan(n, false)?;
+        if n.is_none() {
+            short = v.clone();
+        }
+        Ok(v)
+    })?;
+    let Some(short) = short.filter(in_host) else { return Ok(two) };
+    let has = planned_context(&short);
+    if two.context.or(has).is_some_and(|n| n >= TIGHT) {
+        return Ok(two);
+    }
+    let mut least = None;
+    let one = given_by(&mut |n| {
+        let v = plan(n, true)?;
+        if n.is_none() {
+            least = v.as_ref().and_then(planned_context);
+        }
+        Ok(v)
+    })?;
+    let better = one.context.or(least) > two.context.or(has);
+    Ok(if better { Start { alone: true, ..one } } else { two })
 }
 
 /// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `here`: with nothing read from the network; `room`: as `plan_for`'s.
@@ -1200,7 +1249,7 @@ fn plan_for(w: &Wanted, model: &str, context: Option<usize>, here: bool, room: O
 /// `glyd serve` of `model` as this command starts it: `word` is the person's own of `GLYD_DEGRADE`.
 fn to_serve(exe: &Path, model: &str, start: Start, word: Option<&str>, log: &Path) -> Command {
     let mut c = Command::new(exe);
-    c.args(serve_words(model, start.context)).env("GLYD_SERVICE", "0").env("GLYD_WORKER_LOG", log);
+    c.args(serve_words(model, start.context, if start.alone { ALONE } else { USERS })).env("GLYD_SERVICE", "0").env("GLYD_WORKER_LOG", log);
     c.envs(told(start, word).map(|v| ("GLYD_DEGRADE", v)));
     c
 }
@@ -1210,7 +1259,7 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut model = model.word();
     let mut start = Start { context: given, ..Start::default() };
-    let serve = |m: &str| Args::from(serve_words(m, given));
+    let serve = |m: &str| Args::from(serve_words(m, given, USERS));
     // (a variant made with `glyd create` has settings of its own, which `glyd serve` reads by its name)
     if crate::variant::serve_args(&serve(&model), &crate::variant::dir(), &crate::models::Manifest::load()).is_none() {
         // (a name with no size is the size this computer takes, read once for the plans and the server)
@@ -1222,13 +1271,17 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
         let set = crate::config::resolve_with(&serve(&model), file, &env, &crate::config::ident)?;
         let named = set.args.flag("context").is_some();
         note(if named { "planning how the model runs here" } else { "planning the context an agent needs" }.into());
-        let mut plan = |n: Option<usize>| {
+        let mut plan = |n: Option<usize>, alone: bool| {
             let mut flags = set.args.flags.clone();
+            if alone {
+                flags.retain(|(f, _)| f != "users");
+                flags.push(("users".to_string(), Some(ALONE.to_string())));
+            }
             flags.extend(n.map(|n| ("context".to_string(), Some(n.to_string()))));
             fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, false, None)
         };
         let moving = Moving::start("looking at what this computer has");
-        start = if named { plan(None)?.map_or(start, |v| Start::of(given, &v)) } else { given_by(&mut plan)? };
+        start = if named { plan(None, false)?.map_or(start, |v| Start::of(given, &v)) } else { given_here(&mut plan)? };
         drop(moving);
         if let Some(pace) = start.experts {
             note(says_where(&model, pace));
@@ -1280,16 +1333,16 @@ impl ForAgent {
     /// What `spec` is started with, planned for `room` bytes of the GPU (none: what is free), and what the plan of it takes. A context that `spec` names is kept.
     fn planned(&self, spec: &service::Spec, room: Option<u64>) -> (Start, Option<service::Need>) {
         let mut said = std::collections::HashMap::new();
-        let mut plan = |n: Option<usize>| {
-            let spec = n.map_or_else(|| spec.clone(), |n| service::with_context(spec, n));
+        let mut plan = |n: Option<usize>, alone: bool| {
+            let spec = self.with(spec, Start { context: n, alone, ..Start::default() });
             let line = service::Processes::run_fit(&spec, room).and_then(|s| s.lines().rev().find(|l| l.trim_start().starts_with('{')).map(str::to_string));
             let v = line.as_deref().and_then(|l| serde_json::from_str(l).ok());
             said.insert(n, line);
             Ok(v)
         };
         let given = match service::context_of(spec) {
-            None => given_by(&mut plan),
-            Some(n) => plan(None).map(|v| v.map_or(Start::default(), |v| Start::of(Some(n), &v))),
+            None => given_here(&mut plan),
+            Some(n) => plan(None, false).map(|v| v.map_or(Start::default(), |v| Start::of(Some(n), &v))),
         };
         let given = given.unwrap_or_default();
         // (a longer context than was asked for may have been taken: the plan of the one that gave it)
@@ -1300,7 +1353,12 @@ impl ForAgent {
 
     /// `spec` with what it is started with.
     fn with(&self, spec: &service::Spec, given: Start) -> service::Spec {
-        given.context.map_or_else(|| spec.clone(), |n| service::with_context(spec, n))
+        let mut spec = given.context.map_or_else(|| spec.clone(), |n| service::with_context(spec, n));
+        if given.alone {
+            spec.own.flags.retain(|(f, _)| f != "users");
+            spec.own.flags.push(("users".to_string(), Some(ALONE.to_string())));
+        }
+        spec
     }
 
     /// What starts it: `word` is the person's own of `GLYD_DEGRADE`, which the service has from the `glyd code` that started it.
@@ -2468,6 +2526,44 @@ mod tests {
         assert_eq!(given_by(&mut |n| Ok(short(n))).unwrap().context, Some(TIGHT));
     }
 
+    /// In a computer's own memory `glyd fit` gives no steps: the plan is the level and the context, and `null` where nothing fits.
+    #[test]
+    fn a_plan_in_the_computers_own_memory_has_the_context_that_an_agent_needs() {
+        let own =
+            |level: &str, context: usize| Some(json!({"level": level, "context": context, "placement": {"kind": "metal", "slow": false}, "degrade": null}));
+        let none = || Some(json!({"plan": null, "degrade": null}));
+        // (`two`, `one`: the longest context that the memory holds for two requests at once, for one alone; from `kept` tokens on at the lower level)
+        let given = |two: usize, one: usize, kept: usize| {
+            given_here(&mut |n, alone| {
+                let (n, most) = (n.unwrap_or(8192), if alone { one } else { two });
+                Ok(if n <= most { own(if n < kept { "kestrel" } else { "wren" }, n) } else { none() })
+            })
+            .unwrap()
+        };
+        let start = |context, alone| Start { context, alone, ..Start::default() };
+        assert_eq!(given(131_072, 131_072, 200_000), start(Some(65_536), false));
+        assert_eq!(given(50_000, 100_000, 200_000), start(Some(49_152), false));
+        // a lower level only for the least that an agent works with
+        assert_eq!(given(131_072, 131_072, 32_768), start(Some(TIGHT), false));
+        // no room for two at once: one at a time, where that leaves more
+        assert_eq!(given(16_384, 40_000, 200_000), start(Some(TIGHT), true));
+        assert_eq!(given(4096, 8192, 200_000), start(None, true));
+        assert_eq!(given(8192, 8192, 200_000), start(None, false));
+        assert_eq!(given(0, 0, 0), start(None, false));
+        // and the service's model is started so
+        let spec = service::Spec {
+            arg: "org/m".into(),
+            own: service::Own { flags: vec![("users".into(), Some("2".into()))], ..Default::default() },
+            ..Default::default()
+        };
+        let agent = ForAgent::new(Duration::from_secs(1));
+        assert_eq!(
+            agent.with(&spec, start(Some(TIGHT), true)).own.flags,
+            [("context".to_string(), Some("32768".to_string())), ("users".to_string(), Some("1".to_string()))]
+        );
+        assert_eq!(agent.with(&spec, start(None, false)).own.flags, spec.own.flags);
+    }
+
     #[test]
     fn experts_in_the_computers_memory_are_taken_unasked_at_an_agents_pace_and_said() {
         let paced = |steps: &[&str], pace: f64| {
@@ -2479,7 +2575,7 @@ mod tests {
         let experts = paced(&["experts_in_ram?"], 64.6);
         assert_eq!(by(experts.clone()), Start { experts: Some(64.6), ..Start::default() });
         // with the context that the person named too
-        assert_eq!(Start::of(Some(32_768), &experts), Start { context: Some(32_768), experts: Some(64.6), slow: false });
+        assert_eq!(Start::of(Some(32_768), &experts), Start { context: Some(32_768), experts: Some(64.6), ..Start::default() });
         // a Mac's plan has no speed, and may say that it is slow
         let mut mac = plan("wren", 32_768, &[]).unwrap();
         mac["placement"] = json!({"kind": "metal", "slow": true});
@@ -2501,7 +2597,7 @@ mod tests {
 
     #[test]
     fn a_model_s_server_is_told_to_take_what_was_said_and_never_more() {
-        let said = Start { context: Some(32_768), experts: Some(64.6), slow: false };
+        let said = Start { context: Some(32_768), experts: Some(64.6), slow: false, alone: false };
         let spec = service::Spec { arg: "org/moe:kestrel".into(), ..Default::default() };
         let agent = ForAgent::new(Duration::from_secs(1));
         // (the person's own word, a no or a yes, reaches the server as it is: it is in the environment that the server has from this process)
