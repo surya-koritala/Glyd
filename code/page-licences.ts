@@ -52,8 +52,9 @@ for (const folder of [path.join(desktop, "tools/terminal-wasm"), path.join(rune,
 }
 
 const words = /^(licen[cs]e|copying|notice|copyright|unlicense|third_party_notices)/i
+// (in the order of their names: a folder's own order is another on each computer, and two builds of the page are the same)
 const read = async (folder: string) =>
-  (await Promise.all((await readdir(folder, { withFileTypes: true })).filter((one) => one.isFile() && words.test(one.name)).map((one) => readFile(path.join(folder, one.name), "utf8"))))
+  (await Promise.all((await readdir(folder, { withFileTypes: true })).filter((one) => one.isFile() && words.test(one.name)).map((one) => one.name).toSorted().map((name) => readFile(path.join(folder, name), "utf8"))))
     .join("\n")
     .trim()
 
