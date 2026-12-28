@@ -564,6 +564,8 @@ mod tests {
             top_k: 0,
             min_p: 0.0,
             seed: 0,
+            scope: 0,
+            kept: &std::sync::atomic::AtomicU32::new(0),
         };
         let here = AtomicBool::new(false);
         let told = || {
