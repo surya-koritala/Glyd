@@ -7,7 +7,7 @@
 //! keys and values for the whole context, made the first time the slot is used, and where the model has recurrent layers their states (`States`).
 use super::gpu::{cache_rows, Buf, Gpu, HeadRule};
 use super::launch::Stretch;
-use super::program::{every_expert, lower, Batch, Block, NormW, Roles, Scratch, Seen, X};
+use super::program::{every_expert, lower, Around, Batch, Block, NormW, Place, Roles, Scratch, Seen, X};
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
@@ -15,7 +15,7 @@ use super::STATE_SETS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{ModelDesc, Rounding};
+use crate::runtime::kinds::{Body, Mixer, ModelDesc, Rounding};
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
 use crate::sched::{Finish, Launched, ModelStep, PrefillJob, Reply, Row, Sample, Samples};
@@ -126,10 +126,11 @@ impl Flight {
 }
 
 /// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), its recurrent layers' states, its
-/// next position.
+/// next position, and the tokens of its prompt, which a window that keeps the prompt reads (`ModelStep::prompt_len`; None: not told, every token the prompt's).
 #[derive(Default)]
 struct Seq {
     held: usize,
+    prompt: Option<usize>,
     kv: Vec<(Buf, Buf)>,
     states: States,
 }
@@ -250,6 +251,8 @@ pub struct MetalModel {
     pub desc: ModelDesc,
     /// The layers held (`Cut::WHOLE` where the model is whole).
     pub cut: Cut,
+    /// What a pass runs before the first block and after the last.
+    around: Around,
     blocks: Vec<Block>,
     /// The blocks in the order a pass runs them: `blocks` in order, a looped run's as often as it runs (each time with keys and values of its own).
     run: Vec<Step>,
@@ -538,7 +541,7 @@ impl MetalModel {
         let logits = match cut.last {
             true => {
                 let mut extra = Params::new();
-                for (role, s) in &d.extra {
+                for (role, s) in d.extra.iter().filter(|(role, _)| role.starts_with("logit_")) {
                     let (shape, v) = crate::runtime::reference::model::load(src, role, s)?;
                     extra.put(role, &shape, v);
                 }
@@ -553,13 +556,22 @@ impl MetalModel {
             }
             false => None,
         };
+        if !cut.whole() && Around::beside(&desc) {
+            return err("a model whose layers read what is made at its embedding, in stages");
+        }
+        let own: Vec<_> = d.extra.iter().filter(|(role, _)| !role.starts_with("logit_")).cloned().collect();
+        let around = Around::of(&desc, Roles::new(&gpu, &own, &mut packed, src)?, cut.first, cut.last)?;
         // (each block's launches, its tensors read as they are made; a block of another block's keys names it by its place among those held)
         let first = (0..d.blocks.len()).position(held).unwrap_or(0);
         let mut blocks = Vec::with_capacity(desc.blocks.len());
         let layer_of: Vec<usize> = (0..d.blocks.len()).filter(|&i| held(i)).map(|i| of_layer[i]).collect();
         for (i, (b, roles)) in desc.blocks.iter().zip(&d.blocks).enumerate().filter(|(i, _)| held(*i)) {
             let what = |e: Error| e.context(&format!("block {i}"));
-            let mut made = lower(dm, b, Roles::new(&gpu, roles, &mut packed, src).map_err(what)?).map_err(what)?;
+            let at = Place {
+                after_parallel: i > 0 && desc.blocks[i - 1].residual == crate::runtime::kinds::Residual::Parallel,
+                layered: desc.embed.per_layer.map_or((0, 0), |l| (l.layers, l.dim)),
+            };
+            let mut made = lower(dm, b, at, Roles::new(&gpu, roles, &mut packed, src).map_err(what)?).map_err(what)?;
             made.kv_from = match made.kv_from {
                 Some(j) if !held(j) => return err(format!("block {i}: it reads the keys of block {j}, which another stage holds")),
                 j => j.map(|j| j - first),
@@ -583,12 +595,14 @@ impl MetalModel {
         };
         let mut cost = super::PassCost { params: head_w, attn: Vec::new() };
         run.iter().for_each(|s| blocks[s.block].cost(&mut cost));
+        around.cost(&mut cost);
         let chunk = cost.chunk(ctx.max(1), CHUNK.min(ctx.max(1)))?;
-        let scratch = Scratch::new(&gpu, desc.hidden, &blocks, chunk, HEAD_ROWS)?;
+        let scratch = Scratch::new(&gpu, desc.hidden, &blocks, &around, chunk, HEAD_ROWS)?;
         let mut m = MetalModel {
             gpu,
             desc,
             cut,
+            around,
             blocks,
             run,
             layer_of,
@@ -681,7 +695,10 @@ impl MetalModel {
 
     /// The bytes the weights hold on the GPU.
     pub fn weights_bytes(&self) -> usize {
-        self.blocks.iter().map(Block::bytes).sum::<usize>() + self.embed.as_ref().map_or(0, Lin::bytes) + self.head.as_ref().map_or(0, Lin::bytes)
+        self.blocks.iter().map(Block::bytes).sum::<usize>()
+            + self.around.bytes()
+            + self.embed.as_ref().map_or(0, Lin::bytes)
+            + self.head.as_ref().map_or(0, Lin::bytes)
     }
 
     /// Each layer's weights' bytes, its keys' and values' bytes a token (f32; every pass's of a looped run) and its recurrent states' (one set of them), by the
@@ -718,7 +735,7 @@ impl MetalModel {
         self.seqs = (0..n.max(1)).map(|_| Seq::default()).collect();
         if n > HEAD_ROWS || n > self.scratch.rows {
             let (rows, heads) = (self.scratch.rows.max(n), HEAD_ROWS.max(n));
-            self.scratch = Scratch::new(&self.gpu, self.desc.hidden, &self.blocks, rows, heads)?;
+            self.scratch = Scratch::new(&self.gpu, self.desc.hidden, &self.blocks, &self.around, rows, heads)?;
             self.flights = self.flights_of(rows, heads)?;
         }
         Ok(())
@@ -761,8 +778,23 @@ impl MetalModel {
 
     fn empty(&mut self, slot: usize) {
         let s = &mut self.seqs[slot];
-        s.held = 0;
+        (s.held, s.prompt) = (0, None);
         s.states.back_to(None);
+    }
+
+    /// How many of the first `upto` tokens of the sequence in slot `s` are what they would be in a later request's prompt: all of them, but where a window keeps the
+    /// prompt (`kinds::Attn::prompt_kept`) those of its prompt alone. A token of a prompt reads every token before it, as it does in any longer prompt; one the
+    /// model wrote read the prompt and its last positions.
+    fn lasting(&self, s: usize, upto: usize) -> usize {
+        match self.seqs[s].prompt {
+            Some(p) if self.keeps_prompt() => upto.min(p),
+            _ => upto,
+        }
+    }
+
+    /// Whether an attention's window keeps the prompt (`kinds::Attn::prompt_kept`).
+    fn keeps_prompt(&self) -> bool {
+        self.desc.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.prompt_kept))
     }
 
     /// Whether a sequence has states a later token is made of (`States`): it is cut back only to a position whose states are held.
@@ -808,7 +840,8 @@ impl MetalModel {
     fn make_caches(&mut self, slot: usize) -> Result<()> {
         if self.seqs[slot].kv.is_empty() {
             let rows = cache_rows(self.ctx);
-            let two = |(n, hd, vd): (usize, usize, usize)| Ok((self.gpu.buffer(2 * rows * n * hd)?, self.gpu.buffer(2 * rows * n * vd)?));
+            // (an attention that keeps its latents alone has no values: a buffer cannot be empty)
+            let two = |(n, hd, vd): (usize, usize, usize)| Ok((self.gpu.buffer(2 * rows * n * hd)?, self.gpu.buffer((2 * rows * n * vd).max(2))?));
             self.seqs[slot].kv = self.in_order().filter_map(|b| b.kv).map(two).collect::<Result<_>>()?;
         }
         if self.recurs() && self.seqs[slot].states.sets.is_empty() {
@@ -1034,6 +1067,10 @@ impl MetalModel {
                 Some(*at - r.len..*at)
             })
             .collect();
+        let batch = |runs| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs };
+        if embed.is_some() {
+            self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new())))?;
+        }
         for step in &self.run {
             // (a looped run's next pass: the residual through the final norm, in place)
             if let (true, Some(fw)) = (step.renorm, &self.final_norm) {
@@ -1048,15 +1085,18 @@ impl MetalModel {
                     let two = at(from).zip(at(to)).ok_or_else(|| Error("a slot's states for fewer blocks than the model's".into()))?;
                     Ok(Stretch { at: rows.start, tokens: r.len, from: two.0, to: two.1, fresh: r.start == 0 })
                 });
-                seen.push(Seen { rows: rows.clone(), kv: q.kv.get(step.kv), states: states.collect::<Result<_>>()? });
+                seen.push(Seen { rows: rows.clone(), prompt: q.prompt.unwrap_or(ctx), kv: q.kv.get(step.kv), states: states.collect::<Result<_>>()? });
             }
-            let batch = Batch { tokens: t, pos: &f.pos, ctx, runs: seen };
+            let batch = batch(seen);
             block.ops.iter().try_for_each(|o| o.launch(&mut p, s, &batch))?;
+        }
+        if self.cut.last {
+            self.around.last.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new())))?;
         }
         // (the last stage: the rows asked, the final norm, the head's product, and each row's largest where the GPU applies the head's rule)
         if let (true, false, Some(fw)) = (self.cut.last, heads.is_empty(), &self.final_norm) {
             let k = heads.len();
-            p.beside(|p| heads.iter().enumerate().try_for_each(|(i, &row)| fw.launch(p, &s.regs[X], 4 * row * d, &s.last, 4 * i * d, 1)))?;
+            p.beside(|p| heads.iter().enumerate().try_for_each(|(i, &row)| fw.launch(p, &s.regs[self.around.end], 4 * row * d, &s.last, 4 * i * d, 1)))?;
             let head = self.head.as_ref().or(self.embed.as_ref()).ok_or_else(|| Error("the last stage has no head".into()))?;
             head.product(&mut p, &s.last, &f.logits, k)?;
             if let Some(rule) = self.head_rule() {
@@ -1172,10 +1212,12 @@ impl ModelStep for MetalModel {
     fn keeps(&self) -> bool {
         self.cut.whole()
     }
-    /// Cut back anywhere: a position's keys and values are its own row of the caches, and the rows past `upto` are written again as the sequence goes on. A model
-    /// with recurrent layers goes on from the last position up to `upto` whose states are held (`States`): its end, or its mark.
+    /// Cut back anywhere among the tokens that last (`lasting`): a position's keys and values are its own row of the caches, and the rows past `upto` are written
+    /// again as the sequence goes on. A model with recurrent layers goes on from the last position up to `upto` whose states are held (`States`): its end, or its
+    /// mark.
     fn resume(&mut self, slot: i32, upto: usize) -> Result<usize> {
         let s = self.slot(&[slot])?;
+        let upto = self.lasting(s, upto);
         if self.recurs() {
             let q = &mut self.seqs[s];
             let Some(i) = q.states.nearest(upto) else { return Ok(0) };
@@ -1189,6 +1231,12 @@ impl ModelStep for MetalModel {
         self.seqs[s].held = upto;
         Ok(upto)
     }
+    fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+        // (a model that runs one sequence is asked of the slot -1, its only one)
+        let s = if slot < 0 { 0 } else { self.slot(&[slot])? };
+        self.seqs[s].prompt = Some(n);
+        Ok(())
+    }
     /// A recurrent model's states after the `n` tokens the sequence in `slot` holds (or held before a pass launched ahead) stay until another mark.
     fn mark(&mut self, slot: i32, n: usize) -> Result<()> {
         let s = self.slot(&[slot])?;
@@ -1200,6 +1248,7 @@ impl ModelStep for MetalModel {
     /// recurrent model those up to the last position whose states are held, with the states.
     fn share(&mut self, from: i32, to: i32, upto: usize) -> Result<usize> {
         let (f, t) = (self.slot(&[from])?, self.slot(&[to])?);
+        let upto = self.lasting(f, upto);
         let set = self.seqs[f].states.nearest(upto);
         let n = match (self.recurs(), set) {
             (false, _) => upto.min(self.seqs[f].held),
@@ -1281,6 +1330,7 @@ impl crate::conv::Gen for MetalModel {
             return err(format!("{} prompt tokens, where the context holds {}", prompt.len(), self.ctx));
         }
         self.empty(0);
+        self.seqs[0].prompt = Some(prompt.len());
         // (a greedy reply's next step is launched before the one it goes on from is waited for: it reads that one's token on the GPU)
         let greedy = o.params.greedy();
         let ahead = greedy && self.overlaps();
@@ -1411,25 +1461,81 @@ pub(crate) mod tests {
             let d = crate::runtime::describe::describe(&config(qk)).unwrap();
             let t = tensors(&d, 704);
             let mut want = RefModel::load(&d, &|n: &str| t.get(n).cloned()).unwrap();
-            let limits: Vec<f32> = caches(&mut want).map(|(at, _, _)| near(at, 256, &[-2.0, 1.0])).collect();
+            let limits: Vec<f32> = caches(&mut want).map(|(at, _)| near(at, 256, &[-2.0, 1.0])).collect();
             // (one, six and eleven products of 256 terms, of a row whose largest is 2)
             assert_eq!(limits, [1.9073486e-6, 1.1444092e-5, 2.0980835e-5], "queries and keys normed {qk}");
         }
     }
 
-    /// The reference's attention layers' caches of the sequence it runs, in order, each with its layer's place among all layers and its description.
-    fn caches(want: &mut RefModel) -> impl Iterator<Item = (usize, &crate::runtime::kinds::Attn, &mut crate::runtime::reference::attention::KvCache)> {
+    /// What one of the reference's layers keeps of a sequence's tokens in bf16: an attention's keys and values, or a latent attention's latents (its cache then
+    /// stands where another's keys do, and it has no values).
+    enum Kept<'a> {
+        Keys(&'a mut crate::runtime::reference::attention::KvCache, [usize; 2]),
+        Latents(&'a mut crate::runtime::reference::mla::LatentCache, usize),
+    }
+
+    impl Kept<'_> {
+        /// The two rows' widths.
+        fn widths(&self) -> [usize; 2] {
+            match self {
+                Kept::Keys(_, w) => *w,
+                Kept::Latents(_, w) => [*w, 0],
+            }
+        }
+
+        /// The tokens to come go on from `rows`, each token's in turn, and what the reference makes of them is written down.
+        fn go_on_from(&mut self, rows: impl Iterator<Item = [Vec<f32>; 2]>) {
+            match self {
+                Kept::Keys(c, _) => (c.kept, c.made) = (rows.map(|[k, v]| (k, v)).collect(), Some(Vec::new())),
+                Kept::Latents(c, _) => (c.kept, c.made_f32) = (rows.map(|[k, _]| k).collect(), Some(Vec::new())),
+            }
+        }
+
+        /// What the reference made of the tokens since `go_on_from`, and how many given rows it did not come to.
+        fn made(&mut self) -> (Vec<[Vec<f32>; 2]>, usize) {
+            match self {
+                Kept::Keys(c, _) => (c.made.take().unwrap().into_iter().map(|(k, v)| [k, v]).collect(), c.kept.len()),
+                Kept::Latents(c, _) => (c.made_f32.take().unwrap().into_iter().map(|k| [k, Vec::new()]).collect(), c.kept.len()),
+            }
+        }
+
+        /// The keys (a latent attention's latents) the reference has made of the tokens since `go_on_from`, before any rounding.
+        #[cfg(feature = "dev")]
+        fn keys_made(&self) -> Vec<Vec<f32>> {
+            match self {
+                Kept::Keys(c, _) => c.made.iter().flatten().map(|x| x.0.clone()).collect(),
+                Kept::Latents(c, _) => c.made_f32.iter().flatten().cloned().collect(),
+            }
+        }
+
+        /// The rows it holds, each token's.
+        fn rows(&self) -> Vec<[&[f32]; 2]> {
+            match self {
+                Kept::Keys(c, _) => c.k.iter().zip(&c.v).map(|(k, v)| [&k[..], &v[..]]).collect(),
+                Kept::Latents(c, _) => c.lat.iter().map(|k| [&k[..], &[][..]]).collect(),
+            }
+        }
+    }
+
+    /// What the reference's layers keep of the sequence it runs, in order, each with its layer's place among all layers.
+    fn caches(want: &mut RefModel) -> impl Iterator<Item = (usize, Kept<'_>)> {
+        use crate::runtime::reference::SeqState;
         let (slot, mut layers) = (want.slot.at, 0);
         want.layers.iter_mut().filter_map(move |l| {
             let at = layers;
             layers += matches!(l.block.body, Body::Mixer(_)) as usize;
-            let Body::Mixer(Mixer::Attention(a)) = &l.block.body else { return None };
             // (an attention that reads another block's keys has none of its own)
-            if a.kv_from.is_some() {
-                return None;
-            }
-            match l.seqs.entry(slot).or_insert_with(|| crate::runtime::reference::SeqState::Attention(Default::default())) {
-                crate::runtime::reference::SeqState::Attention(c) => Some((at, a, c)),
+            match &l.block.body {
+                Body::Mixer(Mixer::Attention(a)) if a.kv_from.is_none() => {
+                    match l.seqs.entry(slot).or_insert_with(|| SeqState::Attention(Default::default())) {
+                        SeqState::Attention(c) => Some((at, Kept::Keys(c, [a.kv_heads * a.head_dim, a.kv_heads * a.v_head_dim]))),
+                        _ => None,
+                    }
+                }
+                Body::Mixer(Mixer::Mla(a)) if a.kv_from.is_none() => match l.seqs.entry(slot).or_insert_with(|| SeqState::Mla(Default::default())) {
+                    SeqState::Mla(c) => Some((at, Kept::Latents(c, a.kv_lora + a.rope_dim))),
+                    _ => None,
+                },
                 _ => None,
             }
         })
@@ -1443,20 +1549,20 @@ pub(crate) mod tests {
     fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, run: impl FnOnce(&mut RefModel) -> T) -> T {
         let (hidden, held) = (want.desc.hidden, ms[0].seqs[slot].held);
         let mut kv = ms.iter().flat_map(|m| &m.seqs[slot].kv);
-        for (_, a, c) in caches(want) {
+        for (_, mut c) in caches(want) {
             let (k, v) = kv.next().expect("a layer's keys and values");
-            let (k, v, wk, wv) = (k.read::<u16>(), v.read::<u16>(), a.kv_heads * a.head_dim, a.kv_heads * a.v_head_dim);
+            let (k, v, [wk, wv]) = (k.read::<u16>(), v.read::<u16>(), c.widths());
             let row = |x: &[u16], w: usize, i: usize| x[i * w..(i + 1) * w].iter().map(|&b| crate::hb_codec::f32_of(b)).collect::<Vec<f32>>();
-            c.kept = (from..held).map(|i| (row(k, wk, i), row(v, wv, i))).collect();
-            c.made = Some(Vec::new());
+            c.go_on_from((from..held).map(|i| [row(k, wk, i), row(v, wv, i)]));
         }
         assert!(kv.next().is_none(), "{what}: a layer of Metal's the reference has not");
         let out = run(want);
-        for (at, _, c) in caches(want) {
-            let made = c.made.take().unwrap();
-            assert_eq!((made.len(), c.kept.len(), c.k.len()), (held - from, 0, held), "{what}, layer {at}: the tokens run");
-            for (i, (mk, mv)) in made.iter().enumerate() {
-                for (name, made, kept) in [("key", mk, &c.k[from + i]), ("value", mv, &c.v[from + i])] {
+        for (at, mut c) in caches(want) {
+            let (made, left) = c.made();
+            let rows = c.rows();
+            assert_eq!((made.len(), left, rows.len()), (held - from, 0, held), "{what}, layer {at}: the tokens run");
+            for (i, (made, kept)) in made.iter().zip(&rows[from..]).enumerate() {
+                for (name, made, kept) in [("key", &made[0], kept[0]), ("value", &made[1], kept[1])] {
                     let near = near(at, hidden, made);
                     let wrong = made.iter().zip(kept).position(|(&m, &k)| !crate::runtime::reference::testing::rounds_to(k, m, near));
                     if let Some(j) = wrong {
@@ -1478,12 +1584,14 @@ pub(crate) mod tests {
     /// step of bf16, right on both sides, comes to over the layers.
     fn on_its_own(want: &mut RefModel, m: &MetalModel, tokens: &[u32], got: &[f32], what: &str) {
         want.clear();
+        want.prompt_is(m.seqs[0].prompt.map(|n| n as u32));
         let a = want.forward_last(tokens, 0).unwrap();
         assert_eq!(m.seqs[0].held, tokens.len(), "{what}: the tokens Metal holds");
         let mut moved = Vec::new();
-        for ((k, v), (_, _, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
-            let other = |kept: &[u16], rows: &[Vec<f32>]| rows.iter().flatten().zip(kept).filter(|(w, b)| **w != crate::hb_codec::f32_of(**b)).count();
-            moved.push((other(k.read::<u16>(), &c.k), other(v.read::<u16>(), &c.v), c.k.iter().map(Vec::len).sum::<usize>()));
+        for ((k, v), (_, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
+            let rows = c.rows();
+            let other = |kept: &[u16], of: usize| rows.iter().flat_map(|r| r[of]).zip(kept).filter(|(w, b)| **w != crate::hb_codec::f32_of(**b)).count();
+            moved.push((other(k.read::<u16>(), 0), other(v.read::<u16>(), 1), rows.iter().map(|r| r[0].len()).sum::<usize>()));
         }
         println!("{what}, the reference on roundings of its own: off by {:.2e}; other keys, other values, of so many, by layer: {moved:?}", rel(got, &a));
     }
@@ -1815,15 +1923,35 @@ pub(crate) mod tests {
     }
 
     /// The logits `got` that the sequence in slot `s` of `m` gave after the tokens `text`, beside the reference `want` on those tokens read whole, on the keys
-    /// and values that slot keeps (`on_the_kept`): within 1e-4 of the largest and the same greedy token. The distance, and the reference's logits.
+    /// and values that slot keeps (`on_the_kept`), the slot's prompt its prompt: within 1e-4 of the largest and the same greedy token. The distance, and the
+    /// reference's logits.
     #[cfg(feature = "dev")]
     pub fn slot_held_to(want: &mut RefModel, m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str) -> (f32, Vec<f32>) {
         want.clear();
+        want.prompt_is(m.seqs[s].prompt.map(|n| n as u32));
         let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| r.forward_last(text, 0).unwrap());
         let off = rel(got, &a);
         assert!(off <= 1e-4, "{what}: off the f32 reference by {off:.2e}");
         assert_eq!(crate::runtime::cpu::largest(got).token, crate::runtime::cpu::largest(&a).token, "{what}: the greedy token");
         (off, a)
+    }
+
+    /// Whether `m` has recurrent layers: a sequence of it goes on from a marked position alone.
+    #[cfg(feature = "dev")]
+    pub fn recurs(m: &MetalModel) -> bool {
+        m.recurs()
+    }
+
+    /// Whether a window of `m`'s keeps the prompt: a sequence of it goes on from a place in its prompt, or from its prompt's end.
+    #[cfg(feature = "dev")]
+    pub fn keeps_prompt(m: &MetalModel) -> bool {
+        m.keeps_prompt()
+    }
+
+    /// `m`'s logits as the head's products, its factor and its soft cap make them, rounded nowhere, as the reference's in f32 are: a release's head may round
+    /// each to bf16 (`Head::rounding`), a step some forty times the bound. (The rounding itself is the reference's own function, `Logits::one_at`.)
+    pub fn head_in_f32(m: &mut MetalModel) {
+        m.logits.as_mut().unwrap().head.rounding = Rounding::F32;
     }
 
     /// One key of each attention layer of `m` moved a single bf16 step, where the f32 value is far from the middle of two: the check of the kept keys
@@ -1843,7 +1971,7 @@ pub(crate) mod tests {
         want.clear();
         on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| {
             r.forward_last(&prompt, 0).unwrap();
-            made.extend(caches(r).map(|(at, _, c)| (at, c.made.as_ref().unwrap().iter().map(|x| x.0.clone()).collect::<Vec<_>>())));
+            made.extend(caches(r).map(|(at, c)| (at, c.keys_made())));
         });
         let step = |x: f32, by: i32| f32::from_bits(((x.to_bits() >> 16) as i32 + by) as u32 * 65536);
         for (layer, (at, rows)) in made.iter().enumerate() {
@@ -1884,6 +2012,7 @@ pub(crate) mod tests {
     /// of the largest and the same greedy token. Returns the largest distance.
     pub fn held_to(m: &mut MetalModel, want: &mut RefModel, what: &str) -> f32 {
         want.clear();
+        head_in_f32(m);
         let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
         m.chunk = 16;
         let mut got = Vec::new();
@@ -1891,6 +2020,9 @@ pub(crate) mod tests {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
         let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        // (the prompt ends here: an attention whose window keeps it reads no other token past the window)
+        m.seqs[0].prompt = Some(prompt.len());
+        want.prompt_is(Some(prompt.len() as u32));
         let (mut worst, mut tokens) = (0.0f32, prompt.clone());
         for pos in prompt.len()..prompt.len() + 9 {
             let off = rel(&got, &a);

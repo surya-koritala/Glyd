@@ -66,7 +66,8 @@ pub fn configs() -> Vec<(String, Value)> {
     out.extend([("nemotron".to_string(), nemotron(0)), ("nemotron_latent".to_string(), nemotron(64))]);
     out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
     out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
-    out.iter_mut().for_each(|(_, c)| narrow(c));
+    // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws)
+    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| narrow(c));
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -77,19 +78,39 @@ pub fn taken() -> Vec<(String, Value)> {
     configs().into_iter().filter(|(_, c)| runs(c)).collect()
 }
 
+/// Whether the engine runs the family of the small model `config` at the lossy levels, on any GPU: the packer makes no save of the others.
+pub fn lossy(config: &crate::runtime::config::ModelConfig) -> bool {
+    crate::support::check_in(config, "m", "m", "kestrel").is_ok()
+}
+
+fn parsed(config: &Value) -> crate::runtime::config::ModelConfig {
+    crate::runtime::config::ModelConfig::parse(&config.to_string()).expect("a small model's config")
+}
+
+/// A new folder for the small model `name`.
+fn folder(name: &str) -> std::path::PathBuf {
+    // (a number of its own: the tests of one program run side by side, and each removes its folder)
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}-{nth}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 /// The small model `config` written as a release into a new folder of `name`'s own, its tensors drawn by the logits cases' rules.
 pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
     written(name, config).expect("a small model")
 }
 
 fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf> {
+    if name == "muse" {
+        let dir = folder(name);
+        crate::muse_ref::random(&dir)?;
+        return Ok(dir);
+    }
     let d = crate::runtime::describe::describe(config)?;
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
-    // (a number of its own: the tests of one program run side by side, and each removes its folder)
-    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}-{nth}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = folder(name);
     match crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name) {
         Ok(()) => Ok(dir),
         Err(e) => {
@@ -98,6 +119,41 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
             Err(e)
         }
     }
+}
+
+/// Wrong kernels the checks have to see: the small model that has the kind, what is wrong, a kernel's words and what stands in their place.
+pub const PLANTS: &[(&str, &str, &str, &str)] = &[
+    ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
+    ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
+    ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
+    ("qwen35", "an L2 norm over the mean", ": 1.0f / sqrt((p.kind == 1 ? s : s / float(p.D))", ": 1.0f / sqrt((s / float(p.D))"),
+    ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
+    ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
+    ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
+    ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
+    ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
+    ("ergo", "every expert's output by the first one's weight", "row[i] * r * w[(ulong)e * D + i]", "row[i] * r * w[i]"),
+    ("ling", "a group of experts too many", "if (before >= p.keep) r[i]", "if (before > p.keep) r[i]"),
+    ("ling", "every head's matrix the first one's", "((ulong)h * p.rows + p.at) * p.K", "((ulong)p.at) * p.K"),
+    ("gemma4", "the values before a larger score at their old weight", "mixed[k] *= before;", "mixed[k] *= 1.0f;"),
+    ("unlimited_ocr", "a window that forgets the prompt", "|| at - j < p.W || j < p.prompt);", "|| at - j < p.W);"),
+    ("beam", "a query's factor by its position upside down", "f = exp(p.b * log1p_of(", "f = exp(-p.b * log1p_of("),
+    ("north", "a LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
+];
+
+/// Each fault's words are in the kernels once, so that what is planted is that fault alone, and its small model is one the backend runs.
+#[test]
+fn a_planted_faults_words_are_in_the_kernels_once() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime/metal");
+    let files = std::fs::read_dir(&dir).expect("the kernels").map(|f| f.expect("a file").path());
+    let kernels: Vec<String> = files.filter(|f| f.extension().is_some_and(|e| e == "metal")).map(|f| std::fs::read_to_string(f).expect("a file")).collect();
+    assert!(kernels.len() >= 7, "{} files of kernels", kernels.len());
+    let taken = taken();
+    for (name, what, from, to) in PLANTS {
+        assert_eq!(kernels.iter().map(|k| k.matches(from).count()).sum::<usize>(), 1, "{name}, {what}: the words to change");
+        assert!(from != to && taken.iter().any(|(n, _)| n == name), "{name}, {what}");
+    }
+    println!("PLANTS {} in {} files of kernels", PLANTS.len(), kernels.len());
 }
 
 /// The words the packer refuses a save at penguin in, of the models whose penguin is not a save: their release's own files, packed as they load.
@@ -120,7 +176,7 @@ pub fn saved_at_penguin(name: &str, dir: &std::path::Path, save: &std::path::Pat
 #[test]
 fn a_saves_packs_are_found_by_their_names() {
     let (mut held, mut marked, mut wrong) = (0, 0, Vec::new());
-    for (name, c) in taken() {
+    for (name, c) in taken().into_iter().filter(|(_, c)| lossy(&parsed(c))) {
         let d = crate::runtime::describe::describe(&c).expect("a description");
         let groups = crate::pack::walk(&d, d.desc.blocks.len(), &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false);
         let groups = groups.unwrap_or_else(|e| panic!("{name}: no plan of a save: {}", e.msg));
@@ -178,7 +234,7 @@ fn the_small_models_are_saved_at_penguin_or_refused_in_known_words() {
 /// Every save the packer makes of a small model, of each family, at penguin and at one of the lossy levels in turn (their packs have the same names), is one that
 /// `glyd verify` takes (`glyd_gpu::save::verify`): the names of each pack its own, every matrix decoded to the release's or the level's own bytes; and one that the
 /// processor runs (`CpuModel::load_saved`): every tensor of its description found in it. What the packer writes no save of is said, and never one of a model the
-/// backend runs at a lossy level; a model that is not drawn is one whose description leaves a shape open.
+/// backend runs whose family has the lossy levels; a model that is not drawn is one whose description leaves a shape open.
 #[test]
 fn every_save_of_the_small_models_verifies_and_runs_on_the_processor() {
     let began = std::time::Instant::now();
@@ -219,7 +275,8 @@ fn every_save_of_the_small_models_verifies_and_runs_on_the_processor() {
                 },
                 Err(e) => {
                     println!("VERIFY {name} at {} | no save: {}", level.name(), e.msg);
-                    unsaved.extend((level != crate::weights::Layout::Tiered && runs.contains(&name)).then(|| format!("{name} at {}", level.name())));
+                    let wanted = level != crate::weights::Layout::Tiered && runs.contains(&name) && self::lossy(&parsed(&c));
+                    unsaved.extend(wanted.then(|| format!("{name} at {}", level.name())));
                 }
             }
             let _ = std::fs::remove_dir_all(&save);
@@ -254,4 +311,33 @@ fn the_small_models_that_run_are_named() {
     }
     let none: Vec<_> = super::takes::RUNS.iter().zip(&with).filter(|(_, n)| **n == 0).map(|(k, _)| k).collect();
     assert!(none.is_empty(), "kinds no small model that runs has: {none:?}");
+}
+
+/// What a save of each small model at a level packs together (`pack::walk`) is what `glyd verify` takes as a pack's own (`save::own_tensors`): a family whose
+/// merged matrices have names of their own would be saved and then refused.
+#[test]
+fn a_small_models_merged_packs_are_ones_verify_knows() {
+    let (mut held, mut wrong) = (0, Vec::new());
+    for (name, c) in configs() {
+        let d = crate::runtime::describe::describe(&c).unwrap();
+        let layers = c.get("text_config").unwrap_or(&c).get("num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let groups = match crate::pack::walk(&d, layers, &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false) {
+            Ok(g) => g,
+            Err(e) => {
+                println!("MERGED {name} | no save: {}", e.msg);
+                continue;
+            }
+        };
+        for (p, own) in groups.iter().flat_map(|g| &g.packs) {
+            let tensors: Vec<&str> = p.parts.iter().map(|(n, _)| n.as_str()).collect();
+            if tensors.len() > 1 && matches!(own, crate::pack::Own::Rest(_)) {
+                held += 1;
+                if !glyd_gpu::save::own_tensors(&p.key, &tensors) {
+                    wrong.push(format!("{name}: {} of {tensors:?}", p.key));
+                }
+            }
+        }
+    }
+    println!("MERGED {held} packs of several matrices");
+    assert!(held >= 50 && wrong.is_empty(), "{held} held, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }

@@ -921,9 +921,9 @@ fn intake_says_what_fit_says() {
     assert!(refused.iter().any(|r| r == "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 hummingbird"), "{refused:?}");
 }
 
-/// The Apple GPU runs a dense model the Metal backend runs, at penguin from the release's files and at the lossy levels from their packs, where a Mac has
-/// one: `--device cpu` and `gpu` never take it, hummingbird and a save of penguin's packs leave the CPU backend's plan (and `--device metal` refuses them
-/// in words), and a computer with no Apple GPU refuses `--device metal`.
+/// The Apple GPU runs a dense model the Metal backend runs, at penguin from the release's files or a save of its packs and at the lossy levels from their
+/// packs, where a Mac has one: `--device cpu` and `gpu` never take it, hummingbird leaves the CPU backend's plan (and `--device metal` refuses it in
+/// words), and a computer with no Apple GPU refuses `--device metal`.
 #[test]
 fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
     let dense = crate::runtime::config::ModelConfig::parse(
@@ -944,15 +944,14 @@ fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
     }
     match crate::runtime::metal::probe() {
         Some(g) => {
-            for held in [penguin].into_iter().chain([Layout::Int6, Layout::Int5, Layout::Int4].map(|l| HostWeights::of(l, false, true))) {
+            let saved = HostWeights::of(Layout::Tiered, true, true);
+            for held in [penguin, saved].into_iter().chain([Layout::Int6, Layout::Int5, Layout::Int4].map(|l| HostWeights::of(l, false, true))) {
                 assert_eq!(metal_choice(&a(None), &dense, held).unwrap().map(|g| g.name), Some(g.name.clone()), "{held:?}");
                 assert_eq!(metal_choice(&a(Some("metal")), &dense, held).unwrap().map(|g| g.name), Some(g.name.clone()), "{held:?}");
             }
-            for (held, why) in [(HostWeights::Packed(Layout::Hummingbird), "hummingbird"), (HostWeights::of(Layout::Tiered, true, true), "a save of its packs")]
-            {
-                assert!(metal_choice(&a(None), &dense, held).unwrap().is_none());
-                assert!(metal_choice(&a(Some("metal")), &dense, held).unwrap_err().what.contains(why));
-            }
+            let hummingbird = HostWeights::Packed(Layout::Hummingbird);
+            assert!(metal_choice(&a(None), &dense, hummingbird).unwrap().is_none());
+            assert!(metal_choice(&a(Some("metal")), &dense, hummingbird).unwrap_err().what.contains("hummingbird"));
         }
         None => {
             assert!(metal_choice(&a(None), &dense, penguin).unwrap().is_none());

@@ -16,20 +16,41 @@ pub const MOE_TOPK: usize = 32;
 /// held to the CPU reference on small models that have it (`families`): one that is built is named here, and its check is asked for by name.
 pub const RUNS: &[&str] = &[
     "a norm after a block",
+    "a LayerNorm",
+    "a block with no norm before it",
     "a gated residual",
+    "a residual scaled after its add",
+    "a residual of two factors",
     "looped depth",
     "an attention's output gate",
     "an attention's output gate, a value a head",
+    "a norm of the heads' outputs",
+    "a norm of the values",
+    "values that are the keys",
     "values times a factor",
     "linear attention (Gated DeltaNet)",
+    "linear attention (Kimi delta)",
     "Mamba-2",
     "gated short convolutions",
     "an MLP of another activation than SwiGLU",
+    "an MLP with limits",
     "a router's bias an expert",
+    "experts chosen by groups",
+    "a router's logits times a factor",
     "a router rounded to 16 bits",
     "experts in a latent space",
     "a norm of each expert's output",
     "a shared expert's gate",
+    "a shared expert averaged with the others",
+    "a norm of the embedding",
+    "attention and feed-forward side by side",
+    "latent attention",
+    "a latent attention's output gate, a value a head",
+    "a latent attention's queries as one product",
+    "values wider than 256",
+    "queries scaled by their position",
+    "values that read the embedding",
+    "a window that keeps the prompt",
 ];
 
 /// Those of `RUNS` that were held to the reference in a model that runs from an MLX checkpoint's own codes (`model::tests::an_mlx_checkpoint_on_metal...`). A
@@ -126,7 +147,18 @@ pub fn kinds(d: &Described) -> Kinds {
     out
 }
 
-/// Whether the Metal backend runs the model `d`, or every kind of it that it does not, in words.
+/// The kinds `names` that a Mac's GPU does not run, in one line a person reads: the first three by name, and how many more there are.
+fn not_run(names: &[&str]) -> String {
+    let (said, more) = names.split_at(names.len().min(3));
+    let more = match more.len() {
+        0 => String::new(),
+        1 => format!(", nor {}", more[0]),
+        n => format!(", nor {n} other kinds of its layers"),
+    };
+    format!("a Mac's GPU does not run {}{more} yet", said.join(", nor "))
+}
+
+/// Whether the Metal backend runs the model `d`, or the kinds of it that it does not, in words.
 pub fn runs_all(d: &Described) -> Result<()> {
     if let Some(l) = &d.looped {
         l.held_by(d.desc.blocks.len())?;
@@ -139,7 +171,7 @@ pub fn runs_all(d: &Described) -> Result<()> {
         None => Ok(()),
         Some((at, _)) => {
             let first = at.map_or(String::new(), |b| format!(" (first at block {b})"));
-            err(format!("a Mac's GPU does not run {} yet{first}", l.names().join(", nor ")))
+            err(format!("{}{first}", not_run(&l.names())))
         }
     }
 }
@@ -211,9 +243,10 @@ fn attention(a: &Attn) -> Vec<&'static str> {
     }
     let wide = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > 1 << 24);
     let d = a.head_dim.max(a.v_head_dim);
+    put(a.v_head_dim > 256, "values wider than 256");
     put(
-        a.heads == 0 || a.kv_heads == 0 || a.head_dim == 0 || a.v_head_dim == 0 || a.heads % a.kv_heads != 0 || a.v_head_dim > 256 || wide(a.heads, d),
-        "heads of another shape than the kernels' (whole groups, values of at most 256)",
+        a.heads == 0 || a.kv_heads == 0 || a.head_dim == 0 || a.v_head_dim == 0 || a.heads % a.kv_heads != 0 || a.v_head_dim > 1024 || wide(a.heads, d),
+        "heads of another shape than the kernels' (whole groups, values of at most 1,024)",
     );
     out
 }
@@ -227,8 +260,34 @@ fn linear(l: &Linear) -> &'static str {
 
 fn latent(a: &Mla) -> Vec<&'static str> {
     let mut out = vec!["latent attention"];
+    let from = a.gate.map(|g| g.from);
+    for (is, what) in [
+        (matches!(from, Some(GateFrom::Own | GateFrom::OwnBias)), "a latent attention's output gate"),
+        (from == Some(GateFrom::InQuery), "a latent attention's output gate among its queries"),
+        (from == Some(GateFrom::Latent), "an output gate made of a query latent"),
+        (from == Some(GateFrom::Head), "a latent attention's output gate, a value a head"),
+        (a.gate.is_some_and(|g| g.norm.is_some()), "a norm of a latent attention's heads"),
+        (a.q_lora.is_none(), "a latent attention's queries as one product"),
+        (a.q_raw, "a query latent read beside its norm"),
+        (a.lora_scales.is_some(), "latents times a factor"),
+        (a.k_rope_norm.is_some(), "a norm of a latent attention's rotary keys"),
+        (a.rope_learned, "rotary frequencies that were learned"),
+        (a.pos_scale, "a latent attention's queries scaled by their position"),
+        (a.sinks, "a latent attention's sinks"),
+        (a.window.is_some(), "a latent attention within a window"),
+        (a.kv_from.is_some(), "latents of another layer"),
+        (a.head_mix != 0 || a.mix_whole, "a latent attention's heads mixed with each other"),
+    ] {
+        if is {
+            out.push(what);
+        }
+    }
     if a.indexer.is_some() {
         out.push("an indexer of a latent attention's tokens");
+    }
+    out.extend(a.rope.as_ref().and_then(|r| rotary(r, a.rope_dim)));
+    if a.heads == 0 || a.kv_lora == 0 || a.kv_lora > 1024 || a.nope == 0 || a.v_dim == 0 {
+        out.push("latents of another width than the kernels' (1 to 1,024)");
     }
     out
 }
