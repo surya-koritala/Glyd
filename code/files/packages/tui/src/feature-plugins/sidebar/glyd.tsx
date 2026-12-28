@@ -72,6 +72,9 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
           <Show when={said()?.state === "loading"}>
             <text fg={theme.text.muted}>Glyd is loading it</text>
           </Show>
+          <Show when={said()?.state === "stopped"}>
+            <text fg={theme.text.muted}>Its engine has stopped: the next message loads it again</text>
+          </Show>
           <Show when={said()?.state === "failed"}>
             <text fg={theme.text.feedback.error.base}>Its engine has stopped: start glyd code again</text>
           </Show>

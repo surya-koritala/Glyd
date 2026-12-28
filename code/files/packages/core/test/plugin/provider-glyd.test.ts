@@ -83,7 +83,7 @@ describe("GlydPlugin", () => {
   it.live("a loaded model has the window Glyd gave it, and one that is not in memory is not asked about", () =>
     Effect.gen(function* () {
       const { state, http } = yield* server
-      state.models = { "one:wren": { status: "loaded", window: 49_152, images: true }, "two:wren": { status: "unloaded", window: 1 }, other: { status: "loaded", window: 5 } }
+      state.models = { "one:wren": { status: "loaded", window: 49_152, images: true }, "two:wren": { status: "unloaded", window: 1 }, other: { status: "unloaded", window: 5 } }
       const model = yield* start(http.url.origin)
       expect(yield* model("one:wren")).toMatchObject({
         limit: { context: 49_152, output: 8_192 },
@@ -93,6 +93,27 @@ describe("GlydPlugin", () => {
       yield* Effect.promise(() => Bun.sleep(60))
       expect([...new Set(state.asked)]).toEqual(["one:wren"])
       expect(yield* model("other")).toBeUndefined()
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("a model that came after the start is in the list once it is in memory, where it calls tools", () =>
+    Effect.gen(function* () {
+      const { state, http } = yield* server
+      state.models = { "one:wren": { status: "loaded", window: 49_152 }, plain: { status: "loaded", window: 8_192, more: { capabilities: ["chat"] } } }
+      const { model, page } = yield* begin(http.url.origin)
+      expect(yield* model("new:8b:linnet")).toBeUndefined()
+      state.models["new:8b:linnet"] = { status: "loading", window: 40_960 }
+      yield* Effect.promise(() => Bun.sleep(30))
+      expect(yield* model("new:8b:linnet")).toBeUndefined()
+      state.models["new:8b:linnet"]!.status = "loaded"
+      const got = yield* eventually(model("new:8b:linnet"), (item) => item !== undefined)
+      expect(got).toMatchObject({ name: "new:8b:linnet", limit: { context: 40_960 }, capabilities: { tools: true } })
+      expect(yield* model("plain")).toBeUndefined()
+      // out of memory again it stays; a level that the service packed is in its list only while it is loaded, and the next message loads it
+      delete state.models["new:8b:linnet"]
+      state.models["one:wren"]!.status = "unloaded"
+      yield* eventually(page.models({}), (models) => models.every((one) => one.state === "unloaded"))
+      expect(yield* model("new:8b:linnet")).toBeDefined()
     }).pipe(Effect.scoped),
   )
 

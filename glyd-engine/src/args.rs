@@ -458,7 +458,7 @@ mod tests {
             ("cli.rs", "status_file", &["run", "serve"], &[]),
             ("cli.rs", "tagged", &["run", "serve", "prepare"], &[]),
             // (a machine named is `fit`'s: these plan for the computer they run on)
-            ("cli.rs", "degrade_gate", &["run", "serve", "prepare"], &["machine"]),
+            ("cli.rs", "gate_by", &["run", "serve", "prepare"], &["machine"]),
             ("cli.rs", "load_lossy", &["run", "serve"], &[]),
             ("cli.rs", "open_lossy", &["run", "serve"], &[]),
             ("cli.rs", "load_cpu", &["run", "serve"], &[]),
