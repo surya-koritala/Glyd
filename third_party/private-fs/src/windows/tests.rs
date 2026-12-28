@@ -34,6 +34,23 @@ fn classic_publication_fallback_is_atomic_handle_relative_and_keeps_identity() {
     assert!(!temp.path().join("private/staging").exists());
 }
 
+/// A rename opens the directory it puts a file in as here: for writing, and sharing it for reading
+/// and writing, not for deletion.
+#[test]
+fn a_created_directory_is_opened_beside_its_handle_as_a_rename_opens_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (temp, dir) = fixture();
+    let _inner = dir.create_dir("inner").unwrap();
+    for path in ["private", "private/inner"] {
+        std::fs::OpenOptions::new()
+            .access_mode((FILE_WRITE_DATA | SYNCHRONIZE) as u32)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE) as u32)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS: a directory
+            .open(temp.path().join(path))
+            .unwrap();
+    }
+}
+
 #[test]
 fn reparse_and_directory_replacement_stress() {
     let (temp, dir) = fixture();
