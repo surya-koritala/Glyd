@@ -45,6 +45,22 @@ impl Asked {
             Self::Tokens { ask } => ask.model.as_str(),
         }
     }
+    /// What the client named its requests' scope by, beside its token (`cache_salt`).
+    pub fn salt(&self) -> Option<&str> {
+        match self {
+            Self::Chat { chat } => chat.cache_salt.as_deref(),
+            Self::Tokens { ask } => ask.cache_salt.as_deref(),
+        }
+    }
+    /// The request as a stage is told it, which has the scope in the salt's place.
+    pub fn without_salt(&self) -> Self {
+        let mut asked = self.clone();
+        match &mut asked {
+            Self::Chat { chat } => chat.cache_salt = None,
+            Self::Tokens { ask } => ask.cache_salt = None,
+        }
+        asked
+    }
     /// The tokens that end a run: the request's own, or the route's.
     pub fn ends<'a>(&'a self, route: &'a PipelineRoute) -> &'a [u32] {
         self.tokens().map_or(&route.stop_tokens, |ask| &ask.ends)
@@ -222,6 +238,9 @@ pub(crate) fn taken(
              context of {context}"
         ));
     }
+    if ask.cache_salt.as_deref() == Some("") {
+        return invalid("`cache_salt` must be a string that is not empty".into());
+    }
     if ask.ends.len() > MOST_ENDS {
         return invalid(format!("a run ends at one of {MOST_ENDS} tokens at most"));
     }
@@ -300,6 +319,7 @@ mod tests {
             top_k: 40,
             min_p: 0.05,
             seed: 3,
+            cache_salt: Some("a".into()),
         };
         serde_json::to_value(ask).unwrap()
     }
@@ -312,6 +332,13 @@ mod tests {
         let (asked, made) = apart(ask);
         assert_eq!((made, asked.ends(&route)), (vec![4], &[9][..]));
         assert!(asked.tokens().unwrap().made.is_empty());
+        // (the scope is the coordinator's to name: a stage is not told the salt)
+        let told = asked.without_salt();
+        assert_eq!((asked.salt(), told.salt()), (Some("a"), None));
+        assert_eq!(
+            told.tokens().unwrap().prompt,
+            asked.tokens().unwrap().prompt
+        );
         let sampling = asked.sampling().unwrap();
         assert_eq!(
             (sampling.temperature, sampling.top_p, sampling.min_p),
@@ -337,6 +364,12 @@ mod tests {
             ("seed", (1u32 << 31).into(), "min_p"),
             ("prompt", "AAA".into(), "missing or damaged"),
             ("prompt", 5.into(), "missing or damaged"),
+            (
+                "cache_salt",
+                "".into(),
+                "must be a string that is not empty",
+            ),
+            ("cache_salt", 5.into(), "missing or damaged"),
             ("another", 5.into(), "missing or damaged"),
         ] {
             let mut bad = good.clone();

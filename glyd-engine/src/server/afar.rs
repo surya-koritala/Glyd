@@ -36,6 +36,10 @@ pub struct Ask<'a> {
     pub min_p: f32,
     /// The draw of a token is the seed's at its place in the reply: a run that goes on after `made` goes on with the same draws.
     pub seed: u64,
+    /// The request's cache scope (`Submit::scope`: its `cache_salt`'s digest; 0: none). What a run leaves on the machines is for requests of its token and scope alone.
+    pub scope: u64,
+    /// Set to how many of the prompt's tokens the machines held already, where the request has a scope.
+    pub kept: &'a AtomicU32,
     /// The request wants no more of it.
     pub gone: &'a AtomicBool,
 }
@@ -531,6 +535,8 @@ impl<'a> Reading<'a> {
         }
         // (since when the reply waits, and whether a machine had taken it)
         let (mut waits, mut losses): (Option<Instant>, u32) = (None, 0);
+        // (whether no machine has taken a run of it yet)
+        let mut first = true;
         loop {
             // (the budget of the thinking is spent: the mark that closes it is put in the reply here, and the next run goes on after it)
             while let Some(t) = self.think.as_mut().and_then(|t| t.force()) {
@@ -547,7 +553,8 @@ impl<'a> Reading<'a> {
             }
             let most = self.think.as_ref().and_then(|t| t.left()).map_or(left, |b| left.min(b.max(1)));
             let before = self.made.len();
-            let r = self.run(front, token, most);
+            let r = self.run(front, token, most, first);
+            first &= self.made.len() == before && r.as_ref().is_err_and(|f| f.why != Why::Lost);
             if self.made.len() > before {
                 (waits, losses) = (None, 0);
             }
@@ -582,11 +589,12 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// One run: what it makes is added to the reply as it comes.
-    fn run(&mut self, front: &Front, token: &str, most: usize) -> std::result::Result<Finish, Fault> {
+    /// One run: what it makes is added to the reply as it comes. The reply's usage says what the `first` found of the prompt.
+    fn run(&mut self, front: &Front, token: &str, most: usize, first: bool) -> std::result::Result<Finish, Fault> {
         let (prompt, had) = (std::mem::take(&mut self.sub.prompt), self.made.clone());
         let (gone, ends) = (self.sub.abort.clone(), std::mem::take(&mut self.ends));
         let p = &self.sub.reply.params;
+        let kept = if first { self.sub.cached.clone() } else { Default::default() };
         let ask = Ask {
             token,
             prompt: &prompt,
@@ -598,6 +606,8 @@ impl<'a> Reading<'a> {
             top_p: p.top_p,
             min_p: p.min_p,
             seed: p.seed,
+            scope: self.sub.scope,
+            kept: &kept,
             gone: &gone,
         };
         let (mut ended, mut over) = (None, false);

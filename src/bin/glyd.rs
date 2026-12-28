@@ -384,6 +384,8 @@ mod cluster_api {
                 top_k: ask.top_k,
                 min_p: ask.min_p,
                 seed: ask.seed,
+                scope: ask.scope,
+                kept: ask.kept,
             };
             let ended = self.0.run(ask.token, &run, ask.gone, each).map_err(fault)?;
             Ok(match ended {

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -30,6 +30,10 @@ pub struct Run<'a> {
     pub top_k: usize,
     pub min_p: f32,
     pub seed: u64,
+    /// A digest of the client's `cache_salt`; 0: it has none.
+    pub scope: u64,
+    /// Set to how many of the prompt's tokens the stages held already, where that is told.
+    pub kept: &'a AtomicU32,
 }
 
 /// A machine's way to its cluster's coordinator, wherever that is now.
@@ -351,6 +355,7 @@ impl Front {
             top_k: bounded(run.top_k).min((1 << 24) - 1),
             min_p: f64_of(run.min_p),
             seed: seed_of(run.seed),
+            cache_salt: (run.scope != 0).then(|| format!("{:016x}", run.scope)),
         };
         let began = Instant::now();
         let _place = match self.line.place(LINE, gone) {
@@ -361,7 +366,7 @@ impl Front {
         let mut gave = false;
         loop {
             let answer = self.ask(|way| {
-                way.run(token.as_bytes(), &asked, gone, &mut |id| {
+                way.run(token.as_bytes(), &asked, gone, run.kept, &mut |id| {
                     gave = true;
                     each(id)
                 })
