@@ -47,10 +47,11 @@ impl Downloads {
         }
         let manifest = crate::models::Manifest::load();
         let room = self.room();
-        let ranked = which::ranked(&manifest, None, room).map_err(|_| "it could not be worked out what this computer runs".to_string())?;
+        let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: Vec::new() };
+        let (ranked, _) = which::ranked(&wanted, &manifest, room).map_err(|_| "it could not be worked out what this computer runs".to_string())?;
         let mut why = Ok(());
         for (fits, e) in ranked.into_iter().filter(|(f, _)| f.grade() > 0) {
-            match which::as_downloaded(fits, e, None, room) {
+            match which::as_downloaded(&wanted, fits, e, room) {
                 Ok(Some((fits, bytes))) if bytes > 0 && which::goes_on(which::room_on_the_disk(&self.cache), bytes) => {
                     self.looked().found.push(which::Offer::of(fits, e, bytes, &self.cache));
                 }
@@ -121,7 +122,7 @@ mod tests {
         let e = manifest.families.iter().flat_map(|f| &f.models).next().unwrap();
         let plan = json!({"level": "linnet", "context": 32_768, "parameters": 8e9, "placement": {"kind": "gpu"}, "degrade": {"loads": true, "steps": []}});
         let d = Downloads::new(Asker { secret: "mine".into(), key: None }, 1, PathBuf::from("models"));
-        let fits = which::Fits::of("fam:8b", &plan).unwrap();
+        let fits = which::Fits::of(which::Whose::Agent, "fam:8b", &plan).unwrap();
         *d.looked() = Looked { begun: true, on: true, found: vec![which::Offer::of(fits, e, 4_500_000_000, &d.cache)], why: None };
         let d = Arc::new(d);
         let v = d.clone().list();

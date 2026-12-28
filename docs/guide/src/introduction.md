@@ -22,7 +22,7 @@ tokens, with an OpenAI and Anthropic compatible server and a chat page.
 2. `fit` reads the model's config and plans a level, where the weights go and how much context fits.
 3. On the first run Glyd downloads the model and packs it for your GPU (and, where its plan has the 12-bit KV pages, builds their tables once).
 4. The kernels read the packed weights and decode them as they compute. Nothing is unpacked into memory first.
-5. `run` gives a chat in the terminal. `serve` gives a chat page at `http://localhost:8000` and the API for programs.
+5. `run` gives a chat in the terminal and at `http://localhost:8000`. `serve` gives the same server for programs.
 
 The design is in [docs/architecture.md](https://github.com/surya-koritala/Glyd/blob/main/docs/architecture.md).
 
