@@ -175,6 +175,15 @@ experts' experts held in memory. A container's memory limit lowers what is avail
 2 GiB is left after the system's share. Fix: a smaller model or a lower level, more memory, or `--host-memory GIB`. Where the
 system does not say (a system that is not Linux or Windows), the line says so.
 
+## commit limit (`commit`)
+
+Printed only on Windows: how much memory Windows can still promise to programs, and the most it can now (its commit limit: the RAM and the page file
+together). What a model takes of a graphics card under WDDM counts there too, so a model that fits the card also needs that much here. The line says how the page
+file is set. Before a model loads, glyd checks that the room is there and gives Windows time to make the page file larger; where the room does not come, the load is
+refused with what is missing. A note (not counted) when the page file is set by hand, or there is none, and a model that fills the card would not fit. Fix: let
+Windows set the page file's size, or give it a larger one, and restart Windows. Where Windows sets the size, the most it lets the file reach depends on the drive
+and is not known here.
+
 ## shared memory (`shared-memory`)
 
 Said where the GPU has no memory of its own and works in the computer's: NVIDIA's DGX Spark and Jetson, and AMD processors with a GPU
