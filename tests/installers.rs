@@ -326,7 +326,7 @@ fn the_release_signs_each_file_under_the_name_every_verifier_checks() {
     let install = script("install.sh");
     assert!(install.contains(r#"verify_signature "$url" "$tmp/$name.tar.gz" "$name.tar.gz" release.yml"#), "install.sh: the compression program's tarball");
     assert!(install.contains(r#"verify_signature "$eurl" "$tmp/$ename.tar.gz" "$ename.tar.gz" release-gpu.yml"#), "install.sh: the engine's tarball");
-    assert!(install.contains("$REPO/.github/workflows/$4@refs/tags/v$GLYD_VERSION"), "install.sh: the workflow at the release's tag");
+    assert!(install.contains("$REPO/.github/workflows/$4@${GLYD_VERIFY_REF:-refs/tags/v$GLYD_VERSION}"), "install.sh: the workflow at the release's tag");
     let fetch = read("docker/fetch.sh");
     assert!(fetch.contains("signed_list SHA256SUMS release.yml\n") && fetch.contains("signed_list SHA256SUMS-engine release-gpu.yml\n"), "docker/fetch.sh");
     assert!(script("winget_manifest.sh").contains("$REPO/.github/workflows/release-gpu.yml@refs/tags/v$v"), "winget_manifest.sh");
