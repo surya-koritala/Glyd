@@ -150,7 +150,7 @@ engine runs it.
 | :--- | :--- |
 | APIs | OpenAI (Chat Completions, Responses), Anthropic Messages, Ollama |
 | Structured output | JSON schema, JSON mode and forced tool calls, constrained on the GPU |
-| Tools | Open WebUI, Continue, Claude Code, the OpenAI, Anthropic and Ollama SDKs, LangChain (`glyd connect`); the coding agent OpenCode, opened on your model (`glyd code`) |
+| Tools | Open WebUI, Continue, Claude Code, the OpenAI, Anthropic and Ollama SDKs, LangChain (`glyd connect`); a coding agent on your model, Glyd Code (`glyd code`; based on OpenCode, not made by or affiliated with the OpenCode team) |
 | Background service | loads a model on the first request, unloads it when idle (`glyd service`) |
 | Operations | health and readiness, Prometheus metrics, OpenTelemetry traces, draining on shutdown |
 | Security | listens on localhost by default, API keys, Host and Origin checks; signed releases |
