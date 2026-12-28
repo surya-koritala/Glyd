@@ -66,6 +66,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # (the job's own home has no rustup yet: this puts it there and on PATH)
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
       - name: Restore pinned Windows toolchain
         if: runner.os == 'Windows' && runner.environment != 'self-hosted'
         id: windows_toolchain
