@@ -85,7 +85,10 @@ pub fn release(name: &str, config: &Value) -> std::path::PathBuf {
 fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf> {
     let d = crate::runtime::describe::describe(config)?;
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
-    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
+    // (a number of its own: the tests of one program run side by side, and each removes its folder)
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}-{nth}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     match crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name) {
         Ok(()) => Ok(dir),
