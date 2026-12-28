@@ -624,13 +624,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         let why = if cuda_seen { "the NVIDIA GPU here is used" } else { "no AMD GPU was found" };
         check("backend-rocm", "backend ROCm", Status::Note, format!("not used: this program has kernels for AMD GPUs too, and {why}"), None)
     } else {
-        check(
-            "backend-rocm",
-            "backend ROCm",
-            Status::Note,
-            "not in this build: it has no kernels for AMD GPUs (docs/backends.md)",
-            None,
-        )
+        check("backend-rocm", "backend ROCm", Status::Note, "not in this build: it has no kernels for AMD GPUs (docs/backends.md)", None)
     });
     let metal = match (f.os == "macos", &f.apple) {
         (true, Some(g)) => format!(
