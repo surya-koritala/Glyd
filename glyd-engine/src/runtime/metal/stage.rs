@@ -156,6 +156,13 @@ impl StageEngine for MetalStage {
         err("keep_previous: no verify chunks on the Metal backend yet")
     }
 
+    /// (every layer's keys and values are the whole context's, and no layer has a state: any place before the end is as good as the end)
+    fn resume(&mut self, keep: usize) -> Result<usize> {
+        self.head.clear();
+        self.m.back_to(self.slot, keep)?;
+        Ok(keep)
+    }
+
     fn verify_rows(&mut self, _tokens: &[u32], _at: usize, _io: &mut Vec<u16>, _head: usize) -> Result<()> {
         err("verify: not on the Metal backend yet")
     }
