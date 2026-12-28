@@ -191,7 +191,7 @@ impl Ui {
     }
 
     /// A Ui that prints nothing and keeps its lines (`heard`): a test's, of what a path says.
-    #[cfg(all(test, feature = "dev"))]
+    #[cfg(test)]
     pub(crate) fn listening() -> Ui {
         Ui { heard: Some(Vec::new()), ..Ui::silent() }
     }
