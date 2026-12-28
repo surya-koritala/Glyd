@@ -18,7 +18,8 @@ name: CI
 # tests run on its batch; and the push a batch's merge makes does not build or test them again (`batched` in the job `changes`).
 #
 # AFTER THE MERGE, on main (the push a merge makes; `slow` in the job `changes`): the slow checks, by the paths main got since its last push whose run
-# passed: the real-GPU tests (both parts; every family's logits among them where a family, a kernel or the logits' fixtures changed), the engine's tests
+# passed: the real-GPU tests (in main's next full run, every two hours; on the push itself where no timer's run began in the last three hours or a run of
+# main failed in them), the engine's tests
 # of minutes (its #[ignore]d tests that hold a rule, and glyd-engine/tests/after-merge.txt's: job engine-slow, which then saves main's incremental build
 # state of the engine for the gate's parts), the recorded plans,
 # the kernels' compile for every architecture and for AMD (17 to 19 minutes of GitHub's machines, which every batch with a kernel in it waited for until
@@ -27,7 +28,7 @@ name: CI
 # started up to 90 minutes late); the GPU job waits for a GPU machine (it is never skipped because none
 # is online: the runner keeper starts one for a job that waits). A failure opens or adds to the issue "Main: slow checks failing", naming the pull requests
 # landed since main's last run that passed, and the lander stops until it closes. So what a batch changes reaches main checked by the gate alone and is
-# under these checks for the length of one such run (about 30 minutes with two GPU machines; longer while it waits for one).
+# under these checks for the length of one such run, and for the GPU's until the next full run has ended: three hours at most, and always before a release.
 #
 # THE FULL RUN: every two hours when main has changed since its last full run, nightly (once a night: of three timers, the first that GitHub runs), by hand
 # (gh workflow run ci.yml --ref main [-f commit=<a commit>], which no push stops: a release's commit is tested so right after its pull request merges), and on a
@@ -51,10 +52,10 @@ name: CI
 # passes closes it (where the GPU job failed on main, once it has also passed there since: a full run does not run it; a failure of the GPU job alone closes on
 # its next pass on main). A pull request's run says, without failing, when main's last gate failed.
 #
-# Where the jobs run (docs/ci-runners.md): where the repository variable AWS_RUNNERS is set and one of the project's AWS CPU machines is online (a landing
-# batch's run and a push to main wait for one up to 3 minutes), the Linux jobs that route through `changes` go there: the builds and tests, Checks and the
-# site to its runners labelled glyd-aws-heavy, the seconds-long jobs to glyd-aws-light, each job's target/ a copy-on-write copy of the machine's warm
-# build of main (warm-target.sh); never a fork's pull request; deleting AWS_RUNNERS puts them back where they were. Else, where CI_RUNNER names the owner's PC, the builds on its CPU runners (label ci-cpu: an AWS
+# Where the jobs run (docs/ci-runners.md): where the repository variable AWS_RUNNERS is set, the Linux jobs wait for the project's own machines (the PC, or an
+# AWS CPU machine while the PC is off): the builds and tests, Checks and the site for a runner labelled glyd-aws-heavy, the seconds-long jobs for one labelled
+# glyd-aws-light; never a fork's pull request; deleting AWS_RUNNERS puts them back where they were.
+# Else, where CI_RUNNER names the owner's PC, the builds on its CPU runners (label ci-cpu: an AWS
 # machine of the project's image is started for one that waited, while AWS_CI is `on`), the seconds-long jobs on its light runners (ci-light), and Checks and
 # the site on a light runner or an AWS x86_64 machine (aws-linux-x64); aarch64 Linux and Windows on their AWS pools while AWS_CI is `on`; macOS on the owner's
 # Mac where MACOS_RUNNER names it and it is online at the run's start (mac-route; a run the scaler moved off a sleeping Mac, MACOS_FALLBACK, on GitHub's); the
@@ -140,7 +141,7 @@ jobs:
   # to its output, and any other non-run as a failure.
   changes:
     name: What this run checks
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && vars.AWS_CI == 'on' && fromJSON('["self-hosted","ci-light"]') || 'ubuntu-latest' }}  # (the PC's light runners, kept small runners, so a seconds-long job waits for no machine; never for a fork)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON('["self-hosted","glyd-aws-light"]') || 'ubuntu-latest' }}  # (the PC's light runners, kept small runners, so a seconds-long job waits for no machine; never for a fork)
     timeout-minutes: 5
     permissions:
       contents: read
@@ -197,25 +198,17 @@ jobs:
       # (the runners online, for the route below: listed with GH_RUNNER_TOKEN, as mac-route lists them, before the checkout and by curl alone: no file of
       # the tree runs while the token is in a step's environment (.github/scripts/check-runs-on.sh holds it). A fork's run gets no secret, and none is asked
       # for: GitHub's runners. Never fails: an empty list routes to GitHub's.)
-      # (AWS_RUNNERS set: the project's AWS CPU machines (handoff start-cpu.sh, labels glyd-aws-heavy and glyd-aws-light) take the run's Linux jobs where
-      # one is online; a landing batch's run and a push to main wait for one up to 3 minutes, then go to GitHub's runners, so landing never stops for a
-      # missing machine. Deleting AWS_RUNNERS puts everything back on GitHub's runners at the next run.)
+      # (AWS_RUNNERS set: this job and the run's Linux jobs wait for the project's own machines, labels glyd-aws-light and glyd-aws-heavy: the PC, or the AWS
+      # CPU machine that is started while the PC is off. No list is read then, and no token is asked for on a machine other jobs share. Deleting AWS_RUNNERS
+      # puts everything back on GitHub's runners at the next run.)
       - name: The runners online
         env:
-          GH_TOKEN: ${{ (vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
-          AWS_WAIT: ${{ vars.AWS_RUNNERS && (github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'land/')) && '180' || '0' }}
+          GH_TOKEN: ${{ runner.environment == 'github-hosted' && vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
         run: |
           : > "$RUNNER_TEMP/runners.json"
           [ -n "$GH_TOKEN" ] || exit 0
-          end=$(( $(date +%s) + AWS_WAIT ))
-          while :; do
-            curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" -o "$RUNNER_TEMP/runners.json" || : > "$RUNNER_TEMP/runners.json"
-            if jq -e '[.runners[]? | select(.status == "online" and ([.labels[].name] | index("glyd-aws-heavy")))] | length > 0' "$RUNNER_TEMP/runners.json" > /dev/null 2>&1; then break; fi
-            [ "$(date +%s)" -lt "$end" ] || break
-            echo "no AWS CPU machine online yet: waiting (until $(date -u -d @"$end" +%T))"
-            sleep 15
-          done
+          curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" -o "$RUNNER_TEMP/runners.json" || : > "$RUNNER_TEMP/runners.json"
       # (every job checks out the commit a run by hand names, `commit`, or the event's own where it names none)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -230,7 +223,7 @@ jobs:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           CI_RUNNER: ${{ vars.CI_RUNNER }}
           AWS_RUNNERS: ${{ vars.AWS_RUNNERS }}
-          EVENT: ${{ github.event_name }}
+          HERE: ${{ runner.name }}
         run: RUNNERS="$RUNNER_TEMP/runners.json" bash .github/scripts/route.sh decide >> "$GITHUB_OUTPUT"
       # (the engine job's parts: three on the PC's runners (8 cores each) and on AWS's, six on GitHub's 4-core runners; the engine job says what each runs)
       - id: parts
@@ -261,6 +254,7 @@ jobs:
           # (the GPU machines and the site's deploy, as the repository is set up)
           GPU_ON: ${{ vars.GPU_RUNNER != '' }}
           GPU_LABELS: ${{ vars.GPU_TEST_RUNNER || vars.GPU_RUNNER }}
+          AWS_RUNNERS: ${{ vars.AWS_RUNNERS }}
           PAGES: ${{ vars.PAGES_FROM_ACTIONS == 'true' }}
           TASK: ${{ inputs.task }}
           COMMIT: ${{ inputs.commit }}
@@ -374,13 +368,13 @@ jobs:
             out fuzz "$nightly"; out platforms "$full"; out metal "$full"
             # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
             # paths and the logits by theirs (below), so nothing on main goes more than two hours unchecked on a GPU. Only where a machine of the GPU pool is
-            # online at the start (the runner list of the first step; none read: it runs), so that a run never waits on a GPU that is off; skipped by design
-            # otherwise, said here.
+            # online at the start (the runner list of the first step; none read: it runs) or the project's AWS machines take jobs (one is started for a GPU job
+            # that waits), so that a run never waits on a GPU that stays off; skipped by design otherwise, said here.
             gpu=false
             if [ "$full" = true ] && [ "$GPU_ON" = true ]; then
               gpu=true
               if [ -s "$RUNNER_TEMP/runners.json" ] && up=$(jq -r --argjson want "${GPU_LABELS:-[]}" '[.runners[] | select(.status == "online" and (($want | map(ascii_downcase)) - [.labels[].name | ascii_downcase] | length) == 0)] | length' "$RUNNER_TEMP/runners.json" 2> /dev/null); then
-                [ "$up" -gt 0 ] || { gpu=false; echo "::notice::no machine of the GPU pool ($GPU_LABELS) is online: this full run has no GPU job"; }
+                [ "$up" -gt 0 ] || [ -n "$AWS_RUNNERS" ] || { gpu=false; echo "::notice::no machine of the GPU pool ($GPU_LABELS) is online: this full run has no GPU job"; }
               fi
             fi
             out gpu "$gpu"; out gpulogits "$gpu"
@@ -535,6 +529,16 @@ jobs:
               # (a change that reaches Starlings or the cluster's files and not the engine: the GPU job's checks of glyd cluster alone; not again where
               # the range is landing batches' merges alone (`batched`): each batch's gate ran them on its tree)
               elif [ "$cluster" = true ] && [ -z "$batched" ]; then gpu=true
+              fi
+              # (main's full run, every two hours where main changed, has the GPU job whole, every family's logits with it. A push whose merge comes between two
+              # of them leaves it to the next: one job each would hold two GPUs for most of an hour, and the batches that wait for a GPU stood behind it. A push
+              # runs it itself where no timer's run began in the last three hours (GitHub drops one now and then), where a run of main failed in them (the
+              # mend is checked at once), and where the runs cannot be read)
+              if [ "$gpu" = true ]; then
+                timers=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" -f branch=main -f per_page=100 -f created=">=$(date -u -d '3 hours ago' +%FT%TZ)" \
+                  --jq '.workflow_runs | any(.event == "schedule" and .conclusion != "cancelled") and all(.conclusion != "failure")' 2> /dev/null) || timers=unread
+                echo "main's timers run and none of its runs failed in the last three hours: $timers"
+                if [ "$timers" = true ]; then gpu=false; echo "::notice::the GPU job runs in main's next full run, every two hours where main changed"; fi
               fi ;;
           esac
           [ "$GPU_ON" = true ] || { gpu=false; gatecluster=false; }
@@ -2086,7 +2090,8 @@ jobs:
   # working set of about 5 GB of the machine's 7, Metal's mac2 family and none of the apple GPU families): what the tests need, never a speed. The
   # build about 5 minutes, the tests seconds (2026-12-16: macos-15, 4 min 40 s and 6 s); on 2026-12-25 the build took 13 minutes and the 51 tests more than
   # 7 on a slow one of these machines, past the 20 minutes the step had. Free for a public repository; never the owner's Mac (no
-  # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Where `changes` says the backend or what it runs changed.
+  # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Built as the other Rust jobs are (the reference is the CPU's own
+  # arithmetic, unoptimized most of the tests' time). Where `changes` says the backend or what it runs changed.
   metal:
     name: Metal backend (GitHub's macOS)
     needs: changes
@@ -2116,7 +2121,7 @@ jobs:
           swift "$RUNNER_TEMP/device.swift"
       - name: The Metal backend's tests
         timeout-minutes: 40
-        run: cargo test -p glyd-engine --lib runtime::metal -- --test-threads=1
+        run: cargo test --profile ci -p glyd-engine --lib runtime::metal -- --test-threads=1 --nocapture
 
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):
   # compiled and unit-tested, no kernels (no nvcc: the CUDA paths report that the build has none), no GPU. Windows x86_64 on the AWS Windows pool (the jobs
@@ -2530,7 +2535,7 @@ jobs:
   main-state:
     name: Main's fast gate (says when main is red)
     if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && vars.AWS_CI == 'on' && fromJSON('["self-hosted","ci-light"]') || 'ubuntu-latest' }}  # (as changes: gh and git are on the light runners)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON('["self-hosted","glyd-aws-light"]') || 'ubuntu-latest' }}  # (as changes: gh and git are on the light runners)
     timeout-minutes: 5
     permissions:
       actions: read

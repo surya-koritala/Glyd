@@ -12,7 +12,7 @@ pub use files::{
 };
 pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
-pub use streaming::{ClientResponse, ClientStream, ClientWatch};
+pub use streaming::{ClientResponse, ClientStream, ClientWatch, Credential, ScopeKey};
 mod listener;
 mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
@@ -29,6 +29,7 @@ mod registry;
 mod renewal;
 mod runtime;
 mod standby;
+pub mod tokens;
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
     RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,

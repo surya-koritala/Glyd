@@ -961,6 +961,20 @@ fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
     }
 }
 
+/// A model with a kind of layer the Metal backend has no kernel for is refused by that kind's name, with the block it is first at, on every system: what a
+/// Mac says as it runs the model on its processor instead (`metal_lacks`), where it said that no GPU was found.
+#[test]
+fn a_mac_names_the_kind_its_gpu_lacks() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+    let h: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+    let why = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
+    assert!(why.starts_with("a Mac's GPU does not run ") && why.contains("several routers"), "{why}");
+    assert!(!why.contains('\n') && why.len() < 300, "{why}");
+    let held = HostWeights::of(crate::weights::Layout::Int6, false, true);
+    assert_eq!(metal_lacks(&c, held), crate::runtime::metal::probe().map(|_| why));
+}
+
 /// A Mac's GPU plans each level it runs in the memory it shares with the CPU, at the level's own size: the most faithful that fits is chosen, so a model
 /// too large for the GPU at penguin runs at kestrel; hummingbird is listed with why.
 #[test]

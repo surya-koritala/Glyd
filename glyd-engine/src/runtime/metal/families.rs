@@ -1,0 +1,453 @@
+//! Every layer kind the Metal backend runs, on small random models of the families that have it (`small`), held to the CPU reference: as released and at each
+//! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
+//! purpose has to be seen.
+use super::gpu::{Gpu, SOURCE};
+use super::model::tests::{a_step_is_seen, f32_reference, held_to, kept_apart, slot_held_to};
+use super::model::MetalModel;
+use super::small;
+use super::takes::{kinds, RUNS};
+use crate::runtime::config::ModelConfig;
+use crate::runtime::describe::Described;
+use crate::runtime::kinds::{Act, Attn, Between, Block, Body, Ffn, Mixer, Mlp, Moe, Norm, NormKind, NormWeight, Residual, RouterScore};
+use crate::runtime::reference::model::RefModel;
+use crate::sched::{ModelStep, PrefillJob, Row};
+use crate::weights::Layout;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The reference of the release in `dir`, its sums f32 and its keys and values bf16 as the backend's.
+fn reference(dir: &Path, c: &ModelConfig) -> RefModel {
+    let (mut d, _) = crate::runtime::describe::describe_dir_of(dir, c).unwrap();
+    d.desc.f32_over_bf16_keys();
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
+    let src = crate::runtime::reference::model::described_source(&ck, &d);
+    RefModel::load(&d, &src).unwrap()
+}
+
+/// What `f` stops with, or None where it runs to its end.
+fn stops(f: impl FnOnce()) -> Option<String> {
+    let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+    let words = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+    Some(words.unwrap_or_else(|| "a panic with no words".into()))
+}
+
+/// The small models that run, each written as a release and given to `f` with its name and folder; the names of those `f` stopped at, with why, all at once.
+fn each(of: Option<&[&str]>, mut f: impl FnMut(&str, &Path)) {
+    let (mut ran, mut failed) = (0, Vec::new());
+    for (name, config) in small::taken().into_iter().filter(|(n, _)| of.is_none_or(|of| of.contains(&n.as_str()))) {
+        let mut dir = None;
+        if let Some(why) = stops(|| f(&name, dir.insert(small::release(&name, &config)))) {
+            failed.push(format!("FAIL {name}: {why}"));
+        }
+        if let Some(dir) = dir {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        ran += 1;
+    }
+    println!("{ran} small models run");
+    assert_eq!(of.map_or(ran, <[_]>::len), ran, "a model named here does not run");
+    assert!(ran > 0 && failed.is_empty(), "{} of {ran} models:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// How many models were held to the reference with each kind the backend says it runs (`RUNS`), and how far the furthest was. A kind that none of them had is
+/// one whose check held nothing.
+struct Held(Vec<(usize, f32)>);
+
+impl Held {
+    fn new() -> Held {
+        Held(vec![(0, 0.0); RUNS.len()])
+    }
+
+    /// The model in `dir` was held, `off` its largest distance.
+    fn put(&mut self, dir: &Path, c: &ModelConfig, off: f32) {
+        let of = kinds(&crate::runtime::describe::describe_dir_of(dir, c).unwrap().0).names();
+        for (h, _) in self.0.iter_mut().zip(RUNS).filter(|(_, k)| of.contains(k)) {
+            *h = (h.0 + 1, h.1.max(off));
+        }
+    }
+
+    fn told(&self, what: &str) {
+        for ((n, off), k) in self.0.iter().zip(RUNS) {
+            println!("KIND {k} | {what}: {n} small models, the largest distance {off:.2e}");
+        }
+        let none: Vec<_> = self.0.iter().zip(RUNS).filter(|(h, _)| h.0 == 0).map(|(_, k)| k).collect();
+        assert!(none.is_empty(), "{what}: no model was held with {none:?}");
+    }
+}
+
+/// Each small model as released: a prompt of 37 tokens in passes of 16 and nine steps after it, the logits and the greedy tokens the reference's (`held_to`,
+/// which also runs the reference on its own numbers from start to end).
+#[test]
+fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let mut held = Held::new();
+    each(None, |name, dir| {
+        let c = ModelConfig::load(dir).unwrap();
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        held.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), name));
+    });
+    held.told("as released");
+}
+
+/// The limit within which a kept key may be another rounding than the reference's grows with the layers before it, and a model of attention among other layers
+/// has more of them than one of attention alone. A key a single bf16 step off, where it is no near tie, is seen all the same, in every attention layer.
+#[test]
+fn a_key_one_step_off_is_seen_in_a_mixed_model() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let mut layers = 0;
+    let of = ["lfm3", "minicpm", "nemotron", "qwen35", "qwen35moe"];
+    each(Some(&of), |name, dir| {
+        let c = ModelConfig::load(dir).unwrap();
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        layers += a_step_is_seen(&mut m, &mut reference(dir, &c), name);
+    });
+    println!("a step seen in each of {layers} layers");
+    assert!(layers >= of.len(), "{layers} layers of attention");
+}
+
+/// Each small model at penguin, packed as it loads, and saved at kestrel, linnet and wren (and at penguin where the packer makes such a save,
+/// `small::saved_at_penguin`): the reference's on the weights the CPU decodes from the same packs.
+#[test]
+fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let mut penguin = Held::new();
+    let mut lossy = [Layout::Int6, Layout::Int5, Layout::Int4].map(|l| (l, Held::new()));
+    let mut penguins = 0;
+    each(None, |name, dir| {
+        let c = ModelConfig::load(dir).unwrap();
+        let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
+        penguin.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})")));
+        for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+            let save = dir.join(level.name());
+            match level {
+                Layout::Tiered if !small::saved_at_penguin(name, dir, &save) => continue,
+                Layout::Tiered => penguins += 1,
+                _ => crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap(),
+            }
+            let c = ModelConfig::load(&save).unwrap();
+            let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
+            let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
+            lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.put(&save, &c, off));
+            std::fs::remove_dir_all(&save).unwrap();
+        }
+    });
+    println!("{penguins} small models held from a save at penguin too");
+    assert!(penguins >= 15, "{penguins} saves at penguin");
+    penguin.told("at penguin");
+    lossy.iter().for_each(|(l, h)| h.told(&format!("at {}", l.name())));
+}
+
+/// Three users of one model whose prompts come while the others are answered, their rows and chunks in the same passes; then a conversation that goes on from
+/// inside a reply, and one shared into another slot. Where every pass is computed one way (exact replies), each sequence's logits, keys and values are to the
+/// bit those of its tokens read alone from the start by a model that has nothing else. Where a prompt's pass is computed its own way, its sums differ in their
+/// last bits from a reply's: each sequence is then held to the reference on its own tokens and on the keys and values it keeps (`slot_held_to`). A model with
+/// recurrent layers goes on from the marked end of its prompt, any other from where it is asked to.
+#[test]
+fn users_and_talks_on_one_model_are_each_their_own() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let mut judged = [0usize; 2];
+    each(Some(&["dense", "lfm3", "nemotron", "qwen35", "qwen35moe"]), |name, dir| {
+        for exact in [true, false] {
+            judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
+        }
+    });
+    println!("rows held: {} to the bit to their tokens read alone, {} to the reference", judged[1], judged[0]);
+    assert!(judged.iter().all(|&n| n >= 100), "{judged:?}");
+}
+
+/// `users_and_talks_on_one_model_are_each_their_own` for the model in `dir`, every pass one way (`exact`) or each its own; how many rows of logits it judged.
+fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize {
+    let mut judged = 0;
+    let mut worst = 0f32;
+    let name = &format!("{name}{}", if exact { ", exact" } else { "" });
+    let c = ModelConfig::load(dir).unwrap();
+    let load = || {
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        m.set_exact(exact);
+        m
+    };
+    let (mut m, mut alone, mut reference) = (load(), load(), reference(dir, &c));
+    // (the logits `got` of the sequence in slot `s` of `m`, which holds the tokens `text`, against those tokens read whole; the logits those give)
+    let mut judge = |m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str| -> Vec<f32> {
+        let what = format!("{name}, {what}");
+        judged += 1;
+        if !exact {
+            let (off, want) = slot_held_to(&mut reference, m, s, text, got, &what);
+            worst = worst.max(off);
+            return want;
+        }
+        let want = alone.forward_last(0, text, 0).unwrap();
+        let bits = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let other = kept_apart(m, s, &alone, &what);
+        assert!(bits == 0 && other == 0, "{what}: {bits} logits and {other} keys and values are not to the bit those of its tokens read whole");
+        want
+    };
+    m.set_users(4).unwrap();
+    let lengths = [23usize, 9, 40];
+    let mut text: Vec<Vec<u32>> = lengths.iter().enumerate().map(|(s, &n)| (0..n as u32).map(|i| (i * 37 + 11 * s as u32 + 5) % 4000 + 3).collect()).collect();
+    let slots = [[0i32], [1], [2], [3]];
+    // (each prompt's tokens read so far; the prompts begin two rounds apart, in chunks of 16)
+    let mut read = [0usize; 3];
+    for round in 0..14 {
+        let going: Vec<usize> = (0..3).filter(|&s| read[s] == lengths[s]).collect();
+        let coming: Vec<usize> = (0..3).filter(|&s| read[s] < lengths[s] && round >= 2 * s).collect();
+        let rows: Vec<Row> = going.iter().map(|&s| Row::new(*text[s].last().unwrap(), text[s].len() - 1, &slots[s])).collect();
+        let ends: Vec<usize> = coming.iter().map(|&s| (read[s] + 16).min(lengths[s])).collect();
+        let jobs: Vec<PrefillJob> = coming
+            .iter()
+            .zip(&ends)
+            .map(|(&s, &e)| PrefillJob { pages: &slots[s], start: read[s], tokens: &text[s][read[s]..e], last: e == lengths[s] })
+            .collect();
+        let (a, b) = ModelStep::round(&mut m, &rows, &jobs).unwrap();
+        let mut heads: Vec<(usize, u32)> = going.iter().zip(&a).map(|(&s, x)| (s, x.token)).collect();
+        for ((&s, &e), x) in coming.iter().zip(&ends).zip(&b) {
+            read[s] = e;
+            if let Some(x) = x {
+                m.mark(s as i32, e).unwrap();
+                heads.push((s, x.token));
+            }
+        }
+        for (row, (s, token)) in heads.into_iter().enumerate() {
+            let got = ModelStep::logits(&mut m, row).unwrap();
+            let want = judge(&m, s, &text[s], &got, &format!("round {round}, user {s}"));
+            assert_eq!(token, crate::runtime::cpu::largest(&want).token, "{name}, round {round}, user {s}: the token");
+            text[s].push(token);
+        }
+    }
+    let recurs = !name.starts_with("dense");
+    // (the first user's talk taken up five tokens into the reply, with other words from there)
+    let from = m.resume(0, lengths[0] + 5).unwrap();
+    assert_eq!(from, lengths[0] + if recurs { 0 } else { 5 }, "{name}: where the talk goes on from");
+    let mut next = text[0][..lengths[0] + 5].to_vec();
+    next.extend((0..21).map(|i| i * 53 % 4000 + 7));
+    let got = m.forward_last(0, &next[from..], from).unwrap();
+    judge(&m, 0, &next, &got, &format!("the talk taken up at {from}"));
+    // (and the third's shared into the fourth slot: none of a recurrent model's before the marked position)
+    assert_eq!(m.share(2, 3, lengths[2] - 1).unwrap(), if recurs { 0 } else { lengths[2] - 1 }, "{name}: shared before the mark");
+    m.reset(3).unwrap();
+    assert_eq!(m.share(2, 3, lengths[2]).unwrap(), lengths[2], "{name}: shared at the mark");
+    let mut other = text[2][..lengths[2]].to_vec();
+    other.extend([9u32, 1234, 77]);
+    let got = m.forward_last(3, &other[lengths[2]..], lengths[2]).unwrap();
+    judge(&m, 3, &other, &got, "the shared talk");
+    // (the one it came from goes on as it was)
+    let last = text[2].len() - 1;
+    let got = m.forward_last(2, &text[2][last..], last).unwrap();
+    judge(&m, 2, &text[2], &got, "the talk that was shared");
+    println!("{name}: {judged} rows, the largest distance from the f32 reference {worst:.2e}");
+    judged
+}
+
+/// A kernel of each kind made wrong on purpose: the check of `every_small_model_as_released...` stops at the model that has the kind, for what it judges (the
+/// keys and values kept, the logits, the token) and for nothing else; it passes with the kernels as they are before the faults and after them.
+#[test]
+fn a_wrong_kernel_of_each_kind_is_seen() {
+    // (the model, what is wrong, the kernel's words and what stands in their place)
+    let plants = [
+        ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
+        ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
+        ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
+        ("qwen35", "an L2 norm over the mean", "(p.kind == 1 ? s : s / float(p.D))", "(s / float(p.D))"),
+        ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
+        ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
+        ("nemotron", "the scan's state between two passes", "s[n] = p.fresh != 0 ? 0.0f : s0[n];", "s[n] = 0.0f;"),
+        ("nemotron", "a part of a row from its start", "* p.stride + p.at + i % p.wide]", "* p.stride + i % p.wide]"),
+        ("lfm3", "what a convolution leaves for the next pass", "to[(ulong)c * h + i] = p.T + i >= h ?", "to[(ulong)c * h + i] = p.T + i > h ?"),
+    ];
+    let registers = Gpu::open().unwrap().registers;
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let mut seen = 0;
+    each(Some(&["lfm3", "nemotron", "qwen35"]), |name, dir| {
+        let c = ModelConfig::load(dir).unwrap();
+        let mut want = reference(dir, &c);
+        let mut check = |gpu: &Arc<Gpu>, what: &str| {
+            let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+            stops(|| {
+                held_to(&mut m, &mut want, what);
+            })
+        };
+        assert_eq!(check(&gpu, name), None, "{name}: with the kernels as they are");
+        for (_, what, from, to) in plants.iter().filter(|p| p.0 == name) {
+            assert_eq!(SOURCE.matches(from).count(), 1, "{what}: the words to change");
+            let wrong = Arc::new(Gpu::built_from(registers, &SOURCE.replace(from, to)).unwrap());
+            let why = check(&wrong, &format!("{name}, planted: {what}")).unwrap_or_else(|| panic!("{what}: a wrong kernel was not seen"));
+            assert!(judged(&why), "{what}: the check stopped, and not at what it judges: {why}");
+            println!("seen: {why}");
+            seen += 1;
+        }
+        assert_eq!(check(&gpu, name), None, "{name}: with the kernels as they are, after the faults");
+    });
+    assert_eq!(seen, plants.len(), "every planted fault");
+}
+
+fn blocks(d: &mut Described, f: impl FnMut(&mut Block)) {
+    d.desc.blocks.iter_mut().for_each(f)
+}
+
+fn norms(d: &mut Described, f: impl Fn(&mut Norm)) {
+    blocks(d, |b| f(&mut b.norm_in));
+    f(&mut d.desc.final_norm);
+}
+
+fn attentions(d: &mut Described, f: impl Fn(&mut Attn)) {
+    blocks(d, |b| {
+        if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+            f(a)
+        }
+    })
+}
+
+fn mixtures(d: &mut Described, f: impl Fn(&mut Moe)) {
+    blocks(d, |b| {
+        if let Body::Ffn(Ffn::Moe(m)) = &mut b.body {
+            f(m)
+        }
+    })
+}
+
+/// Every MLP: a dense one, the experts', the one beside them.
+fn mlps(d: &mut Described, f: impl Fn(&mut Mlp)) {
+    blocks(d, |b| match &mut b.body {
+        Body::Ffn(Ffn::Mlp(m)) => f(m),
+        Body::Ffn(Ffn::Moe(m)) => [Some(&mut m.expert), m.shared.as_mut()].into_iter().flatten().for_each(&f),
+        _ => {}
+    })
+}
+
+fn another(a: &mut Act) {
+    *a = if *a == Act::Silu { Act::GeluTanh } else { Act::Silu };
+}
+
+/// The model `d` with the kind `kind` left out, or read as the plain one beside it; or, where its weights would not fit then, the tensors that are to be given
+/// it in the opposite order: those of a role of the first block that has the kind.
+fn without(kind: &str, d: &mut Described) -> Vec<String> {
+    let at = kinds(d).0.iter().find(|x| x.1 == kind).and_then(|x| x.0);
+    let turned = |d: &Described, roles: &[&str]| -> Vec<String> {
+        let of = d.blocks[at.expect("a block with the kind")].iter().filter(|(r, _)| roles.contains(&r.as_str()));
+        let names: Vec<String> = of.flat_map(|(_, s)| s.names()).collect();
+        assert!(!names.is_empty(), "{kind}: none of the roles {roles:?}");
+        names
+    };
+    let plain = |b: &mut Block| b.residual = Residual::Add;
+    match kind {
+        "a norm after a block" => blocks(d, |b| b.norm_out = None),
+        "a LayerNorm" => norms(d, |n| n.kind = if n.kind == NormKind::Layer { NormKind::Rms } else { n.kind }),
+        "an L2 norm" => norms(d, |n| n.kind = if n.kind == NormKind::L2 { NormKind::Rms } else { n.kind }),
+        "an RMS norm with a gate" => norms(d, |n| n.kind = if n.kind == NormKind::GatedRms { NormKind::Rms } else { n.kind }),
+        "an RMS norm whose weight scales its input" => {
+            norms(d, |n| n.weight = if n.weight == NormWeight::InputPlusOne { NormWeight::PlusOne } else { n.weight })
+        }
+        "a block with no norm before it" => blocks(d, |b| {
+            if b.norm_in.kind == NormKind::Identity {
+                b.norm_in = Norm::rms_bare(1e-6);
+            }
+        }),
+        "a gated residual" | "a residual scaled after its add" | "a residual of two factors" | "the normalized residual" => blocks(d, plain),
+        "looped depth" => {
+            let l = d.looped.as_mut().expect("a loop");
+            l.between = if l.between == Between::AsIs { Between::FinalNorm } else { Between::AsIs };
+        }
+        "attention with biases" => return turned(d, &["q_bias", "k_bias", "v_bias", "qkv_bias", "o_bias"]),
+        "an attention's output gate" | "an attention's output gate, a value a head" => attentions(d, |a| a.gate.iter_mut().for_each(|g| another(&mut g.act))),
+        "a norm of the heads' outputs" => attentions(d, |a| a.gate.iter_mut().for_each(|g| g.norm = None)),
+        "queries and keys normed by another norm than RMS" => attentions(d, |a| {
+            for n in [&mut a.q_norm, &mut a.k_norm].into_iter().flatten() {
+                (n.kind, n.weight) = (NormKind::Rms, if n.weight == NormWeight::InputPlusOne { NormWeight::PlusOne } else { n.weight });
+            }
+        }),
+        "a norm of the values" => attentions(d, |a| a.v_norm = None),
+        "values that are the keys" => attentions(d, |a| a.v_scale = if a.k_eq_v { 0.5 } else { a.v_scale }),
+        "values times a factor" => attentions(d, |a| a.v_scale = 1.0),
+        "keys and values of another layer" => {
+            // (the keys of the layer before the one it reads, of the same shape)
+            let own: Vec<_> = d.desc.blocks.iter().map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a.clone()) } else { None }).collect();
+            let of = |j: usize| own[j].as_ref().map(|a| (a.kv_heads, a.head_dim, a.v_head_dim));
+            let mut moved = 0;
+            blocks(d, |b| {
+                if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                    let Some(j) = a.kv_from else { return };
+                    if let Some(i) = (0..j).rev().find(|&i| of(i) == of(j) && own[i].as_ref().is_some_and(|a| a.kv_from.is_none())) {
+                        (a.kv_from, moved) = (Some(i), moved + 1);
+                    }
+                }
+            });
+            assert!(moved > 0, "{kind}: no other layer's keys of the same shape");
+        }
+        "linear attention (Gated DeltaNet)" | "linear attention (Kimi delta)" => return turned(d, &["a_log"]),
+        "Mamba-2" => return turned(d, &["d"]),
+        "gated short convolutions" => return turned(d, &["conv"]),
+        "an MLP of another activation than SwiGLU" => mlps(d, |m| another(&mut m.act)),
+        "an MLP with biases" => return turned(d, &["gate_bias", "up_bias", "gate_up_bias", "down_bias"]),
+        "an MLP with limits" => mlps(d, |m| m.clamp = None),
+        "an MLP times a learned factor" => mlps(d, |m| m.out_scale = false),
+        "the normalized MLP" => mlps(d, |m| (m.norm, m.scales) = (None, m.scales.map(|s| 2.0 * s))),
+        "a convolution after a feed-forward" => {
+            mlps(d, |m| m.conv = None);
+            mixtures(d, |m| m.conv = None);
+        }
+        "a router's bias an expert" => mixtures(d, |m| m.router.bias = false),
+        "experts chosen by groups" => mixtures(d, |m| (m.router.groups, m.router.groups_zero) = (None, false)),
+        "a router of another score than softmax or sigmoid" => mixtures(d, |m| m.router.score = RouterScore::Sigmoid),
+        "a router's logits times a factor" => mixtures(d, |m| m.router.logit_scale = 1.0),
+        "a router's learned factors" => mixtures(d, |m| (m.router.expert_scale, m.router.learned_scale) = (false, false)),
+        "a router rounded to 16 bits" => mixtures(d, |m| m.router.rounded = false),
+        "experts in a latent space" => return turned(d, &["latent_up"]),
+        "a norm of each expert's output" => mixtures(d, |m| m.out_norm = None),
+        "a shared expert's gate" => mixtures(d, |m| m.shared_gate = false),
+        "a shared expert averaged with the others" => mixtures(d, |m| m.shared_average = false),
+        _ => panic!("{kind}: no fault is planted for it"),
+    }
+    Vec::new()
+}
+
+/// Every kind the backend says it runs (`RUNS`), left out of a small model that has it or read as the plain one beside it (`without`): the check of
+/// `every_small_model_as_released...` stops at each, for what it judges and for nothing else, and passes with the model as it is before the faults and after them.
+#[test]
+fn a_kind_left_out_of_a_model_is_seen() {
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let has: Vec<(String, Vec<&str>)> = small::taken().into_iter().map(|(n, c)| (n, kinds(&crate::runtime::describe::describe(&c).unwrap()).names())).collect();
+    let first = |k: &str| has.iter().find(|(_, of)| of.contains(&k)).unwrap_or_else(|| panic!("{k}: no small model has it")).0.as_str();
+    let of: Vec<(&str, &str)> = RUNS.iter().map(|&k| (k, first(k))).collect();
+    let mut names: Vec<&str> = of.iter().map(|x| x.1).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut seen = 0;
+    each(Some(&names), |name, dir| {
+        let c = ModelConfig::load(dir).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
+        let mut want = reference(dir, &c);
+        let (as_it_is, _) = crate::runtime::describe::describe_dir_of(dir, &c).unwrap();
+        let whole = crate::runtime::reference::model::described_source(&ck, &as_it_is);
+        let mut check = |kind: Option<&str>| {
+            let mut d = as_it_is.clone();
+            let turned = kind.map_or(Vec::new(), |k| without(k, &mut d));
+            let src = |n: &str| {
+                whole(n).map(|(shape, mut v)| {
+                    if turned.iter().any(|t| t == n) {
+                        v.reverse();
+                    }
+                    (shape, v)
+                })
+            };
+            let what = format!("{name}{}", kind.map_or(String::new(), |k| format!(", without {k}")));
+            let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 128).unwrap_or_else(|e| panic!("{what}: not loaded: {}", e.msg));
+            stops(|| {
+                held_to(&mut m, &mut want, &what);
+            })
+        };
+        assert_eq!(check(None), None, "{name}: as it is");
+        for (kind, _) in of.iter().filter(|x| x.1 == name) {
+            let why = check(Some(kind)).unwrap_or_else(|| panic!("{name}: a model without {kind} was not seen"));
+            assert!(judged(&why), "{kind}: the check stopped, and not at what it judges: {why}");
+            println!("PLANT {kind} | {name} | {why}");
+            seen += 1;
+        }
+        assert_eq!(check(None), None, "{name}: as it is, after the faults");
+    });
+    assert_eq!(seen, RUNS.len(), "every kind");
+}
+
+/// Whether `why` is a stop of `held_to` at what it judges: a key or a value kept, the logits, the token.
+fn judged(why: &str) -> bool {
+    ["is kept as", "off the f32 reference by", "the greedy token"].iter().any(|w| why.contains(w))
+}

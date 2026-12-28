@@ -14989,7 +14989,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     };
     // (each compressing layer's sources: the most recent at or below it, which compresses by the same ratio. The layouts described are the release's: a
     // source of another ratio is refused (vLLM takes the most recent of any ratio), and so is an index source that keeps no entries of its own whose kv
-    // source is no index source: its indexer keys are its entries' source's, which keeps none (exo takes them from the most recent layer that is both))
+    // source is no index source: its indexer keys are its entries' source's, which keeps none)
     let latest = |ids: &[usize], l: usize| ids.iter().copied().filter(|&s| s <= l).max();
     let source = |ids: &[usize], l: usize| latest(ids, l).filter(|&s| ratios[s] == ratios[l]);
     for l in (0..layers).filter(|&l| ratios[l] > 0) {

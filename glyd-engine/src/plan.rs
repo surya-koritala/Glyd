@@ -2271,6 +2271,12 @@ pub fn metal_choice(
     }
 }
 
+/// Why this Mac's GPU does not run the model of config `c` with its weights held as `held` says, in words: the kinds of its layers that have no kernel there, or
+/// its level. None where it does, and on a computer with no Apple GPU.
+pub fn metal_lacks(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Option<String> {
+    crate::runtime::metal::probe().and_then(|_| metal_runs(c, held).err())
+}
+
 /// Whether the Metal backend runs the model of config `c` with its weights held as `held` says, or why not, in words.
 fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Result<(), String> {
     use crate::weights::Layout;
@@ -2283,12 +2289,14 @@ fn metal_runs(c: &crate::runtime::config::ModelConfig, held: HostWeights) -> Res
 
 /// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
 /// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are bf16, half the CPU backend's (`cpu_bytes`). The release's tensors say
-/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`. An MLX checkpoint held as stored takes what its
+/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`; a directory made of quantized weights holds bf16
+/// whatever its config says. An MLX checkpoint held as stored takes what its
 /// codes, scales and biases do (`Shape::held`).
 pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
     let dtype = |m: &serde_json::Map<String, serde_json::Value>| m.get("torch_dtype").or(m.get("dtype")).and_then(|v| v.as_str()).map(str::to_string);
     let bf16 = match dir.and_then(crate::runtime::metal::wide_matrices) {
         Some(wide) => !wide,
+        None if dir.is_some_and(|d| crate::quantized::lossy_source(&d.to_string_lossy()).is_some()) => true,
         None => dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16"),
     };
     // (a tied head that the release's file stores beside the embedding all the same, as Qwen3-0.6B's does: the backend holds the one matrix for both,
@@ -2296,7 +2304,9 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let tied = [&c.text, &c.top].iter().any(|m| m.get("tie_word_embeddings").and_then(|v| v.as_bool()) == Some(true));
     let head = if tied && (sh.head - sh.embed).abs() < 1.0 { 0.0 } else { sh.head };
     let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
-    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, ..sh.clone() }
+    // (its recurrent states at the positions it keeps at once: the last pass's two and the marked one's)
+    let state = sh.state * crate::runtime::metal::STATE_SETS as f64;
+    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, state, ..sh.clone() }
 }
 
 /// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an
