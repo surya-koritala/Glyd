@@ -14,8 +14,9 @@ for each version of CUDA its driver may be of.
 
 The `cuda13` packages need a driver of the 580 series or newer, the `cuda12` ones an older driver (525 or newer; 570 for Blackwell).
 
-AMD's GPUs have packages of their own. No release has them yet, as no AMD card has run them: they are made from source
-(`GLYD_HIP=1`, or `GLYD_HIP=also` for one program with both vendors' packages).
+AMD's GPUs have packages of their own. They are a preview: they were tried on one small GPU inside a desktop Ryzen (`rocm-rdna2`), and on
+no card yet. On Windows there are the three for Radeon. From source, `GLYD_HIP=1` makes a program with them alone, `GLYD_HIP=also` one with
+both vendors'.
 
 | Package | GPUs |
 |---|---|

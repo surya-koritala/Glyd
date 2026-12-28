@@ -146,7 +146,7 @@ pub struct Facts {
     pub packed_models: Vec<Cached>,
     /// The GPUs this program runs on here are AMD's, through HIP's runtime (src/vendor).
     pub hip: bool,
-    /// This program has kernels for AMD's GPUs (GLYD_HIP at its build; no release has them yet).
+    /// This program has kernels for AMD's GPUs (GLYD_HIP at its build).
     pub amd_kernels: bool,
     /// What of AMD's is on this computer, by Linux's own list, and what stands between it and Glyd (src/amd.rs).
     pub amd: crate::amd::State,
@@ -411,7 +411,7 @@ pub const MATRIX: &[Failure] = &[
     Failure {
         class: "AMD or Apple GPU, or an Arm computer",
         check: "machine",
-        fix: "The engine runs on NVIDIA GPUs on x86-64 (AMD: GLYD_HIP=1 development build; Apple and Arm: ROADMAP V3 and P18)",
+        fix: "The engine runs on NVIDIA GPUs on x86-64 (AMD: a preview; Apple and Arm: ROADMAP V3 and P18)",
     },
     Failure {
         class: "the computer's memory is too small for a mixture of experts' experts",
@@ -608,7 +608,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     });
     v.push(if f.hip && main.is_some() {
         match &refusal {
-            None => check("backend-rocm", "backend ROCm", Status::Ok, "detected, accepted", None),
+            None => check("backend-rocm", "backend ROCm", Status::Ok, "detected, accepted (a preview: docs/backends.md)", None),
             Some(r) => check("backend-rocm", "backend ROCm", Status::Note, format!("detected, rejected: {}", r.what), Some(&r.fix)),
         }
     } else if f.hip {
@@ -628,7 +628,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             "backend-rocm",
             "backend ROCm",
             Status::Note,
-            "not in this build: the releases have kernels for NVIDIA's GPUs only so far (AMD's are built from source: docs/backends.md)",
+            "not in this build: it has no kernels for AMD GPUs (docs/backends.md)",
             None,
         )
     });

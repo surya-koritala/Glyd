@@ -472,6 +472,8 @@ install_engine() {
   if [ -n "${amd:-}" ] && ! "$cli/glyd" backend list 2>/dev/null | grep -q 'rocm-'; then
     amd='' found=''
     say "Glyd $GLYD_VERSION runs on NVIDIA graphics cards and has nothing for AMD's yet: models run on this computer's processor, which is slow"
+  elif [ -n "${amd:-}" ]; then
+    say "AMD graphics cards are a preview: if something goes wrong, glyd doctor says what it sees, and github.com/surya-koritala/Glyd/issues is the place to tell it"
   fi
   # This GPU's kernels, checked by the program against the sha256 it was built with, and AMD's runtime where an AMD GPU has none (a computer with no GPU: none, and it says so)
   case $ename in

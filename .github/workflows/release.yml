@@ -70,7 +70,7 @@ on:
         type: string
         default: ""
       amd:
-        description: "A rehearsal with AMD's kernels in the engines for Linux x86_64 and Windows and its runtime for Linux, whatever AMD_IN_RELEASE says"
+        description: "A rehearsal with AMD's kernels in the engines for Linux x86_64 and Windows and its runtime for Linux, even where the variable AMD_IN_RELEASE is off"
         type: boolean
         default: false
       untested_ok:
@@ -108,7 +108,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       semver: ${{ steps.plan.outputs.semver }}
       code: ${{ steps.plan.outputs.code }}
-      amd: ${{ vars.AMD_IN_RELEASE == 'on' || inputs.amd == true }}
+      amd: ${{ vars.AMD_IN_RELEASE != 'off' || inputs.amd == true }}
       x64: ${{ steps.route.outputs.x64 }}
       x64-pc: ${{ steps.route.outputs.x64-pc }}
       mac: ${{ steps.route.outputs.mac }}
@@ -449,8 +449,8 @@ jobs:
           if-no-files-found: error
 
   kernels-amd:
-    # The same for AMD's GPUs (Linux x86_64), a generation at a time by ROCm's hipcc, where the release has them (the variable AMD_IN_RELEASE=on, or -f amd=true in a rehearsal):
-    # no release has them before they have passed on AMD's cards. Without them each of these jobs ends at once, so that what follows runs all the same.
+    # The same for AMD's GPUs (Linux x86_64), a generation at a time by ROCm's hipcc, a preview: every release has them but where the variable AMD_IN_RELEASE is off.
+    # Without them each of these jobs ends at once, so that what follows runs all the same.
     name: Kernels ${{ matrix.name }}
     needs: plan
     if: needs.plan.outputs.build == 'true'
