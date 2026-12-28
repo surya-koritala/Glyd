@@ -11,13 +11,28 @@ use starlings_security::{
 };
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, String>;
 
-const SERVICE: &str = "_glyd-cluster._tcp.local.";
+/// What an announced cluster waits for: machines that are new to it, which ask to be let in; or its
+/// own, of which one is missing and may look for it at an address it had before. Each is a record
+/// of its own kind, so that neither is taken for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    New,
+    Own,
+}
+impl Waits {
+    fn service(self) -> &'static str {
+        match self {
+            Self::New => "_glyd-cluster._tcp.local.",
+            Self::Own => "_glyd-back._tcp.local.",
+        }
+    }
+}
 /// The announcement's own version.
 const RECORD: &str = "1";
 /// The most clusters listed at once, and the most news of any read in one look.
@@ -96,7 +111,7 @@ pub struct Cluster {
     pub at: SocketAddr,
 }
 impl Cluster {
-    fn record(&self) -> Result<ServiceInfo> {
+    fn record(&self, waits: Waits) -> Result<ServiceInfo> {
         // (a name of its own for the record and its host: the computer's own name is not told, and
         // no other announcement can be mistaken for this one's)
         let own = uuid::Uuid::new_v4().simple().to_string();
@@ -107,7 +122,7 @@ impl Cluster {
             ("at", &self.at.to_string()),
         ];
         let mut record = ServiceInfo::new(
-            SERVICE,
+            waits.service(),
             &own,
             &format!("glyd-{own}.local."),
             "",
@@ -134,7 +149,8 @@ impl Cluster {
                 .parse()
                 .ok()
                 .filter(|a| local_address(*a, false))
-                .filter(|a| !a.ip().is_loopback() || announced_on(a.ip()))?,
+                // (one's own computer, where a test announces there)
+                .filter(|a| !a.ip().is_loopback() || announced_on(Ipv4Addr::LOCALHOST.into()))?,
         };
         (word("v") == Some(RECORD)).then_some(cluster)
     }
@@ -145,9 +161,9 @@ pub struct Announced {
     _on: Multicast,
 }
 impl Announced {
-    pub fn start(cluster: &Cluster) -> Result<Self> {
+    pub fn start(cluster: &Cluster, waits: Waits) -> Result<Self> {
         let on = Multicast::start()?;
-        on.0.register(cluster.record()?)
+        on.0.register(cluster.record(waits)?)
             .map_err(|e| format!("multicast DNS: {e}"))?;
         Ok(Self { _on: on })
     }
@@ -160,20 +176,22 @@ pub struct Look {
     read: usize,
     seen: Seen,
     on: Multicast,
+    waits: Waits,
 }
 impl Look {
-    pub fn start() -> Result<Self> {
+    pub fn start(waits: Waits) -> Result<Self> {
         let on = Multicast::start()?;
         Ok(Self {
-            heard: Self::ask(&on)?,
+            heard: Self::ask(&on, waits)?,
+            waits,
             asked: Instant::now(),
             read: 0,
             seen: Seen::default(),
             on,
         })
     }
-    fn ask(on: &Multicast) -> Result<Receiver<ServiceEvent>> {
-        on.0.browse(SERVICE)
+    fn ask(on: &Multicast, waits: Waits) -> Result<Receiver<ServiceEvent>> {
+        on.0.browse(waits.service())
             .map_err(|e| format!("multicast DNS: {e}"))
     }
     /// What came and went since the last call.
@@ -183,7 +201,7 @@ impl Look {
         // known already is told again, and passed over)
         if self.asked.elapsed() >= AGAIN
             && self.heard.is_empty()
-            && let Ok(again) = Self::ask(&self.on)
+            && let Ok(again) = Self::ask(&self.on, self.waits)
         {
             (self.heard, self.asked) = (again, Instant::now());
         }
@@ -328,9 +346,16 @@ mod tests {
         ]);
         words.extend(changes.iter().copied());
         let words: Vec<(&str, &str)> = words.into_iter().collect();
-        ServiceInfo::new(SERVICE, "x", "x.local.", "192.168.1.10", 9743, &words[..])
-            .unwrap()
-            .as_resolved_service()
+        ServiceInfo::new(
+            Waits::New.service(),
+            "x",
+            "x.local.",
+            "192.168.1.10",
+            9743,
+            &words[..],
+        )
+        .unwrap()
+        .as_resolved_service()
     }
     #[test]
     fn a_record_is_read_only_where_every_word_of_it_is_one() {
@@ -366,8 +391,11 @@ mod tests {
         assert_eq!(Cluster::read(&record(&many)), None);
         // what this program announces, it reads
         let own = cluster("den", "[fd00::1]:9743");
-        let announced = own.record().unwrap().as_resolved_service();
-        assert_eq!(Cluster::read(&announced), Some(own));
+        let announced = own.record(Waits::New).unwrap().as_resolved_service();
+        assert_eq!(Cluster::read(&announced), Some(own.clone()));
+        // (one that waits for its own is another kind of record: no new machine lists it)
+        let back = own.record(Waits::Own).unwrap();
+        assert_ne!(back.get_type(), Waits::New.service());
         assert_eq!(announced.get_properties().len(), 4);
     }
     #[test]

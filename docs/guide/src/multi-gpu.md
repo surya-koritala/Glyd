@@ -192,6 +192,14 @@ How another machine joins:
   `up` says `HOLDING` and moves no layers for three minutes. In a cluster of two machines that is so for the other machine
   alone: one that the network does not reach has the three minutes there. The time for which the first machine itself slept or stood
   still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
+- A machine may come back under another address (a router gives it a new one after a restart, or it moves from Wi-Fi to a
+  cable). It says `MOVED`, tells the first machine, and is planned with where it is now. Nothing is asked and no code is
+  needed: a machine is known by the key it joined with, not by its address.
+- Where the first machine has another address, `up` goes on there by itself. While a machine of the cluster is missing, the
+  first one is announced on its private networks (the cluster's name, its release and its address, as while it waits for new
+  machines), and the machines that lost it look for that. They go only to the one that proves the key they joined with, and say
+  `FOUND`. New machines are not let in by this. With `up --no-announce`, or where the network stops multicast, start `join --at
+  ADDRESS` again on each of the others, with the address the first machine shows.
 - `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
   no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
   token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the

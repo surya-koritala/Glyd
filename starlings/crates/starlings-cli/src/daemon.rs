@@ -813,6 +813,7 @@ pub fn run(
                 config.source,
             )
             .map_err(security)?;
+        client.stands_at(config.at);
         // (#582: the cluster's plan, a later one than this machine holds)
         if config.role == Role::Worker {
             let held = Notice::load(lock.directory()).map_err(security)?;
@@ -2140,6 +2141,7 @@ mod tests {
                 additional_listen: vec![],
                 routes: vec![],
                 source: None,
+                at: None,
                 cache_dir: temp.path().join("cache"),
             },
             authority: Some(authority),
@@ -2235,6 +2237,7 @@ mod tests {
                 additional_listen: vec![],
                 routes: vec![],
                 source: None,
+                at: None,
                 cache_dir: temp.path().join("cache"),
             },
             addresses: vec![],
