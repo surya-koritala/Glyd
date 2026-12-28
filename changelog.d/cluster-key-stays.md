@@ -1,0 +1,1 @@
+- The key that `glyd cluster up` writes for the API no longer ends after an hour: `up` renews it as long as it runs, and it ends within an hour after. A key the operator took back stays so.

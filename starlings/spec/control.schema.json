@@ -554,6 +554,16 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 2147483647
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777215
+        },
+        "min_p": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         }
       },
       "required": [

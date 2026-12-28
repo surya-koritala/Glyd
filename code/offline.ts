@@ -3,8 +3,8 @@
 //   code/test.sh PROGRAM runs this: on Linux in a container that has no network, whose name server is this script; on a Mac and on Windows as calls.ts says.
 //
 // The stand-in has the program read a Python, a Rust and a Go file, change one, run a command and show code of all three; then the program is left alone
-// for a while. It fails when a name is asked for, when a packet leaves for any other computer (a call to a bare address too), when the task is not done, when one of the three languages comes without
-// colour (their grammars were once fetched), and when a file lies outside Glyd Code's own folders.
+// for a while; and its page for the browser is asked for (`glyd code --web`). It fails when a name is asked for, when a packet leaves for any other computer (a call to a bare address too), when the task is not done, when one of the three languages comes without
+// colour (their grammars were once fetched), when the page is not Glyd Code's or lets a browser call another computer, and when a file lies outside Glyd Code's own folders.
 import { createSocket } from "node:dgram"
 import { mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises"
 import { connect, createServer } from "node:net"
@@ -121,6 +121,7 @@ const settings = {
       settings: { baseURL: "http://127.0.0.1:9100/v1" },
       models: { "stand-in": { name: "stand-in", limit: { context: 32768, output: 4096 }, capabilities: { tools: true, input: ["text"], output: ["text"] } } },
     },
+    mine: { name: "One that the person has set up", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: "http://127.0.0.1:9100/v1" } },
   },
 }
 let screen = ""
@@ -155,6 +156,37 @@ try {
 child.terminal!.write("\x03")
 await Promise.race([child.exited, Bun.sleep(10_000)])
 child.kill()
+
+// the page: this program has it, and the browser is told to call nobody but the server it came from
+const server = Bun.spawn([...here.command, "serve", "--hostname", "127.0.0.1", "--port", "0"], { cwd: project, env: { ...env, OPENCODE_PASSWORD: "of this run" }, stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+try {
+  let said = ""
+  const read = (async () => {
+    for await (const bytes of server.stdout) said += new TextDecoder().decode(bytes)
+  })()
+  read.catch(() => {})
+  const address = () => /http:\/\/127\.0\.0\.1:\d+/.exec(said)?.[0]
+  await until("address of the page", 60, () => address() !== undefined)
+  const answer = await fetch(`${address()}/`)
+  const [page, rule] = [await answer.text(), answer.headers.get("content-security-policy") ?? ""]
+  if (!page.includes("<title>Glyd Code</title>")) faults.push(`the page is not Glyd Code's: ${page.slice(0, 200)}`)
+  if (!/(^|; )default-src 'self'(;|$)/.test(rule) || /(^|[ ;])(\*|https?:|wss?:)/.test(rule)) faults.push(`the page may call other computers: ${rule}`)
+  const program = await fetch(`${address()}/app_bg.wasm`)
+  if (!WebAssembly.validate(await program.arrayBuffer())) faults.push("the page's program is not there")
+  // of the services to connect, those that the person has set up alone: here and in the terminal, which asks the same list
+  const services = async () => {
+    const list = await fetch(`${address()}/api/integration`, { headers: { authorization: `Basic ${btoa("opencode:of this run")}` } })
+    return ((await list.json()) as { data: { id: string }[] }).data.map((one) => one.id)
+  }
+  for (let i = 0; i < 100 && (await services()).length === 0; i++) await Bun.sleep(200)
+  await Bun.sleep(3000)
+  const listed = await services()
+  if (listed.join() !== "mine") faults.push(`the services to connect are ${listed.slice(0, 5).join(", ") || "none"}${listed.length > 5 ? " and more" : ""}, not the person's own`)
+} catch (error) {
+  faults.push(`the page: ${error}`)
+}
+server.kill()
+await Promise.race([server.exited, Bun.sleep(10_000)])
 
 if (!(await readFile(`${project}/a.py`, "utf8")).includes("number * 2")) faults.push("the edit did not reach a.py")
 // (PowerShell writes two bytes a letter)

@@ -1,0 +1,22 @@
+{
+  "title": "Model",
+  "level": "Level {{level}}",
+  "context": "{{tokens}} tokens of context",
+  "here": "On this computer",
+  "elsewhere": "On another computer",
+  "memory.card": "{{held}} of {{card}} GiB on the graphics card",
+  "memory.cards": "{{held}} GiB on {{cards}} graphics cards",
+  "memory.computer": "{{held}} GiB of memory",
+  "memory.rest": "{{held}} GiB in the computer's memory",
+  "state.unloaded": "Not in memory: the next message loads it",
+  "state.loading": "Glyd is loading it",
+  "state.stopped": "Its engine has stopped: the next message loads it again",
+  "state.failed": "Its engine has stopped: start glyd code again",
+  "state.silent": "Glyd does not answer",
+  "line.here": "on this computer",
+  "line.unloaded": "{{model}} is not in memory: the next message loads it.",
+  "line.loading": "Glyd is loading {{model}}.",
+  "line.stopped": "{{model}} has stopped: the next message loads it again.",
+  "line.failed": "{{model}} has stopped: start glyd code again.",
+  "line.silent": "Glyd does not answer: start glyd code again."
+}

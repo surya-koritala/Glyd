@@ -407,6 +407,18 @@ index f4f7a661..1f5d0afc 100644
      return { stdout, stderr, exitCode, events }
    } finally {
      await rm(root, { recursive: true, force: true })
+diff --git a/packages/core/test/integration.test.ts b/packages/core/test/integration.test.ts
+index ae609496..da607de0 100644
+--- a/packages/core/test/integration.test.ts
++++ b/packages/core/test/integration.test.ts
+@@ -692,6 +692,7 @@ describe("Integration", () => {
+ 
+   it.effect("projects credential and env connections", () => {
+     const integrationID = Integration.ID.make("acme")
++    Integration.nameVariables(["INTEGRATION_TEST_ACME_KEY", "INTEGRATION_TEST_ACME_MISSING"])
+     return withEnv({ INTEGRATION_TEST_ACME_KEY: "secret", INTEGRATION_TEST_ACME_MISSING: undefined }, () =>
+       Effect.gen(function* () {
+         const integrations = yield* Integration.Service
 diff --git a/packages/tui/test/app-lifecycle.test.tsx b/packages/tui/test/app-lifecycle.test.tsx
 index fa810663..5f74cb8b 100644
 --- a/packages/tui/test/app-lifecycle.test.tsx
@@ -965,3 +977,43 @@ index 0beedf8b..44bff106 100644
    })
  
    test("labels providers dynamically", () => {
+diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
+index ea3ed1c1..aa50cf51 100644
+--- a/packages/tui/test/config-v2.test.tsx
++++ b/packages/tui/test/config-v2.test.tsx
+@@ -72,7 +72,7 @@ test("resolves nested config and keybind defaults", () => {
+     indicators: "status",
+   })
+   expect(config.session.new_location).toBe("launch")
+-  expect(config.session.tps).toBe(true)
++  expect(config.session.tps).toBe(false)
+   expect(config.cursor).toEqual({ style: "block", blinking: true })
+   expect(resolve({ cursor: { style: "line" } }, { terminalSuspend: true }).cursor).toEqual({
+     style: "line",
+@@ -122,7 +122,7 @@ test("shows the new session location default in settings", () => {
+ test("shows the TPS default in session settings", () => {
+   const setting = settings.find((setting) => setting.path.join(".") === "session.tps")
+   expect(setting?.category).toBe("Session")
+-  expect(setting?.default).toBe(true)
++  expect(setting?.default).toBe(false)
+ })
+ 
+ test("shows transcript verbosity in session settings", () => {
+diff --git a/packages/server/test/fetch.test.ts b/packages/server/test/fetch.test.ts
+index 5da3685e..36d90137 100644
+--- a/packages/server/test/fetch.test.ts
++++ b/packages/server/test/fetch.test.ts
+@@ -1,3 +1,4 @@
++import * as Glyd from "@opencode/core/integration"
+ import { expect } from "bun:test"
+ import fs from "node:fs/promises"
+ import { createServer } from "node:http"
+@@ -170,6 +171,8 @@ const isolated = Effect.gen(function* () {
+ 
+ const connectOpenAI = (handler: Handler) =>
+   Effect.gen(function* () {
++    // (in Glyd Code a service is listed once the settings name it)
++    Glyd.nameService("openai")
+     // Catalog endpoints no longer wait for plugin initialization.
+     yield* Effect.gen(function* () {
+       const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/integration")))
