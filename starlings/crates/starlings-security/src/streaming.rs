@@ -204,6 +204,12 @@ impl ClientResponse {
             &starlings_protocol::encode(error, starlings_protocol::FixtureMode::Reject)?,
         )
     }
+    /// Why a request for tokens is refused, in words (`tokens::Fault`).
+    pub fn refuse(self, fault: &crate::tokens::Fault) -> Result<()> {
+        let (status, body) = crate::tokens::failed(fault)?;
+        let after = fault.after.map(|s| format!("Retry-After: {s}\r\n"));
+        self.json_headers(status, &after.unwrap_or_default(), &body)
+    }
     fn json_status(self, status: &'static str, bytes: &[u8]) -> Result<()> {
         self.json_headers(status, "", bytes)
     }
@@ -355,6 +361,16 @@ impl ClientStream {
             }
             self.send(&[b"event: error\ndata: ", &bytes, b"\n\n"])
         })();
+        self.abort();
+        result
+    }
+    /// `fail` of a stream of tokens: its last event says why.
+    pub fn refuse(&mut self, fault: &crate::tokens::Fault) -> Result<()> {
+        if self.finished {
+            return Err(Error::Denied);
+        }
+        let result = crate::tokens::failed(fault)
+            .and_then(|(_, body)| self.send(&[b"event: error\ndata: ", &body, b"\n\n"]));
         self.abort();
         result
     }
