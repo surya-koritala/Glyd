@@ -4089,6 +4089,8 @@ fn pipeline_cluster(
         stage_profiles: vec![],
         resume_seconds: 0,
         front: Some(PipelineFront {
+            name: "stand-in".into(),
+            level: "penguin".into(),
             words: byte_digest(b"what a machine reads of the model"),
             vocabulary: 64,
         }),
@@ -4473,7 +4475,7 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         while whole.len() < 200 {
             (long.made, long.most) = (whole[..].into(), 200 - whole.len() as u32);
             let (got, end) = run(&long);
-            assert_eq!(end, Ok(Ended::Length));
+            assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
             whole.extend(got);
             runs += 1;
         }
@@ -4908,7 +4910,7 @@ fn pipeline_fake_engine_web_ui_shows_the_split_and_chats_like_the_api() {
         assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
     }
     let page = ui("GET /", &format!("localhost:{port}"), None, "");
-    assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<title>Starlings</title>"));
+    assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<title>Glyd cluster</title>"));
 
     let state = |reply: String| -> serde_json::Value {
         assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
@@ -4965,6 +4967,24 @@ fn pipeline_fake_engine_web_ui_shows_the_split_and_chats_like_the_api() {
         view["join"]["state_dir"].as_str().map(PathBuf::from),
         Some(cluster.authority.state.clone())
     );
+    // the same for people: which layers lie on which machine, and that the model runs
+    let seen = &view["view"];
+    let model = &seen["models"][0];
+    assert_eq!(model["phase"]["state"], "ready", "{seen}");
+    assert_eq!(model["layers"], stages[1].layers[1]);
+    for (part, (stage, node)) in std::iter::zip(
+        model["parts"].as_array().unwrap(),
+        std::iter::zip(&stages, &cluster.nodes),
+    ) {
+        assert_eq!(part["layers"], serde_json::json!(stage.layers));
+        assert_eq!(
+            (&part["node"], &part["ready"]),
+            (&node.as_str().into(), &true.into())
+        );
+        let machine = &seen["machines"][part["machine"].as_u64().unwrap() as usize];
+        assert!(machine["nodes"].as_array().unwrap().contains(&part["node"]));
+        assert_eq!(machine["state"], "alive");
+    }
 
     let prompt = "REPEAT abc abd";
     let (api, _) = cluster.chat(prompt, 30, (0.0, 1.0, 1), true);
@@ -8910,6 +8930,20 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         let joining = |word: &str| {
             let [status, _] = said("status");
             assert!(status.contains(&format!("\nJOINING: {word}: ")), "{status}");
+            // (the table has the sentence only while they may)
+            let table = Command::new(BIN)
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("status")
+                .output()
+                .unwrap();
+            let table = String::from_utf8(table.stdout).unwrap();
+            assert!(table.contains("MACHINE"), "{table}");
+            assert_eq!(
+                table.contains("\njoining is open: "),
+                word == "open",
+                "{table}"
+            );
             let list = said("nodes").concat();
             let nodes: Vec<serde_json::Value> =
                 serde_json::from_str(list.strip_prefix("NODES: ").unwrap().trim()).expect(&list);
