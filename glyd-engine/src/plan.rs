@@ -4612,10 +4612,9 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let goal = Goal::of(a)?;
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions, goal };
     // (this computer's Apple GPU where it runs the model: planned in the computer's memory, within the GPU's working-set limit)
-    let metal = match a.flag("machine") {
-        None => metal_choice(a, &config, held)?,
-        Some(_) => None,
-    };
+    // (a machine or a cluster that is described is planned for as it is said, whatever this computer has)
+    let here = a.flag("machine").is_none() && a.flag("cluster").is_none();
+    let metal = if here { metal_choice(a, &config, held)? } else { None };
     let machine = match &metal {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
@@ -4633,13 +4632,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         None => plan(&sh, &machine, ask),
     };
     // (this computer's Apple GPU where the Metal backend does not run this model: said, and the plan is the CPU backend's)
-    if let Some(g) = a
-        .flag("machine")
-        .is_none()
-        .then(crate::runtime::metal::probe)
-        .flatten()
-        .filter(|_| metal.is_none() && device_asked(a).ok().flatten() != Some(RunsOn::Gpu))
-    {
+    if let Some(g) = here.then(crate::runtime::metal::probe).flatten().filter(|_| metal.is_none() && device_asked(a).ok().flatten() != Some(RunsOn::Gpu)) {
         if p.backend.starts_with("CPU") {
             let why = match (device_asked(a).ok().flatten(), metal_runs(&config, held)) {
                 (Some(RunsOn::Cpu), _) | (_, Ok(())) => "--device cpu".to_string(),
