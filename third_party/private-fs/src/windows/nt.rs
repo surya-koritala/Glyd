@@ -16,6 +16,9 @@ use std::{
     ptr,
 };
 
+/// The standard right to delete an object (winnt.h).
+const DELETE: i32 = 0x0001_0000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Identity {
     volume: u64,
@@ -65,7 +68,12 @@ fn open_access(
         SecurityQualityOfService: ptr::null_mut(),
     };
     let creating = disposition != FILE_OPEN as u32;
-    let desired = if creating {
+    let desired = if creating && directory {
+        // Without DELETE: a rename opens the directory it puts a file in anew and shares it for
+        // reading and writing alone. Beside a handle with DELETE that open is refused (seen on
+        // Windows Server 2022, not on 2025), and nothing could be saved in a new directory.
+        (FILE_ALL_ACCESS & !DELETE) as u32
+    } else if creating {
         FILE_ALL_ACCESS as u32
     } else {
         (FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) as u32
