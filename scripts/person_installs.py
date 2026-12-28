@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The one-line install as a person has it, in a terminal of its own (scripts/as_a_person.py): installed, found by a new terminal, installed again over itself, taken out.
 
-    python scripts/person_installs.py VERSION [--says SEMVER] [--files FOLDER] [--signer URL]
+    python scripts/person_installs.py VERSION [--says SEMVER] [--files FOLDER] [--ref REF]
 
-VERSION is the release as its files name it (0.43.0, 0.44.0rc1); --says: as `glyd --version` does (0.44.0-rc.1), where that is another. --files: the release's files are in FOLDER, not on the release's page yet; --signer: the workflow
-that signed them. For a machine made for it, as a workflow's runner is: it writes this account's PATH or its shell's startup file and installs into its home folder.
+VERSION is the release as its files name it (0.43.0, 0.44.0rc1); --says: as `glyd --version` does (0.44.0-rc.1), where that is another. --files: the release's files are in FOLDER, not on the release's page yet; --ref: the branch
+or tag whose run signed them (refs/heads/BRANCH). For a machine made for it, as a workflow's runner is: it writes this account's PATH or its shell's startup file and installs into its home folder.
 Each check is a line; the last one counts them, and the exit code is 1 where one failed. Only the standard library is used.
 """
 import argparse
@@ -138,7 +138,7 @@ def main():
     ap.add_argument("version")
     ap.add_argument("--says")
     ap.add_argument("--files")
-    ap.add_argument("--signer")
+    ap.add_argument("--ref")
     a = ap.parse_args()
     if not os.environ.get("GITHUB_ACTIONS"):
         sys.exit("person_installs: this writes the account's PATH and installs into its home folder; it runs on a workflow's runner (GITHUB_ACTIONS=1 says that a machine is as good as one)")
@@ -149,8 +149,8 @@ def main():
     if a.files:
         folder = os.path.abspath(a.files)
         env["GLYD_RELEASE_URL"] = folder if WINDOWS else "file://" + folder
-    if a.signer:
-        env["GLYD_VERIFY_IDENTITY"] = a.signer
+    if a.ref:
+        env["GLYD_VERIFY_REF"] = a.ref
     (on_windows if WINDOWS else on_unix)(a.version, a.says or a.version, env)
     print(f"a person installs: {checks - failed} of {checks} as wanted")
     return 1 if failed or not checks else 0
