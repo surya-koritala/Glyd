@@ -196,6 +196,8 @@ pub const PLANTS: &[(&str, &str, &str, &str)] = &[
     ("qwen4x", "an n-gram's gate without its root", "sqrt(max(fabs(x), 1e-6f)) * (x < 0.0f ? -1.0f : 1.0f)", "x"),
     ("qwen4x", "a pool without its first key", "for (uint t = 0; t < p.block; t++) a += keys[", "for (uint t = 1; t < p.block; t++) a += keys["),
     ("axk2", "a head's score under nothing counted", "a += max(z, 0.0f) *", "a += z *"),
+    ("step5", "a region by its first token's key", "a = fma(e, keys[from + (ulong)t * p.D + i], a);", "a = fma(e, keys[from + i], a);"),
+    ("step5", "an index key's LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
     ("minimax", "a block by its last key and not its best", "a = max(a, z);", "a = z;"),
     ("dots3", "the last of the best left out", "&& before < level)", "&& before + 1 < level)"),
     ("dots3", "one token's index key for a whole pass", "x[(ulong)g.x * W + i];", "x[i];"),

@@ -1635,39 +1635,58 @@ pub(crate) mod tests {
         })
     }
 
-    /// Each regions indexer's keys, gates and regions that Metal holds of its sequence beside the reference's, in words: which are other values, and which of
-    /// Metal's regions are not what the reference makes of Metal's own keys and gates; and the reference's scores and choice of the last token.
-    fn regions_held(want: &RefModel, ms: &[MetalModel], slot: usize) -> String {
+    /// The regions indexers of the reference (`IndexForm::Regions`), in order: each's block, its layer's place among all layers and its keys' width.
+    fn region_indexers(want: &RefModel) -> Vec<(usize, usize, usize)> {
         use crate::runtime::kinds::IndexForm;
-        use crate::runtime::reference::{attention::region_summary, SeqState};
-        let mut theirs = want.layers.iter().enumerate().filter_map(|(i, l)| match &l.block.body {
-            Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().filter(|x| matches!(x.form, IndexForm::Regions { .. })).map(|x| (i, x.block, x.head_dim)),
-            _ => None,
-        });
+        let mixers = want.layers.iter().enumerate().filter(|(_, l)| matches!(l.block.body, Body::Mixer(_)));
+        mixers
+            .enumerate()
+            .filter_map(|(at, (i, l))| match &l.block.body {
+                Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().filter(|x| matches!(x.form, IndexForm::Regions { .. })).map(|x| (i, at, x.head_dim)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What Metal holds of the sequence in slot `slot` for each indexer of three caches, in order: its keys and its gates, a row a token, and its pools' keys. In
+    /// a model with an indexer of regions these are its (`region_indexers`).
+    fn region_rows<'a>(ms: &'a [MetalModel], slot: usize) -> impl Iterator<Item = [&'a [f32]; 3]> {
+        ms.iter().flat_map(move |m| {
+            let of = m.run.iter().filter(|s| m.blocks[s.block].index.len() == 3);
+            of.map(move |step| [0, 1, 2].map(|j| m.seqs[slot].index[step.index + j].read::<f32>()))
+        })
+    }
+
+    /// The reference's cache of the sequence it runs, in block `i`, an attention.
+    fn cache_of(want: &mut RefModel, i: usize) -> &mut crate::runtime::reference::attention::KvCache {
+        use crate::runtime::reference::SeqState;
+        let slot = want.slot.at;
+        match want.layers[i].seqs.entry(slot).or_insert_with(|| SeqState::Attention(Default::default())) {
+            SeqState::Attention(c) => c,
+            _ => panic!("block {i}: no attention's cache"),
+        }
+    }
+
+    /// Of each regions indexer, in words: which of the regions' keys that Metal holds are not what the reference makes of Metal's own keys and gates, and the
+    /// reference's scores and choice of the last token, on those keys and gates.
+    fn regions_held(want: &mut RefModel, ms: &[MetalModel], slot: usize) -> String {
+        use crate::runtime::reference::attention::region_summary;
         let mut words = String::new();
-        for m in ms {
-            for step in m.run.iter().filter(|s| m.blocks[s.block].index.len() == 3) {
-                let Some((i, block, d)) = theirs.next() else { break };
-                let Some(SeqState::Attention(c)) = want.layers[i].seqs.get(&want.slot.at) else { continue };
-                let [k, g, r] = [0, 1, 2].map(|j| m.seqs[slot].index[step.index + j].read::<f32>());
-                let row = |x: &[f32], t: usize| x[t * d..(t + 1) * d].to_vec();
-                let off = |x: &[f32], of: &[Vec<f32>]| -> Vec<(usize, usize, f32, f32)> {
-                    (0..of.len()).flat_map(|t| (0..d).map(move |i| (t, i))).map(|(t, i)| (t, i, x[t * d + i], of[t][i])).filter(|v| v.2 != v.3).collect()
-                };
-                let made: Vec<Vec<f32>> = (0..c.pos.len() / block)
-                    .map(|j| {
-                        let of = |x: &[f32]| (j * block..(j + 1) * block).map(|t| row(x, t)).collect::<Vec<_>>();
-                        let (k, g) = (of(k), of(g));
-                        region_summary(&k.iter().map(|r| &r[..]).collect::<Vec<_>>(), &g.iter().map(|r| &r[..]).collect::<Vec<_>>())
-                    })
-                    .collect();
-                let few = |v: Vec<(usize, usize, f32, f32)>| format!("{} {:?}", v.len(), &v[..v.len().min(8)]);
-                words += &format!("\n  block {i}: other keys {}", few(off(k, &c.ikey)));
-                words += &format!("\n  block {i}: other gates {}", few(off(g, &c.igate)));
-                words += &format!("\n  block {i}: regions that are not their keys' {}", few(off(r, &made)));
-                for (h, p) in c.picked.iter().flatten().enumerate() {
-                    words += &format!("\n  block {i}, head {h}: {:?}", p.last().map(|p| (&p.score, &p.own, p.gap)));
-                }
+        for ((i, _, d), rows) in region_indexers(want).into_iter().zip(region_rows(ms, slot)) {
+            let block = match &want.layers[i].block.body {
+                Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().map_or(1, |x| x.block),
+                _ => 1,
+            };
+            let c = cache_of(want, i);
+            let of = |x: &[f32], j: usize| (j * block..(j + 1) * block).map(|t| x[t * d..(t + 1) * d].to_vec()).collect::<Vec<_>>();
+            let other = (0..c.pos.len() / block).filter(|&j| {
+                let (k, g) = (of(rows[0], j), of(rows[1], j));
+                let made = region_summary(&k.iter().map(|r| &r[..]).collect::<Vec<_>>(), &g.iter().map(|r| &r[..]).collect::<Vec<_>>());
+                made[..] != rows[2][j * d..(j + 1) * d]
+            });
+            words += &format!("\n  block {i}: regions whose key is not their tokens' {:?}", other.collect::<Vec<_>>());
+            for (h, p) in c.picked.iter().flatten().enumerate() {
+                words += &format!("\n  block {i}, head {h}: {:?}", p.last().map(|p| (&p.score, &p.own, p.gap)));
             }
         }
         words
@@ -1678,6 +1697,10 @@ pub(crate) mod tests {
     /// the two sides' f32 sums differ is rounded to one here and to the other there, and both are right; so the reference takes Metal's, and no such step is
     /// carried from layer to layer and from token to token: what is left between the two is their f32 arithmetic. Each value taken is held to be a right
     /// rounding of the one the reference itself made in f32 (`testing::rounds_to`, `near`).
+    ///
+    /// So too the keys and gates a regions indexer chooses by, bf16 whatever the attention's rounding: a closed region's score is made of them, and where two
+    /// regions score within such a step of each other the step is the choice. The reference chooses by Metal's, each held to be one that right roundings
+    /// make of the reference's own product (`RegionMade::makes`; a gate `rounds_to`); on the same keys its choice has to be Metal's.
     fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, run: impl FnOnce(&mut RefModel) -> T) -> T {
         let (hidden, held) = (want.desc.hidden, ms[0].seqs[slot].held);
         let mut kv = ms.iter().flat_map(|m| &m.seqs[slot].kv);
@@ -1691,10 +1714,36 @@ pub(crate) mod tests {
             }
         }
         assert!(kv.next().is_none(), "{what}: a layer of Metal's the reference has not");
+        let indexers = region_indexers(want);
+        assert!(indexers.is_empty() || region_rows(ms, slot).count() == indexers.len(), "{what}: the indexers of regions");
+        for (&(i, _, d), rows) in indexers.iter().zip(region_rows(ms, slot)) {
+            let row = |x: &[f32], t: usize| x[t * d..(t + 1) * d].to_vec();
+            let c = cache_of(want, i);
+            (c.ikept, c.imade) = ((from..held).map(|t| (row(rows[0], t), row(rows[1], t))).collect(), Some(Vec::new()));
+        }
         let out = run(want);
         let mut failed = None;
+        // (an indexer's own keys first: a wrong one shows in the values of the layers after it)
+        for &(i, at, _) in &indexers {
+            let c = cache_of(want, i);
+            let made = c.imade.take().unwrap();
+            assert_eq!((made.len(), c.ikept.len(), c.ikey.len()), (held - from, 0, held), "{what}, layer {at}: the tokens the indexer read");
+            for (t, m) in (from..).zip(&made) {
+                let (key, gate) = (&c.ikey[t], &c.igate[t]);
+                let of = near(at, hidden, &m.gate);
+                let gates = m.gate.iter().zip(gate).filter(|(&m, &k)| !crate::runtime::reference::testing::rounds_to(k, m, of)).count();
+                let other = if !m.makes(key, near(at, hidden, &m.key)) { "key" } else { "gate" };
+                if (other == "key" || gates > 0) && failed.is_none() {
+                    let words = format!("{what}, layer {at}, position {t}: the indexer's {other} is kept as no right rounding of the reference's product");
+                    failed = Some((words, if other == "key" { key.len() } else { gates }, key.len()));
+                }
+            }
+        }
         'layers: for (at, mut c) in caches(want) {
             let (made, left) = c.made();
+            if failed.is_some() {
+                continue;
+            }
             let rows = c.rows();
             assert_eq!((made.len(), left, rows.len()), (held - from, 0, held), "{what}, layer {at}: the tokens run");
             for (i, (made, kept)) in made.iter().zip(&rows[from..]).enumerate() {
@@ -1716,7 +1765,7 @@ pub(crate) mod tests {
             }
         }
         if let Some((words, many, of)) = failed {
-            println!("{many} of the row's {of} are none{}", regions_held(want, ms, slot));
+            println!("up to {many} of the row's {of} are none{}", regions_held(want, ms, slot));
             panic!("{words}");
         }
         out

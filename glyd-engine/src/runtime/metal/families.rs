@@ -357,7 +357,9 @@ fn another(a: &mut Act) {
 fn without(kind: &str, d: &mut Described) -> Vec<String> {
     let at = kinds(d).0.iter().find(|x| x.1 == kind).and_then(|x| x.0);
     let turned = |d: &Described, roles: &[&str]| -> Vec<String> {
-        let of = d.blocks[at.expect("a block with the kind")].iter().filter(|(r, _)| roles.contains(&r.as_str()));
+        // (a kind the model's head has too is no one block's: the first block with one of the roles)
+        let first = at.or_else(|| d.blocks.iter().position(|b| b.iter().any(|(r, _)| roles.contains(&r.as_str()))));
+        let of = d.blocks[first.expect("a block with the kind")].iter().filter(|(r, _)| roles.contains(&r.as_str()));
         let names: Vec<String> = of.flat_map(|(_, s)| s.names()).collect();
         assert!(!names.is_empty(), "{kind}: none of the roles {roles:?}");
         names
