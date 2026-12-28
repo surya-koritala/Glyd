@@ -1,2 +1,0 @@
-- The background service has the same models by their names, whatever folder it was started in.
-- An adapter for the background service and `glyd code` (`GLYD_LORA`, NAME=PATH) is a folder where its path is written as one, as in `sql=./adapters/sql`; any other is a Hub id.

@@ -1,1 +1,0 @@
-- Models with Mamba-2 layers on an H100 or L40S: the first tokens after a prompt are read from a more exact state.
