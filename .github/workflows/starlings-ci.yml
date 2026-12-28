@@ -38,26 +38,28 @@ jobs:
           - {os: windows-latest, partition: default}
           - {os: windows-latest, partition: backend}
           - {os: windows-latest, partition: lifecycle}
-    # (Linux x64 runs on the owner's PC when CI_RUNNER is '["self-hosted","glyd-pc"]', for pushes and same-repo PRs only: fork code never runs there)
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || matrix.os }}
+    # (Linux and Windows on the project's own machines, macOS on GitHub's; a fork's pull request on GitHub's alone)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (matrix.os == 'ubuntu-latest' && vars.AWS_RUNNERS && fromJSON('["self-hosted","glyd-aws-heavy"]') || vars.AWS_PLATFORMS == 'on' && (matrix.os == 'ubuntu-24.04-arm' && fromJSON('["self-hosted","aws-linux-arm64"]') || matrix.os == 'windows-latest' && fromJSON('["self-hosted","aws-windows-x64"]'))) || matrix.os }}
     # (a pull request runs this only with the full-ci label)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     # (well above what each takes, the tests' own time: macOS 13 to 15 minutes, Linux 8 to 10; at 10 a job was cancelled in the daemon pipeline step with no
     # test failed, on macOS every night from 2026-12-09 and on arm64 on 2026-12-27. As ci.yml's Starlings jobs have it)
-    timeout-minutes: 20
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
     steps:
       - name: Own home and persistent target on the PC
         working-directory: ${{ github.workspace }}
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
         run: |
           # (TMPDIR short: systemd-analyze binds sockets under it, and a Unix socket path is at most 108 bytes)
           mkdir -p "$RUNNER_TEMP/job-home/.config/systemd/user"
           # (Ubuntu's spice-vdagent user unit has a bad key that fails the unit-file check; the PC is no VM, so mask it for the job)
           ln -s /dev/null "$RUNNER_TEMP/job-home/.config/systemd/user/spice-vdagent.service"
           { echo "HOME=$RUNNER_TEMP/job-home"; echo "TMPDIR=$(mktemp -d /tmp/starlings-ci.XXXXXX)"; echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/target"; echo "CARGO_BUILD_JOBS=8"; } >> "$GITHUB_ENV"
+          # (Ubuntu gives an ordinary user the umask 0002: a folder the group may write to is refused as the parent of a private one. Each step's bash reads this file)
+          echo "umask 022" > "$RUNNER_TEMP/job-home/umask"; echo "BASH_ENV=$RUNNER_TEMP/job-home/umask" >> "$GITHUB_ENV"
       - name: Set initial branch name
         working-directory: ${{ github.workspace }}
         run: |
@@ -66,8 +68,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # (the job's own home has no rustup yet: this puts it there and on PATH)
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
       - name: Restore pinned Windows toolchain
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && runner.environment != 'self-hosted'
         id: windows_toolchain
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
@@ -79,7 +87,7 @@ jobs:
         if: runner.os != 'Windows' || steps.windows_toolchain.outputs.cache-hit != 'true'
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
       - name: Save validated pinned Windows toolchain
-        if: runner.os == 'Windows' && matrix.partition == 'backend' && steps.windows_toolchain.outputs.cache-hit != 'true'
+        if: runner.os == 'Windows' && matrix.partition == 'backend' && runner.environment != 'self-hosted' && steps.windows_toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
           path: |
@@ -188,7 +196,7 @@ jobs:
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Remove the job temp folder on the PC
-        if: always() && runner.environment == 'self-hosted'
+        if: always() && runner.environment == 'self-hosted' && runner.os == 'Linux'
         run: rm -rf "$TMPDIR"
       - name: Failure summary
         if: failure()
@@ -199,7 +207,7 @@ jobs:
     name: Core (windows-latest)
     needs: core
     if: always() && needs.core.result != 'skipped'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON('["self-hosted","glyd-aws-light"]') || 'ubuntu-latest' }}
     timeout-minutes: 1
     steps:
       - name: Require every core partition
@@ -215,7 +223,7 @@ jobs:
   dependencies:
     name: Dependency policy
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON('["self-hosted","glyd-aws-light"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -240,7 +248,7 @@ jobs:
     needs: [core, windows, dependencies]
     # (not where the run itself was cancelled; a job that timed out is a failure here)
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON('["self-hosted","glyd-aws-light"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read

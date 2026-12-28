@@ -344,10 +344,17 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
     for l in later.lines() {
         assert!(l.split(' ').next().unwrap().parse::<u64>().unwrap() < 2_000, "a request waited: {l}");
     }
-    // ten seconds after the kill nothing of what it started runs, and the port is free
-    std::thread::sleep(Duration::from_secs(10).saturating_sub(killed.elapsed()));
-    let left: Vec<u32> = processes().into_iter().map(|(n, _)| n).filter(|n| started.contains(n)).collect();
-    assert!(left.is_empty(), "{left:?} of {started:?} still run ten seconds after glyd code was killed");
+    // soon after the kill nothing of what it started runs, and the port is free. (On Windows the last to end waits for the system's `taskkill`, which may take long
+    // on a computer that has just started)
+    let most = Duration::from_secs(if cfg!(windows) { 60 } else { 10 });
+    loop {
+        let left: Vec<u32> = processes().into_iter().map(|(n, _)| n).filter(|n| started.contains(n)).collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(killed.elapsed() < most, "{left:?} of {started:?} still run {:?} after glyd code was killed", killed.elapsed());
+        std::thread::sleep(Duration::from_millis(200));
+    }
     assert!(TcpListener::bind(&address).is_ok(), "{address} is still held");
     eprintln!("OpenCode ended {ended:?} after glyd code; {} processes, none left; {} requests, {} after it", started.len(), later.lines().count(), after.len());
 }

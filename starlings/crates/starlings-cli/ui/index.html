@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Starlings</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233358e6'/%3E%3Ctext x='16' y='23' font-size='20' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='white'%3ES%3C/text%3E%3C/svg%3E">
+<title>Glyd cluster</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232445e6'/%3E%3Ctext x='16' y='23' font-size='20' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='white'%3Eg%3C/text%3E%3C/svg%3E">
 <style>
 :root {
   color-scheme: light dark;
   --bg: #ffffff; --surface: #f5f6f8; --text: #1b1c20; --muted: #62646e; --line: #e2e4ea;
-  --accent: #2f55e0; --accent-text: #ffffff; --user: #edf0fc; --code: #f0f1f5;
-  --stage2: #8da2ef; --ok: #1d8a4e; --bad: #c0392b; --reserved: #d98b00;
+  --accent: #2445e6; --accent-text: #ffffff; --user: #edf0fc; --code: #f0f1f5;
+  --stage2: #a9b7f7; --ok: #1d8a4e; --bad: #c0392b; --reserved: #d98b00;
   --warn-bg: #fff4d6; --warn-text: #6b4700; --warn-line: #ecd596;
 }
 @media (prefers-color-scheme: dark) {
@@ -65,45 +65,41 @@ h2 { font-size: 15px; margin: 22px 0 10px; }
 /* Cluster */
 .facts { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 14px; color: var(--muted); margin: 0; }
 .facts b { color: var(--text); font-weight: 600; }
-.layers { display: flex; height: 40px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
-.seg { display: flex; flex-direction: column; justify-content: center; padding: 0 10px; min-width: 0; background: var(--accent); color: var(--accent-text); font-size: 12px; line-height: 1.25; white-space: nowrap; overflow: hidden; }
+.card { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 14px 16px; min-width: 0; }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.top b { font-size: 16px; overflow-wrap: anywhere; }
+.pill { font-size: 12px; line-height: 1.6; border-radius: 999px; padding: 0 9px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.pill.ok { color: var(--ok); border-color: currentColor; }
+.pill.bad { color: var(--bad); border-color: currentColor; }
+.pill.wait { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-line); }
+.layers { display: flex; height: 44px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); margin-top: 12px; }
+.seg { display: flex; flex-direction: column; justify-content: center; padding: 0 10px; min-width: 0; background: var(--accent); color: var(--accent-text); font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; }
 .seg + .seg { border-left: 2px solid var(--bg); }
 .seg.alt { background: var(--stage2); color: var(--text); }
-.seg b { font-size: 13px; }
-.ends { display: flex; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 13px; color: var(--muted); }
-.ends span:last-child { text-align: right; }
-.chain { display: flex; align-items: stretch; }
-.node { flex: 1 1 0; min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 12px 14px; }
-.node.stale { opacity: .55; }
-.nhead { display: flex; align-items: center; gap: 8px; }
-.nhead b { overflow: hidden; text-overflow: ellipsis; }
-.tag { margin-left: auto; font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; white-space: nowrap; }
-.node .line { font-size: 13px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
-.node .line.text { color: var(--text); }
+.seg.idle { background: var(--line); color: var(--muted); }
+.seg b, .seg span { overflow: hidden; text-overflow: ellipsis; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; }
+.machine.silent > :not(.top) { opacity: .55; }
+.line { font-size: 13px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+.line.text { color: var(--text); }
+.line.warn { color: var(--warn-text); background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 8px; padding: 4px 8px; margin-top: 8px; }
 .pool { margin-top: 10px; }
 .plabel { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
-.plabel span:first-child { color: var(--muted); }
+.plabel span:first-child { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plabel span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .meter { display: flex; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin-top: 3px; }
-.meter i { display: block; height: 100%; }
-.meter .used { background: var(--accent); }
-.meter .res { background: var(--reserved); }
-.link { flex: 0 0 104px; display: flex; align-items: center; justify-content: center; position: relative; text-align: center; font-size: 12px; line-height: 1.35; color: var(--muted); }
-.link::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 2px dashed var(--line); }
-.link span { position: relative; background: var(--bg); padding: 2px 6px; border-radius: 6px; }
-.link b { color: var(--text); font-weight: 600; }
+.meter i { display: block; height: 100%; background: var(--accent); }
+.meter.full i { background: var(--reserved); }
 .list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 12px; }
-.list li { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 14px; }
+.list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 8px 14px; font-size: 14px; }
 .list li + li { border-top: 1px solid var(--line); }
-.list li .muted { margin-left: auto; font-size: 13px; }
+.list li .muted { margin-left: auto; font-size: 13px; font-variant-numeric: tabular-nums; }
 .steps { margin: 0; padding-left: 1.3em; }
 .steps li { margin: 0 0 12px; }
 .cmd { display: flex; align-items: center; gap: 8px; margin-top: 4px; background: var(--code); border-radius: 8px; padding: 6px 6px 6px 10px; }
 .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .cmd button { flex: none; font-size: 13px; padding: 2px 10px; }
 @media (max-width: 640px) {
-  .chain { flex-direction: column; }
-  .link { flex-basis: 64px; }
-  .link::before { left: 50%; right: auto; top: 0; bottom: 0; border-top: 0; border-left: 2px dashed var(--line); }
   .tabs button { padding: 4px 9px; }
 }
 
@@ -173,28 +169,22 @@ td.bad { color: var(--bad); }
 </head>
 <body>
 <header>
-  <div class="brand"><b>Starlings</b><span id="model">connecting&hellip;</span></div>
+  <div class="brand"><b>Glyd cluster</b><span id="model">connecting&hellip;</span></div>
   <nav class="tabs" role="tablist" aria-label="Views">
     <button type="button" role="tab" id="t-cluster" aria-controls="cluster" aria-selected="true">Cluster</button>
-    <button type="button" role="tab" id="t-chat" aria-controls="chat" aria-selected="false">Chat</button>
     <button type="button" role="tab" id="t-requests" aria-controls="requests" aria-selected="false">Requests</button>
+    <button type="button" role="tab" id="t-chat" aria-controls="chat" aria-selected="false" hidden>Chat</button>
   </nav>
   <span class="live" title="Updates every 2 s while this tab is open"><span class="dot" id="liveDot"></span><span id="liveText">&hellip;</span></span>
 </header>
 <main>
   <section id="cluster" class="view scroll" role="tabpanel" aria-labelledby="t-cluster">
-    <div class="wrap pad">
+    <div class="wrap wide pad">
       <p class="banner" id="clusterNotice" hidden></p>
-      <p class="facts" id="facts"></p>
-      <div id="splitBox">
-        <h2>Model split</h2>
-        <div class="layers" id="layers"></div>
-        <div class="ends" id="ends"></div>
-        <p class="facts small" id="routeFacts" style="margin-top:10px"></p>
-      </div>
-      <h2 id="chainTitle">Stages</h2>
-      <div class="chain" id="chain"></div>
-      <div id="idleBox"><h2>Other nodes</h2><ul class="list" id="idle"></ul></div>
+      <div class="card" id="model1" hidden></div>
+      <h2 id="machinesTitle">Machines</h2>
+      <div class="grid" id="machines"></div>
+      <div id="linksBox"><h2>Between them</h2><ul class="list" id="links"></ul></div>
       <div id="joinBox"><h2>Add a machine</h2><ol class="steps" id="join"></ol></div>
     </div>
   </section>
@@ -240,7 +230,7 @@ td.bad { color: var(--bad); }
   <section id="requests" class="view scroll" role="tabpanel" aria-labelledby="t-requests" hidden>
     <div class="wrap wide pad">
       <h2>Recent requests</h2>
-      <p class="muted small" id="reqNote">The last 50 answers the coordinator sent, newest first. Times are US Eastern.</p>
+      <p class="muted small" id="reqNote">The last 50 answers the coordinator sent, newest first. Times are this computer's.</p>
       <div class="tablewrap">
         <table>
           <thead><tr>
@@ -261,8 +251,7 @@ td.bad { color: var(--bad); }
 'use strict';
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const PREVIEW = window.STARLINGS_PREVIEW || null;  // (preview.html only: sample state, no server)
-const S = { state: null, messages: [], busy: false, abort: null, join: '' };
+const S = { state: null, view: null, seen: 0, polling: false, tab: 'cluster', messages: [], busy: false, abort: null, join: false };
 const log = $('#log'), msgs = $('#msgs'), box = $('#box'), EMPTY = $('#empty'), EMPTY_TEXT = $('#emptyText');
 const store = { get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* blocked */ } } };
 
@@ -281,23 +270,9 @@ const api = (path, init) => fetch(path, Object.assign({ cache: 'no-store' }, ini
 
 // ---- numbers ----
 const num = (x) => Number(x) || 0;
-function bytes(n) {
-  n = num(n);
-  if (n >= 2 ** 30) return (n / 2 ** 30).toFixed(1) + ' GiB';
-  if (n >= 2 ** 20) return Math.round(n / 2 ** 20) + ' MiB';
-  return n + ' B';
-}
-function rate(bps) {
-  bps = num(bps);
-  if (bps >= 1e9) return (bps / 1e9).toFixed(2) + ' GB/s';
-  if (bps >= 1e6) return (bps / 1e6).toFixed(0) + ' MB/s';
-  return (bps / 1e3).toFixed(0) + ' kB/s';
-}
 const ms = (x) => x == null ? '–' : x < 10 ? x.toFixed(1) + ' ms' : x < 10000 ? Math.round(x) + ' ms' : (x / 1000).toFixed(1) + ' s';
 const ago = (x) => x < 1000 ? 'just now' : x < 60000 ? (x / 1000).toFixed(1) + ' s ago' : Math.round(x / 60000) + ' min ago';
-const short = (d) => String(d || '').slice(0, 12);
-const node8 = (id) => String(id || '').slice(0, 8);
-const eastern = (t) => new Date(t).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const clock = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
 // One report's numbers: what the coordinator measured and both stages reported.
 function figures(r) {
@@ -321,193 +296,178 @@ function setLive(ok, text) {
   $('#liveText').textContent = text;
 }
 async function fetchState() {
-  if (PREVIEW) return previewState();
   const r = await api('/ui/v1/state');
   if (r.status === 401 || r.status === 403) throw new Error('key');
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
 }
 async function poll() {
-  if (document.hidden) return;  // (no work at all for a tab in the background)
-  let st;
+  if (document.hidden || S.polling) return;  // (no work at all for a tab in the background)
+  S.polling = true;
   try {
-    st = await fetchState();
+    const st = await fetchState();
+    S.state = st;
+    const kept = st.view || S.view;
+    if (st.view) { S.view = st.view; S.seen = Date.now(); }
+    if (st.fault || !st.view) {
+      setLive(false, st.fault ? 'no answer' : 'starting');
+      say1(st.fault ? 'The machine that coordinates does not answer (' + st.fault + ').' + (kept ? ' This is what it said ' + ago(Date.now() - S.seen) + '.' : '') : 'The cluster starts.');
+    } else {
+      setLive(true, 'live');
+      say1('');
+    }
+    render(st, kept);
   } catch (e) {
     const locked = e.message === 'key';
     setLive(false, locked ? 'locked' : 'offline');
-    const n = $('#clusterNotice');
-    n.textContent = locked
-      ? 'This page needs the address the daemon printed at start (UI_READY: http://…/#k=…). Open that link.'
-      : 'Cannot reach the coordinator. Check that its daemon is still running.';
-    n.hidden = false;
-    return;
-  }
-  S.state = st;
-  setLive(true, PREVIEW ? 'preview' : 'live');
-  render();
+    say1(locked
+      ? 'This page needs the whole address that Glyd printed when the cluster started (http://…/#k=…). Open that link.'
+      : 'Glyd does not answer on this computer. Check that the program that started the cluster still runs.');
+  } finally { S.polling = false; }
 }
+function say1(text) { const n = $('#clusterNotice'); if (n.textContent !== text) n.textContent = text; n.hidden = !text; }
 
-function family(state) {
-  for (const n of state.nodes || []) {
-    const b = n.resources && n.resources.sample.capabilities.backends[0];
-    if (b && b.architectures && b.architectures[0]) return b.architectures[0];
-  }
-  return '';
-}
-function render() {
-  const st = S.state, route = st.route;
-  $('#clusterNotice').hidden = true;
-  const fam = family(st);
-  $('#model').textContent = route ? (fam ? fam + ' · ' : '') + 'model ' + short(route.model) : 'no pipeline route';
-  renderCluster(st);
+function render(st, view) {
+  const model = view && view.models[0];
+  $('#model').textContent = model ? model.model : view ? 'no model runs yet' : 'connecting\u2026';
+  $('#t-chat').hidden = !st.chat;
+  $('#t-requests').hidden = !st.reports || !!st.fault || !st.route;
+  if ($('#t-' + S.tab).hidden) show('cluster');
+  if (view) renderCluster(view);
   renderRequests(st);
   renderChatState(st);
 }
 
-function nodeById(st, id) { return (st.nodes || []).find((n) => n.node === id); }
-function poolsOf(n) {
-  const pools = (n && n.resources && n.resources.sample.capabilities.memory_pools) || [];
-  return pools.slice().sort((a, b) => (a.kind === 'device' ? 0 : 1) - (b.kind === 'device' ? 0 : 1));
+// ---- the cluster, as the machine that coordinates sees it ----
+const gib = (n) => { const g = num(n) / 2 ** 30; return g.toFixed(g < 100 ? 1 : 0); };
+const speed = (bits) => bits >= 1e9 ? (bits / 1e9).toFixed(1) + ' Gbit/s' : Math.round(bits / 1e6) + ' Mbit/s';
+function about(s) { return s < 60 ? Math.max(1, Math.ceil(s / 5)) * 5 + ' s' : s < 3600 ? Math.ceil(s / 60) + ' min' : Math.floor(s / 3600) + ' h ' + Math.floor(s % 3600 / 60) + ' min'; }
+const plural = (n, one) => n + ' ' + one + (n === 1 ? '' : 's');
+const id8 = (m) => String(m.nodes[0] || '').slice(0, 8);
+function nameOf(view, at) {
+  const m = view.machines[at];
+  if (!m) return 'a machine';
+  const own = m.facts && m.facts.name;
+  if (!own) return id8(m);
+  return view.machines.filter((o) => o.facts && o.facts.name === own).length > 1 ? own + ' (' + id8(m) + ')' : own;
 }
-function linkBetween(st, a, b) {
-  for (const [from, to] of [[a, b], [b, a]]) {
-    const n = nodeById(st, from);
-    const l = n && n.resources && n.resources.sample.links.find((x) => x.peer === to);
-    if (l) return l;
-  }
-  return null;
+function meter(label, room) {
+  const used = Math.max(0, num(room.total) - num(room.free)), part = room.total ? used / room.total : 0;
+  const pool = el('div', 'pool'), names = el('div', 'plabel'), bar = el('div', 'meter' + (part > .95 ? ' full' : '')), fill = el('i');
+  names.append(el('span', null, label), el('span', null, gib(used) + ' of ' + gib(room.total) + ' GiB'));
+  names.firstChild.title = label;
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', label + ': ' + gib(used) + ' of ' + gib(room.total) + ' GiB used');
+  fill.style.width = (100 * part).toFixed(1) + '%';
+  bar.append(fill); pool.append(names, bar);
+  return pool;
 }
-function host(n) {
-  const e = n && n.resources && n.resources.sample.capabilities.control_endpoint;
-  const m = e && e.match(/^tls:\/\/(.+):\d+$/);
-  return m ? m[1].replace(/^\[|\]$/g, '') : '';
+function downloadOf(d) {
+  if (d.state === 'done') return el('div', 'line', d.model + ' is on its disk');
+  const pool = el('div', 'pool'), names = el('div', 'plabel'), bar = el('div', 'meter'), fill = el('i');
+  const part = d.total ? Math.min(1, d.done / d.total) : 0;
+  names.append(el('span', null, 'fetches ' + d.model), el('span', null, d.total ? Math.floor(100 * part) + '%' : gib(d.done) + ' GiB'));
+  fill.style.width = (100 * part).toFixed(1) + '%';
+  bar.setAttribute('role', 'progressbar'); bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100');
+  bar.setAttribute('aria-valuenow', String(Math.floor(100 * part))); bar.setAttribute('aria-label', 'fetches ' + d.model);
+  bar.append(fill);
+  const how = d.state === 'stalled' ? 'nothing came for a while'
+    : d.bytes_per_second ? Math.round(d.bytes_per_second / 1e6) + ' MB/s' + (d.total ? ', about ' + about((d.total - d.done) / d.bytes_per_second) + ' left' : '') : 'begins';
+  pool.append(names, bar, el('div', 'line', (d.total ? gib(d.done) + ' of ' + gib(d.total) + ' GiB, ' : '') + how));
+  return pool;
 }
-function card(st, n, stage, index) {
-  const res = n && n.resources;
-  const c = el('div', 'node' + (res ? '' : ' stale'));
-  const h = el('div', 'nhead');
-  h.append(el('span', 'dot ' + (n && n.status === 'online' ? 'on' : 'off')), el('b', 'mono', node8(stage ? stage.node : n.node)));
-  if (stage) h.append(el('span', 'tag', 'stage ' + index));
-  c.append(h);
-  const cap = res && res.sample.capabilities;
-  c.append(el('div', 'line', [host(n), n ? n.status : 'not enrolled', cap ? cap.state : 'no fresh sample'].filter(Boolean).join(' · ')));
-  if (stage) {
-    const owns = [stage.embedding && 'embedding', stage.head && 'head'].filter(Boolean).join(' + ');
-    c.append(el('div', 'line text', 'layers ' + stage.layer_start + '–' + stage.layer_end + (owns ? ' · ' + owns : '')));
+const KINDS = { ethernet: 'cable', wifi: 'Wi-Fi', thunderbolt: 'Thunderbolt', other: '' };
+function machineCard(view, at) {
+  const m = view.machines[at], f = m.facts || {}, card = el('div', 'card machine ' + m.state), top = el('div', 'top');
+  top.append(el('b', null, nameOf(view, at)));
+  if (m.state === 'silent') top.append(el('span', 'pill bad', 'silent' + (m.heard_ms == null ? '' : ' for ' + about(m.heard_ms / 1000))));
+  else top.append(el('span', 'pill ' + (m.state === 'alive' ? 'ok' : 'wait'), m.state));
+  if (m.coordinates) { const p = el('span', 'pill', 'coordinates'); p.title = 'Every request to the cluster is run from here'; top.append(p); }
+  if (m.stands_by) { const p = el('span', 'pill', 'stands by'); p.title = 'It coordinates where the first machine is lost'; top.append(p); }
+  card.append(top);
+  const line = (text, cls) => { if (text) card.append(el('div', 'line' + (cls ? ' ' + cls : ''), text)); };
+  line(m.away, 'text');
+  line([f.system, f.processor].filter(Boolean).join(' \u00b7 '));
+  for (const model of view.models) for (const p of model.parts) {
+    if (p.machine === at) line('layers ' + p.layers[0] + ' to ' + (p.layers[1] - 1) + ', ' + gib(p.bytes) + ' GiB' + (p.ready ? '' : ', loading'), 'text');
   }
-  for (const p of poolsOf(n)) {
-    const total = num(p.total_bytes), free = num(p.available_bytes), reserved = num(p.reserved_bytes);
-    const used = Math.max(0, total - free);
-    const pool = el('div', 'pool');
-    const label = el('div', 'plabel');
-    const name = p.kind === 'device' ? p.pool_id : p.kind === 'unified' ? 'unified memory' : 'host memory';
-    const gib = (n) => (n / 2 ** 30).toFixed(1);
-    label.append(el('span', null, name), el('span', null, gib(used) + ' / ' + gib(total) + ' GiB used' + (reserved ? ' · ' + gib(reserved) + ' reserved' : '')));
-    const meter = el('div', 'meter');
-    meter.setAttribute('role', 'img');
-    meter.setAttribute('aria-label', name + ': ' + bytes(used) + ' used, ' + bytes(reserved) + ' reserved, of ' + bytes(total));
-    const u = el('i', 'used'), r = el('i', 'res');
-    u.style.width = (total ? 100 * used / total : 0).toFixed(1) + '%';
-    r.style.width = (total ? 100 * Math.min(reserved, free) / total : 0).toFixed(1) + '%';
-    meter.append(u, r); pool.append(label, meter); c.append(pool);
+  for (const d of m.downloads) card.append(downloadOf(d));
+  if (f.memory) card.append(meter('memory', f.memory));
+  for (const g of f.gpus || []) {
+    if (g.memory) card.append(meter(g.name || 'GPU', g.memory)); else line(g.name, 'text');
+    line([g.load == null ? '' : g.load + '% busy', g.heat == null ? '' : g.heat + ' \u00b0C', g.watts == null ? '' : g.watts + ' W'].filter(Boolean).join(' \u00b7 '));
   }
-  const tail = [];
-  if (stage) tail.push('plan ' + bytes(stage.resident_bytes) + ' resident');
-  if (cap && cap.backends[0]) tail.push(cap.backends[0].device_id + ' · ' + cap.backends[0].max_sessions + ' session' + (cap.backends[0].max_sessions > 1 ? 's' : ''));
-  if (res) tail.push('sample ' + ago(res.age_ms));
-  if (tail.length) c.append(el('div', 'line', tail.join(' · ')));
-  return c;
+  line([f.load == null ? '' : 'processors ' + f.load + '% busy', f.heat == null ? '' : f.heat + ' \u00b0C', f.disk ? gib(f.disk.free) + ' GiB free on disk' : ''].filter(Boolean).join(' \u00b7 '));
+  for (const n of f.networks || []) line([n.address, KINDS[n.kind], n.mbps ? speed(n.mbps * 1e6) : ''].filter(Boolean).join(' \u00b7 '));
+  const swap = f.swap ? f.swap.total - f.swap.free : 0;
+  if (f.memory && swap > f.memory.total / 10) line(gib(swap) + ' GiB of its memory is on the disk: close other programs there.', 'warn');
+  if (f.release && f.release !== view.release) line('It runs Glyd ' + f.release + ', the machine that coordinates ' + view.release + ': install the same on both.', 'warn');
+  const holds = view.models.some((x) => x.parts.some((p) => p.machine === at));
+  if (holds && view.machines.length > 1 && (f.networks || []).length && f.networks.every((n) => n.kind === 'wifi')) line('It is on Wi-Fi alone: a cable makes every reply faster.', 'warn');
+  return card;
 }
-function renderCluster(st) {
-  const route = st.route, nodes = st.nodes || [];
-  const workers = nodes.filter((n) => n.role === 'worker');
-  const online = workers.filter((n) => n.status === 'online');
-  const facts = $('#facts'); facts.textContent = '';
-  const fact = (k, v) => { const s = el('span', null, k + ' '); s.append(el('b', null, v)); facts.append(s); };
-  fact('cluster', node8(st.cluster));
-  fact('epoch', String(st.epoch == null ? '–' : st.epoch));
-  fact('workers online', online.length + ' of ' + workers.length);
-  if (route) fact('client API', 'http://' + route.listen + '/v1/chat/completions');
-
-  $('#splitBox').hidden = !route;
-  const chain = $('#chain'); chain.textContent = '';
-  if (route) {
-    const layers = $('#layers'); layers.textContent = '';
-    route.stages.forEach((s, i) => {
-      const seg = el('div', 'seg' + (i % 2 ? ' alt' : ''));
-      seg.style.flex = (s.layer_end - s.layer_start) + ' 1 0';
-      seg.title = 'stage ' + i + ': layers ' + s.layer_start + '–' + s.layer_end + ' on ' + s.node;
-      seg.append(el('b', null, s.layer_start + '–' + s.layer_end), el('span', null, node8(s.node)));
-      layers.append(seg);
-    });
-    const emb = route.stages.find((s) => s.embedding), head = route.stages.find((s) => s.head);
-    const ends = $('#ends'); ends.textContent = '';
-    ends.append(el('span', null, 'layer 0 · embedding on ' + (emb ? node8(emb.node) : '–')), el('span', null, 'layer ' + route.layers + ' · head on ' + (head ? node8(head.node) : '–')));
-    const rf = $('#routeFacts'); rf.textContent = '';
-    for (const [k, v] of [['plan', short(route.plan)], ['stages', route.stages.length], ['prefill chunk', route.chunk_tokens], ['drafts', route.draft_tokens || 'off'], ['sessions', route.sessions], ['lease', (route.lifetime_ms / 1000) + ' s'], ['max answer', route.max_output_tokens + ' tokens']]) {
-      const s = el('span', null, k + ' '); s.append(el('b', k === 'plan' ? 'mono' : null, String(v))); rf.append(s);
-    }
-    route.stages.forEach((s, i) => {
-      if (i) {
-        const prev = route.stages[i - 1].node, l = linkBetween(st, prev, s.node);
-        const link = el('div', 'link'), span = el('span');
-        if (l) {
-          span.append(el('b', null, 'RTT ' + ms(l.rtt_us / 1000)), el('br'), rate(l.bytes_per_second), el('br'), ago(l.age_ms));
-          link.title = 'Measured by ' + node8(prev) + ' or ' + node8(s.node);
-        } else {
-          span.append('no link sample');
-          link.title = 'No resource sample measures this link yet';
-          const last = (st.reports || [])[(st.reports || []).length - 1], f = last && figures(last);
-          const steps = last ? num(last.stages[0].prefill_steps) + num(last.stages[0].decode_steps) : 0;
-          if (steps) {
-            span.append(el('br'), ms(f.network / steps) + ' a step');
-            link.title = 'Last request: time outside both engines, per pipeline step (link round trips and overhead)';
-          }
-        }
-        link.append(span); chain.append(link);
-      }
-      chain.append(card(st, nodeById(st, s.node), s, i));
-    });
+function modelCard(view, model) {
+  const card = document.createDocumentFragment(), top = el('div', 'top'), phase = model.phase;
+  top.append(el('b', null, model.model));
+  if (model.level) top.append(el('span', 'pill', model.level));
+  top.append(phase.state === 'ready' ? el('span', 'pill ok', 'ready')
+    : phase.state === 'loading' ? el('span', 'pill wait', 'loading, ' + phase.ready + ' of ' + phase.of + ' parts ready')
+    : el('span', 'pill bad', 'stopped: ' + phase.machines.map((at) => nameOf(view, at)).join(', ') + (phase.machines.length === 1 ? ' does' : ' do') + ' not answer'));
+  card.append(top);
+  const facts = el('p', 'facts');
+  const fact = (v, k) => { const s = el('span'); s.append(el('b', null, String(v)), ' ' + k); facts.append(s); };
+  fact(model.layers, 'layers'); fact(model.context, 'tokens of context');
+  fact(model.running + ' of ' + model.sessions, 'requests at once'); fact(model.waiting, 'waiting');
+  card.append(facts);
+  const bar = el('div', 'layers'); let shade = 0, before = null;
+  for (const p of model.parts) {
+    if (before !== null && before !== p.machine) shade ^= 1;
+    before = p.machine;
+    const who = nameOf(view, p.machine), seg = el('div', 'seg' + (p.ready ? shade ? ' alt' : '' : ' idle'));
+    seg.style.flex = (p.layers[1] - p.layers[0]) + ' 1 0';
+    seg.title = who + ': layers ' + p.layers[0] + ' to ' + (p.layers[1] - 1) + ', ' + gib(p.bytes) + ' GiB' + (p.ready ? '' : ', loading');
+    seg.append(el('b', null, who), el('span', null, p.layers[0] + '\u2013' + (p.layers[1] - 1)));
+    bar.append(seg);
   }
-  $('#chainTitle').textContent = route ? 'Stages' : 'Workers';
-  const inRoute = new Set(route ? route.stages.map((s) => s.node) : []);
-  if (!route) for (const n of workers) chain.append(card(st, n, null, 0));
-  const idle = nodes.filter((n) => !inRoute.has(n.node) && (route || n.role !== 'worker'));
-  const list = $('#idle'); list.textContent = '';
-  for (const n of idle) {
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', 'Layers by machine: ' + model.parts.map((p) => nameOf(view, p.machine) + ' ' + p.layers[0] + ' to ' + (p.layers[1] - 1)).join(', '));
+  card.append(bar);
+  return card;
+}
+function renderCluster(view) {
+  const box = $('#model1'); box.textContent = ''; box.hidden = !view.models.length;
+  for (const model of view.models) box.append(modelCard(view, model));
+  const alive = view.machines.filter((m) => m.state === 'alive').length;
+  $('#machinesTitle').textContent = plural(view.machines.length, 'machine') + (alive === view.machines.length ? '' : ', ' + alive + ' alive');
+  const grid = $('#machines'); grid.textContent = '';
+  view.machines.forEach((m, at) => grid.append(machineCard(view, at)));
+  const links = $('#links'); links.textContent = '';
+  for (const l of view.links) {
     const li = el('li');
-    // A client runs no daemon, so it is never "online": it is listed without a status.
-    const client = n.role === 'controller';
-    li.append(el('span', 'dot ' + (client ? '' : n.status === 'online' ? 'on' : 'off')), el('span', 'mono', node8(n.node)), el('span', 'muted', client ? 'client' : n.role + ' · ' + n.status));
-    list.append(li);
+    li.append(el('span', null, nameOf(view, l.from) + ' \u2194 ' + nameOf(view, l.to)),
+      el('span', 'muted', [l.bits_per_second ? speed(l.bits_per_second) : '', l.round_trip_us ? (l.round_trip_us / 1000).toFixed(2) + ' ms there and back' : ''].filter(Boolean).join(' \u00b7 ')));
+    links.append(li);
   }
-  $('#idleBox').hidden = !idle.length;
-  $('#joinBox').hidden = online.length >= 2;
-  if (online.length < 2) renderJoin(st.join || {});
+  $('#linksBox').hidden = !view.links.length;
+  $('#joinBox').hidden = view.machines.length >= 2;
+  if (view.machines.length < 2) renderJoin();
 }
-function renderJoin(join) {
-  // The second machine joins through `starlings up --machines 2` and `starlings join` (GLY-362).
-  const steps = [
-    ['In the terminal that runs starlings up --machines 2: the join code and the cluster check.', null],
-    ['On the other machine, run this with the same model, paste the join code, and check that its cluster check is the same.', 'starlings join --model MODEL'],
-    ['Back in that terminal, paste its approval code and type the approval check it shows.', null],
-  ];
-  const key = JSON.stringify(steps);
-  if (key === S.join) return;  // (unchanged: keep any selection)
-  S.join = key;
+function renderJoin() {
+  if (S.join) return;  // (unchanged: keep any selection)
+  S.join = true;
   const list = $('#join'); list.textContent = '';
-  for (const [text, cmd] of steps) {
-    const li = el('li', null, text);
-    list.append(li);
-    if (!cmd) continue;
-    const row = el('div', 'cmd'), code = el('code', null, cmd), copy = el('button', 'ghost', 'Copy');
+  for (const [text, cmd] of [
+    ['A cluster has its machines from its start. End this one, and start it for two on this computer:', 'glyd cluster up --machines 2'],
+    ['On the other computer, with Glyd installed, run this and follow what both print:', 'glyd cluster join --from-first'],
+  ]) {
+    const li = el('li', null, text), row = el('div', 'cmd'), code = el('code', null, cmd), copy = el('button', 'ghost', 'Copy');
     copy.type = 'button';
     copy.addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(cmd); copy.textContent = 'Copied'; }
       catch (e) { getSelection().selectAllChildren(code); copy.textContent = 'Press Ctrl+C'; }
       setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
     });
-    row.append(code, copy); li.append(row);
+    row.append(code, copy); li.append(row); list.append(li);
   }
 }
 
@@ -518,7 +478,7 @@ function renderRequests(st) {
   for (const r of reports) {
     const f = figures(r), tr = el('tr');
     const cell = (text, cls) => tr.append(el('td', cls, text));
-    cell(eastern(f.at));
+    cell(clock(f.at));
     cell(f.prompt + ' → ' + f.tokens);
     cell(f.tps == null ? '–' : f.tps.toFixed(1) + ' tok/s');
     cell(ms(f.first));
@@ -534,10 +494,11 @@ function renderRequests(st) {
 }
 
 // ---- tabs ----
-const TABS = ['cluster', 'chat', 'requests'];
+const TABS = ['cluster', 'requests', 'chat'];
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'cluster';
   for (const t of TABS) { $('#' + t).hidden = t !== tab; $('#t-' + t).setAttribute('aria-selected', String(t === tab)); }
+  S.tab = tab;
   store.set('starlings.tab', tab);
   if (tab === 'chat') box.focus();
 }
@@ -750,50 +711,41 @@ async function send(text) {
   const turns = (opts.system.trim() ? [{ role: 'system', content: opts.system }] : []).concat(S.messages);
   let failure = null;
   try {
-    if (PREVIEW) {
-      for (const w of PREVIEW.answer.split(/(?<= )/)) {
-        if (ctl.signal.aborted) break;
-        await new Promise((r) => setTimeout(r, 28));
-        for (const [k, p] of split.feed(w, false)) feed(k, p);
-      }
-      finish = 'stop'; report = Object.assign({}, PREVIEW.report, { at: Date.now() });
+    const r = await api('/ui/v1/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal,
+      body: JSON.stringify({ messages: turns, max_tokens: opts.max_tokens, temperature: opts.temperature, seed: opts.seed }),
+    });
+    if (!r.ok) {
+      let msg = 'HTTP ' + r.status, code = '';
+      try { const j = await r.json(); msg = (j.error && j.error.message) || msg; code = (j.error && j.error.code) || ''; } catch (e) { /* not JSON */ }
+      failure = { status: r.status, code, message: msg };
     } else {
-      const r = await api('/ui/v1/chat', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal,
-        body: JSON.stringify({ messages: turns, max_tokens: opts.max_tokens, temperature: opts.temperature, seed: opts.seed }),
-      });
-      if (!r.ok) {
-        let msg = 'HTTP ' + r.status, code = '';
-        try { const j = await r.json(); msg = (j.error && j.error.message) || msg; code = (j.error && j.error.code) || ''; } catch (e) { /* not JSON */ }
-        failure = { status: r.status, code, message: msg };
-      } else {
-        const reader = r.body.getReader(), dec = new TextDecoder();
-        let buf = '', ended = false;
-        const handle = (line) => {
-          line = line.trim();
-          if (!line.startsWith('data:')) return;
-          const data = line.slice(5).trim();
-          if (data === '[DONE]') { ended = true; return; }
-          let j;
-          try { j = JSON.parse(data); } catch (e) { failure = { status: 0, cut: true, message: 'a message arrived cut in two' }; return; }
-          if (j.error) { failure = { status: 0, cut: true, code: j.error.code || '', message: j.error.message || String(j.error) }; return; }
-          if (j.starlings) report = j.starlings;
-          for (const ch of j.choices || []) {
-            const d = ch.delta || {};
-            if (d.content) for (const [k, p] of split.feed(d.content, false)) feed(k, p);
-            if (ch.finish_reason) finish = ch.finish_reason;
-          }
-        };
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          let i;
-          while ((i = buf.indexOf('\n')) >= 0) { handle(buf.slice(0, i)); buf = buf.slice(i + 1); }
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '', ended = false;
+      const handle = (line) => {
+        line = line.trim();
+        if (!line.startsWith('data:')) return;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') { ended = true; return; }
+        let j;
+        try { j = JSON.parse(data); } catch (e) { failure = { status: 0, cut: true, message: 'a message arrived cut in two' }; return; }
+        if (j.error) { failure = { status: 0, cut: true, code: j.error.code || '', message: j.error.message || String(j.error) }; return; }
+        if (j.starlings) report = j.starlings;
+        for (const ch of j.choices || []) {
+          const d = ch.delta || {};
+          if (d.content) for (const [k, p] of split.feed(d.content, false)) feed(k, p);
+          if (ch.finish_reason) finish = ch.finish_reason;
         }
-        if (buf.trim()) handle(buf);
-        if (!ended && !failure) failure = { status: 0, cut: true, message: 'the connection closed before the answer was finished' };
+      };
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) { handle(buf.slice(0, i)); buf = buf.slice(i + 1); }
       }
+      if (buf.trim()) handle(buf);
+      if (!ended && !failure) failure = { status: 0, cut: true, message: 'the connection closed before the answer was finished' };
     }
     for (const [k, p] of split.feed('', true)) feed(k, p);
   } catch (e) {
@@ -825,7 +777,7 @@ async function send(text) {
   if (report) bot.root.append(statsLine(report));
   say('Answer ready');
   scrollDown(false);
-  if (!PREVIEW) poll();
+  poll();
 }
 
 function grow() { box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight, window.innerHeight * 0.4) + 'px'; }
@@ -847,19 +799,10 @@ for (const id of ['#system', '#temp', '#seed', '#max']) {
 }
 samplingText();
 
-// ---- preview.html: the same page over sample state ----
-function previewState() {
-  const st = JSON.parse(JSON.stringify(PREVIEW.state)), now = Date.now();
-  st.now = now;
-  st.reports.forEach((r, i) => { r.at = now - (st.reports.length - i) * 47000; });
-  return st;
-}
-
 show((location.hash.match(/^#(cluster|chat|requests)$/) || [])[1] || store.get('starlings.tab') || 'cluster');
 setInterval(poll, 2000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 poll();
-if (PREVIEW && PREVIEW.ask) send(PREVIEW.ask);
 </script>
 </body>
 </html>
