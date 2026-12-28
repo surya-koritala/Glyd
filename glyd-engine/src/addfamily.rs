@@ -272,7 +272,7 @@ pub fn small_models(cases: &[crate::logits::Case]) -> Vec<String> {
     out
 }
 
-/// The families README.md's table lists (`| Family | Levels |`), in order.
+/// The families README.md's table lists (`| Family | Levels |`), in order, without the logo before a name.
 #[cfg(feature = "dev")]
 pub fn readme_families(readme: &str) -> Vec<String> {
     let Some((_, after)) = readme.split_once("| Family | Levels |") else { return Vec::new() };
@@ -280,7 +280,7 @@ pub fn readme_families(readme: &str) -> Vec<String> {
         .lines()
         .skip(2)
         .take_while(|l| l.starts_with('|'))
-        .filter_map(|l| l.split('|').nth(1).map(|n| n.trim().to_string()))
+        .filter_map(|l| l.split('|').nth(1)?.rsplit('>').next().map(|n| n.trim().to_string()))
         .filter(|n| !n.is_empty())
         .collect()
 }
@@ -496,7 +496,7 @@ mod tests {
         have.insert("model.vision_tower.patch.weight".into());
         assert_eq!(not_read(&d, &have), ["model.vision_tower.patch.weight"]);
 
-        let readme = "# x\n\n| Family | Levels |\n| :--- | :--- |\n| Llama | penguin |\n| Nothing | penguin |\n\nmore\n";
+        let readme = "# x\n\n| Family | Levels |\n| :--- | :--- |\n| <img src=\"a.png\" alt=\"\"> Llama | penguin |\n| Nothing | penguin |\n\nmore\n";
         assert_eq!(readme_families(readme), ["Llama", "Nothing"]);
         let llama = serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama"});
         let found = readme_and_rows(&readme_families(readme), &[("runtime/llama_model.json".into(), llama)]);
