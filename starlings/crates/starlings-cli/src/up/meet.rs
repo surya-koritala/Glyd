@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     console::{self, Heard, Screen, Typed},
     guests::{self, Answer, Guests, Left},
-    nearby::{self, Announced, Cluster as Found, Look, News},
+    nearby::{self, Announced, Cluster as Found, Look, News, Waits},
 };
 use starlings_protocol::ClusterId;
 use starlings_security::{
@@ -104,7 +104,7 @@ impl Waiting {
             .name("door".into())
             .spawn(hear)
             .map_err(|e| e.to_string())?;
-        let (announced, silent) = match announce.then(|| Announced::start(cluster)) {
+        let (announced, silent) = match announce.then(|| Announced::start(cluster, Waits::New)) {
             None => (None, None),
             Some(Ok(announced)) => (Some(announced), nearby::blocked()),
             Some(Err(e)) => (None, Some(e)),
@@ -846,7 +846,7 @@ impl Asker<'_> {
             ))
         );
         let mut screen = Screen::default();
-        let mut look = match Look::start() {
+        let mut look = match Look::start(Waits::New) {
             Ok(look) => Some(look),
             Err(e) => {
                 println!("{}", nothing_seen(Some(&e)));

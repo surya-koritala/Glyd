@@ -147,6 +147,10 @@ impl ModelFiles {
             files: files.into_iter().collect(),
         })
     }
+    /// The bytes of all of them.
+    pub fn bytes(&self) -> u64 {
+        self.files.values().map(|(_, bytes)| bytes).sum()
+    }
     /// Sends the file of `digest` from byte `from` on, `sent` told of each piece.
     fn file(
         &self,
@@ -260,7 +264,7 @@ impl FilesFrom {
     /// model asked for.
     pub fn connect(state: &PrivateDir, address: SocketAddr, model: Digest) -> Result<Self> {
         Ok(Self {
-            wire: passed::coordinator(state, address, Channel::Files)?,
+            wire: passed::coordinator(state, address, Channel::Files.alpn())?,
             model,
         })
     }

@@ -3943,7 +3943,7 @@ pub fn wide_check(dev: &crate::dev::Dev) -> Result<(usize, Vec<String>)> {
         seed
     };
     let (mut n, mut bad) = (0, Vec::new());
-    if dev.cc.0 < 8 {
+    if current_cc()?.1 .0 < 8 {
         // (one shape of block there, `big_plan`)
         return Ok((n, bad));
     }

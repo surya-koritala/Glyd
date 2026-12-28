@@ -419,8 +419,10 @@ jobs:
             "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
             for cuts in 2 1,2; do
               "$E" rangecheck "$d" --workers --cuts "$cuts" --prompt 96 --new 16 --chunk 32 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts)"; }
-              "$E" rangecheck "$d" --steps 8 --cuts "$cuts" --prompt 96 --chunk 32 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts, steps)"; }
+              "$E" rangecheck "$d" --steps 8 --cuts "$cuts" --prompt 96 --chunk 64 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts, steps)"; }
             done
+            # (a prompt's chunk of 24 and of 64 tokens has kernels of its own at a level of block words only)
+            [ "$c" != granite ] || "$E" rangecheck "$d:linnet" --steps 8 --cuts 2 --prompt 96 --chunk 64 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/range.log"; failed="$failed $c(linnet, steps)"; }
             rm -rf "$d" "$RUNNER_TEMP/range.log"
           done
           [ -z "$failed" ] || { echo "the stages as worker processes differ from the whole model for:$failed"; exit 1; }

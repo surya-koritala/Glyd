@@ -210,7 +210,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "storebench" => glyd_engine::tiering::bench(&a),
         "storecheck" => glyd_engine::tiering::rows_check(&a),
         "floortrace" => glyd_engine::tiering::floor_trace(&a),
-        "chat" => std::process::exit(glyd_engine::cli::run(&Args::from(std::env::args().skip(1).chain(["--chat".to_string()])))),
+        "chat" => std::process::exit(glyd_engine::cli::run(&Args::from(std::env::args().skip(1).chain(["--chat".to_string()])), &Default::default())),
         "generate" => cmd_run(a),
         "check" => cmd_check(a),
         "microbench" => cmd_bench(a),

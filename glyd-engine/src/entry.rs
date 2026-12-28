@@ -75,6 +75,7 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     #[cfg(windows)]
     crate::os::win::read_escape_codes();
     keep_buffers();
+    crate::vendor::tell_runtimes();
     if let Err(e) = run(prog, Args::from(args), dev) {
         // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)
         if e.msg.starts_with(&format!("{prog} ")) {
@@ -161,6 +162,30 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if a.has("offline") {
         crate::net::set_offline();
     }
+    // a GPU of AMD's that lacks nothing but AMD's runtime: brought before the first question to a driver, which settles whose GPUs this process runs on (src/amd.rs)
+    if matches!(a.pos.first().map(String::as_str), Some("run" | "serve")) && !a.has("help") && !a.has("version") && a.flag("device").is_none_or(|d| d == "gpu")
+    {
+        if let Err(e) = crate::amd::bring(&|line| eprintln!("{prog}: {line}")) {
+            eprintln!("{prog}: {}", e.msg);
+        }
+    }
+    // `glyd run` with no model named: the one of the last time, one of those here, or one that the person says yes to (src/code/which.rs), its flags looked at first
+    let mut opening = crate::cli::Opening::default();
+    if a.pos == ["run"] && !a.has("help") && !a.has("version") {
+        let given: Vec<&str> = given.iter().map(String::as_str).collect();
+        if let Some(why) = refusal_of(prog, "run", &given) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        if let Err(code) = crate::code::for_a_chat(&mut a) {
+            std::process::exit(code);
+        }
+        opening.by_itself = true;
+        if crate::cli::has_a_page(&a) {
+            crate::ui::be_brief();
+        }
+    }
+    opening.keep = a.pos.get(1).filter(|_| a.pos[0] == "run").map(|m| crate::code::kept_word(m));
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {
         eprintln!("{prog}: {e}");
@@ -215,7 +240,7 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
     match cmd {
         // where the service is running, the chat goes through it (src/service.rs); else a process of its own as before
-        Some("run") => std::process::exit(crate::service::attach(&a).unwrap_or_else(|| crate::cli::run(&a))),
+        Some("run") => std::process::exit(crate::service::attach(&a, &opening).unwrap_or_else(|| crate::cli::run(&a, &opening))),
         Some("serve") => std::process::exit(crate::cli::serve(&a)),
         // which servers hold which pack, for machines that load it from them (src/broker.rs)
         Some("broker") => std::process::exit(crate::broker::cmd(&a)),

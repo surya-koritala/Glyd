@@ -15,6 +15,8 @@ pub trait Afar: Send + Sync {
     fn admits(&self, token: &str) -> std::result::Result<(), Fault>;
     /// Whether a request sent now would run: what `/ready` answers.
     fn ready(&self) -> std::result::Result<(), Fault>;
+    /// The cluster as the machine that coordinates sees it, as JSON: what `GET /v1/cluster` answers.
+    fn view(&self) -> std::result::Result<Vec<u8>, Fault>;
     /// Runs `ask`, each token given to `each` once and in order, until the run ends, it fails, `each` says no (`Finish::Stopped`), or `ask.gone` is set (the same).
     fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> std::result::Result<Finish, Fault>;
 }
@@ -34,6 +36,10 @@ pub struct Ask<'a> {
     pub min_p: f32,
     /// The draw of a token is the seed's at its place in the reply: a run that goes on after `made` goes on with the same draws.
     pub seed: u64,
+    /// The request's cache scope (`Submit::scope`: its `cache_salt`'s digest; 0: none). What a run leaves on the machines is for requests of its token and scope alone.
+    pub scope: u64,
+    /// Set to how many of the prompt's tokens the machines held already, where the request has a scope.
+    pub kept: &'a AtomicU32,
     /// The request wants no more of it.
     pub gone: &'a AtomicBool,
 }
@@ -165,6 +171,9 @@ impl Fault {
 }
 
 const AGAIN_IN: &str = "; try again in ";
+
+/// Where the cluster itself is shown to a program.
+pub(crate) const CLUSTER_PATH: &str = "/v1/cluster";
 
 /// The seconds an error's words tell a client to wait (`Fault::said`), None where they tell none.
 pub(crate) fn after_of(msg: &str) -> Option<u32> {
@@ -310,6 +319,22 @@ pub(crate) fn ready(front: &Front, s: &mut dyn Conn, cors: &str) {
         Err(f) => {
             let body = format!("{{\"status\":{},\"message\":{}}}", jstr(f.why.code()), jstr(&f.said()));
             respond_with(s, 503, "application/json", &retry_headers(cors, 503, &f.said()), body.as_bytes())
+        }
+    }
+}
+
+/// `GET /v1/cluster`: the machines, links, model and downloads, as the machine that coordinates sees them. Nothing after this asks about the request's token, as a run
+/// does: it is asked about here again, so that a yes that was kept for the body shows nothing to who has lost the right since.
+pub(crate) fn cluster(front: &Front, s: &mut dyn Conn, cors: &str, auth: Option<&str>) {
+    let none = || Fault::new(Why::Denied, "a token of this cluster is needed");
+    match bearer_of(auth).ok_or_else(none).and_then(|token| front.afar.admits(token)).and_then(|()| front.afar.view()) {
+        Ok(view) => respond_with(s, 200, "application/json", cors, &view),
+        Err(f) if f.why == Why::Denied => {
+            respond_with(s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(CLUSTER_PATH).as_bytes())
+        }
+        Err(f) => {
+            let (code, said) = (f.why.status(), f.said());
+            respond_with(s, code, "application/json", &retry_headers(cors, code, &said), refusal_body(CLUSTER_PATH, code, &said).as_bytes())
         }
     }
 }
@@ -510,6 +535,8 @@ impl<'a> Reading<'a> {
         }
         // (since when the reply waits, and whether a machine had taken it)
         let (mut waits, mut losses): (Option<Instant>, u32) = (None, 0);
+        // (whether no machine has taken a run of it yet)
+        let mut first = true;
         loop {
             // (the budget of the thinking is spent: the mark that closes it is put in the reply here, and the next run goes on after it)
             while let Some(t) = self.think.as_mut().and_then(|t| t.force()) {
@@ -526,7 +553,8 @@ impl<'a> Reading<'a> {
             }
             let most = self.think.as_ref().and_then(|t| t.left()).map_or(left, |b| left.min(b.max(1)));
             let before = self.made.len();
-            let r = self.run(front, token, most);
+            let r = self.run(front, token, most, first);
+            first &= self.made.len() == before && r.as_ref().is_err_and(|f| f.why != Why::Lost);
             if self.made.len() > before {
                 (waits, losses) = (None, 0);
             }
@@ -561,11 +589,12 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// One run: what it makes is added to the reply as it comes.
-    fn run(&mut self, front: &Front, token: &str, most: usize) -> std::result::Result<Finish, Fault> {
+    /// One run: what it makes is added to the reply as it comes. The reply's usage says what the `first` found of the prompt.
+    fn run(&mut self, front: &Front, token: &str, most: usize, first: bool) -> std::result::Result<Finish, Fault> {
         let (prompt, had) = (std::mem::take(&mut self.sub.prompt), self.made.clone());
         let (gone, ends) = (self.sub.abort.clone(), std::mem::take(&mut self.ends));
         let p = &self.sub.reply.params;
+        let kept = if first { self.sub.cached.clone() } else { Default::default() };
         let ask = Ask {
             token,
             prompt: &prompt,
@@ -577,6 +606,8 @@ impl<'a> Reading<'a> {
             top_p: p.top_p,
             min_p: p.min_p,
             seed: p.seed,
+            scope: self.sub.scope,
+            kept: &kept,
             gone: &gone,
         };
         let (mut ended, mut over) = (None, false);

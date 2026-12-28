@@ -62,4 +62,6 @@ out=$(install 0.34.0 PATH="$work/bin-accept:$work/nogpu:$PATH") || fail "a tarba
 echo "$out" | grep -q "Signature of glyd-v0.34.0-$plat.tar.gz checked" || fail "no line for the checked signature: $out"
 [ "$(cat "$placed/NOTICE")" = notice ] || fail "the tarball's NOTICE is not in the install: $(ls "$placed")"
 grep -q -- '--certificate-identity https://github.com/surya-koritala/Glyd/.github/workflows/release.yml@refs/tags/v0.34.0 ' "$work/cosign-args" && grep -q 'token.actions.githubusercontent.com' "$work/cosign-args" || fail "cosign was not asked for release.yml at the tag v0.34.0: $(cat "$work/cosign-args")"
+out=$(install 0.34.0 PATH="$work/bin-accept:$work/nogpu:$PATH" GLYD_VERIFY_REF=refs/heads/try) || fail "a rehearsal's tarball was not installed: $out"
+grep -q -- '--certificate-identity https://github.com/surya-koritala/Glyd/.github/workflows/release.yml@refs/heads/try ' "$work/cosign-args" || fail "cosign was not asked for release.yml at refs/heads/try: $(cat "$work/cosign-args")"
 echo "install.sh signature checks and NOTICE: ok"

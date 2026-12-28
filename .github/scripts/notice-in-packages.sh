@@ -6,7 +6,7 @@
 #                                     top or in its one folder (a wheel: in its licenses), and where DIR has no package (release.yml: jobs release and rocm)
 #   notice-in-packages.sh --selftest  made-up packages (ci.yml's Checks job runs it)
 #
-# Glyd Code's sources.tar.gz is not opened: it holds the sources of others with their own licences and nothing of Glyd's.
+# Glyd Code's sources.tar.gz and AMD's HIP runtime are not opened: they hold the work of others with their own licences and nothing of Glyd's.
 set -euo pipefail
 
 # the packages in $1 against the file $2
@@ -15,7 +15,7 @@ check() {
   [ -s "$notice" ] || { echo "::error::$notice is not there: the packages cannot be held to it"; return 1; }
   for p in "$dir"/*.tar.gz "$dir"/*.zip "$dir"/*.whl; do
     [ -f "$p" ] || continue
-    case "${p##*/}" in glyd-code-*-sources.tar.gz) continue ;; esac
+    case "${p##*/}" in glyd-code-*-sources.tar.gz | glyd-hip-runtime-*.tar.gz) continue ;; esac
     opened=$((opened + 1))
     case "$p" in
       *.tar.gz) names=$(tar -tzf "$p") || names="" ;;

@@ -60,6 +60,9 @@ struct Shared {
     hosts: [String; 2],
     /// The control loop's latest snapshot, with what never changes (`join`) added on read.
     state: Mutex<Value>,
+    /// On a machine that does not coordinate: what is asked of the one that does, in place of
+    /// `state`, as a page asks.
+    asks: Option<fn() -> Value>,
     join: Value,
     chat: Option<Chat>,
     token: Mutex<Option<(ClientToken, Instant)>>,
@@ -74,6 +77,15 @@ impl Ui {
         chat: Option<Chat>,
         join: Value,
         stop: Arc<AtomicBool>,
+    ) -> Result<Self, &'static str> {
+        Self::bind_with(listen, chat, join, stop, None)
+    }
+    fn bind_with(
+        listen: SocketAddr,
+        chat: Option<Chat>,
+        join: Value,
+        stop: Arc<AtomicBool>,
+        asks: Option<fn() -> Value>,
     ) -> Result<Self, &'static str> {
         if !listen.ip().is_loopback() {
             return Err("UI_LOOPBACK_REQUIRED: --ui takes 127.0.0.1:PORT or [::1]:PORT");
@@ -95,6 +107,7 @@ impl Ui {
                 secret,
                 hosts: [bound.to_string(), format!("localhost:{}", bound.port())],
                 state: Mutex::new(Value::Null),
+                asks,
                 join,
                 chat,
                 token: Mutex::new(None),
@@ -115,6 +128,8 @@ impl Ui {
     /// Accept one connection and serve it on its own thread; past CONNECTIONS, drop it.
     pub fn try_accept(&self) -> Option<JoinHandle<()>> {
         let (socket, _) = self.listener.accept().ok()?;
+        // (an answer's events go to the browser as they come)
+        let _ = socket.set_nodelay(true);
         if self.shared.active.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
             self.shared.active.fetch_sub(1, Ordering::AcqRel);
             return None;
@@ -134,12 +149,54 @@ impl Ui {
     }
 }
 
+/// The page on a machine that joined: the cluster as its coordinator sees it. It ends as this is
+/// dropped.
+pub(crate) struct Member {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Member {
+    /// Opens it at `listen`, with its address for the operator.
+    pub fn open(listen: SocketAddr) -> Result<(Self, String), String> {
+        fn asks() -> Value {
+            match crate::api::front::seen() {
+                Ok(view) => json!({"view": serde_json::from_slice::<Value>(&view).ok()}),
+                Err(fault) => json!({"view": null, "fault": fault.words}),
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let ui = Ui::bind_with(listen, None, Value::Null, stop.clone(), Some(asks))?;
+        let (url, ends) = (ui.url(), stop.clone());
+        let thread = thread::Builder::new()
+            .name("cluster-page".into())
+            .spawn(move || {
+                while !ends.load(Ordering::Relaxed) {
+                    if ui.try_accept().is_none() {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let thread = Some(thread);
+        Ok((Self { stop, thread }, url))
+    }
+}
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The cluster as the coordinator sees it now: nodes with their latest resource samples and
 /// the pipeline route's layer split, with its client listener's bound address. Built on the
 /// control loop, which owns the authority.
 pub fn snapshot(
     authority: &Authority,
     route: Option<(&crate::routes::PipelineRoute, SocketAddr)>,
+    view: Option<&crate::api::view::View>,
 ) -> Value {
     let nodes: Vec<Value> = authority
         .registry_nodes()
@@ -179,7 +236,7 @@ pub fn snapshot(
     json!({
         "cluster": authority.identity().cluster(), "coordinator": authority.identity().node(),
         "epoch": authority.registry_epoch().ok().map(|e| e.number.0),
-        "nodes": nodes, "route": route,
+        "nodes": nodes, "route": route, "view": view,
     })
 }
 
@@ -254,7 +311,10 @@ impl Shared {
         Ok(())
     }
     fn state(&self) -> Value {
-        let mut state = self.state.lock().map(|s| s.clone()).unwrap_or(Value::Null);
+        let mut state = match self.asks {
+            Some(asks) => asks(),
+            None => self.state.lock().map(|s| s.clone()).unwrap_or(Value::Null),
+        };
         state["join"] = self.join.clone();
         state["chat"] = json!(self.chat.is_some());
         state["reports"] = crate::pipeline::REPORTS
@@ -292,9 +352,9 @@ impl Shared {
         };
         let upstream = TcpStream::connect_timeout(&chat.address, Duration::from_secs(2))
             .and_then(|mut upstream| {
-                let request = serde_json::to_vec(&request)?;
-                write!(upstream, "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", chat.address, request.len())?;
-                upstream.write_all(&request)?;
+                let request = serde_json::to_string(&request)?;
+                let request = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}", chat.address, request.len());
+                upstream.write_all(request.as_bytes())?;
                 Ok(upstream)
             });
         let Ok(upstream) = upstream else {
@@ -562,6 +622,38 @@ mod tests {
         reply
     }
 
+    /// A machine that joined has the page with the same secret and checks, no chat, and in the
+    /// place of what it cannot know why; the page ends with the machine's part in the cluster.
+    #[test]
+    fn a_joined_machine_has_the_page_too() {
+        let (page, url) = Member::open("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (address, key) = url.split_once("/#k=").unwrap();
+        let address = address.strip_prefix("http://").unwrap().to_owned();
+        let get = |path: &str, secret: &str| {
+            let mut client = TcpStream::connect(&address).unwrap();
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nHost: {address}\r\nX-Starlings-UI: {secret}\r\n\r\n"
+            )
+            .unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        assert!(get("/", "").contains("<title>Glyd cluster</title>"));
+        assert!(get("/ui/v1/state", &"0".repeat(64)).starts_with("HTTP/1.1 401"));
+        let reply = get("/ui/v1/state", key);
+        let state: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            (&state["view"], &state["chat"]),
+            (&Value::Null, &false.into())
+        );
+        assert_eq!(state["fault"], "the cluster starts");
+        drop(page);
+        assert!(TcpStream::connect(&address).is_err());
+        assert!(Member::open("0.0.0.0:0".parse().unwrap()).is_err());
+    }
+
     #[test]
     fn listener_checks_host_origin_and_secret_and_answers_no_preflight() {
         let stop = Arc::new(AtomicBool::new(false));
@@ -587,7 +679,7 @@ mod tests {
         let page = get("/", &format!("Host: {host}\r\n"));
         assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
         assert!(page.contains("Content-Security-Policy: default-src 'none'"));
-        assert!(page.contains("<title>Starlings</title>"));
+        assert!(page.contains("<title>Glyd cluster</title>"));
         // A rebound name, a missing Host, another site's page or a sibling port: refused.
         for extra in [
             "Host: attacker.example:80\r\n".to_owned(),
@@ -663,18 +755,6 @@ mod tests {
             ),
         );
         assert_eq!(status(big), "HTTP/1.1 413 Content Too Large");
-    }
-
-    /// ui/preview.html is the page plus one block of sample state, for viewing without a cluster.
-    #[test]
-    fn preview_is_the_page_with_sample_state() {
-        let preview = include_str!("../ui/preview.html");
-        let (head, rest) = preview.split_once("<!-- preview -->\n").unwrap();
-        let (_, tail) = rest.split_once("<!-- /preview -->\n").unwrap();
-        assert!(
-            format!("{head}{tail}") == PAGE,
-            "ui/preview.html must be ui/index.html plus its preview block"
-        );
     }
 
     #[test]

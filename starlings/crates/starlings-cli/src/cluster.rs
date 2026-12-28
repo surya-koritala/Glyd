@@ -7,7 +7,7 @@ use starlings_security::{
 use std::{
     ffi::OsString,
     io::{Read, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
 };
 
@@ -62,6 +62,9 @@ pub struct Config {
     pub routes: Vec<SocketAddr>,
     #[serde(default)]
     pub source: Option<SocketAddr>,
+    /// A worker's: where its machine is for the others, told with each heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<IpAddr>,
 }
 impl Config {
     pub fn load(directory: &PrivateDir) -> Result<Self> {
@@ -79,7 +82,10 @@ impl Config {
             })
             || (config.role != Role::Coordinator && !listeners.is_empty())
             || (config.role == Role::Coordinator
-                && (!config.routes.is_empty() || config.source.is_some()))
+                && (!config.routes.is_empty() || config.source.is_some() || config.at.is_some()))
+            || config
+                .at
+                .is_some_and(|at| !starlings_security::network::local_address((at, 0).into(), true))
         {
             return Err("INVALID_CONFIG: network policy refused".into());
         }
@@ -103,7 +109,7 @@ impl Config {
             .map_err(security_fs)
     }
 }
-fn security_fs(_: impl std::fmt::Display) -> String {
+pub(crate) fn security_fs(_: impl std::fmt::Display) -> String {
     "PRIVATE_STATE_REQUIRED: unsafe or existing state refused".into()
 }
 pub fn read<T: DeserializeOwned>(directory: &PrivateDir, name: &str) -> Result<T> {
@@ -232,6 +238,8 @@ pub enum Command {
         text: String,
     },
     Standing,
+    /// The cluster as this coordinator sees it, left in its directory (`api::status`).
+    View,
     Drain,
     Stop,
     /// `Stop`, for a daemon that is started again at once.
@@ -478,6 +486,24 @@ pub fn run(args: &[OsString]) -> Result<()> {
     {
         return crate::up::join(&paths.state, rest);
     }
+    if let [cmd, rest @ ..] = args
+        && cmd == "status"
+    {
+        let json = match rest {
+            [] => false,
+            [flag] if flag == "--json" => true,
+            _ => return Err("status takes --json, and --state-dir".into()),
+        };
+        // (a daemon's own directory: what it says of itself, as before)
+        if json || crate::api::status::is_ours(&paths.state) || !paths.state.exists() {
+            return crate::api::status::run(&paths.state, json);
+        }
+    }
+    let own = [OsString::from("cluster"), "status".into()];
+    let args = match args {
+        [cmd] if cmd == "status" => &own,
+        args => args,
+    };
     let [prefix, rest @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -510,6 +536,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             return crate::discovery::browse(ip.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?);
         }
         [cmd, args @ ..] if cmd == "routes" => return routes(paths, args),
+        [cmd, at] if cmd == "listen" => return listen(paths, at),
         [cmd, file] if cmd == "probe-digest" => {
             let (files, name) = private_parent(Path::new(file))?;
             let value: serde_json::Value = read(&files, &name)?;
@@ -815,6 +842,7 @@ fn init(paths: Paths, addresses: Vec<SocketAddr>) -> Result<()> {
         additional_listen: addresses[1..].to_vec(),
         routes: Vec::new(),
         source: None,
+        at: None,
         cache_dir: paths.cache,
     }
     .save(lock.directory())?;
@@ -972,6 +1000,7 @@ fn join(paths: Paths, invite: &Path, via: Option<SocketAddr>) -> Result<()> {
         additional_listen: Vec::new(),
         routes: Vec::new(),
         source: None,
+        at: None,
         cache_dir: paths.cache,
     }
     .save(lock.directory())?;
@@ -1059,6 +1088,7 @@ fn stand_by(paths: Paths, file: &Path, listen: SocketAddr) -> Result<()> {
         additional_listen: Vec::new(),
         routes: Vec::new(),
         source: None,
+        at: None,
         cache_dir: paths.cache,
     }
     .save(lock.directory())?;
@@ -1088,10 +1118,13 @@ pub fn copy_bytes(file: &Path) -> Result<Vec<u8>> {
 }
 fn routes(paths: Paths, args: &[OsString]) -> Result<()> {
     let mut routes = Vec::new();
-    let mut source = None;
+    let (mut source, mut at) = (None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--source" {
+        if arg == "--at" && at.is_none() {
+            let ip = args.next().and_then(|a| a.to_str()).ok_or(USAGE)?;
+            at = Some(ip.parse::<IpAddr>().map_err(|_| USAGE)?);
+        } else if arg == "--source" {
             if source.is_some() {
                 return Err(USAGE.into());
             }
@@ -1115,12 +1148,32 @@ fn routes(paths: Paths, args: &[OsString]) -> Result<()> {
     }
     config.routes = routes;
     config.source = source;
+    config.at = at;
     config.save(lock.directory())?;
     acknowledgement(
         std::io::stdout().lock(),
         format_args!(
             "ROUTES_SAVED: explicit addresses retain the enrolled certificate pin; start daemon"
         ),
+    )
+}
+/// Another address for a coordinator to listen at, while its daemon does not run: its machine has
+/// that one now. Those that enrolled hold it to its key, whatever its address.
+fn listen(paths: Paths, at: &OsString) -> Result<()> {
+    let at: SocketAddr = at.to_str().and_then(|a| a.parse().ok()).ok_or(USAGE)?;
+    if at.port() == 0 || !starlings_security::network::local_address(at, false) {
+        return Err("INVALID_CONFIG: choose the machine's concrete LAN or loopback IP".into());
+    }
+    let lock = lock_existing(&paths.state)?;
+    let mut config = Config::load(lock.directory())?;
+    if config.role != Role::Coordinator {
+        return Err("COORDINATOR_REQUIRED".into());
+    }
+    config.listen = Some(at);
+    config.save(lock.directory())?;
+    acknowledgement(
+        std::io::stdout().lock(),
+        format_args!("LISTEN_SAVED: {at}; start daemon"),
     )
 }
 pub fn mark_left(directory: &PrivateDir, config: &Config) -> Result<()> {

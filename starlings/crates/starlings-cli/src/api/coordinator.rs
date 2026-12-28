@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use starlings_protocol::{ChatRequest, TokenIds};
 use starlings_security::{
     Action, ClientAdmission, ClientResponse, Error, GenerationBinding, IncomingClient, Scope,
-    tokens::{FRONT_PATH, Fault, PassedTokens, Served, TOKENS_PATH, Why},
+    tokens::{CLUSTER_PATH, FRONT_PATH, Fault, PassedTokens, Served, TOKENS_PATH, Why},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -44,6 +44,22 @@ impl Asked {
             Self::Chat { chat } => &chat.model,
             Self::Tokens { ask } => ask.model.as_str(),
         }
+    }
+    /// What the client named its requests' scope by, beside its token (`cache_salt`).
+    pub fn salt(&self) -> Option<&str> {
+        match self {
+            Self::Chat { chat } => chat.cache_salt.as_deref(),
+            Self::Tokens { ask } => ask.cache_salt.as_deref(),
+        }
+    }
+    /// The request as a stage is told it, which has the scope in the salt's place.
+    pub fn without_salt(&self) -> Self {
+        let mut asked = self.clone();
+        match &mut asked {
+            Self::Chat { chat } => chat.cache_salt = None,
+            Self::Tokens { ask } => ask.cache_salt = None,
+        }
+        asked
     }
     /// The tokens that end a run: the request's own, or the route's.
     pub fn ends<'a>(&'a self, route: &'a PipelineRoute) -> &'a [u32] {
@@ -85,6 +101,8 @@ pub(crate) enum Admitted {
     Tokens(PassedTokens),
     /// What is served here?
     Front,
+    /// The cluster, as this coordinator sees it.
+    View,
 }
 
 /// Admits a request to the pipeline's API: its token first, before its body is read.
@@ -102,6 +120,7 @@ pub(crate) fn admit(
     let (_, response) = incoming.prepare_with_reasons(admission, &scope, |request| {
         came = Some(match (request.method.as_str(), request.path.as_str()) {
             ("GET", FRONT_PATH) => Ok(Admitted::Front),
+            ("GET", CLUSTER_PATH) => Ok(Admitted::View),
             ("POST", TOKENS_PATH) => {
                 taken(&request.body, route, crate::app::release()).map(Admitted::Tokens)
             }
@@ -219,6 +238,9 @@ pub(crate) fn taken(
              context of {context}"
         ));
     }
+    if ask.cache_salt.as_deref() == Some("") {
+        return invalid("`cache_salt` must be a string that is not empty".into());
+    }
     if ask.ends.len() > MOST_ENDS {
         return invalid(format!("a run ends at one of {MOST_ENDS} tokens at most"));
     }
@@ -276,6 +298,8 @@ mod tests {
             stage_profiles: vec![],
             resume_seconds: 0,
             front: Some(PipelineFront {
+                name: "a/b".into(),
+                level: "penguin".into(),
                 words: starlings_protocol::byte_digest(b"words"),
                 vocabulary: 100,
             }),
@@ -295,6 +319,7 @@ mod tests {
             top_k: 40,
             min_p: 0.05,
             seed: 3,
+            cache_salt: Some("a".into()),
         };
         serde_json::to_value(ask).unwrap()
     }
@@ -307,6 +332,13 @@ mod tests {
         let (asked, made) = apart(ask);
         assert_eq!((made, asked.ends(&route)), (vec![4], &[9][..]));
         assert!(asked.tokens().unwrap().made.is_empty());
+        // (the scope is the coordinator's to name: a stage is not told the salt)
+        let told = asked.without_salt();
+        assert_eq!((asked.salt(), told.salt()), (Some("a"), None));
+        assert_eq!(
+            told.tokens().unwrap().prompt,
+            asked.tokens().unwrap().prompt
+        );
         let sampling = asked.sampling().unwrap();
         assert_eq!(
             (sampling.temperature, sampling.top_p, sampling.min_p),
@@ -332,6 +364,12 @@ mod tests {
             ("seed", (1u32 << 31).into(), "min_p"),
             ("prompt", "AAA".into(), "missing or damaged"),
             ("prompt", 5.into(), "missing or damaged"),
+            (
+                "cache_salt",
+                "".into(),
+                "must be a string that is not empty",
+            ),
+            ("cache_salt", 5.into(), "missing or damaged"),
             ("another", 5.into(), "missing or damaged"),
         ] {
             let mut bad = good.clone();
