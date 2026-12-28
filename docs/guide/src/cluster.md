@@ -37,6 +37,42 @@ other by. The key is checked there, for each request.
 `previous_response_id` and `GET /v1/responses/ID`; without it none is kept, as with `glyd serve`. They are found on the machine that
 answered, with the key they were asked for with.
 
+## See the cluster
+
+`glyd cluster status` says it in a terminal, on any machine of the cluster: the model and whether it runs, each machine with the layers it
+holds, its memory and its GPUs, what was measured between the machines, what each still downloads, and what needs a hand.
+
+| What it prints | What it says |
+| --- | --- |
+| the first two lines | the model, its level, whether it runs, loads or stopped, and which machine it waits for; its layers and parts, its context, and how many requests run and wait |
+| `MACHINE` | each computer by its own name, with the one that coordinates and the one that stands by |
+| `STATE` | `alive`, `leaving`, or `silent` and for how long |
+| `HOLDS` | the layers it has, how many bytes they are, and whether they still load |
+| `MEMORY`, `GPU` | what is free of what there is; of a GPU its load, its heat and its power too, where the driver says them |
+| the lines below | between which machines how much goes through and how long a word takes there and back; what a machine still downloads; why one is not heard; and what needs a hand: another release of Glyd, a machine on Wi-Fi alone, memory that is on the disk |
+
+The page says the same and keeps it up to date: `up` and `join` print its address on each machine, with the secret it opens with. It loads
+nothing from another site, and it is drawn for a phone's width and for the dark too.
+
+A program gets the record behind both, from `glyd cluster status --json` or, all but the machines' addresses, with the cluster's key from any
+machine:
+
+```bash
+curl http://127.0.0.1:9750/v1/cluster -H "Authorization: Bearer $OPENAI_API_KEY"
+```
+
+| Field | What it is |
+| --- | --- |
+| `cluster`, `release`, `at_ms` | the cluster's id, the release of Glyd on the machine that coordinates, and when it said this |
+| `coordinator` | the place in `machines` of the one that coordinates; `null` where that is not known |
+| `machines` | each with the ids of its members (`nodes`: one for each GPU), its `state` (`alive`, `leaving`, or `silent` when nothing was heard of it for a while: `heard_ms`), why it is not heard or that it is back only now (`away`), what it says of itself (`facts`: name, release, system, processor, memory, disk, GPUs with their load, heat and power, networks) and its `downloads` (`done` of `total` bytes, `bytes_per_second`, `state`: `running`, `stalled` or `done`) |
+| `links` | between which two machines (`from`, `to`) the bits a second and the microseconds there and back that were measured |
+| `models` | the model with its `level`, `context`, `layers`, how many requests run at once at most (`sessions`), run now and wait, its `phase` (`loading` with the parts that are ready, `ready`, or `lost` with the machines that do not answer) and its `parts`: which layers, how many bytes, on which machine |
+
+A number a machine does not know (the power of a card whose driver does not say it) is left out. The numbers are a few seconds old at most:
+each machine sends its own with the sign of life it gives the one that coordinates. They stay in the cluster: nothing of it is sent anywhere
+else.
+
 ## What a cluster does not do yet
 
 A request that asks for one of these is refused (400, or 501 for the routes) with the field's name, and nothing runs:
@@ -72,7 +108,7 @@ prompt read again. If the cluster does not come back the stream ends with an err
 | The model loads (a request waits 30 seconds for it first) | 503 | `model_not_ready` | 5 |
 | The model could not start | 503 | `model_not_ready` | 10 |
 | Too many requests run and wait: this one had no place for a minute | 503 | `busy` | 1 |
-| The machine that coordinates does not answer | 503 | `machine_unreachable` | 5 |
+| The machine that coordinates does not answer; `glyd cluster status` says where it was asked | 503 | `machine_unreachable` | 5 |
 | The machines run two releases of Glyd, or hold two revisions of the model | 503 | `cluster_differs` | |
 | A machine was lost, and the reply could not go on | 500 | `machine_lost` | |
 

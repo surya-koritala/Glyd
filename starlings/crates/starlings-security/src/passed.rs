@@ -10,7 +10,7 @@ use crate::{
     Invitation, PrivateDir, Result, Role, Trust,
     client::{MAX_BODY, REFUSED_BUSY},
     send,
-    tokens::FRONT_PATH,
+    tokens::{CLUSTER_PATH, FRONT_PATH},
     transport,
 };
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub(crate) struct Passed {
     pub(crate) method: String,
     pub(crate) path: String,
     /// The client's. None: the machine itself asks what the coordinator serves
-    /// (`tokens::FRONT_PATH`), and nothing else.
+    /// (`tokens::FRONT_PATH`) and what its cluster is (`tokens::CLUSTER_PATH`), and nothing else.
     pub(crate) token: Option<ClientToken>,
     pub(crate) body: u32,
 }
@@ -500,13 +500,14 @@ pub(crate) fn coordinator(
 impl IncomingPeer {
     /// Answers a request that a machine of the cluster passes (`IncomingClient::pass`) with what
     /// this coordinator's API at `api`, on its own loopback, answers. A machine that is no member,
-    /// or is no more, is refused, and its connection ends as it is revoked. `serves`: what this
-    /// coordinator serves, for a machine that asks that for itself.
+    /// or is no more, is refused, and its connection ends as it is revoked. `says`: the record at
+    /// one of the two paths a machine asks for itself, what this coordinator serves and the
+    /// cluster it sees.
     pub fn passed(
         self,
         reader: &EnrollmentReader,
         api: SocketAddr,
-        serves: impl FnOnce() -> Option<crate::tokens::Served>,
+        says: impl FnOnce(&str) -> Option<Vec<u8>>,
     ) -> Result<()> {
         if !api.ip().is_loopback() {
             return Err(Error::Denied);
@@ -528,12 +529,12 @@ impl IncomingPeer {
             return Err(Error::Invalid);
         }
         let Some(token) = &request.token else {
-            if request.method != "GET" || request.path != FRONT_PATH || request.body != 0 {
+            let asks = matches!(request.path.as_str(), FRONT_PATH | CLUSTER_PATH);
+            if request.method != "GET" || !asks || request.body != 0 {
                 return Err(Error::Denied);
             }
-            match serves() {
-                Some(serves) => {
-                    let body = serde_json::to_vec(&serves)?;
+            match says(&request.path) {
+                Some(body) => {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                         body.len()
@@ -653,7 +654,7 @@ mod tests {
                             assert!(Instant::now() < until, "nothing was passed on");
                             std::thread::sleep(Duration::from_millis(5));
                         };
-                        peer.passed(&reader, api, || None)
+                        peer.passed(&reader, api, |_| None)
                     })
                 });
                 let mut socket = TcpStream::connect(door).unwrap();
@@ -783,7 +784,7 @@ mod tests {
                     .peers
                     .accept()
                     .unwrap()
-                    .passed(&reader, closed(), || None)
+                    .passed(&reader, closed(), |_| None)
             });
             let door = cluster.door.local_addr().unwrap();
             let mut socket = TcpStream::connect(door).unwrap();
@@ -916,7 +917,7 @@ mod tests {
                         .peers
                         .accept()
                         .unwrap()
-                        .passed(&reader, api, || None);
+                        .passed(&reader, api, |_| None);
                 }
             });
             let coordinators = threads.spawn(|| (0..3).map(answer).collect::<Vec<_>>());
@@ -988,7 +989,7 @@ mod tests {
                         .peers
                         .accept()
                         .unwrap()
-                        .passed(&reader, api, || None);
+                        .passed(&reader, api, |_| None);
                 }
             });
             threads.spawn(|| (0..=AGAIN).for_each(|_| drop(cluster.api.accept().unwrap())));
@@ -1004,6 +1005,68 @@ mod tests {
             assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
             assert_eq!(machine.join().unwrap(), Err(Error::Transport));
         });
+    }
+    /// A machine asks for itself, with no client's token, what its cluster is: that alone, and only
+    /// while it is one of the cluster's.
+    #[test]
+    fn a_machine_is_shown_its_own_cluster_and_nothing_else() {
+        use crate::tokens::{Coordinator, Fault, Why};
+        let cluster = Cluster::new();
+        type Asked = std::result::Result<Vec<u8>, Fault>;
+        // what the coordinator was asked for, what it did, and what the machine made of it
+        let ask = |view: Option<Vec<u8>>, asks: &dyn Fn(&Coordinator<'_>) -> Asked| {
+            std::thread::scope(|threads| {
+                let coordinator = threads.spawn(|| {
+                    let reader = cluster.authority.enrollment_reader().unwrap();
+                    let (mut path, no_api) = (None, SocketAddr::from(([127, 0, 0, 1], 9)));
+                    let did = cluster.peers.accept().and_then(|peer| {
+                        peer.passed(&reader, no_api, |asked| {
+                            path = Some(asked.to_owned());
+                            view
+                        })
+                    });
+                    (path, did)
+                });
+                let said = asks(&Coordinator {
+                    state: &cluster.machine,
+                    address: cluster.here(),
+                });
+                let (path, did) = coordinator.join().unwrap();
+                (path, did, said)
+            })
+        };
+        let view = |way: &Coordinator<'_>| way.view();
+        let long = vec![b' '; 200 * 1024];
+        let (path, did, said) = ask(Some(long.clone()), &view);
+        assert_eq!((path.as_deref(), did), (Some(CLUSTER_PATH), Ok(())));
+        assert_eq!(said, Ok(long));
+        // (the cluster only starts)
+        let (_, _, said) = ask(None, &view);
+        assert_eq!(said.unwrap_err().why, Why::Unreachable);
+        // (nothing but the paths that say something, and nothing of a client's)
+        for (method, path) in [("GET", "/v1/models"), ("POST", CLUSTER_PATH)] {
+            let other = |way: &Coordinator<'_>| {
+                let mut wire = coordinator(way.state, way.address, Channel::Api).unwrap();
+                let asks = Passed {
+                    version: Version,
+                    method: method.into(),
+                    path: path.into(),
+                    token: None,
+                    body: 0,
+                };
+                send(&mut wire, &asks).unwrap();
+                wire.set_deadline(Instant::now() + Duration::from_secs(5));
+                let mut reply = Vec::new();
+                let _ = wire.read_to_end(&mut reply);
+                Ok(reply)
+            };
+            let (answered, did, said) = ask(Some(Vec::new()), &other);
+            assert_eq!((answered, did), (None, Err(Error::Denied)));
+            assert_eq!(said, Ok(Vec::new()), "{method} {path}");
+        }
+        cluster.authority.revoke(cluster.node).unwrap();
+        let (path, did, said) = ask(Some(b"{}".to_vec()), &view);
+        assert!(path.is_none() && did.is_err() && said.is_err(), "{said:?}");
     }
     /// A machine that is revoked passes nothing, and what it passes ends.
     #[test]

@@ -5460,6 +5460,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") if life.leaving() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         // (the step watchdog fired: the server is ending, for its supervisor to start it again)
         ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
+        ("GET", afar::CLUSTER_PATH) if ctx.rt.afar.get().is_some() => {
+            if let Some(front) = ctx.rt.afar.get() {
+                afar::cluster(front, &mut *s, &cors, req.auth.as_deref())
+            }
+        }
         ("GET" | "HEAD", "/ready") if ctx.rt.afar.get().is_some() => {
             if let Some(front) = ctx.rt.afar.get() {
                 afar::ready(front, &mut *s, &cors)
