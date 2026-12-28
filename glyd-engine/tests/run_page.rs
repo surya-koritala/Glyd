@@ -1,6 +1,6 @@
 //! `glyd run` at a terminal: a page in the browser and the API beside the chat, from the one model that is loaded, for this computer alone and as long as the chat is open.
-//! A small random model on the CPU, and a terminal made for the test.
-#![cfg(unix)]
+//! A small random model on the CPU, which a development build's `logitsmodel` makes, and a terminal made for the test.
+#![cfg(all(unix, feature = "dev"))]
 
 use std::fs::File;
 use std::io::{Read, Write};
