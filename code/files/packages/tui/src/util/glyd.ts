@@ -188,6 +188,15 @@ export async function pull(
 /** Bytes as a download's size is given. */
 export const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`)
 
+/** The context, in tokens, under which a conversation of a few files is shortened on the way: less than `glyd code` gives a model that has room for it. */
+const ROOM = 65_536
+
+/** What a person is to know of a context with little room; nothing where there is enough, or where the server does not say. */
+export function shortens(said: Said | undefined): string | undefined {
+  if (said && "window" in said && said.window !== undefined && said.window < ROOM)
+    return "Little context: early messages are shortened to a summary as it fills"
+}
+
 /** The model's name without its level, which stands beside it. */
 export function short(name: string, level?: string) {
   return level && name.endsWith(`:${level}`) ? name.slice(0, -level.length - 1) : name

@@ -2,6 +2,7 @@
 //! a kind keeps a sequence (keys and values, recurrent states) is said beside them. `lower` makes a block's from its description and its weights by role, the
 //! rules those of the CPU reference (src/runtime/reference), and everything else a pass has to know is read from the launches: the registers' widths, the
 //! weights' bytes, the work.
+use super::forms::{Asked, AttendShape, Beside, ByPos, HeadsShape};
 use super::gpu::{AttnShape, Buf, Gpu, Pairs, Pass, Plan};
 use super::launch::{ConvShape, DeltaShape, MambaShape, Map, NormShape, RouteShape, Stretch, Through, With};
 use super::quant::AfMat;
@@ -10,8 +11,8 @@ use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::describe::Source;
 use crate::runtime::kinds::{
-    self, Act, Attn, Body, ConvRes, Decay, Ffn, GateFrom, Linear, LinearKind, Mamba2, Mixer, Mlp, Moe, Norm, NormKind, NormWeight, Residual, Rope, RopeStyle,
-    RouterScore, ShortConv,
+    self, Act, Attn, Body, ConvRes, Decay, Ffn, GateFrom, Linear, LinearKind, Mamba2, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight, OutGate, Residual,
+    Rope, RopeStyle, RouterScore, ShortConv,
 };
 use crate::runtime::reference::model::Tensors;
 use crate::weights::member_of;
@@ -47,7 +48,28 @@ const ONE: Reg = 19;
 const AFTER: Reg = 20;
 /// The first products of low-rank pairs, and the parts of a product held apart (`Make::products`).
 const TEMPS: Reg = 21;
-pub const REGS: usize = 27;
+const TEMPS_END: Reg = 27;
+/// A latent attention's: the query's latent, the queries over the key-value latents, the weighed latents, and a rotary part apart.
+const QL: Reg = 27;
+const OVER: Reg = 28;
+const LZ: Reg = 29;
+const TURNED: Reg = 30;
+/// The model's value source (`Attn::v_res`), an attention's relative states, its tokens' own sinks and their own taps.
+pub const SOURCE: Reg = 31;
+const REL: Reg = 32;
+const SINK: Reg = 33;
+const KTAPS: Reg = 34;
+const VTAPS: Reg = 35;
+/// Keys and values after their convolutions, and the inputs they have of their own.
+const KC: Reg = 36;
+const VC: Reg = 37;
+const HK: Reg = 38;
+const HV: Reg = 39;
+/// Every layer's own inputs of a token, made at the embedding, and the token's part of them; the rows the final norm reads where a pass makes them apart.
+const LAYERED: Reg = 40;
+const LOOKED: Reg = 41;
+pub const TOP: Reg = 42;
+pub const REGS: usize = 43;
 
 /// A norm on the GPU.
 pub struct NormW {
@@ -66,7 +88,8 @@ impl NormW {
             NormWeight::InputPlusOne => 3,
         };
         let kind = match n.kind {
-            NormKind::Rms | NormKind::GatedRms => 0,
+            NormKind::Rms => 0,
+            NormKind::GatedRms => return err("a norm with a gate where a plain one is made"),
             NormKind::L2 => 1,
             NormKind::Layer => 2,
             NormKind::Identity => 3,
@@ -81,6 +104,12 @@ impl NormW {
         }
         let shape = NormShape { dim, kind, mode, many, stride, cycle: w.len() / dim.max(1), eps: n.eps };
         Ok(NormW { w: gpu.upload(&w)?, b: b.map(|b| gpu.upload(&b)).transpose()?, shape })
+    }
+
+    /// Rows held to the length `most` (times min(1, most / (length + 1e-6))), `many` of `dim` values a token, end to end.
+    fn clip(gpu: &Gpu, most: f32, dim: usize, many: usize) -> Result<NormW> {
+        let shape = NormShape { dim, kind: 4, mode: 0, many, stride: many * dim, cycle: 1, eps: most };
+        Ok(NormW { w: gpu.upload(&[0f32])?, b: None, shape })
     }
 
     /// y = the norm of x, `tokens` tokens' rows from byte `at` of x to byte `to` of y (which may be x).
@@ -234,6 +263,11 @@ pub enum Op {
         from: Reg,
         to: Reg,
     },
+    /// The tokens' rows of the table `m`.
+    Look {
+        m: Lin,
+        to: Reg,
+    },
     Norm {
         n: NormW,
         from: Reg,
@@ -297,6 +331,40 @@ pub enum Op {
         window: usize,
         sinks: Option<Buf>,
     },
+    /// The attention of another form (`Pass::attend`) of the queries to the sequence's keys and values (`latents`: what the keys' cache holds is weighed): a
+    /// learned sink a head or a register of each token's own; the relative states and their table; the addends a block and how many lists of them.
+    Weigh {
+        q: Reg,
+        to: Reg,
+        shape: AttendShape,
+        sinks: Option<In>,
+        rel: Option<(Reg, Buf)>,
+        adds: Option<(Reg, usize)>,
+        prompt: bool,
+        latents: bool,
+    },
+    /// A matrix a head (`Pass::heads`).
+    Heads {
+        h: HeadsShape,
+        m: Arc<Mat>,
+        from: Reg,
+        to: Reg,
+    },
+    /// The `heads` outputs of `d` values mixed with each other.
+    MixHeads {
+        m: Buf,
+        heads: usize,
+        d: usize,
+        from: Reg,
+        to: Reg,
+    },
+    /// The rows of `heads` heads times a factor of their token's position.
+    ByPos {
+        by: ByPos,
+        x: Reg,
+        heads: usize,
+        hd: usize,
+    },
     /// The router's choice: `score` 0 softmax, 1 sigmoid, 2 softmax over the chosen (`Pass::moe_route`).
     Route {
         bank: Arc<Bank>,
@@ -341,11 +409,12 @@ pub enum Op {
         shared: Option<Reg>,
         to: Reg,
     },
-    /// A causal convolution a channel over each sequence's rows, its state the block's `state`th.
+    /// A causal convolution a channel over each sequence's rows, its state the block's `state`th; the taps of each token's own, of so many heads.
     Conv {
         c: ConvShape,
         w: Buf,
         bias: Option<Buf>,
+        own: Option<(Reg, usize)>,
         from: Reg,
         to: Reg,
         state: usize,
@@ -400,16 +469,19 @@ pub struct Scratch {
 
 /// The sequences' runs of a batch as a launch reads them.
 pub struct Batch<'a> {
-    /// Its tokens, each one's position, and the positions a sequence may have.
+    /// Its tokens, which they are, each one's position, and the positions a sequence may have.
     pub tokens: usize,
+    pub token: &'a Buf,
     pub pos: &'a Buf,
     pub ctx: usize,
     pub runs: Vec<Seen<'a>>,
 }
 
-/// A sequence's run of the batch at one block: its rows, the keys and values the block reads (and writes, where they are its own), its states (`Stretch`).
+/// A sequence's run of the batch at one block: its rows, the keys and values the block reads (and writes, where they are its own), its states (`Stretch`);
+/// the tokens of its prompt, all of the context where they were never told.
 pub struct Seen<'a> {
     pub rows: Range<usize>,
+    pub prompt: usize,
     pub kv: Option<&'a (Buf, Buf)>,
     pub states: Vec<Stretch<'a>>,
 }
@@ -430,6 +502,7 @@ impl Op {
         match self {
             Op::Beside(v) => v.iter().for_each(|o| o.writes(put)),
             Op::Product { m, to, .. } => put(*to, m.rows()),
+            Op::Look { m, to } => put(*to, m.cols()),
             Op::Norm { n, to, .. } => put(*to, n.shape.stride),
             Op::Swiglu { g, n, .. } => put(*g, *n),
             Op::Map { to, n, .. } | Op::Mix { to, n, .. } => put(*to, *n),
@@ -438,6 +511,10 @@ impl Op {
             Op::Turn { x, heads, hd, .. } => put(*x, heads * hd),
             Op::Keep { .. } => {}
             Op::Attend { to, shape, .. } => put(*to, shape.heads * shape.vd),
+            Op::Weigh { to, shape, .. } => put(*to, shape.heads * shape.vd),
+            Op::Heads { h, to, .. } => put(*to, h.heads * h.to),
+            Op::MixHeads { heads, d, to, .. } => put(*to, heads * d),
+            Op::ByPos { x, heads, hd, .. } => put(*x, heads * hd),
             Op::Route { bank, .. } | Op::Choose { bank, .. } => {
                 put(IDS, bank.topk);
                 put(W, bank.topk);
@@ -457,8 +534,10 @@ impl Op {
     fn bytes(&self) -> usize {
         match self {
             Op::Beside(v) => v.iter().map(Op::bytes).sum(),
-            Op::Product { m, .. } => m.bytes(),
+            Op::Product { m, .. } | Op::Look { m, .. } => m.bytes(),
             Op::First { bank, .. } => bank.held.bytes(),
+            // (a latent attention's matrix is its two products', the rows of each)
+            Op::Heads { h, m, .. } => m.bytes() / h.rows * h.take,
             _ => 0,
         }
     }
@@ -469,8 +548,12 @@ impl Op {
         match self {
             Op::Beside(v) => v.iter().for_each(|o| o.cost(c)),
             Op::Product { m, .. } => c.params += m.work(),
+            Op::Look { m, .. } => c.params += m.cols() as f64,
             Op::First { bank, .. } => c.params += bank.held.work() * bank.topk as f64 / bank.experts.max(1) as f64,
             Op::Attend { shape, window, .. } => c.attn.push((super::PassCost::attn_width(shape.heads, shape.hd, shape.vd), *window)),
+            // (the kernel of the other forms reads its positions 32 at a time, each lane's own: `PLAIN` of what the fast ones take)
+            Op::Weigh { shape: s, .. } => c.attn.push((super::PLAIN * super::PassCost::attn_width(s.heads, s.hd, s.vd), s.window)),
+            Op::Heads { h, m, .. } => c.params += super::PLAIN * (h.heads * h.take * m.cols) as f64,
             Op::Delta { d, .. } => c.params += super::PLAIN * 4.0 * d.state() as f64,
             Op::Scan { m, .. } => c.params += super::PLAIN * 4.0 * m.state() as f64,
             _ => {}
@@ -515,6 +598,7 @@ impl Op {
         match self {
             Op::Beside(v) => p.beside(|p| v.iter().try_for_each(|o| o.launch(p, s, b))),
             Op::Product { m, from, to } => m.product(p, r(*from), r(*to), t),
+            Op::Look { m, to } => m.embed(p, b.token, r(*to), t, 1.0),
             Op::Norm { n, from, to } => n.launch(p, r(*from), 0, r(*to), 0, t),
             Op::Swiglu { g, u, n } => p.silu_mul(r(*g), r(*u), r(*g), t * n),
             Op::Map { m, a, b, to, n } => {
@@ -538,7 +622,10 @@ impl Op {
                 b.runs.iter().try_for_each(|run| {
                     let (kc, vc) = run.kv()?;
                     p.kv_store(r(*k), kc, b.pos, kv * hd, run.rows.clone(), b.ctx)?;
-                    p.kv_store(r(*v), vc, b.pos, kv * vd, run.rows.clone(), b.ctx)
+                    match vd {
+                        0 => Ok(()),
+                        _ => p.kv_store(r(*v), vc, b.pos, kv * vd, run.rows.clone(), b.ctx),
+                    }
                 })
             }),
             Op::Attend { q, to, shape, window, sinks } => p.beside(|p| {
@@ -547,6 +634,25 @@ impl Op {
                     p.attention(r(*q), kc, vc, r(*to), b.pos, *shape, run.rows.clone(), b.ctx, *window, sinks.as_ref())
                 })
             }),
+            Op::Weigh { q, to, shape, sinks, rel, adds, prompt, latents } => p.beside(|p| {
+                let beside = Beside {
+                    sinks: sinks.as_ref().map(|s| match s {
+                        In::Reg(s) => (r(*s), true),
+                        In::Weight(w) => (w, false),
+                    }),
+                    rel: rel.as_ref().map(|(s, table)| (r(*s), table)),
+                    adds: adds.map(|(s, lists)| (r(s), lists)),
+                };
+                b.runs.iter().try_for_each(|run| {
+                    let (kc, vc) = run.kv()?;
+                    let vc = if *latents { kc } else { vc };
+                    let asked = Asked { rows: run.rows.clone(), pos: b.pos, ctx: b.ctx, prompt: if *prompt { run.prompt } else { 0 } };
+                    p.attend(shape, r(*q), kc, vc, r(*to), &beside, &asked)
+                })
+            }),
+            Op::Heads { h, m, from, to } => p.heads(h, m, r(*from), r(*to), t),
+            Op::MixHeads { m, heads, d, from, to } => p.mix_heads(r(*from), m, r(*to), *heads, *d, t),
+            Op::ByPos { by, x, heads, hd } => p.by_pos(r(*x), b.pos, by, *heads, *hd, t),
             Op::Route { bank, score, renorm, scale } => {
                 p.moe_route(r(LOGITS), r(IDS), r(W), bank.experts, bank.topk, *score, *renorm, *scale, t, pairs(bank)?.1)
             }
@@ -565,8 +671,9 @@ impl Op {
             }
             Op::Halves { bank } => p.silu_halves(r(GU), r(ACT), t * bank.topk, bank.inter),
             Op::Sum { bank, shared, to } => p.moe_sum(r(EY), r(W), shared.map(r), r(*to), bank.width, bank.topk, t),
-            Op::Conv { c, w, bias, from, to, state } => {
-                p.beside(|p| b.runs.iter().try_for_each(|run| p.conv(c, r(*from), w, bias.as_ref(), r(*to), run.state(*state)?)))
+            Op::Conv { c, w, bias, own, from, to, state } => {
+                let own = own.map(|(o, heads)| (r(o), heads));
+                p.beside(|p| b.runs.iter().try_for_each(|run| p.conv(c, r(*from), w, bias.as_ref(), own, r(*to), run.state(*state)?)))
             }
             Op::Decay { d, bound, a_log, dt, x } => p.decay(d, *bound, r(*x), a_log, dt, r(*x), t),
             Op::Delta { d, x, beta, decay, to, state } => {
@@ -602,10 +709,10 @@ impl Block {
 
 impl Scratch {
     /// The registers of passes of up to `rows` tokens through `blocks` on `d` values, `heads` of them asked for logits.
-    pub fn new(gpu: &Gpu, d: usize, blocks: &[Block], rows: usize, heads: usize) -> Result<Scratch> {
+    pub fn new(gpu: &Gpu, d: usize, blocks: &[Block], around: &Around, rows: usize, heads: usize) -> Result<Scratch> {
         let mut wide = [1usize; REGS];
         [X, H, O].iter().for_each(|&r| wide[r] = d);
-        let ops = || blocks.iter().flat_map(|b| &b.ops);
+        let ops = || blocks.iter().flat_map(|b| &b.ops).chain(&around.first).chain(&around.last);
         ops().for_each(|o| o.writes(&mut |r, n| wide[r] = wide[r].max(n)));
         let pairs = ops().map(Op::pairs).max().unwrap_or(0);
         Ok(Scratch {
@@ -646,7 +753,6 @@ impl<'a> Roles<'a> {
                 // (experts held as stacks: a save's packs, the gate's and up's rows in one (`model::places`), or an MLX checkpoint's, a stack a matrix
                 // (`MetalModel::affine_packs`); any others are read as tensors)
                 Source::Experts(v) => v.first().is_some_and(|e| stacks_of(packed, e).is_some()),
-                _ => false,
             };
             if !held {
                 read.insert(role.as_str(), crate::runtime::reference::model::load(src, role, s)?);
@@ -766,6 +872,15 @@ impl<'a> Roles<'a> {
         self.gpu.upload(&v)
     }
 
+    /// The matrix `role` of [rows, cols] whole and dense, whatever holds it.
+    fn dense(&mut self, role: &str, rows: usize, cols: usize) -> Result<Arc<Mat>> {
+        let gpu = self.gpu;
+        match self.matrix(role, rows, cols)? {
+            Held::Whole(m) => Ok(Arc::new(m.decoded(gpu).map_err(|e| e.context(role))?)),
+            Held::Parts(_) => err(format!("{role}: held in several packs")),
+        }
+    }
+
     /// The matrix `role` as a reader that holds it in bf16 has it, where it is read from the release's tensors.
     fn round(&mut self, role: &str) {
         if let Some((_, v)) = self.read.get_mut(role) {
@@ -791,12 +906,72 @@ impl<'a> Roles<'a> {
     }
 }
 
+/// What a pass runs before its first block, once the residual is the tokens' scaled rows of the embedding, and after its last, before the final norm, which
+/// then reads the register `end`: what a model makes of its embedding for its layers to read, and of its last residual for its head.
+pub struct Around {
+    pub first: Vec<Op>,
+    pub last: Vec<Op>,
+    pub end: Reg,
+}
+
+impl Around {
+    /// The bytes its matrices hold.
+    pub fn bytes(&self) -> usize {
+        self.first.iter().chain(&self.last).map(Op::bytes).sum()
+    }
+
+    pub fn cost(&self, c: &mut super::PassCost) {
+        self.first.iter().chain(&self.last).for_each(|o| o.cost(c));
+    }
+
+    /// Whether a pass's layers read what is made at the embedding, beside the residual: such a model runs whole, not in stages.
+    pub fn beside(m: &kinds::ModelDesc) -> bool {
+        m.embed.per_layer.is_some() || m.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.v_res))
+    }
+
+    /// Those of the model `m`, its own weights by role `r` (`Described::extra`); `embeds`, `ends`: whether the layers held begin at the embedding and end
+    /// at the head.
+    pub fn of(m: &kinds::ModelDesc, r: Roles, embeds: bool, ends: bool) -> Result<Around> {
+        let d = m.hidden;
+        let mut k = Make { d, r, ops: Vec::new(), kv: None, kv_from: None, states: Vec::new() };
+        if embeds {
+            if let Some(n) = &m.embed.norm {
+                k.norm(n, "embed_norm", X, X)?;
+            }
+            if m.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.v_res)) {
+                k.ops.push(Op::Part { from: (X, d, 0), to: (SOURCE, d, 0), many: 1, wide: d });
+            }
+            if let Some(l) = &m.embed.per_layer {
+                k.layered(l, m.embed.scale)?;
+            }
+        }
+        let first = std::mem::take(&mut k.ops);
+        let _ = ends;
+        Ok(Around { first, last: k.ops, end: X })
+    }
+}
+
+/// What a block is told of the model around it: whether the block before it is a parallel one, whose normed input is this one's too, and the inputs a layer
+/// has of its own (how many layers', of how many values).
+#[derive(Clone, Copy, Default)]
+pub struct Place {
+    pub after_parallel: bool,
+    pub layered: (usize, usize),
+}
+
 /// The block `b` of a model on `d` values, its weights `r`, as a pass runs it.
-pub fn lower(d: usize, b: &kinds::Block, r: Roles) -> Result<Block> {
+pub fn lower(d: usize, b: &kinds::Block, at: Place, r: Roles) -> Result<Block> {
     let mut m = Make { d, r, ops: Vec::new(), kv: None, kv_from: None, states: Vec::new() };
-    let h = m.norm(&b.norm_in, "norm_in", X, H)?;
+    let mut h = m.norm(&b.norm_in, "norm_in", if at.after_parallel { H } else { X }, H)?;
+    if b.residual == Residual::Parallel && h == X {
+        // (the next block reads this one's input, which the residual no longer is by then)
+        m.ops.push(Op::Part { from: (X, d, 0), to: (H, d, 0), many: 1, wide: d });
+        h = H;
+    }
     let mut o = match &b.body {
+        Body::PerLayer(x) => m.per_layer(x, at.layered)?,
         Body::Mixer(Mixer::Attention(a)) => m.attention(a, h)?,
+        Body::Mixer(Mixer::Mla(a)) => m.latent(a, h)?,
         Body::Mixer(Mixer::Linear(l)) => m.linear(l, h)?,
         Body::Mixer(Mixer::Mamba2(x)) => m.mamba(x, h)?,
         Body::Mixer(Mixer::ShortConv(c)) => m.short_conv(c, h)?,
@@ -849,7 +1024,7 @@ impl Make<'_> {
         let (mut first, mut second, mut biases, mut temp) = (Vec::new(), Vec::new(), Vec::new(), TEMPS);
         let mut next = || {
             temp += 1;
-            if temp > REGS {
+            if temp > TEMPS_END {
                 err("more products at once than a pass has registers for")
             } else {
                 Ok(temp - 1)
@@ -899,9 +1074,11 @@ impl Make<'_> {
         }
         let d = self.d;
         let (w, b) = (self.r.opt(role), self.r.opt(&format!("{role}_bias")));
-        let w = NormW::new(self.r.gpu, n, w, b, d, 1, d).map_err(|e| e.context(role))?;
+        let gated = n.kind == NormKind::GatedRms;
+        let plain = if gated { Norm { kind: NormKind::Rms, ..*n } } else { *n };
+        let w = NormW::new(self.r.gpu, &plain, w, b, d, 1, d).map_err(|e| e.context(role))?;
         self.ops.push(Op::Norm { n: w, from, to });
-        if n.kind == NormKind::GatedRms {
+        if gated {
             // (y sigmoid(up silu(down y)))
             let (down, up) = (format!("{role}_gate_down"), format!("{role}_gate_up"));
             let rank = self.r.outputs(&down, d);
@@ -921,7 +1098,8 @@ impl Make<'_> {
     fn residual(&mut self, b: &kinds::Block, h: Reg, o: Reg) -> Result<()> {
         let d = self.d;
         let (keep, add, from) = match &b.residual {
-            Residual::Add | Residual::AddScaled(_) => {
+            // (a parallel block's output: the next block reads this one's normed input, not the residual)
+            Residual::Add | Residual::Parallel | Residual::AddScaled(_) => {
                 let by = if let Residual::AddScaled(s) = b.residual { s } else { 1.0 };
                 self.ops.push(Op::Add { o, by, n: d });
                 return Ok(());
@@ -947,23 +1125,77 @@ impl Make<'_> {
         Ok(())
     }
 
+    /// Every layer's own inputs of the tokens: their scaled rows (the residual's, `scale` in 16 bits there) through a product of the model's, each layer's
+    /// part normed, and half of its energy the token's own row of a table where the model has one.
+    fn layered(&mut self, l: &kinds::PerLayerIn, scale: f32) -> Result<()> {
+        let (n, d) = (l.layers * l.dim, self.d);
+        self.products(&[("ple_proj", n, d, X, LAYERED)])?;
+        let s = (d as f32).powf(-0.5) * scale / crate::runtime::reference::bf16(scale);
+        self.map(Map::alone(Through::ITSELF, 0, s), LAYERED, None, LAYERED, n);
+        let w = self.r.opt("ple_norm");
+        self.ops.push(Op::Norm {
+            n: NormW::new(self.r.gpu, &l.norm, w, None, l.dim, l.layers, n).map_err(|e| e.context("ple_norm"))?,
+            from: LAYERED,
+            to: LAYERED,
+        });
+        if l.own {
+            let Held::Whole(m) = self.r.matrix("ple_embed", l.vocab, n)? else { return err("ple_embed: held in several packs") };
+            self.ops.push(Op::Look { m: m.as_embedding(self.r.gpu)?, to: LOOKED });
+            let k = std::f32::consts::FRAC_1_SQRT_2;
+            let (a, b) = (self.r.gpu.upload(&[k])?, self.r.gpu.upload(&[(l.dim as f32).sqrt() * k])?);
+            self.ops.push(Op::Mix { a, p: LAYERED, b, q: LOOKED, to: LAYERED, n });
+        }
+        Ok(())
+    }
+
+    /// The branch of a layer's own input: its values through the residual's gate and back to the model's width.
+    fn per_layer(&mut self, x: &kinds::PerLayer, (layers, dim): (usize, usize)) -> Result<Reg> {
+        if x.layer >= layers {
+            return err(format!("the own input of layer {} of {layers}", x.layer));
+        }
+        self.products(&[("gate", dim, self.d, X, G)])?;
+        self.ops.push(Op::Part { from: (LAYERED, layers * dim, x.layer * dim), to: (U, dim, 0), many: 1, wide: dim });
+        self.map(Map::gated(x.act, None, 0)?, G, Some(U), U, dim);
+        self.products(&[("proj", self.d, dim, U, O)])?;
+        Ok(O)
+    }
+
     fn attention(&mut self, a: &Attn, h: Reg) -> Result<Reg> {
         let (nh, nk, hd, vd, d) = (a.heads, a.kv_heads, a.head_dim, a.v_head_dim, self.d);
         let from = a.gate.map(|g| g.from);
         // (a gate among the queries: each head's queries, then its gate, a value a channel)
         let joint = from == Some(GateFrom::InQuery);
         let mut of: Vec<Prod> = vec![("q", if joint { 2 } else { 1 } * nh * hd, d, h, if joint { JOINT } else { Q })];
+        // (the keys and the values of inputs of their own, which the residual's rule made)
+        let (hk, hv) = if a.kv_in { (HK, HV) } else { (h, h) };
         if a.kv_from.is_none() {
-            of.push(("k", nk * hd, d, h, K));
+            of.push(("k", nk * hd, d, hk, K));
             if !a.k_eq_v {
-                of.push(("v", nk * vd, d, h, V));
+                of.push(("v", nk * vd, d, hv, V));
             }
+        }
+        let taps = a.conv.map_or(0, |c| c.taps);
+        if a.kv_dyn {
+            of.extend([("k_dconv_proj", nk * taps, d, hk, KTAPS), ("v_dconv_proj", nk * taps, d, hv, VTAPS)]);
         }
         match from {
             None | Some(GateFrom::InQuery) => {}
             Some(GateFrom::Own | GateFrom::OwnBias) => of.push(("g", nh * vd, d, h, G)),
             Some(GateFrom::Head) => of.push(("g", nh, d, h, G)),
             Some(GateFrom::Latent) => return err("an output gate from a query latent, where the queries are one product of the block's input"),
+        }
+        if let Some(r) = &a.rel {
+            of.push(("rel", nh * r.dim, d, h, REL));
+        }
+        if a.token_sinks {
+            of.push(("sink_proj", nh, d, h, SINK));
+        }
+        if a.v_res {
+            // (the values read the blend of the block's input and the model's value source)
+            let s = crate::runtime::reference::sigmoid(self.r.vector("v_res", 1)?[0]);
+            let (keep, add) = (self.r.gpu.upload(&[1.0 - s])?, self.r.gpu.upload(&[s])?);
+            self.ops.push(Op::Mix { a: keep, p: SOURCE, b: add, q: h, to: TURNED, n: d });
+            of.iter_mut().filter(|p| p.0 == "v").for_each(|p| p.3 = TURNED);
         }
         self.products(&of)?;
         if joint {
@@ -973,9 +1205,21 @@ impl Make<'_> {
         if a.kv_from.is_none() && a.k_eq_v {
             self.map(Map::alone(Through::ITSELF, 0, 1.0), K, None, V, nk * hd);
         }
-        let mut norms = Vec::new();
         let own = a.kv_from.is_none();
-        for (n, role, reg, many, dim) in [(&a.q_norm, "q_norm", Q, nh, hd), (&a.k_norm, "k_norm", K, nk, hd), (&a.v_norm, "v_norm", V, nk, vd)] {
+        let (mut kr, mut vr) = (K, V);
+        if let Some(c) = a.conv.filter(|_| own) {
+            // (the keys and the values each through their convolution with its residual)
+            (kr, vr) = (KC, VC);
+            if a.kv_dyn {
+                self.conv_dynamic(&c, "k_dconv", (nk, hd), KTAPS, K, kr)?;
+                self.conv_dynamic(&c, "v_dconv", (nk, vd), VTAPS, V, vr)?;
+            } else {
+                self.conv_residual(&c, "k_conv", nk * hd, K, kr)?;
+                self.conv_residual(&c, "v_conv", nk * vd, V, vr)?;
+            }
+        }
+        let mut norms = Vec::new();
+        for (n, role, reg, many, dim) in [(&a.q_norm, "q_norm", Q, nh, hd), (&a.k_norm, "k_norm", kr, nk, hd), (&a.v_norm, "v_norm", vr, nk, vd)] {
             if let (Some(n), true) = (n, own || reg == Q) {
                 let w = self.r.opt(role);
                 norms.push(Op::Norm { n: NormW::new(self.r.gpu, n, w, None, dim, many, many * dim).map_err(|e| e.context(role))?, from: reg, to: reg });
@@ -983,21 +1227,48 @@ impl Make<'_> {
         }
         self.beside(norms);
         if own && a.v_scale != 1.0 {
-            self.map(Map::alone(Through::ITSELF, 0, a.v_scale), V, None, V, nk * vd);
+            self.map(Map::alone(Through::ITSELF, 0, a.v_scale), vr, None, vr, nk * vd);
+        }
+        if let Some(c) = &a.clip {
+            // (each query head and each head's relative states times their factors, then no longer than their length; the keys as they are)
+            let mut times = vec![self.factors("q_scale", 1.0, Q, nh * hd)?];
+            let mut clips = vec![(Q, c.qk, hd, nh)];
+            if let Some(r) = &a.rel {
+                times.push(self.factors("rel_scale", 1.0, REL, nh * r.dim)?);
+                clips.push((REL, c.rel, r.dim, nh));
+            }
+            if own {
+                clips.push((kr, c.qk, hd, nk));
+            }
+            self.beside(times);
+            let gpu = self.r.gpu;
+            let of = |(x, most, dim, many): (Reg, f32, usize, usize)| Ok(Op::Norm { n: NormW::clip(gpu, most, dim, many)?, from: x, to: x });
+            let clips = clips.into_iter().map(of).collect::<Result<Vec<_>>>()?;
+            self.beside(clips);
         }
         if let Some(r) = &a.rope {
             let w = Arc::new(rope_w(self.r.gpu, r)?);
             let mut turns = vec![Op::Turn { x: Q, heads: nh, hd, r: w.clone() }];
             if own {
-                turns.push(Op::Turn { x: K, heads: nk, hd, r: w });
+                turns.push(Op::Turn { x: kr, heads: nk, hd, r: w });
             }
             self.beside(turns);
+        }
+        if let Some((base, power)) = a.q_pos_scale {
+            self.ops.push(Op::ByPos { by: ByPos::Power { base, power }, x: Q, heads: nh, hd });
+        }
+        if let Some((alpha, floor)) = a.log_scale {
+            self.ops.push(Op::ByPos { by: ByPos::Log { alpha, floor }, x: Q, heads: nh, hd });
+        }
+        if let Some(f) = a.q_chan {
+            let w = self.squares("q_chan", f, Q, nh * hd)?;
+            self.ops.push(w);
         }
         match a.kv_from {
             Some(j) => self.kv_from = Some(j),
             None => {
                 self.kv = Some((nk, hd, vd));
-                self.ops.push(Op::Keep { k: K, v: V, kv: nk, hd, vd });
+                self.ops.push(Op::Keep { k: kr, v: vr, kv: nk, hd, vd });
             }
         }
         let sinks = if a.sinks { Some(self.r.upload("sinks", nh)?) } else { None };
@@ -1006,20 +1277,252 @@ impl Make<'_> {
             Some(w) => u32::try_from(w).map_err(|_| Error(format!("a window of {w} positions")))? as usize,
             None => 0,
         };
-        self.ops.push(Op::Attend { q: Q, to: A, shape: AttnShape { heads: nh, kv: nk, hd, vd, scale: a.scale }, window, sinks });
+        let plain = a.softcap.is_none() && a.rel.is_none() && !a.token_sinks && !a.prompt_kept && vd <= 256;
+        if plain {
+            self.ops.push(Op::Attend { q: Q, to: A, shape: AttnShape { heads: nh, kv: nk, hd, vd, scale: a.scale }, window, sinks });
+        } else {
+            let shape = AttendShape {
+                heads: nh,
+                kv: nk,
+                hd,
+                vd,
+                kw: nk * hd,
+                vw: nk * vd,
+                window,
+                scale: a.scale,
+                cap: a.softcap,
+                rel: a.rel.map(|r| (r.dim, r.extent)),
+                tau: a.log_scale.filter(|_| a.rel.is_some()),
+                block: 1,
+            };
+            let rel = match &a.rel {
+                Some(r) => Some((REL, self.r.upload("rel_table", r.dim * r.extent)?)),
+                None => None,
+            };
+            let sinks = if a.token_sinks { Some(In::Reg(SINK)) } else { sinks.map(In::Weight) };
+            self.ops.push(Op::Weigh { q: Q, to: A, shape, sinks, rel, adds: None, prompt: a.prompt_kept, latents: false });
+        }
+        if let Some(f) = a.gate_scale {
+            let w = self.squares("g_scale", f, G, nh * vd)?;
+            self.ops.push(w);
+        }
         if let Some(g) = &a.gate {
-            if let Some(n) = &g.norm {
-                self.ops.push(Op::Norm { n: NormW::new(self.r.gpu, n, None, None, vd, nh, nh * vd)?, from: A, to: A });
-            }
-            if g.from == GateFrom::OwnBias {
-                let w = self.r.upload("g_head_bias", nh)?;
-                self.ops.push(Op::Map { m: Map::plain(With::Plus, vd, nh), a: In::Weight(w), b: Some(G), to: G, n: nh * vd });
-            }
-            let each = if g.from == GateFrom::Head { vd } else { 1 };
-            self.map(Map { through: Through::of(g.act, None)?, ..Map::plain(With::Times, each, 0) }, G, Some(A), A, nh * vd);
+            self.out_gate(g, nh, vd, A)?;
+        }
+        if let Some(n) = &a.o_norm {
+            self.ops.push(Op::Norm { n: NormW::new(self.r.gpu, n, None, None, nh * vd, 1, nh * vd)?, from: A, to: A });
         }
         self.products(&[("o", d, nh * vd, A, O)])?;
+        match &a.conv {
+            Some(c) => {
+                self.conv_residual(c, "o_conv", d, O, AFTER)?;
+                Ok(AFTER)
+            }
+            None => Ok(O),
+        }
+    }
+
+    /// The output gate `g` of `nh` heads of `vd` values in `a`, its values in G.
+    fn out_gate(&mut self, g: &OutGate, nh: usize, vd: usize, a: Reg) -> Result<()> {
+        if let Some(n) = &g.norm {
+            self.ops.push(Op::Norm { n: NormW::new(self.r.gpu, n, None, None, vd, nh, nh * vd)?, from: a, to: a });
+        }
+        if g.from == GateFrom::OwnBias {
+            let w = self.r.upload("g_head_bias", nh)?;
+            self.ops.push(Op::Map { m: Map::plain(With::Plus, vd, nh), a: In::Weight(w), b: Some(G), to: G, n: nh * vd });
+        }
+        let each = if g.from == GateFrom::Head { vd } else { 1 };
+        self.map(Map { through: Through::of(g.act, None)?, ..Map::plain(With::Times, each, 0) }, G, Some(a), a, nh * vd);
+        Ok(())
+    }
+
+    /// The `n` values of `x` times the weight `role`, each times `f`.
+    fn factors(&mut self, role: &str, f: f32, x: Reg, n: usize) -> Result<Op> {
+        let w: Vec<f32> = self.r.vector(role, n)?.iter().map(|w| w * f).collect();
+        Ok(Op::Map { m: Map::plain(With::Times, 1, n), a: In::Weight(self.r.gpu.upload(&w)?), b: Some(x), to: x, n })
+    }
+
+    /// The `n` values of `x` times the square of the weight `role` times `f`.
+    fn squares(&mut self, role: &str, f: f32, x: Reg, n: usize) -> Result<Op> {
+        let w: Vec<f32> = self.r.vector(role, n)?.iter().map(|w| (w * f) * (w * f)).collect();
+        Ok(Op::Map { m: Map::plain(With::Times, 1, n), a: In::Weight(self.r.gpu.upload(&w)?), b: Some(x), to: x, n })
+    }
+
+    /// `channels` channels of `from` through the convolution with its residual whose taps are `role`, into `to`.
+    fn conv_residual(&mut self, c: &ConvRes, role: &str, channels: usize, from: Reg, to: Reg) -> Result<()> {
+        let s = ConvShape { channels, taps: c.taps, act: 0, residual: Some(c.divisor(false)) };
+        let (w, state) = (self.r.upload(role, channels * c.taps)?, self.state(s.state()));
+        self.ops.push(Op::Conv { c: s, w, bias: None, own: None, from, to, state });
+        Ok(())
+    }
+
+    /// The keys or the values `from` through their dynamic convolution: the static taps `role` [taps, channels], the token's own first, beside each token's taps
+    /// a head in `taps`.
+    fn conv_dynamic(&mut self, c: &ConvRes, role: &str, (heads, each): (usize, usize), taps: Reg, from: Reg, to: Reg) -> Result<()> {
+        let (channels, k) = (heads * each, c.taps);
+        let s = ConvShape { channels, taps: k, act: 0, residual: Some(c.divisor(true)) };
+        let w = self.r.vector(role, channels * k)?;
+        // (a channel's taps together, the oldest first, as the kernel reads them)
+        let w: Vec<f32> = (0..channels * k).map(|i| w[(k - 1 - i % k) * channels + i / k]).collect();
+        let (w, state) = (self.r.gpu.upload(&w)?, self.state(s.state()));
+        self.ops.push(Op::Conv { c: s, w, bias: None, own: Some((taps, heads)), from, to, state });
+        Ok(())
+    }
+
+    /// A latent attention, absorbed: the queries carried over to the key-value latents by the transpose of each head's part of `kv_b`, the attention over the
+    /// latents a sequence keeps (with the shared key part after each), the weighed latents through the values' part of `kv_b`.
+    fn latent(&mut self, a: &Mla, h: Reg) -> Result<Reg> {
+        let (nh, kr, nope, rd, vd, d) = (a.heads, a.kv_lora, a.nope, a.rope_dim, a.v_dim, self.d);
+        let (qw, wide) = (nope + rd, kr + rd);
+        let from = a.gate.map(|g| g.from);
+        let joint = from == Some(GateFrom::InQuery);
+        let own = a.kv_from.is_none();
+        let gpu = self.r.gpu;
+        // (each head's queries, and its gate's values after them where they are one product)
+        let head = qw + if joint { vd } else { 0 };
+        let queries = if joint { JOINT } else { Q };
+        let mut first: Vec<Prod> = Vec::new();
+        match a.q_lora {
+            Some(r) => first.push(("q_a", r, d, h, SH)),
+            None if joint || a.q_raw || from == Some(GateFrom::Latent) => return err("a query latent's gate or raw form on queries that have no latent"),
+            None => first.push(("q", nh * head, d, h, queries)),
+        }
+        if own {
+            first.push(("kv_a", wide, d, h, K));
+        }
+        match from {
+            Some(GateFrom::Own | GateFrom::OwnBias) => first.push(("g", nh * vd, d, h, G)),
+            Some(GateFrom::Head) => first.push(("g", nh, d, h, G)),
+            None | Some(GateFrom::InQuery | GateFrom::Latent) => {}
+        }
+        self.products(&first)?;
+        let (fq, fkv) = a.lora_scales.unwrap_or((1.0, 1.0));
+        if let Some(r) = a.q_lora {
+            let w = self.r.opt("q_a_norm");
+            self.ops.push(Op::Norm { n: NormW::new(gpu, &a.q_norm, w, None, r, 1, r).map_err(|e| e.context("q_a_norm"))?, from: SH, to: QL });
+            // (a gate of the latent reads it before its factor)
+            if from == Some(GateFrom::Latent) {
+                self.products(&[("g", nh * vd, r, QL, G)])?;
+            }
+            if fq != 1.0 {
+                self.map(Map::alone(Through::ITSELF, 0, fq), QL, None, QL, r);
+            }
+            if a.q_raw {
+                let part = |from: Reg, at: usize| Op::Part { from: (from, r, 0), to: (LZ, 2 * r, at), many: 1, wide: r };
+                self.ops.push(Op::Beside(vec![part(QL, 0), part(SH, r)]));
+                self.products(&[("q_b", nh * head, 2 * r, LZ, queries)])?;
+            } else {
+                self.products(&[("q_b", nh * head, r, QL, queries)])?;
+            }
+        }
+        if joint {
+            let part = |at: usize, wide: usize, to: Reg| Op::Part { from: (JOINT, head, at), to: (to, wide, 0), many: nh, wide };
+            self.ops.push(Op::Beside(vec![part(0, qw, Q), part(qw, vd, G)]));
+        }
+        let rope = match &a.rope {
+            Some(r) if rd > 0 => {
+                let (mut inv, af) = crate::runtime::reference::rope::inv_freq(r);
+                if a.rope_learned {
+                    let alpha = self.r.vector("rope_alpha", inv.len())?;
+                    inv.iter_mut().zip(alpha).for_each(|(f, a)| *f *= a.exp());
+                }
+                Some(Arc::new(RopeW { inv: gpu.upload(&inv)?, dim: r.dim as u32, style: (r.style == RopeStyle::Interleaved) as u32, af }))
+            }
+            _ => None,
+        };
+        // (the queries' part with positions and the shared key part, each turned apart from the rest of its row)
+        if rd > 0 {
+            let mut apart = vec![Op::Part { from: (Q, qw, nope), to: (TURNED, rd, 0), many: nh, wide: rd }];
+            if own {
+                apart.push(Op::Part { from: (K, wide, kr), to: (V, rd, 0), many: 1, wide: rd });
+            }
+            self.beside(apart);
+        }
+        if own {
+            let w = self.r.opt("kv_a_norm");
+            let mut norms = vec![Op::Norm { n: NormW::new(gpu, &a.kv_norm, w, None, kr, 1, wide).map_err(|e| e.context("kv_a_norm"))?, from: K, to: K }];
+            if let (Some(n), true) = (&a.k_rope_norm, rd > 0) {
+                let w = self.r.vector("k_rope_norm", rd)?;
+                norms.push(Op::Norm { n: NormW::new(gpu, n, Some(w), None, rd, 1, rd)?, from: V, to: V });
+            }
+            self.beside(norms);
+        }
+        if let Some(r) = &rope {
+            let mut turns = vec![Op::Turn { x: TURNED, heads: nh, hd: rd, r: r.clone() }];
+            if own {
+                turns.push(Op::Turn { x: V, heads: 1, hd: rd, r: r.clone() });
+            }
+            self.beside(turns);
+        }
+        let m = self.r.dense("kv_b", nh * (nope + vd), kr)?;
+        let carried = HeadsShape { heads: nh, rows: nope + vd, at: 0, take: nope, turned: true, from: qw, to: wide };
+        let mut over = vec![Op::Heads { h: carried, m: m.clone(), from: Q, to: OVER }];
+        if own && fkv != 1.0 {
+            let w: Vec<f32> = (0..wide).map(|i| if i < kr { fkv } else { 1.0 }).collect();
+            over.push(Op::Map { m: Map::plain(With::Times, 1, wide), a: In::Weight(gpu.upload(&w)?), b: Some(K), to: K, n: wide });
+        }
+        self.beside(over);
+        if rd > 0 {
+            let mut join = vec![Op::Part { from: (TURNED, rd, 0), to: (OVER, wide, kr), many: nh, wide: rd }];
+            if own {
+                join.push(Op::Part { from: (V, rd, 0), to: (K, wide, kr), many: 1, wide: rd });
+            }
+            self.beside(join);
+        }
+        if a.pos_scale {
+            let mut s = self.r.vector("q_scale_s", nh)?;
+            s.extend(self.r.vector("q_scale_b", nh)?);
+            self.ops.push(Op::ByPos { by: ByPos::Heads(gpu.upload(&s)?), x: OVER, heads: nh, hd: wide });
+        }
+        match a.kv_from {
+            Some(j) => self.kv_from = Some(j),
+            None => {
+                self.kv = Some((1, wide, 0));
+                self.ops.push(Op::Keep { k: K, v: K, kv: 1, hd: wide, vd: 0 });
+            }
+        }
+        let sinks = if a.sinks { Some(In::Weight(self.r.upload("sinks", nh)?)) } else { None };
+        let shape = AttendShape {
+            heads: nh,
+            kv: 1,
+            hd: wide,
+            vd: kr,
+            kw: wide,
+            vw: wide,
+            window: a.window.unwrap_or(0),
+            scale: a.scale,
+            cap: None,
+            rel: None,
+            tau: None,
+            block: 1,
+        };
+        self.ops.push(Op::Weigh { q: OVER, to: LZ, shape, sinks, rel: None, adds: None, prompt: false, latents: true });
+        let values = HeadsShape { heads: nh, rows: nope + vd, at: nope, take: vd, turned: false, from: kr, to: vd };
+        self.ops.push(Op::Heads { h: values, m, from: LZ, to: A });
+        let mut out = A;
+        if let Some(mix) = self.head_mix(nh, a.head_mix, a.mix_whole)? {
+            self.ops.push(Op::MixHeads { m: mix, heads: nh, d: vd, from: A, to: AFTER });
+            out = AFTER;
+        }
+        if let Some(g) = &a.gate {
+            self.out_gate(g, nh, vd, out)?;
+        }
+        self.products(&[("o", d, nh * vd, out, O)])?;
         Ok(O)
+    }
+
+    /// The heads' mix I + V U^T of a low rank (or as it is held whole), [heads, heads]; None where there is none.
+    fn head_mix(&mut self, nh: usize, rank: usize, whole: bool) -> Result<Option<Buf>> {
+        if whole {
+            return self.r.upload("mix", nh * nh).map(Some);
+        }
+        if rank == 0 {
+            return Ok(None);
+        }
+        let (u, v) = (self.r.vector("mix_u", nh * rank)?, self.r.vector("mix_v", nh * rank)?);
+        let at = |h: usize, g: usize| (0..rank).map(|r| v[h * rank + r] as f64 * u[g * rank + r] as f64).sum::<f64>() + (h == g) as usize as f64;
+        let m: Vec<f32> = (0..nh * nh).map(|i| at(i / nh, i % nh) as f32).collect();
+        self.r.gpu.upload(&m).map(Some)
     }
 
     /// Gated DeltaNet and Kimi delta attention: the queries, keys and values through their convolution and SiLU; the queries and keys at length one; the
@@ -1040,7 +1543,7 @@ impl Make<'_> {
         }
         let c = ConvShape { channels: wide, taps: l.conv, act: 2, residual: None };
         let (w, state) = (self.r.upload("conv", wide * l.conv)?, self.state(c.state()));
-        self.ops.push(Op::Conv { c, w, bias: None, from: JOINT, to: Q, state });
+        self.ops.push(Op::Conv { c, w, bias: None, own: None, from: JOINT, to: Q, state });
         let unit = Norm { kind: NormKind::L2, eps: 1e-6, ..Norm::rms_bare(1e-6) };
         let unit = NormW::new(self.r.gpu, &unit, None, None, s.dk, 2 * s.kh, wide)?;
         let (a_log, dt) = (self.r.upload("a_log", s.vh)?, self.r.upload("dt_bias", s.decays())?);
@@ -1074,7 +1577,7 @@ impl Make<'_> {
         self.ops.push(Op::Beside(vec![part(0, inner, G), part(inner, cd, U), part(inner + cd, m.heads, K)]));
         let c = ConvShape { channels: cd, taps: m.conv, act: 2, residual: None };
         let (w, bias, state) = (self.r.upload("conv", cd * m.conv)?, self.r.upload("conv_bias", cd)?, self.state(c.state()));
-        self.ops.push(Op::Conv { c, w, bias: Some(bias), from: U, to: Q, state });
+        self.ops.push(Op::Conv { c, w, bias: Some(bias), own: None, from: U, to: Q, state });
         let (dt_bias, a_log, dd) = (self.r.upload("dt_bias", m.heads)?, self.r.upload("a_log", m.heads)?, self.r.upload("d", m.heads)?);
         let state = self.state(s.state());
         self.ops.push(Op::Scan { m: s, x: Q, dt: K, dt_bias, a_log, d: dd, to: A, state });
@@ -1096,7 +1599,7 @@ impl Make<'_> {
         let s = ConvShape { channels: d, taps: c.taps, act: 0, residual: None };
         let bias = if self.r.has("conv_bias") { Some(self.r.upload("conv_bias", d)?) } else { None };
         let (w, state) = (self.r.upload("conv", d * c.taps)?, self.state(s.state()));
-        self.ops.push(Op::Conv { c: s, w, bias, from: U, to: A, state });
+        self.ops.push(Op::Conv { c: s, w, bias, own: None, from: U, to: A, state });
         self.map(Map::plain(With::Times, 1, 0), K, Some(A), A, d);
         self.products(&[("o", d, d, A, O)])?;
         Ok(O)
@@ -1160,10 +1663,7 @@ impl Make<'_> {
     /// A feed-forward's output `o` through its short convolution with its residual, where it has one: the register that holds it then.
     fn out_conv(&mut self, c: Option<ConvRes>, o: Reg) -> Result<Reg> {
         let Some(c) = c else { return Ok(o) };
-        let by = if c.scaled { ((c.taps + 1) as f32).sqrt() } else { 1.0 };
-        let s = ConvShape { channels: self.d, taps: c.taps, act: 0, residual: Some(by) };
-        let (w, state) = (self.r.upload("out_conv", self.d * c.taps)?, self.state(s.state()));
-        self.ops.push(Op::Conv { c: s, w, bias: None, from: o, to: AFTER, state });
+        self.conv_residual(&c, "out_conv", self.d, o, AFTER)?;
         Ok(AFTER)
     }
 

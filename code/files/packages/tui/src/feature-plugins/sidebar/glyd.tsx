@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
-import { ask, here, memory, short, where, type Said } from "../../util/glyd"
+import { ask, here, memory, short, shortens, where, type Said } from "../../util/glyd"
 
 const EVERY = 15_000
 
@@ -66,6 +66,7 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
           <Show when={level(said())}>{(name) => <text fg={theme.text.muted}>Level {name()}</text>}</Show>
           <text fg={theme.text.muted}>{here(to()) ? "On this computer" : `On ${new URL(to().base).hostname}`}</text>
           <Show when={memory(said() ?? { state: "silent" })}>{(held) => <text fg={theme.text.muted}>{held()}</text>}</Show>
+          <Show when={shortens(said())}>{(words) => <text fg={theme.text.muted}>{words()}</text>}</Show>
           <Show when={said()?.state === "unloaded"}>
             <text fg={theme.text.muted}>Not in memory: the next message loads it</text>
           </Show>

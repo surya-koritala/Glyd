@@ -82,7 +82,7 @@ impl Map {
     }
 }
 
-/// A norm as `kind_norm` reads it: `kind` 0 RMS, 1 L2, 2 LayerNorm, 3 none; `mode` 0 no weight, 1 times it, 2 times one plus it, 3 the input times one plus it.
+/// A norm as `kind_norm` reads it: `kind` 0 RMS, 1 L2, 2 LayerNorm, 3 none, 4 a row held to the length `eps`, 5 RMS with `eps` outside the root; `mode` 0 no weight, 1 times it, 2 times one plus it, 3 the input times one plus it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NormShape {
     pub dim: usize,
@@ -259,7 +259,7 @@ impl Pass<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn norm(&mut self, x: &Buf, at: usize, w: Option<&Buf>, b: Option<&Buf>, y: &Buf, to: usize, tokens: usize, n: &NormShape) -> Result<()> {
         let inside = n.many.checked_mul(n.dim).is_some_and(|w| w <= n.stride);
-        if n.dim == 0 || n.many == 0 || !inside || n.cycle == 0 || n.kind > 3 || n.mode > 3 || (n.mode != 0) != w.is_some() {
+        if n.dim == 0 || n.many == 0 || !inside || n.cycle == 0 || n.kind > 5 || n.mode > 3 || (n.mode != 0) != w.is_some() {
             return err(format!("Metal kind_norm: {n:?}, a weight: {}", w.is_some()));
         }
         let (all, own) = (sz(&[4, n.stride, tokens]), sz(&[4, n.dim, n.cycle.min(n.many)]));
@@ -273,8 +273,10 @@ impl Pass<'_> {
     }
 
     /// The convolution `c` of one sequence's run: y = its sums over x [tokens, channels] (each the batch's rows, the run's own read and written), taps
-    /// w [channels, taps], a bias a channel where there is one; the state after it kept.
-    pub fn conv(&mut self, c: &ConvShape, x: &Buf, w: &Buf, bias: Option<&Buf>, y: &Buf, s: &Stretch) -> Result<()> {
+    /// w [channels, taps], a bias a channel where there is one; the state after it kept. `own`: each token's taps beside w, [tokens, heads, taps] the latest
+    /// first, one row for all of a head's channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv(&mut self, c: &ConvShape, x: &Buf, w: &Buf, bias: Option<&Buf>, own: Option<(&Buf, usize)>, y: &Buf, s: &Stretch) -> Result<()> {
         let ConvShape { channels, taps, act, residual } = *c;
         if channels == 0 || taps == 0 || !matches!(act, 0 | 2) || residual.is_some_and(|r| r <= 0.0) || std::ptr::eq(x, y) {
             return err(format!("Metal kind_conv: {c:?} (into its own input: {})", std::ptr::eq(x, y)));
@@ -283,10 +285,35 @@ impl Pass<'_> {
         need("kind_conv", &[(x, at, n, "input"), (w, 0, sz(&[4, channels, taps]), "taps"), (y, at, n, "output")])?;
         need("kind_conv", &[(bias.unwrap_or(w), 0, if bias.is_some() { sz(&[4, channels]) } else { 0 }, "bias")])?;
         states("kind_conv", s, c.state())?;
-        let words =
-            [u(channels)?, u(taps)?, u(s.tokens)?, s.fresh as u32, act, bias.is_some() as u32, residual.is_some() as u32, residual.unwrap_or(1.0).to_bits()];
+        let heads = own.map_or(0, |o| o.1);
+        let oa = sz(&[4, s.at, heads, taps]);
+        if let Some((o, heads)) = own {
+            if heads == 0 || channels % heads != 0 {
+                return err(format!("Metal kind_conv: {c:?} with taps of a token's own for {heads} heads"));
+            }
+            need("kind_conv", &[(o, oa, sz(&[4, s.tokens, heads, taps]), "tokens' taps")])?;
+        }
+        let words = [
+            u(channels)?,
+            u(taps)?,
+            u(s.tokens)?,
+            s.fresh as u32,
+            act,
+            bias.is_some() as u32,
+            residual.is_some() as u32,
+            u(heads)?,
+            residual.unwrap_or(1.0).to_bits(),
+        ];
         let wide = channels.div_ceil(LANES);
-        let a = [Arg::At(x, at), Arg::B(w), Arg::B(bias.unwrap_or(w)), Arg::B(s.from), Arg::At(y, at), Arg::Words(&words)];
+        let a = [
+            Arg::At(x, at),
+            Arg::B(w),
+            Arg::B(bias.unwrap_or(w)),
+            Arg::B(s.from),
+            Arg::At(y, at),
+            Arg::Words(&words),
+            own.map_or(Arg::B(w), |o| Arg::At(o.0, oa)),
+        ];
         self.run("kind_conv", &a, (wide, s.tokens, 1))?;
         if taps == 1 {
             return Ok(());

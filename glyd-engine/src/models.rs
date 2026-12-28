@@ -420,7 +420,7 @@ pub fn resolve_args(a: &mut Args) -> Result<(), String> {
                 if let Some(fam) = m.family(&r.family).filter(|f| f.models.len() > 1) {
                     let (c, line) = crate::choose::choose(fam, r.level.as_deref(), a)?;
                     eprintln!("glyd: {line}");
-                    let level = r.level.clone();
+                    let level = r.level.clone().or(c.tag);
                     a.pos[1] = Resolved {
                         name: format!("{}:{}", fam.name, c.picked.size),
                         repo: c.picked.repo,
