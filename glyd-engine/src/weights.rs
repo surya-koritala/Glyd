@@ -295,6 +295,26 @@ pub(crate) fn member_turned(m: &str) -> Option<&str> {
     m.strip_suffix("[T]")
 }
 
+/// The member a pack holds the one matrix `s` of a description as: its tensor; of one the release stores turned, or with its rows two halves interleaved, the
+/// matrix as the product reads it (`turned_member`, `halves_member`). None for a matrix of several tensors.
+#[cfg(any(target_os = "macos", all(test, feature = "dev")))]
+pub(crate) fn member_of(s: &crate::runtime::describe::Source) -> Option<std::borrow::Cow<'_, str>> {
+    use crate::runtime::describe::Source;
+    match s {
+        Source::Tensor(n) | Source::RowsOf(n, _) => Some(n.into()),
+        Source::Transposed(n) => Some(turned_member(n).into()),
+        Source::Deinterleaved(n) => Some(halves_member(n).into()),
+        Source::Rows(_) | Source::Experts(_) => None,
+    }
+}
+
+/// The member a save's glyd.json names as the tensor `t`: the packer writes each as a module's weight, `MEMBER.weight`, one with a mark of its own at its end
+/// (stored turned, its rows halves or a part of a stack's) too.
+#[cfg(any(target_os = "macos", all(test, feature = "dev")))]
+pub(crate) fn saved_member(t: &str) -> &str {
+    t.strip_suffix(".weight").filter(|m| m.ends_with(']')).unwrap_or(t)
+}
+
 /// The [rows, cols] of the matrix an item's member stands for, by the shapes of the tensors it reads (`dims`): a tensor's own where it is a matrix; rows
 /// `a..b` of a tensor seen as a matrix of its last dimension's columns (`rows_member`: of a 2-D one, or of a stack of experts' [experts, rows, cols], an
 /// expert's rows), those rows; a member stored turned (`turned_member`, of a tensor or of rows of one) its stored shape turned; one whose rows are two

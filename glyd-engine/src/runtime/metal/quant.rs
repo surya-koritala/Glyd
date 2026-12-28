@@ -34,7 +34,7 @@ pub enum Fmt {
     /// Penguin's 12-bit layout.
     Twelve,
     /// The row layouts of six, five and four bits (i6r, i5r, i4r): the pack is the linear's weight turned, one input's weights to every output a row;
-    /// `QMat::rows` and `cols` are the linear's (outputs, inputs), the pack's turned.
+    /// `QMat::rows` and `cols` are the linear's (outputs, inputs), the pack's turned; of several experts' (`QMat::stack`), each one's pack after another.
     Rows(u32),
 }
 
@@ -80,6 +80,8 @@ pub struct QMat {
     words: [u32; 3],
     /// `in_halves` of a block layout of the kernels made for speed; false of any other.
     halves: bool,
+    /// The experts whose packs follow one another in a row layout, each of `rows / stack` outputs; 1 of any other, whose rows are one matrix's end to end.
+    stack: usize,
 }
 
 /// The refusal of a pack, in words.
@@ -136,7 +138,7 @@ impl QMat {
             pack::INT3_TAG => Fmt::Int3,
             pack::TIERED_TAG => Fmt::Tiered,
             pack::COMPACT_TAG => Fmt::Compact,
-            t @ (pack::INT6_ROW_TAG | pack::INT5_ROW_TAG | pack::INT4_ROW_TAG) => return Self::of_rows(gpu, p, pack::rows_bits(t).unwrap_or(4)),
+            t @ (pack::INT6_ROW_TAG | pack::INT5_ROW_TAG | pack::INT4_ROW_TAG) => return Self::of_rows(gpu, p, pack::rows_bits(t).unwrap_or(4), 1),
             t => {
                 return no(format!(
                     "of the layout numbered {t}: the Metal backend reads the block layouts (six to three bits, and the row ones), penguin's and the compact one"
@@ -178,13 +180,17 @@ impl QMat {
             _ => gpu.buffer(4)?,
         };
         let halves = matches!(fmt, Fmt::Int6 | Fmt::Int5 | Fmt::Int4) && in_halves(&p.blocks, fmt.code());
-        Ok(QMat { fmt, rows: p.rows, cols: p.cols, data: gpu.upload(&p.data)?, aux: gpu.upload(&p.blocks)?, base, words, halves })
+        Ok(QMat { fmt, rows: p.rows, cols: p.cols, data: gpu.upload(&p.data)?, aux: gpu.upload(&p.blocks)?, base, words, halves, stack: 1 })
     }
 
     /// A pack in a row layout of `bits` (pack::pack_rows: P [R, C], the linear [C, R] turned), held to its shape (columns of runs of 32, each row
-    /// `pack::rows_stride` bytes, a bf16 scale a run of a row) and put on the GPU as the linear [C, R].
-    fn of_rows(gpu: &Gpu, p: &Tiered, bits: u32) -> Result<QMat> {
+    /// `pack::rows_stride` bytes, a bf16 scale a run of a row) and put on the GPU as the linear [C, R]; or `stack` experts' packs, one's rows after
+    /// another's, as their linears [C, R / stack] end to end.
+    pub fn of_rows(gpu: &Gpu, p: &Tiered, bits: u32, stack: usize) -> Result<QMat> {
         let (r, c) = (p.rows, p.cols);
+        if stack == 0 || r % stack != 0 || c.checked_mul(stack).is_none_or(|n| n > u32::MAX as usize) {
+            return no(format!("in a row layout of [{r}, {c}] for {stack} experts"));
+        }
         if r == 0 || c == 0 || c % 32 != 0 || r > u32::MAX as usize || c > u32::MAX as usize {
             return no(format!("in a row layout of [{r}, {c}]: columns of runs of 32"));
         }
@@ -195,13 +201,14 @@ impl QMat {
         let fmt = Fmt::Rows(bits);
         Ok(QMat {
             fmt,
-            rows: c,
-            cols: r,
+            rows: c * stack,
+            cols: r / stack,
             data: gpu.upload(&p.data)?,
             aux: gpu.upload(&p.blocks)?,
             base: gpu.buffer(4)?,
             words: [stride as u32, 0, 0],
             halves: false,
+            stack,
         })
     }
 
@@ -221,7 +228,7 @@ impl QMat {
         }
         let exc = if p.exc.is_empty() { gpu.buffer(4)? } else { gpu.upload(&p.exc)? };
         let (data, base) = (gpu.upload(&p.data)?, gpu.upload(&p.exc_base)?);
-        Ok(QMat { fmt: Fmt::Twelve, rows: p.rows, cols: p.cols, data, aux: exc, base, words: [p.sym[0], 0, 0], halves: false })
+        Ok(QMat { fmt: Fmt::Twelve, rows: p.rows, cols: p.cols, data, aux: exc, base, words: [p.sym[0], 0, 0], halves: false, stack: 1 })
     }
 
     /// The bytes the pack holds on the GPU.
@@ -235,13 +242,13 @@ impl QMat {
 
     /// The pack as the format kernels' launchers take it (`Pass::gq_product` and its kin hold each of its buffers to its shape's reach).
     fn pack(&self) -> PackRef<'_> {
-        let QMat { fmt, rows, cols, ref data, ref aux, ref base, words, halves } = *self;
+        let QMat { fmt, rows, cols, ref data, ref aux, ref base, words, halves, .. } = *self;
         PackRef { data, aux, base, fmt: fmt.code(), words, rows, cols, halves }
     }
 
-    /// A row layout's pack: P [inputs, outputs], the linear turned.
+    /// A row layout's pack: P [inputs, outputs], the linear turned (`stack` of them, one after another).
     fn rows_ref(&self, bits: u32) -> RowsRef<'_> {
-        RowsRef { data: &self.data, blocks: &self.aux, bits, r: self.cols, c: self.rows }
+        RowsRef { data: &self.data, blocks: &self.aux, bits, r: self.cols * self.stack, c: self.rows / self.stack }
     }
 
     /// `in_halves`, as it was found when the pack was made.
@@ -263,7 +270,7 @@ impl QMat {
         }
         self.held()?;
         match self.fmt {
-            Fmt::Rows(bits) if row0 == 0 && n == self.rows => p.gq_rows(&self.rows_ref(bits), Some((x, y, tokens)), None),
+            Fmt::Rows(bits) if row0 == 0 && n == self.rows && self.stack == 1 => p.gq_rows(&self.rows_ref(bits), Some((x, y, tokens)), None),
             Fmt::Rows(_) => err("Metal: a row layout's product of some of its outputs: the Metal backend multiplies all of them"),
             _ => p.gq_product(x, &self.pack(), y, tokens, row0, n),
         }
@@ -276,11 +283,12 @@ impl QMat {
         if of.n == 0 {
             return Ok(());
         }
-        if matches!(self.fmt, Fmt::Rows(_)) {
-            return err("Metal: a gather of experts in a row layout, which the Metal backend does not run");
-        }
         self.held()?;
-        p.gq_gather(x, &self.pack(), y, of)
+        match self.fmt {
+            Fmt::Rows(bits) if self.stack == of.experts => p.gq_rows_gather(x, &self.rows_ref(bits), y, of),
+            Fmt::Rows(_) => err(format!("Metal: a gather of {} experts of a row layout's {}", of.experts, self.stack)),
+            _ => p.gq_gather(x, &self.pack(), y, of),
+        }
     }
 
     /// Whether the pack is in a block layout: every weight's code and scale at a place its row and column give.
@@ -307,11 +315,12 @@ impl QMat {
     /// launch from ever reading past them should that change).
     fn held(&self) -> Result<()> {
         if let Fmt::Rows(bits) = self.fmt {
-            let stride = pack::rows_stride(bits, self.rows);
-            let ok = self.words[0] as usize == stride && self.data.bytes() >= self.cols * stride && self.aux.bytes() >= self.cols * (self.rows / 32) * 2;
-            return match ok && self.rows % 32 == 0 {
+            let RowsRef { r, c, .. } = self.rows_ref(bits);
+            let stride = pack::rows_stride(bits, c);
+            let ok = self.words[0] as usize == stride && self.data.bytes() >= r * stride && self.aux.bytes() >= r * (c / 32) * 2;
+            return match ok && c % 32 == 0 {
                 true => Ok(()),
-                false => err(format!("Metal: a row-layout pack of [{}, {}] whose buffers are shorter than its rows", self.cols, self.rows)),
+                false => err(format!("Metal: a row-layout pack of [{r}, {c}] whose buffers are shorter than its rows")),
             };
         }
         let steps = self.steps();
@@ -627,8 +636,8 @@ mod tests {
         }
     }
 
-    /// The experts' gather: 6 experts' [128, 256] matrices end to end in each format and as 16- and 32-bit values, 5 tokens with 3 experts each (one
-    /// pair's expert past the last): each pair's rows are its token times its expert's matrix (1e-5 of the largest magnitude), the stray pair's zeros;
+    /// The experts' gather: 6 experts' [128, 256] matrices end to end in each format, in the row layouts (each expert's turned) and as 16- and 32-bit
+    /// values, 5 tokens with 3 experts each (one pair's expert past the last): each pair's rows are its token times its expert's matrix (1e-5 of the largest magnitude), the stray pair's zeros;
     /// a gather whose ids or output are short, or whose experts do not divide the pack's rows, is refused.
     #[test]
     fn the_experts_gather_on_metal_is_each_experts_product() {
@@ -651,6 +660,16 @@ mod tests {
         let values: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
         all.push(("bf16", Lin::Dense(Mat::new(&g, e * o, k, &values).unwrap()), w.clone()));
         all.push(("f32", Lin::Dense(Mat { buf: g.upload(&values).unwrap(), rows: e * o, cols: k, bf16: false }), w.clone()));
+        // (a row layout's: each expert's matrix turned, [k, o], one after another)
+        let turned: Vec<u16> = w.chunks(o * k).flat_map(|m| pack::transpose(m, o, k)).collect();
+        for (what, bits) in [("int6 rows", 6), ("int5 rows", 5), ("int4 rows", 4)] {
+            let p = pack::pack_rows_checked(bits, &turned, e * k, o).unwrap();
+            let mut back = vec![0u16; e * o * k];
+            assert!(pack::unpack_rows(&p, &mut back));
+            let m = QMat::of_rows(&g, &p, bits, e).unwrap();
+            assert_eq!((m.rows, m.cols), (e * o, k));
+            all.push((what, whole(m), back.chunks(o * k).flat_map(|m| pack::transpose(m, k, o)).collect()));
+        }
         let plan = Plan::new(&g, tokens * topk).unwrap();
         let of = |ids, n, experts| Pairs { ids, plan: Some(&plan), n, experts, topk: 3, each: 3 };
         for (what, m, cpu) in &all {
@@ -674,13 +693,16 @@ mod tests {
             assert!(worst <= 1e-5, "{what}: the gather off each expert's product by {worst:.2e}");
             println!("{what}: the gather of {} pairs off each expert's product by {worst:.2e}", tokens * topk);
         }
-        let m = &all[0].1;
         let mut p = g.pass().unwrap();
         let short = g.buffer(4 * (tokens * topk - 1)).unwrap();
-        assert!(m.gather(&mut p, &xb, &g.buffer(4 * tokens * topk * o).unwrap(), &of(&short, tokens * topk, e)).is_err());
-        assert!(m.gather(&mut p, &xb, &g.buffer(4 * tokens * topk * o - 4).unwrap(), &of(&ib, tokens * topk, e)).is_err());
-        assert!(m.gather(&mut p, &xb, &g.buffer(4 * tokens * topk * o).unwrap(), &of(&ib, tokens * topk, 5)).is_err());
-        assert!(m.gather(&mut p, &g.buffer(4 * tokens * k - 4).unwrap(), &g.buffer(4 * tokens * topk * o).unwrap(), &of(&ib, tokens * topk, e)).is_err());
+        for (what, m, _) in [&all[0], &all[all.len() - 1]] {
+            let mut to = |x: &Buf, bytes: usize, of: Pairs| m.gather(&mut p, x, &g.buffer(bytes).unwrap(), &of).is_err();
+            let out = 4 * tokens * topk * o;
+            assert!(to(&xb, out, of(&short, tokens * topk, e)), "{what}: a list of experts too short");
+            assert!(to(&xb, out - 4, of(&ib, tokens * topk, e)), "{what}: an output too short");
+            assert!(to(&xb, out, of(&ib, tokens * topk, 5)), "{what}: another number of experts");
+            assert!(to(&g.buffer(4 * tokens * k - 4).unwrap(), out, of(&ib, tokens * topk, e)), "{what}: an input too short");
+        }
         p.wait().unwrap();
     }
 
