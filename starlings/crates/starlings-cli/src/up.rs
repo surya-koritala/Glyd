@@ -2769,8 +2769,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             SocketAddr::new(host, registry_port())
         );
         (me, standby, level) = (0, o.standby, o.level.clone());
-        let name = || o.cluster.clone().unwrap_or_else(crate::nearby::own_name);
-        (announced, moved) = (o.announce.then(name), false);
+        let called = || o.cluster.clone().unwrap_or_else(crate::nearby::own_name);
+        (announced, moved) = (o.announce.then(called), false);
         if let Some(standby) = standby {
             println!(
                 "  standby  machine {}: it is given a copy of this machine's part in the cluster, \
