@@ -5530,7 +5530,8 @@ pub mod sizing {
         if crate::weights::smallest_is_fastest(cc) {
             return (Layout::Tiered, "Ada: mma, the smallest layout, is as fast as mma12 (measured)".to_string());
         }
-        if cc.0 < 8 {
+        // (measured on NVIDIA's compute capabilities 8.0, 8.6 and 9.0; AMD's generations have numbers of their own, some of them the same)
+        if crate::vendor::amd() || !(8..=9).contains(&cc.0) {
             return (Layout::Twelve, "mma12, as on every GPU but Ada (not measured on this one)".to_string());
         }
         (Layout::Twelve, "mma12, the faster layout, on this GPU (measured)".to_string())
@@ -10783,6 +10784,10 @@ pub mod sizing {
             assert!(why.contains("only the mma layout fits"), "{why}");
             // neither fits (a 32B model on that A10): the GPU's own layout, and the fit check refuses the model
             assert_eq!(best_layout((8, 6), 24 * gib, 64_000_000_000, 1_000_000).0, Layout::Twelve);
+            // (and says "measured" only of a GPU whose kind was)
+            for (cc, measured) in [((8, 0), true), ((8, 6), true), ((9, 0), true), ((7, 5), false), ((10, 0), false), ((12, 0), false)] {
+                assert_eq!(best_layout(cc, 80 * gib, m, 1_000_000).1.ends_with("on this GPU (measured)"), measured, "{cc:?}");
+            }
             // the knob: only Ada has the smallest layout as the fastest
             assert!(smallest_is_fastest((8, 9)) && !smallest_is_fastest((8, 0)) && !smallest_is_fastest((9, 0)) && !smallest_is_fastest((8, 6)));
         }

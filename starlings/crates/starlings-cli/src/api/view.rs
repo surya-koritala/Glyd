@@ -407,6 +407,7 @@ mod tests {
             fresh_links: 0,
             duty,
             presence: None,
+            at: None,
         }
     }
     fn node(k: u8) -> NodeId {

@@ -15,7 +15,7 @@ use starlings_protocol::{
 };
 use std::{
     collections::BTreeMap,
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -59,6 +59,9 @@ pub struct NodeSummary {
     /// Whether the machine is heard, how long it was away and why (`presence`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<crate::Presence>,
+    /// Where the machine says its stage listens now (`RegistryClient::stands_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<IpAddr>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +131,9 @@ struct Heartbeat {
     /// absent where it asks for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
+    /// This machine's address for the others, which may be another one than when it joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<IpAddr>,
     /// What this machine says of itself for the people who run the cluster (`MachineFacts`), now
     /// and then. Read apart from the rest: facts that cannot be read are no reason to take the
     /// machine for gone.
@@ -246,6 +252,8 @@ pub(crate) struct Registry {
     pub waiting: Option<crate::standby::Waiting>,
     pub superseded: bool,
     pub asked: crate::standby::Asked,
+    /// Where each says that it is.
+    pub places: BTreeMap<NodeId, IpAddr>,
     /// Which machines are there, and when the time was last counted for them.
     pub presences: Presences,
     pub passed: Instant,
@@ -288,6 +296,7 @@ impl Registry {
             waiting: None,
             superseded: false,
             asked: Default::default(),
+            places: BTreeMap::new(),
             presences: Presences::default(),
             passed: Instant::now(),
         })
@@ -314,6 +323,7 @@ impl Registry {
             waiting: Some(Default::default()),
             superseded: false,
             asked: Default::default(),
+            places: BTreeMap::new(),
             presences: Presences::default(),
             passed: Instant::now(),
         })
@@ -726,6 +736,11 @@ impl Authority {
                     }
                 }),
                 presence: registry.presences.of(member.node).filter(|_| !revoked),
+                at: registry
+                    .places
+                    .get(&member.node)
+                    .copied()
+                    .filter(|_| !revoked),
             });
         }
         Ok(nodes)
@@ -1051,6 +1066,16 @@ impl PendingHeartbeat {
                     };
                     let node = self.member.node;
                     registry.presences.heard(node, self.connection, word);
+                    // (a worker's own word: `up` plans with it, and what connects there holds
+                    // the other end to this machine's key. One no cluster can be at is passed over)
+                    let at = self.request.at.filter(|ip| {
+                        self.member.role == Role::Worker
+                            && crate::network::local_address((*ip, 1).into(), false)
+                    });
+                    match at {
+                        Some(at) => registry.places.insert(node, at),
+                        None => registry.places.remove(&node),
+                    };
                     Ok(reply)
                 })?;
                 reply_step(trace, "policy_reconcile", || state.reconcile())?;
@@ -1235,6 +1260,12 @@ impl RegistryFence {
         Ok(())
     }
 }
+/// Whether the coordinator that the machine of `state` enrolled with is at `address` now, where it
+/// takes heartbeats: it proves its key there, before this machine shows its own. Nothing is asked.
+pub fn coordinator_answers(state: &PrivateDir, address: SocketAddr) -> bool {
+    crate::network::local_address(address, false)
+        && crate::passed::coordinator(state, address, ALPN).is_ok()
+}
 /// One polling worker owns its protected fence file and independent process lock.
 /// No credentials, invitation secrets or resource contents are included in status output.
 pub struct RegistryClient {
@@ -1259,6 +1290,7 @@ pub struct RegistryClient {
     /// computer slept, or did not get to asking, is no silence of the coordinator's.
     holds: Option<String>,
     copy: Option<Vec<u8>>,
+    at: Option<IpAddr>,
     /// What to say of this machine with the next heartbeat (`say`), whether the last ones that
     /// said it got no answer, and how often one that said nothing then got one.
     facts: Option<serde_json::Value>,
@@ -1328,6 +1360,7 @@ impl RegistryClient {
             notice: None,
             holds: None,
             copy: None,
+            at: None,
             facts: None,
             unanswered: false,
             facts_refused: 0,
@@ -1409,6 +1442,10 @@ impl RegistryClient {
         self.next_route = 0;
         Ok(())
     }
+    /// Tells the coordinator with each heartbeat where this machine is for the others.
+    pub fn stands_at(&mut self, at: Option<IpAddr>) {
+        self.at = at;
+    }
     /// No sample means no schedulable inference capacity. Call at most once every two seconds.
     pub fn heartbeat(&mut self, sample: Option<ResourceSample>) -> Result<()> {
         if self.fence.lock()?.routes.is_empty() {
@@ -1470,6 +1507,7 @@ impl RegistryClient {
                 .filter(|silent| *silent >= REGISTRY_TTL)
                 .map(|silent| silent.as_millis().try_into().unwrap_or(u32::MAX)),
             copy: self.holds.clone(),
+            at: self.at,
             facts: self.facts.take(),
         };
         // (a sample is worth more than facts: where a record cannot hold both, the facts wait)
@@ -1709,6 +1747,7 @@ mod tests {
             notice: None,
             silent_ms: None,
             copy: None,
+            at: None,
             facts: None,
         }
     }
@@ -3033,6 +3072,90 @@ mod tests {
             let _ = send(&mut wire, &request(authority.registry_epoch().unwrap()));
             assert!(task.join().unwrap().is_err());
         });
+    }
+    /// The machine that asks at `listener`. One that hangs up without a word is none, and none is
+    /// waited for without an end.
+    fn asks_at(listener: &PeerListener) -> crate::IncomingPeer {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(peer) = listener.try_accept().unwrap() {
+                return peer;
+            }
+            assert!(Instant::now() < until, "no machine asked here within 10 s");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// A machine says where it is with its heartbeat, and may say it anew; a word that no machine
+    /// of a cluster can mean counts as none.
+    #[test]
+    fn a_machine_says_where_it_is_and_only_a_private_address_counts() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "moving-worker");
+        let at = "127.0.0.1:9741".parse().unwrap();
+        authority
+            .invite(&files, "moving", at, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "moving").unwrap();
+        let device = path.parent().unwrap().join("device");
+        let mut client = RegistryClient::open(&device, worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        // (one address is admitted so often a second at a listener, so each time has its own)
+        let mut says = |ip: Option<&str>| {
+            let listener =
+                PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default())
+                    .unwrap();
+            let route = listener.local_addr().unwrap();
+            client.configure_routes(vec![route], None).unwrap();
+            client.stands_at(ip.map(|ip| ip.parse().unwrap()));
+            thread::scope(|s| {
+                let reader = authority.enrollment_reader().unwrap();
+                s.spawn(|| match asks_at(&listener).registry(reader) {
+                    Ok(RegistryRequest::Heartbeat(pending)) => pending.respond().unwrap(),
+                    _ => panic!("no heartbeat"),
+                });
+                client.heartbeat(None).unwrap();
+            });
+            let at = authority.registry_nodes().unwrap()[0].at;
+            at.map(|ip| ip.to_string())
+        };
+        assert_eq!(says(None), None);
+        assert_eq!(says(Some("192.168.1.7")).as_deref(), Some("192.168.1.7"));
+        assert_eq!(says(Some("fd00::7")).as_deref(), Some("fd00::7"));
+        for no_place in ["8.8.8.8", "0.0.0.0", "224.0.0.1", "2001:db8::1", "fe80::1"] {
+            assert_eq!(says(Some(no_place)), None, "{no_place}");
+        }
+        assert_eq!(says(Some("10.0.0.7")).as_deref(), Some("10.0.0.7"));
+        assert_eq!(says(None), None);
+    }
+    /// A machine that looks for its cluster at another address goes to the coordinator it enrolled
+    /// with and to no other: not to another cluster's, nor to anything that says nothing.
+    #[test]
+    fn only_the_coordinator_a_machine_enrolled_with_answers_at_another_address() {
+        let (_temp, _path, mut authority, files) = setup();
+        let (_other_temp, _other_path, other, _) = setup();
+        let own = enrolled(&mut authority, &files, Role::Worker, "bootstrap.json");
+        own.save(&files, "identity.json").unwrap();
+        authority.start_registry().unwrap();
+        let listen = || {
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
+        };
+        let asked = |authority: &Authority| {
+            let (listener, reader) = (listen(), authority.enrollment_reader().unwrap());
+            let at = listener.local_addr().unwrap();
+            thread::scope(|scope| {
+                // (whoever answers there reads what a machine would have sent it)
+                scope.spawn(move || asks_at(&listener).registry(reader).err());
+                coordinator_answers(&files, at)
+            })
+        };
+        assert!(asked(&authority));
+        assert!(!asked(&other));
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!coordinator_answers(&files, mute.local_addr().unwrap()));
+        assert!(!coordinator_answers(
+            &files,
+            "8.8.8.8:9741".parse().unwrap()
+        ));
     }
     #[test]
     fn explicit_routes_fall_back_without_trusting_another_coordinator() {

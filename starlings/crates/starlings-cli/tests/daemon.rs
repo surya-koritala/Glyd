@@ -7790,6 +7790,15 @@ fn pipeline_fake_engine_a_lost_machine_is_planned_without_and_with_again() {
     onboarding_with(3, Tamper::Lost);
 }
 
+/// #200: a machine that comes back under another address is told from its key and planned with
+/// there; and the others find the first machine where it has another one.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; three interactive processes"]
+fn pipeline_fake_engine_a_machine_under_another_address_is_found_and_served_with() {
+    onboarding_with(3, Tamper::Moves);
+}
+
 /// #200: a saved cluster of three starts again, the last machine 45 s after the others, which is
 /// longer than one whose program ended is waited for, and then it loads for 45 s. Until it starts
 /// the second one is ready and reaches none of its eight places. All three serve, and each loads
@@ -7958,6 +7967,89 @@ fn lose_a_machine<P>(
         assert!(Instant::now() < deadline, "not served again: {}", ask());
         thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// `Tamper::Moves`'s part once three machines serve: `second` starts machine 2 at an address,
+/// `first` the first one in place of the one that runs.
+#[cfg(all(feature = "test-backend", unix))]
+fn move_machines<P>(
+    peers: &mut [(P, PathBuf)],
+    up: P,
+    (state, lost): (&Path, &Path),
+    up_log: &Path,
+    chat: impl Fn(&str, u32) -> String,
+    daemons: impl Fn() -> String,
+    (second, first): (impl Fn(&Path, &str) -> P, impl Fn(P, &'static str) -> P),
+) {
+    let logs = [up_log.to_owned(), peers[0].1.clone(), peers[1].1.clone()];
+    let said = |machine: usize, words: &str| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !log_text(&logs[machine]).contains(words) {
+            assert!(
+                Instant::now() < deadline,
+                "machine {} never said {words:?}\n{}",
+                machine + 1,
+                logs.each_ref().map(log_text).join("\n== next\n")
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let saved = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap()
+    };
+    let answers = |why: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = chat("hello", 8);
+            if sse_text(&reply) == "ffffffff" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{why}: {reply}\n{}", daemons());
+            thread::sleep(Duration::from_millis(300));
+        }
+    };
+    // Machine 2 has another address: the plan has it there, and nobody was planned without.
+    kill_all_of(lost);
+    peers[0].0 = second(&logs[1], "127.0.0.2");
+    said(
+        1,
+        "this machine was at 127.0.0.1: the one that coordinates is told",
+    );
+    said(
+        0,
+        "MOVED: machine 2 was at 127.0.0.1, and is at 127.0.0.2 now.",
+    );
+    said(0, "READY again.");
+    // (on a loaded computer it may be planned without while it starts: it is back after a while)
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = saved();
+        assert_eq!(now["roster"][1]["remote"]["host"], "127.0.0.2", "{now}");
+        if now["places"] == serde_json::json!([0, 1, 2]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{now}\n{}", log_text(up_log));
+        thread::sleep(Duration::from_millis(300));
+    }
+    answers("machine 2 moved");
+    // The first machine has another one: the others, which nobody tells, find it, hold it to its
+    // key, and serve on.
+    let up = first(up, "127.0.0.3");
+    said(0, "this machine was at 127.0.0.1, and is at 127.0.0.3 now");
+    for machine in [1, 2] {
+        said(
+            machine,
+            "FOUND: the machine that coordinates the cluster is at 127.0.0.3:",
+        );
+    }
+    said(0, "READY: open ");
+    let now = saved();
+    assert_eq!(
+        (&now["host"], &now["moved"]),
+        (&"127.0.0.3".into(), &true.into())
+    );
+    answers("the first machine moved");
+    drop(up);
 }
 
 /// `Tamper::Standby`'s part once three machines serve. `states` and `logs`: each machine's;
@@ -8157,6 +8249,8 @@ enum Tamper {
     Standby,
     /// #200: a machine is killed, and started again.
     Lost,
+    /// #200: a machine comes back under another address, then the first one does.
+    Moves,
     Level,
     Ranges,
     LoneRestart,
@@ -8725,7 +8819,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     // (no other test's cluster has this name, and no other computer hears of it)
     let finds = tamper == Tamper::Finds;
     let cluster = format!("den-{base}");
-    let announce = if finds { "127.0.0.1" } else { "none" };
+    let announce = match tamper {
+        Tamper::Finds | Tamper::Moves => "127.0.0.1",
+        _ => "none",
+    };
+    let host = std::cell::Cell::new("127.0.0.1");
     let door = std::net::SocketAddr::from(([127, 0, 0, 1], base.parse::<u16>().unwrap() + 2));
     let command = || {
         let mut cmd = Command::new(BIN);
@@ -8737,10 +8835,10 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             .arg(&state)
             // The stand-in has no fetch command: this succeeds only by reusing the cached pin.
             .args(["up", "--model", named])
-            .args(["--machines", &machines.to_string(), "--host", "127.0.0.1"])
+            .args(["--machines", &machines.to_string(), "--host", host.get()])
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
             .args(["--cluster", &cluster]);
-        if matches!(tamper, Tamper::Lost | Tamper::Standby) {
+        if matches!(tamper, Tamper::Lost | Tamper::Moves | Tamper::Standby) {
             cmd.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
         }
         if tamper == Tamper::Standby {
@@ -8833,6 +8931,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 Tamper::None
                 | Tamper::LoneRestart
                 | Tamper::Lost
+                | Tamper::Moves
                 | Tamper::Standby
                 | Tamper::Finds
                 | Tamper::Between
@@ -9264,6 +9363,40 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                         .spawn()
                         .unwrap())
                 },
+            );
+            return;
+        }
+        if tamper == Tamper::Moves {
+            let second = |log: &Path, host: &str| {
+                let out = fs::File::create(log).unwrap();
+                Up(Command::new(BIN)
+                    .env("PATH", &path)
+                    .env("STARLINGS_TEST_PORT_BASE", &base)
+                    .env("STARLINGS_TEST_ANNOUNCE_ON", announce)
+                    .env("HF_HUB_CACHE", &cache)
+                    .arg("--state-dir")
+                    .arg(peer_state(1))
+                    .args(["join", "--engine", BIN, "--host", host, "--yes"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(out.try_clone().unwrap())
+                    .stderr(out)
+                    .spawn()
+                    .unwrap())
+            };
+            let first = |old: Up, at: &'static str| {
+                drop(old);
+                host.set(at);
+                spawn_up()
+            };
+            let states = (state.as_path(), &*peer_state(1));
+            move_machines(
+                &mut peers,
+                up,
+                states,
+                &log_path,
+                ask,
+                logs,
+                (second, first),
             );
             return;
         }

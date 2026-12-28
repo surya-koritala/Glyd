@@ -3341,6 +3341,12 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
     if a.flags.iter().any(|(k, _)| k == "lora") {
         return Err(Refusal::unsupported(CPU_NO_ADAPTERS, "Serve the adapters on an NVIDIA GPU: glyd serve MODEL --lora NAME=PATH"));
     }
+    // (a GPU of AMD's that is here and would run it, but for one step)
+    if a.flag("device").is_none() {
+        if let Some((what, fix)) = crate::amd::state().step() {
+            ui.borrow_mut().line(&format!("This computer has {what}: the model runs on the processor for now. {fix}."));
+        }
+    }
     let (t0, started) = (Instant::now(), crate::monitor::clock());
     let model = a.need(1, "MODEL")?.to_string();
     let name = said_name(&model);
