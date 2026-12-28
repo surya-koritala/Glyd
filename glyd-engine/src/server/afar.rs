@@ -15,6 +15,8 @@ pub trait Afar: Send + Sync {
     fn admits(&self, token: &str) -> std::result::Result<(), Fault>;
     /// Whether a request sent now would run: what `/ready` answers.
     fn ready(&self) -> std::result::Result<(), Fault>;
+    /// The cluster as the machine that coordinates sees it, as JSON: what `GET /v1/cluster` answers.
+    fn view(&self) -> std::result::Result<Vec<u8>, Fault>;
     /// Runs `ask`, each token given to `each` once and in order, until the run ends, it fails, `each` says no (`Finish::Stopped`), or `ask.gone` is set (the same).
     fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> std::result::Result<Finish, Fault>;
 }
@@ -170,6 +172,9 @@ impl Fault {
 
 const AGAIN_IN: &str = "; try again in ";
 
+/// Where the cluster itself is shown to a program.
+pub(crate) const CLUSTER_PATH: &str = "/v1/cluster";
+
 /// The seconds an error's words tell a client to wait (`Fault::said`), None where they tell none.
 pub(crate) fn after_of(msg: &str) -> Option<u32> {
     let ours = Why::ALL.iter().filter_map(|w| w.opening()).any(|o| msg.starts_with(o));
@@ -314,6 +319,22 @@ pub(crate) fn ready(front: &Front, s: &mut dyn Conn, cors: &str) {
         Err(f) => {
             let body = format!("{{\"status\":{},\"message\":{}}}", jstr(f.why.code()), jstr(&f.said()));
             respond_with(s, 503, "application/json", &retry_headers(cors, 503, &f.said()), body.as_bytes())
+        }
+    }
+}
+
+/// `GET /v1/cluster`: the machines, links, model and downloads, as the machine that coordinates sees them. Nothing after this asks about the request's token, as a run
+/// does: it is asked about here again, so that a yes that was kept for the body shows nothing to who has lost the right since.
+pub(crate) fn cluster(front: &Front, s: &mut dyn Conn, cors: &str, auth: Option<&str>) {
+    let none = || Fault::new(Why::Denied, "a token of this cluster is needed");
+    match bearer_of(auth).ok_or_else(none).and_then(|token| front.afar.admits(token)).and_then(|()| front.afar.view()) {
+        Ok(view) => respond_with(s, 200, "application/json", cors, &view),
+        Err(f) if f.why == Why::Denied => {
+            respond_with(s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(CLUSTER_PATH).as_bytes())
+        }
+        Err(f) => {
+            let (code, said) = (f.why.status(), f.said());
+            respond_with(s, code, "application/json", &retry_headers(cors, code, &said), refusal_body(CLUSTER_PATH, code, &said).as_bytes())
         }
     }
 }

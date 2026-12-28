@@ -189,6 +189,13 @@ keeps the shared port open for authenticated drain/revocation replies. Stop clos
 all listeners. Remote stop/leave sends a bounded best-effort draining heartbeat;
 loss of that message falls back to expiry.
 
+A worker's heartbeat can carry `facts`: what the machine says of itself for the people who run the
+cluster (its name, release, processor, memory, disk, GPUs and networks), at most 4 KiB, when they
+changed. They are shown and never judged by: no placement, no admission and no right hangs on
+them. Facts that cannot be read are left out, control characters are taken from them, and none of
+it costs the machine its heartbeat. A coordinator that does not know the field refuses the
+heartbeat; the worker then leaves it out.
+
 ## Integration and remaining limits
 
 The CLI exercises membership, epochs, drain and revocation over real TLS. It does

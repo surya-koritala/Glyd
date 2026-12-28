@@ -24,6 +24,9 @@ use std::{
 /// Where tokens are asked for (POST), and where what the coordinator serves is (GET).
 pub const TOKENS_PATH: &str = "/v1/cluster/tokens";
 pub const FRONT_PATH: &str = "/v1/cluster/front";
+/// Where the cluster is shown as its coordinator sees it: its machines, links, model and
+/// downloads.
+pub const CLUSTER_PATH: &str = "/v1/cluster";
 
 /// How often a side that waits for more looks whether it is still wanted.
 const LOOK: Duration = Duration::from_millis(250);
@@ -32,6 +35,8 @@ const LOOK: Duration = Duration::from_millis(250);
 const SILENT: Duration = Duration::from_secs(150);
 /// The longest it takes to say what it serves.
 const SAYS: Duration = Duration::from_secs(5);
+/// The most such a record is.
+const MOST_SAID: usize = 256 * 1024;
 /// The most bytes of a reply that is no stream, and of one event.
 const MOST_PIECE: usize = 64 * 1024;
 
@@ -234,6 +239,10 @@ impl Coordinator<'_> {
             .map_err(|_| no_token())?;
         self.line()?.serves(token)
     }
+    /// The cluster as this coordinator sees it, for the machine itself.
+    pub fn view(&self) -> std::result::Result<Vec<u8>, Fault> {
+        self.line()?.said(CLUSTER_PATH, None)
+    }
     /// Runs `asked`: each of its tokens to `each`, once and in order, until it ends, `each` says
     /// no, or `gone` is set. A run whose tokens do not follow on what the asker has ends as lost.
     /// `kept` is set to how many of the prompt's tokens the stages held already, where that is told
@@ -251,12 +260,21 @@ impl Coordinator<'_> {
     }
 }
 impl Line {
-    fn serves(mut self, token: Option<ClientToken>) -> std::result::Result<Served, Fault> {
-        let asked = request("GET", FRONT_PATH, token, &[]).map_err(nobody)?;
+    fn serves(self, token: Option<ClientToken>) -> std::result::Result<Served, Fault> {
+        let body = self.said(FRONT_PATH, token)?;
+        serde_json::from_slice(&body).map_err(|_| other(&body))
+    }
+    /// The whole record at `path`.
+    fn said(
+        mut self,
+        path: &str,
+        token: Option<ClientToken>,
+    ) -> std::result::Result<Vec<u8>, Fault> {
+        let asked = request("GET", path, token, &[]).map_err(nobody)?;
         self.send(&asked, &[]).map_err(nobody)?;
         let (mut got, mut bytes, began) = (Vec::new(), [0; 4096], Instant::now());
         loop {
-            if began.elapsed() > SAYS {
+            if began.elapsed() > SAYS || got.len() > MOST_SAID {
                 return Err(nobody(Error::Expired));
             }
             match self.read(&mut bytes).map_err(nobody)? {
@@ -270,7 +288,7 @@ impl Line {
             if status != 200 {
                 return Err(refused(status, body));
             }
-            return serde_json::from_slice(body).map_err(|_| other(body));
+            return Ok(body.to_vec());
         }
     }
 

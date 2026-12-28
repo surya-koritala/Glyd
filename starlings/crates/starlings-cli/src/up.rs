@@ -3425,7 +3425,9 @@ impl Cluster {
                 })
                 .collect(),
             front: whole
-                .then(|| crate::api::words::held_to(&o.model, o.context))
+                .then(|| {
+                    crate::api::words::held_to(&o.model, self.name(), &o.form.level, o.context)
+                })
                 .transpose()?,
         };
         Ok(Records {
@@ -4282,6 +4284,19 @@ fn enrolled_at(worker: &Path) -> Result<SocketAddr> {
         .map_err(|e| format!("the saved stage's cluster: {e:?}"))?
         .endpoint())
 }
+/// The identity of the machine that joined with its cluster kept in `state`, and where that
+/// cluster's coordinator takes what its machines ask: the one it joined first.
+pub(crate) fn coordinators_of(state: &Path) -> Option<(PathBuf, Vec<SocketAddr>)> {
+    // (`stage`, or `stage0` on a machine that coordinated before it followed)
+    let mut kept = ["stage", "stage0"].into_iter().map(|name| state.join(name));
+    let worker = kept.find(|worker| worker.join("config.json").exists())?;
+    let saved: SavedJoin = serde_json::from_value(read_json(&state.join("join.json"))).ok()?;
+    let mut at = saved.coordinators;
+    if at.is_empty() {
+        at.push((first_of(&worker).ok()?, registry_port()).into());
+    }
+    Some((worker, at.into_iter().map(members_at).collect()))
+}
 /// Another machine, as it is named to the operator.
 fn machine_words(place: u32, host: IpAddr) -> String {
     format!("machine {} ({host})", place + 1)
@@ -4349,7 +4364,7 @@ fn says_loaded(
     sample["state"] == "ready" && same_plan(sample, planned, "").is_ok()
 }
 /// Why a machine is not heard, for the operator.
-fn away_words(p: &Presence) -> String {
+pub(crate) fn away_words(p: &Presence) -> String {
     let s = p.away_ms.0 / 1000;
     match (p.state, p.why) {
         (PresenceState::Returning, _) => format!("it is back since {} s", p.steady_ms.0 / 1000),
@@ -5358,7 +5373,15 @@ impl Joined {
                          that coordinates runs each request.",
                         chat_address()
                     );
-                    Some(Box::new(places))
+                    let page = ui_address().parse().map_err(|_| "no address".to_owned());
+                    let page = page
+                        .and_then(crate::ui::Member::open)
+                        .inspect_err(|e| println!("The cluster's page is not on this machine: {e}"))
+                        .ok();
+                    if let Some((_, url)) = &page {
+                        println!("  the cluster's page: {url}");
+                    }
+                    Some(Box::new((places, page)))
                 }
                 Err(e) => {
                     println!("The cluster's API is not on this machine: {e}");

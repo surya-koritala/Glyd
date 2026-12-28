@@ -136,7 +136,8 @@ How another machine joins:
 - While the first machine waits for others, and only then, it is announced by multicast DNS on its private networks and listens
   on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks, so
   anyone there sees which release waits. Where the machine's own name is not for them, give `--cluster NAME`, or start `up`
-  with `--no-announce`. Once all are there both end. `glyd cluster status` says whether it is open; `glyd cluster ls` has it as `joining` in each entry.
+  with `--no-announce`. Once all are there both end. `glyd cluster status` on the first machine says
+  so while it is open; `glyd cluster ls` has it as `joining` in each entry.
 - Where nothing is found, the likely reasons are a Mac that has not let the program onto the local network (System Settings >
   Privacy & Security > Local Network), a firewall or a network that stops multicast (guest Wi-Fi, most VPNs), and an `up` that does
   not wait for machines. `join --at ADDRESS`, the address the first machine shows, needs no multicast.
