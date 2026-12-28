@@ -598,18 +598,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     // the backends: each one detected or not, its version, and accepted or rejected with the reason (the refusal `run` gives)
     let refusal = crate::support::machine(&m);
     let cuda_seen = main.is_some() && !f.hip;
-    let cuda = crate::vendor::of(crate::vendor::Vendor::Nvidia).runs;
+    let cuda = crate::vendor::of(crate::plan::Vendor::Nvidia).runs;
     v.push(match (&main, &refusal) {
-        (Some(g), None) if cuda_seen => {
-            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", cuda(g.driver)), None)
+        (Some(g), None) if cuda_seen => check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", cuda(g.driver)), None),
+        (Some(g), Some(r)) if cuda_seen => {
+            check("backend-cuda", "backend CUDA", Status::Note, format!("detected (driver {}), rejected: {}", cuda(g.driver), r.what), Some(&r.fix))
         }
-        (Some(g), Some(r)) if cuda_seen => check(
-            "backend-cuda",
-            "backend CUDA",
-            Status::Note,
-            format!("detected (driver {}), rejected: {}", cuda(g.driver), r.what),
-            Some(&r.fix),
-        ),
         _ => check("backend-cuda", "backend CUDA", Status::Note, "not detected", None),
     });
     v.push(if f.hip && main.is_some() {
