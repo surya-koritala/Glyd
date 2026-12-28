@@ -17,7 +17,7 @@ use starlings_protocol::{Digest, TokenIds, Version};
 use std::{
     io::{ErrorKind, Read, Write},
     net::SocketAddr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -54,6 +54,9 @@ pub struct PassedTokens {
     pub top_k: u32,
     pub min_p: f64,
     pub seed: u32,
+    /// What the client's own requests are told apart by, beside its token (`ScopeKey`): None
+    /// where it named nothing. The machine that asks gives a digest of it.
+    pub cache_salt: Option<String>,
 }
 
 /// What the coordinator serves, and why it does not run a request now.
@@ -115,10 +118,13 @@ impl Fault {
 struct Failed {
     fault: Fault,
 }
-/// A run's event: the next tokens and how many of the reply came before them, or its end.
+/// A run's event: the next tokens and how many of the reply came before them, or its end. Before
+/// them, and only for a request that has a `cache_salt`, how many of its prompt's tokens the stages
+/// held already.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunEvent {
+    Kept { tokens: u32 },
     Made { at: u32, ids: TokenIds },
     Ended { how: Ended },
 }
@@ -229,15 +235,18 @@ impl Coordinator<'_> {
     }
     /// Runs `asked`: each of its tokens to `each`, once and in order, until it ends, `each` says
     /// no, or `gone` is set. A run whose tokens do not follow on what the asker has ends as lost.
+    /// `kept` is set to how many of the prompt's tokens the stages held already, where that is told
+    /// (`RunEvent::Kept`).
     pub fn run(
         &self,
         token: &[u8],
         asked: &PassedTokens,
         gone: &AtomicBool,
+        kept: &AtomicU32,
         each: &mut dyn FnMut(u32) -> bool,
     ) -> std::result::Result<Ended, Fault> {
         let token = ClientToken::from_bearer(token).map_err(|_| no_token())?;
-        self.line()?.run(token, asked, gone, each)
+        self.line()?.run(token, asked, gone, kept, each)
     }
 }
 impl Line {
@@ -269,6 +278,7 @@ impl Line {
         token: ClientToken,
         asked: &PassedTokens,
         gone: &AtomicBool,
+        kept: &AtomicU32,
         each: &mut dyn FnMut(u32) -> bool,
     ) -> std::result::Result<Ended, Fault> {
         let body = serde_json::to_vec(asked)
@@ -323,6 +333,11 @@ impl Line {
                     return Err(fault);
                 }
                 match serde_json::from_slice(data).map_err(|_| lost())? {
+                    // (before the first token alone)
+                    RunEvent::Kept { .. } if next > asked.made.len() as u32 => return Err(lost()),
+                    RunEvent::Kept { tokens } => {
+                        kept.store(tokens.min(asked.prompt.len() as u32), Ordering::Relaxed);
+                    }
                     RunEvent::Ended { how } => return Ok(how),
                     RunEvent::Made { at, ids } => {
                         if at != next {
@@ -422,6 +437,7 @@ mod tests {
             top_k: 0,
             min_p: 0.0,
             seed: 1,
+            cache_salt: None,
         }
     }
     fn token() -> ClientToken {
@@ -481,14 +497,23 @@ mod tests {
         asked: &PassedTokens,
         reply: Vec<Vec<u8>>,
     ) -> (Vec<u32>, std::result::Result<Ended, Fault>) {
+        let (got, end, _) = run_kept(asked, reply);
+        (got, end)
+    }
+    /// `run`, and how many tokens were held already.
+    fn run_kept(
+        asked: &PassedTokens,
+        reply: Vec<Vec<u8>>,
+    ) -> (Vec<u32>, std::result::Result<Ended, Fault>, u32) {
         let (address, answers) = scripted(reply, false);
+        let (gone, kept) = (AtomicBool::new(false), AtomicU32::new(0));
         let mut got = Vec::new();
-        let end = line(address).run(token(), asked, &AtomicBool::new(false), &mut |id| {
+        let end = line(address).run(token(), asked, &gone, &kept, &mut |id| {
             got.push(id);
             true
         });
         answers.join().unwrap();
-        (got, end)
+        (got, end, kept.into_inner())
     }
 
     #[test]
@@ -504,6 +529,29 @@ mod tests {
             let (got, end) = run(&asked(&[1, 2]), pieces);
             assert_eq!((got, end), (vec![5, 6, 7], Ok(Ended::Stop)), "{size}");
         }
+    }
+    /// What the stages held already is told before the tokens, and is never more than was sent.
+    #[test]
+    fn what_the_stages_held_is_told_apart_from_the_tokens() {
+        for (said, has) in [(0, 0), (2, 2), (900, 3)] {
+            let events = [
+                RunEvent::Kept { tokens: said },
+                made(2, &[5]),
+                RunEvent::Ended { how: Ended::Stop },
+            ];
+            let (got, end, kept) = run_kept(&asked(&[1, 2]), vec![stream(&events)]);
+            assert_eq!((got, end, kept), (vec![5], Ok(Ended::Stop), has));
+        }
+        // after a token it is no event, and a run that is refused says none
+        let late = stream(&[made(2, &[5]), RunEvent::Kept { tokens: 2 }]);
+        let (got, end, kept) = run_kept(&asked(&[1, 2]), vec![late]);
+        assert_eq!((got, end.unwrap_err().why, kept), (vec![5], Why::Lost, 0));
+        let refusal = failed(&Fault::new(Why::Lost, "a machine was lost"))
+            .unwrap()
+            .1;
+        let event = [b"data: ".as_slice(), &refusal, b"\n\n"].concat();
+        let (got, end, kept) = run_kept(&asked(&[]), vec![stream(&[]), event]);
+        assert_eq!((got, end.unwrap_err().why, kept), (vec![], Why::Lost, 0));
     }
     /// The planted fault: a coordinator that leaves a token out, or gives one twice, is found by
     /// the place each event names, and the asker keeps only the tokens before it.
@@ -578,7 +626,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(300));
                 gone.store(true, Ordering::Relaxed);
             });
-            line(address).run(token(), &asked(&[]), &gone, &mut |_| true)
+            let kept = AtomicU32::new(0);
+            line(address).run(token(), &asked(&[]), &gone, &kept, &mut |_| true)
         });
         assert_eq!(end, Ok(Ended::Gone));
         assert!(began.elapsed() < Duration::from_secs(3));

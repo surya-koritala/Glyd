@@ -508,8 +508,9 @@ impl Dyn {
         unsafe { copy_h2d_async(v.rpos.ptr, w.as_ptr() as *const _, w.len() * 4, self.dev.stream) }
     }
 
-    /// `tokens` of the sequence in `slot` about to run from position `at` on (`Images::told`).
+    /// `tokens` of the sequence in `slot` about to run from position `at` on (`Images::told`; its rings are written so far, whether or not the pass comes to its end).
     pub(super) fn pages_told(&mut self, slot: usize, at: usize, tokens: &[u32]) -> Result<()> {
+        self.written.to(slot, at + tokens.len());
         self.vis.as_mut().map_or(Ok(()), |v| v.told(slot, at, tokens))
     }
 

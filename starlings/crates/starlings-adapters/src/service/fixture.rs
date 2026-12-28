@@ -405,12 +405,16 @@ pub fn run() {
             let mut value = serde_json::json!({
                 "id":id, "model":"synthetic-backend", "object":if stream {"chat.completion.chunk"} else {"chat.completion"},
                 "choices":[{"index":0, "finish_reason":"stop"}],
-                "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}
+                "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4,
+                    "prompt_tokens_details":{"cached_tokens":2}}
             });
             value["choices"][0][if stream { "delta" } else { "message" }] = serde_json::json!({"role":"assistant","content":"synthetic answer", "reasoning_content":"synthetic reasoning"});
             if mode.starts_with("glyd-") {
                 value["choices"][0][if stream { "delta" } else { "message" }]["reasoning"] =
                     "synthetic reasoning".into();
+            } else {
+                // (a server's own figures, which say the same count again)
+                value["timings"] = serde_json::json!({"cache_n":2,"prompt_n":1,"predicted_n":1});
             }
             if mode == "large" {
                 value["choices"][0][if stream { "delta" } else { "message" }]["content"] =

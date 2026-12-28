@@ -2651,6 +2651,8 @@ pub struct Dyn {
     /// mark). A kept sequence that cannot be cut back anywhere goes on from its mark (src/dynamic/rows.rs `resume`). Empty where the model has no such state or keeps nothing.
     snaps: Vec<Vec<Buf>>,
     snap_n: Vec<usize>,
+    /// How far the rings of each slot's sequence were ever written, past its end too: what `ModelStep::resume` asks where they are not paged.
+    written: pages::Written,
     /// A served, paged model with recurrent states: the states kept at block boundaries by the names of the blocks ending there, for any request that begins the same
     /// way (src/dynamic/snaps.rs). `every` 0: none.
     named: snaps::Snaps,
@@ -4311,6 +4313,7 @@ impl Dyn {
             drafts_beside: false,
             head_whole: false,
             snap_n: Vec::new(),
+            written: Default::default(),
             parts: Vec::new(),
             at: std::cell::Cell::new(None),
             head_rows: Vec::new(),
@@ -6654,7 +6657,7 @@ impl Dyn {
             }
         }
         self.dev.sync()?;
-        self.n = at + n;
+        self.set_seq_n(self.seq, at + n);
         // (GLYD_PROF=1: a stage's pass, a decode row or a chunk's rows; a verify pass's rows as a chunk's)
         self.prof_pass((n == 1) as usize, if n == 1 { 0 } else { n })
     }

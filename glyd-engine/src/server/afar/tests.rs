@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 /// What the pretended cluster does with its next run in place of running it to its end.
 enum Act {
+    /// No machine takes it.
+    Refuses(Fault),
     /// So many tokens are made, then this happens.
     Then(usize, Fault),
     /// It forgets this many of the reply's last tokens as the run begins: the fault the checks must see.
@@ -33,6 +35,8 @@ struct Pretend {
     began: Mutex<(u64, Vec<u32>)>,
     admits: Mutex<VecDeque<Fault>>,
     asked: Mutex<Vec<String>>,
+    /// The scopes that asked before, whose prompts are held but for their last token.
+    scopes: Mutex<std::collections::BTreeSet<u64>>,
     /// Each token takes so long.
     slow: Duration,
     left: AtomicU32,
@@ -50,6 +54,7 @@ impl Pretend {
             began: Default::default(),
             admits: Default::default(),
             asked: Default::default(),
+            scopes: Default::default(),
             slow: Duration::ZERO,
             left: AtomicU32::new(0),
         }
@@ -94,19 +99,27 @@ impl Afar for Pretend {
         if ask.token != TOKEN {
             return Err(Fault::new(Why::Denied, "no token of this cluster"));
         }
+        let act = self.acts.lock().unwrap().pop_front();
+        if let Some(Act::Refuses(f)) = act {
+            return Err(f);
+        }
         self.runs.lock().unwrap().push((ask.made.len(), ask.most));
         if ask.made.is_empty() {
             *self.began.lock().unwrap() = (ask.seed, ask.prompt.to_vec());
         }
+        // (a run that goes on holds the reply too: no count of a prompt's)
+        let held = if ask.made.is_empty() { ask.prompt.len() - 1 } else { ask.prompt.len() + ask.made.len() };
+        if !self.scopes.lock().unwrap().insert(ask.scope) {
+            ask.kept.store(held as u32, Ordering::Relaxed);
+        }
         let mut sofar = ask.made.to_vec();
-        let act = self.acts.lock().unwrap().pop_front();
         let (until, then) = match act {
             Some(Act::Then(n, f)) => (n, Some(f)),
             Some(Act::Forgets(n)) => {
                 sofar.truncate(sofar.len().saturating_sub(n));
                 (usize::MAX, None)
             }
-            None => (usize::MAX, None),
+            Some(Act::Refuses(_)) | None => (usize::MAX, None),
         };
         for n in 0..ask.most.min(self.run) {
             if n == until {
@@ -312,6 +325,33 @@ fn a_reply_goes_on_over_runs_and_lost_machines_in_every_api() {
             }
         }
     }
+}
+
+/// A request's `cache_salt` goes to the cluster with each of its runs as a digest, another for each, and the usage says what the first run found, only to a request that
+/// has one.
+#[test]
+fn a_cache_salt_is_the_runs_scope_and_its_usage_says_what_was_held() {
+    let s = site("scope", drawn(61, 7, vec![]));
+    let ask = |s: &Site, salt: &str| {
+        let body = format!(r#"{{"prompt":"Hello there","max_tokens":20,"seed":7{salt}}}"#);
+        let (status, _, got) = post(s, "/v1/completions", &body);
+        assert_eq!(status, 200, "{got}");
+        let usage = json::parse(&got).unwrap();
+        let found = at(&usage, &["usage"]).get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")).map(|v| f64_of(v) as usize);
+        (found.filter(|n| *n > 0), f64_of(at(&usage, &["usage", "prompt_tokens"])) as usize)
+    };
+    let (a, b) = (r#","cache_salt":"tenant-a""#, r#","cache_salt":"tenant-b""#);
+    let (_, prompt) = ask(&s, "");
+    assert_eq!(ask(&s, "").0, None, "a request without a salt is told what was held");
+    assert_eq!((ask(&s, a).0, ask(&s, b).0), (None, None), "a salt's first request finds something");
+    assert_eq!((ask(&s, a).0, ask(&s, b).0), (Some(prompt - 1), Some(prompt - 1)));
+    let scopes = s.cluster.scopes.lock().unwrap().clone();
+    assert_eq!((scopes.len(), scopes.contains(&0)), (3, true), "{scopes:?}");
+    // The first run finds nothing and is lost before its first token: what the next one finds is not the reply's. One that no machine took is not the first.
+    let s = site("scope-lost", drawn(61, 7, vec![Act::Then(0, lost())]));
+    assert_eq!(ask(&s, a).0, None, "the second run's count is told");
+    s.cluster.acts.lock().unwrap().push_back(Act::Refuses(Fault::new(Why::NotReady, "a machine loads")));
+    assert_eq!(ask(&s, a).0, Some(prompt - 1));
 }
 
 /// The reply above is read by a check that sees a token dropped at a join: the same with that fault planted is another reply.
