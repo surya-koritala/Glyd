@@ -168,7 +168,9 @@ impl Table {
         if shards.is_empty() {
             return Err(format!("{} has no safetensors files", remote.repo));
         }
-        eprintln!("Reading the file headers of {} by ranges (nothing of the weights is downloaded)...", remote.repo);
+        if !crate::ui::brief() {
+            eprintln!("Reading the file headers of {} by ranges (nothing of the weights is downloaded)...", remote.repo);
+        }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let found: std::sync::Mutex<Vec<Result<Vec<Row>, String>>> = std::sync::Mutex::new(Vec::new());
         // (a bitsandbytes 4-bit matrix's quant_state, a small tensor whose JSON says the matrix's shape: its shard and its bytes in the file, read below)

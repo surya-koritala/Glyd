@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { ask, here, load, memory, models, more, pull, short, size, where } from "../src/util/glyd"
+import { ask, here, load, memory, models, more, pull, short, shortens, size, where } from "../src/util/glyd"
 
 const GIB = 2 ** 30
 const at = { base: "http://127.0.0.1:8000", model: "org/model:wren" }
@@ -73,6 +73,12 @@ test("two cards, no card, and a server that does not say", async () => {
   expect(await words({ gpu: 0, engine_bytes: 40 * GIB, device_total_bytes: 24 * GIB, devices: [{ gpu: 0 }, { gpu: 1 }] })).toBe("40.0 GiB on 2 graphics cards")
   expect(await words({ gpu: null, engine_bytes: 9 * GIB })).toBe("9.0 GiB of memory")
   expect(await words({ gpu: 0, engine_bytes: 0 })).toBeUndefined()
+})
+
+test("a context with little room is said, before the conversation is shortened", async () => {
+  const words = async (tokens?: number) => shortens(await ask(at, server(one, info({}, { limits: { context_tokens: tokens } })).get))
+  expect(await words(32_768)).toContain("shortened to a summary")
+  expect([await words(65_536), await words(262_144), await words(), shortens(undefined), shortens({ state: "silent" })]).toEqual([undefined, undefined, undefined, undefined, undefined])
 })
 
 test("an engine that stopped, another program on the port, a model that is gone, and no server at all", async () => {

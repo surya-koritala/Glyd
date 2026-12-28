@@ -38,7 +38,7 @@ fn compress_and_decompress_are_the_codecs_words() {
     assert_eq!(fs::read(d.join("cf.glyd")).unwrap(), a);
     // the usage says what the program is for, the engine's commands first
     let help = String::from_utf8_lossy(&glyd(&d, &["--help"]).stderr).into_owned();
-    let (engine, codec) = (help.find("glyd run MODEL").expect("run"), help.find("glyd compress|decompress").expect("compress"));
+    let (engine, codec) = (help.find("glyd run [MODEL").expect("run"), help.find("glyd compress|decompress").expect("compress"));
     assert!(engine < codec && help.contains("docs/codec/README.md"), "{help}");
     let _ = fs::remove_dir_all(&d);
 }
