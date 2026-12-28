@@ -6216,7 +6216,7 @@ pub fn running(port: u16) -> bool {
 
 /// `glyd run MODEL` where the service is running: the chat goes through it (so the model it holds is the one used, and no second copy takes the GPU). None where there is no service, or
 /// the run asks for what only a process of its own has (--context, --port, ...), or GLYD_SERVICE=0.
-pub fn attach(a: &Args) -> Option<i32> {
+pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
     if std::env::var("GLYD_SERVICE").is_ok_and(|v| v == "0") || OWN_FLAGS.iter().any(|f| a.has(f)) || a.has("lossy") {
         return None;
     }
@@ -6230,6 +6230,15 @@ pub fn attach(a: &Args) -> Option<i32> {
     spec_of(&model, &manifest, &models::scan(&crate::hub::hub_cache(), &manifest)).ok()?;
     let name = model.clone();
     eprintln!("glyd run: {name} through the service on port {port} (GLYD_SERVICE=0: a copy of its own)");
+    // (its page is the service's own, opened on this model)
+    if crate::cli::has_a_page(a) {
+        let page = format!("http://127.0.0.1:{port}/chat?model={}", crate::code::in_a_query(&name));
+        eprintln!("{}", crate::cli::chat_line(Some(&page)));
+        opening.opened();
+        if opening.opens(a) {
+            std::thread::spawn(move || crate::code::open_the_page(&page));
+        }
+    }
     let key = api_key();
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let one_shot = a.flag("prompt").map(str::to_string);

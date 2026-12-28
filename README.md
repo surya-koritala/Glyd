@@ -48,7 +48,7 @@ Then:
 
 ```bash
 glyd fit granite4.2:3b      # the plan for this machine: level, context, where each part lives
-glyd run granite4.2:3b      # chat in the terminal
+glyd run granite4.2:3b      # chat in the terminal and at http://localhost:8000
 glyd serve granite4.2:3b    # the API for your tools; glyd connect says how to point them at it
 ```
 

@@ -921,9 +921,9 @@ fn intake_says_what_fit_says() {
     assert!(refused.iter().any(|r| r == "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 hummingbird"), "{refused:?}");
 }
 
-/// The Apple GPU runs a dense model the Metal backend runs, at penguin from the release's files and at the lossy levels from their packs, where a Mac has
-/// one: `--device cpu` and `gpu` never take it, hummingbird and a save of penguin's packs leave the CPU backend's plan (and `--device metal` refuses them
-/// in words), and a computer with no Apple GPU refuses `--device metal`.
+/// The Apple GPU runs a dense model the Metal backend runs, at penguin from the release's files or a save of its packs and at the lossy levels from their
+/// packs, where a Mac has one: `--device cpu` and `gpu` never take it, hummingbird leaves the CPU backend's plan (and `--device metal` refuses it in
+/// words), and a computer with no Apple GPU refuses `--device metal`.
 #[test]
 fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
     let dense = crate::runtime::config::ModelConfig::parse(
@@ -944,15 +944,14 @@ fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
     }
     match crate::runtime::metal::probe() {
         Some(g) => {
-            for held in [penguin].into_iter().chain([Layout::Int6, Layout::Int5, Layout::Int4].map(|l| HostWeights::of(l, false, true))) {
+            let saved = HostWeights::of(Layout::Tiered, true, true);
+            for held in [penguin, saved].into_iter().chain([Layout::Int6, Layout::Int5, Layout::Int4].map(|l| HostWeights::of(l, false, true))) {
                 assert_eq!(metal_choice(&a(None), &dense, held).unwrap().map(|g| g.name), Some(g.name.clone()), "{held:?}");
                 assert_eq!(metal_choice(&a(Some("metal")), &dense, held).unwrap().map(|g| g.name), Some(g.name.clone()), "{held:?}");
             }
-            for (held, why) in [(HostWeights::Packed(Layout::Hummingbird), "hummingbird"), (HostWeights::of(Layout::Tiered, true, true), "a save of its packs")]
-            {
-                assert!(metal_choice(&a(None), &dense, held).unwrap().is_none());
-                assert!(metal_choice(&a(Some("metal")), &dense, held).unwrap_err().what.contains(why));
-            }
+            let hummingbird = HostWeights::Packed(Layout::Hummingbird);
+            assert!(metal_choice(&a(None), &dense, hummingbird).unwrap().is_none());
+            assert!(metal_choice(&a(Some("metal")), &dense, hummingbird).unwrap_err().what.contains("hummingbird"));
         }
         None => {
             assert!(metal_choice(&a(None), &dense, penguin).unwrap().is_none());
@@ -984,7 +983,7 @@ fn a_macs_gpu_plans_every_level_it_runs() {
     let on = |free: u64| host_plan(&sh, &Machine { ram_free: free, ram_total: 24 << 30, ..Machine::cpu_only() }, Ask::default(), Some(&g));
     let p = on(18 << 30);
     let c = chosen(&p);
-    assert_eq!((c.level, c.placement.clone(), c.unmodelled), ("penguin", Some(Placement::Metal), Some(METAL_UNMODELLED)));
+    assert_eq!((c.level, c.placement.clone(), c.unmodelled), ("penguin", Some(Placement::Metal { slow: true }), Some(METAL_UNMODELLED)));
     let sizes: Vec<u64> = p.options.iter().filter(|o| o.why.is_none()).map(|o| o.weights).collect();
     assert_eq!(sizes.len(), 4);
     assert!(sizes.windows(2).all(|w| w[1] < w[0]), "each level smaller than the one before: {sizes:?}");
@@ -1001,6 +1000,31 @@ fn a_macs_gpu_plans_every_level_it_runs() {
     assert_eq!((chosen(&served(1, one.need())).level, chosen(&served(16, one.need() + 15 * one.kv)).level), ("penguin", "penguin"));
     let penguin = sixteen.options.iter().find(|o| o.level == "penguin").unwrap();
     assert!(penguin.why.as_deref().is_some_and(|w| w.contains("for 32768 tokens for each of 16 users")), "{:?}", penguin.why);
+}
+
+/// Where nothing says how fast a Mac is, what it reads for a token against what its memory brings says whether a model is slow there: a lower level reads less,
+/// and of a mixture of experts the active ones alone are read.
+#[test]
+fn a_macs_plan_says_what_its_memory_is_slow_with() {
+    let slow = |chip: &str, sh: &Shape| -> Vec<(&'static str, bool)> {
+        let g = crate::runtime::metal::AppleGpu { name: chip.into(), unified: true, working_set: 200 << 30, allocated: 0, max_buffer: 14 << 30 };
+        let p = host_plan(sh, &Machine { ram_free: 200 << 30, ram_total: 256 << 30, ..Machine::cpu_only() }, Ask::default(), Some(&g));
+        let slow = |o: &Candidate| matches!(o.placement, Some(Placement::Metal { slow: true }));
+        p.options.iter().filter(|o| o.why.is_none()).map(|o| (o.level, slow(o))).collect()
+    };
+    let small = Shape { embed: 1e8, dense: 3.4e9, kv_full: 1000.0, release_bits: 16.0, max_ctx: 32768, ..Default::default() };
+    let on = |chip: &str, sh: &Shape| slow(chip, sh).into_iter().filter(|(_, s)| !s).map(|(l, _)| l).collect::<Vec<_>>();
+    assert_eq!((on("Apple M1", &small), on("Apple M4", &small)), (vec!["wren"], vec!["kestrel", "linnet", "wren"]));
+    assert_eq!(on("Apple M4 Pro", &small), ["penguin", "kestrel", "linnet", "wren"]);
+    let large = Shape { dense: 27e9, ..small.clone() };
+    assert_eq!((on("Apple M4 Pro", &large), on("Apple M3 Ultra", &large)), (vec![], vec!["kestrel", "linnet", "wren"]));
+    // (as large, and a token reads a sixteenth of its experts)
+    let experts = Shape { dense: 1e9, routed: 26e9, experts: 128, topk: 8, ..small.clone() };
+    assert!(on("Apple M4", &experts).contains(&"wren"), "{:?}", slow("Apple M4", &experts));
+    let brings = |n: &str| apple_bandwidth(n);
+    assert_eq!(["Apple M1", "Apple M2 Pro", "Apple M3 Max", "Apple M5 Ultra", "Apple A18 Pro"].map(brings), [68.0, 200.0, 300.0, 1200.0, 60.0]);
+    // (a chip that came out after this table: its generation's plain one, else the newest)
+    assert_eq!(["Apple M6 Max", "Apple M9 Pro", ""].map(brings), [153.0; 3]);
 }
 
 /// The Metal backend's plan counts what it holds: a bf16 release's weights at two bytes, an f16 release's at four (held as f32), an f32 release's at four;

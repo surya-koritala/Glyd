@@ -401,7 +401,9 @@ mod tests {
                         assert!(!c.takes(f) && e.starts_with(&format!("glyd {}: --{f} is not a flag of this command", c.name)), "glyd {} --{f}: {e}", c.name);
                         let named =
                             if takers.is_empty() { "a development command's".to_string() } else { format!("Those that take it: {}. ", takers.join(", ")) };
-                        assert!(e.contains(&named) && !e.contains("glyd: glyd"), "glyd {} --{f}: {e}", c.name);
+                        // (`run --host` is told what does it: the server that other computers reach)
+                        let told = e.contains(&named) || (c.name, *f) == ("run", "host") && e.contains("glyd serve MODEL --host");
+                        assert!(told && !e.contains("glyd: glyd"), "glyd {} --{f}: {e}", c.name);
                         refused += 1;
                     }
                 }
@@ -459,7 +461,7 @@ mod tests {
             ("cli.rs", "tagged", &["run", "serve", "prepare"], &[]),
             // (a machine named is `fit`'s: these plan for the computer they run on)
             ("cli.rs", "gate_by", &["run", "serve", "prepare"], &["machine"]),
-            ("cli.rs", "load_lossy", &["run", "serve"], &[]),
+            ("cli.rs", "load_at", &["run", "serve"], &[]),
             ("cli.rs", "open_lossy", &["run", "serve"], &[]),
             ("cli.rs", "load_cpu", &["run", "serve"], &[]),
             ("cli.rs", "draft_dir", &["run", "serve", "fit", "prepare", "preflight"], &[]),

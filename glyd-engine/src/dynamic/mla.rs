@@ -1935,6 +1935,7 @@ mod tests {
             q_raw: false,
             lora_scales: None,
             k_rope_norm: None,
+            kept: false,
         }
     }
 

@@ -107,9 +107,12 @@ The releases up to v0.43.0 do not have it.
   panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
 - **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
   an agent best first, and asks which. Where there is none, it offers the largest recent model of Glyd's catalog that runs well here and comes within an hour
-  over a line of 100 Mbit/s, and says its name, its licence, how large the download is and about how long it takes. A larger one that runs well here too is named
-  beside it. A model runs well where the plan of `glyd fit` has a working pace for it with 32,768 tokens of context, wherever its weights are. Nothing is
-  downloaded before you say yes.
+  over a line of 100 Mbit/s, and says its name, its licence, how large the download is and about how long it takes on your connection. Where that is more than about
+  five minutes, a small one that is ready sooner is offered beside it; where it is not, a larger one that runs well here too is named. A model runs well where the
+  plan of `glyd fit` has a working pace for it with 32,768 tokens of context, wherever its weights are. It is offered at the highest level that the plan has such a
+  pace for, which its name says: at a higher one, some of its experts may have to be copied to the card as they are needed, and the plan has no speed for that.
+  For a Mac the plan has no speed at all: there a model runs well where what it reads for a token is little beside what the memory of the Mac's chip brings in a second.
+  Nothing is downloaded before you say yes, but for up to 64 MB of the model's file that are read to see how fast the connection is, and not kept.
 - **Part of a model in the computer's memory.** A model with experts can keep some of them there. Where the plan keeps a working pace all the same, `glyd code`
   loads it so, and says it with the speed that is planned. The plan is made again as the model loads: where it does not keep that pace any more, or
   whole layers would be there, the model is not loaded, and the screen says why. `GLYD_DEGRADE=yes` takes every such step, and `GLYD_DEGRADE=no` none.
@@ -127,7 +130,8 @@ The releases up to v0.43.0 do not have it.
 - **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it
   again.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
-  them at the same level, and says so where fewer than 32,768 are left. `--context N` sets it. The history is shortened before the window is full.
+  them at the same level. `--context N` sets it. Before the window is full, the history so far is shortened to a summary, and what is not in the summary is
+  forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
   a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. The list of providers to connect
   (`/connect`, and Providers in the page's settings) has those alone that you have set up, by naming them in the settings below. An agent that a project adds and

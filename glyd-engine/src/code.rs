@@ -12,6 +12,7 @@
 
 use crate::args::Args;
 use crate::service::{self, NotSent, Role};
+use crate::ui::Moving;
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ mod named;
 mod which;
 
 use named::Model;
+pub(crate) use which::first_of;
+use which::{Wanted, Whose};
 
 /// The context an agent is given where the person names none, and the next one tried where the model or the GPU does not hold it. (OpenCode shortens its
 /// history well before the window is full: at about half of 32,768 tokens, and three quarters of 65,536.)
@@ -543,6 +546,14 @@ mod sig {
     pub fn ended() -> bool {
         TERM.load(Relaxed)
     }
+    /// Both signals end the process again, as the system has it.
+    pub fn let_go() {
+        // SAFETY: 0 is the system's own way with a signal (SIG_DFL), on Unix and on Windows.
+        unsafe {
+            signal(2, 0);
+            signal(15, 0);
+        }
+    }
 }
 
 /// What `c` prints and whether it ended well, within `most`; None where it does not start, or takes longer (it is ended then).
@@ -837,8 +848,10 @@ fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest, here: &[c
 /// The model `name` loaded by the service on `port`, and what it says of itself then. `way`: how it is given a yes to the steps of a load (`the_way`).
 fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop> {
     let (a, body) = (asker.clone(), json!({"model": name}).to_string());
+    let moving = Moving::start(&format!("reading {name} into memory"));
     let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
     got.map_err(|why| if service::for_memory(&why) { Stop::Room(format!("{why}{}", the_way(&why, way)), 1) } else { Stop::Why(why) })?;
+    drop(moving);
     let info = asker.ask(Role::Service, port, &format!("/v1/glyd/info?model={}", in_a_query(name)), None, ANSWER)?;
     match up_of(port, name, &info) {
         Some(up) if up.tools => Ok(up),
@@ -851,7 +864,7 @@ fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop
 const LOAD: Duration = Duration::from_secs(1800);
 
 /// `s` as a value in an address's query.
-fn in_a_query(s: &str) -> String {
+pub(crate) fn in_a_query(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -1065,8 +1078,8 @@ pub fn end_with_starter() {
 
 /// The words after `glyd` for the model's server: on this computer's own address, a port the system gives, plain HTTP whatever the config file has for
 /// `glyd serve`; and two users at once, since OpenCode asks for a session's title while the first task runs.
-fn serve_words(model: &str, context: Option<usize>) -> Vec<String> {
-    let mut w: Vec<String> = ["serve", model, "--host", "127.0.0.1", "--port", "0", "--users", USERS].map(String::from).to_vec();
+fn serve_words(model: &str, context: Option<usize>, users: &str) -> Vec<String> {
+    let mut w: Vec<String> = ["serve", model, "--host", "127.0.0.1", "--port", "0", "--users", users].map(String::from).to_vec();
     w.extend(["--drain-delay", "0", "--drain-timeout", "1"].map(String::from));
     w.extend(["--uds=", "--tls-cert=", "--tls-key=", "--tls-client-ca=", "--tls-client-auth="].map(String::from));
     if let Some(n) = context {
@@ -1076,6 +1089,8 @@ fn serve_words(model: &str, context: Option<usize>) -> Vec<String> {
 }
 
 const USERS: &str = "2";
+/// The users of a server that answers one request at a time (`Start::alone`).
+const ALONE: &str = "1";
 
 /// The person's own word on the steps that a model takes to load (`GLYD_DEGRADE`), where they have set one.
 fn own_word() -> Option<String> {
@@ -1125,6 +1140,10 @@ struct Start {
     context: Option<usize>,
     /// The speed planned for a model with part of its experts in the computer's memory, where `glyd serve` waits for a yes to that (`told`).
     experts: Option<f64>,
+    /// Whether the plan says that this computer is slow with it (a Mac's).
+    slow: bool,
+    /// Whether it answers one request at a time, where the memory for two at once leaves too short a context (`given_here`).
+    alone: bool,
 }
 
 impl Start {
@@ -1132,7 +1151,7 @@ impl Start {
     fn of(context: Option<usize>, v: &Value) -> Start {
         let steps = || v["degrade"]["steps"].as_array().into_iter().flatten();
         let asked = steps().any(|s| s["confirm"] == true) && steps().all(|s| takes(v, s));
-        Start { context, experts: v["tokens_per_second"].as_f64().filter(|_| asked) }
+        Start { context, experts: v["tokens_per_second"].as_f64().filter(|_| asked), slow: v["placement"]["slow"] == true, alone: false }
     }
 }
 
@@ -1144,25 +1163,70 @@ fn says_where(model: &str, pace: f64) -> String {
 /// The context the model's server is started with: the longest of `CONTEXTS` that costs nothing else, by the plans `glyd fit` makes (`plan(None)`: with no context
 /// named). A plan that takes a lower level, or keeps layers in the computer's memory, where the shorter one did not, is not taken.
 fn given_by(plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
+    // (a plan in the computer's memory, a Mac's GPU's or the processor's, has no steps: its level, and its context)
     let costs = |v: &Value| -> Option<(String, Vec<String>)> {
         let d = &v["degrade"];
+        if in_host(v) {
+            return Some((v["level"].as_str()?.to_string(), Vec::new()));
+        }
         let steps = d["steps"].as_array()?;
         let kinds = steps.iter().filter_map(|s| s["kind"].as_str()).filter(|k| *k != "shorter_context").map(str::to_string).collect();
         (d["loads"] == true && steps.iter().all(|s| takes(v, s))).then(|| Some((d["level"].as_str()?.to_string(), kinds)))?
     };
     let Some(short) = plan(None)? else { return Ok(Start::default()) };
-    let Some((first, least)) = costs(&short).and_then(|c| Some((c, short["degrade"]["context"].as_u64()? as usize))) else { return Ok(Start::default()) };
+    let Some((first, least)) = costs(&short).zip(planned_context(&short)) else { return Ok(Start::default()) };
     for n in CONTEXTS.into_iter().filter(|n| *n > least) {
         let Some(v) = plan(Some(n))? else { continue };
-        let context = v["degrade"]["context"].as_u64().map_or(0, |c| c as usize);
-        if context > least && costs(&v).as_ref() == Some(&first) {
+        let context = planned_context(&v).unwrap_or(0);
+        // (in the computer's memory a lower level is taken for the least that an agent works with: with less it cannot begin)
+        let lower = in_host(&v) && n == TIGHT && context >= TIGHT;
+        if context > least && (lower || costs(&v).as_ref() == Some(&first)) {
             return Ok(Start::of(Some(context), &v));
         }
     }
     Ok(Start::of(None, &short))
 }
 
-/// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `here`: with nothing read from the network; `room`: as `agents_plan`'s.
+/// Whether `v`, what `glyd fit` says, is of a model in the computer's own memory (a Mac's GPU, or the processor): such a plan has no steps.
+fn in_host(v: &Value) -> bool {
+    v["degrade"].is_null()
+}
+
+/// The context of what `glyd fit` says. None: nothing loads.
+fn planned_context(v: &Value) -> Option<usize> {
+    let of = if in_host(v) { v } else { &v["degrade"] };
+    of["context"].as_u64().map(|c| c as usize)
+}
+
+/// `given_by`, and in the computer's own memory a server that answers one request at a time where the memory for two at once does not leave the context that an
+/// agent needs (`plan(N, true)`: for one).
+fn given_here(plan: &mut dyn FnMut(Option<usize>, bool) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
+    let mut short = None;
+    let two = given_by(&mut |n| {
+        let v = plan(n, false)?;
+        if n.is_none() {
+            short = v.clone();
+        }
+        Ok(v)
+    })?;
+    let Some(short) = short.filter(in_host) else { return Ok(two) };
+    let has = planned_context(&short);
+    if two.context.or(has).is_some_and(|n| n >= TIGHT) {
+        return Ok(two);
+    }
+    let mut least = None;
+    let one = given_by(&mut |n| {
+        let v = plan(n, true)?;
+        if n.is_none() {
+            least = v.as_ref().and_then(planned_context);
+        }
+        Ok(v)
+    })?;
+    let better = one.context.or(least) > two.context.or(has);
+    Ok(if better { Start { alone: true, ..one } } else { two })
+}
+
+/// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `here`: with nothing read from the network; `room`: as `plan_for`'s.
 fn fit_says(spec: &service::Spec, here: bool, room: Option<u64>) -> Result<Option<Value>, Stop> {
     let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     c.args(service::Processes::fit_words(spec)).env("GLYD_NO_PROBE", "1").env("GLYD_SERVICE", "0");
@@ -1174,17 +1238,18 @@ fn fit_says(spec: &service::Spec, here: bool, room: Option<u64>) -> Result<Optio
     Ok(said.lines().rev().find(|l| l.trim_start().starts_with('{')).and_then(|l| serde_json::from_str(l).ok()))
 }
 
-/// The plan of `model` as an agent's server would load it, with `room` bytes of the graphics card's memory (None: what is free).
-fn agents_plan(model: &str, context: Option<usize>, here: bool, room: Option<u64>) -> Result<Option<Value>, Stop> {
-    let mut flags = vec![("users".to_string(), Some(USERS.to_string()))];
+/// The plan of `model` as it would be loaded for what is wanted, with `context` tokens and `room` bytes of the graphics card's memory (None: what is free).
+fn plan_for(w: &Wanted, model: &str, context: Option<usize>, here: bool, room: Option<u64>) -> Result<Option<Value>, Stop> {
+    let mut flags = vec![("users".to_string(), Some(w.whose.users().to_string()))];
     flags.extend(context.map(|n| ("context".to_string(), Some(n.to_string()))));
+    flags.extend(w.flags.iter().filter(|(k, _)| !["users", "context", "ctx"].contains(&k.as_str())).cloned());
     fit_says(&service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, here, room)
 }
 
 /// `glyd serve` of `model` as this command starts it: `word` is the person's own of `GLYD_DEGRADE`.
 fn to_serve(exe: &Path, model: &str, start: Start, word: Option<&str>, log: &Path) -> Command {
     let mut c = Command::new(exe);
-    c.args(serve_words(model, start.context)).env("GLYD_SERVICE", "0").env("GLYD_WORKER_LOG", log);
+    c.args(serve_words(model, start.context, if start.alone { ALONE } else { USERS })).env("GLYD_SERVICE", "0").env("GLYD_WORKER_LOG", log);
     c.envs(told(start, word).map(|v| ("GLYD_DEGRADE", v)));
     c
 }
@@ -1193,8 +1258,8 @@ fn to_serve(exe: &Path, model: &str, start: Start, word: Option<&str>, log: &Pat
 fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn FnMut(String)) -> Result<(Own, Up), Stop> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut model = model.word();
-    let mut start = Start { context: given, experts: None };
-    let serve = |m: &str| Args::from(serve_words(m, given));
+    let mut start = Start { context: given, ..Start::default() };
+    let serve = |m: &str| Args::from(serve_words(m, given, USERS));
     // (a variant made with `glyd create` has settings of its own, which `glyd serve` reads by its name)
     if crate::variant::serve_args(&serve(&model), &crate::variant::dir(), &crate::models::Manifest::load()).is_none() {
         // (a name with no size is the size this computer takes, read once for the plans and the server)
@@ -1206,19 +1271,31 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
         let set = crate::config::resolve_with(&serve(&model), file, &env, &crate::config::ident)?;
         let named = set.args.flag("context").is_some();
         note(if named { "planning how the model runs here" } else { "planning the context an agent needs" }.into());
-        let mut plan = |n: Option<usize>| {
+        let mut plan = |n: Option<usize>, alone: bool| {
             let mut flags = set.args.flags.clone();
+            if alone {
+                flags.retain(|(f, _)| f != "users");
+                flags.push(("users".to_string(), Some(ALONE.to_string())));
+            }
             flags.extend(n.map(|n| ("context".to_string(), Some(n.to_string()))));
             fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, false, None)
         };
-        start = if named { plan(None)?.map_or(start, |v| Start::of(given, &v)) } else { given_by(&mut plan)? };
+        let moving = Moving::start("looking at what this computer has");
+        start = if named { plan(None, false)?.map_or(start, |v| Start::of(given, &v)) } else { given_here(&mut plan)? };
+        drop(moving);
         if let Some(pace) = start.experts {
             note(says_where(&model, pace));
+        }
+        if start.slow {
+            note(crate::plan::slow_words(&model));
         }
     }
     let log = log_for(&model)?;
     let c = to_serve(&exe, &model, start, own_word().as_deref(), &log);
-    let own = Own::start(c, Role::Serve, log.clone(), &asker.secret, &mut |l| eprintln!("{l}")).map_err(|stop| match stop {
+    let moving = Moving::start(&format!("reading {model} into memory"));
+    let own = Own::start(c, Role::Serve, log.clone(), &asker.secret, &mut |l| moving.above(|| eprintln!("{l}")));
+    drop(moving);
+    let own = own.map_err(|stop| match stop {
         Stop::Room(why, code) => Stop::Room(why + &the_way(&std::fs::read_to_string(&log).unwrap_or_default(), &by_a_yes(&model)), code),
         stop => stop,
     })?;
@@ -1256,16 +1333,16 @@ impl ForAgent {
     /// What `spec` is started with, planned for `room` bytes of the GPU (none: what is free), and what the plan of it takes. A context that `spec` names is kept.
     fn planned(&self, spec: &service::Spec, room: Option<u64>) -> (Start, Option<service::Need>) {
         let mut said = std::collections::HashMap::new();
-        let mut plan = |n: Option<usize>| {
-            let spec = n.map_or_else(|| spec.clone(), |n| service::with_context(spec, n));
+        let mut plan = |n: Option<usize>, alone: bool| {
+            let spec = self.with(spec, Start { context: n, alone, ..Start::default() });
             let line = service::Processes::run_fit(&spec, room).and_then(|s| s.lines().rev().find(|l| l.trim_start().starts_with('{')).map(str::to_string));
             let v = line.as_deref().and_then(|l| serde_json::from_str(l).ok());
             said.insert(n, line);
             Ok(v)
         };
         let given = match service::context_of(spec) {
-            None => given_by(&mut plan),
-            Some(n) => plan(None).map(|v| v.map_or(Start::default(), |v| Start::of(Some(n), &v))),
+            None => given_here(&mut plan),
+            Some(n) => plan(None, false).map(|v| v.map_or(Start::default(), |v| Start::of(Some(n), &v))),
         };
         let given = given.unwrap_or_default();
         // (a longer context than was asked for may have been taken: the plan of the one that gave it)
@@ -1276,7 +1353,12 @@ impl ForAgent {
 
     /// `spec` with what it is started with.
     fn with(&self, spec: &service::Spec, given: Start) -> service::Spec {
-        given.context.map_or_else(|| spec.clone(), |n| service::with_context(spec, n))
+        let mut spec = given.context.map_or_else(|| spec.clone(), |n| service::with_context(spec, n));
+        if given.alone {
+            spec.own.flags.retain(|(f, _)| f != "users");
+            spec.own.flags.push(("users".to_string(), Some(ALONE.to_string())));
+        }
+        spec
     }
 
     /// What starts it: `word` is the person's own of `GLYD_DEGRADE`, which the service has from the `glyd code` that started it.
@@ -1381,18 +1463,6 @@ fn own_service(model: &Model, context: Option<usize>, asker: &Asker, note: &mut 
     let up = loaded_by(asker, own.port, &name, &by_a_yes(&name))?;
     shown_of(&std::fs::read_to_string(&own.log).unwrap_or_default()).into_iter().for_each(&mut *note);
     Ok(Some((own, up)))
-}
-
-/// The models of this computer that call tools, by the names a service lists them under: those Glyd Code can choose from.
-fn to_choose_from(cache: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for l in crate::models::scan(cache, &crate::models::Manifest::load()) {
-        let id = service::local_id(&l);
-        if !out.contains(&id) && calls_tools(cache, &l.repo) {
-            out.push(id);
-        }
-    }
-    out
 }
 
 // ---- the person's own words for OpenCode, and the way back to a conversation -------------------------------------------------------------------------------------
@@ -1891,7 +1961,7 @@ fn ready(
     }
     if model.is_none() {
         // (one of this computer's, or one that the person says yes to)
-        let m = model.insert(which::one(&crate::hub::hub_cache(), context, note)?);
+        let m = model.insert(which::one(&Wanted { whose: Whose::Agent, context, flags: Vec::new() }, &crate::hub::hub_cache(), note)?);
         if let Some(up) = through(asker, services, Some(m), note)? {
             return service(up);
         }
@@ -1921,18 +1991,13 @@ fn start_line(agent: &str, up: &Up) -> String {
     let mut s = format!("{agent} works on {name}{level}, which runs on this computer, with a context of {} tokens", up.window);
     if up.window < TIGHT {
         s.push_str(&format!(". That is tight for a coding agent, which will shorten its history often: {TIGHT} or more works better"));
+    } else if up.window < CONTEXTS[0] {
+        s.push_str(". In a long conversation the early messages are shortened to a summary, and what is not in it is forgotten");
     }
     s
 }
 
-/// Whether the chat template of the downloaded `repo` has a place for tools, as the server reads it.
-fn calls_tools(cache: &Path, repo: &str) -> bool {
-    let dir = cache.join(format!("models--{}", repo.replace('/', "--")));
-    let Ok(commit) = std::fs::read_to_string(dir.join("refs").join("main")) else { return false };
-    calls_tools_in(&dir.join("snapshots").join(commit.trim()))
-}
-
-/// `calls_tools`, of a model's files in the folder `dir`.
+/// Whether the chat template of the model whose files are in `dir` has a place for tools, as the server reads it.
 fn calls_tools_in(dir: &Path) -> bool {
     matches!(crate::chat::Chat::load(dir), Ok(Some(c)) if c.mentions("tools") && c.tools_refused().is_none())
 }
@@ -1943,21 +2008,31 @@ pub fn code(a: &Args) -> i32 {
         return guard(crate::os::listener_of(held));
     }
     sig::install();
-    match code_in(a) {
-        Ok(code) => code,
-        Err(Stop::Why(why)) => {
-            eprintln!("glyd code: {why}");
+    code_in(a).unwrap_or_else(|stop| stopped(Whose::Agent, stop))
+}
+
+/// Why the command stopped, said, and its exit status.
+fn stopped(whose: Whose, stop: Stop) -> i32 {
+    let command = whose.command();
+    match stop {
+        Stop::Why(why) => {
+            eprintln!("{command}: {why}");
             1
         }
-        Err(Stop::Code(why, code) | Stop::Room(why, code)) => {
-            eprintln!("glyd code: {why}");
+        Stop::Code(why, code) | Stop::Room(why, code) => {
+            eprintln!("{command}: {why}");
             code.max(1)
         }
-        Err(Stop::CtrlC) => {
+        Stop::CtrlC => {
             eprintln!();
             130
         }
     }
+}
+
+/// The context that the person names.
+fn context_of(a: &Args) -> Result<Option<usize>, Stop> {
+    Ok(a.flag("context").or(a.flag("ctx")).map(|n| n.parse::<usize>().map_err(|_| format!("--context {n}: not a number of tokens"))).transpose()?)
 }
 
 fn code_in(a: &Args) -> Result<i32, Stop> {
@@ -2001,7 +2076,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         c.args(&words);
         return Ok(on_this_terminal(agent.name(), c, None)?);
     }
-    let context = a.flag("context").or(a.flag("ctx")).map(|n| n.parse::<usize>().map_err(|_| format!("--context {n}: not a number of tokens"))).transpose()?;
+    let context = context_of(a)?;
     let key = ["GLYD_API_KEY", "VLLM_API_KEY"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
     let theirs = std::env::var("OPENCODE_CONFIG_CONTENT").ok().filter(|_| !agent.ours);
     let env_for = |a: &Args, up: &Up, others: &[String], port: u16, own: &str| -> Result<Vec<(&'static str, String)>, String> {
@@ -2046,13 +2121,13 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         got => got?,
     };
     let others = match (role, agent.ours) {
-        (Role::Service, true) => to_choose_from(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
+        (Role::Service, true) => Whose::Agent.here(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
         _ => Vec::new(),
     };
     note(start_line(agent.name(), &up));
     let keep = model.as_ref().unwrap_or(&Model::Name(up.name.clone())).to_keep(own.is_some(), &up.name);
     if let Some(m) = keep {
-        which::remember(&m);
+        Whose::Agent.remember(&m);
     }
     // (a service has a model once it is downloaded, a server of one model never has another)
     let more = (role == Role::Service && agent.ours)
@@ -2093,6 +2168,49 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         }
     }
     Ok(code)
+}
+
+// ---- glyd run with no model named --------------------------------------------------------------------------------------------------------------------------
+
+/// The model of a `glyd run` that names none, put into `a`: the one of the last time, one of those here, or one whose download the person has said yes to, by the
+/// rule and in the words of `glyd code` (`which`). Err: none, why is said, and the command's exit status.
+pub(crate) fn for_a_chat(a: &mut Args) -> Result<(), i32> {
+    sig::install();
+    let mut note = |s: String| eprintln!("glyd: {s}");
+    let mut chosen = || -> Result<(), Stop> {
+        let context = context_of(a)?;
+        // (a name is a model's name then, whatever folders are beside the person)
+        if let Some(line) = crate::own_folder::go(&mut a.flags)? {
+            note(line);
+        }
+        let model = which::one(&Wanted { whose: Whose::Chat, context, flags: a.flags.clone() }, &crate::hub::hub_cache(), &mut note)?;
+        a.pos.push(model.word());
+        Ok(())
+    };
+    let done = chosen().map_err(|stop| stopped(Whose::Chat, stop));
+    sig::let_go();
+    done
+}
+
+/// The model that the person named by `word` in this folder, as a later `glyd run` in any folder finds it: a folder or a file by its whole path.
+pub(crate) fn kept_word(word: &str) -> String {
+    let at = Path::new(word);
+    if !named::is_there(at) {
+        return word.to_string();
+    }
+    std::path::absolute(at).map_or_else(|_| word.to_string(), |p| p.display().to_string())
+}
+
+/// A chat was opened on `model`: the next `glyd run` that names none opens on it.
+pub(crate) fn remember_the_chats(model: &str) {
+    Whose::Chat.remember(model);
+}
+
+/// The chat page at `link`, opened in the person's browser where this computer has a screen they sit at: never over SSH.
+pub(crate) fn open_the_page(link: &str) {
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        open_browser(link);
+    }
 }
 
 #[cfg(test)]
@@ -2408,6 +2526,44 @@ mod tests {
         assert_eq!(given_by(&mut |n| Ok(short(n))).unwrap().context, Some(TIGHT));
     }
 
+    /// In a computer's own memory `glyd fit` gives no steps: the plan is the level and the context, and `null` where nothing fits.
+    #[test]
+    fn a_plan_in_the_computers_own_memory_has_the_context_that_an_agent_needs() {
+        let own =
+            |level: &str, context: usize| Some(json!({"level": level, "context": context, "placement": {"kind": "metal", "slow": false}, "degrade": null}));
+        let none = || Some(json!({"plan": null, "degrade": null}));
+        // (`two`, `one`: the longest context that the memory holds for two requests at once, for one alone; from `kept` tokens on at the lower level)
+        let given = |two: usize, one: usize, kept: usize| {
+            given_here(&mut |n, alone| {
+                let (n, most) = (n.unwrap_or(8192), if alone { one } else { two });
+                Ok(if n <= most { own(if n < kept { "kestrel" } else { "wren" }, n) } else { none() })
+            })
+            .unwrap()
+        };
+        let start = |context, alone| Start { context, alone, ..Start::default() };
+        assert_eq!(given(131_072, 131_072, 200_000), start(Some(65_536), false));
+        assert_eq!(given(50_000, 100_000, 200_000), start(Some(49_152), false));
+        // a lower level only for the least that an agent works with
+        assert_eq!(given(131_072, 131_072, 32_768), start(Some(TIGHT), false));
+        // no room for two at once: one at a time, where that leaves more
+        assert_eq!(given(16_384, 40_000, 200_000), start(Some(TIGHT), true));
+        assert_eq!(given(4096, 8192, 200_000), start(None, true));
+        assert_eq!(given(8192, 8192, 200_000), start(None, false));
+        assert_eq!(given(0, 0, 0), start(None, false));
+        // and the service's model is started so
+        let spec = service::Spec {
+            arg: "org/m".into(),
+            own: service::Own { flags: vec![("users".into(), Some("2".into()))], ..Default::default() },
+            ..Default::default()
+        };
+        let agent = ForAgent::new(Duration::from_secs(1));
+        assert_eq!(
+            agent.with(&spec, start(Some(TIGHT), true)).own.flags,
+            [("context".to_string(), Some("32768".to_string())), ("users".to_string(), Some("1".to_string()))]
+        );
+        assert_eq!(agent.with(&spec, start(None, false)).own.flags, spec.own.flags);
+    }
+
     #[test]
     fn experts_in_the_computers_memory_are_taken_unasked_at_an_agents_pace_and_said() {
         let paced = |steps: &[&str], pace: f64| {
@@ -2417,9 +2573,13 @@ mod tests {
         };
         let by = |v: Value| given_by(&mut |n| Ok(n.is_none().then(|| v.clone()))).unwrap();
         let experts = paced(&["experts_in_ram?"], 64.6);
-        assert_eq!(by(experts.clone()), Start { context: None, experts: Some(64.6) });
+        assert_eq!(by(experts.clone()), Start { experts: Some(64.6), ..Start::default() });
         // with the context that the person named too
-        assert_eq!(Start::of(Some(32_768), &experts), Start { context: Some(32_768), experts: Some(64.6) });
+        assert_eq!(Start::of(Some(32_768), &experts), Start { context: Some(32_768), experts: Some(64.6), ..Start::default() });
+        // a Mac's plan has no speed, and may say that it is slow
+        let mut mac = plan("wren", 32_768, &[]).unwrap();
+        mac["placement"] = json!({"kind": "metal", "slow": true});
+        assert_eq!(by(mac), Start { slow: true, ..Start::default() });
         // what nothing asks about needs no yes; below the pace, at a cost that nobody knows, or with whole layers there, the yes is the person's
         let mut unknown = experts.clone();
         unknown["degrade"]["steps"][0]["cost_percent"] = Value::Null;
@@ -2437,7 +2597,7 @@ mod tests {
 
     #[test]
     fn a_model_s_server_is_told_to_take_what_was_said_and_never_more() {
-        let said = Start { context: Some(32_768), experts: Some(64.6) };
+        let said = Start { context: Some(32_768), experts: Some(64.6), slow: false, alone: false };
         let spec = service::Spec { arg: "org/moe:kestrel".into(), ..Default::default() };
         let agent = ForAgent::new(Duration::from_secs(1));
         // (the person's own word, a no or a yes, reaches the server as it is: it is in the environment that the server has from this process)
@@ -2471,6 +2631,17 @@ mod tests {
         assert_eq!(the_way("glyd: m does not fit this GPU", &way), "");
     }
 
+    /// The next `glyd run` that names none may be in another folder: a model that is a folder or a file is kept by its whole path, a name as it is.
+    #[test]
+    fn the_model_of_the_last_chat_is_found_from_any_folder() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(kept_word("src"), here.join("src").display().to_string());
+        assert_eq!(kept_word(&here.display().to_string()), here.display().to_string());
+        for name in ["granite4.2:3b:wren", "org/model", "no-such-folder-here"] {
+            assert_eq!(kept_word(name), name);
+        }
+    }
+
     #[test]
     fn a_name_is_matched_with_the_model_a_server_runs() {
         for (asked, name, level, same) in [
@@ -2491,6 +2662,10 @@ mod tests {
         assert_eq!(start_line("OpenCode", &up), "OpenCode works on org/model at the wren level, which runs on this computer, with a context of 65536 tokens");
         up.window = 16_384;
         assert!(start_line("OpenCode", &up).contains("16384 tokens. That is tight"), "{}", start_line("OpenCode", &up));
+        // (between the two a few files are more than it holds of a conversation: said, not found out)
+        up.window = TIGHT;
+        assert!(start_line("OpenCode", &up)
+            .ends_with("32768 tokens. In a long conversation the early messages are shortened to a summary, and what is not in it is forgotten"));
     }
 
     fn words(w: &[&str]) -> Vec<String> {
@@ -2587,7 +2762,7 @@ mod tests {
             std::fs::write(dir.join("refs/main"), "c1").unwrap();
             std::fs::write(dir.join("snapshots/c1/chat_template.jinja"), template).unwrap();
         }
-        let calls = ["a/reads-pages", "b/unread", "c/codes", "d/not-here"].map(|r| calls_tools(&cache, r));
+        let calls = ["a/reads-pages", "b/unread", "c/codes", "d/not-here"].map(|r| which::files_of(&cache, r).is_some_and(|d| calls_tools_in(&d)));
         std::fs::remove_dir_all(&cache).unwrap();
         assert_eq!(calls, [false, false, true, false]);
     }
