@@ -2208,9 +2208,9 @@ mod tests {
         let refuses = state.registry.as_ref().unwrap().refuses;
         assert_eq!(refuses, Refused::Unfollowed);
     }
-    /// A machine that was taken out may still know the key of the numbers. At the coordinator and
-    /// at a standby, the two that are told a number, it hears that it was taken out, and nothing
-    /// that it says is looked at: no number, with its proof or not, nor whether it is one at all.
+    /// A machine that was taken out hears so at the coordinator and at a standby, the two that are
+    /// told a number, and nothing that it says is looked at: no number, with its proof or not, nor
+    /// whether it is one at all.
     #[test]
     fn nothing_that_a_removed_machine_says_is_read() {
         let (_temp, path, mut authority, files) = setup();
