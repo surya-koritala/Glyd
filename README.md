@@ -78,11 +78,12 @@ expert nor a feed-forward at more bits than its level's (Nemotron at wren: six);
 | NVIDIA | Linux&nbsp;x86_64 | Turing to Blackwell: RTX 20, 30, 40 and 50 series, RTX A-series and Ada, T4, A100, L4, L40S, H100, H200, B200 | Supported |
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
 | NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview |
-| AMD | Linux&nbsp;x86_64 | RDNA 3 and 4 | Development&nbsp;build |
+| AMD | Linux&nbsp;x86_64 | Radeon RX 6000, 7000 and 9000, the larger GPUs inside Ryzen AI processors, Instinct MI300 and later | Preview: tried on one small GPU inside a Ryzen so far |
+| AMD | Windows&nbsp;x86_64 | Radeon RX 6000, 7000 and 9000 | Preview: built, not&nbsp;tried |
 | Apple | macOS | M-series Macs | Preview: dense models and plain mixtures of experts on the Mac's GPU, at penguin, kestrel, linnet and wren; the others on the CPU&nbsp;backend (slow) |
 | None (CPU&nbsp;only) | x86_64, arm64 | | CPU&nbsp;backend (slow) |
 
-NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. Where no GPU is found, for a model the Mac's GPU does not run yet, or
+NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). AMD GPUs need no ROCm: Glyd brings AMD's runtime on Linux, and on Windows AMD's graphics driver has it. Where no GPU is found, for a model the Mac's GPU does not run yet, or
 with `--device cpu`, a model runs on the CPU backend: the engine's reference arithmetic, correct and slow, at the lossless level
 and at kestrel, linnet and wren
 ([Install](docs/guide/src/install.md#no-gpu-the-cpu-backend)). `glyd doctor` checks a machine and says what to fix.

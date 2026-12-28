@@ -185,6 +185,13 @@ else {
         # doctor, whose exit code is the last one here, for a script that reads $LASTEXITCODE)
         $gpu = $false
         if (Get-Command nvidia-smi -CommandType Application -ErrorAction SilentlyContinue) { nvidia-smi -L | Out-Null; $gpu = $LASTEXITCODE -eq 0 }
+        # (an AMD card has no such program, and its graphics driver brings what Glyd opens: glyd itself says whether it has kernels for a card that is here)
+        if (-not $gpu) {
+            $ErrorActionPreference = 'Continue'
+            $here = & $exe backend list --json 2>$null | Out-String
+            $ErrorActionPreference = 'Stop'
+            $gpu = try { @(($here | ConvertFrom-Json).gpus | Where-Object { $_.points -gt 0 }).Count -gt 0 } catch { $false }
+        }
         if ($Brief) { Say ("Glyd $GlydVersion is installed" + $(if ($added) { ': new windows find glyd' })) }
         if ($Brief -and -not $gpu) {
             # (Windows knows the card by its maker's number, 10DE, whatever driver it has)
@@ -195,7 +202,7 @@ else {
                 Write-Host "`n    Install the driver from https://www.nvidia.com/drivers and restart the computer.`n    Then type: glyd run granite4.2:3b"
                 return
             }
-            Say "No NVIDIA card here: Glyd runs models on this computer's processor, which is slow"
+            Say "No graphics card here that Glyd runs on: models run on this computer's processor, which is slow"
         }
         # What to type for glyd, as it works when it is copied into this window: by its path where typing glyd reaches another program or none ($env:GLYD_NO_PATH)
         $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
