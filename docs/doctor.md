@@ -34,7 +34,7 @@ glyd engine 0.36.1
   GPU library   none: the engine runs its own kernels
   cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
   backend CUDA  detected (driver CUDA 13.0), accepted
-  backend ROCm  not in this build: the releases have kernels for NVIDIA's GPUs only so far (AMD's are built from source: docs/backends.md)
+  backend ROCm  not used: this program has kernels for AMD GPUs too, and the NVIDIA GPU here is used
   backend Metal not detected (the Apple GPU's backend: a Mac's)
   backend CPU   built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow (the default where no GPU is found; --device cpu where there is one)
   GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
@@ -132,10 +132,15 @@ the failure.
 
 ## backend ROCm (`backend-rocm`)
 
-AMD GPUs. A release says `not in this build`: AMD's kernels are in a program made from source with `GLYD_HIP=1` (or `GLYD_HIP=also`,
-beside NVIDIA's). In that program the line says detected, and accepted or rejected with the reason; or not detected, where AMD's HIP
-runtime shows no GPU, and the `GPU` line then says what to check; or not used, where the program has both vendors' kernels and an
-NVIDIA GPU is here. A note, not counted.
+AMD GPUs, a preview. `not in this build` stands where the program has no kernels for them: on aarch64 and on a Mac, or in a build of your own
+without `GLYD_HIP`. In the others the line says detected, and accepted (a preview) or rejected with the reason; or not detected, where AMD's HIP
+runtime shows no GPU; or not used, where the program has both vendors' kernels and an NVIDIA GPU is here. A note, not counted.
+
+On Linux the `GPU` line says why an AMD GPU that is here is not used. A problem (counted), with its fix, where Glyd has kernels for
+the GPU and one step is missing: the user may not open it, AMD's runtime is not here ([AMD's runtime](backends.md#amds-runtime)), or
+a container that asks for it by name (`GLYD_BACKEND`, `HIP_VISIBLE_DEVICES`) was not given it. A note, where another container was not
+given it, where Glyd has no kernels for it, or where it is the two compute units inside a desktop Ryzen, which the processor is faster
+than.
 
 ## backend Metal (`backend-metal`)
 

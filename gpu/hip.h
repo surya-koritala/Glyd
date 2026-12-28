@@ -1,7 +1,7 @@
 // AMD GPUs through HIP: the CUDA names the engine's kernels (glyd-engine/kernels/engine.cu, build.rs with GLYD_HIP=1) and this library
 // (glyd_gpu.cu, build_lib_hip.sh) use, as HIP's, included in place of CUDA's headers when the compiler is HIP's (hipcc, or clang -x hip).
-// The kernels are written for 32-lane warps (lane = threadIdx.x & 31, masks of 32 bits, shuffles over 32 lanes): RDNA 3 and 4 (gfx11,
-// gfx12) run them as wave32, which the builds pin (-mno-wavefrontsize64); CDNA 3 and 4 (gfx942, gfx950), whose waves have 64 lanes, as two warps a
+// The kernels are written for 32-lane warps (lane = threadIdx.x & 31, masks of 32 bits, shuffles over 32 lanes): RDNA 2, 3 and 4 (gfx10.3,
+// gfx11, gfx12) run them as wave32, which the builds pin (-mno-wavefrontsize64); CDNA 3 and 4 (gfx942, gfx950), whose waves have 64 lanes, as two warps a
 // wave (below); any other target is refused here, and a device whose waves are neither by the engine (vendor/rocm.rs). Inline PTX has its AMD form
 // beside it (#if defined(__HIP_PLATFORM_AMD__)).
 #pragma once
@@ -9,11 +9,11 @@
 #include <hip/hip_bf16.h>
 
 #if defined(__HIP_DEVICE_COMPILE__)
-#if defined(__GFX11__) || defined(__GFX12__)
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
 #elif defined(__gfx942__) || defined(__gfx950__)
 #define GLYD_WAVE64 1
 #else
-#error "the AMD build is for RDNA 3 and 4 (gfx11, gfx12) and CDNA 3 and 4 (gfx942, gfx950) alone"
+#error "the AMD build is for RDNA 2, 3 and 4 (gfx10.3, gfx11, gfx12) and CDNA 3 and 4 (gfx942, gfx950) alone"
 #endif
 #endif
 
@@ -22,6 +22,23 @@ typedef __hip_bfloat162 __nv_bfloat162;
 
 __device__ __forceinline__ __nv_bfloat16 __float2bfloat16_rn(float x) { return __float2bfloat16(x); }
 __device__ __forceinline__ __nv_bfloat162 __floats2bfloat162_rn(float lo, float hi) { return __float22bfloat162_rn(make_float2(lo, hi)); }
+
+// A sum, a difference, a product and a quotient rounded by themselves, as CUDA's of these names are. HIP's headers have plain operators under the names, and the
+// compiler makes one fused operation, rounded once, of a product and the sum it goes into: a draw's weights (engine.cu) were then not the host's to the bit.
+#define GLYD_ROUNDED(NAME, OP)                                               \
+    __device__ __forceinline__ float glyd_##NAME(float a, float b) {         \
+        _Pragma("clang fp contract(off)") const float r = a OP b;            \
+        return r;                                                            \
+    }
+GLYD_ROUNDED(fadd_rn, +)
+GLYD_ROUNDED(fsub_rn, -)
+GLYD_ROUNDED(fmul_rn, *)
+GLYD_ROUNDED(fdiv_rn, /)
+#undef GLYD_ROUNDED
+#define __fadd_rn glyd_fadd_rn
+#define __fsub_rn glyd_fsub_rn
+#define __fmul_rn glyd_fmul_rn
+#define __fdiv_rn glyd_fdiv_rn
 
 #if defined(GLYD_WAVE64)
 // A wave of 64 lanes is two warps of the kernels': threads 64 w to 64 w + 31 and the 32 after them. A shuffle stays in its own half (HIP's `width`, as CUDA's), a
