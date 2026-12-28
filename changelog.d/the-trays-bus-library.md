@@ -1,0 +1,1 @@
+- **The tray icon on Linux uses zbus 6.9.0** ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)): a message on the desktop's bus with a header field it does not know no longer cuts it off from the bus.

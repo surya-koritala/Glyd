@@ -350,6 +350,10 @@ const ATTENTION: &[Child] = &[Linear("q_proj"), Linear("k_proj"), Linear("v_proj
 const ATTENTION_QK_NORMS: &[Child] =
     &[Linear("q_proj"), Linear("k_proj"), Linear("v_proj"), Linear("o_proj"), Plain("q_norm.weight", ""), Plain("k_norm.weight", "")];
 const QKV: &[&str] = &["q_proj", "k_proj", "v_proj"];
+/// The same three as other families name them: Cosmos 3's, Inkling's, whose relative states' projection is the fourth.
+const OTHER_QKV: &[&[&str]] = &[&["to_q", "to_k", "to_v"], &["wq_du", "wk_dv", "wv_dv", "wr_du"]];
+/// The queries and keys with the output gate, where a layer's values are a product of another input: Ricursive's value residual.
+const QKG: &[&str] = &["q_proj", "k_proj", "g_proj"];
 const MLP: &[Child] = &[Linear("gate_proj"), Linear("up_proj"), Linear("down_proj")];
 const GATE_UP: &[&str] = &["gate_proj", "up_proj"];
 /// The same two projections where a family names them w1 (the gate) and w3 (the up projection), with w2 the down projection: LFM3's feed-forward.
@@ -2193,6 +2197,22 @@ fn held<'a>(name: &'a str, e: &'a Value, rows: usize, cols: usize, w: &'a [u16])
     Ok(out)
 }
 
+/// Whether `tensors` are what a pack named `name`, of no stack of experts, holds: its module's .weight alone, or a merged group's, every name the key's (q, k,
+/// v; q, k and the output gate; gate, up; a gated delta rule's qkv, z and b, a; w1, w3; an n-gram block's key, value; Inkling's q, k, v and relative states;
+/// q, k alone where a layer's values are its keys, Gemma 4's global layers). A pack of a part of a tensor, an expert's rows of one that holds a layer's experts
+/// (`moe.gate_proj.weight[0..128]`), has the same part of each: Step 5's gate and up.
+pub fn own_tensors(name: &str, tensors: &[&str]) -> bool {
+    // (its path up to the last point, that point with it: none for a pack of the model's own, as lm_head)
+    let (module, part) = name.split_at(name.find(".weight[").unwrap_or(name.len()));
+    let (parent, first) = module.split_at(module.rfind('.').map_or(0, |at| at + 1));
+    let are = |g: &[&str]| g.len() == tensors.len() && g.iter().zip(tensors).all(|(c, t)| *t == format!("{parent}{c}{part}.weight"));
+    match tensors.len() {
+        0 => false,
+        1 => are(&[first]),
+        n => [QKV, QKG, GATE_UP, W1_W3, KEY_VALUE].iter().chain(IN_PROJ).chain(OTHER_QKV).any(|g| g[0] == first && g.len() >= n && are(&g[..n])),
+    }
+}
+
 /// A pack's tensors against glyd.json's sha256: how many.
 fn hashes_match(name: &str, e: &Value, rows: usize, cols: usize, w: &[u16]) -> io::Result<usize> {
     let ts = held(name, e, rows, cols, w)?;
@@ -2387,21 +2407,9 @@ pub fn verify(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Verif
         buffers.extend(layout.buffers().0.iter().map(|(b, _)| format!("{key}{b}")));
         let ts: Vec<&str> =
             e.get("tensors").and_then(Value::as_array).unwrap_or(&[]).iter().map(|t| t.get("name").and_then(Value::as_str).unwrap_or("")).collect();
-        // its own: an experts' weight's name, its module's .weight, a merged group's (q, k, v; gate, up; a gated delta
-        // rule's qkv, z and b, a; w1, w3; an n-gram block's key, value: every name the key's; q, k alone where a layer's values are its keys, Gemma 4's global layers)
-        let (parent, first) = name.rsplit_once('.').unwrap_or(("", name));
-        let own: Vec<String> = match (e.get("experts"), ts.len()) {
-            (Some(_), _) => vec![name.clone()],
-            (None, 1) => vec![format!("{name}.weight")],
-            _ => [QKV, GATE_UP, W1_W3, KEY_VALUE]
-                .iter()
-                .chain(IN_PROJ)
-                .filter(|g| g[0] == first && g.len() >= ts.len())
-                .flat_map(|g| g[..ts.len()].iter().map(|c| format!("{parent}.{c}.weight")))
-                .collect(),
-        };
-        if ts != own {
-            return Err(bad(format!("glyd.json: {name}'s tensors are not its own: {:?}", &ts[..ts.len().min(3)])));
+        let own = if e.get("experts").is_some() { ts == [name.as_str()] } else { own_tensors(name, &ts) };
+        if !own {
+            return Err(bad(format!("glyd.json: {name}'s tensors are not its own: {:?}, {} in all", &ts[..ts.len().min(6)], ts.len())));
         }
         for t in ts {
             if !members.insert(t.to_string()) {
@@ -3480,30 +3488,58 @@ mod tests {
     }
 
     /// A feed-forward whose gate and up projections are named w1 and w3 (LFM3's), saved as the engine's level plans merge them (one pack under w1's name), is the
-    /// save's own to verify; a member renamed in glyd.json (w3 as w4) is refused.
+    /// save's own to verify; a member renamed in glyd.json is refused.
     #[test]
     fn a_feed_forwards_merged_w1_and_w3_verify() {
-        let dir = std::env::temp_dir().join(format!("glyd-gpu-w1w3-{}", std::process::id()));
+        merged_verify("model.layers.0.feed_forward", &["w1", "w3"], "w2");
+    }
+
+    /// The same of an attention whose queries, keys and values are named otherwise than q_proj, k_proj and v_proj: Cosmos 3's, Inkling's; and of one that
+    /// merges its output gate with its queries and keys, its values a product of another input: Ricursive's.
+    #[test]
+    fn merged_queries_keys_and_values_of_other_names_verify() {
+        merged_verify("model.layers.0.self_attn", &["to_q", "to_k", "to_v"], "to_out");
+        merged_verify("model.layers.0.attn", &["wq_du", "wk_dv", "wv_dv", "wr_du"], "wo_ud");
+        merged_verify("model.layers.0.self_attn", &["q_proj", "k_proj", "g_proj"], "v_proj");
+    }
+
+    /// The same of an expert whose gate and up are rows of two tensors that hold a layer's experts one after another: Step 5's. Another expert's rows beside them
+    /// are not its own.
+    #[test]
+    fn an_experts_merged_rows_of_a_layers_tensors_verify() {
+        merged_verify("model.layers.1.moe", &["gate_proj.weight[0..128]", "up_proj.weight[0..128]"], "down_proj.weight[0..64]");
+        let of = |up: &str| ["model.layers.1.moe.gate_proj.weight[0..128].weight".to_string(), format!("model.layers.1.moe.{up}.weight")];
+        let own = |up: &str| own_tensors("model.layers.1.moe.gate_proj.weight[0..128]", &of(up).iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(own("up_proj.weight[0..128]"));
+        assert!(!own("up_proj.weight[128..256]") && !own("up_proj"));
+    }
+
+    /// The module `m` of a checkpoint saved with its projections `merged` one pack and `alone` its own, and a matrix of no module (`lm_head`), verified; and
+    /// refused with a member renamed.
+    fn merged_verify(m: &str, merged: &[&str], alone: &str) {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-merged-{}-{}", merged[0], std::process::id()));
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("config.json"), r#"{"architectures": ["Tiny"]}"#).unwrap();
-        let m = "model.layers.0.feed_forward";
         let t = |name: &str, rows: u64, cols: u64| {
             let w: Vec<u16> = (0..rows * cols).map(|i| ((i as u16).wrapping_mul(40503) & 0x807F) | (120 << 7)).collect();
-            Saved { name: format!("{m}.{name}"), dtype: "BF16", shape: vec![rows, cols], bytes: u16_bytes(&w), sha256: None }
+            Saved { name: format!("{name}.weight"), dtype: "BF16", shape: vec![rows, cols], bytes: u16_bytes(&w), sha256: None }
         };
-        let mut ts = vec![t("w1.weight", 128, 64), t("w3.weight", 128, 64), t("w2.weight", 64, 128)];
+        let of = |n: &str| format!("{m}.{n}");
+        let mut ts: Vec<Saved> = merged.iter().map(|n| t(&of(n), 128, 64)).chain([t(&of(alone), 64, 128), t("lm_head", 128, 64)]).collect();
         write_safetensors(&src.join("model.safetensors"), &mut ts).unwrap();
         let source = Source::find(src.to_str().unwrap()).unwrap();
-        let plan = format!(r#"{{"puts": [{{"linear": ["{m}.w1", "{m}.w3"]}}, {{"linear": ["{m}.w2"]}}]}}"#);
+        let names: Vec<String> = merged.iter().map(|n| format!("\"{m}.{n}\"")).collect();
+        let plan = format!(r#"{{"puts": [{{"linear": [{}]}}, {{"linear": ["{m}.{alone}"]}}, {{"linear": ["lm_head"]}}]}}"#, names.join(", "));
         let out = dir.join("i6");
         save_planned(&source, &out, 2, 1 << 30, Layout::Int6, &plan).unwrap();
         let v = verify(&out, 2, &Decoder::Cpu).unwrap();
-        assert_eq!((v.packed, v.hashed, v.unchecked), (3, 0, 0));
-        let text = std::fs::read_to_string(out.join("glyd.json")).unwrap().replacen(&format!("\"{m}.w3.weight\""), &format!("\"{m}.w4.weight\""), 1);
+        assert_eq!((v.packed, v.hashed, v.unchecked), (merged.len() + 2, 0, 0));
+        let second = format!("\"{m}.{}.weight\"", merged[1]);
+        let text = std::fs::read_to_string(out.join("glyd.json")).unwrap().replacen(&second, &format!("\"{m}.other.weight\""), 1);
         std::fs::write(out.join("glyd.json"), text).unwrap();
         let e = verify(&out, 2, &Decoder::Cpu).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("feed_forward.w1's tensors are not its own"), "{e:?}");
+        assert!(e.contains(&format!("{m}.{}'s tensors are not its own", merged[0])), "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
