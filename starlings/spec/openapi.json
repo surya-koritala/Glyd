@@ -1075,6 +1075,13 @@
           "stream": {
             "type": "boolean",
             "default": false
+          },
+          "cache_salt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
           }
         },
         "required": [
@@ -1164,6 +1171,20 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 2147483647
+              },
+              "prompt_tokens_details": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "cached_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1048576
+                  }
+                },
+                "required": [
+                  "cached_tokens"
+                ]
               }
             },
             "required": [
