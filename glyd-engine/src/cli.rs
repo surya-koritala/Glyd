@@ -3141,8 +3141,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
     // (how the weights are read and held: --load-mode, chosen for where the plan puts them)
-    crate::kept::open(a, &dir, &used.iter().map(|g| g.ordinal).collect::<Vec<_>>())?;
-    for l in crate::load_mode::begin(a, &plan)? {
+    let devices: Vec<i32> = used.iter().map(|g| g.ordinal).collect();
+    crate::kept::open(a, &dir, &devices)?;
+    for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().moving(&loading_status(&name, packed.is_some()));
@@ -4313,7 +4314,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         ui.borrow_mut().line("Its FP8 matrices are held coded (the same values in about 7 bits of 8) for it to fit; as they are, they do not.");
     }
     crate::kept::open(a, &dir, &devices)?;
-    for l in crate::load_mode::begin(a, &plan)? {
+    for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().moving(&format!("Reading {name} and loading it onto the GPU{}", if devices.len() == 1 { "" } else { "s" }));

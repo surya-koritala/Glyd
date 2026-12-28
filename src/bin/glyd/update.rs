@@ -620,15 +620,23 @@ mod online {
     use std::process::Command;
     use std::time::Duration;
 
-    /// Where the release's files are fetched from: the GitHub release of `repo`, or `mirror` (GLYD_RELEASE_URL: https://..., or file:///DIR) for every file.
+    /// Where the release's files are fetched from: the GitHub release of `repo`, or `mirror` (GLYD_RELEASE_URL: https://..., or a folder: file:///DIR, on
+    /// Windows C:\DIR too) for every file.
     pub struct Source {
         pub repo: String,
         pub mirror: Option<String>,
     }
 
     impl Source {
+        /// The files are in a folder of this computer or its network: nothing is asked of a server.
+        fn is_folder(&self) -> bool {
+            self.mirror.as_deref().is_some_and(|m| net::folder(m).is_some())
+        }
+
         pub fn url(&self, v: &Version, name: &str) -> String {
             match &self.mirror {
+                // (a folder as Windows writes it)
+                Some(m) if self.is_folder() && !m.starts_with("file://") => format!("{}\\{name}", m.trim_end_matches(['/', '\\'])),
                 Some(m) => format!("{}/{name}", m.trim_end_matches('/')),
                 None => format!("{}/releases/download/v{}/{name}", self.repo, v.text),
             }
@@ -661,7 +669,10 @@ mod online {
             match net::parts(url) {
                 Some((true, _, _)) => Ok(()),
                 Some((false, h, _)) if self.loopback_http && (h == "127.0.0.1" || h == "localhost" || h == "::1") => Ok(()),
-                _ => Err(format!("{} is not an https address: glyd update fetches over https alone (or from a folder, file:///DIR)", net::shown(url))),
+                _ => Err(format!(
+                    "{} is not an https address: glyd update fetches over https alone (or from a folder: file:///DIR, on Windows C:\\DIR too)",
+                    net::shown(url)
+                )),
             }
         }
 
@@ -709,12 +720,10 @@ mod online {
         /// the rest of it (`Range`); a server that sends the whole file instead, or a part that is no beginning of it, starts it again.
         fn save(&self, url: &str, to: &Path) -> Result<(), String> {
             let part = part_of(to);
-            if let Some(p) = url.strip_prefix("file://") {
-                // (file:///C:/dir on Windows is the folder C:/dir)
-                let p = if cfg!(windows) && p.as_bytes().get(2) == Some(&b':') { &p[1..] } else { p };
-                return std::fs::copy(p, &part)
+            if let Some(p) = net::folder(url) {
+                return std::fs::copy(&p, &part)
                     .map(|_| ())
-                    .map_err(|e| format!("{p}: {e}"))
+                    .map_err(|e| format!("{}: {e}", p.display()))
                     .and_then(|_| std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display())))
                     .inspect_err(|_| {
                         let _ = std::fs::remove_file(&part);
@@ -856,7 +865,7 @@ mod online {
         };
         let windows = matches!(m, Method::Windows { .. });
         let exe = if windows { "glyd.exe" } else { "glyd" };
-        let folder = src.mirror.as_deref().is_some_and(|u| u.starts_with("file://"));
+        let folder = src.is_folder();
         // (offline: a folder of the named release's files, or a release staged before, which needs no network to be put in place)
         let staged_here = staged(&dir, exe);
         let offline_staged = mode == Mode::Install && staged_here.as_ref().is_some_and(|s| to.is_none_or(|t| t == s) && s != installed);
@@ -1016,7 +1025,7 @@ mod online {
             say(&format!("Glyd Code {} is here already: {}", v.text, to.display()));
             return Ok(());
         }
-        if let Some(why) = set.offline.filter(|_| !src.mirror.as_deref().is_some_and(|u| u.starts_with("file://"))) {
+        if let Some(why) = set.offline.filter(|_| !src.is_folder()) {
             return Err(format!("{why} is set, so nothing is asked of the network and Glyd Code cannot be downloaded: run it again without"));
         }
         let w = programs.join(".glyd-code.update");
@@ -2130,6 +2139,36 @@ mod tests {
             assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &off, &web, &folder, sys), Ok(0));
             assert_eq!(at(), "0.36.2");
             assert_eq!(folders(&cli), ["cli", "cli.previous"]);
+        }
+
+        /// A folder of the release's files as Windows writes it (GLYD_RELEASE_URL=C:\dir, as install.ps1 takes it): its files are copied from there, with or without a
+        /// separator at its end, and each is held to the release's list like a download.
+        #[cfg(windows)]
+        #[test]
+        fn a_folder_is_taken_as_windows_writes_it() {
+            let t = Tmp::new("windows folder");
+            let (from, w) = (t.0.join("release files"), t.0.join("staging"));
+            std::fs::create_dir_all(&from).unwrap();
+            let asset = || code_asset(&v("0.44.0"), "windows", "x86_64").unwrap();
+            let (name, list_name) = (asset().name, asset().sums);
+            std::fs::write(from.join(&name), b"the file").unwrap();
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let get = |mirror: String| {
+                let _ = std::fs::remove_dir_all(&w);
+                std::fs::create_dir_all(&w).unwrap();
+                let src = Source { repo: "https://example.invalid".into(), mirror: Some(mirror) };
+                download(&mut [asset()], &v("0.44.0"), &set, &Web::new(false), &src, &w, ("windows", "x86_64"))
+            };
+            let folder = from.display().to_string();
+            assert!(folder.as_bytes()[1] == b':', "{folder}");
+            let list = |body: &[u8]| std::fs::write(from.join(list_name), sums(&[(&name, body)])).unwrap();
+            list(b"the file");
+            for m in [folder.clone(), format!("{folder}\\"), folder.replace('\\', "/"), format!("file:///{}", folder.replace('\\', "/"))] {
+                let at = get(m.clone()).unwrap_or_else(|e| panic!("{m}: {e}"));
+                assert_eq!(std::fs::read(at.join(&name)).unwrap(), b"the file", "{m}");
+            }
+            list(b"another file");
+            assert!(get(folder).unwrap_err().contains("is not the file the release lists"));
         }
 
         /// #160: a release that has the engine without its GPU kernels beside the whole one: the smaller is taken, and the new program fetches this GPU's kernels
