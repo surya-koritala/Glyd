@@ -99,48 +99,48 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 
 | Family | Levels |
 | :--- | :--- |
-| Gemma | penguin, kestrel, linnet, wren |
-| Qwen | penguin, kestrel, linnet, wren, hummingbird |
-| Llama | penguin, kestrel, linnet, wren |
-| Mistral | penguin, kestrel, linnet, wren |
-| Nemotron | penguin, kestrel, linnet, wren, hummingbird |
-| Kimi | penguin, hummingbird |
-| GLM | penguin, hummingbird |
-| DeepSeek | penguin, hummingbird |
-| Muse | penguin, kestrel, linnet, wren, hummingbird |
-| Domyn Edge | penguin, kestrel, linnet, wren |
-| Granite | penguin, kestrel, linnet, wren, hummingbird |
-| Mellum | penguin, kestrel, linnet, wren, hummingbird |
-| Aion | penguin, kestrel, linnet, wren |
-| LFM | penguin, kestrel, linnet, wren |
-| MiMo | penguin, kestrel, linnet, wren |
-| MiniMax | penguin, kestrel, linnet, wren |
-| ERNIE | penguin |
-| Hunyuan | penguin |
-| Ling | penguin |
-| Flint | penguin, kestrel, linnet, wren, hummingbird |
-| Cosmos | penguin, kestrel, linnet, wren |
-| Cohere | penguin, kestrel, linnet, wren |
-| Bienenelfe | penguin, kestrel, linnet, wren |
-| Beam | penguin, kestrel, linnet, wren |
-| A.X | penguin |
-| AliceAI | penguin |
-| Ricursive | penguin, kestrel, linnet, wren |
-| Nanbeige | penguin, kestrel, linnet, wren |
-| Dory | penguin, kestrel, linnet, wren |
-| LongCat | penguin |
-| Inkling | penguin, kestrel, linnet, wren |
-| dots | penguin |
-| MiniCPM | penguin, kestrel, linnet, wren |
-| Alpamayo | penguin, kestrel, linnet, wren |
-| Ergo | penguin, kestrel, linnet, wren |
-| Intern | penguin, kestrel, linnet, wren |
-| Unlimited OCR | penguin, kestrel, linnet, wren |
-| Step | penguin |
-| Apertus | penguin, kestrel, linnet, wren |
-| ModernBERT | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/google.png" alt="" width="20" height="20" align="texttop"> Gemma | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/qwen.png" alt="" width="20" height="20" align="texttop"> Qwen | penguin, kestrel, linnet, wren, hummingbird |
+| <img src="docs/img/families/meta-llama.png" alt="" width="20" height="20" align="texttop"> Llama | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/mistralai.png" alt="" width="20" height="20" align="texttop"> Mistral | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/nvidia.png" alt="" width="20" height="20" align="texttop"> Nemotron | penguin, kestrel, linnet, wren, hummingbird |
+| <img src="docs/img/families/moonshotai.png" alt="" width="20" height="20" align="texttop"> Kimi | penguin, hummingbird |
+| <img src="docs/img/families/zai-org.png" alt="" width="20" height="20" align="texttop"> GLM | penguin, hummingbird |
+| <img src="docs/img/families/deepseek-ai.png" alt="" width="20" height="20" align="texttop"> DeepSeek | penguin, hummingbird |
+| <img src="docs/img/families/meta-models.png" alt="" width="20" height="20" align="texttop"> Muse | penguin, kestrel, linnet, wren, hummingbird |
+| <img src="docs/img/families/domyn.png" alt="" width="20" height="20" align="texttop"> Domyn Edge | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/ibm-granite.png" alt="" width="20" height="20" align="texttop"> Granite | penguin, kestrel, linnet, wren, hummingbird |
+| <img src="docs/img/families/jetbrains.png" alt="" width="20" height="20" align="texttop"> Mellum | penguin, kestrel, linnet, wren, hummingbird |
+| <img src="docs/img/families/microsoft.png" alt="" width="20" height="20" align="texttop"> Aion | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/liquidai.png" alt="" width="20" height="20" align="texttop"> LFM | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/xiaomimimo.png" alt="" width="20" height="20" align="texttop"> MiMo | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/minimaxai.png" alt="" width="20" height="20" align="texttop"> MiniMax | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/baidu.png" alt="" width="20" height="20" align="texttop"> ERNIE | penguin |
+| <img src="docs/img/families/tencent.png" alt="" width="20" height="20" align="texttop"> Hunyuan | penguin |
+| <img src="docs/img/families/inclusionai.png" alt="" width="20" height="20" align="texttop"> Ling | penguin |
+| <img src="docs/img/families/recursivesi.png" alt="" width="20" height="20" align="texttop"> Flint | penguin, kestrel, linnet, wren, hummingbird |
+| <img src="docs/img/families/nvidia.png" alt="" width="20" height="20" align="texttop"> Cosmos | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/coherelabs.png" alt="" width="20" height="20" align="texttop"> Cohere | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/aleph-alpha.png" alt="" width="20" height="20" align="texttop"> Bienenelfe | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/reflection.png" alt="" width="20" height="20" align="texttop"> Beam | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/skt.png" alt="" width="20" height="20" align="texttop"> A.X | penguin |
+| <img src="docs/img/families/yandex.png" alt="" width="20" height="20" align="texttop"> AliceAI | penguin |
+| <img src="docs/img/families/ricursiveai.png" alt="" width="20" height="20" align="texttop"> Ricursive | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/nanbeige.png" alt="" width="20" height="20" align="texttop"> Nanbeige | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/nvidia.png" alt="" width="20" height="20" align="texttop"> Dory | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/meituan-longcat.png" alt="" width="20" height="20" align="texttop"> LongCat | penguin |
+| <img src="docs/img/families/thinkingmachines.png" alt="" width="20" height="20" align="texttop"> Inkling | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/dots-studio.png" alt="" width="20" height="20" align="texttop"> dots | penguin |
+| <img src="docs/img/families/openbmb.png" alt="" width="20" height="20" align="texttop"> MiniCPM | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/nvidia.png" alt="" width="20" height="20" align="texttop"> Alpamayo | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/amazon-fmr.png" alt="" width="20" height="20" align="texttop"> Ergo | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/internlm.png" alt="" width="20" height="20" align="texttop"> Intern | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/baidu.png" alt="" width="20" height="20" align="texttop"> Unlimited OCR | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/stepfun-ai.png" alt="" width="20" height="20" align="texttop"> Step | penguin |
+| <img src="docs/img/families/swiss-ai.png" alt="" width="20" height="20" align="texttop"> Apertus | penguin, kestrel, linnet, wren |
+| <img src="docs/img/families/answerdotai.png" alt="" width="20" height="20" align="texttop"> ModernBERT | penguin, kestrel, linnet, wren |
 
-The engine tells a family by a model's `config.json`, not by its name.
+The engine tells a family by a model's `config.json`, not by its name. The logos are their owners' trademarks and show who makes each family; none of them endorses Glyd or is affiliated with it.
 
 **Planned families** ([roadmap](ROADMAP.md)): none is named at present. Glyd follows the families released in the last six months. A family joins the table when the
 engine runs it.
