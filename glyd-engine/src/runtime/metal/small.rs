@@ -50,6 +50,9 @@ fn choosy(c: &mut Value) {
     }
 }
 
+/// The limit of the small GLM's gated MLPs: its fixture's own, 10, is past every number the random model makes, so that a model without it gave the same.
+const LIMIT: f64 = 2.0;
+
 /// What a fixture's config says that a small random model of it cannot be, or that leaves one of its kinds with nothing to show.
 fn drawable(name: &str, c: &mut Value) {
     match name {
@@ -57,6 +60,7 @@ fn drawable(name: &str, c: &mut Value) {
         "glm5_next" => {
             *c = serde_json::from_str(include_str!("../../../tests/fixtures/glm5_next_toy_config.json")).expect("a fixture");
             c.as_object_mut().expect("a config").remove("quantization_config");
+            c["text_config"]["swiglu_limit"] = LIMIT.into();
         }
         // (the last layer reads layer 6's latents, before which there are others of the same shape: `families::without` has it read those)
         "mistral" => {
@@ -146,6 +150,10 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
     if name == "glm5_next" {
         let dir = folder(name);
         crate::glm::random(&dir, false, None)?;
+        let (at, io) = (dir.join("config.json"), |e: std::io::Error| crate::ffi::Error(e.to_string()));
+        let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&at).map_err(io)?).map_err(|e| crate::ffi::Error(e.to_string()))?;
+        c["text_config"]["swiglu_limit"] = LIMIT.into();
+        std::fs::write(&at, c.to_string()).map_err(io)?;
         return Ok(dir);
     }
     let d = crate::runtime::describe::describe(config)?;
