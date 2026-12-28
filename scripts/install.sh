@@ -53,7 +53,7 @@ COSIGN_SHA256_linux_x86_64=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bb
 COSIGN_SHA256_linux_aarch64=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2
 COSIGN_SHA256_darwin_arm64=9f9b8cd557cf2e5b3df3373a00baa005a86b02391e3e06dd0ce37b3a1533d3a4
 # who may have signed a tarball: the release workflow that builds it (release.yml for the compression program's, release-gpu.yml for the engine's), run for exactly this
-# version's tag (GLYD_VERIFY_IDENTITY replaces the whole identity, for the dry run of a release from a branch)
+# version's tag (for the dry run of a release from a branch GLYD_VERIFY_REF, refs/heads/BRANCH, replaces the tag, and GLYD_VERIFY_IDENTITY the whole identity)
 
 say() { printf '==> %s\n' "$*"; }
 # A person at a terminal reads a few lines; a log (output that is no terminal) and GLYD_VERBOSE=1 have every step.
@@ -116,7 +116,7 @@ verify_signature() {
   fi
   cosign=$(find_cosign) || die "cosign is needed to check $3's signature, and could not be found or downloaded for $os on $arch. Install it (https://docs.sigstore.dev/cosign/system_config/installation/), or GLYD_SKIP_VERIFY=1 to install without the check."
   if ! "$cosign" verify-blob --bundle "$tmp/$3.sigstore.json" \
-      --certificate-identity "${GLYD_VERIFY_IDENTITY:-$REPO/.github/workflows/$4@refs/tags/v$GLYD_VERSION}" \
+      --certificate-identity "${GLYD_VERIFY_IDENTITY:-$REPO/.github/workflows/$4@${GLYD_VERIFY_REF:-refs/tags/v$GLYD_VERSION}}" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com "$2" >"$tmp/cosign.log" 2>&1; then
     cat "$tmp/cosign.log" >&2
     die "$3 is not signed by Glyd's release workflows (cosign refused it, above): it is not installed. Run this again; if it happens again, tell the Glyd project."

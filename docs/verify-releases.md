@@ -64,7 +64,7 @@ From release 0.34.0, `scripts/install.sh` downloads the signature beside each ta
 or signed by anything else is not installed. A release before 0.34.0 has no signature: the installer says so and goes on with the sha256 alone.
 
 - `GLYD_SKIP_VERIFY=1` installs a tarball without the signature check (the sha256 is still checked), for a mirror or a build of your own that has none.
-- `GLYD_VERIFY_IDENTITY` replaces the whole identity that may have signed (`https://github.com/surya-koritala/Glyd/.github/workflows/release.yml@refs/heads/BRANCH`), to try the files of a rehearsal of the release from a branch (`gh workflow run release.yml --ref BRANCH`).
+- `GLYD_VERIFY_REF` (`refs/heads/BRANCH`) replaces the release's tag in that identity, to try the files of a rehearsal of the release from a branch (`gh workflow run release.yml --ref BRANCH`); `GLYD_VERIFY_IDENTITY` replaces the whole identity.
 - `GLYD_ENGINE_TARBALL` (your own build of the engine) is not checked: it is yours.
 
 `scripts/check_install_verify.sh` (run in CI) checks these cases with a stand-in cosign. The release's run checks every file's signature as the installers do before it attaches it, and runs the installer on the published release.
