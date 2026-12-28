@@ -89,7 +89,10 @@ fn parsed(config: &Value) -> crate::runtime::config::ModelConfig {
 
 /// A new folder for the small model `name`.
 fn folder(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
+    // (a number of its own: the tests of one program run side by side, and each removes its folder)
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}-{nth}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
