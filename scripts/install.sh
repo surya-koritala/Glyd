@@ -546,7 +546,7 @@ main() {
   if [ "$os" = Darwin ]; then
     case "${GLYD_ENGINE:-cpu}" in cpu) ;; *) say "--engine=$GLYD_ENGINE: a Mac has one build, glyd with the engine linked in, which this installs." ;; esac
     [ -z "$brief" ] || say "Downloading Glyd $GLYD_VERSION for this Mac"
-    step "This computer is a Mac: Glyd runs dense models on its GPU (Metal; nothing more to install) and the others on the CPU backend (correct and slow), and compresses files."
+    step "This computer is a Mac: Glyd runs a model on its GPU (Metal; nothing more to install) where all of its layers are built for it, any other on the CPU backend (correct and slow), and compresses files."
     engine_follows=1
     install_cli
     if [ -n "$brief" ]; then installed; fi
