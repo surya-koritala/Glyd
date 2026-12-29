@@ -6159,13 +6159,13 @@ mod tests {
     /// else it says why as before.
     #[test]
     fn a_mac_says_why_a_model_runs_on_its_processor() {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/Inkling-2-Mini.json")).unwrap();
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/Unlimited-OCR-2.json")).unwrap();
         let h: serde_json::Value = serde_json::from_str(&text).unwrap();
         let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
         let lacks = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
         let line = on_the_cpu_line("m", Some(&lacks), "no GPU was found");
         assert!(line.starts_with("m runs on the processor, which is slower: a Mac's GPU does not run "), "{line}");
-        assert!(line.matches("looped depth of several residual rows").count() == 1 && line.ends_with('.') && !line.contains('\n'), "{line}");
+        assert!(line.matches("an indexer by the entmax of its blocks").count() == 1 && line.ends_with('.') && !line.contains('\n'), "{line}");
         assert!(!line.contains("no GPU was found"), "{line}");
         assert!(on_the_cpu_line("m", None, "no GPU was found").ends_with("(no GPU was found)."));
     }
