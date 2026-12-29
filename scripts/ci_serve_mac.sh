@@ -12,6 +12,8 @@ shift
 [ $# -gt 0 ] || set -- dense granite mellum gemma4 cohere2-moe qwen35 qwen35moe qwen4x glm-dsa kimi
 # (a model whose sparse attention is drawn by an entmax: no kernel of it yet)
 LACKS=unlimited-ocr-2
+# (GitHub's Macs have 7 GB, of which less than 5 are free: the 6 GB that a start keeps for the system would refuse the smallest model there)
+MARGIN="--host-margin 1"
 PORT=${PORT:-8355}
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
@@ -27,7 +29,8 @@ served() {
     shift 3
     case " $* " in *" --exact-replies "*) exact=exact ;; esac
     log="$tmp/serve-$name.log"
-    "$E" serve "$model" --port "$PORT" --ctx 1024 --users 4 "$@" > "$log" 2>&1 &
+    # shellcheck disable=SC2086
+    "$E" serve "$model" --port "$PORT" --ctx 1024 --users 4 $MARGIN "$@" > "$log" 2>&1 &
     server=$!
     for _ in $(seq 1 180); do
         if curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null; then up=1; break; fi
@@ -83,7 +86,8 @@ echo "== $LACKS, on the processor"
 "$E" logitsmodel "$LACKS" "$tmp/$LACKS" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
 served "$LACKS" "$tmp/$LACKS:penguin" cpu || failed "$LACKS on the processor: failed"
 grep "runs on the processor, which is slower: " "$log" || failed "$LACKS: the start does not say why it runs on the processor"
-if "$E" serve "$tmp/$LACKS:penguin" --port "$PORT" --ctx 1024 --device metal > "$log" 2>&1; then
+# shellcheck disable=SC2086
+if "$E" serve "$tmp/$LACKS:penguin" --port "$PORT" --ctx 1024 $MARGIN --device metal > "$log" 2>&1; then
     failed "$LACKS with --device metal: it was not refused"
 fi
 echo "ok   $done_ starts of small models served on the Mac's GPU, and one on the processor in words"
