@@ -521,7 +521,17 @@ impl File {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let dir = path.parent().unwrap_or(Path::new("."));
         let paths: Vec<PathBuf> = match split_of(&name) {
-            Some((prefix, _, m)) => (1..=m).map(|n| dir.join(split_name(prefix, n, m))).collect(),
+            Some((prefix, _, m)) => {
+                let mut paths: Vec<PathBuf> = (1..=m).map(|n| dir.join(split_name(prefix, n, m))).collect();
+                // (the last part under the name its repo keeps it by for every quantization)
+                if let Some(last) = paths.last_mut().filter(|p| !p.is_file()) {
+                    let names = ggufs_in(dir);
+                    if let Some(x) = shared_part(&names.iter().map(String::as_str).collect::<Vec<_>>(), &split_name(prefix, 1, m)) {
+                        *last = dir.join(x);
+                    }
+                }
+                paths
+            }
             None => vec![path.to_path_buf()],
         };
         let mut parts = Vec::new();
@@ -1436,15 +1446,41 @@ fn parts_of<'a>(names: &[&'a str], first: &'a str) -> Done<Vec<&'a str>> {
         let want = format!("{dir}{}", split_name(prefix, n, m));
         match names.iter().find(|x| **x == want) {
             Some(x) => out.push(*x),
-            None => {
-                return Err(Refusal::new(
-                    format!("part {n} of {m} of the split GGUF {first} is missing ({want})"),
-                    "Download every part of the split, into one directory",
-                ))
-            }
+            None if n == m => match shared_part(names, first) {
+                Some(x) => out.push(x),
+                None => return Err(missing_part(first, n, m, &want)),
+            },
+            None => return Err(missing_part(first, n, m, &want)),
         }
     }
     Ok(out)
+}
+
+fn missing_part(first: &str, n: u32, m: u32, want: &str) -> Refusal {
+    Refusal::new(format!("part {n} of {m} of the split GGUF {first} is missing ({want})"), "Download every part of the split, into one directory")
+}
+
+/// The last part of the split whose first part is `first`, where a repo keeps it once for all its quantizations: an n-gram table under a name of its own
+/// (`ngram/MODEL-ngram-Q8_0.gguf`), MODEL what the split's name begins with. The BF16 one for a 16-bit file, else the Q8_0 one, else the first there is.
+fn shared_part<'a>(names: &[&'a str], first: &str) -> Option<&'a str> {
+    let model = base(first).to_ascii_lowercase();
+    let tables: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| {
+            let low = base(n).to_ascii_lowercase();
+            low.ends_with(".gguf") && split_of(base(n)).is_none() && low.split_once("-ngram-").is_some_and(|(m, _)| model.starts_with(&format!("{m}-")))
+        })
+        .collect();
+    let want = if matches!(quant_of(first).as_deref(), Some("bf16" | "f16" | "f32")) { "bf16" } else { "q8_0" };
+    tables.iter().find(|n| quant_of(n).as_deref() == Some(want)).or(tables.first()).copied()
+}
+
+/// Whether the GGUF file `name` is something beside a model and no model: a picture reader (`mmproj`), a draft head (`mtp-`, `dflash-`), an importance
+/// matrix, or the n-gram table the quantizations of a model share (`shared_part`).
+pub(crate) fn beside_a_model(name: &str) -> bool {
+    let low = base(name).to_ascii_lowercase();
+    ["mmproj", "mtp-", "dflash-", "imatrix"].iter().any(|p| low.starts_with(p)) || (low.contains("-ngram-") && split_of(base(name)).is_none())
 }
 
 /// The quantization a GGUF file's name ends with, lowercased (`m-Q4_K_M.gguf`, a split's `m-Q4_K_M-00001-of-00002.gguf`: `q4_k_m`; `m.BF16.gguf`: `bf16`): the
@@ -1454,6 +1490,17 @@ pub fn quant_of(file: &str) -> Option<String> {
     let stem = split_of(stem).map_or(stem.strip_suffix(".gguf").or_else(|| stem.strip_suffix(".GGUF")).unwrap_or(stem), |(prefix, _, _)| prefix);
     let low = stem.to_ascii_lowercase();
     low.char_indices().filter(|(_, c)| matches!(c, '-' | '.' | '_')).map(|(i, _)| &low[i + 1..]).find(|q| is_quant(q)).map(str::to_string)
+}
+
+/// Whether the GGUF file `file` is the one asked for by `want` (any case): its quantization (`Q3_K_XXS`), or that with the words before it in the file's name
+/// (`UD-IQ3_XXS`, `GSQ-RCO-Q3_K_XXS`).
+pub(crate) fn is_of(file: &str, want: &str) -> bool {
+    let want = want.to_ascii_lowercase();
+    let Some(q) = quant_of(file) else { return false };
+    let name = base(file).to_ascii_lowercase();
+    let stem = name.strip_suffix(".gguf").unwrap_or(&name);
+    let stem = split_of(&name).map_or(stem, |(prefix, _, _)| prefix);
+    q == want || (want.ends_with(&q) && stem.strip_suffix(&want).is_some_and(|before| before.ends_with(['-', '.', '_'])))
 }
 
 /// Whether `q` (lowercase) is a quantization's name as llama.cpp's files carry one: bf16, f16, f32, or q or iq, a digit, and letters, digits and `_`.
@@ -1466,28 +1513,29 @@ fn is_quant(q: &str) -> bool {
 /// The quantizations a model's file is looked for by where none is asked for, the first there is: the 16-bit ones (the release's weights, where every
 /// value is a bf16 value), then the quantized ones from the nearest to the release to the farthest (each is held as bf16 once decoded, so a smaller
 /// file saves a download and no memory).
-const ORDER: [&str; 29] = [
-    "bf16", "f32", "f16", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s", "q4_1", "q4_0", "iq4_nl", "iq4_xs", "q3_k_l", "q3_k_m",
-    "iq3_m", "q3_k_s", "iq3_s", "iq3_xs", "iq3_xxs", "q2_k", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s",
+const ORDER: [&str; 41] = [
+    "bf16", "f32", "f16", "q8_k_xl", "q8_k_l", "q8_0", "q6_k_xl", "q6_k_l", "q6_k_m", "q6_k", "q5_k_xl", "q5_k_l", "q5_k_m", "q5_k_s", "q5_1", "q5_0",
+    "q4_k_xl", "q4_k_m", "q4_k_s", "q4_k", "q4_1", "q4_0", "iq4_nl", "iq4_xs", "q3_k_xl", "q3_k_l", "q3_k_m", "iq3_m", "q3_k_s", "iq3_s", "iq3_xs", "iq3_xxs",
+    "q3_k_xxs", "q2_k_xl", "q2_k", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s",
 ];
 
 /// Which of the GGUF files `names` (a directory's or a repo's) to run: the one whose name ends with the quantization `want` (`Q4_K_M`, any case) where
 /// one is asked for; else the BF16 one, else F32, else F16, else the quantized one nearest the release (`ORDER`; as the names say: the file's own header
 /// decides what it is), else the only one; a split model is its first part (`parts_of` has the rest). An error, with the names said, where there is none.
 fn choose<'a>(names: &[&'a str], want: Option<&str>) -> Done<&'a str> {
-    let ggufs: Vec<&str> = names.iter().copied().filter(|n| n.ends_with(".gguf") && !base(n).starts_with("mmproj")).collect();
+    let ggufs: Vec<&str> = names.iter().copied().filter(|n| n.ends_with(".gguf")).collect();
     // one candidate for a model: its file, or its split's first part (a model in one file before the same in parts)
-    let mut cands: Vec<&str> = ggufs.iter().copied().filter(|n| split_of(base(n)).is_none_or(|(_, k, _)| k == 1)).collect();
+    let mut cands: Vec<&str> = ggufs.iter().copied().filter(|n| !beside_a_model(n) && split_of(base(n)).is_none_or(|(_, k, _)| k == 1)).collect();
     cands.sort_by_key(|n| split_of(base(n)).is_some());
     let asked = want.map(str::to_ascii_lowercase);
     let wanted: Vec<&str> = asked.as_deref().map_or_else(|| ORDER.to_vec(), |w| vec![w]);
     for want in wanted {
-        if let Some(n) = cands.iter().find(|n| quant_of(n).is_some_and(|q| q == want)) {
+        if let Some(n) = cands.iter().find(|n| is_of(n, want)) {
             parts_of(&ggufs, n)?;
             return Ok(n);
         }
     }
-    let shown: Vec<&str> = ggufs.iter().copied().take(8).collect();
+    let shown: Vec<&str> = cands.iter().copied().take(8).collect();
     if let Some(w) = want {
         return Err(Refusal::new(
             format!("none of the GGUF files here is {w} ({})", shown.join(", ")),
@@ -1508,7 +1556,8 @@ fn choose<'a>(names: &[&'a str], want: Option<&str>) -> Done<&'a str> {
 /// apart; a model with none is itself.
 pub(crate) fn split_quant(model: &str) -> (&str, Option<&str>) {
     match model.rsplit_once(':') {
-        Some((m, q)) if !m.is_empty() && is_quant(&q.to_ascii_lowercase()) => (m, Some(q)),
+        // (the words a repo puts before it too, `UD-Q4_K_XL`: a name, never a path's end)
+        Some((m, q)) if !m.is_empty() && !q.contains(['/', '\\']) && quant_of(&format!("-{q}")).is_some() => (m, Some(q)),
         _ => (model, None),
     }
 }
@@ -1743,7 +1792,14 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
         let data = |t: &Tensor| -> Option<Vec<f32>> {
             let start = g.data_offset.checked_add(t.offset)?;
             let end = start.checked_add(t.bytes?)?;
-            (t.part == 0 && end <= bytes.len() as u64).then(|| floats(t.ty, &bytes[start as usize..end as usize])).flatten()
+            if t.part != 0 {
+                return None;
+            }
+            if end <= bytes.len() as u64 {
+                return floats(t.ty, &bytes[start as usize..end as usize]);
+            }
+            // (one further on: asked for alone, where it is small)
+            (end - start <= 1 << 20).then(|| hub.range(&remote, &wanted[0], start, end).ok()).flatten().and_then(|b| floats(t.ty, &b))
         };
         let dir = plan_dir_of(&g, &label, Some(path), &cache.join("gguf-plan"), &data)?;
         if let Some(types) = quantized(&g) {
@@ -2598,6 +2654,25 @@ mod tests {
             (split_quant("org/m-GGUF"), split_quant("qwen3:8b"), split_quant("m:kestrel")),
             (("org/m-GGUF", None), ("qwen3:8b", None), ("m:kestrel", None))
         );
+        // the words a repo puts before a quantization name the file too
+        assert_eq!(split_quant("org/m-GGUF:UD-Q4_K_XL"), ("org/m-GGUF", Some("UD-Q4_K_XL")));
+        assert_eq!((split_quant("m:some-8b"), split_quant("dir:a/m-Q4_0")), (("m:some-8b", None), ("dir:a/m-Q4_0", None)));
+        let names = ["m-UD-Q4_K_M.gguf", "m-Q4_K_M.gguf", "m-UD-Q4_K_XL.gguf", "INT4/m-INT4-Q4_K.gguf"];
+        let named = |w: &'static str| super::choose(&names, Some(w)).unwrap();
+        assert_eq!((named("UD-Q4_K_M"), named("ud-q4_k_xl"), named("Q4_K_XL")), ("m-UD-Q4_K_M.gguf", "m-UD-Q4_K_XL.gguf", "m-UD-Q4_K_XL.gguf"));
+        assert_eq!(named("INT4-Q4_K"), "INT4/m-INT4-Q4_K.gguf");
+        assert!(super::choose(&["m-Q4_K_M.gguf"], Some("UD-Q4_K_M")).is_err());
+        assert!(super::choose(&["mud-Q4_K_M.gguf"], Some("UD-Q4_K_M")).is_err());
+        // a draft head, a picture reader or an importance matrix beside a model is not the model
+        assert_eq!(choose(&["MTP/mtp-m-BF16.gguf", "dflash-m-BF16.gguf", "imatrix-BF16.gguf", "m-UD-Q4_K_XL.gguf"]).unwrap(), "m-UD-Q4_K_XL.gguf");
+        assert_eq!(choose(&["dflash-m-INT4-Q4_K.gguf", "m-INT4-Q4_K.gguf"]).unwrap(), "m-INT4-Q4_K.gguf");
+        // a split's last part kept once for all the quantizations
+        let table = ["m-A-Q3_K-00001-of-00002.gguf", "ngram/m-ngram-BF16.gguf", "ngram/m-ngram-Q8_0.gguf", "ngram/other-ngram-Q8_0.gguf"];
+        assert_eq!(choose(&table).unwrap(), table[0]);
+        assert_eq!(parts_of(&table, table[0]).unwrap(), vec![table[0], table[2]]);
+        assert_eq!(parts_of(&["m-BF16-00001-of-00002.gguf", table[1], table[2]], "m-BF16-00001-of-00002.gguf").unwrap()[1], table[1]);
+        assert!(parts_of(&["m-Q3_K-00001-of-00003.gguf", table[2]], "m-Q3_K-00001-of-00003.gguf").is_err());
+        assert!(parts_of(&["m-Q3_K-00001-of-00002.gguf", table[3]], "m-Q3_K-00001-of-00002.gguf").is_err());
         // a split is its first part, and every part must be there
         let split = ["BF16/m-BF16-00002-of-00002.gguf", "BF16/m-BF16-00001-of-00002.gguf", "m-Q4_K_M.gguf"];
         assert_eq!(choose(&split).unwrap(), "BF16/m-BF16-00001-of-00002.gguf");

@@ -778,7 +778,7 @@ fn gguf_level(dir: &Path) -> Option<String> {
         }
         for f in std::fs::read_dir(snap.path()).into_iter().flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".gguf") && !name.starts_with("mmproj") {
+            if name.ends_with(".gguf") && !crate::gguf::beside_a_model(&name) {
                 any = true;
                 quants.extend(crate::gguf::quant_of(&name).filter(|q| !quants.contains(q)));
             }
@@ -803,7 +803,7 @@ pub fn gguf_merged(dir: &Path) -> Option<&'static str> {
             .flatten()
             .flatten()
             .map(|f| f.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "gguf") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj")))
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf") && !p.file_name().is_some_and(|n| crate::gguf::beside_a_model(&n.to_string_lossy())))
             .collect();
         files.sort();
         for f in files {
@@ -1631,7 +1631,7 @@ pub fn remove_with(
     // a Hub id, with a level or one of its GGUF files' quantizations
     let (repo, tag) = if quant.is_some() { (bare, None) } else { levels::split_tag(arg) };
     let quant = quant.map(str::to_ascii_lowercase);
-    let of_quant = |file: Option<&str>| quant.as_deref().is_none_or(|q| file.and_then(crate::gguf::quant_of).as_deref() == Some(q));
+    let of_quant = |file: Option<&str>| quant.as_deref().is_none_or(|q| file.is_some_and(|f| crate::gguf::is_of(f, q)));
     let repos = repos_of(repo, tag.as_deref())?;
     let local = scan(cache, m);
     let mut unattributed = 0;
@@ -1743,9 +1743,7 @@ fn drop_quant(cache: &Path, dir: &Path, repo: &str, quant: &str, gone: &mut Vec<
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ours: Vec<&PathBuf> = files
         .iter()
-        .filter(|p| {
-            name(p).to_ascii_lowercase().ends_with(".gguf") && !name(p).starts_with("mmproj") && crate::gguf::quant_of(&name(p)).as_deref() == Some(quant)
-        })
+        .filter(|p| name(p).to_ascii_lowercase().ends_with(".gguf") && !crate::gguf::beside_a_model(&name(p)) && crate::gguf::is_of(&name(p), quant))
         .collect();
     if ours.is_empty() {
         return Ok(());
