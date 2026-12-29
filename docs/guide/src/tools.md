@@ -235,11 +235,60 @@ runs one task with its file tools. At its first run it downloads a command scann
 takes others: the server gives each the nearest the template takes (Qwen4's takes `low`, `high` and `xhigh`: `none` and `minimal` are thinking off, `medium`
 is `high`, `max` is `xhigh`). `--reasoning-effort-map` changes it effort by effort (the API reference, The chat template's arguments).
 
+## What works
+
+Each row is a real run on the day it names, against `glyd serve` with a context of 65,536 tokens; its record is linked below. A newer version of a tool may behave otherwise.
+
+**Mends a project.** The agent is given a small project whose tests fail for two faults in two files. It has to run the tests, find the faults, mend them and run the
+tests again until they pass; a check then runs the tests itself and sees that the agent left them as they were.
+
+| Tool | Version | Ran on | Set up with |
+| :--- | :--- | :--- | :--- |
+| Codex CLI | 0.180.0 | 2026-12-29 | `glyd connect codex --write` |
+| Cline (command line) | 3.0.77 | 2026-12-29 | `glyd connect cline` |
+| Qwen Code | 0.34.0 | 2026-12-29 | `glyd connect qwen-code --write` |
+| Kilo Code (command line) | 7.11.3 | 2026-12-29 | `glyd connect kilo --write` |
+| OpenCode | 2.6.7 | 2026-12-29 | `glyd connect opencode --write` |
+| Pi | 1.12.0 | 2026-12-29 | `glyd connect pi --write` |
+| Goose | 1.64.0 | 2026-12-29 | `glyd connect goose --write` |
+| Hermes Agent | 0.19.0 | 2026-12-29 | `glyd connect hermes --write` |
+| aider | 0.86.2 | 2026-12-29 | `glyd connect aider` |
+| mini-swe-agent | 3.1.0 | 2026-12-29 | its own settings, for an OpenAI base URL |
+| gptme | 0.41.1 | 2026-12-29 | its own settings, for an OpenAI base URL |
+| Mistral Vibe | 3.2.9 | 2026-12-29 | its own settings, for an OpenAI base URL |
+
+**Reads a file and writes another.** A shorter task: a word is read from one file, written alone into a second one and said in the reply.
+
+| Tool | Version | Ran on | Set up with |
+| :--- | :--- | :--- | :--- |
+| Claude Code | 2.1.337 | 2026-12-10 | `glyd connect claude` |
+| Continue's `cn` | 1.5.47 | 2026-12-10 | `glyd connect continue` |
+
+`cn` 1.5.47 did not pass the longer task in its two runs on 2026-12-29: in one it mended both faults, but no run of the tests was seen and it ended with an error; in the
+other the model wrote its first call in a form that is no call, and the session ended there.
+
+**Chats.** Two turns, with streaming; the second asks for what the first one said.
+
+| Tool | Version | Ran on | Set up with |
+| :--- | :--- | :--- | :--- |
+| Open WebUI, through each of its two connections | 0.13.4 | 2026-12-29 | `glyd connect open-webui` |
+| AnythingLLM | 1.21.0 | 2026-12-29 | its Generic OpenAI provider |
+| `llm` (command line) | 0.38 | 2026-12-29 | an entry in its `extra-openai-models.yaml` |
+
+**Not working yet.**
+
+| Tool | Version | Ran on | What is missing |
+| :--- | :--- | :--- | :--- |
+| OpenHands (command line) | 1.16.0 | 2026-12-29 | installed from PyPI it does not start: a package it uses, `authlib`, is not installed with it |
+
+The records: [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) (a Nemotron model at wren on a 16 GB card) and
+[2026-12-10](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients) (a Qwen model at wren on a 24 GB card). All of them ran on Linux.
+
 ## What is checked
 
 The clients are checked in [tests/clients/](https://github.com/surya-koritala/Glyd/tree/main/tests/clients): `run.sh URL [KEY]`
 runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks, each with the newest release of its library, against a
-running server; `agents_check.sh URL` runs Claude Code, Continue's `cn`, OpenCode and Hermes Agent, each in a throwaway environment, through the task above and
+running server; `agents_check.sh URL` runs Claude Code, Continue's `cn`, OpenCode and Hermes Agent, each in a throwaway environment, through the shorter task of What works and
 checks the file each wrote, its reply and its record of the session; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
 called through each of its connections. All of them but OpenCode ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
 ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients)). Open WebUI runs a tool and asks for the
