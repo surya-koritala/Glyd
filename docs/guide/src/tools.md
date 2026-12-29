@@ -55,7 +55,7 @@ two names and no others. A server started with `--host 0.0.0.0` is open to the n
 
 An agent framework is an OpenAI or Anthropic client that sends its tools with every request, so it is given what the table above
 gives those clients: the server's base URL and a key (any, or `GLYD_API_KEY`). Claude Code, LangChain and aider are in the table;
-`glyd connect` prints their lines. What the two frameworks below need besides:
+`glyd connect` prints their lines. What the frameworks below need besides:
 
 **OpenAI Agents SDK** (`pip install openai-agents`). Give the agent a model made with a client that has the server's address:
 
@@ -102,10 +102,128 @@ asyncio.run(main())
 `FunctionAgent(..., initial_tool_choice="get_weather")` forces its first call. LlamaIndex counts the tokens of a chat with tiktoken, which fetches its table from the Internet
 the first time: on a computer with no network, call `set_global_tokenizer(lambda text: text.split())` (from `llama_index.core`) before the agent runs.
 
+**LangGraph** (`pip install langgraph langchain-openai`). Its nodes call a LangChain model, so a graph needs `ChatOpenAI` with the server's address, and nothing
+of Glyd's own. Tools, checkpoints, a graph stopped before a tool and resumed, and streams work as with any other provider:
+
+```python
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+
+def get_weather(city: str) -> str:
+    """The weather in a city."""
+    return "sunny"
+
+llm = ChatOpenAI(model="glyd", base_url="http://127.0.0.1:8000/v1", api_key="none").bind_tools([get_weather])
+
+graph = StateGraph(MessagesState)
+graph.add_node("agent", lambda state: {"messages": [llm.invoke(state["messages"])]})
+graph.add_node("tools", ToolNode([get_weather]))
+graph.add_edge(START, "agent")
+graph.add_conditional_edges("agent", tools_condition)
+graph.add_edge("tools", "agent")
+app = graph.compile(checkpointer=InMemorySaver())
+
+out = app.invoke({"messages": [("user", "What is the weather in Paris?")]}, {"configurable": {"thread_id": "1"}})
+print(out["messages"][-1].content)
+```
+
+**PydanticAI** (`pip install 'pydantic-ai-slim[openai]'`). An agent's `output_type` is held by the server's grammar, both as a tool (the default) and as a JSON schema
+(`NativeOutput(Weather)`):
+
+```python
+from pydantic import BaseModel
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+class Weather(BaseModel):
+    city: str
+    days: int
+
+model = OpenAIChatModel("glyd", provider=OpenAIProvider(base_url="http://127.0.0.1:8000/v1", api_key="none"))
+print(Agent(model, output_type=Weather).run_sync("Three days in Paris: which city, how many days?").output)
+```
+
+**CrewAI** (`pip install crewai`). Say how long the server's context is, since CrewAI takes a model it does not know to have 8,192 tokens. Agents whose tasks
+have `async_execution=True` ask at the same time, and the server runs as many at once as its `--users`:
+
+```python
+import os
+
+os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"  # without these CrewAI reports its use to its makers
+os.environ["CREWAI_TRACING_ENABLED"] = "false"
+
+from crewai import LLM, Agent, Crew, Task
+
+llm = LLM(model="openai/glyd", base_url="http://127.0.0.1:8000/v1", api_key="none", context_window_size=32768)
+reporter = Agent(role="Reporter", goal="Say what is asked", backstory="You are brief.", llm=llm)
+tasks = [Task(description=f"One line about {c}", expected_output="one line", agent=reporter, async_execution=True) for c in ("Paris", "Rome")]
+last = Task(description="Say which of the two is larger", expected_output="one line", agent=reporter, context=tasks)
+print(Crew(agents=[reporter], tasks=[*tasks, last]).kickoff())
+```
+
+CrewAI always leaves the choice of a tool to the model; `additional_params={"extra_body": {"tool_choice": "required"}}` in `LLM(...)` forces a call.
+For a prompt too long for the model CrewAI makes a summary by itself (our checks do not cover that); with `respect_context_window=False` the program ends instead, with
+CrewAI's words (`Context length exceeded`) and not the server's, which are in its log (CrewAI 1.15.56).
+
+**Vercel AI SDK**, from TypeScript (`npm install ai @ai-sdk/openai-compatible zod`):
+
+```ts
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { generateText, Output } from 'ai';
+import { z } from 'zod';
+
+const glyd = createOpenAICompatible({
+  name: 'glyd',
+  baseURL: 'http://127.0.0.1:8000/v1',
+  apiKey: 'none',
+  includeUsage: true, // the counts of a stream
+  supportsStructuredOutputs: true, // a typed object is held to its schema by the server
+});
+
+const { output } = await generateText({
+  model: glyd('glyd'),
+  prompt: 'Three days in Paris: which city, how many days?',
+  output: Output.object({ schema: z.object({ city: z.string(), days: z.number().int() }) }),
+});
+console.log(output);
+```
+
+`createOpenAI({ baseURL, apiKey })` of `@ai-sdk/openai` uses the Responses API, which works too. The SDK does not send a reasoning effort for a model it
+does not know, unless the request's `providerOptions` have `openai: { forceReasoning: true, reasoningEffort: 'none' }`.
+
 With `--tool-strict forced`, the default, a call the framework forces (`tool_choice` naming a function, or `required`) is held to the tool's schema by a grammar: its
 arguments are of the schema's types, enums and bounds, and every key the schema's `required` names is there. A call the model makes of its own accord is read from the model's markup and held to the schema only where the
 tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
 task grows the chat: start the server with a context to fit it (`--context N`, above).
+
+**Errors.** A wrong key (401), a prompt longer than the context (400), a full queue (503) and a key past its rate (429) reach the caller of each of these with the server's
+words and its status, but for the case of CrewAI above. Most of them try a 429 or a 503 again by themselves, a few times, before they say it.
+
+## Gateways: LiteLLM
+
+[LiteLLM](https://docs.litellm.ai)'s proxy puts many models behind one address. Glyd is an `openai/` model in its settings, `config.yaml`:
+
+```yaml
+model_list:
+  - model_name: glyd
+    litellm_params:
+      model: openai/glyd
+      api_base: http://127.0.0.1:8000/v1
+      api_key: os.environ/GLYD_API_KEY   # or none, where the server has no key
+```
+
+```sh
+pip install 'litellm[proxy]'
+export LITELLM_MASTER_KEY=sk-...          # a key you make: the proxy does not start without one
+export LITELLM_LOCAL_MODEL_COST_MAP=True  # its table of prices is not fetched from the Internet
+litellm --config config.yaml --host 127.0.0.1 --port 4000 --telemetry False
+```
+
+Programs then use `http://127.0.0.1:4000/v1` and the proxy's key. Chats, streams, tool calls, JSON schemas, token counts and embeddings (an entry of its own, for a
+server of an embedding model) come through as the server gives them, and its errors with their status and words after LiteLLM's own.
 
 ## A coding agent: glyd code
 
