@@ -154,6 +154,9 @@ pub struct Facts {
     pub wddm: bool,
     /// What all programs hold of the GPU a run takes, where it is under WDDM (dev.rs `Dev::held`).
     pub held: Option<u64>,
+    /// What programs may commit on Windows and what is free of it (`os::commit`), and how its page file is set (`room::page_file`); None elsewhere.
+    pub commit: Option<(u64, u64)>,
+    pub page_file: Option<crate::room::PageFile>,
     /// The system's limit of memory locked in RAM (`--load-mode lock`).
     pub memlock: crate::os::LockLimit,
     /// The machine's links (`topology::probe`: Linux's sysfs; empty elsewhere).
@@ -293,6 +296,8 @@ impl Facts {
             amd: crate::amd::state(),
             wddm,
             held,
+            commit: crate::os::commit(),
+            page_file: crate::os::page_files().map(|l| crate::room::page_file(&l)),
             memlock: crate::os::lock_limit(),
             topology,
             apple: crate::runtime::metal::probe(),
@@ -468,6 +473,7 @@ pub const LINES: &[&str] = &[
     "budget",
     "shared-memory",
     "ram",
+    "commit",
     "memlock",
     "topology",
     "plan",
@@ -685,6 +691,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             ));
         }
         None => v.push(check("ram", "RAM", Status::Note, "the system does not say how much is available", None)),
+    }
+    // (Windows: the bound on what programs take of RAM and page file together, which a model on a GPU under WDDM counts in)
+    if let Some(now) = f.commit {
+        let card = f.gpus.iter().flatten().map(|g| g.total).max().filter(|_| f.wddm).unwrap_or(0);
+        let (found, small) = crate::room::words(f.ram.map_or(0, |r| r.0), now, f.page_file, card);
+        v.push(check("commit", "commit limit", if small { Status::Note } else { Status::Ok }, found, small.then_some(crate::room::PAGE_FILE_FIX)));
     }
     v.push(memlock_check(&f.memlock));
     // (#194: the links a plan over several GPUs or machines goes by; said where the system lists any, and a GPU on a slower link than it could have noted)
@@ -1129,6 +1141,7 @@ const REPORT_LINES: &[&str] = &[
     "budget",
     "shared-memory",
     "ram",
+    "commit",
     "memlock",
     "plan",
 ];
@@ -1245,6 +1258,8 @@ mod tests {
             amd: crate::amd::State::None,
             wddm: false,
             held: None,
+            commit: None,
+            page_file: None,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
             topology: Default::default(),
             apple: None,
@@ -1433,6 +1448,16 @@ mod tests {
             assert_eq!(found.contains("The programs on it hold 17.9 GB now"), said, "{found}");
         }
         assert!(get(&checks(&healthy()), "wddm").is_empty());
+        // Windows' commit limit: said there alone, with the fix where a page file set by hand is too small for a model that fills the card
+        assert!(get(&checks(&healthy()), "commit").is_empty());
+        (f.ram, f.commit) = (Some((16 << 30, 12 << 30)), Some((18 << 30, 14 << 30)));
+        for (file, small) in [(crate::room::PageFile::Managed, false), (crate::room::PageFile::Fixed(2 << 30), true)] {
+            f.page_file = Some(file);
+            let cs = checks(&f);
+            let c = get(&cs, "commit")[0];
+            assert!(c.found.contains("15.0 GB free of 19.3 GB"), "{c:?}");
+            assert_eq!((c.status == Status::Note, c.fix.as_deref().is_some_and(|x| x.contains("page file"))), (small, small), "{c:?}");
+        }
         let mut f = healthy();
         f.library = Err("/tmp/x.so: cannot open shared object file (GLYD_GPU_LIB names it)".into());
         case("no library", f, "gpu-library", Status::Fail);
