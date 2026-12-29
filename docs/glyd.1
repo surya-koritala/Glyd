@@ -180,6 +180,8 @@ Flags:
 .br
 \-\-grpc\-port N
 .br
+\-\-handover ADDRESS
+.br
 \-\-host ADDRESS
 .br
 \-\-host\-margin GIB
@@ -302,6 +304,8 @@ Flags:
 .br
 \-\-return\-tokens\-as\-token\-ids
 .br
+\-\-role ROLE
+.br
 \-\-running\-timeout SECS
 .br
 \-\-samplers LIST
@@ -353,6 +357,8 @@ Flags:
 \-\-weights\-address URL
 .br
 \-\-weights\-broker URL
+.br
+\-\-weights\-dir DIR
 .br
 \-\-wide\-experts
 .br
@@ -1533,6 +1539,9 @@ with \-\-group\-leader, how many machines the group has: 2 to 16
 .B \-\-grpc\-port N
 also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate
 .TP
+.B \-\-handover ADDRESS
+the address of this computer that a server with \-\-role prompts listens on for the prompts it reads, and one with \-\-role answers asks: 127.0.0.1:8100
+.TP
 .B \-\-host ADDRESS
 the address to listen on (127.0.0.1 unless said; another address opens it to the network)
 .TP
@@ -1740,6 +1749,9 @@ how long a kept response stays once it is not used: 90s, 30m, 2h, never
 .B \-\-return\-tokens\-as\-token\-ids
 every log\-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id
 .TP
+.B \-\-role ROLE
+what this server does of a model served by two processes on this computer: prompts (it reads them for the other), answers (it has the clients, and writes) or both. New; \-\-handover says where the two meet
+.TP
 .B \-\-running\-timeout SECS
 a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none
 .TP
@@ -1823,6 +1835,9 @@ this server's address as other computers reach it, told to the broker of \-\-wei
 .TP
 .B \-\-weights\-broker URL
 the glyd broker at URL (http://HOST:11435): with \-\-share\-weights it is told that this server has the model, and with \-\-load\-mode stream it is asked who has it, and the weights are read from those servers first
+.TP
+.B \-\-weights\-dir DIR
+the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off
 .TP
 .B \-\-wide\-experts
 experimental, with a group of machines (\-\-group\-leader; fit: with \-\-collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level

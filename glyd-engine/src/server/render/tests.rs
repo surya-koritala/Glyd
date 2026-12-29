@@ -10,7 +10,8 @@ const ENGINES_KEY: &str = "the-engines-key";
 const VOCAB: usize = 2048;
 
 fn toy() -> Tok {
-    let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).collect();
+    // (the last is the end token a reply held to a form needs)
+    let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).chain(["<|im_end|>".to_string()]).collect();
     crate::tok::tests::toy(&words.iter().map(String::as_str).collect::<Vec<_>>())
 }
 

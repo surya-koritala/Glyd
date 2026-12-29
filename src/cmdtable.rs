@@ -1977,7 +1977,7 @@ mod tests {
         }
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
-            ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect, mcp"),
+            ("fit", "port", "run, serve, ps, stop, kv, service, broker, render, bench, connect, mcp"),
             ("run", "users", "serve, service, fit, bench, batch"),
             ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
             ("ls", "lora", "serve, batch"),
