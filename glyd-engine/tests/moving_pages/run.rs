@@ -150,7 +150,7 @@ impl Place {
         let root = &p.root;
         // (the Hub's cache as its own client keeps it, with a repo of a release and one of GGUF files)
         let revision = "c".repeat(40);
-        let mut repo = |name: &str, files: &[(String, Vec<u8>)]| {
+        let repo = |name: &str, files: &[(String, Vec<u8>)]| {
             let at = root.join("hub").join(format!("models--{}", name.replace('/', "--")));
             put(&at.join("refs/main"), revision.as_bytes());
             files.iter().for_each(|(f, b)| put(&at.join("snapshots").join(&revision).join(f), b));
@@ -559,7 +559,8 @@ fn run(place: &Place, c: &Command) -> Result<(), String> {
                 }
                 ["config", "set", key, value] => {
                     let shown = place.well(&["config", "show"], &[])?;
-                    (shown.contains(key) && shown.contains(value)).then_some(()).ok_or(shown)
+                    // (shown by the option's name, as `--keep-alive` is typed)
+                    (shown.contains(&key.replace('_', "-")) && shown.contains(value)).then_some(()).ok_or(shown)
                 }
                 _ => Ok(()),
             }
