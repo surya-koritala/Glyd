@@ -74,6 +74,7 @@ pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+mod toolrun;
 /// Memory freed after requests given back to the system once the server is idle (src/server/trim.rs).
 pub(crate) mod trim;
 /// The Unix socket listener (`glyd serve --uds PATH`): made owner-only, an old one replaced, taken away at the end (src/server/unix.rs).
@@ -3488,6 +3489,11 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
+    start_with(sh, tx, o, chat, hide_reasoning, false)
+}
+
+/// `start_as`, with the log-probabilities the request asks for where `lps` (the APIs that have no place for them ask for none).
+fn start_with(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool, lps: bool) -> std::result::Result<Started, Refused> {
     engine_failed(sh)?;
     overflow::shift_fields(o).map_err(|m| (400, m))?;
     let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
@@ -3532,7 +3538,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         },
         max_new: r.max_new.min(window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
-        logprobs: None,
+        logprobs: api.logprobs.filter(|_| lps),
         stop_ids: r.stop_ids.clone(),
         progress: api.progress,
         adapter: adapter_of(sh, o),
@@ -3607,6 +3613,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         return bad(s, "`messages` is needed: the conversation the chat template is to write");
     }
     warn_unknown(&v, chat);
+    // (the tools this server runs itself, where the operator has any: offered beside the request's own, src/server/toolrun.rs)
+    let mut run = if chat && !count && !s.counts() { toolrun::Run::of(sh, &mut v, &toolrun::Pick::default(), true) } else { None };
     let not_here = || sh.refused.iter().find(|(n, d)| asked(&v, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
     let priority = || priority_in(sh, &v, caller()).err();
     if let Some(why) = unsupported(&v).or_else(not_here).or_else(priority).or_else(|| invalid(&v, chat, sh.vocab)) {
@@ -3770,6 +3778,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
+    // (the prompts' tokens in all: a request whose tools this server runs has a prompt for each of its rounds)
+    let mut prompts_read = prompt_tokens;
     // (vLLM's `return_token_ids`: each chunk's choice has its tokens' ids, and a plain completion's first chunk of each choice its prompt's too, the echo's where
     // it echoes; a chat's are in its role chunk, `start_stream`)
     let mut ids_sent = vec![api.echo; api.total];
@@ -3871,6 +3881,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             }
         }
         drop(out_tx);
+        let mut out_rx = out_rx;
         let mut ended = 0;
         // (the stream's silence after which a comment goes out: a second unless the operator says another, `--sse-keep-alive-interval`; none for 0)
         let keep_alive = match sh.operator.keep_alive {
@@ -3930,6 +3941,15 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                 }
                 Out::Delta(i, d) => {
+                    // (a call of a tool of this server's is not the client's to see as one: what is left of the delta is)
+                    let calls = d.has_calls();
+                    let d = match run.as_mut() {
+                        Some(r) => r.delta(d),
+                        None => d,
+                    };
+                    if run.is_some() && calls && d.is_empty() {
+                        continue;
+                    }
                     if !api.stream {
                         // (an answer counted as it is made: each token's piece, as the reply will write it, before it is held; past its budget the request
                         // stops as one whose client went)
@@ -3945,9 +3965,79 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         gone = !stream_chunk(s, &stream_cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made, &ids);
                     }
                 }
-                Out::Done { i, last, done, thinking } => {
+                Out::Done { i, mut last, mut done, mut thinking } => {
                     ended += 1;
                     completion_tokens += done.tokens;
+                    if let Some(r) = run.as_mut() {
+                        last = r.delta(last);
+                        if r.round(&mut done, &mut thinking, track_asked(&sh.rt, &ident, &scope)) {
+                            // (the round's last words, then its calls, then the round that reads what they gave)
+                            let last = std::mem::take(&mut last);
+                            if !api.stream {
+                                acc[i].lps.extend(last.lps.iter().cloned());
+                                acc[i].ids.extend_from_slice(&last.ids);
+                            } else if !last.is_empty() {
+                                let (lp, text) = (&last.lps, delta_fields(&last));
+                                let ids = ids_of(i, &last.ids, &mut ids_sent) + &ranks_json(&api, lp);
+                                if !stream_chunk(
+                                    s,
+                                    &stream_cors,
+                                    &mut started,
+                                    &head,
+                                    chat,
+                                    &api,
+                                    tok,
+                                    i,
+                                    &text,
+                                    lp,
+                                    &mut offsets[i],
+                                    None,
+                                    completion_tokens,
+                                    &ids,
+                                ) {
+                                    gone = true;
+                                    break;
+                                }
+                            }
+                            let asked = || track_asked(&sh.rt, &ident, &scope);
+                            let mut ui = toolrun::ChatUi {
+                                s: &mut *s,
+                                started: &mut started,
+                                head: &head,
+                                api: &api,
+                                cors: &stream_cors,
+                                keep_alive,
+                                quiet: std::time::Instant::now(),
+                                made: completion_tokens,
+                                asked: &asked,
+                            };
+                            match r.work(sh, tx, &ident, &mut ui).map(|st| toolrun::go(sc, sh, st, api.pace())) {
+                                Ok(Ok((rx, m))) => {
+                                    track_seq(&sh.rt, &ident, &scope, &m.abort);
+                                    out_rx = rx;
+                                    prompts_read += m.prompt;
+                                    aborts.push(m.abort);
+                                    found.push(m.cached);
+                                    thought.extend(m.thought);
+                                    quiet = std::time::Instant::now();
+                                    continue;
+                                }
+                                Ok(Err((e, code))) | Err(toolrun::Stop::Failed(e, code)) => {
+                                    failure = Some(e);
+                                    fault = code;
+                                    continue;
+                                }
+                                Err(toolrun::Stop::Left) if !track_asked(&sh.rt, &ident, &scope) => {
+                                    gone = true;
+                                    break;
+                                }
+                                Err(toolrun::Stop::Left) => done.finish_reason = "cancelled",
+                                Err(toolrun::Stop::Bound) => done.finish_reason = "length",
+                            }
+                        }
+                        r.finish(&mut done, &mut thinking);
+                        done.tokens = completion_tokens;
+                    }
                     if !api.stream {
                         if s.counts() && !s.take(piece_bytes(tok, chat, &api, &last)) {
                             gone = true;
@@ -3959,6 +4049,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         let ids = ids_of(i, &last.ids, &mut ids_sent) + &ranks_json(&api, &last.lps) + &stop_json(&api, &done, last.ids.last(), &r.stop_ids);
                         let text = delta_fields(&last);
                         let finish = Some(done.finish_reason);
+                        // (what this server's tools did is said with the reply's end)
+                        let head = run.as_ref().map_or_else(|| std::borrow::Cow::from(&head), |r| format!("{head}{}", r.field(false)).into());
                         gone = !stream_chunk(
                             s,
                             &stream_cors,
@@ -4013,6 +4105,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if gone {
         return;
     }
+    let prompt_tokens = prompts_read;
     if api.stream {
         if !started {
             start_stream(s, &head, chat, &api, &stream_cors);
@@ -4080,6 +4173,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Some(ids) => format!("{chat_prompt},\"prompt_token_ids\":{}", ids_json(ids)),
         None => chat_prompt,
     };
+    let chat_prompt = chat_prompt + &run.as_ref().map_or(String::new(), |r| r.field(true));
     let body = format!(
         "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
         jstr(name),
@@ -6787,6 +6881,11 @@ fn track_seq(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], 
     }
 }
 
+/// Whether request `id` of `scope`'s key was asked to end (`track_cancel`).
+fn track_asked(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32]) -> bool {
+    tracks(rt).iter().any(|x| x.id == id && x.scope == *scope && x.cancel.is_some())
+}
+
 /// Request `id` of `scope`'s key asked to end before its time, `why`: every sequence of it stops at its next step (or is skipped where its turn has not
 /// come). Its status, or None where no request of that key has the id.
 fn track_cancel(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], why: &'static str) -> Option<String> {
@@ -6860,6 +6959,11 @@ impl<'a> Tracked<'a> {
     /// The request's sequence begun: its stop flag, which a cancel by id sets.
     fn seq(&self, abort: &Arc<AtomicBool>) {
         track_seq(self.rt, &self.id, &self.scope, abort);
+    }
+
+    /// Whether the request was asked to end.
+    fn asked(&self) -> bool {
+        track_asked(self.rt, &self.id, &self.scope)
     }
 
     fn failed(&self, why: &str) {
@@ -11152,29 +11256,46 @@ pub(crate) mod tests {
     }
 
     fn serve_script_full(reply: &str, template: &str, mark: &str, name: &str, rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
+        serve_rounds_full(&[reply], template, &[mark], name, rt)
+    }
+
+    /// A model that says `rounds` in turn, as many tool results as its prompt has before it: a chat whose calls the server runs itself.
+    pub(crate) fn serve_rounds(rounds: &[&str], rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
+        serve_rounds_full(rounds, &qwen3_template(), &["<|im_end|>", "<tool_response>"], "fake", rt)
+    }
+
+    fn serve_rounds_full(rounds: &[&str], template: &str, marks: &[&str], name: &str, rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
-        let mut pieces: Vec<String> = Vec::new();
-        for (k, part) in reply.split(mark).enumerate() {
-            if k > 0 {
-                pieces.push(mark.to_string());
-            }
-            let chars: Vec<char> = part.chars().collect();
-            pieces.extend(chars.chunks(4).map(|c| c.iter().collect::<String>()));
-        }
-        let (mut words, mut script): (Vec<String>, Vec<u32>) = (Vec::new(), Vec::new());
-        for w in pieces {
+        let mut words: Vec<String> = Vec::new();
+        let mut id_of = |w: String| -> u32 {
             let id = words.iter().position(|x| *x == w).unwrap_or_else(|| {
                 words.push(w.clone());
                 words.len() - 1
             });
-            script.push(id as u32 + 1);
+            id as u32 + 1
+        };
+        let mut scripts: Vec<Vec<u32>> = Vec::new();
+        for reply in rounds {
+            let mut script = Vec::new();
+            for (k, part) in reply.split(marks[0]).enumerate() {
+                if k > 0 {
+                    script.push(id_of(marks[0].to_string()));
+                }
+                let chars: Vec<char> = part.chars().collect();
+                script.extend(chars.chunks(4).map(|c| id_of(c.iter().collect::<String>())));
+            }
+            scripts.push(script);
         }
-        let mut f = Fake::new(64, 32);
-        f.script = Some(script);
+        // (a chat of several rounds with its tools written out takes more pages than one reply)
+        let mut f = Fake::new(if marks.len() > 1 { 512 } else { 64 }, 32);
+        match marks.get(1) {
+            Some(result) => f.rounds = Some((id_of(result.to_string()), scripts)),
+            None => f.script = scripts.pop(),
+        }
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let window = f.store.len() * crate::kv::PAGE;
         let shared = Arc::new(Shared {
-            tok: crate::tok::tests::toy_with(&refs, &[mark]),
+            tok: crate::tok::tests::toy_with(&refs, marks),
             chat: Some(Chat::from_template(template).unwrap()),
             name: name.into(),
             defaults: Params { temperature: 0.0, ..Params::default() },

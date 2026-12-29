@@ -40,6 +40,8 @@ pub struct File {
     pub update_check: Option<bool>,
     pub default_model: Option<String>,
     pub models: Vec<Section>,
+    /// `[mcp]`: the tool servers whose tools the server runs for the model (src/mcp.rs). None: the file has no such section.
+    pub mcp: Option<crate::mcp::Cfg>,
 }
 
 /// A model's name as two names of one model compare: what it stands for (a short name's Hub id) and the level it names.
@@ -182,8 +184,9 @@ impl File {
                         f.models.push(s);
                     }
                 }
-                ("global" | "model", _) => return Err(format!("{at}: {k}: a section, written [{k}]")),
-                _ => return Err(format!("{at}: {k}: not a section of the config file, which has [global] and [model.\"NAME\"]")),
+                ("mcp", toml::Value::Table(t)) => f.mcp = Some(crate::mcp::Cfg::parse(t, &at.to_string(), dir)?),
+                ("global" | "model" | "mcp", _) => return Err(format!("{at}: {k}: a section, written [{k}]")),
+                _ => return Err(format!("{at}: {k}: not a section of the config file, which has [global], [model.\"NAME\"] and [mcp]")),
             }
         }
         Ok(f)
@@ -411,6 +414,10 @@ pub fn show_text(r: &Resolved) -> String {
             }
         };
         s.push_str(&format!("  {:<22}{:<24}{}{source}\n", x.flag.name, value, if value.len() >= 24 { " " } else { "" }));
+    }
+    for t in r.file.mcp.iter().flat_map(|m| &m.servers) {
+        let tools = if t.tools.is_empty() { "no tool allowed".to_string() } else { t.tools.join(", ") };
+        s.push_str(&format!("  tool server {:<10}{tools:<24} file [mcp.servers.{}]\n", t.name, t.name));
     }
     s
 }

@@ -686,6 +686,10 @@ fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     if let Some(why) = server::bind_refusal(host, api_key(a).is_some(), a.has("insecure-no-auth")) {
         return Err(Refusal::new(why, "GLYD_API_KEY=KEY glyd serve MODEL --host ADDRESS"));
     }
+    // (tool servers run programs: on an address others can reach they need the key, whatever --insecure-no-auth says)
+    if let Some(why) = crate::config::current().and_then(|r| r.file.mcp.as_ref()).and_then(|m| m.refusal(host, api_key(a).is_some())) {
+        return Err(Refusal::new(why, "GLYD_API_KEY=KEY glyd serve MODEL --host ADDRESS"));
+    }
     server::set_access(server::parse_access(a.flag("allowed-origins"), a.flag("allowed-hosts")).map_err(|e| Refusal::new(e, ""))?);
     Ok(())
 }
@@ -2039,6 +2043,14 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             }
             Err(why) => return fail(ui, &Refusal::new(format!("--kv-file-dir {d}: {why}"), "Give a directory that exists, for this account's KV files")),
         }
+    }
+    // (the config file's tool servers, whose tools the model is offered: src/mcp.rs)
+    match crate::mcp::started() {
+        Ok(Some(set)) => {
+            let _ = crate::runtime::context::Context::current().tools.set(set);
+        }
+        Ok(None) => {}
+        Err(why) => return fail(ui, &Refusal::new(why, "The config file's [mcp] section says the tool servers (docs/config.md)")),
     }
     // (when it sleeps by itself, and why it keeps its weights on the GPU where it does: a model beside another's keeps them, whichever of the two it is)
     let rest = &crate::runtime::context::Context::current().rest;

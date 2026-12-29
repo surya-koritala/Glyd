@@ -135,6 +135,36 @@
       "type": "object",
       "description": "A section for each model, by the name it is asked for (a short name, a Hub id; with :LEVEL for one level of it): its keys go over [global]'s for that model.",
       "additionalProperties": {"$ref": "#/$defs/model"}
+    },
+    "mcp": {
+      "type": "object",
+      "description": "Tool servers (Model Context Protocol) whose tools the server offers the model and runs itself. Without this section there are none.",
+      "additionalProperties": false,
+      "properties": {
+        "max_calls": {"type": "integer", "description": "The most calls run for one request, 1 to 1000"},
+        "max_seconds": {"type": "integer", "description": "The seconds from a request's start in which its calls are run, 1 to 86400"},
+        "max_bytes": {"type": "integer", "description": "The most bytes of results one request's calls may bring, 1024 to 67108864"},
+        "servers": {
+          "type": "object",
+          "description": "A section for each tool server, by the name its tools are told under: [mcp.servers.NAME].",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "command": {"type": "string", "description": "The program to start, which speaks the protocol on its standard input and output. A name is looked for in PATH; no shell reads it"},
+              "args": {"type": "array", "items": {"type": "string"}, "description": "The program's arguments, each as it is"},
+              "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Variables the program is given beside the few it always has (PATH, HOME, the language, the folder for temporary files)"},
+              "pass_env": {"type": "array", "items": {"type": "string"}, "description": "Names of variables of Glyd's own environment that the program is given too; none that begins with GLYD_"},
+              "cwd": {"type": "string", "description": "The directory the program is started in"},
+              "url": {"type": "string", "description": "In place of a command: the address of a server that speaks the protocol over HTTP. A redirect is not followed"},
+              "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Headers sent to that address with each message"},
+              "token_env": {"type": "string", "description": "The variable of Glyd's environment that holds the token sent to that address (`Authorization: Bearer`)"},
+              "tools": {"type": "array", "items": {"type": "string"}, "description": "The names of the tools the model may call; `[\"*\"]` is every tool the server has"},
+              "timeout": {"type": "integer", "description": "The seconds one call may take, 1 to 3600"}
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {

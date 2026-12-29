@@ -1571,11 +1571,88 @@ pub fn config_schema() -> String {
     s.push_str("      \"additionalProperties\": false,\n      \"properties\": {\n");
     s.push_str(&props(false, "        "));
     s.push_str("\n      }\n    },\n    \"model\": {\n      \"type\": \"object\",\n      \"description\": \"A section for each model, by the name it is asked for (a short name, a Hub id; with :LEVEL for one level of it): its keys go over [global]'s for that model.\",\n");
-    s.push_str("      \"additionalProperties\": {\"$ref\": \"#/$defs/model\"}\n    }\n  },\n  \"$defs\": {\n    \"model\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"properties\": {\n");
+    s.push_str("      \"additionalProperties\": {\"$ref\": \"#/$defs/model\"}\n    },\n");
+    let rows = |keys: &[McpKey], pad: &str| -> String {
+        keys.iter()
+            .map(|k| format!("{pad}{}: {{{}, \"description\": {}}}", json_str(k.name), k.holds.1, json_str(&capital(k.text))))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    };
+    s.push_str("    \"mcp\": {\n      \"type\": \"object\",\n      \"description\": \"Tool servers (Model Context Protocol) whose tools the server offers the model and runs itself. Without this section there are none.\",\n");
+    s.push_str("      \"additionalProperties\": false,\n      \"properties\": {\n");
+    s.push_str(&rows(MCP_KEYS, "        "));
+    s.push_str(",\n        \"servers\": {\n          \"type\": \"object\",\n          \"description\": \"A section for each tool server, by the name its tools are told under: [mcp.servers.NAME].\",\n          \"additionalProperties\": {\n            \"type\": \"object\",\n            \"additionalProperties\": false,\n            \"properties\": {\n");
+    s.push_str(&rows(MCP_SERVER_KEYS, "              "));
+    s.push_str("\n            }\n          }\n        }\n      }\n    }\n  },\n  \"$defs\": {\n    \"model\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"properties\": {\n");
     s.push_str(&props(true, "        "));
     s.push_str("\n      }\n    }\n  }\n}\n");
     s
 }
+
+/// A key of `[mcp]` or of one of its servers' sections, which are no flags (glyd-engine/src/mcp.rs reads them): what it holds, in the page's words and in the
+/// schema's, and what holds where it is not given.
+struct McpKey {
+    name: &'static str,
+    holds: (&'static str, &'static str),
+    default: &'static str,
+    text: &'static str,
+}
+
+const fn mcp(name: &'static str, holds: (&'static str, &'static str), default: &'static str, text: &'static str) -> McpKey {
+    McpKey { name, holds, default, text }
+}
+
+const TEXT: (&str, &str) = ("a string", "\"type\": \"string\"");
+const TEXTS: (&str, &str) = ("a list of strings", "\"type\": \"array\", \"items\": {\"type\": \"string\"}");
+const TABLE: (&str, &str) = ("a table of strings", "\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}");
+const WHOLE: (&str, &str) = ("an integer", "\"type\": \"integer\"");
+
+const MCP_KEYS: &[McpKey] = &[
+    mcp("max_calls", WHOLE, "16", "the most calls run for one request, 1 to 1000"),
+    mcp("max_seconds", WHOLE, "300", "the seconds from a request's start in which its calls are run, 1 to 86400"),
+    mcp("max_bytes", WHOLE, "262144", "the most bytes of results one request's calls may bring, 1024 to 67108864"),
+];
+
+const MCP_SERVER_KEYS: &[McpKey] = &[
+    mcp(
+        "command",
+        TEXT,
+        "none",
+        "the program to start, which speaks the protocol on its standard input and output. A name is looked for in PATH; no shell reads it",
+    ),
+    mcp("args", TEXTS, "none", "the program's arguments, each as it is"),
+    mcp("env", TABLE, "none", "variables the program is given beside the few it always has (PATH, HOME, the language, the folder for temporary files)"),
+    mcp("pass_env", TEXTS, "none", "names of variables of Glyd's own environment that the program is given too; none that begins with GLYD_"),
+    mcp("cwd", TEXT, "Glyd's", "the directory the program is started in"),
+    mcp("url", TEXT, "none", "in place of a command: the address of a server that speaks the protocol over HTTP. A redirect is not followed"),
+    mcp("headers", TABLE, "none", "headers sent to that address with each message"),
+    mcp("token_env", TEXT, "none", "the variable of Glyd's environment that holds the token sent to that address (`Authorization: Bearer`)"),
+    mcp("tools", TEXTS, "no tool", "the names of the tools the model may call; `[\"*\"]` is every tool the server has"),
+    mcp("timeout", WHOLE, "30", "the seconds one call may take, 1 to 3600"),
+];
+
+const MCP_INTRO: &str = r#"
+## Tool servers: `[mcp]`
+
+New, and off unless this section is there. It lists tool servers (the Model Context Protocol) whose tools the server offers the model and runs itself:
+[Tools the server runs](guide/src/server-tools.md) says how. The keys are the file's alone, with no flag and no variable.
+
+```toml
+[mcp]
+max_calls = 8
+
+[mcp.servers.files]                 # its tools are told to the model as files__NAME
+command = "mcp-files"
+args = ["--read-only", "/srv/docs"]
+tools = ["search", "read"]
+
+[mcp.servers.tickets]
+url = "https://tickets.example.com/mcp"
+token_env = "TICKETS_TOKEN"
+tools = ["find"]
+```
+
+"#;
 
 /// `glyd config page`: the config file's page (docs/config.md is this text, and a test holds them equal): the rules in words, and the tables of keys, flags and
 /// environment variables from the table of flags.
@@ -1607,6 +1684,13 @@ pub fn config_page() -> String {
     for f in file_flags(true) {
         s.push_str(&format!("| `{}` | {} | {} |\n", f.key(), kind_words(f.kind()), cell(&capital(f.text))));
     }
+    s.push_str(MCP_INTRO);
+    s.push_str("| Key | Holds | Where nothing sets it | What |\n| :--- | :--- | :--- | :--- |\n");
+    for (at, keys) in [("", MCP_KEYS), ("servers.NAME.", MCP_SERVER_KEYS)] {
+        for k in keys {
+            s.push_str(&format!("| `{at}{}` | {} | {} | {} |\n", k.name, k.holds.0, cell(k.default), cell(&capital(k.text))));
+        }
+    }
     s.push_str("\n## Flags that the file does not set\n\nThese are a command line's or the environment's alone.\n\n| Flag | Environment | What |\n| :--- | :--- | :--- |\n");
     let taken = |f: &Flag| ["serve", "service"].iter().any(|c| f.on.contains(c));
     for f in FLAGS.iter().filter(|f| f.scope == Scope::None && taken(f) && f.name != "json") {
@@ -1618,8 +1702,8 @@ pub fn config_page() -> String {
 
 const CONFIG_INTRO: &str = r#"# The config file
 
-`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it can also be given as a flag or as an
-environment variable, and the file is never needed: with none, the commands start as they always have.
+`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it but the tool
+servers (`[mcp]`, below) can also be given as a flag or as an environment variable, and the file is never needed: with none, the commands start as they always have.
 
 ```toml
 [global]
@@ -1974,6 +2058,9 @@ mod tests {
         }
         for k in MODEL_KEYS {
             assert!(schema.contains(&format!("\"{}\": {{", k.name)) && page.contains(&format!("| `{}` |", k.name)), "{}", k.name);
+        }
+        for k in MCP_KEYS.iter().chain(MCP_SERVER_KEYS) {
+            assert!(schema.contains(&format!("\"{}\": {{", k.name)) && page.contains(&format!("{}` |", k.name)), "{}", k.name);
         }
         // (what a model's section may set is what a model's server takes or the service holds it by)
         let model: Vec<&str> = file_flags(true).map(|f| f.name).collect();

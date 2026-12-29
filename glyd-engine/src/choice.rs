@@ -78,6 +78,11 @@ impl Delta {
         !self.has_text() && self.lps.is_empty() && self.ids.is_empty()
     }
 
+    /// Whether a tool call is begun or continued in it.
+    pub fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
     fn has_text(&self) -> bool {
         !self.reasoning.is_empty() || !self.content.is_empty() || !self.calls.is_empty()
     }

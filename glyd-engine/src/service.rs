@@ -1394,6 +1394,9 @@ impl Processes {
             cmd.env(crate::code::LIFELINE, "1").stdin(std::process::Stdio::piped());
         }
         cmd.envs(self.degrade.map(|v| ("GLYD_DEGRADE", v)));
+        // (the tool servers are not flags: the model's server reads them from the file itself)
+        cmd.env_remove(crate::mcp::FROM_FILE);
+        cmd.envs(crate::config::current().filter(|r| r.file.mcp.is_some()).and_then(|r| r.file.path.clone()).map(|p| (crate::mcp::FROM_FILE, p)));
         let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0, grace: self.stop };
         let t0 = Instant::now();
         loop {
@@ -4743,6 +4746,13 @@ pub fn run(a: &Args) -> i32 {
     if let Some(why) = crate::server::bind_refusal(&host, key.is_some(), a.has("insecure-no-auth")) {
         eprintln!("glyd service: {why}");
         return 1;
+    }
+    // (the config file's tool servers, which each model's server connects to: what would stop those at their start stops this one)
+    if let Some(m) = crate::config::current().and_then(|r| r.file.mcp.as_ref()) {
+        if let Some(why) = m.refusal(&host, key.is_some()).or_else(|| m.check(&|k| std::env::var(k).ok()).err()) {
+            eprintln!("glyd service: {why}");
+            return 1;
+        }
     }
     match crate::server::parse_access(a.flag("allowed-origins"), a.flag("allowed-hosts")) {
         Ok(x) => crate::server::set_access(x),

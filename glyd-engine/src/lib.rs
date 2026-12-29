@@ -188,6 +188,7 @@ pub mod lora;
 pub mod loracheck;
 pub mod machine;
 pub mod mapped;
+pub mod mcp;
 pub mod mix_parts;
 pub mod models;
 pub mod moe;
