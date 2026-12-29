@@ -469,11 +469,14 @@ fn the_notes_of_the_states_are_a_servers_of_several_users() {
         let users = users.parse::<u64>().unwrap();
         assert!((users * 11_241_472 * 16).abs_diff(guessed.notes * 9) <= users * 16 * 256, "{users} users: {}", guessed.text());
     }
-    // (the release's own weights, whose plan says its GPU's bytes: the notes among them. Nothing is guessed ahead there, so one user has none)
-    let lossless = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "16"]);
+    // (the release's own weights, whose plan says its GPU's bytes: the notes among them, with guesses and without)
+    let penguin = model.replace(":wren", ":penguin");
+    let lossless = |users: &str, more: &[&str]| plan(&[&["serve", &penguin, "--machine", "h100", "--context", "2048", "--users", users], more].concat());
     let on_gpu = |p: &LoadPlan| p.spread.as_ref().map(|s| s.stage_bytes[0]).expect("its GPU's bytes");
-    let one = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "1"]);
-    assert!(lossless.notes == 179_863_552 && one.notes == 0 && on_gpu(&lossless) >= on_gpu(&one) + lossless.notes, "{}", lossless.text());
+    let (many, one) = (lossless("16", &["--no-draft"]), lossless("1", &["--no-draft"]));
+    assert!(many.notes == 179_863_552 && one.notes == 0 && on_gpu(&many) >= on_gpu(&one) + many.notes, "{}", many.text());
+    let guessed = lossless("16", &[]);
+    assert!((179_863_552u64 * 16).abs_diff(guessed.notes * 9) <= 16 * 16 * 256, "{}", guessed.text());
     assert_eq!(plan(&["run", &model, "--machine", "a6000", "--context", "2048"]).notes, 0);
     // (of two models on one GPU the first has none for its states alone; the rows of a head's guesses are counted with the head, as its weights are)
     let first = ["serve", &model, "--machine", "a6000", "--context", "2048", "--users", "16", "--with", "m"];

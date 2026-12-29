@@ -1630,6 +1630,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone
   (beside a draft head one with a grammar, an open tool call, a bias or a list of allowed tokens is drafted beside the others too, each guess's row under the grammar's mask);
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
+  Prompt lookup, and a draft model of another family with the model's tokenizer (`--draft DIR`), work at every level, penguin and hummingbird among them, where one GPU holds the whole model with all its
+  experts. A model cut over several GPUs, or with experts in the computer's memory, is not drafted so, and the start says why.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
   each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on

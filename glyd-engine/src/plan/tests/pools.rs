@@ -1324,8 +1324,24 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
         seen[g.head.held().is_some() as usize] += 1;
     }
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
-    // (the lossless level's loader guesses for no reply: nothing is held for it)
-    assert_eq!(load(&format!("{q27}:penguin"), "h100", &[]).guesses, 0);
+    // (the lossless level, whose plan is made by the release's tensors: the same room on a card that has it, once whatever the users, and none where nothing is to be guessed)
+    let lossless = format!("{q27}:penguin");
+    for users in ["1", "4", "16"] {
+        let of = |more: &[&str]| load(&lossless, "h100", &[&["--users", users, "--context", "8192"], more].concat());
+        let (g, p) = (of(&[]), of(&["--no-draft"]));
+        assert_eq!((g.kind, g.guesses, p.guesses, of(&["--exact-replies"]).guesses), (Kind::Dynamic, room, 0, 0), "{users} users: {}", g.text());
+        assert_eq!((g.users, g.context, g.layout, g.weights), (p.users, p.context, p.layout, p.weights), "{users} users");
+        assert!(g.work >= p.work + room && g.gpu_total() <= g.free, "{users} users: {}", g.text());
+    }
+    // (and a draft model of any family beside it, by its own bytes, with that room; over several GPUs neither)
+    let small = model_dir("guess-room-draft", "Qwen3.5-0.8B", &json::to_compact(q35.get("Qwen/Qwen3.5-0.8B").unwrap()));
+    let beside = ["--users", "4", "--context", "8192", "--draft", small.to_str().unwrap()];
+    let (with, without) = (load(&lossless, "h100", &beside), load(&lossless, "h100", &beside[..4]));
+    assert!(with.draft > 512 << 20 && with.guesses == room && with.users == without.users && with.gpu_total() <= with.free, "{}", with.text());
+    assert_eq!((with.context, with.layout, without.draft), (without.context, without.layout, 0));
+    let cut = load(&lossless, "2x3090", &beside);
+    assert!(cut.spread.as_ref().is_some_and(|s| s.devices.len() == 2) && (cut.draft, cut.guesses) == (0, 0), "{}", cut.text());
+    let _ = std::fs::remove_dir_all(small.parent().unwrap());
     // (a card that the plan fills: beside the conversations the room would take the context below what a plan keeps before it takes a lower level)
     let kept = |g: &LoadPlan, p: &LoadPlan, room: u64| {
         assert_eq!((g.level, g.users, g.context, g.kv, g.gpu_total()), (p.level, p.users, p.context, p.kv, p.gpu_total()));
