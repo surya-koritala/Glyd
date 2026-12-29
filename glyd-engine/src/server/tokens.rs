@@ -59,11 +59,18 @@ pub(super) struct Hello {
     pub writes: bool,
 }
 
+/// The `repo` or the `revision` of the release that `model` (/v1/glyd/info's) is of: its own, or its `source`'s where it is served from a folder of the cache, as a
+/// model packed when it was first loaded is.
+fn release(model: Option<&Value>, key: &str) -> Option<String> {
+    let of = |v: &Value| v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    model.and_then(|m| of(m).or_else(|| m.get("source").and_then(of)))
+}
+
 impl Hello {
     fn of(sh: &Shared) -> std::result::Result<Hello, String> {
         let info = sh.rt.info.get();
         let model = info.and_then(|i| i.about.iter().find(|(k, _)| *k == "model")).map(|(_, v)| v);
-        let said = |k: &str| model.and_then(|m| m.get(k)).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let said = |k: &str| release(model, k);
         Ok(Hello {
             contract: CONTRACT.into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -694,5 +701,23 @@ fn stream(s: &mut dyn Conn, h: &Handle, cors: &str, tracked: &Tracked) -> bool {
             return false;
         }
         next = wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_release_is_told_of_a_model_in_the_cache_too() {
+        let of = |t: &str| {
+            let v = json::parse(t).unwrap();
+            (release(Some(&v), "repo"), release(Some(&v), "revision"))
+        };
+        let both = (Some("a/b".to_string()), Some("c".to_string()));
+        assert_eq!(of(r#"{"repo":"a/b","revision":"c","source":null}"#), both);
+        assert_eq!(of(r#"{"repo":null,"revision":null,"source":{"repo":"a/b","revision":"c"}}"#), both);
+        assert_eq!(of(r#"{"repo":null,"revision":null,"source":null}"#), (None, None));
+        assert_eq!(release(None, "repo"), None);
     }
 }
