@@ -32,7 +32,7 @@ fn room_of(dir: &Path, c: &ModelConfig) -> usize {
 }
 
 /// The reference of the release in `dir`, its sums f32 and its keys and values bf16 as the backend's.
-fn reference(dir: &Path, c: &ModelConfig) -> RefModel {
+pub fn reference(dir: &Path, c: &ModelConfig) -> RefModel {
     let (mut d, _) = crate::runtime::describe::describe_dir_of(dir, c).unwrap();
     d.desc.f32_over_bf16_keys();
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
@@ -43,7 +43,7 @@ fn reference(dir: &Path, c: &ModelConfig) -> RefModel {
 }
 
 /// What `f` stops with, or None where it runs to its end.
-fn stops(f: impl FnOnce()) -> Option<String> {
+pub fn stops(f: impl FnOnce()) -> Option<String> {
     let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
     let words = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
     Some(words.unwrap_or_else(|| "a panic with no words".into()))

@@ -2098,7 +2098,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.metal == 'true'
     runs-on: macos-15
-    timeout-minutes: 135
+    timeout-minutes: 155
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2131,7 +2131,7 @@ jobs:
         timeout-minutes: 30
         run: cargo build --profile ci -p glyd-engine --bin glyd-engine
       - name: Small random models served on the Metal device (scripts/ci_serve_mac.sh, tests/clients/small_check.py)
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: bash scripts/ci_serve_mac.sh target/ci/glyd-engine
 
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):

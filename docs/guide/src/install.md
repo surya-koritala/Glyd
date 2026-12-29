@@ -53,10 +53,13 @@ a half to a third of the memory (`glyd run MODEL:kestrel`; the first run packs t
 The families whose text models run whole on it: Gemma, Qwen, Llama, Mistral, Nemotron, Kimi, GLM, DeepSeek, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, MiniMax, ERNIE, Hunyuan, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, A.X, AliceAI, Ricursive, Nanbeige, Dory, LongCat, dots, MiniCPM, Alpamayo, Ergo, Intern, Step, Apertus.
 
 Each kind of layer is held to the engine's reference arithmetic on small models, at each of the four levels. Of the releases themselves, ones of Granite,
-Mellum, Nanbeige and MiniCPM have been run on a Mac's GPU so far.
+Mellum, Nanbeige, MiniCPM and Cohere have been run on a Mac's GPU so far.
 `glyd fit MODEL` says before a download what each level needs and which of the two runs the model, the GPU or the CPU backend, and why where it
 is the CPU: a kind of layer the Metal backend does not have yet.
-Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
+Images are read on the Mac's GPU too, at every level: the vision tower runs in the 16-bit weights of the release, each of its stages held to the same
+reference on small models, and releases of MiniCPM and Cohere have answered about a picture there. Not read there yet: clips of audio, the images of an
+MLX checkpoint, those of Granite Vision, and pages read by Unlimited OCR's second release. A model whose images the GPU does not read is served for text,
+says why as it starts, and refuses an image in words; so does the CPU backend, which reads text alone. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
 
 - The model and its keys and values are held in the memory the CPU and the GPU share, within the limit macOS gives the GPU; `glyd doctor` shows
   that limit and how to raise it.

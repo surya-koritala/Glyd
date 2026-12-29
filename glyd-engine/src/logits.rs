@@ -11493,6 +11493,40 @@ pub(crate) fn random_model(case: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The small models that read images (`write_seeing_files`), by their names.
+#[cfg(test)]
+pub(crate) const SEEING: [&str; 22] = [
+    "lfm3-vl",
+    "granite-vision",
+    "minicpm-v",
+    "minicpm-ocr",
+    "glm-vl",
+    "ling-vl",
+    "intern-vl",
+    "docling-vl",
+    "cosmos-vl",
+    "inkling2-vl",
+    "step5-vl",
+    "dots-vl",
+    "kimi-vl",
+    "minimax-vl",
+    "unlimited-vl",
+    "unlimited2-vl",
+    "north",
+    "muse",
+    "muse-glimmer",
+    "hy4-vl",
+    "mistral-vl",
+    "nemotron-vl",
+];
+
+/// The small model `case` of `SEEING` in `dir`, with the files its images are read by.
+#[cfg(test)]
+pub(crate) fn seeing(case: &str, dir: &Path) -> Result<()> {
+    random_model_of(case, dir)?;
+    write_seeing_files(dir, case)
+}
+
 fn random_model_of(case: &str, dir: &Path) -> Result<()> {
     match case {
         "gemma4" => gemma4_random(dir),

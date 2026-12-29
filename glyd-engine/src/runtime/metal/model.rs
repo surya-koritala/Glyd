@@ -12,6 +12,7 @@ use super::program::{every_expert, lower, Around, Batch, Block, Many, NormW, Pla
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
+use super::sight::{Pictures, Sight};
 use super::STATE_SETS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
@@ -141,6 +142,8 @@ struct Seq {
     index: Vec<Buf>,
     text: Vec<u32>,
     states: States,
+    /// Its prompt's pictures (`ModelStep::images`).
+    pictures: Pictures,
 }
 
 /// The states of a sequence's recurrent layers, each block's one after another, at three of its positions: a pass reads the states of the sequence's end (`now`)
@@ -261,6 +264,9 @@ pub struct MetalModel {
     pub cut: Cut,
     /// What a pass runs before the first block and after the last.
     around: Around,
+    /// How the model reads pictures; None: text alone. Those the next reply's prompt has (`Gen::see`).
+    sight: Option<Sight>,
+    next_images: Vec<Arc<crate::vision::Image>>,
     blocks: Vec<Block>,
     /// The n-gram memories, each block's and the embedding's.
     memories: Vec<Memory>,
@@ -380,7 +386,49 @@ impl MetalModel {
         };
         let mut m = Self::from_parts_cut(gpu, &d, (&src, Some(&ck)), packed, ctx, cut).map_err(what)?;
         m.eos_of(dir, c);
+        if cut.whole() {
+            m.open_sight(dir, &d, &src);
+        }
         Ok((m, layouts))
+    }
+
+    /// The vision tower of the model `d` in `dir` opened, where it has one, and how its images are read told to the requests' threads (`vision::PREP`). One the
+    /// backend does not run leaves the model served for text, the reason said and added to the refusal of an image.
+    fn open_sight(&mut self, dir: &Path, d: &Described, src: Tensors) {
+        if let Some(why) = &d.blind {
+            return images_off(why);
+        }
+        match Sight::open(&self.gpu, dir, d, &|n, _| src(n)) {
+            Ok(None) => {}
+            Ok(Some(_)) if self.exact => {
+                eprintln!(
+                    "images: off with --exact-replies (a prompt's image rows are not held to the bit): text is served, a request with an image is refused"
+                );
+                crate::dynamic::set_media_off(crate::dynamic::MEDIA_OFF_EXACT.to_string());
+            }
+            Ok(Some(s)) => {
+                eprintln!("images: {}", s.prep.said());
+                let _ = crate::vision::PREP.set(s.prep.clone());
+                self.sight = Some(s);
+            }
+            Err(e) => images_off(&e.msg),
+        }
+    }
+
+    /// The eyes it reads pictures with, where it has them.
+    #[cfg(test)]
+    pub fn eyes(&self) -> Option<&Sight> {
+        self.sight.as_ref()
+    }
+
+    /// The sequence in `slot` begins with `prompt`, whose images are `images`, in order; none: a text.
+    fn pictures(&mut self, slot: usize, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
+        self.seqs[slot].pictures = match &self.sight {
+            Some(s) => s.sequence(&self.gpu, prompt, images, self.ctx)?,
+            None if images.is_empty() => Pictures::default(),
+            None => return Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string())),
+        };
+        Ok(())
     }
 
     /// The save in `dir` (a glyd-v7 directory: a lossy level's, kestrel's, linnet's or wren's, or penguin's) on the Apple GPU, its packs kept as they are
@@ -444,6 +492,10 @@ impl MetalModel {
         let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
         let src = |name: &str| n.tensor(name);
         let mut m = Self::from_parts_cut(gpu, &d, (&src, None), packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
+        // (its tower's convolution is stored with its axes in another order than a release's, which nothing here turns back)
+        if d.tower.is_some() || d.desc.vision.is_some() {
+            images_off("the vision tower of an MLX checkpoint is not read on a Mac's GPU; the model's release or a level of it reads images there");
+        }
         m.eos_of(dir, c);
         Ok((m, widths))
     }
@@ -715,6 +767,8 @@ impl MetalModel {
             desc,
             cut,
             around,
+            sight: None,
+            next_images: Vec::new(),
             blocks,
             memories,
             run,
@@ -813,6 +867,7 @@ impl MetalModel {
             + self.around.bytes()
             + self.embed.as_ref().map_or(0, Lin::bytes)
             + self.head.as_ref().map_or(0, Lin::bytes)
+            + self.sight.as_ref().map_or(0, |s| s.tower.bytes())
     }
 
     /// Each layer's weights' bytes, its keys' and values' bytes a token (f32; every pass's of a looped run) and its recurrent states' (one set of them), by the
@@ -894,6 +949,7 @@ impl MetalModel {
             return err(format!("no slot {slot}"));
         }
         self.empty(slot);
+        self.seqs[slot].pictures = Pictures::default();
         Ok(())
     }
 
@@ -1126,6 +1182,10 @@ impl MetalModel {
         }
         // (each slot's keys and values, made the first time it runs)
         runs.iter().try_for_each(|r| self.make_caches(r.slot))?;
+        // (the pictures whose rows it is the first to reach)
+        if let Some(sight) = &self.sight {
+            runs.iter().try_for_each(|r| sight.read(&self.gpu, &mut self.seqs[r.slot].pictures, r.start, r.start + r.len))?;
+        }
         let pos: Vec<u32> = runs.iter().flat_map(|r| r.start..r.start + r.len).map(|p| p as u32).collect();
         let most = pos.iter().map(|&p| p as usize + 1).max().unwrap_or(1);
         // (and the states each run reads and writes, where the model has recurrent layers)
@@ -1199,6 +1259,23 @@ impl MetalModel {
         }
         let (f, s) = (&self.flights[now], &self.scratch);
         let g = self.gpu.clone();
+        // (each run's rows of the batch)
+        let rows: Vec<std::ops::Range<usize>> = runs
+            .iter()
+            .scan(0, |at, r| {
+                *at += r.len;
+                Some(*at - r.len..*at)
+            })
+            .collect();
+        // (set `set` of the pictures' rows to their tokens' rows of the residual, in their place or, `plus`, added)
+        let laid = |p: &mut super::gpu::Pass, set: usize, plus: bool| -> Result<()> {
+            let Some(sight) = &self.sight else { return Ok(()) };
+            for (r, rows) in runs.iter().zip(&rows) {
+                let of = sight.laid(&self.seqs[r.slot].pictures, set, r.start, r.len, rows.start)?;
+                of.iter().try_for_each(|l| l.launch(p, &s.regs[X], t * d, plus))?;
+            }
+            Ok(())
+        };
         let mut p = g.pass()?;
         p.written(written);
         p.exact(self.exact);
@@ -1209,19 +1286,18 @@ impl MetalModel {
             // (times the embedding's factor in bf16, as the reference)
             e.embed(&mut p, &f.token, &s.regs[X], t, crate::runtime::reference::bf16(self.desc.embed.scale))?;
         }
-        // (each run's rows of the batch)
-        let rows: Vec<std::ops::Range<usize>> = runs
-            .iter()
-            .scan(0, |at, r| {
-                *at += r.len;
-                Some(*at - r.len..*at)
-            })
-            .collect();
         // (block `at`'s rows of its n-gram memory, or the embedding's)
         let memo = |at: Option<usize>| self.memories.iter().position(|m| m.block == at).and_then(|i| f.memo.get(i));
         let batch = |runs, memo| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs, memo };
         if embed.is_some() {
+            let over = self.sight.as_ref().is_none_or(Sight::over_embeddings);
+            if over {
+                laid(&mut p, 0, false)?;
+            }
             self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new(), memo(None))))?;
+            if !over {
+                laid(&mut p, 0, false)?;
+            }
         }
         for step in &self.run {
             // (a looped run's pass: the residual through the final norm, in place, and the run's entry, normed so, added)
@@ -1235,6 +1311,9 @@ impl MetalModel {
                     p.add_scaled(x, entry, t * d, 1.0)?;
                 }
             }
+            if let Some(sight) = &self.sight {
+                sight.before(step.block).try_for_each(|set| laid(&mut p, set, true))?;
+            }
             let block = &self.blocks[step.block];
             let mut seen = Vec::with_capacity(runs.len());
             for ((r, rows), &(from, to)) in runs.iter().zip(&rows).zip(&sets) {
@@ -1247,7 +1326,8 @@ impl MetalModel {
                 let index = q.index.get(step.index..step.index + block.index.len()).unwrap_or(&[]);
                 let other = q.index.get(step.other.0..step.other.0 + step.other.1).unwrap_or(&[]);
                 let (prompt, states) = (q.prompt.unwrap_or(ctx), states.collect::<Result<_>>()?);
-                seen.push(Seen { rows: rows.clone(), start: r.start, prompt, kv: q.kv.get(step.kv), states, index, other });
+                let turns = q.pictures.turns.as_ref();
+                seen.push(Seen { rows: rows.clone(), start: r.start, prompt, kv: q.kv.get(step.kv), states, index, turns, other });
             }
             let batch = batch(seen, memo(Some(step.block)));
             block.ops.iter().try_for_each(|o| o.launch(&mut p, s, &batch))?;
@@ -1453,11 +1533,10 @@ impl ModelStep for MetalModel {
         self.seqs[t] = dst;
         Ok(n)
     }
-    fn images(&mut self, _slot: i32, _prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
-        match images.is_empty() {
-            true => Ok(()),
-            false => Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string())),
-        }
+    fn images(&mut self, slot: i32, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
+        // (a model that runs one sequence is asked of the slot -1, its only one)
+        let s = if slot < 0 { 0 } else { self.slot(&[slot])? };
+        self.pictures(s, prompt, images)
     }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
         self.logits_of(self.landed, row)
@@ -1466,13 +1545,20 @@ impl ModelStep for MetalModel {
         for &p in pages {
             let s = self.slot(&[p])?;
             self.empty(s);
+            self.seqs[s].pictures = Pictures::default();
         }
         Ok(())
     }
 }
 
-/// What the Metal backend says of a prompt with images.
-pub const NO_IMAGES: &str = "the Metal backend reads text alone: a model's vision tower does not run on it yet";
+/// Images are off, and `why`: said as the model loads, and kept for the refusal of a request with an image.
+fn images_off(why: &str) {
+    eprintln!("images: off ({why}): text is served, a request with an image is refused");
+    crate::dynamic::set_media_off(format!(" ({why})"));
+}
+
+/// What a prompt with images is refused with where the model has no eyes here (`MetalModel::open_sight` said why as it loaded).
+pub const NO_IMAGES: &str = "this model reads text alone on this Mac's GPU";
 
 impl crate::conv::Gen for MetalModel {
     fn capacity(&self) -> usize {
@@ -1489,10 +1575,11 @@ impl crate::conv::Gen for MetalModel {
     }
 
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {
-        match images.is_empty() {
-            true => Ok(()),
-            false => err(NO_IMAGES),
+        if self.sight.is_none() && !images.is_empty() {
+            return Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string()));
         }
+        self.next_images = images;
+        Ok(())
     }
 
     fn own_speed(&self) -> bool {
@@ -1505,6 +1592,8 @@ impl crate::conv::Gen for MetalModel {
         }
         self.empty(0);
         self.seqs[0].prompt = Some(prompt.len());
+        let images = std::mem::take(&mut self.next_images);
+        self.pictures(0, prompt, &images)?;
         // (a greedy reply's next step is launched before the one it goes on from is waited for: it reads that one's token on the GPU)
         let greedy = o.params.greedy();
         let ahead = greedy && self.overlaps();
@@ -1945,10 +2034,10 @@ pub(crate) mod tests {
     /// The reference `want` run anew on `tokens` with roundings of its own from start to end, beside what `m` holds of them in slot 0 and the logits `got`
     /// it gave of the last: printed and not judged. How many of each layer's kept keys and values are another bf16, and how far the logits are off: what a
     /// step of bf16, right on both sides, comes to over the layers.
-    fn on_its_own(want: &mut RefModel, m: &MetalModel, tokens: &[u32], got: &[f32], what: &str) {
+    fn on_its_own(want: &mut RefModel, m: &MetalModel, (tokens, run): (&[u32], Run), got: &[f32], what: &str) {
         want.clear();
         want.prompt_is(m.seqs[0].prompt.map(|n| n as u32));
-        let a = want.forward_last(tokens, 0).unwrap();
+        let a = run(want, tokens, 0);
         assert_eq!(m.seqs[0].held, tokens.len(), "{what}: the tokens Metal holds");
         let mut moved = Vec::new();
         for ((k, v), (_, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
@@ -1996,7 +2085,7 @@ pub(crate) mod tests {
                 assert_eq!(tg, tw, "qk {qk}, step {step}: the greedy token");
                 if step == 8 {
                     println!("qk {qk}: the largest distance from the f32 reference {:.2e}, from the rounded one {:.2e}", worst.0, worst.1);
-                    on_its_own(&mut want_f32, &m, &tokens, &got, &what);
+                    on_its_own(&mut want_f32, &m, (&tokens, &mut plainly), &got, &what);
                     break;
                 }
                 let pos = prompt.len() + step;
@@ -2292,9 +2381,22 @@ pub(crate) mod tests {
     /// reference's logits.
     #[cfg(feature = "dev")]
     pub fn slot_held_to(want: &mut RefModel, m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str) -> (f32, Vec<f32>) {
+        slot_held_to_by(want, m, s, (text, &mut plainly), got, what)
+    }
+
+    /// The reference run on tokens from a position on: the logits of the last. `plainly`, or on a prompt with pictures (`seen::Looks::run`).
+    pub type Run<'a> = &'a mut dyn FnMut(&mut RefModel, &[u32], u32) -> Vec<f32>;
+
+    fn plainly(r: &mut RefModel, tokens: &[u32], start: u32) -> Vec<f32> {
+        r.forward_last(tokens, start).unwrap()
+    }
+
+    /// `slot_held_to`, the reference run as `run` runs it.
+    #[cfg(feature = "dev")]
+    pub fn slot_held_to_by(want: &mut RefModel, m: &MetalModel, s: usize, (text, run): (&[u32], Run), got: &[f32], what: &str) -> (f32, Vec<f32>) {
         want.clear();
         want.prompt_is(m.seqs[s].prompt.map(|n| n as u32));
-        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| r.forward_last(text, 0).unwrap());
+        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| run(r, text, 0));
         let off = rel(got, &a);
         assert!(off <= 1e-4, "{what}: off the f32 reference by {off:.2e}");
         assert_eq!(crate::runtime::cpu::largest(got).token, crate::runtime::cpu::largest(&a).token, "{what}: the greedy token");
@@ -2387,19 +2489,24 @@ pub(crate) mod tests {
     /// `m` against the reference `want` in f32 arithmetic: a prompt (`prompt_tokens`) in passes of 16, then eight decode steps; each step's logits within
     /// 1e-4 of the largest and the same greedy token. Returns the largest distance.
     pub fn held_to(m: &mut MetalModel, want: &mut RefModel, what: &str) -> f32 {
+        let prompt: Vec<u32> = (0..prompt_tokens(&want.desc) as u32).map(|i| (i * 37 + 11) % 512).collect();
+        held_to_by(m, want, (&prompt, &mut plainly), what)
+    }
+
+    /// `held_to` on the tokens `prompt`, the reference run as `run` runs it.
+    pub fn held_to_by(m: &mut MetalModel, want: &mut RefModel, (prompt, run): (&[u32], Run), what: &str) -> f32 {
         want.clear();
         head_in_f32(m);
-        let prompt: Vec<u32> = (0..prompt_tokens(&want.desc) as u32).map(|i| (i * 37 + 11) % 512).collect();
         m.chunk = 16;
         let mut got = Vec::new();
         for (i, part) in prompt.chunks(16).enumerate() {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
-        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| run(r, prompt, 0));
         // (the prompt ends here: an attention whose window keeps it reads no other token past the window)
         m.seqs[0].prompt = Some(prompt.len());
         want.prompt_is(Some(prompt.len() as u32));
-        let (mut worst, mut tokens) = (0.0f32, prompt.clone());
+        let (mut worst, mut tokens) = (0.0f32, prompt.to_vec());
         for pos in prompt.len()..prompt.len() + 9 {
             let off = rel(&got, &a);
             worst = worst.max(off);
@@ -2408,10 +2515,10 @@ pub(crate) mod tests {
             assert_eq!(token, crate::runtime::cpu::largest(&a).token, "{what}, position {pos}: the greedy token");
             tokens.push(token);
             got = m.forward_last(0, &[token], pos).unwrap();
-            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| r.forward_last(&[token], pos as u32).unwrap());
+            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| run(r, &[token], pos as u32));
         }
         println!("{what}: the largest distance from the f32 reference {worst:.2e}");
-        on_its_own(want, m, &tokens, &got, what);
+        on_its_own(want, m, (&tokens, run), &got, what);
         worst
     }
 
@@ -2883,7 +2990,7 @@ pub(crate) mod tests {
                 got = m.forward_last(0, &[t], pos).unwrap();
                 a = on_the_kept(&mut want, std::slice::from_ref(&m), 0, pos, what, |r| r.forward_last(&[t], pos as u32).unwrap());
             }
-            on_its_own(&mut want, &m, &tokens, &got, what);
+            on_its_own(&mut want, &m, (&tokens, &mut plainly), &got, what);
             println!("{what}: {} bytes held ({held16} as 16-bit), off the reference by at most {worst:.2e}", m.weights_bytes());
             // (the checkpoint's file changed, then gone)
             let file = src.join("model.safetensors");

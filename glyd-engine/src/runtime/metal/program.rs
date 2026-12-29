@@ -3,7 +3,7 @@
 //! rules those of the CPU reference (src/runtime/reference), and everything else a pass has to know is read from the launches: the registers' widths, the
 //! weights' bytes, the work.
 use super::forms::{Asked, AttendShape, Beside, ByPos, HeadsShape};
-use super::gpu::{AttnShape, Buf, Gpu, Pairs, Pass, Plan};
+use super::gpu::{AttnShape, Buf, Gpu, Pairs, Pass, Plan, Three};
 use super::launch::{ConvShape, DeltaShape, MambaShape, Map, NormShape, RouteShape, Stretch, Through, With};
 use super::pools::{ClosedShape, PickShape, PoolForm, PoolShape, ScoreShape};
 use super::quant::AfMat;
@@ -163,6 +163,24 @@ pub struct RopeW {
     dim: u32,
     style: u32,
     af: f32,
+    /// Which of a token's three positions each angle turns by, where the rotary has three (`Rope::mrope`): read for the sequences with pictures alone.
+    axis: Option<Arc<Buf>>,
+}
+
+impl RopeW {
+    /// The rotary `r` of the frequencies `inv`.
+    fn new(gpu: &Gpu, r: &Rope, inv: &[f32], af: f32) -> Result<RopeW> {
+        let axis = match r.mrope {
+            Some(_) => Some(Arc::new(gpu.upload(&(0..inv.len()).map(|i| r.mrope_axis(i) as u32).collect::<Vec<u32>>())?)),
+            None => None,
+        };
+        Ok(RopeW { inv: Arc::new(gpu.upload(inv)?), dim: r.dim as u32, style: (r.style == RopeStyle::Interleaved) as u32, af, axis })
+    }
+
+    /// The three positions the run's rows turn by, where its sequence has pictures and the rotary three positions.
+    fn three<'a>(&'a self, run: &Seen<'a>, ctx: usize) -> Option<Three<'a>> {
+        run.turns.zip(self.axis.as_deref()).map(|(turns, axis)| Three { turns, ctx, axis })
+    }
 }
 
 /// A layer's experts on the GPU, every expert of a matrix end to end: each expert's gate rows then its up's in one matrix (a save's packs joined, or a
@@ -651,6 +669,8 @@ pub struct Seen<'a> {
     pub kv: Option<&'a (Buf, Buf)>,
     pub states: Vec<Stretch<'a>>,
     pub index: &'a [Buf],
+    /// The three positions each of its sequence's places turns by, [ctx, 3], where it has pictures (`sight::Pictures`).
+    pub turns: Option<&'a Buf>,
     /// Those of the block it reads.
     pub other: &'a [Buf],
 }
@@ -849,7 +869,8 @@ impl Op {
                     };
                     let norm = norm.as_ref().map(|n| (&n.shape, (n.shape.mode != 0).then_some(&n.w), n.b.as_ref()));
                     let which = run.start / s.block.max(1)..(run.start + run.rows.len()) / s.block.max(1);
-                    p.pool(s, run.index(*keys)?, gates, norm, rope.as_ref().map(|r| &*r.inv), run.index(*to)?, which, b.ctx)
+                    let inv = rope.as_ref().map(|r| (&*r.inv, r.three(run, b.ctx)));
+                    p.pool(s, run.index(*keys)?, gates, norm, inv, run.index(*to)?, which, b.ctx)
                 })
             }),
             Op::Score { s, keys, w } => {
@@ -867,7 +888,14 @@ impl Op {
                     p.attend_closed(shape, r(*q), keys, pools, chosen.then(|| r(ADDS)), sinks, r(*to), b.pos, run.rows.clone(), b.ctx)
                 })
             }),
-            Op::Turn { x, heads, hd, r: w, at } => p.rope(r(*x), b.pos, &w.inv, (*heads, *hd, *at), w.dim as usize, w.style, w.af, t),
+            Op::Turn { x, heads, hd, r: w, at } => {
+                let turn = |p: &mut Pass, rows, three| p.rope(r(*x), b.pos, &w.inv, (*heads, *hd, *at), w.dim as usize, w.style, w.af, rows, three);
+                match b.runs.iter().any(|run| w.three(run, b.ctx).is_some()) {
+                    false => turn(p, 0..t, None),
+                    // (a sequence with pictures turns by its own positions: a launch a sequence)
+                    true => p.beside(|p| b.runs.iter().try_for_each(|run| turn(p, run.rows.clone(), w.three(run, b.ctx)))),
+                }
+            }
             Op::Keep { k, v, kv, hd, vd } => p.beside(|p| {
                 b.runs.iter().try_for_each(|run| {
                     let (kc, vc) = run.kv()?;
@@ -2122,7 +2150,7 @@ impl<'a> Make<'a> {
             _ if x.rope == 0 => None,
             Some(r) if r.dim as usize == x.rope && x.rope <= dim => {
                 let style = x.rope_style.map_or(r.style, |s| (s == RopeStyle::Interleaved) as u32);
-                let own = RopeW { inv: r.inv.clone(), dim: r.dim, style, af: r.af };
+                let own = RopeW { inv: r.inv.clone(), dim: r.dim, style, af: r.af, axis: r.axis.clone() };
                 Some((Arc::new(own), if x.rope_tail || grouped { dim - x.rope } else { 0 }))
             }
             r => return err(format!("an indexer that turns {} channels by a rotary of {:?}", x.rope, r.map(|r| r.dim))),
@@ -2236,7 +2264,7 @@ impl<'a> Make<'a> {
                     let alpha = self.r.vector("rope_alpha", inv.len())?;
                     inv.iter_mut().zip(alpha).for_each(|(f, a)| *f *= a.exp());
                 }
-                Some(Arc::new(RopeW { inv: Arc::new(gpu.upload(&inv)?), dim: r.dim as u32, style: (r.style == RopeStyle::Interleaved) as u32, af }))
+                Some(Arc::new(RopeW::new(gpu, r, &inv, af)?))
             }
             _ => None,
         };
@@ -2463,7 +2491,8 @@ impl<'a> Make<'a> {
             out = AFTER;
         }
         let (inv, af) = crate::runtime::reference::rope::inv_freq(&c.rope);
-        let back = RopeW { inv: Arc::new(gpu.upload(&inv.iter().map(|f| -f).collect::<Vec<f32>>())?), dim: turn.dim, style: turn.style, af };
+        let back =
+            RopeW { inv: Arc::new(gpu.upload(&inv.iter().map(|f| -f).collect::<Vec<f32>>())?), dim: turn.dim, style: turn.style, af, axis: turn.axis.clone() };
         self.ops.push(Op::Turn { x: out, heads: nh, hd, r: Arc::new(back), at: hd - c.rope.dim });
         let (wide, low) = (nh * hd / groups, groups * c.o_lora);
         let m = self.r.dense("o_a", low, wide)?;
@@ -2907,5 +2936,5 @@ fn own_norm(n: &Norm) -> Result<()> {
 
 fn rope_w(gpu: &Gpu, r: &Rope) -> Result<RopeW> {
     let (inv, af) = crate::runtime::reference::rope::inv_freq(r);
-    Ok(RopeW { inv: Arc::new(gpu.upload(&inv)?), dim: r.dim as u32, style: (r.style == RopeStyle::Interleaved) as u32, af })
+    RopeW::new(gpu, r, &inv, af)
 }

@@ -14,11 +14,12 @@ kernel void kind_keep(device const float* x [[buffer(0)]], device float* cache [
 // 0 where a channel's weights are all 0, rounded to bf16 and that to E4M3; 3 as 1 of keys and gates (and ape) of 2 D values a position, over the first D of
 // the pool's before it, where it has one, and the last D of its own; 4 its last position's key. Then the norm (`kind` 0 RMS, 1 L2, 2 LayerNorm, 3 none;
 // times w where `weight` is 1, 1 + w where it is 2; plus b where `bias`), then the `dim` values from the `at`th on turned to the pool's first position
-// (kernels.metal `rope`). Groups (pools).
-struct PoolP { uint D, block, first, form, ape, kind, weight, bias, dim, at, style; float eps, af; };
+// (kernels.metal `rope`), or, `three` not 0, to the three positions of that place (`rope_three`: turns [context, 3], axis [dim / 2]). Groups (pools).
+struct PoolP { uint D, block, first, form, ape, kind, weight, bias, dim, at, style, three; float eps, af; };
 kernel void kind_pool(device const float* keys [[buffer(0)]], device const float* gates [[buffer(1)]], device const float* ape [[buffer(2)]],
                       device const float* w [[buffer(3)]], device const float* b [[buffer(4)]], device const float* inv [[buffer(5)]],
-                      device float* out [[buffer(6)]], constant PoolP& p [[buffer(7)]], uint3 g [[threadgroup_position_in_grid]],
+                      device float* out [[buffer(6)]], constant PoolP& p [[buffer(7)]], device const int* turns [[buffer(8)]],
+                      device const uint* axis [[buffer(9)]], uint3 g [[threadgroup_position_in_grid]],
                       uint l [[thread_index_in_simdgroup]]) {
     uint j = p.first + g.x;
     uint wide = p.form == 3 ? 2 * p.D : p.D;
@@ -83,7 +84,7 @@ kernel void kind_pool(device const float* keys [[buffer(0)]], device const float
     }
     uint half_ = p.dim / 2;
     for (uint i = l; i < half_; i += 32) {
-        float a = float(j * p.block) * inv[i];
+        float a = (p.three != 0 ? float(turns[(ulong)j * p.block * 3 + axis[i]]) : float(j * p.block)) * inv[i];
         float c = precise::cos(a) * p.af, s = precise::sin(a) * p.af;
         uint i1 = p.at + (p.style == 0 ? i : 2 * i), i2 = p.at + (p.style == 0 ? i + half_ : 2 * i + 1);
         float x1 = key[i1], x2 = key[i2];
