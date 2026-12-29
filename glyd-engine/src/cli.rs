@@ -2681,6 +2681,8 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         (input.read_line(&mut line).unwrap_or(0) > 0).then_some(line)
     };
     let styled = term::styled(tty);
+    // (the speed under each answer: hidden from a person until /speed asks for it; a script that talks through a pipe reads it as before)
+    let mut speed = !tty;
     loop {
         let Some(typed) = read("> ") else {
             eprintln!(); // (Ctrl-D leaves the prompt's line)
@@ -2697,6 +2699,11 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             Line::Think => {
                 thinking = if thinking == Some(false) { None } else { Some(false) };
                 eprintln!("Thinking {}.", if thinking == Some(false) { "off" } else { "on" });
+                continue;
+            }
+            Line::Speed => {
+                speed = !speed;
+                eprintln!("The speed under each answer: {}.", if speed { "shown" } else { "hidden" });
                 continue;
             }
             Line::Help => {
@@ -2747,12 +2754,9 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         match ended {
             Some(Ok(o)) => {
                 let secs = t0.elapsed().as_secs_f64();
-                eprintln!(
-                    "({} tokens, {:.1} tokens/s{})",
-                    o.completion_tokens,
-                    o.completion_tokens as f64 / secs,
-                    if abort.load(Ordering::Relaxed) { ", stopped" } else { "" }
-                );
+                if let Some(line) = term::speed(o.completion_tokens, secs, abort.load(Ordering::Relaxed)).filter(|_| speed) {
+                    eprintln!("{line}");
+                }
                 let (used, length) = (o.prompt_tokens + o.completion_tokens, o.finish == crate::sched::Finish::Length);
                 if said.trim().is_empty() {
                     messages.pop();

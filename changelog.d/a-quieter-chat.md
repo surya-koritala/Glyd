@@ -1,0 +1,1 @@
+- The chat in the terminal shows no speed line under an answer until `/speed` asks for it. A chat that a script drives through a pipe prints the line as before.
