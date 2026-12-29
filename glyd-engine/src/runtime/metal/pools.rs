@@ -1,6 +1,6 @@
 //! The launches of `pools.metal`: a sparse attention's index keys, the keys of their pools, the pools' scores and the choice among them. Each launcher holds
 //! every buffer to the bytes its kernel's loops reach and every number to what the kernel divides by or indexes with, before the kernel runs.
-use super::gpu::{below, need, sz, u, Arg, Buf, Pass};
+use super::gpu::{below, need, sz, u, Arg, Buf, Pass, LANES};
 use super::launch::NormShape;
 use crate::ffi::{err, Result};
 use std::ops::Range;
@@ -13,6 +13,10 @@ pub enum PoolForm {
     Gated,
     /// The same as the released regions' summaries are held: the largest gate of any channel taken off, the sum rounded to bf16 and that to E4M3.
     Region,
+    /// As `Gated`, over the pool before it too: keys, gates and terms of two halves, the first of that pool's positions beside the second of its own.
+    Overlapped,
+    /// Its last position's key.
+    Last,
 }
 
 /// The pools of `block` positions of a key of `d` values, and the rotary of a pool's key at its first position: `dim` values from the `at`th on.
@@ -51,6 +55,17 @@ pub struct PickShape {
     pub keep: usize,
 }
 
+/// An attention over a window's keys and the closed pools' of `block` positions (0: none), each its own value (`kind_attend_closed`): `heads` of `d` values,
+/// the scores times `scale`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosedShape {
+    pub heads: usize,
+    pub d: usize,
+    pub window: usize,
+    pub block: usize,
+    pub scale: f32,
+}
+
 impl Pass<'_> {
     /// The rows `rows` of x [tokens, w] into `cache` [ctx, w] at their positions, as they are.
     pub fn keep_rows(&mut self, x: &Buf, cache: &Buf, pos: &Buf, w: usize, rows: Range<usize>, ctx: usize) -> Result<()> {
@@ -81,13 +96,14 @@ impl Pass<'_> {
         let turned = s.dim % 2 == 0 && s.at.checked_add(s.dim).is_some_and(|e| e <= s.d) && (s.dim == 0) == inv.is_none();
         let inside = s.block > 0 && which.end.checked_mul(s.block).is_some_and(|e| e <= ctx);
         let plain = norm.is_none_or(|n| n.0.kind <= 2 && n.0.mode <= 2 && n.0.dim == s.d && (n.0.mode != 0) == n.1.is_some());
-        if s.d == 0 || !inside || !turned || !plain || (s.form == PoolForm::Mean) != gates.is_none() {
+        if s.d == 0 || !inside || !turned || !plain || matches!(s.form, PoolForm::Mean | PoolForm::Last) != gates.is_none() {
             return err(format!("Metal kind_pool: the pools {which:?} of {s:?} over {ctx} positions, normed by {:?}", norm.map(|n| n.0)));
         }
         if n == 0 {
             return Ok(());
         }
-        let (held, own) = (sz(&[4, which.end, s.block, s.d]), sz(&[4, s.d]));
+        let wide = if s.form == PoolForm::Overlapped { sz(&[2, s.d]) } else { s.d };
+        let (held, own) = (sz(&[4, which.end, s.block, wide]), sz(&[4, s.d]));
         need("kind_pool", &[(keys, 0, held, "keys"), (out, 0, sz(&[4, which.end, s.d]), "pools")])?;
         let none = |b: Option<&Buf>, bytes: usize| if b.is_some() { bytes } else { 0 };
         let (g, ape) = (gates.map(|g| g.0), gates.and_then(|g| g.1));
@@ -96,7 +112,7 @@ impl Pass<'_> {
             "kind_pool",
             &[
                 (g.unwrap_or(keys), 0, none(g, held), "gates"),
-                (ape.unwrap_or(keys), 0, none(ape, sz(&[4, s.block, s.d])), "places' terms"),
+                (ape.unwrap_or(keys), 0, none(ape, sz(&[4, s.block, wide])), "places' terms"),
                 (w.unwrap_or(keys), 0, none(w, own), "norm's weight"),
                 (b.unwrap_or(keys), 0, none(b, own), "norm's bias"),
                 (inv.unwrap_or(keys), 0, none(inv, 2 * s.dim), "frequencies"),
@@ -106,6 +122,8 @@ impl Pass<'_> {
             PoolForm::Mean => 0,
             PoolForm::Gated => 1,
             PoolForm::Region => 2,
+            PoolForm::Overlapped => 3,
+            PoolForm::Last => 4,
         };
         let (kind, mode, eps) = norm.map_or((3, 0, 0.0), |n| (n.0.kind, n.0.mode, n.0.eps));
         let mut words = vec![u(s.d)?, u(s.block)?, u(which.start)?, form, ape.is_some() as u32, kind, mode, b.is_some() as u32];
@@ -143,11 +161,81 @@ impl Pass<'_> {
 
     /// The scores of `tokens` tokens [tokens, lists, pools] made addends in place: 0 for the pools each keeps (`PickShape`), the lowest number for the others.
     pub fn pick(&mut self, s: &PickShape, scores: &Buf, pos: &Buf, tokens: usize) -> Result<()> {
-        if s.lists == 0 || s.pools == 0 || s.block == 0 || s.open > 1 {
+        if s.lists == 0 || s.pools == 0 || s.block == 0 || s.open > s.block {
             return err(format!("Metal kind_pick: {s:?}"));
         }
         need("kind_pick", &[(scores, 0, sz(&[4, tokens, s.lists, s.pools]), "scores"), (pos, 0, sz(&[4, tokens]), "positions")])?;
         let words = [u(s.lists)?, u(s.pools)?, u(s.block)?, u(s.open)?, u(s.near)?, u(s.keep)?];
         self.run("kind_pick", &[Arg::B(scores), Arg::B(pos), Arg::Words(&words)], (s.lists, tokens, 1))
+    }
+    /// out [tokens, d]: the key of the pool of `block` positions that each token closes, of `pools`; 0 for a token that closes none.
+    pub fn closed(&mut self, pools: &Buf, out: &Buf, pos: &Buf, d: usize, block: usize, rows: Range<usize>, ctx: usize) -> Result<()> {
+        if d == 0 || block == 0 {
+            return err(format!("Metal kind_closed: keys of {d}, pools of {block}"));
+        }
+        let (n, oa, pa) = (rows.len(), sz(&[4, rows.start, d]), sz(&[4, rows.start]));
+        need("kind_closed", &[(pools, 0, sz(&[4, ctx / block, d]), "pools"), (out, oa, sz(&[4, n, d]), "output"), (pos, pa, sz(&[4, n]), "positions")])?;
+        below(pos, rows, ctx, "kind_closed")?;
+        self.run("kind_closed", &[Arg::B(pools), Arg::At(out, oa), Arg::At(pos, pa), Arg::U32(u(d)?), Arg::U32(u(block)?)], (n, 1, 1))
+    }
+
+    /// The runs of `each` pools of `block` positions: `tell`, the scores [tokens, pools] of the pools outside the runs kept in `best` [tokens, runs] made the
+    /// lowest number; else `best` made of the scores, each run's largest, the newest run's over them all.
+    pub fn runs(&mut self, scores: &Buf, best: &Buf, pos: &Buf, (pools, block, each): (usize, usize, usize), tell: bool, tokens: usize) -> Result<()> {
+        if pools == 0 || block == 0 || each == 0 {
+            return err(format!("Metal kind_runs: runs of {each} of {pools} pools of {block}"));
+        }
+        let runs = sz(&[4, tokens, pools.div_ceil(each)]);
+        need("kind_runs", &[(scores, 0, sz(&[4, tokens, pools]), "scores"), (best, 0, runs, "runs"), (pos, 0, sz(&[4, tokens]), "positions")])?;
+        self.run("kind_runs", &[Arg::B(scores), Arg::B(best), Arg::B(pos), Arg::Words(&[u(pools)?, u(block)?, u(each)?, tell as u32])], (tokens, 1, 1))
+    }
+
+    /// out [tokens, heads, d]: the attention `a` of the run's rows `rows` over its sequence's window of keys and its closed pools (`ClosedShape`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_closed(
+        &mut self,
+        a: &ClosedShape,
+        q: &Buf,
+        keys: &Buf,
+        pools: Option<&Buf>,
+        adds: Option<&Buf>,
+        sinks: &Buf,
+        out: &Buf,
+        pos: &Buf,
+        rows: Range<usize>,
+        ctx: usize,
+    ) -> Result<()> {
+        let ClosedShape { heads, d, window, block, scale, .. } = *a;
+        let many = if block == 0 { 0 } else { ctx.div_ceil(block) };
+        if heads == 0 || d == 0 || d > 32 * LANES || window == 0 || ctx == 0 || (block == 0) != pools.is_none() || (adds.is_some() && block == 0) {
+            return err(format!("Metal kind_attend_closed: {a:?} over a context of {ctx}"));
+        }
+        let (n, at) = (rows.len(), rows.start);
+        let (qa, pa, aa, made) = (sz(&[4, at, heads, d]), sz(&[4, at]), sz(&[4, at, many]), sz(&[4, n, heads, d]));
+        need(
+            "kind_attend_closed",
+            &[
+                (q, qa, made, "queries"),
+                (out, qa, made, "output"),
+                (keys, 0, sz(&[2, ctx, d]), "keys"),
+                (pools.unwrap_or(q), 0, if block == 0 { 0 } else { sz(&[4, ctx / block, d]) }, "pools"),
+                (sinks, 0, sz(&[4, heads]), "sinks"),
+                (pos, pa, sz(&[4, n]), "positions"),
+            ],
+        )?;
+        need("kind_attend_closed", &[(adds.unwrap_or(q), aa, if adds.is_some() { sz(&[4, n, many]) } else { 0 }, "addends")])?;
+        below(pos, rows, ctx, "kind_attend_closed")?;
+        let words = [u(heads)?, u(d)?, u(window)?, u(block)?, u(many)?, adds.is_some() as u32, u(ctx)?, scale.to_bits()];
+        let args = [
+            Arg::At(q, qa),
+            Arg::B(keys),
+            Arg::B(pools.unwrap_or(q)),
+            Arg::At(out, qa),
+            Arg::At(pos, pa),
+            Arg::B(sinks),
+            adds.map_or(Arg::B(q), |x| Arg::At(x, aa)),
+            Arg::Words(&words),
+        ];
+        self.run("kind_attend_closed", &args, (heads, n, 1))
     }
 }
