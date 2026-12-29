@@ -1,0 +1,1 @@
+- The chat page, Glyd Code and the cluster's page have the look of the website: black on white, one green, and the name written Glyd.

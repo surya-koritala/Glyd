@@ -13,13 +13,13 @@ const hex = (value: string) => RGBA.fromHex(value)
 const eye = hex("#ffffff")
 /** The mark's colours and the letters', on a dark ground and on a light one. */
 export const paints = {
-  dark: { mark: { ink: hex("#7499ff"), fill: hex("#f2f4fa") }, glyd: hex("#f2f4fa"), code: hex("#7499ff") },
-  light: { mark: { ink: hex("#2445e6"), fill: hex("#e1e7fa") }, glyd: hex("#141826"), code: hex("#2445e6") },
+  dark: { mark: { ink: hex("#7ccdb9"), fill: hex("#f4f6f5") }, glyd: hex("#f4f6f5"), code: hex("#7ccdb9") },
+  light: { mark: { ink: hex("#0a7463"), fill: hex("#e3f4ef") }, glyd: hex("#0b0f0f"), code: hex("#0a7463") },
 }
-/** The same for a terminal of 256 colours: colours it has. (The nearest it would find itself for the dark ground's blue is a violet.) */
+/** The same for a terminal of 256 colours: colours it has. (The nearest it would find itself for the dark ground's green is a grey.) */
 export const few: typeof paints = {
-  dark: { mark: { ink: hex("#5f87ff"), fill: hex("#ffffff") }, glyd: hex("#ffffff"), code: hex("#5f87ff") },
-  light: { mark: { ink: hex("#005fd7"), fill: hex("#d7d7ff") }, glyd: hex("#1c1c1c"), code: hex("#005fd7") },
+  dark: { mark: { ink: hex("#5fd7af"), fill: hex("#ffffff") }, glyd: hex("#ffffff"), code: hex("#5fd7af") },
+  light: { mark: { ink: hex("#00875f"), fill: hex("#d7ffd7") }, glyd: hex("#1c1c1c"), code: hex("#00875f") },
 }
 
 const mix = (from: RGBA, to: RGBA, share: number) =>
