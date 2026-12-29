@@ -597,6 +597,7 @@ pub mod tests {
     }
 
     /// An attention's indexer, in words.
+    #[cfg(feature = "dev")]
     fn forms(b: &Block) -> Option<String> {
         match &b.body {
             Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().map(|x| format!("{:?} of {}", x.form, x.block)),

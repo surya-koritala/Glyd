@@ -58,8 +58,8 @@ Mellum, Nanbeige, MiniCPM and Cohere have been run on a Mac's GPU so far.
 is the CPU: a kind of layer the Metal backend does not have yet.
 Images are read on the Mac's GPU too, at every level: the vision tower runs in the 16-bit weights of the release, each of its stages held to the same
 reference on small models, and releases of MiniCPM and Cohere have answered about a picture there. Not read there yet: clips of audio, the images of an
-MLX checkpoint, and pages read by Unlimited OCR's second release. A model whose tower the GPU does not run is served for text, says why as it starts, and
-refuses an image in words; so does the CPU backend, which reads text alone. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
+MLX checkpoint, those of Granite Vision, and pages read by Unlimited OCR's second release. A model whose images the GPU does not read is served for text,
+says why as it starts, and refuses an image in words; so does the CPU backend, which reads text alone. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
 
 - The model and its keys and values are held in the memory the CPU and the GPU share, within the limit macOS gives the GPU; `glyd doctor` shows
   that limit and how to raise it.
