@@ -1,1 +1,0 @@
-- `glyd service --allowed-origins LIST` answers the pages it names with CORS headers, its own answers and its models', as `glyd serve` does.

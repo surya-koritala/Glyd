@@ -6,6 +6,14 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.45.1 — 2026-12-29
+
+- GGUF repos that name their files `UD-Q4_K_XL`, `GSQ-RCO-Q3_K` and the like run by those names (`glyd run ORG/NAME-GGUF:UD-Q4_K_XL`), a repo that keeps
+  Qwen 4's n-gram table once for all its files is read whole, a draft head beside a model is no longer taken for the model, and `glyd fit` plans Muse Glimmer's
+  GGUF files before they are downloaded.
+- GGUF files with Q2_0 or Q1_0 tensors are read.
+- `glyd service --allowed-origins LIST` answers the pages it names with CORS headers, its own answers and its models', as `glyd serve` does.
+
 ## v0.45.0 — 2026-12-29
 
 - `glyd fit`, `glyd run` and `glyd serve` plan a model cut over several GPUs with what each GPU holds: the room an image takes is kept on the first GPU alone, and matrices that go with a layer on the GPU
