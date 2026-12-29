@@ -2580,7 +2580,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         }
         drop(files);
         if let Some(d) = rest.dir.get() {
-            crate::load_mode::woken(d);
+            crate::load_mode::woken(&d);
         }
     }
 }
