@@ -1084,7 +1084,7 @@ mod online {
     /// Release `v`'s `files` in the staging folder `w` (its `vVERSION` folder, which is returned): each downloaded, going on from where a download of it was cut
     /// off (a file there already whose sha256 the release lists is taken as it is), and checked against the release's sums and its signature. A file that fails
     /// a check is removed, so that the next run downloads it again.
-    fn download(files: &mut [Asset], v: &Version, set: &Settings, fetch: &dyn Fetch, src: &Source, w: &Path, sys: (&str, &str)) -> Result<PathBuf, String> {
+    pub(super) fn download(files: &mut [Asset], v: &Version, set: &Settings, fetch: &dyn Fetch, src: &Source, w: &Path, sys: (&str, &str)) -> Result<PathBuf, String> {
         only(w, v);
         let at = w.join(format!("v{}", v.text));
         std::fs::create_dir_all(&at).map_err(|e| format!("could not make {}: {e}", at.display()))?;
@@ -2028,7 +2028,6 @@ mod tests {
             (file.clone(), std::fs::read(w.join(&file)).unwrap())
         }
 
-        #[cfg(unix)]
         fn sums(files: &[(&str, &[u8])]) -> Vec<u8> {
             use sha2::{Digest, Sha256};
             files
