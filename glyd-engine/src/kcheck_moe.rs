@@ -630,7 +630,7 @@ fn check_t(
 
 /// The experts' outputs of rows computed beside others against the same rows in smaller calls, alone, by 2, 4, 8 and 16 and halfway, with the choices and weights the router made of them all: the same bits, so
 /// that no order of adding in the experts' products or their sum follows the rows of a call or its pairs. And with another row's experts computed for the first row, its bits have to differ: an
-/// expert taken for another gives plausible words, so nobody who reads the replies would tell.
+/// expert taken for another gives plausible words: the numbers tell, not the reply.
 #[allow(clippy::too_many_arguments)]
 fn beside_check(dev: &Dev, lib: &Lib, layer: &MoeLayer, sc: &MoeScratch, c: &Case, f: &Fmt, t: usize, r: &mut Rng, tally: &mut Tally) -> Result<()> {
     let (hr, hid, k, s) = (layer.cfg.router_hidden, layer.cfg.hidden, layer.cfg.router.top_k, dev.stream);
