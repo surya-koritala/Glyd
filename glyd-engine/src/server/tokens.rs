@@ -141,6 +141,7 @@ struct Sampling {
     bad_words: Vec<Vec<u32>>,
     resume: Vec<u32>,
     logprob_ids: Vec<u32>,
+    question: bool,
     no_draft: bool,
     end_token: bool,
 }
@@ -246,6 +247,7 @@ impl Ask {
                 bad_words: p.bad_words.clone(),
                 resume: p.resume.clone(),
                 logprob_ids: p.logprob_ids.clone(),
+                question: p.question,
                 no_draft: p.no_draft,
                 end_token: p.end_token.is_some(),
             },
@@ -443,6 +445,7 @@ impl Ask {
             counted: None,
             resume: s.resume,
             logprob_ids: s.logprob_ids,
+            question: s.question,
             no_draft: s.no_draft,
         };
         let max_new = self.max_new.min(sh.window.saturating_sub(self.prompt.len()));
