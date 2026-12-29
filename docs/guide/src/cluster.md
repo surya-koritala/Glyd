@@ -92,7 +92,8 @@ glyd cluster delete glyd/Qwen3.8-9B-linnet --on 3    # asks first; --yes does no
   still need of the same disk counts as taken. A failed download is tried again after 15 seconds, then ever more slowly up to 5 minutes. A machine with
   `HF_HUB_OFFLINE` set says so and tries nothing.
 - `cancel` keeps what has come, and a later `fetch` goes on from there. A download ends with the `join` that runs it, and goes on with the next.
-- `delete` removes the model's folder from the Hub's cache, for every program on that machine. It is refused where the cluster runs the model or was
+- `delete` removes the folder of a model that the cluster downloaded to a machine from the Hub's cache there, for every program on it; a model its user had already
+  stays, and `ps` says so. It is refused where the cluster runs the model or was
   asked to, and each machine looks again whether it serves the model right before it deletes. It leaves a folder that can only be read, and what a
   link leads to. What Glyd itself made of a model there stays: `glyd rm MODEL`.
 

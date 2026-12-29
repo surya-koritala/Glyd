@@ -284,8 +284,8 @@ fn delete(state: &Path, model: &str, flags: &[&str]) -> Said<()> {
     }
     let words = on_words(&bring.on);
     let question = format!(
-        "Delete {model} from the Hub's cache of {words}? Every program there loses it, not this \
-         cluster alone."
+        "Delete {model} from the Hub's cache of {words}, where the cluster downloaded it? Every \
+         program there loses it, not this cluster alone."
     );
     crate::up::confirm(&question, yes).map_err(|_| "nothing was deleted")?;
     crate::asks::say(state, Word::Bring { bring })?;
