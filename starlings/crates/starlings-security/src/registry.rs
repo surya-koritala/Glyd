@@ -125,6 +125,9 @@ struct Heartbeat {
     /// With `draining`: it starts again by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+    /// With `draining`: it leaves the cluster.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    leaves: bool,
     sample: Option<ResourceSample>,
     #[serde(default)]
     keep_alive: bool,
@@ -177,6 +180,7 @@ impl From<FromRemoved> for Heartbeat {
             proof: None,
             draining: false,
             again: false,
+            leaves: false,
             sample: None,
             keep_alive: false,
             notice: None,
@@ -1230,10 +1234,11 @@ impl PendingHeartbeat {
                     if reply.offer.is_some() {
                         return Ok(reply);
                     }
-                    let word = match (self.request.draining, self.request.again) {
-                        (false, _) => Word::Stays,
-                        (true, false) => Word::Stops,
-                        (true, true) => Word::Restarts,
+                    let word = match &self.request {
+                        said if !said.draining => Word::Stays,
+                        said if said.leaves => Word::Leaves,
+                        said if said.again => Word::Restarts,
+                        _ => Word::Stops,
                     };
                     let node = self.member.node;
                     registry.presences.heard(node, self.connection, word);
@@ -1341,6 +1346,7 @@ pub(crate) struct FenceState {
     status: NodeStatus,
     draining: bool,
     again: bool,
+    leaves: bool,
     routes: Vec<(RouteSummary, Option<Observed>)>,
     /// So many heartbeats in a row a coordinator that proved its key closed the connection on
     /// without an answer.
@@ -1464,6 +1470,12 @@ impl RegistryFence {
         (state.draining, state.again) = (true, true);
         Ok(())
     }
+    /// `drain`, for a machine that leaves the cluster: its coordinator is told so.
+    pub fn leave(&self) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Denied)?;
+        (state.draining, state.leaves) = (true, true);
+        Ok(())
+    }
 }
 /// Whether the coordinator that the machine of `state` enrolled with is at `address` now, where it
 /// takes heartbeats: it proves its key there, before this machine shows its own. Nothing is asked.
@@ -1558,6 +1570,7 @@ impl RegistryClient {
             status: NodeStatus::Offline,
             draining: false,
             again: false,
+            leaves: false,
             routes: Vec::new(),
             unanswered: 0,
         })));
@@ -1714,9 +1727,9 @@ impl RegistryClient {
             .monotonic
             .saturating_duration_since(since)
             .min(REGISTRY_TTL);
-        let (draining, again) = {
+        let (draining, again, leaves) = {
             let fence = self.fence.0.lock().map_err(|_| Error::Denied)?;
-            (fence.draining, fence.again)
+            (fence.draining, fence.again, fence.leaves)
         };
         self.refused = None;
         let vote = self.vote(started.monotonic)?;
@@ -1729,6 +1742,7 @@ impl RegistryClient {
             proof: self.saved.proof,
             draining,
             again,
+            leaves,
             sample,
             keep_alive: self.persistent,
             notice: self.held,
@@ -2008,6 +2022,7 @@ impl RegistryFence {
             status: NodeStatus::Online,
             draining: false,
             again: false,
+            leaves: false,
             routes: Vec::new(),
             unanswered: 0,
         })))
@@ -2047,6 +2062,7 @@ mod tests {
             epoch,
             draining: false,
             again: false,
+            leaves: false,
             sample: None,
             keep_alive: false,
             notice: None,

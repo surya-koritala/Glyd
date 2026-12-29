@@ -242,4 +242,5 @@ How another machine joins:
 - One GPU for both halves works and is slower than the whole model: it proves the setup.
 
 The same commands are in `glyd` as `glyd cluster up`, `join`, `ls` and `leave`: an experiment, for trying out and not for serving users yet
-([ROADMAP](https://github.com/surya-koritala/Glyd/blob/main/ROADMAP.md)). It is not part of the engine's `serve`.
+([ROADMAP](https://github.com/surya-koritala/Glyd/blob/main/ROADMAP.md)). It is not part of the engine's `serve`. A model that
+one GPU of the machines holds makes no cluster: `up` says so before it downloads the model, and `glyd serve` runs it there.

@@ -9,8 +9,8 @@
 pub mod shared;
 
 pub use shared::{
-    agent, direct, no_proxy, offline, offline_by, parts, proxy_vars, roots, roots_with, route, route_with, set_offline, shown, why, Builder, Env, Roots, Via,
-    CA_VARS,
+    agent, direct, folder, no_proxy, offline, offline_by, parts, proxy_vars, roots, roots_with, route, route_with, set_offline, shown, why, Builder, Env,
+    Roots, Via, CA_VARS,
 };
 use std::sync::OnceLock;
 
