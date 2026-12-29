@@ -111,6 +111,7 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("load.lock_refused_bytes", V(7)),
     ("load.locked_bytes", V(7)),
     ("load.mode", V(7)),
+    ("load.parts", Added),
     ("load.pinned_bytes", V(7)),
     ("load.streamed", Added),
     ("load.uncached", V(7)),

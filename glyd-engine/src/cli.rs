@@ -2212,6 +2212,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         rt: crate::runtime::context::Context::current(),
     });
     server::describe(&shared);
+    crate::start::lap(crate::start::SERVER);
     if let Err(r) = publish_cache(ui, a, &kv_topic) {
         return fail(ui, &r);
     }
@@ -2334,6 +2335,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             match made {
                 Ok(e) => {
                     engine = Some(e);
+                    crate::start::lap(crate::start::SERVER);
                     rest.awake(t.elapsed());
                     ui.borrow_mut().line(&format!("Awake after {:.1} s.", t.elapsed().as_secs_f64()));
                     hold_tables(ui, chatting.is_some());
@@ -2350,6 +2352,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             }
         }
         drop(files);
+        if let Some(d) = rest.dir.get() {
+            crate::load_mode::woken(d);
+        }
     }
 }
 
@@ -3037,8 +3042,27 @@ fn load_lossy(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<
 /// `/v1/glyd/info` says of it where it is served.
 type Loaded = (Box<dyn Gen>, Tok, Option<Chat>, Params, usize, String, Option<server::Info>);
 
+/// The model's tokenizer and chat template, read on a thread of their own while the weights load (a large vocabulary takes a quarter of a second and more to
+/// parse, and no weight waits for it). What fails in them is said where they are asked for (`join`), after what fails in the load.
+struct Words(std::thread::JoinHandle<crate::ffi::Result<(Tok, Option<Chat>)>>);
+
+impl Words {
+    /// `dir`'s, by its config `c`; the template `own` where the release's files give none, the operator's `file` where one is given.
+    fn read(dir: &Path, c: &ModelConfig, own: Option<&'static str>, file: Option<&Path>) -> Words {
+        let (dir, c, file) = (dir.to_path_buf(), c.clone(), file.map(Path::to_path_buf));
+        Words(std::thread::spawn(move || Ok((Tok::load_with(&dir, &c)?, Chat::serving(&dir, own, file.as_deref())?))))
+    }
+
+    fn join(self) -> Done<(Tok, Option<Chat>)> {
+        self.0.join().unwrap_or_else(|p| std::panic::resume_unwind(p)).map_err(cannot)
+    }
+}
+
 /// (`load_lossy`, whose moving line may still be there.)
 fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loaded> {
+    use crate::start::{self, lap};
+    crate::runtime::context::Context::current().start.begin(crate::ops::start());
+    lap(start::PROGRAM);
     let (t0, started) = (Instant::now(), crate::monitor::clock());
     let model = a.need(1, "MODEL")?.to_string();
     // (`--image-pixels N`: the most pixels an image is resized to, where the model reads images; before the model loads its tower)
@@ -3061,6 +3085,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     }
     let name = said_name(&model);
     let (gpu, gpus) = gpus_pick(a)?;
+    lap(start::GPU);
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
@@ -3075,7 +3100,10 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
+    lap(start::FILES);
+    let words = Words::read(&dir, &c, None, template_file(a));
     let plan = plan_level(a, &model, layout, &c, read("generation_config.json").as_deref(), &gpu, &gpus, packed.as_deref())?;
+    lap(start::PLAN);
     // (the GPUs the plan's stages are on, where its layers are cut: `open_lossy` opens them)
     let used: Vec<&Gpu> = match &plan.spread {
         Some(sp) => gpus.iter().filter(|g| sp.devices.contains(&g.ordinal)).collect(),
@@ -3159,6 +3187,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     crate::load_watch::expect_gpu(on_gpu + plan.kv);
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
+    lap(start::EXECUTOR);
     if let Some(l) = crate::stream::read_line(&dir) {
         ui.borrow_mut().line(&l);
     }
@@ -3168,8 +3197,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
-    let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
-    let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    lap(start::TIMED);
+    let (tok, chat) = words.join()?;
+    lap(start::TOKENIZER);
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -4270,7 +4300,16 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    crate::start::lap(crate::start::FILES);
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
+    crate::start::lap(crate::start::PLAN);
+    // (DeepSeek-V4's and Kimi-K3's releases have their chat formats in Python alone: ours as templates)
+    let own = match family {
+        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
+        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
+        _ => None,
+    };
+    let words = Words::read(&dir, &c, own, template_file(a));
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
     let (total, coded, across) = (plan.weights_on_gpu(), sp.coded, sp.across);
@@ -4342,6 +4381,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     crate::load_watch::expect_gpu(total + plan.kv);
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
+    crate::start::lap(crate::start::EXECUTOR);
     if let Some(l) = crate::stream::read_line(&dir) {
         ui.borrow_mut().line(&l);
     }
@@ -4374,14 +4414,9 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);
     crate::plan::first_use(&mut e, c.num("vocab_size").unwrap_or(0));
-    let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
-    // (DeepSeek-V4's and Kimi-K3's releases have their chat formats in Python alone: ours as templates)
-    let own = match family {
-        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
-        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
-        _ => None,
-    };
-    let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
+    crate::start::lap(crate::start::TIMED);
+    let (tok, chat) = words.join()?;
+    crate::start::lap(crate::start::TOKENIZER);
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();

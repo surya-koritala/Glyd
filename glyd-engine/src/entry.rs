@@ -70,6 +70,8 @@ pub type Dev<'a> = Option<&'a dyn Fn(&str, &Args) -> Result<()>>;
 
 /// The program as `prog` ("glyd-engine" or "glyd"): `args` are the words after its name; an error is said as `prog: ...` and exits 1.
 pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
+    // (the program's beginning, which its uptime and its start's parts count from: src/start.rs)
+    let _ = crate::ops::start();
     // (this program can be started again to ask a package of kernels in a process of its own; a library's host program cannot: src/backend.rs)
     crate::backend::HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]

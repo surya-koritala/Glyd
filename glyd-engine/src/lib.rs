@@ -252,6 +252,7 @@ pub mod sizes;
 pub mod skinny;
 #[cfg(feature = "dev")]
 pub mod stacked;
+pub mod start;
 pub mod status;
 pub mod store;
 /// A model's weights read from the Hub, a bucket or a web server as it loads, with no copy on this computer's disk (`--load-mode stream`).

@@ -141,12 +141,7 @@ fn loaded(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cache: Option<(u
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
-        super::experts::of_layers(&kinds, st.layers, 1)
-            .map(|(ix, m, roles)| {
-                crate::status::STATUS.beat(); // (a mixture-of-experts layer's block takes seconds to read)
-                super::experts::block(m, roles, hidden, ck, level, (ix, &held))
-            })
-            .collect()
+        super::experts::blocks(super::experts::of_layers(&kinds, st.layers, 1), hidden, ck, level, &held)
     };
     let (layers, model_moe) = (kinds.desc.blocks.len(), super::experts::of_layers(&kinds, (0, kinds.desc.blocks.len()), 1).count());
     let head_experts = |ck: &Checkpoint, _: Layout| super::experts::blocks_of_head(&kinds, (layers, 1, model_moe), ck, level, &held);

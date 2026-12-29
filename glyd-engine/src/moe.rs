@@ -365,7 +365,6 @@ impl Joined {
         let Some(p0) = packs.first() else { return err("no experts") };
         let tag = p0.tiers[0] >> 24;
         let (data_bytes, scale_bytes) = expert_strides(tag, p0.rows, p0.cols)?;
-        let (mut data, mut scales) = (Vec::with_capacity(packs.len() * data_bytes as usize), Vec::with_capacity(packs.len() * scale_bytes as usize));
         for (i, p) in packs.iter().enumerate() {
             if p.tiers != p0.tiers || (p.rows, p.cols) != (p0.rows, p0.cols) || p.data.len() as u64 != data_bytes || p.blocks.len() as u64 != scale_bytes {
                 return err(format!(
@@ -380,9 +379,9 @@ impl Joined {
                     p0.tiers
                 ));
             }
-            data.extend_from_slice(&p.data);
-            scales.extend_from_slice(&p.blocks);
         }
+        let data = crate::weights::joined(&packs.iter().map(|p| &p.data[..]).collect::<Vec<_>>());
+        let scales = crate::weights::joined(&packs.iter().map(|p| &p.blocks[..]).collect::<Vec<_>>());
         Ok(Joined { tag, tiers: p0.tiers, experts: packs.len(), rows: p0.rows, cols: p0.cols, data, scales, from: Default::default() })
     }
 

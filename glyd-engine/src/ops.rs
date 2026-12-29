@@ -484,7 +484,7 @@ pub fn figures() -> &'static Figures {
     &crate::runtime::context::Context::process().figures
 }
 
-fn start() -> Instant {
+pub(crate) fn start() -> Instant {
     static START: OnceLock<Instant> = OnceLock::new();
     *START.get_or_init(Instant::now)
 }

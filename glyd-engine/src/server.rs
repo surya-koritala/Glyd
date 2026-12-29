@@ -6203,7 +6203,11 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     // price: src/kv_host.rs)
     o.push(("kv_host", json::parse(&rt.figures.kv_host.info(rt.tell_cached.load(Ordering::Relaxed)).to_string()).unwrap_or(Value::Null)));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
-    o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
+    // (and where the load's time went: src/start.rs)
+    let mut load = crate::load_mode::report();
+    load["parts"] =
+        rt.start.parts().into_iter().map(|(k, s)| (k.to_string(), serde_json::json!((s * 1e4).round() / 1e4))).collect::<serde_json::Map<_, _>>().into();
+    o.push(("load", json::parse(&load.to_string()).unwrap_or(Value::Null)));
     json::to_compact(&obj(o))
 }
 
@@ -13692,7 +13696,7 @@ pub(crate) mod tests {
         // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
         let load = at(&d, &["load"]);
         assert!(at(load, &["mode"]).as_str().is_some_and(|m| crate::load_mode::Mode::parse(m).is_some()), "{load:?}");
-        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "host_weights_bytes", "lock_limit", "warnings"] {
+        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "host_weights_bytes", "lock_limit", "warnings", "parts"] {
             assert!(!matches!(at(load, &[k]), Value::Null), "load.{k}: {load:?}");
         }
         // a client's own render of the template the info gave is the server's rendered prompt
