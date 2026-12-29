@@ -513,8 +513,13 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Err(USAGE.into());
     }
     let command = match rest {
-        // (a daemon's own directory is marked below)
-        [cmd] if cmd == "leave" && !paths.state.join("config.json").exists() => {
+        // (a daemon's own directory, or one that a daemon answers in, is marked below)
+        [cmd]
+            if cmd == "leave"
+                && !["config.json", "admin.cap"]
+                    .iter()
+                    .any(|own| paths.state.join(own).exists()) =>
+        {
             return crate::up::leave::run(&paths.state);
         }
         [cmd] if cmd == "diagnostics" => {

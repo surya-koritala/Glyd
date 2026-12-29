@@ -4247,9 +4247,16 @@ impl Cluster {
             for m in (0..seen.len()).filter(|&m| left(m)) {
                 let node = &self.saved.roster[m].node;
                 if told.insert(node.clone()) {
+                    let alone = match self.saved.roster.len() {
+                        2 => {
+                            " Alone this machine does not serve the model: Ctrl-C stops it, and \
+                             `up` with a new --state-dir starts another cluster."
+                        }
+                        _ => "",
+                    };
                     println!(
-                        "LEFT: {} left the cluster. To take it out here as well, run on this \
-                         machine:\n  {}{}",
+                        "LEFT: {} left the cluster.{alone} To take it out here as well, run on \
+                         this machine:\n  {}{}",
                         self.words(&[m]),
                         leave::revoke(node),
                         leave::place(&self.state)
@@ -4464,7 +4471,7 @@ pub(crate) fn away_words(p: &Presence) -> String {
     match (p.state, p.why) {
         (PresenceState::Returning, _) => format!("it is back since {} s", p.steady_ms.0 / 1000),
         (_, Some(Why::Left)) => format!("it was stopped there, {s} s ago"),
-        (_, Some(Why::Out)) => format!("it left the cluster, {s} s ago"),
+        (_, Some(Why::Out)) => "it left the cluster".into(),
         (_, Some(Why::Restarts)) => format!("it starts again there, since {s} s"),
         (_, Some(Why::Busy)) => format!(
             "its connection is open, and nothing has come over it for {s} s: the machine is there, \
