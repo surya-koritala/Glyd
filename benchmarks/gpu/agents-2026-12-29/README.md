@@ -16,10 +16,11 @@ An agent that stopped before that was told to go on, in the same session, at mos
 **The cache.** `cached`: of the tokens of every prompt after the first, the share that was found in the cache. `cached_when_resumed`: the same for one more question, with the session taken up
 again by a new start of the agent. The numbers are the server's own (`/metrics`), read between the requests.
 
-- An agent that sends the model's thoughts back with each turn (OpenCode, Cline, Goose) finds the reply it has just been given too. When a new question comes, both models' chat
+- An agent that sends the model's thoughts back with each turn (OpenCode, Cline, Goose, Qwen Code, Kilo Code, Pi) finds the reply it has just been given too. When a new question comes, both models' chat
   templates leave out what was thought before it, so the prompt is another one from the first such place on: up to there it is found on the mixture of experts; on the dense
   model, whose sliding-window layers keep only the end of a conversation, nothing is (docs/serve-api.md, on the prefix cache).
-- An agent that does not send them back (OpenHands, Codex) finds everything up to its last prompt's end, and nearly all of its session when it takes it up again.
+- An agent that does not send them back (OpenHands, Codex, Claude Code, Hermes Agent, Continue) finds everything up to its last prompt's end, and, but for Continue's `cn`, most of its session when it takes it up
+  again. `cn` 1.5.47 found next to nothing of it then; why was not looked into.
 - The mixture of experts has recurrent layers, whose states are kept every 2,048 tokens: a prompt goes on from the last such place.
 - aider sends the files anew in each request in place of a conversation that grows, so little of its prompts is the same.
 
@@ -28,9 +29,12 @@ again by a new start of the agent. The numbers are the server's own (`/metrics`)
 - Cline 3.0.77 takes a session up again only in a terminal's window (`cline --id ID "WORDS"` without one ends with "interactive mode requires a TTY"), so the last question was not asked.
 - OpenHands 1.16.0 was installed from its own release (`openhands-linux-x86_64`). From PyPI it does not start: `authlib`, which it imports, is not installed with it.
 - aider 0.86.2 shortens the history of a model it does not know from 1,024 tokens on, with a request of its own; these runs had `--max-chat-history-tokens 8192`, which `glyd connect aider` now
-  prints. It stops after three failed tests in a row, so it was told to go on once on the dense model.
+  prints. On the dense model it stopped before the test passed, and was told to go on once.
+- On the dense model Codex 0.180.0 was told to go on once: the model had ended a turn with what it was about to do and no call. Continue's `cn` 1.5.47 was told twice: its first two starts there ended
+  with nothing printed.
 
 ## Not run
 
+- Kilo Code and Pi on the dense model.
 - Windows and macOS; an editor's extension or a desktop window of any agent; other models and levels; two agents at once.
 - One run of each agent on each model: a model's words differ from run to run, and so do the turns.

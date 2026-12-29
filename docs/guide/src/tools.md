@@ -401,7 +401,7 @@ One task for every agent, against a server with a context of 65,536 tokens on a 
 faults, each behind the last, and at a function that is still to be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be
 told twice to go on. A check then runs the test itself, and sees that the agent ran it and left it as it was.
 
-Each agent did it on a dense Nemotron model (penguin) and on a Nemotron mixture of experts (wren). A cell has the requests it took and the share of its prompts, after the first,
+The agents did it on a dense Nemotron model (penguin) and on a Nemotron mixture of experts (wren); Kilo Code and Pi have run on the second alone. A cell has the requests it took and the share of its prompts, after the first,
 that the server had in its cache; the last column is that share for one more question in the same session, taken up again by a new start of the agent.
 
 | Agent | Version | Dense | Mixture of experts | Taken up again (dense, experts) |
@@ -412,8 +412,12 @@ that the server had in its cache; the last column is that share for one more que
 | Goose | 1.64.0 | 30, 98% | 37, 99% | 0%, 24% |
 | Codex CLI | 0.180.0 | 24, 97% | 36, 92% | 99%, 92% |
 | aider | 0.86.2 | 14, 14% | 4, 0% | 22%, 0% |
-| Claude Code | 2.1.358 | not run | 27, 93% | -, 96% |
-| Continue's `cn` | 1.5.47 | not run | 36, 84% | -, 0% |
+| Claude Code | 2.1.358 | 28, 98% | 27, 93% | 99%, 96% |
+| Continue's `cn` | 1.5.47 | 28, 86% | 36, 84% | 2%, 0% |
+| Hermes Agent | 0.19.0 | 32, 98% | 46, 95% | 78%, 87% |
+| Qwen Code | 0.34.0 | 26, 98% | 44, 95% | 0%, 68% |
+| Kilo Code (command line) | 7.11.3 | not run | 26, 99% | -, 60% |
+| Pi | 1.12.0 | not run | 46, 98% | -, 0% |
 
 Whether a session that is taken up again is found depends on the agent and the model. Some agents send the model's earlier thoughts back with each turn, and these models' templates
 leave them out once a new question comes, so the prompt changes from there on. aider sends its files anew in each request. Cline 3.0.77 takes a session up again in a terminal's
