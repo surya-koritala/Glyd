@@ -158,11 +158,16 @@ pub enum Left {
 pub fn refuse(job: Job, why: &str) {
     let busy = || Error::of(Kind::Busy, why);
     match job {
-        Job::Seq(sub) | Job::Afar(sub, _) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
+        Job::Seq(sub) | Job::Direct(sub) | Job::Afar(sub, _) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
         Job::Embed(e) => drop(e.out.send(Err(busy()))),
         Job::Look { out, .. } => drop(out.send(Err(busy()))),
         Job::Kv(super::kvfile::KvJob::Save { out, .. }) => drop(out.send(Err(busy()))),
         Job::Kv(super::kvfile::KvJob::Restore { out, .. }) => drop(out.send(Err((503, why.to_string())))),
+        Job::Kv(super::kvfile::KvJob::Read { out, .. }) => drop(out.send(Err(busy()))),
+        Job::Kv(super::kvfile::KvJob::Reserve { out, .. }) => drop(out.send(Err(why.to_string()))),
+        Job::Kv(super::kvfile::KvJob::Fill { out, .. }) => drop(out.send(Err(why.to_string()))),
+        Job::Kv(super::kvfile::KvJob::Handed { sub, .. }) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
+        Job::Kv(super::kvfile::KvJob::Release { .. }) => {}
         Job::Lora(super::adapters::LoraJob::Load { out, .. }) => drop(out.send(Err(why.to_string()))),
         Job::Lora(super::adapters::LoraJob::Users { out, .. }) => drop(out.send(0)),
         Job::Lora(super::adapters::LoraJob::LetGo { out, .. }) => drop(out.send(Vec::new())),

@@ -2545,6 +2545,43 @@ that tier, so that a request that begins with them after a restart has them copi
   a new server, the same reply, the refusals), and on a GPU a small random model saved, the server stopped and started again, restored, and the same
   request's reply token for token the first's, its start found.
 
+## Prompts read by one process, answers written by another
+
+New, and off unless a role is given. Two `glyd serve` of the same model on the same computer share its work: one reads the prompts, the other has the clients
+and writes the answers, so that a long prompt is not read between the steps of the answers being written.
+
+```
+CUDA_VISIBLE_DEVICES=0 glyd serve MODEL --port 8001 --role prompts --handover 127.0.0.1:8100
+CUDA_VISIBLE_DEVICES=1 glyd serve MODEL --port 8000 --role answers --handover 127.0.0.1:8100
+```
+
+- `--role` is `prompts`, `answers` or `both` (a server without it: it reads and writes). `--handover` is where the two meet: the reading side listens there, the
+  writing side asks there. It is an address of this computer alone (`127.0.0.1` or `[::1]`, with a port); any other is refused at the start. Clients talk to the
+  writing side as to any server. The reading side answers requests sent to its own port too, and reads their prompts itself.
+- For each prompt the writing side first keeps room for its blocks in its host tier (The host tier of KV pages, above), then asks. The reading side runs the
+  prompt and sends its blocks of 16 tokens as it reads them, in the form the host tier holds them: bf16 pages, or lossless 12-bit pages as they are, with a
+  recurrent model's states at the end. When all are there, their checksum is right and each one is read against the engine's layout, they enter the
+  writing side's host tier and are copied to its GPU. The writing side runs what is left of the prompt, its last token always, and draws the first token itself: sampling,
+  seeds, grammars and tools are its own work, as on any server.
+- The blocks are named in the request's `cache_salt`'s scope, which goes with the prompt: requests of that scope alone find them, on either side. What was
+  handed over is not counted as cached tokens in the usage.
+- Both must be the same: the build, the model, its revision, level and files, and the engine's form of its blocks (which a draft head and the 12-bit
+  tables are part of: give both the same flags). What differs is said by name.
+- The two prove to each other that they are this account's before a prompt is sent: each shows an HMAC made with the account's secret for that address.
+- The writing side reads a prompt itself where the prompt has images, runs with a LoRA adapter or asks for its log-probabilities, where fewer than 256 of its
+  tokens are left to read, and where more than 64 are being handed over. It does so too after any failure: the other server is not
+  there or stops, is another model or build, sends nothing for 30 seconds or takes over 10 minutes, or there is no room for the blocks. The request goes on, the
+  room is given back, and a server that was not there is asked again after 5 seconds.
+- Refused at the start with a role: `--with`, `--exact-replies`, `--kv-host-memory 0`, an embedding model or a reranker. Where the engine does not copy its blocks to the
+  host tier (`/stats`' `kv_host` says why), the start says so and no prompt is handed over.
+- `/stats` has `handover`: `role`, the `prompts` handed over and their `tokens`, `alone` (the prompts the writing side read itself, by why: `images`, `adapter`,
+  `prompt_logprobs`, `short`, `held`, `busy`, `no_room`, `peer`, `refused`, `engine`, `stopped`), `room_bytes` (what is kept for blocks on their way) and `last_failure`. Unless the server tells
+  cached tokens, `prompts`, `tokens` and `room_bytes` are null, `alone` has `images`, `adapter`, `prompt_logprobs`, `short` and `busy`, and `last_failure` is one of these words
+  (`handover` on the reading side).
+- With `--key-policy`, the writing side charges a prompt to its request's key, whichever of the two read it: the tokens not found in the writing side's own cache. The reading side
+  counts them to no key.
+- One computer, one reading side for each writing side, over TCP.
+
 ## The scheduler
 
 The engine's thread runs the sequences of up to `--users` requests at once, a round at a time: waiting sequences are let in while there are places and room,

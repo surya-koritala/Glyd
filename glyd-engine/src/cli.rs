@@ -1894,6 +1894,10 @@ pub fn serve(a: &Args) -> i32 {
     if let Err(r) = crate::kept::asked(a) {
         return fail(&RefCell::new(Ui::new()), &r);
     }
+    // (a role of the two that share one model's work, and what does not go with it)
+    if let Err(r) = server::apart::asked(a) {
+        return fail(&RefCell::new(Ui::new()), &r);
+    }
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
     }
@@ -2320,6 +2324,24 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         rt: crate::runtime::context::Context::current(),
     });
     server::describe(&shared);
+    // (prompts read by one process and answered by another: which of the two this one is, checked before the load)
+    if let Ok(Some((side, at))) = server::apart::asked(a) {
+        let r = match side {
+            _ if shared.rt.embedding.get().is_some() => Err("an embedding model or a reranker writes no answers".to_string()),
+            server::apart::Side::Prompts => server::apart::listen(&shared, &tx, at).map(|_| ()),
+            server::apart::Side::Answers => server::apart::answers(&shared, at),
+        };
+        if let Err(why) = r {
+            return fail(
+                ui,
+                &Refusal::new(format!("--role: {why}"), "Serve it without --role and --handover, or give both servers a free port of this computer"),
+            );
+        }
+        ui.borrow_mut().line(&match side {
+            server::apart::Side::Prompts => format!("Reads prompts for the glyd serve of this model with --role answers --handover {at}."),
+            server::apart::Side::Answers => format!("Its longer prompts are read by the glyd serve of this model with --role prompts --handover {at}."),
+        });
+    }
     if let Err(r) = publish_cache(ui, a, &kv_topic) {
         return fail(ui, &r);
     }
@@ -2450,6 +2472,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
                 crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
                 let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
                 match (sched.host_tier_state(), a.has("kv-host-memory")) {
+                    ((false, Some(why)), _) if a.has("handover") => {
+                        ui.borrow_mut().line(&format!("Note: --role: no prompt is handed over, for the host tier of KV pages is off: {why}."))
+                    }
                     ((false, Some(why)), true) => ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}.")),
                     ((true, _), _) => ui.borrow_mut().line(&crate::runtime::context::Context::current().figures.kv_host.line()),
                     _ => {}

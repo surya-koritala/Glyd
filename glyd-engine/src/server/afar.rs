@@ -437,7 +437,7 @@ const NOT_HERE: &str = "Glyd does not do this on a cluster yet: it is of a serve
 pub(super) fn refuse(job: Job, words: &str) {
     let no = || Error::of(Kind::Refused(501), words);
     match job {
-        Job::Seq(sub) | Job::Afar(sub, _) => drop(sub.out.send(Ev::End(Err(no())))),
+        Job::Seq(sub) | Job::Direct(sub) | Job::Afar(sub, _) => drop(sub.out.send(Ev::End(Err(no())))),
         Job::Embed(e) => drop(e.out.send(Err(no()))),
         Job::Look { out, .. } => drop(out.send(Err(no()))),
         Job::Sleep(sleep::SleepJob::Sleep { out, .. } | sleep::SleepJob::Wake { out }) => sleep::tell(Some(out), Err((501, words.to_string()))),
