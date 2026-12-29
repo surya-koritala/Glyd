@@ -30,6 +30,9 @@ impl Dyn {
         if !(self.stage.first && self.stage.last) || super::tp::comm().is_some() {
             return err("--lora: adapters are served on a model whole on one GPU, not one whose layers are cut over GPUs or split across a group of them");
         }
+        if self.big.d.blocks.is_some() {
+            return err("--lora: adapters are not served on a text diffusion model");
+        }
         if self.lora.is_some() {
             return err("--lora: the engine has its adapters already");
         }

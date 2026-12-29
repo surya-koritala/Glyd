@@ -294,6 +294,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -392,6 +393,34 @@ pub(super) fn page_axis(d: &Described, a: &crate::runtime::kinds::Attn) -> Optio
 }
 
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
+    dense_of(d, eos, max_pos)
+}
+
+/// A model that writes in blocks (`Described::steps`) has every token mixed by an attention over those blocks and nothing beside, and its experts chosen by the same
+/// blocks; and an attention over blocks is such a model's alone.
+fn whole_blocks(d: &Described) -> Result<()> {
+    let size = d.steps.map(|b| b.size);
+    for (l, b) in d.desc.blocks.iter().enumerate() {
+        let held = match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                a.block == size && (size.is_none() || a.window.is_none() && a.indexer.is_none() && a.rel.is_none() && a.conv.is_none() && !a.two_sided)
+            }
+            Body::Mixer(_) | Body::Ngram(_) | Body::PerLayer(_) => size.is_none(),
+            Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) => m.router.capacity.is_none_or(|(n, _)| size == Some(n)),
+            Body::Ffn(_) => true,
+        };
+        if !held {
+            return err(format!("block {l}: {:?} in a model that writes in blocks of {size:?}, where every layer is of those blocks and plain", b.body));
+        }
+    }
+    if size.is_some() && (d.looped.is_some() || !d.desc.mtp.is_empty() || d.desc.vision.is_some()) {
+        return err("a model that writes in blocks with looped layers, a draft head or a vision tower");
+    }
+    Ok(())
+}
+
+/// `dense`, its lowering.
+fn dense_of(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
     // (a model of the normalized residual: its own lowering, `dynamic::ngpt`)
@@ -405,6 +434,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     super::split::runs_with(d, super::split::DENSE_RUNS)?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
+    whole_blocks(d).map_err(|e| e.context(what))?;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
         return err(format!("{what}: {} blocks, where each layer is an attention block and an MLP block", m.blocks.len()));
     }
@@ -1764,6 +1794,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         correction: None,
         logit_chan: None,
         masked: m.head.masked,
+        blocks: d.steps,
     })
 }
 
@@ -2073,6 +2104,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -2538,6 +2570,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -2713,6 +2746,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -2883,6 +2917,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -3763,6 +3798,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -4348,6 +4384,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 
@@ -4836,6 +4873,7 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 

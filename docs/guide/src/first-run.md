@@ -316,6 +316,34 @@ fastest for one user, the fastest that holds every user in GPU memory, or the lo
 you can see the plan before you buy or rent. `--context N` and `--users N` change what it plans for.
 `glyd preflight MODEL` says whether the engine will certainly run the model here (exit 0 yes, 3 no with the reason).
 
+### How many replicas a workload needs
+
+`glyd fit MODEL --fleet` answers with replicas in place of one computer's plan: how many, on which of the GPU types you have on offer, with how many GPUs, which
+level and how many users each. You give the workload (`--rate` requests a second, `--prompt-tokens`, `--output-tokens`, and `--shared-prefix`, the share of a
+prompt that requests have in common), a target or two (`--itl-ms` between tokens, `--ttft-ms` for the first one) and `--offer`, the names `--machine` takes, each
+with a price of your own for one GPU an hour if you want the cheapest (`--offer a6000=0.8,h100=2.5`; Glyd has no price list):
+
+```bash
+glyd fit MODEL --fleet --rate 5 --prompt-tokens 1000 --output-tokens 200 --itl-ms 40 --offer rtx4090,a6000,h100
+```
+
+Every figure says where it comes from:
+
+- **Measured**: `--measured NAME=http://HOST:PORT` reads a running `glyd serve`'s own capacity answer (its key in `GLYD_API_KEY`; only the address you name is asked),
+  and `--measured NAME=FILE` a result of `glyd bench --out`. NAME is the type of `--offer` it was measured on.
+- **Predicted**: the planner's figures, where its recorded runs on that class of GPU cover the load: as many requests at once, as long, at that kind of level, on one GPU.
+- **Outside the calibration**: shown with what is missing, and never answered from. Where nothing on offer is measured or covered there is no fleet, and `fit` exits 3. It
+  does too where no offer meets the targets, and names the nearest miss.
+
+How long a request waits before its prompt starts is in no figure the planner has, so without a bench result the first token is given as "at least" its prompt's own time.
+
+The arithmetic: a request runs `U` prompt tokens (those not shared) and writes `O`. With `m` requests at once, a decode step takes `t`, a prompt `p = U / (prompt tokens a
+second)`, and a request's own decoding `D = (O - 1) t`. A replica then carries `m / (D + m p)` requests a second, since the steps are shared and the prompts are not, and a request
+sees `t (D + m p) / (D + p)` between its tokens, since the others' prompts stand in between. `fit` takes the `m` that carries the most within the targets, keeps `--headroom` of it free
+(0.3), and rounds the replicas up. It assumes requests of one length, spread evenly, each replica holding the shared prefix; bursts are what the headroom is for.
+
+`--write-values FILE` writes the answer as values for the [Helm chart](kubernetes.md#autoscaling), with the bounds and targets of its autoscaling. `--json` prints it as `glyd-fleet/1`.
+
 When a model does not load at the level asked for, `fit` prints the degrade ladder: a shorter context, experts in the computer's memory, the last layers' dense matrices there too, then a lower level, each with its cost in speed. `run` says the same steps in its first lines and asks before one that costs over 30% of the speed, lowers the level, or keeps a dense model's last layers in the computer's memory ([Choosing a level](levels.md#a-dense-model-larger-than-the-gpu)) (`--yes`, or `GLYD_DEGRADE=yes`, takes them; `GLYD_DEGRADE=no` refuses); `serve`, the service and a `run` with no terminal never stop to ask and refuse without `--yes`.
 
 With no level named, nothing was asked for that a lower level would break: `run`, `serve` and `prepare` take the level `fit` shows, the first that loads on this computer, and do not ask, with a terminal or without. Where that level is lossy, one of the first lines says so: `No level was named: NAME runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: ...). Name a level to hold it: MODEL:kestrel`. The ladder then starts at that level. A level you name (`MODEL:penguin`) is that level or a refusal that says which level loads; it is never changed for another.

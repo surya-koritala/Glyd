@@ -110,6 +110,20 @@ impl Shape {
         HEAD + rings
     }
 
+    /// The most bytes `blocks` blocks one after another take on the host, the last with its states: one of them, and all. A 12-bit page is counted as its whole
+    /// image, and a group of larger blocks a whole one for each it has ended or begun there.
+    pub fn room(&self, blocks: usize) -> (usize, u64) {
+        let most = |f: &RingForm| match f {
+            RingForm::Bf16 { .. } => f.bytes(),
+            RingForm::Twelve { image, .. } => 4 + (*image).max(f.bytes()),
+        };
+        let of = |rs: &[(usize, RingForm)]| 4 + rs.iter().map(|r| most(&r.1)).sum::<usize>();
+        let states: usize = self.states.iter().sum();
+        let one = HEAD + self.groups.iter().map(|g| of(&g.1)).sum::<usize>();
+        let all: u64 = self.groups.iter().map(|(r, rs)| (blocks.div_ceil((*r).max(1)) * of(rs)) as u64).sum();
+        (one.max(states), all + (blocks * HEAD + states) as u64)
+    }
+
     /// What a block of group `g` takes of a part of the staging memory, with the words that say what is copied; and what a block's states do.
     fn staged(&self, g: usize) -> usize {
         self.groups[g].1.iter().map(|r| r.1.staged() + r.1.words()).sum()
@@ -819,6 +833,11 @@ impl Dyn {
     pub(super) fn host_bytes(&self) -> Option<usize> {
         let groups = self.host_groups()?;
         Some(Shape { fingerprint: [0; 16], groups, states: self.states.iter().map(|b| b.bytes).collect() }.block_bytes())
+    }
+
+    /// `ModelStep::host_room`: the most the blocks another engine sends may take, where the tier is on.
+    pub(super) fn host_room_of(&self, blocks: usize) -> Option<(usize, u64)> {
+        self.host_kv.as_ref().map(|h| h.shape.room(blocks))
     }
 
     /// `ModelStep::host_spill`: the named blocks the pools let go copied to a tier of `limit` bytes from now on, or no longer (0); off where the engine finds
@@ -1766,6 +1785,7 @@ mod tests {
             max_pos: 131072,
             tie: false,
             eos: vec![2],
+            held: None,
         };
         let plan = crate::plan::sizing::kv_per_token(&cfg, false) as f64;
         let per = cfg.kv_heads * cfg.head_dim * 2 * BLOCK;

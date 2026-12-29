@@ -32,6 +32,8 @@ pub struct Config {
     pub max_pos: usize,
     pub tie: bool,
     pub eos: Vec<i64>,
+    /// What of its matrices is held at a GGUF file's own size (src/gguf_held.rs) or at the release's own, FP4 (src/fp4_held.rs), which its sizes count.
+    pub(crate) held: Option<crate::gguf_held::Sizes>,
 }
 
 impl Config {
@@ -96,6 +98,7 @@ impl Config {
             max_pos: need(s.max_position_embeddings, "max_position_embeddings")?,
             tie: s.tie_word_embeddings.unwrap_or(false),
             eos: eos_ids(&c.top, generation),
+            held: None,
         })
     }
 }
@@ -399,6 +402,14 @@ pub(crate) fn pack_item_map(ck: &Checkpoint, it: &Item, layout: Layout, transfor
 
 /// `pack_item_map` with no transform, of an item whose members the checkpoint may hold quantized as its description says (`item_words_as`).
 pub(crate) fn pack_item_as(ck: &Checkpoint, it: &Item, layout: Layout, stored: &crate::formats::Stored) -> Result<Packed> {
+    // (a GGUF file's blocks held at their own size, where the run asks for it: src/gguf_held.rs)
+    if let Some(p) = crate::gguf_held::packed(&ck.dir, &it.members, it.rows, it.cols, layout)? {
+        return Ok(p);
+    }
+    // (NVFP4 and MXFP4 matrices held as released, where the run asks for it: src/fp4_held.rs)
+    if let Some(p) = crate::fp4_held::packed(&ck.dir, &it.members, it.rows, it.cols, layout)? {
+        return Ok(p);
+    }
     pack_words(&item_words_as(ck, it, stored)?, it.rows, it.cols, layout, &it.members.join(" + "))
 }
 
@@ -1033,6 +1044,76 @@ pub(crate) fn ordered<T: Send>(
     })
 }
 
+/// The threads a copy of the computer's memory is shared by (`copy_parts`): past these the memory itself is what it waits for.
+const COPY_THREADS: usize = 8;
+
+/// `parts` copied one after another into `to`, which is as long as they are together, on several threads: fresh memory is given by the system a page at a
+/// time as it is first written, which one thread waits for alone.
+pub(crate) fn copy_parts(parts: &[&[u8]], to: &mut [std::mem::MaybeUninit<u8>]) {
+    let n: usize = parts.iter().map(|p| p.len()).sum();
+    assert_eq!(n, to.len(), "the parts and the place they are copied to");
+    let threads = if n < 4 << 20 { 1 } else { std::thread::available_parallelism().map_or(1, |t| t.get().min(COPY_THREADS)) };
+    let each = n.div_ceil(threads).max(1);
+    // (the bytes from `at` on, over `to`'s chunk)
+    let copy = |mut at: usize, mut to: &mut [std::mem::MaybeUninit<u8>]| {
+        for p in parts {
+            if to.is_empty() {
+                return;
+            }
+            if at >= p.len() {
+                at -= p.len();
+                continue;
+            }
+            let take = (p.len() - at).min(to.len());
+            let (now, rest) = to.split_at_mut(take);
+            // SAFETY: `take` bytes of `p` from `at` (within it) to the `take` bytes of `now`, which this thread alone has.
+            unsafe { std::ptr::copy_nonoverlapping(p[at..].as_ptr(), now.as_mut_ptr() as *mut u8, take) };
+            (at, to) = (0, rest);
+        }
+    };
+    if threads == 1 {
+        return copy(0, to);
+    }
+    std::thread::scope(|sc| {
+        for (i, chunk) in to.chunks_mut(each).enumerate() {
+            let copy = &copy;
+            sc.spawn(move || copy(i * each, chunk));
+        }
+    });
+}
+
+/// `parts` one after another in a vector of their own (`copy_parts`).
+pub(crate) fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    let n = parts.iter().map(|p| p.len()).sum();
+    let mut v = Vec::with_capacity(n);
+    copy_parts(parts, &mut v.spare_capacity_mut()[..n]);
+    // SAFETY: `copy_parts` wrote the n bytes, within the capacity.
+    unsafe { v.set_len(n) };
+    v
+}
+
+/// `n` things made in order on a thread of their own, each while `run` works on the one before it: `run` takes them from the channel in their order. The channel
+/// has no room, so a thing made waits there until it is taken and no more than one is ahead. The first that fails is the last sent, and nothing more is made once
+/// `run` has returned.
+pub(crate) fn one_ahead<T: Send, R>(n: usize, make: impl Fn(usize) -> Result<T> + Send, run: impl FnOnce(&std::sync::mpsc::Receiver<Result<T>>) -> R) -> R {
+    std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        sc.spawn(move || {
+            for i in 0..n {
+                let made = make(i);
+                let last = made.is_err();
+                if tx.send(made).is_err() || last {
+                    return;
+                }
+            }
+        });
+        let r = run(&rx);
+        // (dropped before the scope waits for the thread, which may be sending what nobody takes)
+        drop(rx);
+        r
+    })
+}
+
 /// A matrix packed in host memory, copied to the GPU.
 pub(crate) fn upload_packed(p: Packed) -> Result<PackBuf> {
     let bufs = [upload_bytes(&p.data)?, upload_bytes(&p.b1)?, upload_bytes(&p.b2)?];
@@ -1076,6 +1157,8 @@ impl PackBuf {
             Words::Tiered { tiers, .. } if tiers[0] >> 24 == TIERED_TAG => {
                 unpack_tiered(&Tiered { rows, cols, data, blocks: b1, block_base: i32s(&b2), tiers }, &mut out)
             }
+            Words::Tiered { tiers, .. } if tiers[0] >> 24 == crate::fold::GGUF_TAG => crate::gguf_held::unpack(&data, &b1, rows, cols, &mut out),
+            Words::Tiered { tiers, .. } if tiers[0] >> 24 == crate::fold::FP4B_TAG => crate::fp4_held::unpack(tiers[1], (&data, &b1), (rows, cols), &mut out),
             Words::Tiered { tiers, .. } => return err(format!("a pack of layout tag {}: not a lossless layout's", tiers[0] >> 24)),
             Words::Twelve { sym, .. } => unpack_twelve(&Twelve { rows, cols, data, exc: i32s(&b1), exc_base: i32s(&b2), sym }, &mut out),
         };
@@ -1208,6 +1291,50 @@ mod tests {
             .unwrap_or_else(|e| panic!("round {round}: {e}"));
             assert_eq!(sum, 276);
         }
+    }
+
+    /// Parts of any length, empty ones too, come one after another whole, whichever threads copy them.
+    #[test]
+    fn parts_joined_on_threads() {
+        let bytes: Vec<u8> = (0..9_000_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for cuts in
+            [vec![0, 9_000_001], vec![0, 0, 1, 7, 4_000_000, 4_000_000, 8_999_999, 9_000_001], (0..=9_000).map(|i| i * 1_000).chain([9_000_001]).collect()]
+        {
+            let parts: Vec<&[u8]> = cuts.windows(2).map(|w| &bytes[w[0]..w[1]]).collect();
+            assert!(joined(&parts) == bytes, "{} parts", parts.len());
+        }
+        assert_eq!(joined(&[&[1, 2], &[], &[3]]), [1, 2, 3]);
+        assert!(joined(&[]).is_empty());
+    }
+
+    /// What is made ahead comes in order and one at a time; a failure ends it with its error; a reader that stops early is not waited for.
+    #[test]
+    fn one_ahead_in_order_and_no_further() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let made = AtomicUsize::new(0);
+        let make = |i: usize| {
+            made.fetch_add(1, Ordering::SeqCst);
+            if i == 7 {
+                err("seven")
+            } else {
+                Ok(i)
+            }
+        };
+        let got = one_ahead(20, make, |rx| {
+            let mut got = Vec::new();
+            loop {
+                match rx.recv() {
+                    Ok(Ok(i)) => got.push(i),
+                    Ok(Err(e)) => return (got, e.to_string(), rx.recv().is_err()),
+                    Err(_) => panic!("ended with no word"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                assert!(made.load(Ordering::SeqCst) <= got.len() + 1, "more than one ahead");
+            }
+        });
+        assert_eq!(got, ((0..7).collect(), "seven".to_string(), true));
+        assert_eq!(made.load(Ordering::SeqCst), 8, "nothing is made after the failure");
+        assert_eq!(one_ahead(20, Ok, |rx| rx.recv().unwrap().unwrap()), 0);
     }
 
     /// A dense text model inside a wrapper, as Nemotron 3.5 Rerank's config holds Ministral 3 inside Mistral 3's: its sizes, its norm's epsilon and its

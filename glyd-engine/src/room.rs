@@ -426,6 +426,7 @@ mod tests {
             devices: vec![0, 1],
             across: false,
             nccl: false,
+            wide: None,
             coded: false,
             twelve: false,
             places: vec![8, 8],

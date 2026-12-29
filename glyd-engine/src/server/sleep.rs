@@ -41,9 +41,23 @@ pub struct Rest {
     /// Why this server does not take its weights off the GPU, where it does not (`WEIGHTS` is refused with it, 409). Unset: it does.
     pub weights_stay: OnceLock<String>,
     /// The directory the model's weight files were loaded from, which a server asleep at `WEIGHTS` holds in memory.
-    pub dir: OnceLock<std::path::PathBuf>,
+    pub dir: Dir,
     sleeps: AtomicU64,
     wakes: AtomicU64,
+}
+
+/// The directory a served model was loaded from: another once its weights were replaced (`super::weights`).
+#[derive(Default)]
+pub struct Dir(Mutex<Option<std::path::PathBuf>>);
+
+impl Dir {
+    pub fn set(&self, dir: std::path::PathBuf) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
+    pub fn get(&self) -> Option<std::path::PathBuf> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// A server's sleep as it is now.
@@ -136,21 +150,29 @@ pub enum Left {
     /// It sleeps at `WEIGHTS`: the caller lets the engine go. `kept`: the blocks of the conversations kept (`Sched::hand_over`); `jobs`: what came meanwhile
     /// and needs an engine, for the next one; `out`: who asked.
     Asleep { kept: Option<crate::kv_host::HostPages>, jobs: Vec<Job>, out: Option<Answer> },
+    /// Other weights are to be loaded in place of the served ones (`super::weights`): the caller lets the engine go, and nothing it held is kept.
+    Replaced { load: super::weights::Load, jobs: Vec<Job> },
 }
 
 /// `job`, which needs an engine there is none for, answered so: 503 with `why` (a request's `Retry-After` is `retry_headers`').
 pub fn refuse(job: Job, why: &str) {
     let busy = || Error::of(Kind::Busy, why);
     match job {
-        Job::Seq(sub) | Job::Afar(sub, _) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
+        Job::Seq(sub) | Job::Direct(sub) | Job::Afar(sub, _) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
         Job::Embed(e) => drop(e.out.send(Err(busy()))),
         Job::Look { out, .. } => drop(out.send(Err(busy()))),
         Job::Kv(super::kvfile::KvJob::Save { out, .. }) => drop(out.send(Err(busy()))),
         Job::Kv(super::kvfile::KvJob::Restore { out, .. }) => drop(out.send(Err((503, why.to_string())))),
+        Job::Kv(super::kvfile::KvJob::Read { out, .. }) => drop(out.send(Err(busy()))),
+        Job::Kv(super::kvfile::KvJob::Reserve { out, .. }) => drop(out.send(Err(why.to_string()))),
+        Job::Kv(super::kvfile::KvJob::Fill { out, .. }) => drop(out.send(Err(why.to_string()))),
+        Job::Kv(super::kvfile::KvJob::Handed { sub, .. }) => drop(sub.out.send(crate::sched::Ev::End(Err(busy())))),
+        Job::Kv(super::kvfile::KvJob::Release { .. }) => {}
         Job::Lora(super::adapters::LoraJob::Load { out, .. }) => drop(out.send(Err(why.to_string()))),
         Job::Lora(super::adapters::LoraJob::Users { out, .. }) => drop(out.send(0)),
         Job::Lora(super::adapters::LoraJob::LetGo { out, .. }) => drop(out.send(Vec::new())),
         Job::Sleep(SleepJob::Sleep { out, .. } | SleepJob::Wake { out }) => drop(out.send(Err((503, why.to_string())))),
+        Job::Weights(j) => j.refuse(503, why),
         // (the connections' own jobs are their threads', and the rest ask for nothing)
         Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } | Job::Leave | Job::Stop => {}
     }

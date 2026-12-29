@@ -737,6 +737,130 @@ struct Fp4R {
     __device__ __forceinline__ void prefetch_exc(int64_t, int64_t, int) const {}
 };
 
+// A GGUF file's blocks held at their own size (GGUF_TAG): Q4_0, Q8_0, Q4_K and Q6_K, a row block of 64 rows each its own type, every value the one the file
+// decodes to. The decode is after llama.cpp's (MIT, the ggml authors: ggml-cuda/dequantize.cuh), laid out here by steps of 64 rows x 16 columns as Int4 and Int6 are.
+// Every type is u S - M, u the code with no sign: Q4_0 S = d, M = 8 d; Q8_0 S = d, M = 128 d; Q4_K S = d scale, M = dmin offset; Q6_K S = d scale, M = 32 S. S and
+// M are exact in fp32, so one fused multiply-add rounds as the file's own decode does, and the bf16 nearest it is the weight.
+// `table`: a word a row block, its place in `data` in units of 128 bytes over two bits of its type. A row block: its steps' codes, then its scales, a row's at
+// place 8 g + n of each run (as Int4's), so that a lane's eight rows are one load:
+//   Q4_0  512 bytes a step (Int4's); 128 bytes (d fp16) a pair of steps
+//   Q8_0  1,024 bytes a step (lane l's eight words, two at l + 32 j; pair r at bits 16 (r mod 2) of word r / 2, a byte a weight); scales as Q4_0's
+//   Q4_K  512 bytes a step; each 16 steps 256 bytes (d, dmin fp16) then 128 (scale, offset: a byte each) a pair of steps
+//   Q6_K  768 bytes a step (Int6's); each 16 steps 128 bytes (d fp16) then 64 (the signed scale byte) a step
+constexpr uint32_t GGUF_TAG = 16;
+struct Gguf {
+    const uint8_t* data;
+    const uint8_t* table;
+    uint32_t ks, mg, sh;  // steps a row block, and step / ks as Fp4R's
+    enum Kind : uint32_t { Q4_0 = 0, Q8_0 = 1, Q4_K = 2, Q6_K = 3 };
+    struct St {
+        uint32_t w[8], r[12], kind;
+    };
+    static constexpr bool kTable = true;  // (the tiered kernels' shape: their table and a warp's scratch are not read)
+    static __device__ __forceinline__ uint32_t step_bytes(uint32_t kind) { return kind == Q8_0 ? 1024 : kind == Q6_K ? INT6_STEP_BYTES : INT4_STEP_BYTES; }
+    __device__ __forceinline__ const uint8_t* block(int64_t step, uint32_t& k, uint32_t& kind) const {
+        const uint32_t n = (uint32_t)step, t = __umulhi(n, mg), rb = (t + ((n - t) >> 1)) >> sh;
+        k = n - rb * ks;
+        const uint32_t at = __ldg((const uint32_t*)table + rb);
+        kind = at & 3u;
+        return data + (size_t)(at >> 2) * 128;
+    }
+    __device__ __forceinline__ void load(St& st, int64_t step, int lane) const {
+        uint32_t k, kind;
+        const uint8_t* b = block(step, k, kind);
+        st.kind = kind;
+        const uint8_t* p = b + (size_t)k * step_bytes(kind);
+        const uint8_t* s = b + (size_t)ks * step_bytes(kind);
+        const int g = lane >> 2;
+        const uint2* l = (const uint2*)(p + (kind == Q6_K ? 256 : 0)) + lane;
+        const uint2 a = __ldg(l), c = __ldg(l + 32);
+        st.w[0] = a.x; st.w[1] = a.y; st.w[2] = c.x; st.w[3] = c.y;
+        st.w[4] = st.w[5] = st.w[6] = st.w[7] = 0;
+        for (int i = 0; i < 12; i++) st.r[i] = 0;
+        if (kind == Q8_0) {
+            const uint2 e = __ldg(l + 64), f = __ldg(l + 96);
+            st.w[4] = e.x; st.w[5] = e.y; st.w[6] = f.x; st.w[7] = f.y;
+        }
+        if (kind <= Q8_0) {
+            const uint4 d = __ldg((const uint4*)(s + (size_t)(k >> 1) * 128) + g);
+            st.r[0] = d.x; st.r[1] = d.y; st.r[2] = d.z; st.r[3] = d.w;
+        } else if (kind == Q4_K) {
+            const uint8_t* q = s + (size_t)(k >> 4) * 1280;
+            const uint4 d = __ldg((const uint4*)q + 2 * g), e = __ldg((const uint4*)q + 2 * g + 1);
+            const uint4 f = __ldg((const uint4*)(q + 256 + ((k & 15u) >> 1) * 128) + g);
+            st.r[0] = d.x; st.r[1] = d.y; st.r[2] = d.z; st.r[3] = d.w;
+            st.r[4] = e.x; st.r[5] = e.y; st.r[6] = e.z; st.r[7] = e.w;
+            st.r[8] = f.x; st.r[9] = f.y; st.r[10] = f.z; st.r[11] = f.w;
+        } else {
+            const uint32_t* h = (const uint32_t*)p + lane;
+            st.w[4] = __ldg(h);
+            st.w[5] = __ldg(h + 32);
+            const uint8_t* q = s + (size_t)(k >> 4) * 1152;
+            const uint4 d = __ldg((const uint4*)q + g);
+            const uint2 f = __ldg((const uint2*)(q + 128 + (k & 15u) * 64) + g);
+            st.r[0] = d.x; st.r[1] = d.y; st.r[2] = d.z; st.r[3] = d.w;
+            st.r[4] = f.x; st.r[5] = f.y;
+        }
+    }
+    // (a finite fp16 as fp32: its magnitude's bits at fp32's places, times 2^112; the packer takes no other)
+    static __device__ __forceinline__ float half(uint32_t h) {
+        const float m = __fmul_rn(__uint_as_float((h & 0x7FFFu) << 13), __uint_as_float(0x77800000u));
+        return __uint_as_float(__float_as_uint(m) | ((h & 0x8000u) << 16));
+    }
+    static __device__ __forceinline__ float small(uint32_t u) { return __uint_as_float(0x4B000000u | u) - 8388608.f; }  // (u below 2^23)
+    __device__ __forceinline__ void decode(const St& st, int, uint32_t*, const uint32_t*, uint32_t R[16]) const {
+        float S[8], M[8];
+        // (R holds a pair's two codes, 16 bits apart, until its values take their place)
+        if (st.kind == Q8_0) {
+#pragma unroll
+            for (int r = 0; r < 16; r++) {
+                const uint32_t x = st.w[r >> 1] >> (16 * (r & 1));
+                R[r] = (x & 0xFFu) | ((x & 0xFF00u) << 8);
+            }
+        } else if (st.kind == Q6_K) {
+#pragma unroll
+            for (int r = 0; r < 16; r++) R[r] = ((st.w[r >> 2] >> (4 * (r & 3))) & 0x000F000Fu) | (((st.w[4 + (r >> 3)] >> (2 * (r & 7))) & 0x00030003u) << 4);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 16; r++) R[r] = (st.w[r >> 2] >> (4 * (r & 3))) & 0x000F000Fu;
+        }
+        if (st.kind == Q4_K) {
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const uint32_t q = st.r[8 + (n >> 1)] >> (16 * (n & 1));
+                S[n] = __fmul_rn(half(st.r[n]), small(q & 0xFFu));
+                M[n] = __fmul_rn(half(st.r[n] >> 16), small((q >> 8) & 0xFFu));
+            }
+        } else {
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const float d = half(st.r[n >> 1] >> (16 * (n & 1)));
+                if (st.kind == Q6_K) {
+                    const uint32_t c = ((st.r[4 + (n >> 2)] >> (8 * (n & 3))) & 0xFFu) ^ 0x80u;
+                    S[n] = __fmul_rn(d, small(c) - 128.f);
+                    M[n] = __fmul_rn(S[n], 32.f);
+                } else {
+                    S[n] = d;
+                    M[n] = __fmul_rn(d, st.kind == Q8_0 ? 128.f : 8.f);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 16; r++) {
+            const float s = S[r >> 1], m = -M[r >> 1];
+            __nv_bfloat162 v = __floats2bfloat162_rn(fmaf(small(R[r] & 0xFFFFu), s, m), fmaf(small(R[r] >> 16), s, m));
+            R[r] = *reinterpret_cast<uint32_t*>(&v);
+        }
+    }
+    __device__ __forceinline__ void prefetch(int64_t step, int lane) const {
+        uint32_t k, kind;
+        const uint8_t* b = block(step, k, kind);
+        const uint32_t n = step_bytes(kind);
+        if (lane < (int)(n / 128)) pf_l2(b + (size_t)k * n + lane * 128);
+    }
+    __device__ __forceinline__ void prefetch_exc(int64_t, int64_t, int) const {}
+};
+
 // The three-bit block layout (INT3_TAG in tiers[0]'s top byte): each run of 32 values of a row of W (columns 32 kb on) as three-bit codes u,
 // 1 to 7 (the packer's codes run -3 to 3, as the five-bit layout's run -15 to 15: the eighth code, 0, decodes as -4 s), and
 // one bf16 scale s for the run; the weight is round_bf16((u - 4) s) (the product of a 3-bit integer and an 8-bit significand, rounded once: the

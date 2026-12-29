@@ -286,6 +286,14 @@ fn tools_echo(v: &Value) -> Value {
         list.iter()
             .map(|t| {
                 let get = |k: &str, or: Value| t.get(k).filter(|x| **x != Value::Null).cloned().unwrap_or(or);
+                if t.get("type").and_then(Value::as_str) == Some("mcp") {
+                    return obj(vec![
+                        ("type", Value::from("mcp")),
+                        ("server_label", get("server_label", Value::Null)),
+                        ("allowed_tools", get("allowed_tools", Value::Null)),
+                        ("require_approval", Value::from("never")),
+                    ]);
+                }
                 if t.get("type").and_then(Value::as_str) == Some("namespace") {
                     let own = ("tools", tools_echo(t));
                     return obj(vec![
@@ -312,7 +320,8 @@ struct Ctx {
     id: String,
     created: u64,
     model: String,
-    /// The server's `system_fingerprint` as JSON (`super::fingerprint_json`: null where the operator said none), which every response object carries.
+    /// The server's `system_fingerprint` as JSON (`super::fingerprint_json`: null where the operator said none), which every response object carries, and the
+    /// version of the weights after it where they may be replaced (`super::weights::field`).
     fingerprint: String,
     echo: Vec<(&'static str, Value)>,
 }
@@ -625,6 +634,138 @@ impl Events<'_> {
     }
 }
 
+/// The calls this server runs, as a streamed response tells them: each an `mcp_call` item, opened as its call begins and done as it ends. No item is open
+/// beside them (a round's last is closed before its calls run).
+struct StreamUi<'a, 'b> {
+    ev: &'a mut Events<'b>,
+    asked: &'a dyn Fn() -> bool,
+    /// The item that is open, and when something was last sent.
+    open: Option<String>,
+    quiet: std::time::Instant,
+}
+
+impl super::toolrun::Ui for StreamUi<'_, '_> {
+    fn begins(&mut self, c: &super::toolrun::Ran) -> bool {
+        let id = item_id("mcp");
+        let index = self.ev.index();
+        let at = || vec![("item_id", Value::from(id.as_str())), ("output_index", index.clone())];
+        let args = |k: &'static str| at().into_iter().chain([(k, Value::from(c.args.as_str()))]).collect::<Vec<_>>();
+        let ok = self.ev.raw_item("response.output_item.added", &super::toolrun::item(&id, c))
+            && self.ev.send("response.mcp_call.in_progress", at())
+            && self.ev.send("response.mcp_call_arguments.delta", args("delta"))
+            && self.ev.send("response.mcp_call_arguments.done", args("arguments"));
+        (self.open, self.quiet) = (Some(id), std::time::Instant::now());
+        ok
+    }
+
+    fn ends(&mut self, c: &super::toolrun::Ran) -> bool {
+        self.quiet = std::time::Instant::now();
+        let mut ok = true;
+        // (a call that is not run is an item all the same, begun and done at once)
+        let id = self.open.take().unwrap_or_else(|| {
+            let id = item_id("mcp");
+            ok = self.ev.raw_item("response.output_item.added", &super::toolrun::item(&id, c));
+            id
+        });
+        let kind = if c.status == "completed" { "response.mcp_call.completed" } else { "response.mcp_call.failed" };
+        let (index, item) = (self.ev.index(), super::toolrun::item(&id, c));
+        ok = ok
+            && self.ev.send(kind, vec![("item_id", Value::from(id.as_str())), ("output_index", index)])
+            && self.ev.raw_item("response.output_item.done", &item);
+        self.ev.done.push(item);
+        ok
+    }
+
+    fn waits(&mut self) -> bool {
+        if self.quiet.elapsed() >= WAIT_TICK {
+            self.quiet = std::time::Instant::now();
+            if !sse_comment(self.ev.s) {
+                return false;
+            }
+        }
+        !client_gone(self.ev.s) && !(self.asked)()
+    }
+}
+
+/// The calls this server runs, for a response that is not streamed: its items so far, and whether it is still wanted.
+struct WholeUi<'a> {
+    items: &'a mut Vec<String>,
+    wanted: &'a dyn Fn() -> bool,
+}
+
+impl super::toolrun::Ui for WholeUi<'_> {
+    fn begins(&mut self, _: &super::toolrun::Ran) -> bool {
+        true
+    }
+
+    fn ends(&mut self, c: &super::toolrun::Ran) -> bool {
+        self.items.push(super::toolrun::item(&item_id("mcp"), c));
+        true
+    }
+
+    fn waits(&mut self) -> bool {
+        (self.wanted)()
+    }
+}
+
+/// What a response's rounds have come to: the prompts' and the replies' tokens, and each round's counts and stop flag.
+struct Tally {
+    prompt: usize,
+    tokens: usize,
+    found: Vec<Arc<AtomicU32>>,
+    thought: Vec<Arc<AtomicU32>>,
+    aborts: Vec<Arc<AtomicBool>>,
+}
+
+impl Tally {
+    fn usage(&self) -> Option<(usize, usize, usize, usize)> {
+        let sum = |l: &[Arc<AtomicU32>]| l.iter().map(|t| t.load(Ordering::Relaxed) as usize).sum();
+        Some((self.prompt, self.tokens, sum(&self.found), sum(&self.thought)))
+    }
+
+    fn stop(&self) {
+        self.aborts.iter().for_each(|a| a.store(true, Ordering::Relaxed));
+    }
+
+    /// A round's calls run and the next round begun (`Run::work`): where its reply comes, or why there is none.
+    #[allow(clippy::too_many_arguments)]
+    fn onward<'s, 'e>(
+        &mut self,
+        sc: &'s std::thread::Scope<'s, 'e>,
+        sh: &'e Shared,
+        tx: &Sender<Job>,
+        run: &mut super::toolrun::Run,
+        ui: &mut dyn super::toolrun::Ui,
+        tracked: &super::Tracked,
+        pace: Pace,
+    ) -> std::result::Result<Receiver<Out>, super::toolrun::Stop> {
+        let st = run.work(sh, tx, &tracked.id, ui)?;
+        let (rx, m) = super::toolrun::go(sc, sh, st, pace).map_err(|(e, code)| super::toolrun::Stop::Failed(e, code))?;
+        tracked.seq(&m.abort);
+        self.prompt += m.prompt;
+        self.found.push(m.cached);
+        self.thought.extend(m.thought);
+        self.aborts.push(m.abort);
+        Ok(rx)
+    }
+}
+
+/// Why a response is incomplete whose calls a bound of the operator's ended.
+fn bound_of(run: &super::toolrun::Run) -> &'static str {
+    if run.status == "max_tokens" {
+        "max_output_tokens"
+    } else {
+        run.status
+    }
+}
+
+/// The items of a round of a response that is not streamed, before its calls: its thinking, where it is shown, and its message, where it has text.
+fn round_items(run: &super::toolrun::Run, hide_reasoning: bool) -> Vec<String> {
+    let (said, thought) = run.said();
+    let think = (!thought.is_empty() && !hide_reasoning).then(|| reasoning_item(&item_id("rs"), thought));
+    think.into_iter().chain((!said.is_empty()).then(|| message_item(&item_id("msg"), "completed", Some(said)))).collect()
+}
+
 /// What a 404 of response `id` adds where a bound of the store let it go in `scope` (else nothing: deleted, never kept, or another key's, which a caller
 /// cannot tell apart).
 fn why_gone(store: &super::stored::Responses, id: &str, scope: &[u8; 32]) -> String {
@@ -801,7 +942,8 @@ pub(super) fn prior_of(sh: &Shared, req: &Req, v: &Value) -> std::result::Result
 /// The chat request of the whole conversation: the turns `prior` holds, then the request's own input.
 pub(super) fn whole_of(v: &Value, prior: &str) -> std::result::Result<Value, Refused> {
     let mut items: Vec<Value> = match json::parse(prior) {
-        Ok(Value::Array(turns)) => turns,
+        // (a call this server ran for an earlier response is read as the model saw it)
+        Ok(Value::Array(turns)) => super::toolrun::plain(turns),
         _ => Vec::new(),
     };
     let o = if items.is_empty() {
@@ -853,8 +995,13 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             return fail(s, cors, code, &why);
         }
     }
+    // (the operator's tool servers, where there are any: which of their tools the request takes, src/server/toolrun.rs)
+    let picked = match if s.counts() { Ok(None) } else { super::toolrun::of_response(sh, &v) } {
+        Ok(p) => p,
+        Err((code, m)) => return fail(s, cors, code, &m),
+    };
     // (the stored turns, then this input: read once to make the prompt and let go of once it is made)
-    let o = match whole_of(&v, &prior) {
+    let mut o = match whole_of(picked.as_ref().map_or(&v, |p| &p.0), &prior) {
         Ok(o) => o,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
@@ -872,8 +1019,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     };
     // (the response's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
     // (the response names the adapter it ran with as its model, as chat's reply does: `reply_name`)
-    let mut ctx = Ctx::new(&v, &super::reply_name(sh, &v), super::fingerprint_json(sh), keep, background);
+    let mut ctx = Ctx::new(&v, &super::reply_name(sh, &v), super::fingerprint_json(sh) + &super::weights::field(&sh.rt), keep, background);
     let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
+    let mut run = picked.and_then(|(_, pick)| super::toolrun::Run::of(sh, &mut o, &pick, false));
     let started = start_chat(sh, tx, &o, false);
     let spaces = spaces_of(&v);
     // (the request read and its chat request: let go of now that the prompt is made, so a run holds none of them)
@@ -886,10 +1034,14 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         }
     };
     tracked.seq(&h.abort);
-    let found = h.cached.clone();
-    let thought = h.thought.clone();
-    let thought = move || thought.as_ref().map_or(0, |t| t.load(Ordering::Relaxed) as usize);
     let abort = h.abort.clone();
+    let mut tally = Tally {
+        prompt: prompt_tokens,
+        tokens: 0,
+        found: vec![h.cached.clone()],
+        thought: h.thought.clone().into_iter().collect(),
+        aborts: vec![abort.clone()],
+    };
     // (what was dropped from the input to fit, where the request asked for that: `truncation: "auto"`)
     if let Some(t) = truncated.filter(|t| *t != super::overflow::Truncated::default()) {
         ctx.echo.push(("truncated", obj(vec![("messages", Value::from(t.messages as u64)), ("tokens", Value::from(t.tokens as u64))])));
@@ -924,6 +1076,12 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     let (first_tx, first_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|sc| {
         let (tok, pace) = (&sh.tok, api.pace());
+        let mut out_rx = out_rx;
+        // (whether the request was asked to end: where it has rounds, by its id, for a round's own flag is set where a stop of the reply's ends it too)
+        let rounds = run.is_some();
+        let stopped = || if rounds { tracked.asked() } else { abort.load(Ordering::Relaxed) };
+        // (the output items of the rounds before the last, where the response is not streamed)
+        let mut before: Vec<String> = Vec::new();
         let first = background.then_some(first_tx);
         // (the thread that reads the engine's events: where the system will not make it, the request ends failed, and a response in the background is kept
         // `failed` and leaves the running ones)
@@ -953,17 +1111,36 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 }
                 match out_rx.recv_timeout(Duration::from_millis(100)) {
                     Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..) | Out::Progress(..)) => {}
-                    Ok(Out::Done { done, thinking, .. }) => {
-                        let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning, &spaces);
-                        let usage = Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought()));
-                        if abort.load(Ordering::Relaxed) {
+                    Ok(Out::Done { mut done, mut thinking, .. }) => {
+                        tally.tokens += done.tokens;
+                        let mut bound = None;
+                        if let Some(r) = run.as_mut().and_then(|r| r.round(&mut done, &mut thinking, stopped()).then_some(r)) {
+                            before.extend(round_items(r, api.hide_reasoning));
+                            let mut ui = WholeUi { items: &mut before, wanted: &|| !stopped() };
+                            match tally.onward(sc, sh, tx, r, &mut ui, &tracked, pace) {
+                                Ok(rx) => {
+                                    out_rx = rx;
+                                    continue;
+                                }
+                                Err(super::toolrun::Stop::Bound) => bound = Some(bound_of(r)),
+                                Err(super::toolrun::Stop::Left) => {}
+                                Err(super::toolrun::Stop::Failed(e, _)) => {
+                                    tracked.failed(&e);
+                                    break super::stored::Kept { turns: "".into(), ..kept_of(&ctx.response("failed", None, &before, None, Some(&e)), &[]) };
+                                }
+                            }
+                            (done.content, thinking) = (None, None);
+                        }
+                        let (output, status, reason) = after_rounds(&mut before, bound, whole_output(&done, thinking, api.hide_reasoning, &spaces));
+                        let usage = tally.usage();
+                        if stopped() {
                             break super::stored::Kept { turns: "".into(), ..kept_of(&cancelled(&ctx.response(status, reason, &output, usage, None)), &[]) };
                         }
                         let body = ctx.response(status, reason, &output, usage, None);
                         break kept_of(&body, &output);
                     }
                     // (stopped by its flag: cancelled, whatever the engine said of it)
-                    Ok(Out::Failed(..)) if abort.load(Ordering::Relaxed) => {
+                    Ok(Out::Failed(..)) if stopped() => {
                         break super::stored::Kept { turns: "".into(), ..kept_of(&cancelled(&ctx.response("in_progress", None, &[], None, None)), &[]) };
                     }
                     Ok(Out::Failed(e, _)) => {
@@ -977,7 +1154,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 }
             };
             // (stopped by its flag: its request is said to end cancelled, whoever set it, before its end is told)
-            if abort.load(Ordering::Relaxed) {
+            if stopped() {
                 super::track_cancel(&sh.rt, &ctx.id, &scope, "asked");
             }
             store.finish(&ctx.id, ended);
@@ -1000,20 +1177,50 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             while ok {
                 match early.take().map_or_else(|| out_rx.recv_timeout(WAIT_TICK), Ok) {
                     Err(RecvTimeoutError::Timeout) => ok = sse_comment(ev.s) && !client_gone(ev.s),
-                    Ok(Out::Delta(_, d)) => ok = ev.delta(&d),
+                    Ok(Out::Delta(_, d)) => {
+                        let d = match run.as_mut() {
+                            Some(r) => r.delta(d),
+                            None => d,
+                        };
+                        ok = ev.delta(&d);
+                    }
                     // (the Responses API has no event for how far the prompt is read: none is asked for here)
                     Ok(Out::Progress(..)) => {}
-                    Ok(Out::Done { last, done, .. }) => {
+                    Ok(Out::Done { mut last, mut done, mut thinking, .. }) => {
+                        tally.tokens += done.tokens;
+                        if let Some(r) = run.as_mut() {
+                            last = r.delta(last);
+                        }
                         let mut fine = ev.delta(&last) && ev.close();
+                        let mut bound = None;
+                        if let Some(r) = run.as_mut().and_then(|r| r.round(&mut done, &mut thinking, stopped()).then_some(r)) {
+                            if !fine {
+                                break;
+                            }
+                            let mut ui = StreamUi { ev: &mut ev, asked: &stopped, open: None, quiet: std::time::Instant::now() };
+                            match tally.onward(sc, sh, tx, r, &mut ui, &tracked, pace) {
+                                Ok(rx) => {
+                                    out_rx = rx;
+                                    continue;
+                                }
+                                Err(super::toolrun::Stop::Bound) => bound = Some(bound_of(r)),
+                                Err(super::toolrun::Stop::Left) if stopped() => {}
+                                Err(super::toolrun::Stop::Left) => break,
+                                Err(super::toolrun::Stop::Failed(e, _)) => {
+                                    early = Some(Out::Failed(e, 500));
+                                    continue;
+                                }
+                            }
+                        }
                         if ev.done.is_empty() {
                             // (a reply with no words: the message is there, empty, as OpenAI's is)
                             fine = fine && ev.open_text() && ev.close();
                         }
                         let (status, reason) =
                             status_of(if ev.done.iter().any(|i| i.contains("\"type\":\"function_call\"")) { "tool_calls" } else { done.finish_reason });
+                        let (status, reason) = bound.map_or((status, reason), |b| ("incomplete", Some(b)));
                         let kind = if status == "completed" { "response.completed" } else { "response.incomplete" };
-                        let body =
-                            ctx.response(status, reason, &ev.done, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
+                        let body = ctx.response(status, reason, &ev.done, tally.usage(), None);
                         // (kept before the last event goes: a client's next turn, sent as it reads it, finds it)
                         put(&ctx.id, &body, &ev.done);
                         let _ = fine && ev.raw(kind, "response", &body) && ev.s.write_all(b"0\r\n\r\n").is_ok();
@@ -1031,21 +1238,40 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             }
             // (the client went away: the engine stops after the pass it is in)
             tracked.gone();
-            abort.store(true, Ordering::Relaxed);
+            tally.stop();
             return;
         }
         loop {
             match out_rx.recv_timeout(WAIT_TICK) {
                 Err(RecvTimeoutError::Timeout) if client_gone(s) => {
                     tracked.gone();
-                    abort.store(true, Ordering::Relaxed);
+                    tally.stop();
                     return;
                 }
                 Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..) | Out::Progress(..)) => {}
-                Ok(Out::Done { done, thinking, .. }) => {
-                    let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning, &spaces);
-                    let body =
-                        ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
+                Ok(Out::Done { mut done, mut thinking, .. }) => {
+                    tally.tokens += done.tokens;
+                    let mut bound = None;
+                    if let Some(r) = run.as_mut().and_then(|r| r.round(&mut done, &mut thinking, stopped()).then_some(r)) {
+                        before.extend(round_items(r, api.hide_reasoning));
+                        let mut ui = WholeUi { items: &mut before, wanted: &|| !client_gone(&*s) && !stopped() };
+                        match tally.onward(sc, sh, tx, r, &mut ui, &tracked, pace) {
+                            Ok(rx) => {
+                                out_rx = rx;
+                                continue;
+                            }
+                            Err(super::toolrun::Stop::Bound) => bound = Some(bound_of(r)),
+                            Err(super::toolrun::Stop::Left) if stopped() => {}
+                            Err(super::toolrun::Stop::Left) => return tracked.gone(),
+                            Err(super::toolrun::Stop::Failed(e, status)) => {
+                                tracked.failed(&e);
+                                return fail(s, cors, status, &e);
+                            }
+                        }
+                        (done.content, thinking) = (None, None);
+                    }
+                    let (output, status, reason) = after_rounds(&mut before, bound, whole_output(&done, thinking, api.hide_reasoning, &spaces));
+                    let body = ctx.response(status, reason, &output, tally.usage(), None);
                     put(&ctx.id, &body, &output);
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
@@ -1087,6 +1313,21 @@ fn concat_arrays(parts: &[&str]) -> String {
     }
     o.push(']');
     o
+}
+
+/// `last`, a reply's output items with its status and why it is incomplete, after the items of the rounds before it (`before`); where a bound ended the calls,
+/// those are all there is, and the bound is why.
+fn after_rounds(
+    before: &mut Vec<String>,
+    bound: Option<&'static str>,
+    last: (Vec<String>, &'static str, Option<&'static str>),
+) -> (Vec<String>, &'static str, Option<&'static str>) {
+    let mut all = std::mem::take(before);
+    if let Some(b) = bound {
+        return (all, "incomplete", Some(b));
+    }
+    all.extend(last.0);
+    (all, last.1, last.2)
 }
 
 /// The output items of a reply that came whole (its thinking, unless it is hidden; its message, where it has text or no call; its calls), its status and why

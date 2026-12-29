@@ -231,6 +231,7 @@ fn muse_attention_against_muse_ref() {
             kv_in: false,
             prompt_kept: false,
             two_sided: false,
+            block: None,
         };
         let mut p = Params::new();
         for (i, (role, shape)) in
@@ -320,6 +321,7 @@ fn kimi_k3_ffns_against_kimi_ref() {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         },
         experts: e.experts,
         expert: situ,
@@ -408,6 +410,7 @@ fn muse_moe_against_muse_ref() {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         },
         experts: ne,
         expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },

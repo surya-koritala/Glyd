@@ -216,6 +216,9 @@ pub const LFM_VL: Convention = Convention { name: "LFM (vision-language wrapper)
 /// model's under the same names (`model.layers.{L}.`) and are read as draft heads.
 pub const LING: Convention = Convention { name: "Ling", embed: "{p}word_embeddings.weight", unread: &["model.visual.", "linear_proj."], ..HF };
 
+/// LLaDA2's: Hugging Face's layout, the embedding under the name `word_embeddings`; no part of a checkpoint is left.
+pub const LLADA2: Convention = Convention { name: "LLaDA2", embed: "{p}word_embeddings.weight", unread: &[], ..HF };
+
 /// ERNIE 5.5's: Hugging Face's layout under `model.`, with the hyper-head's roles (`mhc_contract`: its matrix stored transposed) and the logits'
 /// correction's two (`model.lm_head.multimax_*`, beside the head `lm_head.weight`). Its drafter is under `model.mtp.` and is read (`part::ERNIE_DRAFT`).
 pub const ERNIE: Convention = Convention {
@@ -1983,6 +1986,28 @@ pub mod part {
         ("shared_down", "mlp.shared_experts.down_proj.weight"),
         ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
         ("experts_down", "mlp.experts.{E}.down_proj.weight"),
+    ];
+    // ---- LLaDA2: q, k and v one stored matrix (`LLADA2_QKV`), cut by its rows; its experts under Ling's names (`LING_MOE`), a tensor an expert's matrix or
+    // three stacks a layer
+    pub const LLADA2_QKV: &str = "attention.query_key_value.weight";
+    /// Attention: its input norm, the output product and the norms a head.
+    pub const LLADA2_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("o", "attention.dense.weight"),
+        ("q_norm", "attention.query_layernorm.weight"),
+        ("k_norm", "attention.key_layernorm.weight"),
+    ];
+    /// The norm before the experts.
+    pub const LLADA2_FFN_NORM: Roles = &[("norm_in", "post_attention_layernorm.weight")];
+    /// `LING_MOE` with the routed experts stacked, each matrix [experts, rows, cols] as stored (`experts_gate_up`: the gates' stack, then the ups').
+    pub const LLADA2_MOE_STACKED: Roles = &[
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "mlp.gate.expert_bias"),
+        ("shared_gate", "mlp.shared_experts.gate_proj.weight"),
+        ("shared_up", "mlp.shared_experts.up_proj.weight"),
+        ("shared_down", "mlp.shared_experts.down_proj.weight"),
+        ("experts_gate_up", "mlp.experts.gate_proj|mlp.experts.up_proj"),
+        ("experts_down", "mlp.experts.down_proj"),
     ];
     /// A draft head's own roles in a layer after the model's (`kinds::MtpInput::Joined`).
     pub const LING_MTP: Roles =

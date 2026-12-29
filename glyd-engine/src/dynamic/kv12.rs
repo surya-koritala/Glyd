@@ -306,6 +306,10 @@ pub struct KvShape {
 /// Each layer's keys and values, where its attention writes them in rows of [kv heads][channels] the library's pages take (heads of 128, 256 or 512),
 /// or a latent attention's latents (the kind's one stream: one row a token, which is its key and, through kv_b_proj, its value).
 pub fn shapes(d: &super::ModelDesc) -> Vec<Option<KvShape>> {
+    // (none of a model that writes in blocks: a pass writes its block's places again, which the pages take once)
+    if d.blocks.is_some() {
+        return vec![None; d.layers.len()];
+    }
     d.layers
         .iter()
         .map(|ops| {

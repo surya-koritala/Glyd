@@ -28,6 +28,7 @@ mod adapters;
 /// The front end for a model that runs on a cluster (src/server/afar.rs).
 pub mod afar;
 mod anthropic;
+pub mod apart;
 /// A request's body sent in chunks (src/server/chunked.rs), which the service reads too.
 pub(crate) mod chunked;
 mod embeddings;
@@ -53,6 +54,8 @@ mod ollama;
 mod rerank;
 pub mod share;
 pub mod sleep;
+/// The served weights replaced while the server runs, and its pause (src/server/weights.rs).
+pub mod weights;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
 pub use rerank::set_rerank_answer;
@@ -69,11 +72,18 @@ pub mod kvwire;
 pub mod logs;
 mod overflow;
 pub(crate) mod platforms;
+/// `glyd render`: this server with its engines somewhere else (src/server/render.rs).
+pub mod render;
 mod responses;
+/// Speech to text over OpenAI's routes (src/server/speech.rs), which the service passes to the model that the form names.
+pub(crate) mod speech;
 pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// The token-level routes `glyd render` asks an engine by, and their wire (src/server/tokens.rs).
+pub mod tokens;
+mod toolrun;
 /// Memory freed after requests given back to the system once the server is idle (src/server/trim.rs).
 pub(crate) mod trim;
 /// The Unix socket listener (`glyd serve --uds PATH`): made owner-only, an old one replaced, taken away at the end (src/server/unix.rs).
@@ -150,6 +160,8 @@ pub struct Req {
     inflight: Option<crate::ops::Inflight>,
     /// It counts among the users' requests present (`Context::users`) while it is held.
     present: Option<crate::ops::Present>,
+    /// It was let in to be answered with the weights served (`weights::Weights::admit`), which stay until it is let go.
+    admitted: Option<weights::Admitted>,
     /// The body's media type and its coding, as the head said them (`body_of`, `json_type`).
     ctype: String,
     coding: String,
@@ -271,6 +283,8 @@ pub enum Job {
     Term { messages: Vec<Message>, request: Request, out: Sender<Piece>, abort: Arc<AtomicBool> },
     /// A sequence for the scheduler (what a request's thread sends: `Remote`).
     Seq(Submit),
+    /// A sequence the scheduler takes as it is, after its prompt was handed over or could not be (`apart::hand_over`).
+    Direct(Submit),
     /// A sequence for the cluster the model runs on, with its request's bearer token (src/server/afar.rs).
     Afar(Submit, Arc<str>),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
@@ -283,6 +297,8 @@ pub enum Job {
     Lora(adapters::LoraJob),
     /// The server put to sleep, or woken (#451: `sleep`), once nothing runs.
     Sleep(sleep::SleepJob),
+    /// The server paused, or other weights loaded in place of the served ones (#262: `weights`), once nothing runs.
+    Weights(weights::WeightsJob),
     /// The engine's thread is about to let the engine go: the thread that reads the queue ends, what comes after this left in it for the next engine.
     Leave,
     /// The engine's thread returns.
@@ -598,6 +614,7 @@ fn req_held(h: Head, body: Vec<u8>, held: Option<conns::Held>) -> Req {
         cors: String::new(),
         inflight: None,
         present: None,
+        admitted: None,
         ctype: h.ctype,
         coding: h.coding,
         received: std::time::Instant::now(),
@@ -801,6 +818,7 @@ fn status_text(code: u16) -> &'static str {
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -3488,6 +3506,11 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
+    start_with(sh, tx, o, chat, hide_reasoning, false)
+}
+
+/// `start_as`, with the log-probabilities the request asks for where `lps` (the APIs that have no place for them ask for none).
+fn start_with(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool, lps: bool) -> std::result::Result<Started, Refused> {
     engine_failed(sh)?;
     overflow::shift_fields(o).map_err(|m| (400, m))?;
     let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
@@ -3532,7 +3555,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         },
         max_new: r.max_new.min(window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
-        logprobs: None,
+        logprobs: api.logprobs.filter(|_| lps),
         stop_ids: r.stop_ids.clone(),
         progress: api.progress,
         adapter: adapter_of(sh, o),
@@ -3607,6 +3630,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         return bad(s, "`messages` is needed: the conversation the chat template is to write");
     }
     warn_unknown(&v, chat);
+    // (the tools this server runs itself, where the operator has any: offered beside the request's own, src/server/toolrun.rs)
+    let mut run = if chat && !count && !s.counts() { toolrun::Run::of(sh, &mut v, &toolrun::Pick::default(), true) } else { None };
     let not_here = || sh.refused.iter().find(|(n, d)| asked(&v, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
     let priority = || priority_in(sh, &v, caller()).err();
     if let Some(why) = unsupported(&v).or_else(not_here).or_else(priority).or_else(|| invalid(&v, chat, sh.vocab)) {
@@ -3765,11 +3790,14 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (a stream's head: the CORS headers, a proxy told not to hold the events back, and the timings known as it begins)
     let stream_cors = format!("{}{}", req.cors, stream_headers(req, prompt_tokens));
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
-    let cut = overflow::Truncated::field(truncated);
+    // (and, where the server takes new weights, the version of those it is made with)
+    let cut = format!("{}{}", weights::field(&sh.rt), overflow::Truncated::field(truncated));
     let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{fp}{cut}", jstr(name));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
+    // (the prompts' tokens in all: a request whose tools this server runs has a prompt for each of its rounds)
+    let mut prompts_read = prompt_tokens;
     // (vLLM's `return_token_ids`: each chunk's choice has its tokens' ids, and a plain completion's first chunk of each choice its prompt's too, the echo's where
     // it echoes; a chat's are in its role chunk, `start_stream`)
     let mut ids_sent = vec![api.echo; api.total];
@@ -3871,6 +3899,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             }
         }
         drop(out_tx);
+        let mut out_rx = out_rx;
         let mut ended = 0;
         // (the stream's silence after which a comment goes out: a second unless the operator says another, `--sse-keep-alive-interval`; none for 0)
         let keep_alive = match sh.operator.keep_alive {
@@ -3930,6 +3959,15 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                 }
                 Out::Delta(i, d) => {
+                    // (a call of a tool of this server's is not the client's to see as one: what is left of the delta is)
+                    let calls = d.has_calls();
+                    let d = match run.as_mut() {
+                        Some(r) => r.delta(d),
+                        None => d,
+                    };
+                    if run.is_some() && calls && d.is_empty() {
+                        continue;
+                    }
                     if !api.stream {
                         // (an answer counted as it is made: each token's piece, as the reply will write it, before it is held; past its budget the request
                         // stops as one whose client went)
@@ -3945,9 +3983,79 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         gone = !stream_chunk(s, &stream_cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made, &ids);
                     }
                 }
-                Out::Done { i, last, done, thinking } => {
+                Out::Done { i, mut last, mut done, mut thinking } => {
                     ended += 1;
                     completion_tokens += done.tokens;
+                    if let Some(r) = run.as_mut() {
+                        last = r.delta(last);
+                        if r.round(&mut done, &mut thinking, track_asked(&sh.rt, &ident, &scope)) {
+                            // (the round's last words, then its calls, then the round that reads what they gave)
+                            let last = std::mem::take(&mut last);
+                            if !api.stream {
+                                acc[i].lps.extend(last.lps.iter().cloned());
+                                acc[i].ids.extend_from_slice(&last.ids);
+                            } else if !last.is_empty() {
+                                let (lp, text) = (&last.lps, delta_fields(&last));
+                                let ids = ids_of(i, &last.ids, &mut ids_sent) + &ranks_json(&api, lp);
+                                if !stream_chunk(
+                                    s,
+                                    &stream_cors,
+                                    &mut started,
+                                    &head,
+                                    chat,
+                                    &api,
+                                    tok,
+                                    i,
+                                    &text,
+                                    lp,
+                                    &mut offsets[i],
+                                    None,
+                                    completion_tokens,
+                                    &ids,
+                                ) {
+                                    gone = true;
+                                    break;
+                                }
+                            }
+                            let asked = || track_asked(&sh.rt, &ident, &scope);
+                            let mut ui = toolrun::ChatUi {
+                                s: &mut *s,
+                                started: &mut started,
+                                head: &head,
+                                api: &api,
+                                cors: &stream_cors,
+                                keep_alive,
+                                quiet: std::time::Instant::now(),
+                                made: completion_tokens,
+                                asked: &asked,
+                            };
+                            match r.work(sh, tx, &ident, &mut ui).map(|st| toolrun::go(sc, sh, st, api.pace())) {
+                                Ok(Ok((rx, m))) => {
+                                    track_seq(&sh.rt, &ident, &scope, &m.abort);
+                                    out_rx = rx;
+                                    prompts_read += m.prompt;
+                                    aborts.push(m.abort);
+                                    found.push(m.cached);
+                                    thought.extend(m.thought);
+                                    quiet = std::time::Instant::now();
+                                    continue;
+                                }
+                                Ok(Err((e, code))) | Err(toolrun::Stop::Failed(e, code)) => {
+                                    failure = Some(e);
+                                    fault = code;
+                                    continue;
+                                }
+                                Err(toolrun::Stop::Left) if !track_asked(&sh.rt, &ident, &scope) => {
+                                    gone = true;
+                                    break;
+                                }
+                                Err(toolrun::Stop::Left) => done.finish_reason = "cancelled",
+                                Err(toolrun::Stop::Bound) => done.finish_reason = "length",
+                            }
+                        }
+                        r.finish(&mut done, &mut thinking);
+                        done.tokens = completion_tokens;
+                    }
                     if !api.stream {
                         if s.counts() && !s.take(piece_bytes(tok, chat, &api, &last)) {
                             gone = true;
@@ -3959,6 +4067,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         let ids = ids_of(i, &last.ids, &mut ids_sent) + &ranks_json(&api, &last.lps) + &stop_json(&api, &done, last.ids.last(), &r.stop_ids);
                         let text = delta_fields(&last);
                         let finish = Some(done.finish_reason);
+                        // (what this server's tools did is said with the reply's end)
+                        let head = run.as_ref().map_or_else(|| std::borrow::Cow::from(&head), |r| format!("{head}{}", r.field(false)).into());
                         gone = !stream_chunk(
                             s,
                             &stream_cors,
@@ -4013,6 +4123,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if gone {
         return;
     }
+    let prompt_tokens = prompts_read;
     if api.stream {
         if !started {
             start_stream(s, &head, chat, &api, &stream_cors);
@@ -4080,6 +4191,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Some(ids) => format!("{chat_prompt},\"prompt_token_ids\":{}", ids_json(ids)),
         None => chat_prompt,
     };
+    let chat_prompt = chat_prompt + &run.as_ref().map_or(String::new(), |r| r.field(true));
     let body = format!(
         "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
         jstr(name),
@@ -4875,6 +4987,8 @@ fn guarded(path: &str) -> bool {
         || path == sleep::ASLEEP_PATH
         || sleep::SLEEP_PATHS.contains(&path)
         || sleep::WAKE_PATHS.contains(&path)
+        || weights::OTHERS.contains(&path)
+        || path == weights::PAUSED_PATH
         || RANK_PATHS.contains(&path)
         || path == COHERE_EMBED
         || POOLED_PATHS.contains(&path)
@@ -4900,14 +5014,16 @@ pub(crate) const POOLED_PATHS: [&str; 2] = ["/pooling", "/encode"];
 const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and vLLM's /pooling, SGLang's /encode, Cohere's /v2/embed and \
      Ollama's /api/embed), a reranker's scores at POST /v1/rerank, /score and /classify, and a text model's label-token scores at POST /v1/score \
      with label_token_ids: it has no generative scoring route of this name.";
-const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
+const AUDIO: &str =
+    "Glyd writes text and makes no speech: POST /v1/audio/transcriptions and /v1/audio/translations take a file of speech, where the model served \
+     reads audio, and a chat takes a clip as an input_audio part. It has no speech or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads a LoRA adapter while it runs from its own adapter directory by name (POST /v1/load_lora_adapter with lora_name, glyd serve MODEL --lora-dir DIR), not from tensors in a request.";
-const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
+const WEIGHTS: &str = "Glyd replaces a served model's weights from a directory on the server's disk (POST /v1/glyd/update_weights, glyd serve MODEL --weights-dir DIR), not by this route.";
 const MEMORY: &str = "Glyd gives its GPU memory back at POST /v1/glyd/sleep (or /sleep, or /release_memory_occupation) and takes it again at /v1/glyd/wake: it has no route of this name.";
 const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is needed: it has no route that empties it.";
 const SESSIONS: &str = "Glyd has no sessions: a conversation's next turn finds its start in the prefix cache, and cache_pin_seconds holds it there longer.";
-const PAUSE: &str = "Glyd does not pause its engine: a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
+const PAUSE: &str = "Glyd pauses a server that takes new weights (POST /v1/glyd/pause and /v1/glyd/resume, glyd serve MODEL --weights-dir DIR), and this one does not; a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
 const PROFILE: &str = "Glyd's profiling is a development build's (GLYD_PROF=1 and GET /v1/glyd/prof), not a route of a release.";
 const NATIVE: &str = "Glyd has no native generate route: POST /v1/completions takes a prompt or token ids and streams with \"stream\": true.";
 const BATCHES: &str = "Glyd has no batch API: send the requests themselves; it runs several at once.";
@@ -4981,6 +5097,9 @@ pub(crate) fn sleep_of_others(path: &str) -> bool {
 
 /// Why Glyd has not `path`, a route of another server's (`NOT_HERE`): None where it is none of them.
 pub(crate) fn not_here(path: &str) -> Option<&'static str> {
+    if speech::PATHS.contains(&path) {
+        return None;
+    }
     NOT_HERE.iter().find(|(p, _)| if p.ends_with('/') { path.starts_with(p) } else { path == *p }).map(|x| x.1)
 }
 
@@ -5001,7 +5120,9 @@ fn counted(method: &str, path: &str) -> bool {
                 | "/pooling"
                 | "/encode"
                 | GENERATE
-        ) || RANK_PATHS.contains(&path)))
+                | tokens::GENERATE
+        ) || RANK_PATHS.contains(&path)
+            || speech::PATHS.contains(&path)))
         || path.starts_with("/api/")
 }
 
@@ -5047,7 +5168,10 @@ fn decodes(path: &str) -> bool {
 fn generates(method: &str, path: &str, platform: Option<&platforms::Route>) -> bool {
     platform.is_some_and(platforms::Route::generates)
         || method == "POST"
-            && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
+            && (matches!(
+                path,
+                "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE | tokens::GENERATE
+            ) || speech::PATHS.contains(&path))
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
@@ -5253,6 +5377,20 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             return respond_with(&mut *s, 429, "application/json", &format!("{cors}Retry-After: {secs}\r\n"), refusal_body(&path, 429, &why).as_bytes());
         }
     }
+    // (#262: what the model answers is let in with the weights served, and not while they are replaced or the server is paused; the version is the answer's)
+    if weights::needs_the_model(&req.method, &path, generating) {
+        match ctx.rt.weights.admit() {
+            None => {}
+            Some(Ok((held, version))) => {
+                req.admitted = Some(held);
+                req.cors.push_str(&format!("{}: {version}\r\n", weights::HEADER));
+            }
+            Some(Err(why)) => {
+                ctx.rt.figures.refused_for(503, "weights");
+                return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, 503, &why).as_bytes());
+            }
+        }
+    }
     // (an embedding model writes no text: a request for a reply is refused in words, in its API's own form, before anything runs)
     if ctx.rt.embedding.get().is_some() && generating {
         let why = embeddings::not_text(name, ctx.rt.embedding.get().is_some_and(|e| e.rank.is_some()));
@@ -5382,6 +5520,34 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
             }
         }
+        // (its weights replaced, and its pause, #262: the account's own, as a sleep is; off unless the operator named the folder they come from)
+        (_, p) if weights::OWN.contains(&p) && !ctx.rt.weights.on() => {
+            respond_with(&mut *s, 404, "application/json", &cors, error_body(weights::OFF, 404).as_bytes())
+        }
+        ("POST", p) if weights::OWN.contains(&p) || weights::OTHERS.contains(&p) && ctx.rt.weights.on() => {
+            if let Err(why) = crate::service::manage_check_of(
+                "a request that pauses the server or replaces its weights",
+                req.peer,
+                ctx.port,
+                "POST",
+                // (the query with the path: vLLM's pause says its mode there)
+                &req.path,
+                &req.body.get(),
+                req.control.as_deref(),
+            ) {
+                ctx.rt.figures.refused_for(403, "secret");
+                return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        ("GET", weights::PAUSED_PATH) => {
+            respond_with(&mut *s, 200, "application/json", &cors, format!("{{\"is_paused\":{}}}", ctx.rt.weights.paused()).as_bytes())
+        }
+        (_, p) if p == weights::PAUSED_PATH || weights::OWN.contains(&p) || weights::OTHERS.contains(&p) && ctx.rt.weights.on() => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         ("GET", sleep::ASLEEP_PATH) => {
             respond_with(&mut *s, 200, "application/json", &cors, format!("{{\"is_sleeping\":{}}}", ctx.rt.rest.now().level > 0).as_bytes())
         }
@@ -5460,6 +5626,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") if life.leaving() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         // (the step watchdog fired: the server is ending, for its supervisor to start it again)
         ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
+        // (it takes no request for a reply: paused, or its weights not whole)
+        ("GET" | "HEAD", "/ready") if ctx.rt.weights.unready().is_some() => {
+            let b = format!("{{\"status\":{}}}", jstr(ctx.rt.weights.unready().unwrap_or("paused")));
+            respond_with(&mut *s, 503, "application/json", &cors, b.as_bytes())
+        }
         ("GET", afar::CLUSTER_PATH) if ctx.rt.afar.get().is_some() => {
             if let Some(front) = ctx.rt.afar.get() {
                 afar::cluster(front, &mut *s, &cors, req.auth.as_deref())
@@ -5470,22 +5641,44 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 afar::ready(front, &mut *s, &cors)
             }
         }
+        ("GET" | "HEAD", "/ready") if ctx.rt.engineless() => {
+            respond_with(&mut *s, 503, "application/json", &retry_headers(&cors, 503, ""), b"{\"status\":\"no_engine\",\"message\":\"no engine is reached\"}")
+        }
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
-        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() => {
+        ("GET", "/v2/health/ready")
+            if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() || ctx.rt.engineless() || ctx.rt.weights.unready().is_some() =>
+        {
             respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
         }
         ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
         ("GET", "/v2") => respond_with(&mut *s, 200, "application/json", &cors, kserve_metadata().as_bytes()),
         ("GET", "/metrics") => {
-            let ready = !loading.load(Ordering::Relaxed);
+            let ready = !loading.load(Ordering::Relaxed) && !ctx.rt.engineless();
             let text = crate::ops::render_of(&ctx.rt, &crate::ops::State { model: name, ready, life, engine: true });
             respond_with(&mut *s, 200, crate::ops::CONTENT_TYPE, &cors, text.as_bytes())
         }
         ("GET", "/stats") => respond_with(&mut *s, 200, "application/json", &cors, crate::sched::stats_json_of(&ctx.rt).as_bytes()),
         // (the build's version, with no key, as /health is: what a script asks before it knows the key; vLLM's route)
         ("GET" | "HEAD", "/version") => respond_with(&mut *s, 200, "application/json", &cors, version_json().as_bytes()),
+        // (`glyd render`'s two: off unless the operator turned them on, and what an engine that is loading or draining is, is said before a front pairs with it)
+        (m, p) if tokens::is_path(p) => {
+            let (want, on) = (if p == tokens::HELLO { "GET" } else { "POST" }, ctx.rt.engine_api.load(Ordering::Relaxed));
+            let not_now = p == tokens::HELLO && (loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired());
+            let refusal = match () {
+                _ if !on => Some((404, tokens::OFF)),
+                _ if m != want => Some((405, "method not allowed")),
+                _ if not_now => Some((503, "the engine takes no requests now: it is loading or shutting down")),
+                _ => None,
+            };
+            if let Some((code, why)) = refusal {
+                return respond_with(&mut *s, code, "application/json", &retry_headers(&cors, code, why), error_body(why, code).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
         // (a development build's GLYD_PROF=1: the executor's GPU time by operation and its steps' host time (src/dynamic/prof.rs); ?reset=1 starts the figures again)
         ("GET", "/v1/glyd/prof") if crate::dynamic::prof::on() => {
             let reset = req.path.split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv == "reset=1"));
@@ -5520,7 +5713,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 || counts(p)
                 || renders(p)
                 || decodes(p)
-                || RANK_PATHS.contains(&p) =>
+                || RANK_PATHS.contains(&p)
+                || speech::PATHS.contains(&p) =>
         {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
@@ -5576,7 +5770,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         | (_, COHERE_EMBED)
         | (_, "/pooling")
         | (_, "/encode") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
-        (_, p) if RANK_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        (_, p) if RANK_PATHS.contains(&p) || speech::PATHS.contains(&p) => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         (_, p) if INFO_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         // (the server's properties as llama.cpp's clients ask for them: the template is the model's thread's to read)
         ("GET", "/props") => {
@@ -5913,7 +6109,7 @@ pub(crate) fn fingerprint(sh: &Shared) -> Option<&str> {
 
 /// A reply's `system_fingerprint` as JSON: the string, or null where the operator said none (`--fingerprint-mode none`).
 pub(crate) fn fingerprint_json(sh: &Shared) -> String {
-    fingerprint(sh).map_or_else(|| "null".to_string(), jstr)
+    fingerprint(sh).map_or_else(|| "null".to_string(), |f| jstr(&sh.rt.weights.marked(f)))
 }
 
 /// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
@@ -6086,7 +6282,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
         ]),
     ));
     // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
-    o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, Value::from)));
+    o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, |f| Value::String(rt.weights.marked(f)))));
     o.extend(i.about.iter().cloned());
     // (the LoRA adapters served with the model, and the one a request that names none runs with: src/lora.rs)
     o.push(("adapters", adapters_info(rt)));
@@ -6203,7 +6399,13 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     // price: src/kv_host.rs)
     o.push(("kv_host", json::parse(&rt.figures.kv_host.info(rt.tell_cached.load(Ordering::Relaxed)).to_string()).unwrap_or(Value::Null)));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
-    o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
+    // (and where the load's time went: src/start.rs)
+    let mut load = crate::load_mode::report();
+    load["parts"] =
+        rt.start.parts().into_iter().map(|(k, s)| (k.to_string(), serde_json::json!((s * 1e4).round() / 1e4))).collect::<serde_json::Map<_, _>>().into();
+    o.push(("load", json::parse(&load.to_string()).unwrap_or(Value::Null)));
+    // (the weights served: their version, and whether they may be replaced while the server runs; src/server/weights.rs)
+    o.push(("weights", rt.weights.json()));
     json::to_compact(&obj(o))
 }
 
@@ -6403,11 +6605,13 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 afar::as_client(&sh, &req, || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
+                    Some(p) if tokens::is_path(p) => tokens::handle(&sh, &tx, s, &req, p),
                     Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some("/pooling") => embeddings::pooling(&sh, &tx, s, &req),
                     Some("/encode") => embeddings::encode(&sh, &tx, s, &req),
+                    Some(p) if speech::PATHS.contains(&p) => speech::handle(&sh, &tx, s, &req, p == speech::PATHS[1]),
                     Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
                     Some(p) if sh.rt.platforms.get().and_then(|x| x.route("POST", p)).is_some() => match sh.rt.platforms.get().and_then(|x| x.route("POST", p))
                     {
@@ -6420,6 +6624,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some(p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => kvfile::handle(&sh, &tx, s, &req, p.ends_with("restore")),
                     Some("/v1/glyd/capacity/benchmark") => capacity::handle(&sh, &tx, s, &req),
                     Some(p) if sleep::SLEEP_PATHS.contains(&p) || sleep::WAKE_PATHS.contains(&p) => sleep::handle(&sh, &tx, s, &req),
+                    Some(p) if weights::OWN.contains(&p) || weights::OTHERS.contains(&p) => weights::handle(&sh, &tx, s, &req),
                     Some(p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
                         adapters::handle(&sh, &tx, s, &req, p.ends_with("/load_lora_adapter"))
                     }
@@ -6516,6 +6721,8 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                 match job {
                     Job::Leave => return,
                     Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } => detach(job, &shared, tx),
+                    // (a prompt another engine process reads: asked for beside the scheduler, which has the sequence after it)
+                    Job::Seq(sub) if apart::wanted(&shared, &sub) => apart::hand_over(&shared, tx, sub),
                     Job::Stop => {
                         let _ = wtx.send(Job::Stop);
                         return;
@@ -6534,8 +6741,16 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
         // (#451: a sleep that was asked for and waits for what runs to end, and how long nothing has run)
         let mut resting: Option<(u8, Option<sleep::Answer>)> = None;
         let mut quiet = sleep::Quiet::new();
+        // (#262: the pauses and the update asked for, which wait for the requests let in before them to be answered)
+        let mut asked: Vec<weights::WeightsJob> = Vec::new();
         loop {
-            if next.is_none() && sched.idle() && !sched.embeds_waiting() {
+            if !asked.is_empty() && next.is_none() && sched.idle() && !sched.embeds_waiting() && !sched.rooms_open() {
+                if let Some(load) = weights::settle(&rt.weights, &mut asked) {
+                    let _ = tx.send(Job::Leave);
+                    return sleep::Left::Replaced { load, jobs: wrx.iter().collect() };
+                }
+            }
+            if asked.is_empty() && next.is_none() && sched.idle() && !sched.embeds_waiting() && !sched.rooms_open() {
                 if resting.is_none() {
                     resting = quiet.due(&rt.rest).map(|level| (level, None));
                 }
@@ -6565,8 +6780,11 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     // (nothing runs: a job is waited for, a second at most, and what other programs hold of the GPU is read between, `Sched::read_idle`;
                     // embedding inputs that wait for others to fill a pass with them, until their pass is due)
                     let due = sched.embed_due();
-                    match wrx.recv_timeout(due.unwrap_or(crate::sched::MEMORY_READ).min(crate::sched::MEMORY_READ)) {
+                    // (a request whose answer is being written is all a pause or an update may wait for: looked at again soon)
+                    let most = if asked.is_empty() { crate::sched::MEMORY_READ } else { Duration::from_millis(5) };
+                    match wrx.recv_timeout(due.unwrap_or(most).min(most)) {
                         Ok(job) => next = Some(job),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if due.is_none() && !asked.is_empty() => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) if due.is_some() => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             sched.read_idle();
@@ -6581,12 +6799,20 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                 }
             }
             while let Some(job) = next.take() {
+                // (paused, or between two sets of weights, with every request that was let in answered: what comes by another way is not run)
+                if matches!(job, Job::Seq(_) | Job::Embed(_) | Job::Look { .. } | Job::Kv(_)) {
+                    if let Some(why) = rt.weights.quiet() {
+                        sleep::refuse(job, &why);
+                        next = wrx.try_recv().ok();
+                        continue;
+                    }
+                }
                 match job {
                     Job::Stop => {
                         sched.fail(&crate::ffi::Error("the server is stopping".to_string()));
                         return sleep::Left::Stopped;
                     }
-                    Job::Seq(sub) => sched.submit(sub),
+                    Job::Seq(sub) | Job::Direct(sub) => sched.submit(sub),
                     // (an embedding request's inputs wait in the scheduler for a pass with others' (`Sched::embed_round`, below))
                     Job::Embed(e) => sched.embed(e),
                     // (a page's tiles through the tower, one round of the watchdog, bounded by the most tiles a page is cut into)
@@ -6605,6 +6831,18 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));
                             }
+                            kvfile::KvJob::Read { tokens, scope, from, most, out } => {
+                                let _ = out.send(sched.kv_read(&tokens, scope, from, most));
+                            }
+                            // (an answer nobody takes gives its room back as it is dropped)
+                            kvfile::KvJob::Reserve { tokens, scope, least, who, out } => {
+                                let _ = out.send(sched.kv_reserve(&tokens, scope, least, who).map(|s| s.map(|s| apart::Held::new(s, tx.clone()))));
+                            }
+                            kvfile::KvJob::Fill { room, form, blocks, out } => {
+                                let _ = out.send(sched.kv_fill(room, &form, blocks));
+                            }
+                            kvfile::KvJob::Handed { room, sub } => sched.kv_handed(room, *sub),
+                            kvfile::KvJob::Release { room } => sched.kv_release(room),
                         }
                     }
                     // (an adapter's packed copy kept, its requests counted, versions let go: each one round of the watchdog, bounded by the adapter's bytes)
@@ -6622,6 +6860,7 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                             }
                         }
                     }
+                    Job::Weights(j) => asked.push(j),
                     // (once what runs has ended, above; a second word while one waits goes deeper where it asks for more, and the first is told it is so)
                     Job::Sleep(sleep::SleepJob::Sleep { level, out }) => {
                         let (deeper, was) = resting.take().map_or((level, None), |(l, o)| (l.max(level), o));
@@ -6639,7 +6878,7 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
             }
             if !sched.idle() || sched.embeds_waiting() {
                 quiet.stirred();
-            } else if resting.is_some() {
+            } else if resting.is_some() || !asked.is_empty() {
                 continue;
             }
             // (a request that came while a long step runs is in: the next step need not be planned yet, and others may come)
@@ -6787,6 +7026,11 @@ fn track_seq(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], 
     }
 }
 
+/// Whether request `id` of `scope`'s key was asked to end (`track_cancel`).
+fn track_asked(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32]) -> bool {
+    tracks(rt).iter().any(|x| x.id == id && x.scope == *scope && x.cancel.is_some())
+}
+
 /// Request `id` of `scope`'s key asked to end before its time, `why`: every sequence of it stops at its next step (or is skipped where its turn has not
 /// come). Its status, or None where no request of that key has the id.
 fn track_cancel(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], why: &'static str) -> Option<String> {
@@ -6860,6 +7104,11 @@ impl<'a> Tracked<'a> {
     /// The request's sequence begun: its stop flag, which a cancel by id sets.
     fn seq(&self, abort: &Arc<AtomicBool>) {
         track_seq(self.rt, &self.id, &self.scope, abort);
+    }
+
+    /// Whether the request was asked to end.
+    fn asked(&self) -> bool {
+        track_asked(self.rt, &self.id, &self.scope)
     }
 
     fn failed(&self, why: &str) {
@@ -8360,6 +8609,20 @@ pub(crate) mod tests {
             assert!(offsets.windows(2).all(|w| w[1] > w[0]));
             assert!((f64_of(at(l, &["token_logprobs", "0"])) - (10.0 - lse)).abs() < 1e-6);
             assert_eq!(at(l, &["top_logprobs", "0"]).as_object().unwrap().len(), 2);
+            // (the token itself is always listed, as OpenAI's API and vLLM have it: alone where none of the likeliest was asked for, one more than were asked for
+            // where it is not one of them)
+            for (extra, most) in [(r#""logprobs":0"#, 1), (r#""logprobs":1,"temperature":2,"top_k":100,"seed":7"#, 2)] {
+                let (_, body) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"hello there","max_tokens":40,"ignore_eos":true,{extra}}}"#));
+                let d = json::parse(&body).unwrap();
+                let l = at(&d, &["choices", "0", "logprobs"]);
+                let list = |k: &str| at(l, &[k]).as_array().unwrap().to_vec();
+                let mut longest = 0;
+                for ((t, x), top) in list("tokens").iter().zip(list("token_logprobs")).zip(list("top_logprobs")) {
+                    assert_eq!(top.get(t.as_str().unwrap()), Some(&x), "{extra}: {body}");
+                    longest = longest.max(top.as_object().unwrap().len());
+                }
+                assert_eq!(longest, most, "{extra}: {body}");
+            }
             // the refusals, in vLLM's words
             for (path, extra, want) in [
                 ("/v1/chat/completions", r#""logprobs":true,"top_logprobs":21"#, "greater than max allowed: 20"),
@@ -9984,13 +10247,24 @@ pub(crate) mod tests {
     fn every_route_but_the_open_ones_wants_the_key() {
         let addr = serve_fake_as(Fake::new(64, 32), None, Operator::default(), 2, false, Some("k3y"), &[], crate::runtime::context::Context::new());
         let posts = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", GENERATE, COHERE_EMBED];
-        let groups = [&generate::RENDERS[..], &TOKEN_PATHS, &OTHER_GUARDED, &RANK_PATHS, &POOLED_PATHS, &sleep::SLEEP_PATHS, &sleep::WAKE_PATHS];
+        let groups = [
+            &generate::RENDERS[..],
+            &TOKEN_PATHS,
+            &OTHER_GUARDED,
+            &RANK_PATHS,
+            &POOLED_PATHS,
+            &sleep::SLEEP_PATHS,
+            &sleep::WAKE_PATHS,
+            &speech::PATHS,
+            &weights::OWN,
+            &weights::OTHERS,
+        ];
         for path in posts.into_iter().chain(groups.into_iter().flatten().copied()) {
             for with in [&[][..], &[("Authorization", "Bearer wrong")]] {
                 assert_eq!(ask(addr, "POST", path, with).0, 401, "POST {path} {with:?}");
             }
         }
-        for path in ["/metrics", "/props", "/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/v1/messages/render"] {
+        for path in ["/metrics", "/props", "/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/v1/messages/render", weights::PAUSED_PATH] {
             assert_eq!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
         }
         for path in ["/health", "/ready", "/version"] {
@@ -11152,29 +11426,46 @@ pub(crate) mod tests {
     }
 
     fn serve_script_full(reply: &str, template: &str, mark: &str, name: &str, rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
+        serve_rounds_full(&[reply], template, &[mark], name, rt)
+    }
+
+    /// A model that says `rounds` in turn, as many tool results as its prompt has before it: a chat whose calls the server runs itself.
+    pub(crate) fn serve_rounds(rounds: &[&str], rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
+        serve_rounds_full(rounds, &qwen3_template(), &["<|im_end|>", "<tool_response>"], "fake", rt)
+    }
+
+    fn serve_rounds_full(rounds: &[&str], template: &str, marks: &[&str], name: &str, rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
-        let mut pieces: Vec<String> = Vec::new();
-        for (k, part) in reply.split(mark).enumerate() {
-            if k > 0 {
-                pieces.push(mark.to_string());
-            }
-            let chars: Vec<char> = part.chars().collect();
-            pieces.extend(chars.chunks(4).map(|c| c.iter().collect::<String>()));
-        }
-        let (mut words, mut script): (Vec<String>, Vec<u32>) = (Vec::new(), Vec::new());
-        for w in pieces {
+        let mut words: Vec<String> = Vec::new();
+        let mut id_of = |w: String| -> u32 {
             let id = words.iter().position(|x| *x == w).unwrap_or_else(|| {
                 words.push(w.clone());
                 words.len() - 1
             });
-            script.push(id as u32 + 1);
+            id as u32 + 1
+        };
+        let mut scripts: Vec<Vec<u32>> = Vec::new();
+        for reply in rounds {
+            let mut script = Vec::new();
+            for (k, part) in reply.split(marks[0]).enumerate() {
+                if k > 0 {
+                    script.push(id_of(marks[0].to_string()));
+                }
+                let chars: Vec<char> = part.chars().collect();
+                script.extend(chars.chunks(4).map(|c| id_of(c.iter().collect::<String>())));
+            }
+            scripts.push(script);
         }
-        let mut f = Fake::new(64, 32);
-        f.script = Some(script);
+        // (a chat of several rounds with its tools written out takes more pages than one reply)
+        let mut f = Fake::new(if marks.len() > 1 { 512 } else { 64 }, 32);
+        match marks.get(1) {
+            Some(result) => f.rounds = Some((id_of(result.to_string()), scripts)),
+            None => f.script = scripts.pop(),
+        }
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let window = f.store.len() * crate::kv::PAGE;
         let shared = Arc::new(Shared {
-            tok: crate::tok::tests::toy_with(&refs, &[mark]),
+            tok: crate::tok::tests::toy_with(&refs, marks),
             chat: Some(Chat::from_template(template).unwrap()),
             name: name.into(),
             defaults: Params { temperature: 0.0, ..Params::default() },
@@ -12501,6 +12792,46 @@ pub(crate) mod tests {
         assert!(at(&c, &["prompt_logprobs", "1"]).as_object().is_some_and(|o| o.len() == 1), "0 likeliest: the token's own alone");
     }
 
+    /// The request an evaluation harness scores a text's likelihood with (lm-evaluation-harness's `local-completions`): several texts as token ids, `echo` with
+    /// `logprobs: 1` and one token of reply. The harness reads a text's figures by position and drops the last entry as the reply's, so each choice lists exactly
+    /// the text's tokens and one more, also where that one ends the reply; its place's likeliest is among `top_logprobs`, never below the token's own; and a text
+    /// has the same figures alone and beside others.
+    #[test]
+    fn a_harness_scores_texts_given_as_token_ids() {
+        let texts: Vec<Vec<u32>> = vec![(1..=40).collect(), vec![7, 9], (100..=171).collect(), vec![5, 5, 5, 6]];
+        for ends in [false, true] {
+            let mut f = Fake::new(64, 32);
+            if ends {
+                f.eos = texts.iter().map(|t| crate::sched::tests::next_of(t) as i64).collect();
+            }
+            let addr = serve_fake_with(f, None, 2, false, None, &[]);
+            let ask = |prompt: String| {
+                let (st, b) = call(
+                    addr,
+                    "/v1/completions",
+                    &format!(r#"{{"model":"m","prompt":{prompt},"temperature":0,"max_tokens":1,"logprobs":1,"seed":1234,"echo":true}}"#),
+                );
+                assert_eq!(st, 200, "{b}");
+                at(&json::parse(&b).unwrap(), &["choices"]).as_array().unwrap().to_vec()
+            };
+            let together = ask(format!("{texts:?}"));
+            assert_eq!(together.len(), texts.len());
+            for (i, (c, text)) in together.iter().zip(&texts).enumerate() {
+                assert_eq!(at(c, &["index"]).as_u64(), Some(i as u64));
+                let list = |k: &str| at(c, &["logprobs", k]).as_array().unwrap().to_vec();
+                let (own, top) = (list("token_logprobs"), list("top_logprobs"));
+                assert_eq!((own.len(), top.len(), list("tokens").len()), (text.len() + 1, text.len() + 1, text.len() + 1), "ends {ends}, text {i}");
+                assert_eq!((&own[0], &top[0]), (&Value::Null, &Value::Null));
+                for (x, t) in own.iter().zip(&top).skip(1) {
+                    let best = t.as_object().unwrap().iter().map(|(_, v)| f64_of(v)).fold(f64::NEG_INFINITY, f64::max);
+                    assert!(f64_of(x) <= best && best <= 0.0, "ends {ends}, text {i}: {x:?} against {best}");
+                }
+                let alone = ask(format!("{text:?}"));
+                assert_eq!(json::to_compact(at(&alone[0], &["logprobs"])), json::to_compact(at(c, &["logprobs"])), "ends {ends}, text {i}");
+            }
+        }
+    }
+
     /// The fields that shape a reply, honoured as vLLM's are: the stop string kept in the text, the special tokens left out of it unless asked for, the stop tokens, the tokens allowed, a plain completion that echoes its
     /// prompt, its prompts given in each way vLLM takes them (each a choice of its own, with its index), its default length, the id of the request, and a template that is not given the generation prompt.
     #[test]
@@ -13057,7 +13388,7 @@ pub(crate) mod tests {
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
         // another server's route that Glyd has not: 501 with what to use, behind the key as the API is
-        for p in ["/generative_scoring", "/generate", "/v2/models/m/infer", "/release_memory", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
+        for p in ["/generative_scoring", "/generate", "/v2/models/m/infer", "/release_memory", "/v1/audio/speech", "/cohere/v2/chat"] {
             assert_eq!(post(p, "{}", false).0, 401, "{p}");
             let (st, b) = post(p, "{}", true);
             assert!(st == 501 && at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().is_some_and(|m| m.starts_with("Glyd")), "{p}: {st} {b}");
@@ -13692,7 +14023,7 @@ pub(crate) mod tests {
         // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
         let load = at(&d, &["load"]);
         assert!(at(load, &["mode"]).as_str().is_some_and(|m| crate::load_mode::Mode::parse(m).is_some()), "{load:?}");
-        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "host_weights_bytes", "lock_limit", "warnings"] {
+        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "host_weights_bytes", "lock_limit", "warnings", "parts"] {
             assert!(!matches!(at(load, &[k]), Value::Null), "load.{k}: {load:?}");
         }
         // a client's own render of the template the info gave is the server's rendered prompt

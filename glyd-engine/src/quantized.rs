@@ -2384,6 +2384,19 @@ pub fn resolve_for(a: &Args, model: &str, log: &dyn Fn(&str), plan: bool) -> Don
     resolve_in(model, log, plan, native, &|_, _| Ok(()), &crate::store::cache_root(), &Hub::from_env)
 }
 
+/// Notes that the directory `made` is of the release `label` (its configs, its tensors by their headers, and its files where they are here), whose FP4 matrices
+/// this run asks to hold as released, and says what comes of it (src/fp4_held.rs).
+fn as_released(made: &Path, config: &str, hf_quant: Option<&str>, tensors: &Tensors, release: Option<Checkpoint>, label: &str, log: &dyn Fn(&str)) -> Done<()> {
+    let Ok(config) = json::parse(config) else { return Ok(()) };
+    let hf = hf_quant.and_then(|t| json::parse(t).ok());
+    let Some(scheme) = scheme_of(&config, hf.as_ref(), label)? else { return Ok(()) };
+    let Some(outs) = outs_with(&scheme, tensors, label, &Overrides::default())? else { return Ok(()) };
+    if let Some(line) = crate::fp4_held::note(made, release, &|n| tensors.contains_key(n), &outs, &config, hf.as_ref()) {
+        log(&line);
+    }
+    Ok(())
+}
+
 /// `resolve_for` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's), `native` said, and `check` asked of a repo's config.json
 /// (its text, and the repo's name) before its checkpoint is downloaded.
 fn resolve_in(
@@ -2422,6 +2435,12 @@ fn resolve_in(
             }
             .map_or_else(|| materialize(dir, label, &cache.join("quantized"), log), |d| Ok(Some(d)))?
         };
+        if let Some(made) = made.as_ref().filter(|_| crate::fp4_held::asked()) {
+            let (read, ck) = (|f: &str| std::fs::read_to_string(dir.join(f)).ok(), Checkpoint::open(dir));
+            if let (Some(text), Ok(ck)) = (read("config.json"), ck) {
+                as_released(made, &text, read("hf_quant_config.json").as_deref(), &tensors_of(&ck), Some(ck), label, log)?;
+            }
+        }
         Ok(made.map(|d| format!("{}{level}", d.display())))
     };
     let p = Path::new(path);
@@ -2461,6 +2480,9 @@ fn resolve_in(
         let Ok(table) = crate::sizes::Table::from_hub(&hub, &remote) else { return Ok(None) };
         let tensors: Tensors = table.rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
         let dir = plan_dir(&text, hf.as_deref(), fetch("generation_config.json").as_deref(), &tensors, path, &cache.join("quantized-plan"), native, log)?;
+        if let Some(made) = dir.as_ref().filter(|_| crate::fp4_held::asked()) {
+            as_released(made, &text, hf.as_deref(), &tensors, None, path, log)?;
+        }
         return Ok(dir.map(|d| format!("{}{level}", d.display())));
     }
     check(&text, path)?;

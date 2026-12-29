@@ -436,6 +436,10 @@ const INT3_TAG: u32 = 7;
 const INT4H_TAG: u32 = 13;
 const FP4_TAG: u32 = 14;
 const FP4R_TAG: u32 = 15;
+/// A GGUF file's blocks held at their own size (src/gguf_held.rs; gpu/glyd_gpu_kernels.h's Gguf): the engine's own kernels' alone, the library reads none.
+pub(crate) const GGUF_TAG: u32 = 16;
+/// A release's NVFP4 or MXFP4 matrix as released (src/fp4_held.rs): read by kernels/fp4_blocks.cu alone, by none of the library's.
+pub(crate) const FP4B_TAG: u32 = 17;
 
 /// A pack's layout as the library's unpack reads its words (glyd_gpu_mma_unpack: TieredV1's number first, then int6_words ... tiered_words in that
 /// order; glyd_gpu_mma12_unpack: nib12), with what the engine's kernel of it takes besides the pointers.
@@ -453,6 +457,14 @@ pub enum Unpacker {
         mg: u32,
         sh: u32,
     },
+    /// A GGUF file's blocks, the division as Fp4R's.
+    Gguf {
+        ks: u32,
+        mg: u32,
+        sh: u32,
+    },
+    /// A release's FP4 blocks, whose products round their input too (`blocks_linear`, `blocks_moe`): no other kernel reads them.
+    Fp4Blocks(crate::fp4_held::Form),
     Int3,
     Compact,
     Tiered,
@@ -463,15 +475,25 @@ pub enum Unpacker {
     },
 }
 
-/// Fp4R's division by the steps of a row block as a multiply-high (glyd_gpu.cu fp4r_fmt): l = ceil(log2 ks) (1 at least), mg = 2^32 (2^l - ks) / ks + 1,
-/// sh = l - 1.
-fn fp4r(k: i64) -> Unpacker {
+/// The division by the steps of a row block of K columns as a multiply-high (glyd_gpu.cu fp4r_fmt): (ks, mg, sh) with l = ceil(log2 ks) (1 at least),
+/// mg = 2^32 (2^l - ks) / ks + 1, sh = l - 1.
+fn by_steps(k: i64) -> (u32, u32, u32) {
     let ks = (k / 16) as u64;
     let mut l = 1u32;
     while (1u64 << l) < ks {
         l += 1;
     }
-    Unpacker::Fp4R { ks: ks as u32, mg: ((((1u64 << l) - ks) << 32) / ks + 1) as u32, sh: l - 1 }
+    (ks as u32, ((((1u64 << l) - ks) << 32) / ks + 1) as u32, l - 1)
+}
+
+fn fp4r(k: i64) -> Unpacker {
+    let (ks, mg, sh) = by_steps(k);
+    Unpacker::Fp4R { ks, mg, sh }
+}
+
+fn gguf(k: i64) -> Unpacker {
+    let (ks, mg, sh) = by_steps(k);
+    Unpacker::Gguf { ks, mg, sh }
 }
 
 /// The words of a pack as the library reads them for its unpack; refused where it refuses them (a block layout whose K is not a multiple of 32 or whose
@@ -490,6 +512,11 @@ pub fn unpacker(w: &Pack) -> Result<Unpacker> {
                 INT4H_TAG => block(d16 && s16 && (1..=239).contains(&tiers[1]), Unpacker::Int4H(tiers[1])),
                 FP4_TAG => block(d16 && blocks % 8 == 0, Unpacker::Fp4),
                 FP4R_TAG => block(d16 && s16 && k / 16 <= 0x7FFF_FFFF, fp4r(k)),
+                GGUF_TAG => block(d16 && s16 && k / 16 <= 0x7FFF_FFFF, gguf(k)),
+                FP4B_TAG => match crate::fp4_held::Form::of_word(tiers[1]) {
+                    Some(form) => block(d16 && s16 && crate::fp4_held::takes(w.rows as usize, k as usize), Unpacker::Fp4Blocks(form)),
+                    None => Err(invalid("unpack")),
+                },
                 INT3_TAG => block(d16 && s16, Unpacker::Int3),
                 COMPACT_TAG => Ok(Unpacker::Compact),
                 TIERED_TAG => Ok(Unpacker::Tiered),
@@ -550,6 +577,9 @@ pub unsafe fn unpack(u: Unpacker, w: &Pack, row0: i64, rows: i64, out: u64, cs: 
         (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
             launch!(here::<kt::fold_unpack_fp4r>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, row0, rows, out)
         }
+        (Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
+            launch!(here::<kt::fold_unpack_gguf>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, row0, rows, out)
+        }
         (Unpacker::Int3, Words::Tiered { blocks, .. }) => launch!(here::<kt::fold_unpack_int3>()?, g, b, cs; w.data, blocks, k, row0, rows, out),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => {
             launch!(here::<kt::fold_unpack_twelve>()?, g, b, cs; w.data, exc, exc_base, hb4, xmax, k, row0, rows, out)
@@ -570,6 +600,9 @@ pub unsafe fn rows(w: &Pack, ids: u64, n: i64, out: u64, cs: Stream) -> Result<b
     use crate::launch;
     let Ok(u) = unpacker(w) else { return Ok(false) };
     let (k, r) = (w.cols, w.rows);
+    if matches!(u, Unpacker::Fp4Blocks(_)) {
+        return crate::ffi::err("a release's FP4 blocks have no kernel that reads rows by id");
+    }
     if u == Unpacker::V1 || k < 16 || k % 16 != 0 || r < 0 || r % 64 != 0 || n < 0 || ((ids == 0 || out == 0) && n != 0) {
         return Ok(false);
     }
@@ -595,6 +628,9 @@ pub unsafe fn rows(w: &Pack, ids: u64, n: i64, out: u64, cs: Stream) -> Result<b
         (Unpacker::Fp4, Words::Tiered { blocks, .. }) => launch!(here::<kt::fold_rows_fp4>()?, g, b, cs; w.data, blocks, k, r, ids, n, out),
         (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
             launch!(here::<kt::fold_rows_fp4r>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, r, ids, n, out)
+        }
+        (Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
+            launch!(here::<kt::fold_rows_gguf>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, r, ids, n, out)
         }
         (Unpacker::Int3, Words::Tiered { blocks, .. }) => launch!(here::<kt::fold_rows_int3>()?, g, b, cs; w.data, blocks, k, r, ids, n, out),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => {
@@ -690,9 +726,10 @@ fn step_kernel(u: Unpacker, p: StepK) -> Option<(&'static str, u32, u32)> {
                 Unpacker::Int4H(_) => ["fold_gemm_int4h_1", "fold_gemm_int4h_2", "fold_gemm_int4h_4"],
                 Unpacker::Fp4 => ["fold_gemm_fp4_1", "fold_gemm_fp4_2", "fold_gemm_fp4_4"],
                 Unpacker::Fp4R { .. } => ["fold_gemm_fp4r_1", "fold_gemm_fp4r_2", "fold_gemm_fp4r_4"],
+                Unpacker::Gguf { .. } => ["fold_gemm_gguf_1", "fold_gemm_gguf_2", "fold_gemm_gguf_4"],
                 Unpacker::Int3 => ["fold_gemm_int3_1", "fold_gemm_int3_2", "fold_gemm_int3_4"],
                 Unpacker::Twelve { .. } => ["fold_gemm_twelve_1", "fold_gemm_twelve_2", "fold_gemm_twelve_4"],
-                Unpacker::V1 => return None,
+                Unpacker::V1 | Unpacker::Fp4Blocks(_) => return None,
             };
             names[(mt / 2) as usize]
         }
@@ -890,7 +927,156 @@ pub fn linear_workspace(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<u
         let Some(bytes) = product_need(u, r, o, k, m)? else { return Ok(None) };
         most = most.max(bytes);
     }
+    // (a GGUF file's blocks, where this process holds some: a shape no product of theirs takes is none's)
+    if !twelve && k % 32 == 0 && crate::gguf_held::any() {
+        most = most.max(product_need(gguf(k), r, o, k, m)?.unwrap_or(0));
+    }
+    // (a release's FP4 blocks, where this process holds some: their product's rounded input)
+    if !twelve && crate::fp4_held::any() {
+        most = most.max(blocks_room(m, k));
+    }
     Ok(Some(most))
+}
+
+/// The workspace a product by a release's FP4 blocks takes for `rows` rows of `cols` columns, in either form: the rows rounded, their codes and scales.
+fn blocks_room(rows: i64, cols: i64) -> usize {
+    use crate::fp4_held::Form;
+    rows.max(0) as usize * Form::Nvfp4.row_bytes(cols.max(0) as usize).max(Form::Mxfp4.row_bytes(cols.max(0) as usize))
+}
+
+/// The form and the second buffer of a pack of a release's FP4 blocks; None of any other pack.
+fn blocks_of(w: &Pack) -> Result<Option<(crate::fp4_held::Form, u64)>> {
+    if !crate::fp4_held::is(w) {
+        return Ok(None);
+    }
+    match (unpacker(w)?, w.words) {
+        (Unpacker::Fp4Blocks(form), Words::Tiered { blocks, .. }) => Ok(Some((form, blocks))),
+        _ => Err(invalid("a product by FP4 blocks")),
+    }
+}
+
+/// The rows of a launch of the product by FP4 blocks: 8 of the instruction's a tile, one tile or four a block.
+const BLOCKS_TILES: [i64; 2] = [8, 32];
+
+/// Rows rounded for a product by a release's FP4 blocks, into `ws`: X's [m, cols] by the matrix's own input scale, or, with `pairs` (the plan, the experts, the row
+/// blocks an expert, k, gather), the plan's pairs in its order, each by its expert's. The codes' address and the scales'.
+///
+/// # Safety
+/// As `linear`.
+unsafe fn blocks_round(
+    form: crate::fp4_held::Form,
+    blocks: u64,
+    (x, m, cols): (u64, i64, i64),
+    pairs: Option<(u64, i64, i64, i64, bool)>,
+    (ws, ws_bytes): (u64, usize),
+    cs: Stream,
+) -> Result<(u64, u64)> {
+    use crate::dev::here;
+    use crate::fp4_held::Form;
+    use crate::kt;
+    use crate::launch;
+    let need = m as usize * form.row_bytes(cols as usize);
+    if ws == 0 || ws % 16 != 0 || ws_bytes < need || x % 4 != 0 {
+        return crate::ffi::err(format!("a product by a release's FP4 blocks: {m} rows of {cols} take {need} bytes of workspace, not the {ws_bytes} given"));
+    }
+    let (codes, scales) = (ws, ws + (m * cols / 2) as u64);
+    let (plan, experts, per, k, gather) = pairs.unwrap_or((0, 0, 0, 1, false));
+    let grid = [m as u32, 1, 1];
+    match form {
+        Form::Nvfp4 => {
+            launch!(here::<kt::fp4b_round_nv>()?, grid, [128, 1, 1], cs; x, cols, blocks, per, plan, experts as i32, k, gather as i32, codes, scales)?
+        }
+        Form::Mxfp4 => {
+            launch!(here::<kt::fp4b_round_mx>()?, grid, [128, 1, 1], cs; x, cols, blocks, per, plan, experts as i32, k, gather as i32, codes, scales)?
+        }
+    }
+    Ok((codes, scales))
+}
+
+/// Y [m, rows] = X [m, cols] W^T of a release's FP4 blocks, X rounded to the release's form first; Y of floats where `wide`. A row's sums are added in one order
+/// whatever `m` is and whichever rows are beside it.
+///
+/// # Safety
+/// As `linear`.
+unsafe fn blocks_linear(
+    w: &Pack,
+    (form, blocks): (crate::fp4_held::Form, u64),
+    x: u64,
+    m: i64,
+    (y, wide): (u64, bool),
+    ws: (u64, usize),
+    cs: Stream,
+) -> Result<()> {
+    use crate::dev::here;
+    use crate::fp4_held::Form;
+    use crate::kt;
+    use crate::launch;
+    if m < 1 {
+        return Ok(());
+    }
+    let (o, k) = (w.rows, w.cols);
+    let (codes, scales) = blocks_round(form, blocks, (x, m, k), None, ws, cs)?;
+    let few = m <= BLOCKS_TILES[0];
+    let tile = BLOCKS_TILES[!few as usize];
+    let (grid, block) = ([(o / 64) as u32, ((m + tile - 1) / tile) as u32, 1], [256, 1, 1]);
+    macro_rules! run {
+        ($k:path) => {
+            launch!(here::<$k>()?, grid, block, cs; w.data, blocks, o, k, m, codes, scales, y, wide as i32)
+        };
+    }
+    match (form, few) {
+        (Form::Nvfp4, true) => run!(kt::fp4b_linear_nv_1),
+        (Form::Nvfp4, false) => run!(kt::fp4b_linear_nv_4),
+        (Form::Mxfp4, true) => run!(kt::fp4b_linear_mx_1),
+        (Form::Mxfp4, false) => run!(kt::fp4b_linear_mx_4),
+    }
+}
+
+/// `moe` by a release's FP4 blocks: the pairs' rows rounded by their experts' input scales, then the products, and the weighted sums as every layout's.
+///
+/// # Safety
+/// As `moe`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn blocks_moe(
+    w: &Pack,
+    (form, blocks): (crate::fp4_held::Form, u64),
+    experts: i64,
+    (x, t, k, gather): (u64, i64, i64, bool),
+    (plan, act, weights, ids): (u64, i64, u64, u64),
+    y: u64,
+    (ws, ws_bytes): (u64, usize),
+    cs: Stream,
+) -> Result<()> {
+    use crate::dev::here;
+    use crate::fp4_held::Form;
+    use crate::kt;
+    use crate::launch;
+    let (o, kk, p) = (w.rows / experts.max(1), w.cols, t * k);
+    let split = if act != 0 { 128 } else { 64 };
+    if experts < 1 || w.rows % experts != 0 || o % split != 0 || !(0..=2).contains(&act) || (weights != 0 && (act != 0 || ids == 0)) {
+        return crate::ffi::err(format!("the experts' product by a release's FP4 blocks: {experts} experts of {o} by {kk}, activation {act}"));
+    }
+    if p < 1 {
+        return Ok(());
+    }
+    let sums = if weights != 0 { (p * o * 4) as usize } else { 0 };
+    let room = (ws + sums as u64, ws_bytes.saturating_sub(sums));
+    let (codes, scales) = blocks_round(form, blocks, (x, p, kk), Some((plan, experts, o / 64, k, gather)), room, cs)?;
+    let (grid, block) = ([(o / split) as u32, experts.min(p) as u32, 1], [256, 1, 1]);
+    let y32 = if weights != 0 { ws } else { 0 };
+    macro_rules! run {
+        ($k:path) => {
+            launch!(here::<$k>()?, grid, block, cs; w.data, blocks, w.rows, o, kk, plan, experts as i32, codes, scales, weights, y, y32, act as i32)?
+        };
+    }
+    match form {
+        Form::Nvfp4 => run!(kt::fp4b_moe_nv),
+        Form::Mxfp4 => run!(kt::fp4b_moe_mx),
+    }
+    if weights != 0 {
+        launch!(here::<kt::fold_moe_sum>()?, [((t * o / 4 + 255) / 256) as u32, 1, 1], [256, 1, 1], cs; ws, ids, experts as i32, t, k, o, y)?;
+    }
+    Ok(())
 }
 
 /// `GpuOps::linear` (Y [m, rows] = X [m, cols] W^T, no bias) by the engine's kernels where the route is GEMM and the plan the library's default; false
@@ -932,6 +1118,9 @@ pub unsafe fn linear_wide_alike(w: &Pack, x: u64, m: i64, y: u64, ws: (u64, usiz
 
 /// `linear`, Y of floats where `wide`, the step product by the kernel for `like` rows at least.
 unsafe fn linear_to(w: &Pack, x: u64, m: i64, (y, wide, like): (u64, bool, i64), (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+    if let Some(of) = blocks_of(w)? {
+        return blocks_linear(w, of, x, m, (y, wide), (ws, ws_bytes), cs).map(|_| true);
+    }
     let (o, k) = (w.rows, w.cols);
     let u = match unpacker(w) {
         Ok(Unpacker::V1) | Err(_) => return Ok(false),
@@ -1089,6 +1278,9 @@ unsafe fn step_launch(
         (Unpacker::Fp4, Words::Tiered { blocks, .. }) => mt!(kt::fold_gemm_fp4_1, kt::fold_gemm_fp4_2, kt::fold_gemm_fp4_4; w.data, blocks),
         (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
             mt!(kt::fold_gemm_fp4r_1, kt::fold_gemm_fp4r_2, kt::fold_gemm_fp4r_4; w.data, blocks, ks, mg, sh)
+        }
+        (Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
+            mt!(kt::fold_gemm_gguf_1, kt::fold_gemm_gguf_2, kt::fold_gemm_gguf_4; w.data, blocks, ks, mg, sh)
         }
         (Unpacker::Int3, Words::Tiered { blocks, .. }) => mt!(kt::fold_gemm_int3_1, kt::fold_gemm_int3_2, kt::fold_gemm_int3_4; w.data, blocks),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => {
@@ -1395,7 +1587,8 @@ pub fn even_room(whole: usize, cols: usize) -> usize {
     let step = if q > 1 { (rb * q + rb) * ROW_MOST * 64 * 4 } else { 0 };
     // (stream-K: two slots a block of a unit's 128 tokens by 128 rows; a grid's parts take half of that, `prompt_run`)
     let tile = if tile_parts(units, k / 64, TILE_BLOCKS) > 1 { 2 * TILE_BLOCKS * TILE * 128 * 4 } else { 0 };
-    step.max(tile) as usize
+    let blocks = if crate::fp4_held::any() { blocks_room(TILE, k) } else { 0 };
+    blocks.max(step.max(tile) as usize)
 }
 
 /// The rows of X one launch of `tile_linear` takes for W, of a matrix of `whole` rows: whole tiles of the prompt kernel, as many as its workspace holds the parts of
@@ -1434,6 +1627,9 @@ pub const ROW_MOST: i64 = 16;
 pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, (y, wide): (u64, bool), ws: (u64, usize, u64), cs: Stream) -> Result<bool> {
     if !(1..=ROW_MOST).contains(&m) || !on() {
         return Ok(false);
+    }
+    if let Some(of) = blocks_of(w)? {
+        return blocks_linear(w, of, x, m, (y, wide), (ws.0, ws.1), cs).map(|_| true);
     }
     let Ok(u) = unpacker(w) else { return Ok(false) };
     step_linear(u, w, x, (m, 0), (y, wide), ws, Some(whole as i64), cs)
@@ -2751,6 +2947,7 @@ fn moe_name(u: Unpacker) -> Option<&'static str> {
         Unpacker::Int4H(_) => "int4h",
         Unpacker::Fp4 => "fp4",
         Unpacker::Fp4R { .. } => "fp4r",
+        Unpacker::Gguf { .. } => "gguf",
         Unpacker::Twelve { .. } => "twelve",
         _ => return None,
     })
@@ -2770,7 +2967,7 @@ fn layout_args(u: Unpacker, w: &Pack, placed: Option<(i64, i64)>) -> Option<Slot
         (Unpacker::Compact, Words::Tiered { blocks, block_base, tiers: t }) => s.p(blocks).p(block_base).u32(t[0]).u32(t[1]).u32(t[2]),
         (Unpacker::Int6 | Unpacker::Int5 | Unpacker::Int4 | Unpacker::Fp4 | Unpacker::Int3, Words::Tiered { blocks, .. }) => s.p(blocks),
         (Unpacker::Int4H(base), Words::Tiered { blocks, .. }) => s.p(blocks).u32(base),
-        (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => s.p(blocks).u32(ks).u32(mg).u32(sh),
+        (Unpacker::Fp4R { ks, mg, sh } | Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => s.p(blocks).u32(ks).u32(mg).u32(sh),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => s.p(exc).p(exc_base).u32(hb4).i32(xmax),
         _ => return None,
     })
@@ -2840,7 +3037,11 @@ pub fn moe_workspace(twelve: bool, experts: i64, o: i64, cols: i64, t: i64, k: i
     let units = if act != 0 { o / 128 } else { o / 64 };
     // (K's split by the layer's shape alone, never the pairs: mma_moe_run's)
     let splits = if p > 0 { moe_splits(units * experts, cols, hbm)? } else { 1 };
-    let bytes = (weighted as i64 + if splits > 1 { splits } else { 0 }) * p * o * 4;
+    let mut bytes = (weighted as i64 + if splits > 1 { splits } else { 0 }) * p * o * 4;
+    // (a release's FP4 blocks, where this process holds some: the pairs' rounded input beside the weighted sums)
+    if !twelve && crate::fp4_held::any() {
+        bytes = bytes.max(weighted as i64 * p * o * 4 + blocks_room(p, cols) as i64);
+    }
     // (the 12-bit layout's wgmma route on Hopper, which GLYD_GPU_MOE_WG asks for: the library's, its tail its own)
     if twelve && moe_wg_from(h100) > 0 && p > 0 && hopper_gpu()? {
         return Ok(None);
@@ -2948,6 +3149,12 @@ pub unsafe fn moe(
     cs: Stream,
     (whole_o, whole_e): (i64, i64),
 ) -> Result<bool> {
+    if let Some(of) = blocks_of(w)? {
+        if placed.is_some() || (whole_o != 0 && whole_o != w.rows / experts.max(1)) || (whole_e != 0 && whole_e != experts) {
+            return crate::ffi::err("a release's FP4 blocks are held whole on one GPU, in no expert cache");
+        }
+        return blocks_moe(w, of, experts, (x, t, k, gather), (plan, act, weights, ids), y, (ws, ws_bytes), cs).map(|_| true);
+    }
     let Ok(u) = unpacker(w) else { return Ok(false) };
     let Some(name) = moe_name(u) else { return Ok(false) };
     if placed.is_some_and(|stride| u != Unpacker::Tiered || stride < 0 || stride % 4 != 0) {
@@ -2996,7 +3203,7 @@ pub unsafe fn moe(
     let skip = tuned(crate::tune!("GLYD_GPU_NA"), (h100 || a100) as i64) != 0;
     let stages = tuned(crate::tune!("GLYD_GPU_STAGES"), 0);
     let table = !twelve;
-    let depth = tuned(crate::tune!("GLYD_GPU_DEPTH"), if hbm && !matches!(u, Unpacker::Fp4R { .. }) { 2 } else { 1 });
+    let depth = tuned(crate::tune!("GLYD_GPU_DEPTH"), if hbm && !matches!(u, Unpacker::Fp4R { .. } | Unpacker::Gguf { .. }) { 2 } else { 1 });
     if pf > 0 || (!table && patch_b) || stages == 4 || stages == 8 {
         return Ok(false);
     }
@@ -3691,7 +3898,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
     }
     say("the KV cache's sizes, a page's image and the decode's workspace", n, bad);
     type Check = fn(&crate::dev::Dev, &crate::ffi::Lib) -> Result<(usize, Vec<String>)>;
-    let checks: [(&str, Check); 11] = [
+    let checks: [(&str, Check); 13] = [
         ("the experts' plan (moe_way), the engine's kernels against the library's (one warp and one block, ids out of range among them)", route_check),
         (
             "the 12-bit pages' write, unpack and gather, and the decode and prompt attention over them and over a bf16 cache: the engine's kernels against the library's",
@@ -3714,7 +3921,9 @@ pub fn check(only: Option<&str>) -> Result<()> {
             mid_check,
         ),
         ("the mma layouts' unpacking and rows by id, the engine's kernels against the library's (every bf16 of each layout, whole and a row block)", unpack_check),
+        ("a release's NVFP4 and MXFP4 blocks as released (consumer Blackwell): dense and experts' products against the rounded values' own, on the host", blocks_check),
         ("an embedding's rows for a prompt's tokens, read by id, against the matrix unpacked in blocks (rows of each layout)", lookup_check),
+        ("a GGUF file's blocks held at their own size (Q4_0, Q8_0, Q4_K, Q6_K in turn): unpacked, read by row and multiplied by, against the values the file decodes to", gguf_check),
     ];
     // (a census of the launches: which of kernels/fold.cu's kernels these checks ran on this GPU)
     crate::dev::kprof_start();
@@ -3926,6 +4135,208 @@ fn linear_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, 
         }
     }
     println!("  (the packed products: {folded} products by the engine's kernels, the rest the library's route on this GPU)");
+    Ok((n, bad))
+}
+
+/// `foldcheck`'s packs of a GGUF file's blocks (src/gguf_held.rs), a row block of each type in turn: every bf16 of the matrix unpacked and of rows read by id is
+/// the decoded path's, and Y = X W^T at 1 to 1,000 tokens is the product of those values, computed on the host in f64, within a bf16's rounding and the
+/// kernels' fp32 sums (the library has no kernel of the layout to compare with). (compared, differences)
+#[cfg(feature = "dev")]
+fn gguf_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    let of = |w: u16| f32::from_bits((w as u32) << 16) as f64;
+    let plain = crate::gguf_held::plain;
+    let (mut n, mut bad, mut seed) = (0, Vec::new(), 0x5EEDu64);
+    for (rows, cols) in [(256usize, 1024usize), (320, 256), (128, 4096)] {
+        let (p, w) = crate::gguf_held::random(rows, cols, &mut seed);
+        let pb = crate::weights::upload_packed(p)?;
+        let mut got = vec![0u16; rows * cols];
+        let out = Buf::new(rows * cols * 2)?;
+        // SAFETY: the pack, all of its rows, and `out` [rows, cols].
+        unsafe { unpack(unpacker(&pb.pack)?, &pb.pack, 0, rows as i64, out.ptr, dev.stream)? };
+        synced(dev, || format!("a GGUF pack of {rows} x {cols} unpacked"))?;
+        out.read(0, &mut got)?;
+        let differ = got.iter().zip(&w).filter(|(a, b)| plain(**a) != **b).count();
+        if differ > 0 {
+            bad.push(format!("{rows} x {cols} unpacked: {differ} of {} bf16 differ", w.len()));
+        }
+        let ids: Vec<i64> = (0..rows as i64).rev().step_by(3).collect();
+        let at = Buf::new(ids.len() * 8)?;
+        at.write(0, &ids)?;
+        // SAFETY: the pack, `ids` of its rows, and `out`, which holds as many rows.
+        let ran = unsafe { self::rows(&pb.pack, at.ptr, ids.len() as i64, out.ptr, dev.stream)? };
+        synced(dev, || format!("rows of a GGUF pack of {rows} x {cols}"))?;
+        got.truncate(ids.len() * cols);
+        out.read(0, &mut got)?;
+        let same = ids.iter().zip(got.chunks_exact(cols)).all(|(&r, g)| g.iter().zip(&w[r as usize * cols..]).all(|(a, b)| plain(*a) == *b));
+        if !ran || !same {
+            bad.push(format!("{rows} x {cols}: rows by id {}", if ran { "differ" } else { "have no kernel here" }));
+        }
+        n += 2;
+        // (inputs a fixed sequence of bf16 in -0.5 to 0.5)
+        let x: Vec<u16> = (0..1000 * cols).map(|i| (((i * 7919 % 10007) as f32 / 10007.0 - 0.5).to_bits() >> 16) as u16).collect();
+        let xb = Buf::new(x.len() * 2)?;
+        xb.write(0, &x)?;
+        for m in [1i64, 2, 7, 16, 17, 33, 64, 65, 128, 300, 1000] {
+            n += 1;
+            let what = format!("{rows} x {cols}, {m} tokens");
+            let need = match this_route(false, rows as i64, cols as i64, m)? {
+                Some(r) => product_need(gguf(cols as i64), r, rows as i64, cols as i64, m)?,
+                None => None,
+            };
+            let Some(need) = need.map(|b| b.max(16)) else {
+                bad.push(format!("{what}: no product here"));
+                continue;
+            };
+            let (ws, done, y) = (Buf::new(need)?, Buf::zeroed(4 * rows / 64 + 64)?, Buf::new(m as usize * rows * 2)?);
+            // SAFETY: the pack, X [1000, cols], the workspace of the product's own size, zeroed counters and Y [m, rows]; one stream.
+            let ran = unsafe { linear(&pb.pack, xb.ptr, m, y.ptr, ws.ptr, need, done.ptr, dev.stream)? };
+            synced(dev, || format!("a GGUF pack's product, {what}"))?;
+            if !ran {
+                bad.push(format!("{what}: no product here"));
+                continue;
+            }
+            let mut v = vec![0u16; m as usize * rows];
+            y.read(0, &mut v)?;
+            // (the first, the middle and the last token: each row of a row block, each type)
+            let mut differ = 0;
+            for t in [0, m as usize / 2, m as usize - 1] {
+                for r in 0..rows {
+                    let (sum, size) = x[t * cols..][..cols].iter().zip(&w[r * cols..][..cols]).fold((0f64, 0f64), |(s, a), (x, w)| {
+                        let p = of(*x) * of(*w);
+                        (s + p, a + p.abs())
+                    });
+                    // (a value that is no number is a difference too)
+                    let near = (of(v[t * rows + r]) - sum).abs() <= sum.abs() / 256.0 + size / 16384.0;
+                    differ += !near as usize;
+                }
+            }
+            if differ > 0 && bad.len() < 12 {
+                bad.push(format!("{what}: {differ} of {} sums are not the values' product", 3 * rows));
+            }
+        }
+    }
+    Ok((n, bad))
+}
+
+/// `foldcheck`'s packs of a release's FP4 blocks (src/fp4_held.rs): Y = X W^T at 1 to 300 rows, and the experts' products of a plan's pairs, are the sums of the
+/// rounded values made on the host in f64 (`fp4_held::product`), within a bf16's rounding and the instruction's fp32 sums, and a row alone has the bits it has among
+/// others. Nothing on a GPU, or in a build, without the instruction. (compared, differences)
+#[cfg(feature = "dev")]
+fn blocks_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    use crate::fp4_held::{product, random, values, Form};
+    if let Some(why) = crate::fp4_held::refused(dev.cc, cfg!(fp4_blocks)) {
+        println!("foldcheck: FP4 blocks as released: {why}");
+        return Ok((0, Vec::new()));
+    }
+    let of = |w: u16| f32::from_bits((w as u32) << 16);
+    let near = |got: f32, (sum, size): (f64, f64)| (got as f64 - sum).abs() <= sum.abs() / 256.0 + size / 1048576.0;
+    // (inputs a fixed sequence of bf16 in -0.5 to 0.5)
+    let input = |n: usize| -> Vec<u16> { (0..n).map(|i| (((i * 7919 % 10007) as f32 / 10007.0 - 0.5).to_bits() >> 16) as u16).collect() };
+    let floats = |x: &[u16]| -> Vec<f32> { x.iter().map(|&v| of(v)).collect() };
+    let (mut n, mut bad, mut seed) = (0, Vec::new(), 0x5EEDu64);
+    for (form, rows, cols) in [(Form::Nvfp4, 256usize, 1024usize), (Form::Mxfp4, 256, 1024), (Form::Nvfp4, 64, 64), (Form::Mxfp4, 192, 192)] {
+        let (p, _, _) = random(form, rows, cols, 1, &mut seed);
+        let w = values(form, &p.data, &p.b1, rows, cols).ok_or_else(|| Error::of(Kind::of_status(1), "a pack that is none"))?;
+        let b1 = p.b1.clone();
+        let pb = crate::weights::upload_packed(p)?;
+        let x = input(300 * cols);
+        let xb = Buf::new(x.len() * 2)?;
+        xb.write(0, &x)?;
+        let mut alone: Vec<u16> = Vec::new();
+        for m in [1usize, 7, 8, 9, 33, 300] {
+            n += 1;
+            let what = format!("{form:?}, {rows} x {cols}, {m} rows");
+            let (ws, y) = (Buf::new(blocks_room(m as i64, cols as i64))?, Buf::new(m * rows * 2)?);
+            // SAFETY: the pack, X [300, cols], the workspace of the product's own size and Y [m, rows]; one stream.
+            unsafe { linear(&pb.pack, xb.ptr, m as i64, y.ptr, ws.ptr, ws.bytes, 0, dev.stream)? };
+            synced(dev, || what.clone())?;
+            let mut v = vec![0u16; m * rows];
+            y.read(0, &mut v)?;
+            if m == 1 {
+                alone = v.clone();
+            }
+            let differ: usize = [0, m / 2, m - 1]
+                .iter()
+                .map(|&t| {
+                    let want = product(form, (&w, &b1), cols, 0..rows / 64, &floats(&x[t * cols..][..cols]));
+                    v[t * rows..][..rows].iter().zip(want).filter(|(g, w)| !near(of(**g), *w)).count()
+                })
+                .sum();
+            if differ > 0 || v[..rows] != alone[..] {
+                bad.push(format!(
+                    "{what}: {differ} sums are not the values' product, the first row {}",
+                    if v[..rows] == alone[..] { "as alone" } else { "not as alone" }
+                ));
+            }
+        }
+        // (the experts': `rows` of each, 5 of them, 2 a token; some pairs routed nowhere)
+        let (e, t, k) = (5usize, 40usize, 2usize);
+        let o = if rows == 192 { 128 } else { rows };
+        let (p, _, _) = random(form, e * o, cols, e, &mut seed);
+        let w = values(form, &p.data, &p.b1, e * o, cols).ok_or_else(|| Error::of(Kind::of_status(1), "a pack that is none"))?;
+        let b1 = p.b1.clone();
+        let pb = crate::weights::upload_packed(p)?;
+        let ids: Vec<i64> = (0..t * k).map(|j| if j % 11 == 10 { -1 } else { (j * j % 7 % e) as i64 }).collect();
+        let weights: Vec<f32> = (0..t * k).map(|j| 0.25 + (j % 5) as f32 / 8.0).collect();
+        let (idb, wb, plan) = (Buf::new(8 * t * k)?, Buf::new(4 * t * k)?, Buf::zeroed((2 + 2 * e + t * k) * 4)?);
+        idb.write(0, &ids)?;
+        wb.write(0, &weights)?;
+        // SAFETY: the ids of t k pairs, the plan of so many pairs and experts.
+        unsafe { moe_way(idb.ptr, (t * k) as i64, e as i64, plan.ptr, dev.stream)? };
+        synced(dev, || "the experts' plan".to_string())?;
+        let mut at = vec![0i32; 2 + 2 * e + t * k];
+        plan.read(0, &mut at)?;
+        let order = &at[2 + 2 * e..];
+        let routed = ids.iter().filter(|&&i| i >= 0).count();
+        for (act, gather, weighted) in [(0i64, true, false), (0, false, true), (1, true, false), (2, true, false)] {
+            if act != 0 && o % 128 != 0 {
+                continue;
+            }
+            n += 1;
+            let what = format!("{form:?}, {e} experts of {o} x {cols}, act {act}, gather {gather}, weighted {weighted}");
+            let width = if act != 0 { o / 2 } else { o };
+            let out = if weighted { t } else { t * k };
+            let room = blocks_room((t * k) as i64, cols as i64) + if weighted { t * k * o * 4 } else { 0 };
+            let (ws, y) = (Buf::new(room)?, Buf::zeroed(out * width * 2)?);
+            let (wp, ip) = if weighted { (wb.ptr, idb.ptr) } else { (0, 0) };
+            // SAFETY: the stack, X of 300 rows (a token's or a pair's), the plan made above, the workspace of the product's own size and Y.
+            unsafe {
+                let (x, way) = ((xb.ptr, t as i64, k as i64, gather), (plan.ptr, act, wp, ip));
+                moe(&pb.pack, None, e as i64, x, way, y.ptr, (ws.ptr, ws.bytes, 0), dev.stream, (0, 0))?
+            };
+            synced(dev, || what.clone())?;
+            let mut v = vec![0u16; out * width];
+            y.read(0, &mut v)?;
+            let mut want = vec![(0f64, 0f64); out * width];
+            for i in 0..routed {
+                let j = order[i] as usize;
+                let (expert, row) = (ids[j] as usize, if gather { j / k } else { i });
+                let sums = product(form, (&w, &b1), cols, expert * o / 64..(expert + 1) * o / 64, &floats(&x[row * cols..][..cols]));
+                for c in 0..width {
+                    let (to, got) = match (weighted, act) {
+                        (true, _) => (j / k * width + c, (sums[c].0 * weights[j] as f64, sums[c].1 * weights[j] as f64)),
+                        (_, 0) => (i * width + c, sums[c]),
+                        (_, a) => {
+                            let (g, u) = (sums[c], sums[c + width]);
+                            let by = if a == 1 {
+                                g.0 / (1.0 + (-g.0).exp())
+                            } else {
+                                0.5 * g.0 * (1.0 + (0.7978845608028654 * (g.0 + 0.044715 * g.0.powi(3))).tanh())
+                            };
+                            (i * width + c, (by * u.0, g.1 * u.1 + (1.0 + g.1) * u.1))
+                        }
+                    };
+                    want[to] = (want[to].0 + got.0, want[to].1 + got.1);
+                }
+            }
+            let differ = v.iter().zip(&want).filter(|(g, w)| !near(of(**g), **w)).count();
+            if differ > 0 {
+                bad.push(format!("{what}: {differ} of {} values are not the values' product", v.len()));
+            }
+        }
+    }
     Ok((n, bad))
 }
 
@@ -5750,6 +6161,7 @@ mod tests {
         assert_eq!(built(full(lead(Unpacker::Int6, tiers, None))), args_of::<kt::fold_moe_int6_2_2_0>());
         assert_eq!(built(full(lead(Unpacker::Int4H(110), tiers, None))), args_of::<kt::fold_moe_int4h_1_0_10>());
         assert_eq!(built(full(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moe_fp4r_1_1_8>());
+        assert_eq!(built(full(lead(Unpacker::Gguf { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moe_gguf_1_1_8>());
         let twelve = Words::Twelve { exc: 0, exc_base: 0, sym: [0; 4] };
         assert_eq!(built(full(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moe_twelve_4_2_2>());
         // (the prompt kernel's: the layout's words and the common arguments)
@@ -5757,6 +6169,7 @@ mod tests {
         assert_eq!(built(common(lead(Unpacker::Int5, tiers, None))), args_of::<kt::fold_moep_int5_2>());
         assert_eq!(built(common(lead(Unpacker::Int4H(110), tiers, None))), args_of::<kt::fold_moep_int4h_0>());
         assert_eq!(built(common(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moep_fp4r_1>());
+        assert_eq!(built(common(lead(Unpacker::Gguf { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moep_gguf_1>());
         assert_eq!(built(common(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moep_twelve_0>());
     }
 
@@ -5853,6 +6266,7 @@ mod tests {
             Unpacker::Int4H(0),
             Unpacker::Fp4,
             Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 },
+            Unpacker::Gguf { ks: 4, mg: 1, sh: 1 },
             Unpacker::Int3,
             Unpacker::Twelve { hb4: 0, xmax: 4 },
         ];

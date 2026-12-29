@@ -1755,7 +1755,7 @@ pub struct ExpertStore {
     step_rows: std::cell::Cell<bool>,
 }
 
-fn pinned_copy(bytes: &[u8]) -> Result<Pinned> {
+pub(crate) fn pinned_copy(bytes: &[u8]) -> Result<Pinned> {
     let p = Pinned::new(bytes.len()).map_err(|e| {
         Error(format!(
             "{} MiB of the computer's memory cannot be pinned for the experts: {}",
@@ -1763,8 +1763,8 @@ fn pinned_copy(bytes: &[u8]) -> Result<Pinned> {
             e.msg.replace("out of memory", "no memory left")
         ))
     })?;
-    // SAFETY: the allocation holds bytes.len() bytes and does not overlap the slice.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.ptr as *mut u8, bytes.len()) };
+    // SAFETY: the allocation holds bytes.len() bytes, which nothing else has yet.
+    crate::weights::copy_parts(&[bytes], unsafe { std::slice::from_raw_parts_mut(p.ptr as *mut std::mem::MaybeUninit<u8>, bytes.len()) });
     Ok(p)
 }
 

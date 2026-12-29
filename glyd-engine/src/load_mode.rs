@@ -123,6 +123,8 @@ struct State {
     choice: Choice,
     /// The weights the plan keeps in the computer's memory for the GPU's use (`HostLoad::pinned`).
     host: u64,
+    /// The load was a sleeping server's wake, whose files are held in memory: read from there, and their pages the system's again after it (`woken`).
+    held: bool,
     locked: u64,
     refused: u64,
     warnings: Vec<String>,
@@ -157,9 +159,12 @@ pub fn begin(a: &Args, plan: &crate::plan::LoadPlan, devices: &[i32], say: &dyn 
         return Err(r);
     }
     crate::room::before_a_load(plan, devices, say)?;
-    let choice = choose(mode, plan.host_tier());
+    let mut choice = choose(mode, plan.host_tier());
+    // (a server that wakes holds the files in memory: src/server/sleep.rs)
+    let held = mode == Mode::Auto && choice.uncached && crate::runtime::context::Context::current().rest.now().held > 0;
+    choice.uncached &= !held;
     let load = plan.host_load(choice);
-    let mut st = State { choice, host: load.pinned, ..State::default() };
+    let mut st = State { choice, host: load.pinned, held, ..State::default() };
     glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
     let mut lines = Vec::new();
     if mode == Mode::Stream {
@@ -190,6 +195,14 @@ pub fn finish(dir: &Path) {
         for f in weight_files(dir) {
             crate::mapped::Mapping::drop_cache(&f);
         }
+    }
+}
+
+/// A sleeping server woke, and holds its files in `dir` no longer: the pages of them that its load read from memory are dropped from the page cache as `finish`
+/// drops a start's, where the plan keeps weights in the computer's memory.
+pub fn woken(dir: &Path) {
+    if state().as_ref().is_some_and(|s| s.held) {
+        weight_files(dir).iter().for_each(|f| crate::mapped::Mapping::drop_cache(f));
     }
 }
 

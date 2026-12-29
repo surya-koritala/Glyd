@@ -1741,6 +1741,8 @@ pub const HIT_EXPONENT: f64 = 0.23;
 /// 1,026,656 at 59 and 56.5% of 978,348 at 56). `HIT_EXPONENT` says more than all of them; `fit` gives this range where the misses are copied in,
 /// whose count is the speed.
 pub const HIT_MEASURED: (f64, f64) = (0.29, 0.25);
+/// Why `fit` gives no speed for a plan whose GPUs hold whole experts (`--wide-experts`).
+pub const WIDE_UNMODELLED: &str = "whole experts over a group's GPUs have not been measured";
 /// Why `fit` gives no speed for a level whose experts the GPU does not hold are copied to it as they are read (`Placement::ExpertsInRam::copied`):
 /// the planner's figures are the computing host's. Nemotron 3.5 Bolt on an RTX 4080 SUPER (2026-12-04) made 21 to 40 tokens a second at wren and
 /// linnet, 1.08 and 1.31 MiB copied an expert read, where those figures said 60 and 55.
@@ -2711,6 +2713,16 @@ pub enum Kind {
     Dynamic,
 }
 
+/// The experts of a layer a GPU holds whole where a plan spreads them so: how many, of `experts`, how many of them are copies beside its share, and the bytes of the
+/// buffers their rows are exchanged by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WideExperts {
+    pub places: usize,
+    pub experts: usize,
+    pub copies: usize,
+    pub room: u64,
+}
+
 /// How a plan spreads a model over several GPUs, and the experts the GPUs do not hold (the dynamic route's).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spread {
@@ -2720,6 +2732,8 @@ pub struct Spread {
     pub across: bool,
     /// Every layer across the GPUs, their slices gathered by NCCL (`--collectives nccl`).
     pub nccl: bool,
+    /// Each GPU holds whole experts of a layer, and not a slice of every one's rows (`--wide-experts`, src/dynamic/wide.rs).
+    pub wide: Option<WideExperts>,
     /// An FP8 release's matrices held coded (about 7 bits of 8) to fit, and bf16 matrices in the 12-bit layout.
     pub coded: bool,
     pub twelve: bool,
@@ -2986,6 +3000,9 @@ impl LoadPlan {
                     "cuts": s.cuts, "devices": s.devices, "across": s.across, "nccl": s.nccl, "coded": s.coded, "twelve": s.twelve,
                     "places": s.places, "experts_per_layer": s.experts_per_layer, "host_bytes": s.host_bytes, "host_per_stage": s.host_per_stage,
                 });
+                if let Some(w) = &s.wide {
+                    v["wide_experts"] = serde_json::json!({"places": w.places, "experts": w.experts, "copies": w.copies, "room_bytes": w.room});
+                }
                 // (the tables read by rows on the host, where a description holds any there: the other plans read as they did before the field; the
                 // plan's own `tables_bytes` says them of a plan with no spread too)
                 if self.tables > 0 {
@@ -3080,6 +3097,15 @@ impl LoadPlan {
                 b.extend(&sp.cuts);
                 format!("; stages from layer {:?} on GPUs {:?}", b, sp.devices)
             };
+            if let Some(w) = &sp.wide {
+                s += &format!(
+                    ", {} whole experts a layer of {} on each, {} of them beside its share ({} for the exchange of their rows)",
+                    w.places,
+                    w.experts,
+                    w.copies,
+                    gb(w.room)
+                );
+            }
             if sp.host_bytes > 0 {
                 s += &format!(
                     ", {} experts a layer of {} on the GPUs, {} in the computer's memory",
@@ -4121,6 +4147,7 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
             }
             match c.unmodelled {
                 Some(why) if why == CPU_UNMODELLED || why == METAL_UNMODELLED => s += &format!("  speeds: {why}\n"),
+                Some(why) if why == WIDE_UNMODELLED => s += &format!("  speeds: no estimate: {why}\n"),
                 Some(why) if why == COPIED_UNMODELLED => {
                     s += &format!("  speeds: no estimate: {why}; once `glyd run` has made a reply here at this level, what it measured\n")
                 }
@@ -4716,6 +4743,12 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             o.unmodelled = Some(COPIED_UNMODELLED);
         }
     }
+    // (and a plan of whole experts over a group's GPUs: measured nowhere, whatever ran here at the level)
+    for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
+        if o.load.as_ref().and_then(|l| l.spread.as_ref()).is_some_and(|s| s.wide.is_some()) {
+            o.unmodelled = Some(WIDE_UNMODELLED);
+        }
+    }
     // (the machine's refusal first: `run` checks the GPU before it sizes anything)
     let refusal = crate::support::machine(&machine).or(refusal).or_else(|| {
         p.chosen.is_none().then(|| {
@@ -4730,6 +4763,15 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             }
         })
     });
+    // (whole experts over GPUs asked for, and a plan that has none: a level or a route that does not hold them)
+    let spread_whole = |c: &Candidate| c.load.as_ref().and_then(|l| l.spread.as_ref()).is_some_and(|s| s.wide.is_some());
+    let refusal = match (refusal, crate::dynamic::wide::asked(a)?) {
+        (None, Some(_)) if !p.chosen.as_ref().is_some_and(spread_whole) => Some(Refusal::unsupported(
+            format!("{name}: --wide-experts is not in this plan: it spreads the experts of the penguin level alone, on the description executor"),
+            "Name that level (MODEL:penguin), or leave out --wide-experts",
+        )),
+        (r, _) => r,
+    };
     // the ladder from the level asked for, as `run` takes it: the steps printed with their costs, and the plan it loads (what `fit` shows first of all)
     // (no level named: from the level the planner chose, which is the one `run`, `serve` and `prepare` take without asking, `cli::load_level`; the
     // ladder from the family's first level printed "a lower level: asks first" for a step those commands take unasked)
@@ -4991,7 +5033,8 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
                 true => "over their direct links",
                 false => "through the computer's memory",
             };
-            format!("  each product's slices gathered on every GPU {by}\n")
+            let experts = if sp.wide.is_some() { ", and the rows of the experts each GPU runs" } else { "" };
+            format!("  each product's slices{experts} gathered on every GPU {by}\n")
         } else {
             "  a stage hands its rows to the next through the computer's memory; the stages work at once on different chunks or users\n".to_string()
         };
@@ -5039,6 +5082,10 @@ pub struct FitReport {
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
+    fleet::flags_check(a)?;
+    if a.has("fleet") {
+        return fleet::fleet(a);
+    }
     let r = fit_report(a)?;
     if a.has("json") {
         println!("{}", r.json);
@@ -5076,7 +5123,8 @@ pub struct Launch {
 impl Launch {
     /// None where the plan has no loader's figures (an estimate alone) or runs nowhere (no GPU and no backend said).
     pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
-        let lp = c.load.as_ref().filter(|l| l.context > 0)?;
+        // (whole experts are a group of machines', whose commands name what a plan does not know: its secret, its network)
+        let lp = c.load.as_ref().filter(|l| l.context > 0 && l.spread.as_ref().is_none_or(|s| s.wide.is_none()))?;
         let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
         let quoted = shell_word(&model);
         let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
@@ -5365,6 +5413,8 @@ fn index_total(model: &str) -> Option<f64> {
 /// The loaders' sizing (P2f): the plan `run`, `serve`, `preflight` and `fit` load and print.
 pub mod metal_cluster;
 
+mod fleet;
+
 pub mod sizing {
     use super::{reserve_of, Head, HeadPlan, Kind, LoadPlan, Target, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
     use crate::args::Args;
@@ -5424,7 +5474,7 @@ pub mod sizing {
     pub fn weights(cfg: &Config, layout: Layout) -> u64 {
         let (n, mlp, table) = (cfg.layers as u64, cfg.mlp_bytes(), 2 * cfg.vocab as u64 * cfg.hidden as u64);
         let head = cfg.matrix_bytes() - n * cfg.layer_matrix_bytes() - table;
-        dense_packs(layout, [n * mlp, n * (cfg.layer_matrix_bytes() - mlp), table, head])
+        held_for(layout, dense_packs(layout, [n * mlp, n * (cfg.layer_matrix_bytes() - mlp), table, head]), cfg.held.as_ref().map(|h| h.all))
             + (cfg.layers * cfg.hidden * 4 * 2) as u64
             + (cfg.max_pos * cfg.head_dim * 4) as u64
     }
@@ -5432,7 +5482,31 @@ pub mod sizing {
     /// Each layer's packed matrices in `layout`, as `weights` counts them: what the dense loader keeps in the computer's memory of a layer there
     /// (src/dense_ram.rs; the norms stay on the GPU).
     pub fn dense_layer_ram(cfg: &Config, layout: Layout) -> Vec<u64> {
-        vec![dense_packs(layout, [cfg.mlp_bytes(), cfg.layer_matrix_bytes() - cfg.mlp_bytes(), 0, 0]); cfg.layers]
+        let layer = dense_packs(layout, [cfg.mlp_bytes(), cfg.layer_matrix_bytes() - cfg.mlp_bytes(), 0, 0]);
+        (0..cfg.layers).map(|l| held_for(layout, layer, cfg.held.as_ref().and_then(|h| h.layers.get(l).copied()))).collect()
+    }
+
+    /// `packed` bytes of matrices in `layout`, those of `held` (their bytes in bf16, and on the GPU) at a GGUF file's or an FP4 release's own size in the place of
+    /// the layout's (src/gguf_held.rs, src/fp4_held.rs: at a lossless level).
+    fn held_for(layout: Layout, packed: u64, held: Option<(u64, u64)>) -> u64 {
+        match held.filter(|_| crate::gguf_held::lossless(layout)) {
+            Some((bf16, bytes)) => packed.saturating_sub((bf16 as f64 * bits(layout) / 16.0) as u64) + bytes,
+            None => packed,
+        }
+    }
+
+    /// What of the plain dense model `model` (its config.json `c`) is held at its GGUF file's or its FP4 release's own size, for `Config::held`.
+    pub(crate) fn dense_held(model: &str, c: &ModelConfig) -> Option<crate::gguf_held::Sizes> {
+        let dir = Path::new(levels::split_tag(model).0);
+        let (gguf, fp4) = (crate::gguf_held::of(dir), crate::fp4_held::of(dir));
+        if gguf.is_none() && fp4.is_none() {
+            return None;
+        }
+        let d = crate::runtime::describe::describe_config(c).ok()?;
+        let nl = c.layers().unwrap_or(0);
+        let low = crate::dynamic::split::lowered_described(&d, nl, c.shared.max_position_embeddings?).ok()?;
+        let packs = crate::pack::described(&d, &low).ok()?.0;
+        gguf.map(|h| h.sizes(&packs, nl)).or_else(|| fp4.map(|h| h.sizes(&packs, nl)))
     }
 
     /// A token's keys and values in the executor's cache, all layers: bf16, or in its 12-bit lossless pages (`twelve`) where they take the layers' heads
@@ -6998,7 +7072,7 @@ pub mod sizing {
         match row.route.sizing {
             Sizing::Dense => {
                 supported_in(&name, c)?;
-                let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
+                let cfg = Config { held: dense_held(model, c), ..Config::of(c, "config.json", None).map_err(cannot)? };
                 // (penguin at the layout the GPU is fastest in, a lossy level at its own)
                 let (_, _, p) = dense_plan(a, &cfg, row, &name, t, levels::layout_of(level).filter(|l| *l != Layout::Tiered), users)?;
                 shape_checks(&name, &cfg)?;
@@ -7675,7 +7749,17 @@ pub mod sizing {
         };
         // (experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix, which penguin holds as released (`dynamic::experts::F8`):
         // each expert's matrix the FP8 format's share of its bytes as stored, a byte a weight, and its scales, an fp32 a block; not a bf16 matrix's)
-        let as_stored = stored_f8_stacks(&d, &packs);
+        let mut as_stored = stored_f8_stacks(&d, &packs);
+        // (and the matrices held at a GGUF file's own size: src/gguf_held.rs)
+        let gguf = crate::gguf_held::of(Path::new(levels::split_tag(model).0)).filter(|_| packed.is_none() && crate::gguf_held::lossless(layout));
+        if let Some(h) = &gguf {
+            as_stored.extend(h.packs(&packs));
+        }
+        // (and the matrices held at the release's own size, FP4: src/fp4_held.rs)
+        let fp4 = crate::fp4_held::of(Path::new(levels::split_tag(model).0)).filter(|_| packed.is_none() && crate::fp4_held::lossless(layout));
+        if let Some(h) = &fp4 {
+            as_stored.extend(h.packs(&packs));
+        }
         // (the matrices the packer packs, which come first in the items: a layer in the computer's memory keeps those there)
         let packable: Vec<bool> = packs.iter().map(Pack35::packable).collect();
         // (none there at a lossless level of a layer's matrices released in FP8, read from the release: the loader refuses them, src/dense_ram.rs
@@ -7809,7 +7893,9 @@ pub mod sizing {
             }
             Some(h) => {
                 let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
-                let items = packed_items(packs, kept, packed, &part_at)?;
+                let held = gguf.as_ref().map(|h| h.packs(&packs)).or_else(|| fp4.as_ref().map(|h| h.packs(&packs))).unwrap_or_default();
+                let mut items = packed_items(packs, kept, packed, &part_at)?;
+                items.iter_mut().for_each(|x| x.1 = held.get(&x.0).copied().unwrap_or(x.1));
                 let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk);
                 let (per_token, last, zero) = keys(&h);
                 Some(Ok(HeadOf {
@@ -8403,6 +8489,7 @@ pub mod sizing {
             devices: vec![ordinal],
             across: false,
             nccl: false,
+            wide: None,
             coded: false,
             twelve: false,
             places: Vec::new(),
@@ -8673,6 +8760,7 @@ pub mod sizing {
                 devices,
                 across: false,
                 nccl: false,
+                wide: None,
                 coded: false,
                 twelve: false,
                 places,
@@ -9782,6 +9870,7 @@ pub mod sizing {
                 devices: cache.devices,
                 across: false,
                 nccl: false,
+                wide: None,
                 coded: false,
                 twelve: false,
                 places: cache.places,
@@ -10405,6 +10494,22 @@ pub mod sizing {
         let (family, route) = (row.name, row.route);
         // (the tables its description reads on the host take none of the GPUs' memory: their bytes are the computer's, the checkpoint's files mapped)
         let (table, tables) = crate::dynamic::tables::off_gpu(table, c);
+        // (the matrices held at a GGUF file's own size or an FP4 release's, at it: src/gguf_held.rs, src/fp4_held.rs; `cached`: where the expert cache holds the
+        // experts, which it holds decoded)
+        let (gguf, fp4) = (dir.and_then(crate::gguf_held::of), dir.and_then(crate::fp4_held::of));
+        let (cached, table) = match (&gguf, &fp4) {
+            (Some(h), _) => {
+                let cached = h.table(&table, false);
+                let whole = h.table(&cached, true);
+                (cached, whole)
+            }
+            (None, Some(h)) => {
+                let cached = h.table(&table, false);
+                let whole = h.table(&cached, true);
+                (cached, whole)
+            }
+            (None, None) => (table.clone(), table),
+        };
         let table = &table;
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
@@ -10518,7 +10623,9 @@ pub mod sizing {
         let on_one = matches!(&cut, Some((c, d)) if c.is_empty() && d.len() == 1);
         // (every layer across the GPUs, src/dynamic/tp.rs: by default on datacenter GPUs that reach each other directly, where no split is asked for and no
         // one GPU holds the model; a development build's GLYD_TP=1 or 0 says so itself, GLYD_TP_GPUS which GPUs)
-        let nccl = crate::nccl::wanted(a)?;
+        // (over several machines (src/dynamic/span/) every layer goes across all their GPUs, also where one of them would hold the model)
+        let (nccl, group) = (crate::nccl::wanted(a)?, crate::dynamic::span::wanted(a));
+        let on_one = on_one && !group;
         let tp_room: Vec<(i32, u64)> = match crate::tune!("GLYD_TP_GPUS") {
             Some(v) => room.iter().copied().filter(|r| v.split(',').any(|x| x.trim().parse::<i32>().ok() == Some(r.0))).collect(),
             // (what NCCL's communicators take of each GPU is not the model's)
@@ -10555,6 +10662,10 @@ pub mod sizing {
             _ => None,
         };
         let across = across && !hb && !release_cached;
+        if let Some(d) = dir.filter(|_| across) {
+            crate::gguf_held::whole_only(d).map_err(cannot)?;
+            crate::fp4_held::whole_only(d).map_err(cannot)?;
+        }
         // (one sequence's bytes on each GPU of a group: its heads' part of an attention's cache where the heads share out among them, the rest whole, as the
         // loader makes them (`heads::by_heads`))
         let tp_rooms = if across {
@@ -10571,8 +10682,28 @@ pub mod sizing {
                     true => "--collectives nccl puts every layer across the GPUs, and --split cuts the layers over them".to_string(),
                     false => format!("{name} ({family}) at {level} is not put across GPUs a layer at a time, so there is nothing for NCCL to gather"),
                 },
-                "Leave out --collectives: the plan spreads the model over the GPUs",
+                match group {
+                    true => "Leave out the --group options: one machine runs it, where its GPUs hold it",
+                    false => "Leave out --collectives: the plan spreads the model over the GPUs",
+                },
             ));
+        }
+        // (`--wide-experts`: every GPU of the group whole experts of each layer in place of a slice of every one's rows, src/dynamic/wide.rs. A model whose experts are not
+        // held so, and a plan that puts no layer across GPUs, are refused in words)
+        let wide_copies = crate::dynamic::wide::asked(a)?;
+        if wide_copies.is_some() {
+            let fix = "Leave out --wide-experts, and --expert-copies and --expert-counts with it";
+            let f8 = table.rows.iter().any(|r| routed(&r.name) && r.dtype == "F8_E4M3");
+            let why = match &described {
+                Some(d) => crate::dynamic::wide::refused(d),
+                None => Some("its description is not known".to_string()),
+            };
+            let why = why.or(f8.then(|| crate::dynamic::wide::FP8.to_string())).or(crate::dynamic::wide::refused_ops(low).map(str::to_string));
+            let why =
+                why.or((!across).then(|| "the plan puts no layer across GPUs: one GPU holds the model, or its family's layers are not sliced".to_string()));
+            if let Some(why) = why {
+                return Err(Refusal::unsupported(format!("{name}: --wide-experts: {why}"), fix));
+            }
         }
         // (looped depth (`kinds::Looped`): its loader runs the whole model on one GPU, every expert there; a plan that cuts its layers over GPUs or puts every
         // layer across them, or keeps its experts in the expert cache where it is not held whole, is refused by name, as the loader refuses it)
@@ -10596,9 +10727,9 @@ pub mod sizing {
         let source = if let Some(dir) = hb_dir.filter(|_| cut.is_none() && !chosen) {
             Some(hb_dir_experts(dir, c, nl, hbm)?)
         } else if release_cached {
-            Some(release_experts(table, c, nl, hbm)?)
+            Some(release_experts(&cached, c, nl, hbm)?)
         } else if let Some(tags) = packed.filter(|_| !across) {
-            Some(packed_experts(table, c, nl, hbm, 1, tags)?)
+            Some(packed_experts(&cached, c, nl, hbm, 1, tags)?)
         } else {
             None
         }
@@ -10679,6 +10810,54 @@ pub mod sizing {
             total = k.on_gpus.saturating_sub(if across { tp_room.len() as u64 * tp_seq } else { held });
             twelve = hbm;
         }
+        // (whole experts over the GPUs: each its places of every layer's in the tiered layout, where the bytes above count every expert once, and the exchange's buffers)
+        let wide = match (wide_copies, &described) {
+            (Some(copies), Some(d)) if cache.is_none() => {
+                use crate::dynamic::split::{layer_bytes_table, CODED_PCT, TIERED_PCT, TWELVE_PCT};
+                let layers = crate::hb_pack::moe_layers(d).map_err(cannot)?;
+                let once = |pct: u64| layer_bytes_table(table, nl, CODED_PCT, pct, &|t| routed(t)).0;
+                let (as_counted, each) = (once(if twelve { TWELVE_PCT } else { TIERED_PCT }), once(TIERED_PCT));
+                let gpus = tp_room.len();
+                let each: Vec<u64> = each.into_iter().filter(|b| *b > 0).collect();
+                if each.len() != layers.len() {
+                    return Err(cannot(format!(
+                        "{name}: {} layers list tensors of experts, and its description has {} blocks of them",
+                        each.len(),
+                        layers.len()
+                    )));
+                }
+                let mut held = 0;
+                for (m, b) in layers.iter().zip(each) {
+                    held += b.div_ceil(m.experts.max(1) as u64) * (gpus * crate::dynamic::wide::places(m.experts, gpus, copies)) as u64;
+                }
+                total = total.saturating_sub(as_counted.iter().sum()) + held;
+                let experts = layers.iter().map(|m| m.experts).max().unwrap_or(0);
+                let choices = MoeShape::of(d, c).map_or(0, |x| x.top_k);
+                let room = crate::dynamic::wide::room_bytes(DYN_CHUNK * choices, gpus);
+                let w = crate::plan::WideExperts { places: crate::dynamic::wide::places(experts, gpus, copies), experts, copies, room };
+                let share = total / gpus.max(1) as u64 + room + tp_seq;
+                if let Some((gpu, left)) = tp_room.iter().find(|r| r.1 < share) {
+                    return Err(Refusal::unsupported(
+                        format!(
+                            "{name} takes about {} of each of {gpus} GPUs with {} whole experts of a layer's {experts} on each ({copies} beside its share), and GPU {gpu} has room for {}",
+                            gib(share),
+                            w.places,
+                            gib(*left)
+                        ),
+                        "Ask for fewer copies (--expert-copies) or less context (--context 4096), or add GPUs",
+                    ));
+                }
+                Some(w)
+            }
+            (Some(_), _) => {
+                return Err(Refusal::unsupported(
+                    format!("{name}: --wide-experts holds every expert on the GPUs, and they do not hold them"),
+                    "Add GPUs, or leave out --wide-experts",
+                ))
+            }
+            _ => None,
+        };
+        let wide_room = wide.map_or(0, |w| w.room);
         // (what the GPUs would take of the model and of its sequences at the least, for the refusals)
         let need = total + held;
         let (cuts, devices) = if let Some(k) = &cache {
@@ -10784,7 +10963,7 @@ pub mod sizing {
         // keeps each sequence's keys and values, its heads' part where they share out among the GPUs, and its states whole), where the engine can hold several; else one sequence, as a run's. Not with the expert
         // cache across them, whose places are planned for one)
         let across_users = if across && cache.is_none() && serving && users > 1 && !row.drafts && crate::dynamic::one_sequence_op(low).is_none() {
-            let share = total / devices.len().max(1) as u64;
+            let share = total / devices.len().max(1) as u64 + wide_room;
             devices
                 .iter()
                 .map(|d| room.iter().find(|r| r.0 == *d).map_or(0, |r| r.1.saturating_sub(share) / tp_seq.max(1)))
@@ -10817,8 +10996,10 @@ pub mod sizing {
             (1, if across { tp_seq * devices.len() as u64 } else { one_seq })
         };
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
-        let (free, work) =
-            (used.iter().map(|t| t.free).sum::<u64>(), tower + used.len() as u64 * stage_work + if across { used.len() as u64 * kept } else { kept });
+        let (free, work) = (
+            used.iter().map(|t| t.free).sum::<u64>(),
+            tower + used.len() as u64 * stage_work + if across { used.len() as u64 * (kept + wide_room) } else { kept },
+        );
         let host_bytes = cache.as_ref().map_or(0, |k| k.all);
         // (the expert cache: its places, the experts' bytes at their mean, the memory and the disk they take)
         let experts = cache.as_ref().map(|k| {
@@ -10851,7 +11032,7 @@ pub mod sizing {
         // (each GPU's bytes: across, its share of the weights and its part of the sequence's bytes; one GPU, all of them; stages, each its layers' (with their
         // places of the experts, where the expert cache holds them) and its share of the sequence, as the cut counted them)
         let stage_bytes = if across {
-            vec![total / devices.len().max(1) as u64 + tp_seq * across_users.max(1) as u64; devices.len()]
+            vec![total / devices.len().max(1) as u64 + wide_room + tp_seq * across_users.max(1) as u64; devices.len()]
         } else if devices.len() == 1 {
             vec![total + held]
         } else {
@@ -10896,6 +11077,7 @@ pub mod sizing {
                 devices,
                 across,
                 nccl: across && nccl,
+                wide,
                 coded,
                 twelve,
                 places: cache.as_ref().map_or(Vec::new(), |k| k.places.clone()),
@@ -10932,6 +11114,7 @@ pub mod sizing {
                 max_pos: 40960,
                 tie: false,
                 eos: vec![],
+                held: None,
             }
         }
 

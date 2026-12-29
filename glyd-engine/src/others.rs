@@ -432,7 +432,15 @@ fn find_in(at: &Places, hub: &Path) -> Vec<Other> {
     for (i, why) in whys.into_inner().unwrap_or_else(|e| e.into_inner()) {
         found[i].0.why = Some(why);
     }
-    found.into_iter().map(|(o, _)| Other { why: o.why.as_deref().map(one_line), ..o }).collect()
+    let why = |o: &Other| o.why.as_deref().map(one_line).or_else(|| not_typed(&o.model, cfg!(windows)));
+    found.into_iter().map(|(o, _)| Other { why: why(&o), ..o }).collect()
+}
+
+/// Why a model's name is not given to type, though glyd reads the model: Windows' two shells have no form of quotes in common for a name with one of their own
+/// marks in it, so only letters, digits and marks that both read as they are within `"` are given.
+fn not_typed(model: &str, windows: bool) -> Option<String> {
+    let as_is = |c: char| c.is_alphanumeric() || " /\\?._-~:+@()[]{},;&'=#".contains(c);
+    (windows && !model.chars().all(as_is)).then(|| "its name has a mark that Windows' shells do not read as it is: rename the file to run it".to_string())
 }
 
 /// A model as it is typed: a path under the home folder with `~` where a shell reads that, one with a space or another mark in quotes.
@@ -682,6 +690,12 @@ mod tests {
         assert_eq!(typed("/x/$(a).gguf", false, home), "'/x/$(a).gguf'");
         assert_eq!(typed("C:\\a b\\c.gguf", true, home), "\"C:\\a b\\c.gguf\"");
         assert_eq!(typed("ollama:me/m:8b", false, home), "ollama:me/m:8b");
+        assert_eq!(not_typed("\\\\?\\C:\\a b\\it's (1) & c.gguf", true), None);
+        for name in ["$(a)", "a$b", "a`b", "%PATH%", "a\u{201d}b", "a!b", "a^b"] {
+            let path = format!("C:\\m\\{name}.gguf");
+            assert!(not_typed(&path, true).is_some(), "{path}");
+            assert_eq!(not_typed(&path, false), None);
+        }
     }
 
     /// The commands of a page, as words: each line of a code block and each piece of inline code that begins with `glyd `, after any NAME=VALUE.

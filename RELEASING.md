@@ -65,6 +65,8 @@ while. The rule of what may serve side by side:
 - **Packs and the cache volume**: a release reads every pack format the releases before it wrote (`packcheck`, and the codec's formats in
   `tests/format_compat.rs`); the release before need not read a format the new one writes. Replicas of two releases that share one cache volume
   (ReadWriteMany) are safe where the new release's notes name no new pack format; otherwise give the new release its own volume for the roll.
+- **`glyd render` and its engines**: one release, the same version on both sides (`GET /v1/glyd/engine` says it, with the contract `glyd-tokens/1`). A front
+  refuses an engine of another version by name, so the two are upgraded together: a new front beside new engines, then the clients moved.
 - **One `glyd cluster` or Starlings group, and range workers**: one release across the group. `glyd cluster up` and `join` carry each machine's
   release in the join code and the approval code, and refuse two releases at the start, naming both (a machine on a release before this check
   is refused as such). The cluster's lower-level commands (`invite`, `join` with an invitation file, `approve`) do not check it: upgrade a group

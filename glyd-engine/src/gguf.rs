@@ -1717,6 +1717,12 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
         } else {
             materialize(p, &cache.join("gguf"), log)?
         };
+        // (its blocks held at their own size, where the run asks for it: noted for the directory, which the loader and the planner read by)
+        if crate::gguf_held::asked() {
+            let f = File::open(p)?;
+            let (g, (_, _, outs)) = (f.gguf.clone(), read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?))?);
+            crate::gguf_held::note(&dir, Some(f), &g, &outs).iter().for_each(|l| log(l));
+        }
         Ok(Some(format!("{}{level}", dir.display())))
     };
     let p = Path::new(path);
@@ -1787,6 +1793,9 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
             log(&quantized_said(&label, &types));
         }
         sampling_said(&g).iter().for_each(|l| log(l));
+        if crate::gguf_held::asked() {
+            crate::gguf_held::note(&dir, None, &g, &read(&g, &data)?.2).iter().for_each(|l| log(l));
+        }
         return Ok(Some(format!("{}{level}", dir.display())));
     }
     // (what is to come down: none where the file is in the Hub's cache already, which a second pull or run finds)
@@ -1981,6 +1990,11 @@ pub(crate) mod tests {
 
     /// `tiny_parts` of `hidden` channels, each tensor stored as `stored(its name, its values)` says: its type and its bytes.
     fn tiny_model(parts: usize, hidden: u64, stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>)) -> Vec<Vec<u8>> {
+        sized_model(parts, hidden, [2, 1, 2, 8, 0], stored)
+    }
+
+    /// `tiny_model` of `[heads, key and value heads, a head's channels, the feed-forward's width, more tokens of the vocabulary]`.
+    fn sized_model(parts: usize, hidden: u64, [heads, kv, head, inter, more]: [u64; 5], stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>)) -> Vec<Vec<u8>> {
         let mut vocab: Vec<String> = Vec::new();
         // the printable ASCII is its own token; the rest are not used here
         for b in 0u8..=255 {
@@ -1992,6 +2006,7 @@ pub(crate) mod tests {
         }
         // (the merges' results)
         vocab.extend(["he", "hel"].map(String::from));
+        vocab.extend((0..more).map(|i| format!("more{i}")));
         let n_plain = vocab.len();
         vocab.extend(["<|im_start|>", "<|im_end|>", "<think>"].map(String::from));
         let v: Vec<&str> = vocab.iter().map(String::as_str).collect();
@@ -2004,10 +2019,10 @@ pub(crate) mod tests {
             .u32("qwen3.context_length", 128)
             .u32("qwen3.embedding_length", hidden as u32)
             .u32("qwen3.block_count", 1)
-            .u32("qwen3.feed_forward_length", 8)
-            .u32("qwen3.attention.head_count", 2)
-            .u32("qwen3.attention.head_count_kv", 1)
-            .u32("qwen3.attention.key_length", 2)
+            .u32("qwen3.feed_forward_length", inter as u32)
+            .u32("qwen3.attention.head_count", heads as u32)
+            .u32("qwen3.attention.head_count_kv", kv as u32)
+            .u32("qwen3.attention.key_length", head as u32)
             .f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
             .f32("qwen3.rope.freq_base", 1_000_000.0)
             .s("tokenizer.ggml.model", "gpt2")
@@ -2031,15 +2046,17 @@ pub(crate) mod tests {
         push("output_norm.weight", vec![hidden], &norm);
         push("blk.0.attn_norm.weight", vec![hidden], &vec![1.0; h]);
         push("blk.0.ffn_norm.weight", vec![hidden], &vec![1.0; h]);
-        push("blk.0.attn_q_norm.weight", vec![2], &[1.0; 2]);
-        push("blk.0.attn_k_norm.weight", vec![2], &[1.0; 2]);
-        push("blk.0.attn_q.weight", vec![hidden, 4], &w(4 * h, 0.25));
-        push("blk.0.attn_k.weight", vec![hidden, 2], &w(2 * h, 0.25));
-        push("blk.0.attn_v.weight", vec![hidden, 2], &w(2 * h, 0.5));
-        push("blk.0.attn_output.weight", vec![4, hidden], &w(4 * h, 0.5));
-        push("blk.0.ffn_gate.weight", vec![hidden, 8], &w(8 * h, 0.25));
-        push("blk.0.ffn_up.weight", vec![hidden, 8], &w(8 * h, 0.5));
-        push("blk.0.ffn_down.weight", vec![8, hidden], &w(8 * h, 0.125));
+        let (q, k, ff) = (heads * head, kv * head, inter);
+        let of = |rows: u64, scale: f32| w(rows as usize * h, scale);
+        push("blk.0.attn_q_norm.weight", vec![head], &vec![1.0; head as usize]);
+        push("blk.0.attn_k_norm.weight", vec![head], &vec![1.0; head as usize]);
+        push("blk.0.attn_q.weight", vec![hidden, q], &of(q, 0.25));
+        push("blk.0.attn_k.weight", vec![hidden, k], &of(k, 0.25));
+        push("blk.0.attn_v.weight", vec![hidden, k], &of(k, 0.5));
+        push("blk.0.attn_output.weight", vec![q, hidden], &of(q, 0.5));
+        push("blk.0.ffn_gate.weight", vec![hidden, ff], &of(ff, 0.25));
+        push("blk.0.ffn_up.weight", vec![hidden, ff], &of(ff, 0.5));
+        push("blk.0.ffn_down.weight", vec![ff, hidden], &of(ff, 0.125));
         let total = tensors.len();
         let mut out: Vec<Build> = (0..parts).map(|_| Build::new()).collect();
         for (i, o) in out.iter_mut().enumerate() {
@@ -2910,6 +2927,81 @@ pub(crate) mod tests {
         put(3, &tiny_parts(BF16, F32, 4)[3]);
         let e = File::open(&bad.join(split_name("t", 1, 3))).err().unwrap().to_string();
         assert!(e.contains("split.count is 4"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model whose matrices are Q4_K, Q6_K, Q4_0 and Q8_0 blocks (one mixed a product), held at the file's own size (src/gguf_held.rs): each matrix the loader
+    /// packs is, decoded, the decoded directory's bf16 words, and takes the bytes the plan counts; a matrix of another type beside one leaves its group decoded;
+    /// and a level that is not lossless packs the decoded words.
+    #[test]
+    fn a_model_held_at_the_files_size_is_the_decoded_one_and_what_the_plan_counts() {
+        use crate::gguf_quant as q;
+        use crate::weights::{pack_item_as, pack_item_map, Item, Layout};
+        let dir = temp("held");
+        // (four heads of 64 channels, a feed-forward of 512, 320 tokens: every matrix of 256 rows and columns or more)
+        let file = |ffn_down: u32| {
+            sized_model(1, 256, [4, 4, 64, 512, 59], &|name, x| {
+                let ty = match name {
+                    n if n.contains("norm") => return (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                    "token_embd.weight" | "blk.0.attn_v.weight" => q::Q6_K,
+                    "blk.0.ffn_gate.weight" => q::Q4_0,
+                    "blk.0.ffn_up.weight" => q::Q8_0,
+                    "blk.0.ffn_down.weight" => ffn_down,
+                    _ => q::Q4_K,
+                };
+                // (a type with no kernel: blocks of zero bytes)
+                if !matches!(ty, q::Q4_0 | q::Q8_0 | q::Q4_K | q::Q6_K) {
+                    let (values, size) = q::block(ty).unwrap();
+                    return (ty, vec![0; x.len() / values * size]);
+                }
+                (ty, crate::gguf_held::blocks(ty, x.len(), &mut (name.len() as u64 * 977)))
+            })
+            .remove(0)
+        };
+        for (name, down, whole) in [("held", q::Q6_K, true), ("part", q::Q5_K, false)] {
+            let path = dir.join(format!("{name}.gguf"));
+            std::fs::write(&path, file(down)).unwrap();
+            let made = materialize(&path, &dir.join("cache"), &|_| {}).unwrap_or_else(|r| panic!("{}", r.what));
+            let f = File::open(&path).unwrap();
+            let (g, (_, _, outs)) = (f.gguf.clone(), read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?)).unwrap());
+            let c = crate::runtime::config::ModelConfig::load(&made).unwrap();
+            let before = crate::weights::Config::load(&made).unwrap();
+            let said = crate::gguf_held::note(&made, Some(f), &g, &outs).expect("some of it is held");
+            assert_eq!(said.contains("decoded to bf16: "), !whole, "{said}");
+            let held = crate::gguf_held::of(&made).unwrap();
+            let sizes = crate::plan::sizing::dense_held(made.to_str().unwrap(), &c).unwrap();
+            let d = crate::runtime::describe::describe_config(&c).unwrap();
+            let low = crate::dynamic::split::lowered_described(&d, 1, 128).unwrap();
+            let ck = glyd_gpu::safetensors::Checkpoint::open(&made).unwrap();
+            let (mut bytes, mut n) = (0, 0);
+            for p in crate::pack::described(&d, &low).unwrap().0 {
+                let it = Item { members: p.parts.iter().map(|x| x.0.clone()).collect(), rows: p.rows(), cols: p.cols };
+                let ffn = it.members[0].contains(".mlp.");
+                let got = pack_item_as(&ck, &it, Layout::Tiered, &Default::default()).unwrap();
+                let words = |b: u32| matches!(got.words, crate::ffi::Words::Tiered { tiers, .. } if tiers[0] >> 24 == b);
+                assert_eq!(words(crate::fold::GGUF_TAG), whole || !ffn, "{:?}", it.members);
+                if words(crate::fold::GGUF_TAG) {
+                    let own = (got.data.len() + got.b1.len() + got.b2.len()) as u64;
+                    assert_eq!(held.item_bytes(&it.members, it.rows, it.cols), Some(own), "{:?}", it.members);
+                    (bytes, n) = (bytes + own, n + 1);
+                    let mut w = vec![0u16; it.rows * it.cols];
+                    assert!(crate::gguf_held::unpack(&got.data, &got.b1, it.rows, it.cols, &mut w));
+                    let want = crate::weights::item_words(&ck, &it).unwrap();
+                    assert!(w.into_iter().map(crate::gguf_held::plain).eq(want.into_iter().map(crate::gguf_held::plain)), "{:?}", it.members);
+                }
+                let (a, b) = (pack_item_as(&ck, &it, Layout::Int6, &Default::default()).unwrap(), pack_item_map(&ck, &it, Layout::Int6, &|_| {}).unwrap());
+                assert!(a.data == b.data && a.b1 == b.b1);
+            }
+            assert!(n > 0 && sizes.all.1 == bytes && sizes.layers[0].1 < bytes);
+            // (the plan's weights: the same bytes in the place of the lossless layout's)
+            let (bits, with) = (crate::plan::sizing::weights(&before, Layout::Tiered), crate::weights::Config { held: Some(sizes.clone()), ..before.clone() });
+            assert!(crate::plan::sizing::weights(&with, Layout::Tiered) < bits);
+            assert_eq!(crate::plan::sizing::weights(&with, Layout::Int6), crate::plan::sizing::weights(&before, Layout::Int6));
+            // (and the dynamic route's table: each tensor held at its own bytes, the others as they were)
+            let table = crate::sizes::Table::from_dir(&made).unwrap();
+            let own = held.table(&table, true);
+            assert!(table.rows.iter().zip(&own.rows).all(|(a, b)| a.name == b.name && (a == b || (b.bytes < a.bytes && b.dtype.starts_with('Q')))));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

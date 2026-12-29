@@ -30,7 +30,22 @@ route table (`glyd-engine/src/fold.rs`, folded from the GPU library by R17 and c
 | grouped experts, packed layouts | `mma_moe`, `mma12_moe` (the library), the expert store's placed product | CUTLASS grouped GEMM, Marlin MoE: neither reads the layouts | A100 and H100 records: `a100-moe-v028-2026-10-03`, `h100-moe-v028-2026-10-03` (own only) | own |
 | FP8 (the lossless FP8 format) | `f8_linear`, `f8_moe` (mma.sync e4m3, SM89+) | CUTLASS FP8 blockwise (plain FP8 only), DeepGEMM (compiles at run time: unsuitable) | `fp8-linear-2026-10-05`, `fp8-kernels-2026-10-05` (own only) | own: the format is Glyd's |
 | sampling (top-k candidates) | `ModelStep::top`, the top-k kernels | FlashInfer sampling | not measured | own |
-| Blackwell (SM100, SM120) dense, FP8, NVFP4 products | mma.sync (no tcgen05, no block-scaled FP4 MMA) | CUTLASS's tcgen05 kernels, FlashInfer | not measured: no Blackwell GPU on the runner | not decided; M3 (V7a #254, F6 #181) |
+| Blackwell (SM100, SM120) dense, FP8, NVFP4 products | mma.sync (no tcgen05); on SM120 the block-scaled FP4 MMA for a release's NVFP4 and MXFP4 matrices whose config asks for FP4 inputs, off by default, run on no such GPU yet (below) | CUTLASS's tcgen05 kernels, FlashInfer | not measured: no Blackwell GPU on the runner | not decided; M3 (V7a #254, F6 #181) |
+
+## FP4 blocks as released (consumer Blackwell)
+
+`kernels/fp4_blocks.cu` multiplies a release's NVFP4 and MXFP4 matrices, dense and a layer's experts, by the block-scaled FP4 `mma.sync` of SM120, with the
+codes and scales of the release in place of the bf16 they decode to (`src/fp4_held.rs`). That instruction takes FP4 on both sides, so the input of each product
+is rounded to the same form: another arithmetic than the 16-bit path's, and the one the release's config asks for. It is offered only there
+(`fp4_held::asks`: compressed-tensors' `input_activations` in the weights' own form, ModelOpt's `NVFP4`); a release whose weights alone are quantized keeps
+the 16-bit path.
+
+- **On:** a development build with `120f` in place of `120` in `GLYD_ENGINE_ARCHS` (CUDA 12.9 or newer), run with `GLYD_ENGINE_FP4=blocks` on a GPU of compute capability
+  12.0 or 12.1. Everywhere else the switch says why it is not taken, and the matrices decode as before. No release has it, and no other target's kernels change.
+- **Held:** matrices with rows and columns in multiples of 64, at the lossless level, whole on one GPU; a layer's experts all or none. Embeddings, routers,
+  stacks stored as one tensor, an expert cache's places and layers cut across GPUs keep the 16-bit path (the last is refused with the reason).
+- **Not run yet:** no Blackwell GPU has run it. `glyd-engine foldcheck --only MXFP4` holds its products to the values' own, made on the host, on the first one that does.
+- **Not there:** the data-centre parts (SM100, SM103), whose instruction is another one (`tcgen05.mma`, #192).
 
 ## Integrating a library
 

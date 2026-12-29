@@ -797,6 +797,7 @@ mod tests {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         };
         let m = Moe {
             router,

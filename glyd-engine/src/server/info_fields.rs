@@ -111,6 +111,7 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("load.lock_refused_bytes", V(7)),
     ("load.locked_bytes", V(7)),
     ("load.mode", V(7)),
+    ("load.parts", Added),
     ("load.pinned_bytes", V(7)),
     ("load.streamed", Added),
     ("load.uncached", V(7)),
@@ -183,6 +184,13 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("tool_calls.result_marks", V(17)),
     ("tool_calls.row", V(5)),
     ("tool_calls.strict", V(5)),
+    ("weights.can_update", Added),
+    ("weights.failed", Added),
+    ("weights.paused", Added),
+    ("weights.updated_at", Added),
+    ("weights.updates", Added),
+    ("weights.updating", Added),
+    ("weights.version", Added),
 ];
 
 /// `info_version`: the last version raised by hand, and one for each field added since.

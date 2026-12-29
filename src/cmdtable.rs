@@ -194,50 +194,59 @@ impl Cmd {
 /// The flags more than one command takes, or that the config file or the environment sets: each with what it means wherever it is taken and the commands that
 /// take it, in the order of the names.
 pub const FLAGS: &[Flag] = &[
-    Flag::new("access-log", "", "a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id").global("off").on(&["serve"]),
+    Flag::new("access-log", "", "a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id").global("off").on(&["serve", "render"]),
     Flag::new("admission-aging", "SECS", "with an --admission-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it").model("10").on(&["serve", "service"]),
     Flag::new("admission-order", "ORDER", "the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest-prefill-first, the fewest prompt tokens not found there first (SGLang's policies)").model("fcfs").on(&["serve", "service"]),
     Flag::new("all", "", "everything: not only what is downloaded or loaded, or this GPU's alone").on(&["ls", "stop", "backend"]),
     Flag::new("allow-pull", "", "the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path").global("off").on(&["service"]),
     Flag::new("allow-remote-manage", "", "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)").global("off").on(&["service"]),
     Flag::new("allow-unsigned-local", "", "the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still").global("off").on(&["service"]),
-    Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none").on(&["serve", "service"]),
+    Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none").on(&["serve", "render", "service"]),
     Flag::new("allowed-media-domains", "LIST", "the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's").model("none: any public host").on(&["serve", "service"]),
-    Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none").on(&["serve", "service"]),
-    Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)").on(&["serve"]),
+    Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none").on(&["serve", "render", "service"]),
+    Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)").on(&["serve", "render"]),
     Flag::new("batch-wait-timeout-ms", "N", "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("busy-timeout", "SECS", "a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never").global("0 (never)").on(&["service"]),
-    Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none").also(&["chat-template-file"]).model("the model's own template").on(&["run", "serve", "batch", "service"]),
-    Flag::new("chat-template-kwargs", "JSON", "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key").also(&["default-chat-template-kwargs"]).model("none").on(&["serve", "batch", "service"]),
+    Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none").also(&["chat-template-file"]).model("the model's own template").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("chat-template-kwargs", "JSON", "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key").also(&["default-chat-template-kwargs"]).model("none").on(&["serve", "render", "batch", "service"]),
     Flag::new("cluster", "SPEC", "plan for the machines of a glyd cluster before they are joined: each machine's free GPU memory in GiB, with its free computer memory after a colon where known (16,16,24 or 16:32,24:64); each machine's layers and bytes are printed").on(&["fit"]),
     Flag::new("collectives", "WHICH", "for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own").global("own").on(&["run", "serve", "batch", "fit"]),
-    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
+    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config", "mcp"]),
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
     Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
-    Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
-    Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
+    Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "render", "service"]),
+    Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "render", "service"]),
     Flag::new("embed-batch-wait", "MS", "the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once").model("0").on(&["serve", "service"]),
-    Flag::new("enable-force-include-usage", "", "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)").model("off").on(&["serve", "service"]),
-    Flag::new("enable-log-outputs", "", "a line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag)").global("off").on(&["serve"]),
-    Flag::new("enable-log-requests", "", "a line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag)").global("off").on(&["serve"]),
+    Flag::new("enable-force-include-usage", "", "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)").model("off").on(&["serve", "render", "service"]),
+    Flag::new("enable-log-outputs", "", "a line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag)").global("off").on(&["serve", "render"]),
+    Flag::new("enable-log-requests", "", "a line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag)").global("off").on(&["serve", "render"]),
+    Flag::new("engine-api", "", "answer glyd render: the token-level routes it sends its requests to, GET /v1/glyd/engine and POST /v1/glyd/engine/generate, guarded by the server's key; an address other computers reach needs that key or --tls-client-auth required, whatever else is given").on(&["serve"]),
     Flag::new("exact-replies", "", "a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md)").model("off").on(&["run", "serve", "batch", "service", "fit", "prepare"]),
-    Flag::new("fingerprint-mode", "MODE", "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)").model("full").on(&["serve", "service"]),
-    Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none").on(&["serve", "service"]),
+    Flag::new("expert-copies", "N", "experimental, with --wide-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU").model("0").on(&["serve", "fit"]),
+    Flag::new("expert-counts", "FILE", "experimental, with --wide-experts: the file of how often each expert is chosen: the experts and their copies are placed by it at the start, and the leader adds this run's counts to it at its end (it is made where it is not there; not given, every expert counts alike)").on(&["serve"]),
+    Flag::new("fingerprint-mode", "MODE", "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)").model("full").on(&["serve", "render", "service"]),
+    Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none").on(&["serve", "render", "service"]),
     Flag::new("first-token-target", "X", "a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503").model("none").on(&["serve", "service"]),
-    Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
+    Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("goal", "WORD", "what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)").model("the highest level that loads").on(&["run", "serve", "fit"]),
+    Flag::new("group-interface", "NAME", "with --group-leader, the network interface NCCL sends the GPUs' slices over, not encrypted: one on a private network").on(&["serve"]),
+    Flag::new("group-leader", "HOST:PORT", "experimental: every layer across the GPUs of several machines (Linux, NCCL), each running this command; the address of the one that leads and has the server").on(&["serve"]),
+    Flag::new("group-rank", "N", "with --group-leader, which of the machines this one is: 0 leads").on(&["serve"]),
+    Flag::new("group-secret", "FILE", "with --group-leader, the file every machine of the group holds the same copy of (32 characters or more, this account's alone to read): the keys of the machines' encrypted channel are made of it").on(&["serve"]),
+    Flag::new("group-size", "N", "with --group-leader, how many machines the group has: 2 to 16").on(&["serve"]),
     Flag::new("grpc-port", "N", "also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate").global("none").on(&["serve"]),
-    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["serve", "service", "connect", "broker"]),
+    Flag::new("handover", "ADDRESS", "the address of this computer that a server with --role prompts listens on for the prompts it reads, and one with --role answers asks: 127.0.0.1:8100").model("none").on(&["serve"]),
+    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["serve", "service", "connect", "broker", "render"]),
     Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare"]),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "bench"]),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
-    Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "service"]),
-    Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "service"]),
+    Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "render", "service"]),
+    Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "render", "service"]),
     Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
-    Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "service"]),
+    Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "render", "service"]),
     Flag::new("kv-events-replay", "ENDPOINT", "send the cache's events again to a router that asks, on a ZeroMQ ROUTER socket (vLLM's replay socket): the batches from the number it gives on, after all that the cache held before the first of them still kept: tcp://*:5558. Beside --kv-events-zmq, and like it without authentication: whoever reaches it reads the tokens of every prompt in the cache")
         .model("none")
         .on(&["serve"]),
@@ -257,19 +266,19 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("lora-dir", "DIR", "the directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start").on(&["serve"]),
     Flag::new("lora-min-slot-ms", "MS", "with --max-loras below the adapters given, the least time an adapter stays in its GPU slot once copied there, so that the slots change at most --max-loras times in that time whatever the requests ask (500 where it is not set)").on(&["serve", "batch"]),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on").on(&["fit", "doctor", "bench"]),
-    Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413").also(&["payload-limit"]).model("16777216 (16 MiB)").on(&["serve", "service"]),
-    Flag::new("max-body-bytes-per-address", "N", "the most bytes of request bodies one client address may hold at once while they are read (the server holds 1 GiB in all): past it 503; 0: no share, for a proxy that is every client's one address").global("268435456 (256 MiB)").on(&["serve"]),
+    Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413").also(&["payload-limit"]).model("16777216 (16 MiB)").on(&["serve", "render", "service"]),
+    Flag::new("max-body-bytes-per-address", "N", "the most bytes of request bodies one client address may hold at once while they are read (the server holds 1 GiB in all): past it 503; 0: no share, for a proxy that is every client's one address").global("268435456 (256 MiB)").on(&["serve", "render"]),
     Flag::new("max-client-answer-bytes", "N", "the most bytes one embedding, rerank, score or classify answer may come to, estimated before it runs (every vector at its longest as JSON): past it 413; what an answer holds counts in its address's share of request bodies (--max-body-bytes-per-address) until it is written").model("134217728 (128 MiB)").on(&["serve", "service"]),
     Flag::new("max-client-batch-size", "N", "the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413").model("2048 (OpenAI's embeddings API's)").on(&["serve", "service"]),
     Flag::new("max-client-batch-tokens", "N", "the most tokens of one embedding, rerank, score or classify request's inputs together: past it 413").model("300000 (OpenAI's embeddings API's)").on(&["serve", "service"]),
-    Flag::new("max-concurrent-requests", "N", "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits").model("none (TGI's is 128)").on(&["serve", "service"]),
-    Flag::new("max-connections-per-address", "N", "the most connections one client address may hold open at once: past it 503 while other addresses are served; 0: no share, for a proxy or load balancer that is every client's one address").global("a quarter of the connections, at least 16").on(&["serve", "service"]),
+    Flag::new("max-concurrent-requests", "N", "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits").model("none (TGI's is 128)").on(&["serve", "render", "service"]),
+    Flag::new("max-connections-per-address", "N", "the most connections one client address may hold open at once: past it 503 while other addresses are served; 0: no share, for a proxy or load balancer that is every client's one address").global("a quarter of the connections, at least 16").on(&["serve", "render", "service"]),
     Flag::new("max-cpu-loras", "N", "the LoRA adapters kept in the computer's memory, ready for the GPU's slots (vLLM's flag): one used longest ago is let go past it and read again from its directory when a request asks for it; never fewer than --max-loras (every adapter given where it is not set)").on(&["serve", "batch"]),
     Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)").on(&["serve", "service"]),
-    Flag::new("max-in-flight", "N", "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After").model("8192").on(&["serve", "service"]),
+    Flag::new("max-in-flight", "N", "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After").model("8192").on(&["serve", "render", "service"]),
     Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2").on(&["service"]),
-    Flag::new("max-log-len", "N", "the most characters of a body --enable-log-requests and --enable-log-outputs say (vLLM's flag)").global("2048").on(&["serve"]),
-    Flag::new("max-logprobs", "N", "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served").model("20").on(&["serve", "batch", "service"]),
+    Flag::new("max-log-len", "N", "the most characters of a body --enable-log-requests and --enable-log-outputs say (vLLM's flag)").global("2048").on(&["serve", "render"]),
+    Flag::new("max-logprobs", "N", "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served").model("20").on(&["serve", "render", "batch", "service"]),
     Flag::new("max-long-partial-prefills", "N", "the most prompts longer than --long-prefill-token-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)").model("none").on(&["serve", "service"]),
     Flag::new("max-loras", "N", "the LoRA adapters on the GPU at once (vLLM's flag): the rows of one step run with at most this many, and a request whose adapter would pass them waits while others run (every adapter given where it is not set)").on(&["serve", "batch"]),
     Flag::new("max-num-active-seqs", "N", "the most sequences let in to run at once, below --users, which sizes the step (vLLM's flag): the others wait their turn").model("--users").on(&["serve", "service"]),
@@ -278,50 +287,51 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("max-queued-tokens", "N", "the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503").also(&["max-num-queued-tokens"]).model("none").on(&["serve", "service"]),
     Flag::new("media-allow-private-urls", "", "fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server").model("off: only public addresses are fetched").on(&["serve", "service"]),
     Flag::new("media-memory", "N", "the most bytes decoding a request's images and clips of audio may hold at once, all requests together (each item takes what its header says its decoding holds before it is decoded; a caller, by the address it connects from, a quarter of it): an item past a caller's share 413, one that finds no room in 10 s 429").model("a quarter of the computer's memory, at most 4294967296 (4 GiB)").on(&["serve", "service"]),
-    Flag::new("metrics-no-auth", "", "answer /metrics without the API key, for a router or a scraper that sends none (llm-d reads the metrics so); the key guards the rest as before. The metrics hold counts, times and the model's name, no text of a request").global("off").on(&["serve"]),
-    Flag::new("min-p", "X", "the default min_p of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
-    Flag::new("min-read-rate", "BYTES", "the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer").global("65536 (64 KiB a second)").on(&["serve"]),
+    Flag::new("metrics-no-auth", "", "answer /metrics without the API key, for a router or a scraper that sends none (llm-d reads the metrics so); the key guards the rest as before. The metrics hold counts, times and the model's name, no text of a request").global("off").on(&["serve", "render"]),
+    Flag::new("min-p", "X", "the default min_p of a request that names none").model("0").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("min-read-rate", "BYTES", "the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer").global("65536 (64 KiB a second)").on(&["serve", "render"]),
     Flag::new("models-memory-margin", "N", "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)").global("768").on(&["service"]),
     Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
-    Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "batch", "service"]),
-    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
+    Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
     Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080").model("none").on(&["serve"]),
-    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service, 11435 for glyd broker").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect", "broker"]),
+    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve and glyd render, 11434 for glyd service, 11435 for glyd broker").on(&["run", "serve", "render", "ps", "stop", "kv", "service", "bench", "connect", "broker", "mcp"]),
     Flag::new("prefill-schedule-interval", "N", "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token").model("1 (every round)").on(&["serve", "service"]),
-    Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
+    Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("priority-scheduling-preemption-threshold", "N", "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)").model("none (only for room)").on(&["serve", "service"]),
-    Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)").on(&["run", "serve", "batch", "service"]),
-    Flag::new("reasoning-budget-message", "TEXT", "a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as \"Let me answer now.\"").model("none").on(&["serve", "service"]),
-    Flag::new("reasoning-effort-map", "JSON", "what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}})").model("none").on(&["serve", "service"]),
-    Flag::new("repetition-penalty", "X", "the default repetition_penalty of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "batch", "service"]),
+    Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("reasoning-budget-message", "TEXT", "a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as \"Let me answer now.\"").model("none").on(&["serve", "render", "service"]),
+    Flag::new("reasoning-effort-map", "JSON", "what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}})").model("none").on(&["serve", "render", "service"]),
+    Flag::new("repetition-penalty", "X", "the default repetition_penalty of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("rerank-answer", "FORM", "how a reranker answers a request with documents: jina (Jina's, Cohere's and vLLM's object) or sglang (SGLang's bare list of score, document, index and meta_info)").model("jina").on(&["serve"]),
-    Flag::new("responses-store", "N", "the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none (keeping users' conversations is the operator's choice)").model("0 (none kept)").on(&["serve", "service"]),
-    Flag::new("responses-store-bytes", "N", "the most bytes of text the kept responses hold, the one used longest ago going first").model("268435456 (256 MiB)").on(&["serve", "service"]),
-    Flag::new("responses-store-ttl", "TIME", "how long a kept response stays once it is not used: 90s, 30m, 2h, never").model("30m").on(&["serve", "service"]),
-    Flag::new("return-tokens-as-token-ids", "", "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id").model("off").on(&["serve", "service"]),
+    Flag::new("responses-store", "N", "the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none (keeping users' conversations is the operator's choice)").model("0 (none kept)").on(&["serve", "service", "render"]),
+    Flag::new("responses-store-bytes", "N", "the most bytes of text the kept responses hold, the one used longest ago going first").model("268435456 (256 MiB)").on(&["serve", "service", "render"]),
+    Flag::new("responses-store-ttl", "TIME", "how long a kept response stays once it is not used: 90s, 30m, 2h, never").model("30m").on(&["serve", "service", "render"]),
+    Flag::new("return-tokens-as-token-ids", "", "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id").model("off").on(&["serve", "service", "render"]),
+    Flag::new("role", "ROLE", "what this server does of a model served by two processes on this computer: prompts (it reads them for the other), answers (it has the clients, and writes) or both. New; --handover says where the two meet").model("both").on(&["serve"]),
     Flag::new("running-timeout", "SECS", "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
-    Flag::new("samplers", "LIST", "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)").also(&["sampling-seq", "sampler-seq"]).model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)").on(&["run", "serve", "batch", "service"]),
-    Flag::new("scheduling-policy", "POLICY", "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first").model("fcfs").on(&["serve", "service"]),
-    Flag::new("served-model-name", "NAME[,NAME...]", "the name the model is served by, in place of the one it was given: in every answer, the model list and /v1/glyd/info; names after the first are listed as other names of it").model("the model as given").on(&["serve"]),
+    Flag::new("samplers", "LIST", "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)").also(&["sampling-seq", "sampler-seq"]).model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("scheduling-policy", "POLICY", "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first").model("fcfs").on(&["serve", "render", "service"]),
+    Flag::new("served-model-name", "NAME[,NAME...]", "the name the model is served by, in place of the one it was given: in every answer, the model list and /v1/glyd/info; names after the first are listed as other names of it").model("the model as given").on(&["serve", "render"]),
     Flag::new("share-weights", "", "give this model's files to other computers that load it, at /v1/glyd/weights: the packed weights out of the GPU's memory, the rest from the files. They read them with --load-mode stream, by this server's address or from a broker (--weights-broker). The route takes a key of its own, GLYD_WEIGHTS_KEY in the environment, and not the server's API key; an address that other computers reach needs one").on(&["serve"]),
     Flag::new("sleep-idle-seconds", "SECS", "give the GPU memory back once this long has passed with no request, and take it again at the next (llama.cpp's flag); the status routes do not count; -1: never").model("-1 (never)").on(&["serve"]),
     Flag::new("sleep-level", "N", "how deep the server sleeps by itself: 1, its KV cache leaves the GPU; 2, its weights with it, their files held in the computer's memory").model("2; 1 with --lora-dir or --with").on(&["serve"]),
     Flag::new("sleep-memory", "GIB", "the computer's memory that holds the weight files of models unloaded for being idle, so that the next request for one loads it from memory and not the disk (the longest asleep gives way); 0: none").global("0").on(&["service"]),
-    Flag::new("sse-keep-alive-interval", "SECS", "the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none").model("1").on(&["serve", "service"]),
+    Flag::new("sse-keep-alive-interval", "SECS", "the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none").model("1").on(&["serve", "render", "service"]),
     Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal").on(&["run", "serve"]),
     Flag::new("stop-timeout", "SECS", "how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once").global("0").on(&["service"]),
-    Flag::new("stream-interval", "N", "the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N").model("1").on(&["serve", "service"]),
-    Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1").on(&["run", "serve", "batch", "service"]),
-    Flag::new("tls-cert", "FILE", "serve HTTPS with this certificate (PEM, the server's first, then its chain): read again on SIGHUP and when the file changes, for the connections that come after").global("none: plain HTTP").on(&["serve", "service"]),
-    Flag::new("tls-client-auth", "MODE", "the clients' certificates: off, optional (checked where one is shown) or required (a client without one the authority signed is refused at the handshake)").global("required with --tls-client-ca, else off").on(&["serve", "service"]),
-    Flag::new("tls-client-ca", "FILE", "the authority (PEM) the clients' certificates are checked against").global("none").on(&["serve", "service"]),
-    Flag::new("tls-handshakes-per-address", "N", "the most TLS handshakes in flight at once from one address (1,024 in all; at that bound the oldest gives way to a newcomer); 0: no bound of an address's, for a proxy that passes TLS through and is every client's address").global("32").on(&["serve", "service"]),
-    Flag::new("tls-key", "FILE", "the private key (PEM) of --tls-cert's certificate").global("none").on(&["serve", "service"]),
-    Flag::new("tool-strict", "LEVEL", "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)").model("forced").on(&["serve", "batch", "service"]),
-    Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0").on(&["run", "serve", "batch", "service"]),
-    Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "batch", "service"]),
+    Flag::new("stream-interval", "N", "the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N").model("1").on(&["serve", "render", "service"]),
+    Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("tls-cert", "FILE", "serve HTTPS with this certificate (PEM, the server's first, then its chain): read again on SIGHUP and when the file changes, for the connections that come after").global("none: plain HTTP").on(&["serve", "render", "service"]),
+    Flag::new("tls-client-auth", "MODE", "the clients' certificates: off, optional (checked where one is shown) or required (a client without one the authority signed is refused at the handshake)").global("required with --tls-client-ca, else off").on(&["serve", "render", "service"]),
+    Flag::new("tls-client-ca", "FILE", "the authority (PEM) the clients' certificates are checked against").global("none").on(&["serve", "render", "service"]),
+    Flag::new("tls-handshakes-per-address", "N", "the most TLS handshakes in flight at once from one address (1,024 in all; at that bound the oldest gives way to a newcomer); 0: no bound of an address's, for a proxy that passes TLS through and is every client's address").global("32").on(&["serve", "render", "service"]),
+    Flag::new("tls-key", "FILE", "the private key (PEM) of --tls-cert's certificate").global("none").on(&["serve", "render", "service"]),
+    Flag::new("tool-strict", "LEVEL", "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)").model("forced").on(&["serve", "render", "batch", "service"]),
+    Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0").on(&["run", "serve", "render", "batch", "service"]),
+    Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("uds", "PATH", "listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); --host, --port and --ollama-port are not used, and TLS, --with and Windows are refused").on(&["serve"]),
     Flag::new("users", "N", "how many users the server holds at once").model("4").on(&["serve", "batch", "service", "fit", "bench"]),
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
@@ -329,7 +339,9 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
     Flag::new("weights-address", "URL", "this server's address as other computers reach it, told to the broker of --weights-broker: http://HOST:PORT (from --host and --port where they say it)").on(&["serve"]),
     Flag::new("weights-broker", "URL", "the glyd broker at URL (http://HOST:11435): with --share-weights it is told that this server has the model, and with --load-mode stream it is asked who has it, and the weights are read from those servers first").on(&["run", "serve", "batch"]),
-    Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve"]),
+    Flag::new("weights-dir", "DIR", "the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off").model("none").on(&["serve"]),
+    Flag::new("wide-experts", "", "experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level").model("off").on(&["serve", "fit"]),
+    Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve", "render"]),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "batch", "prepare"]),
 ];
 
@@ -572,16 +584,30 @@ pub const CMDS: &[Cmd] = &[
         name: "fit",
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
-        detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
+        detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer. \
+                 --fleet answers how many replicas a workload needs, and on which of the GPU types of --offer (the names --machine takes): the requests a second, the tokens of a request \
+                 and the targets in, the replicas, the GPUs and level of each and its users out. Each figure is said to be measured (--measured) or predicted; no fleet is answered from a \
+                 prediction outside what the planner's own runs cover (exit 3).",
         flags: &[],
         own: &[
             DRAFT,
             EXPERT_CACHE,
+            Flag::new("fleet", "", "the replicas and the GPUs a workload needs, in place of one computer's plan: with --rate, --prompt-tokens, --output-tokens, --offer and a target"),
+            Flag::new("headroom", "X", "of --fleet: the share of what a replica carries that is kept free (0.3)"),
             HF_TOKEN,
+            Flag::new("itl-ms", "X", "of --fleet: the target for the mean time between a reply's tokens, in milliseconds"),
             LOSSY,
+            Flag::new("measured", "LIST", "of --fleet: NAME=WHERE for GPU types of --offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)"),
             NO_DRAFT,
+            Flag::new("offer", "LIST", "of --fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as --machine has them and the price yours, of one GPU an hour"),
+            Flag::new("output-tokens", "N", "of --fleet: the tokens a reply has"),
             PACK,
+            Flag::new("prompt-tokens", "N", "of --fleet: the tokens a request's prompt has"),
+            Flag::new("rate", "X", "of --fleet: the requests that come a second"),
+            Flag::new("shared-prefix", "X", "of --fleet: the share of a prompt's tokens that requests have in common and a replica's cache holds, 0 to 1 (0)"),
             SPLIT,
+            Flag::new("ttft-ms", "X", "of --fleet: the target for the time to a first token, in milliseconds"),
+            Flag::new("write-values", "FILE", "of --fleet: write the answer to FILE as values of the Helm chart, with the bounds and targets of its autoscaling"),
         ],
     },
     Cmd {
@@ -623,6 +649,21 @@ pub const CMDS: &[Cmd] = &[
                  restart the servers tell it again within a minute.",
         flags: &[],
         own: &[],
+    },
+    Cmd {
+        name: "render",
+        args: "[MODEL] --engine URL[,URL...]",
+        summary: "serve the API of glyd serve with the model running in other processes: the text here, the tokens there",
+        detail: "New. A server with the routes of glyd serve (OpenAI's, Anthropic's, the Responses API) that loads no model and needs no GPU: it holds the tokenizer, the \
+                 chat template and the readers of tool calls and reasoning, and sends each request's token ids to an engine, a glyd serve MODEL --engine-api of the same \
+                 release and the same model; another is refused by name. With several engines each request goes to the one that runs the fewest of this server's. \
+                 MODEL (a folder, or a name on the Hub) is left out where the engine says which it serves; the small files alone are downloaded. The engines' key \
+                 is given as GLYD_ENGINE_KEY; a client's own key is not passed on. Images, audio and LoRA adapters are refused here. The config file and the flags' \
+                 variables are not read. docs/serve-api.md says the rest.",
+        flags: &[],
+        own: &[
+            Flag::new("engine", "URL[,URL...]", "the engines, each by its scheme, host and port (http://10.0.0.5:8000): glyd serve started with --engine-api"),
+        ],
     },
     Cmd {
         name: "keeper",
@@ -858,6 +899,20 @@ pub const CMDS: &[Cmd] = &[
         ],
     },
     Cmd {
+        name: "mcp",
+        args: "",
+        summary: "the models of this computer as tools for a coding agent or a desktop app",
+        detail: "A tool server of the Model Context Protocol, which the agent starts itself and speaks with on its standard input and output; no port is opened. In Claude Code: \
+                 claude mcp add glyd -- glyd mcp. Its tools list the models that are here and that run, ask one, embed texts and plan a model. They reach this account's glyd \
+                 serve and background service (--port), download nothing, and unless a flag allows it read no file and neither start nor stop a model. A server with an API \
+                 key needs GLYD_API_KEY in the environment the agent gives glyd mcp.",
+        flags: &[],
+        own: &[
+            Flag::new("allow-start", "", "the tools may load a model through the background service, and unload one"),
+            Flag::new("images", "FOLDER", "the tools may send a PNG or JPEG of this folder, and of those in it, to a model that reads images"),
+        ],
+    },
+    Cmd {
         name: "code",
         args: "[MODEL] [-- WORDS] | --remove",
         summary: "a coding agent in this folder, on a model that runs on this computer",
@@ -1066,7 +1121,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("max"),
     DevFlag::value("maximum"),
     DevFlag::value("mb"),
-    DevFlag::value("measured"),
     DevFlag::value("minimum"),
     DevFlag::value("mirostat"),
     DevFlag::value("misses"),
@@ -1113,7 +1167,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("prefixes"),
     DevFlag::value("probe"),
     DevFlag::switch("prof"),
-    DevFlag::value("prompt-tokens"),
     DevFlag::value("prompts"),
     DevFlag::switch("prompts-first"),
     DevFlag::switch("public"),
@@ -1574,11 +1627,88 @@ pub fn config_schema() -> String {
     s.push_str("      \"additionalProperties\": false,\n      \"properties\": {\n");
     s.push_str(&props(false, "        "));
     s.push_str("\n      }\n    },\n    \"model\": {\n      \"type\": \"object\",\n      \"description\": \"A section for each model, by the name it is asked for (a short name, a Hub id; with :LEVEL for one level of it): its keys go over [global]'s for that model.\",\n");
-    s.push_str("      \"additionalProperties\": {\"$ref\": \"#/$defs/model\"}\n    }\n  },\n  \"$defs\": {\n    \"model\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"properties\": {\n");
+    s.push_str("      \"additionalProperties\": {\"$ref\": \"#/$defs/model\"}\n    },\n");
+    let rows = |keys: &[McpKey], pad: &str| -> String {
+        keys.iter()
+            .map(|k| format!("{pad}{}: {{{}, \"description\": {}}}", json_str(k.name), k.holds.1, json_str(&capital(k.text))))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    };
+    s.push_str("    \"mcp\": {\n      \"type\": \"object\",\n      \"description\": \"Tool servers (Model Context Protocol) whose tools the server offers the model and runs itself. Without this section there are none.\",\n");
+    s.push_str("      \"additionalProperties\": false,\n      \"properties\": {\n");
+    s.push_str(&rows(MCP_KEYS, "        "));
+    s.push_str(",\n        \"servers\": {\n          \"type\": \"object\",\n          \"description\": \"A section for each tool server, by the name its tools are told under: [mcp.servers.NAME].\",\n          \"additionalProperties\": {\n            \"type\": \"object\",\n            \"additionalProperties\": false,\n            \"properties\": {\n");
+    s.push_str(&rows(MCP_SERVER_KEYS, "              "));
+    s.push_str("\n            }\n          }\n        }\n      }\n    }\n  },\n  \"$defs\": {\n    \"model\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"properties\": {\n");
     s.push_str(&props(true, "        "));
     s.push_str("\n      }\n    }\n  }\n}\n");
     s
 }
+
+/// A key of `[mcp]` or of one of its servers' sections, which are no flags (glyd-engine/src/mcp.rs reads them): what it holds, in the page's words and in the
+/// schema's, and what holds where it is not given.
+struct McpKey {
+    name: &'static str,
+    holds: (&'static str, &'static str),
+    default: &'static str,
+    text: &'static str,
+}
+
+const fn mcp(name: &'static str, holds: (&'static str, &'static str), default: &'static str, text: &'static str) -> McpKey {
+    McpKey { name, holds, default, text }
+}
+
+const TEXT: (&str, &str) = ("a string", "\"type\": \"string\"");
+const TEXTS: (&str, &str) = ("a list of strings", "\"type\": \"array\", \"items\": {\"type\": \"string\"}");
+const TABLE: (&str, &str) = ("a table of strings", "\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}");
+const WHOLE: (&str, &str) = ("an integer", "\"type\": \"integer\"");
+
+const MCP_KEYS: &[McpKey] = &[
+    mcp("max_calls", WHOLE, "16", "the most calls run for one request, 1 to 1000"),
+    mcp("max_seconds", WHOLE, "300", "the seconds from a request's start in which its calls are run, 1 to 86400"),
+    mcp("max_bytes", WHOLE, "262144", "the most bytes of results one request's calls may bring, 1024 to 67108864"),
+];
+
+const MCP_SERVER_KEYS: &[McpKey] = &[
+    mcp(
+        "command",
+        TEXT,
+        "none",
+        "the program to start, which speaks the protocol on its standard input and output. A name is looked for in PATH; no shell reads it",
+    ),
+    mcp("args", TEXTS, "none", "the program's arguments, each as it is"),
+    mcp("env", TABLE, "none", "variables the program is given beside the few it always has (PATH, HOME, the language, the folder for temporary files)"),
+    mcp("pass_env", TEXTS, "none", "names of variables of Glyd's own environment that the program is given too; none that begins with GLYD_"),
+    mcp("cwd", TEXT, "Glyd's", "the directory the program is started in"),
+    mcp("url", TEXT, "none", "in place of a command: the address of a server that speaks the protocol over HTTP. A redirect is not followed"),
+    mcp("headers", TABLE, "none", "headers sent to that address with each message"),
+    mcp("token_env", TEXT, "none", "the variable of Glyd's environment that holds the token sent to that address (`Authorization: Bearer`)"),
+    mcp("tools", TEXTS, "no tool", "the names of the tools the model may call; `[\"*\"]` is every tool the server has"),
+    mcp("timeout", WHOLE, "30", "the seconds one call may take, 1 to 3600"),
+];
+
+const MCP_INTRO: &str = r#"
+## Tool servers: `[mcp]`
+
+New, and off unless this section is there. It lists tool servers (the Model Context Protocol) whose tools the server offers the model and runs itself:
+[Tools the server runs](guide/src/server-tools.md) says how. The keys are the file's alone, with no flag and no variable.
+
+```toml
+[mcp]
+max_calls = 8
+
+[mcp.servers.files]                 # its tools are told to the model as files__NAME
+command = "mcp-files"
+args = ["--read-only", "/srv/docs"]
+tools = ["search", "read"]
+
+[mcp.servers.tickets]
+url = "https://tickets.example.com/mcp"
+token_env = "TICKETS_TOKEN"
+tools = ["find"]
+```
+
+"#;
 
 /// `glyd config page`: the config file's page (docs/config.md is this text, and a test holds them equal): the rules in words, and the tables of keys, flags and
 /// environment variables from the table of flags.
@@ -1610,6 +1740,13 @@ pub fn config_page() -> String {
     for f in file_flags(true) {
         s.push_str(&format!("| `{}` | {} | {} |\n", f.key(), kind_words(f.kind()), cell(&capital(f.text))));
     }
+    s.push_str(MCP_INTRO);
+    s.push_str("| Key | Holds | Where nothing sets it | What |\n| :--- | :--- | :--- | :--- |\n");
+    for (at, keys) in [("", MCP_KEYS), ("servers.NAME.", MCP_SERVER_KEYS)] {
+        for k in keys {
+            s.push_str(&format!("| `{at}{}` | {} | {} | {} |\n", k.name, k.holds.0, cell(k.default), cell(&capital(k.text))));
+        }
+    }
     s.push_str("\n## Flags that the file does not set\n\nThese are a command line's or the environment's alone.\n\n| Flag | Environment | What |\n| :--- | :--- | :--- |\n");
     let taken = |f: &Flag| ["serve", "service"].iter().any(|c| f.on.contains(c));
     for f in FLAGS.iter().filter(|f| f.scope == Scope::None && taken(f) && f.name != "json") {
@@ -1621,8 +1758,8 @@ pub fn config_page() -> String {
 
 const CONFIG_INTRO: &str = r#"# The config file
 
-`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it can also be given as a flag or as an
-environment variable, and the file is never needed: with none, the commands start as they always have.
+`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it but the tool
+servers (`[mcp]`, below) can also be given as a flag or as an environment variable, and the file is never needed: with none, the commands start as they always have.
 
 ```toml
 [global]
@@ -1754,7 +1891,7 @@ pub fn man() -> String {
     for (c, t) in EXIT {
         s.push_str(&format!(".TP\n.B {c}\n{}\n", roff(t)));
     }
-    s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B GLYD_BACKEND\nThe package of GPU kernels to use (glyd backend list names them), not the one that scores highest.\n.TP\n.B GLYD_BACKENDS\nWhere fetched packages of GPU kernels are kept, in place of backends in the cache folder.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
+    s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_ENGINE_KEY\nThe key glyd render asks its engines with.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B GLYD_BACKEND\nThe package of GPU kernels to use (glyd backend list names them), not the one that scores highest.\n.TP\n.B GLYD_BACKENDS\nWhere fetched packages of GPU kernels are kept, in place of backends in the cache folder.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_CHECK\n1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_DOWNLOAD\n1 stops glyd run and glyd serve from downloading a newer release in the background when they find one (the notice is still said; glyd update downloads it).\n");
     s.push_str(".TP\n.B GLYD_NO_CRASH_RECORD\n1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \\-\\-report includes the latest.\n");
@@ -1851,7 +1988,7 @@ mod tests {
         }
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
-            ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect"),
+            ("fit", "port", "run, serve, ps, stop, kv, service, broker, render, bench, connect, mcp"),
             ("run", "users", "serve, service, fit, bench, batch"),
             ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
             ("ls", "lora", "serve, batch"),
@@ -1977,6 +2114,9 @@ mod tests {
         }
         for k in MODEL_KEYS {
             assert!(schema.contains(&format!("\"{}\": {{", k.name)) && page.contains(&format!("| `{}` |", k.name)), "{}", k.name);
+        }
+        for k in MCP_KEYS.iter().chain(MCP_SERVER_KEYS) {
+            assert!(schema.contains(&format!("\"{}\": {{", k.name)) && page.contains(&format!("{}` |", k.name)), "{}", k.name);
         }
         // (what a model's section may set is what a model's server takes or the service holds it by)
         let model: Vec<&str> = file_flags(true).map(|f| f.name).collect();

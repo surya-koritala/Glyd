@@ -303,6 +303,7 @@ impl Reading<'_> {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         };
         Ffn::Moe(Moe {
             router,

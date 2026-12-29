@@ -84,6 +84,18 @@ fn load_with(
         return crate::ffi::err(format!("{label}: {}", super::lower::past_whole(o.ctx, most, super::lower::whole_why(&kinds))));
     }
     let d = super::lower::dense(&kinds, eos, max_pos).map_err(|e| e.context(&label))?;
+    // (a model that writes in blocks runs lossless: no level has been made or checked on whole blocks)
+    if d.blocks.is_some() {
+        if let Some(l) = o.layout.filter(|l| !matches!(l, Layout::Tiered | Layout::Twelve)) {
+            return crate::ffi::err(format!("{label}: a text diffusion model at the {} level: it runs lossless alone (penguin)", crate::levels::name_of(l)));
+        }
+        if crate::hb_pack::HbDir::open(dir)?.is_some() {
+            return crate::ffi::err(format!("{label}: a text diffusion model at the hummingbird level: it runs lossless alone (penguin)"));
+        }
+        if caching.is_some() {
+            return crate::ffi::err(format!("{label}: a text diffusion model larger than the GPU: its weights run from the GPU's memory alone"));
+        }
+    }
     let st = part.unwrap_or_else(|| super::Stage::whole(d.layers.len()));
     // (its blocks of experts numbered as this stage's loader reads them, the stage's alone (`ModelDesc::staged`): a stage after the first read the whole
     // model's numbers into its own list of blocks and stopped, out of its bounds)
@@ -147,12 +159,7 @@ fn load_with(
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &glyd_gpu::safetensors::Checkpoint, level: crate::weights::Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {
-        super::experts::of_layers(&kinds, st.layers, 2)
-            .map(|(ix, moe, roles)| {
-                crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
-                super::experts::block(moe, roles, hidden, ck, level, (ix, &held))
-            })
-            .collect()
+        super::experts::blocks(super::experts::of_layers(&kinds, st.layers, 2), hidden, ck, level, &held)
     };
     let placing =
         super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };

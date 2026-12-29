@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use toktrie::{SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenizerEnv};
 
 /// What a reply must be.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Spec {
     /// Any JSON object (`response_format: json_object`).
     JsonObject,
@@ -161,18 +162,14 @@ impl Grammars {
     /// The grammar of a reply's tool calls in auto mode (`Calls`): `lark`, one call's block after its opening mark (`auto_grammar`), held from `open` to `close`; the
     /// special tokens the marks name (`ids`, `tools::Marks`) are found by their ids.
     pub fn calls(&self, lark: &str, open: &str, close: &str, ids: &[(String, u32)]) -> Result<Calls, String> {
-        let mut c = Calls {
-            grammar: self.compile(&Spec::Grammar(lark.to_string()))?,
-            open: Vec::new(),
-            close: Vec::new(),
-            env: self.factory.tok_env().clone(),
-            think: None,
-            started: false,
-            first: None,
-            ids: ids.to_vec(),
-        };
+        let mut c = self.calls_with(self.compile(&Spec::Grammar(lark.to_string()))?, Vec::new(), Vec::new(), ids.to_vec());
         (c.open, c.close) = (c.mark(open), c.mark(close));
         Ok(c)
+    }
+
+    /// `calls` of a grammar that is compiled and marks that are bytes already (`Calls::mark`), as a front that renders for this engine sends them.
+    pub fn calls_with(&self, grammar: Arc<Constraint>, open: Vec<u8>, close: Vec<u8>, ids: Vec<(String, u32)>) -> Calls {
+        Calls { grammar, open, close, env: self.factory.tok_env().clone(), think: None, started: false, first: None, ids }
     }
 
     /// The grammar `spec` compiled; an error in words where it cannot be (a schema with a feature llguidance does not do, a regular expression that does not parse).
@@ -225,7 +222,7 @@ impl Grammars {
             return Err(e.to_string());
         }
         m.reset().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Constraint { matcher: Mutex::new(m), ends: self.ends.clone(), vocab: self.vocab }))
+        Ok(Arc::new(Constraint { matcher: Mutex::new(m), ends: self.ends.clone(), vocab: self.vocab, spec: spec.clone() }))
     }
 }
 
@@ -234,6 +231,8 @@ pub struct Constraint {
     matcher: Mutex<Matcher>,
     ends: Vec<u32>,
     vocab: usize,
+    /// What it was compiled from: what an engine that runs the reply elsewhere compiles again (src/server/tokens.rs).
+    spec: Spec,
 }
 
 impl std::fmt::Debug for Constraint {
@@ -243,6 +242,11 @@ impl std::fmt::Debug for Constraint {
 }
 
 impl Constraint {
+    /// What it was compiled from.
+    pub fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
     /// A matcher at the start of the grammar, independent of the others; a worker makes it, and the first mask, at once (the prompt's prefill runs meanwhile).
     pub fn start(self: &Arc<Self>) -> Gram {
         self.start_with(Vec::new())
@@ -302,6 +306,11 @@ fn by_id(id: u32) -> Vec<u8> {
 }
 
 impl Calls {
+    /// The special tokens the marks name, each name with its id.
+    pub fn ids(&self) -> &[(String, u32)] {
+        &self.ids
+    }
+
     /// A token's text, a special token's too; a mark's special token (`ids`) as its id (`by_id`).
     pub fn bytes(&self, tok: u32) -> Vec<u8> {
         match self.ids.iter().find(|x| x.1 == tok) {
