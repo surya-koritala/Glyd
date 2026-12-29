@@ -73,7 +73,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The reading's version: a directory made by an earlier one is made again (`materialize`'s key).
-pub const VERSION: &str = "quantized-1";
+pub const VERSION: &str = "quantized-2";
 
 /// The file a directory made of a quantized checkpoint keeps of where it came from.
 const SOURCE: &str = "quantized-source.json";
@@ -579,11 +579,14 @@ pub struct MlxLayout {
     pub plus_one: Vec<String>,
     /// The parts of an mlx-vlm checkpoint left unread (its towers and projectors, by the first part of their names).
     pub towers: Vec<String>,
+    /// The convolutions of a tower that is read, stored with their channels last (`mlx_tower`), by the release's names: their stored shapes.
+    pub turned: BTreeMap<String, Vec<u64>>,
 }
 
 /// An MLX checkpoint's tensors `t` (its config `config`) under the names of its release, by the rules mlx-lm and mlx-vlm convert by, read backwards:
 /// mlx-vlm's text model `language_model.model.X` is the release's `model.language_model.X` and its head `language_model.lm_head` the release's
-/// `lm_head` (transformers' wrapper of a vision-language model), its towers and projectors (every tensor not under `language_model.`) left unread; a
+/// `lm_head` (transformers' wrapper of a vision-language model), its vision tower and projector (every tensor not under `language_model.`) the release's
+/// where each is one tensor of the tower its config describes (`mlx_tower`), else left unread, all of them; a
 /// stack of experts `P.switch_mlp.M.{weight,scales,biases}` [E, ...] is the release's experts one by one, `P.experts.{e}.M.*`, each the e-th part of
 /// the stack's bytes (as mlx-lm stacks them from transformers' names); a depthwise convolution `conv1d.weight` [C, K, 1] (MLX's channels last) is
 /// [C, 1, K], the same bytes; and a Qwen3.5-layout text model's offset norms are said (`plus_one`: `MLX_ONE_PLUS`). Every other name is the release's.
@@ -593,15 +596,13 @@ pub fn mlx_layout(config: &J, t: &Tensors) -> Result<MlxLayout, String> {
     let vlm = t.keys().any(|n| n.starts_with("language_model.model."));
     let text = config.get("text_config").and_then(|c| c.get("model_type")).or_else(|| config.get("model_type")).and_then(J::as_str).unwrap_or("");
     let mut l = MlxLayout::default();
+    let mut beside: Vec<&String> = Vec::new();
     for (name, (_, shape)) in t {
         let n = match (vlm, name.strip_prefix("language_model.")) {
             (false, _) => name.clone(),
             (true, Some(r)) => r.strip_prefix("model.").map_or_else(|| r.to_string(), |m| format!("model.language_model.{m}")),
             (true, None) => {
-                let first = name.split('.').next().unwrap_or("").to_string();
-                if !l.towers.contains(&first) {
-                    l.towers.push(first);
-                }
+                beside.push(name);
                 continue;
             }
         };
@@ -623,7 +624,84 @@ pub fn mlx_layout(config: &J, t: &Tensors) -> Result<MlxLayout, String> {
         }
         l.names.insert(n, MlxName { from: name.clone(), part: None, shape });
     }
+    match mlx_tower(&l.config(config), &beside, t) {
+        Some(tower) => {
+            for (n, from, shape) in tower {
+                let stored = &t[from].1;
+                if *stored != shape {
+                    l.turned.insert(n.clone(), stored.clone());
+                }
+                l.names.insert(n, MlxName { from: from.clone(), part: None, shape });
+            }
+        }
+        None => {
+            for name in beside {
+                let first = name.split('.').next().unwrap_or("").to_string();
+                if !l.towers.contains(&first) {
+                    l.towers.push(first);
+                }
+            }
+        }
+    }
     Ok(l)
+}
+
+/// The tensors `beside` the text model of an mlx-vlm checkpoint `t` (its config `config`) as its release's vision tower and projector: each one's name in the
+/// release, its stored name and its shape in the release. mlx-vlm drops the first parts of a name (`merger.X` of `model.merger.X`, `vit_merger.X` of
+/// `model.vision_tower.vit_merger.X`) and stores a convolution with its channels last. None where the config describes no vision tower, where the two do not
+/// have the same tensors one for one by that rule, or where a convolution's shape does not say which way it lies: nothing of a tower is guessed.
+fn mlx_tower<'a>(config: &J, beside: &[&'a String], t: &Tensors) -> Option<Vec<(String, &'a String, Vec<u64>)>> {
+    use crate::runtime::describe::Source;
+    if beside.is_empty() {
+        return None;
+    }
+    let c = crate::runtime::config::ModelConfig::parse(&config_made(config)).ok()?;
+    let roles = crate::runtime::describe::describe_config(&c).ok()?.vision?;
+    let mut wanted = std::collections::BTreeSet::new();
+    for (_, s) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+        let Source::Tensor(n) = s else { return None };
+        wanted.insert(n.as_str());
+    }
+    let mut out = Vec::new();
+    for from in beside {
+        let mut of = wanted.iter().filter(|w| w.strip_suffix(from.as_str()).is_some_and(|first| first.is_empty() || first.ends_with('.')));
+        let (Some(n), None) = (of.next(), of.next()) else { return None };
+        let (dtype, shape) = &t[*from];
+        let first = channels_first(shape).filter(|x| x == shape || floats(dtype, &[]).is_some())?;
+        out.push((n.to_string(), *from, first));
+    }
+    let named: std::collections::BTreeSet<&str> = out.iter().map(|o| o.0.as_str()).collect();
+    (named.len() == out.len() && named == wanted).then_some(out)
+}
+
+/// The shape a release gives a tower's tensor stored at `shape`: a convolution's (four dimensions or five: its outputs, its inputs, for five its frames, and a
+/// square) with its inputs second, whether it is stored so or with them last; None where its numbers fit both. Any other tensor's is its own.
+fn channels_first(shape: &[u64]) -> Option<Vec<u64>> {
+    let n = shape.len();
+    if !(4..=5).contains(&n) {
+        return Some(shape.to_vec());
+    }
+    match (shape[n - 3] == shape[n - 2], shape[n - 2] == shape[n - 1]) {
+        (false, true) => Some(shape.to_vec()),
+        (true, false) => Some([&shape[..1], &shape[n - 1..], &shape[1..n - 1]].concat()),
+        _ => None,
+    }
+}
+
+/// The values of a convolution stored at `stored`, its channels last, `size` bytes each, with its channels second.
+fn turned(bytes: &[u8], stored: &[u64], size: usize) -> Vec<u8> {
+    let (inputs, outputs) = (*stored.last().unwrap_or(&1) as usize, stored.first().copied().unwrap_or(1) as usize);
+    let cells = bytes.len() / (size * inputs * outputs).max(1);
+    let mut out = Vec::with_capacity(bytes.len());
+    for o in 0..outputs {
+        for i in 0..inputs {
+            for x in 0..cells {
+                let at = ((o * cells + x) * inputs + i) * size;
+                out.extend_from_slice(&bytes[at..at + size]);
+            }
+        }
+    }
+    out
 }
 
 /// The most experts a stack of switch layers may hold where the config does not say its count: more than any release has (the largest
@@ -764,12 +842,16 @@ fn viewed(s: &Scheme, config: &J, t: &Tensors, label: &str) -> Done<(J, Tensors,
     Ok((l.config(config), l.tensors(t), l.overrides(&mlx_overrides(config)), Some(l)))
 }
 
-/// `outs_with` of a checkpoint as `viewed` reads it, an MLX offset norm (`MlxLayout::plus_one`) made `From::LessOne`.
+/// `outs_with` of a checkpoint as `viewed` reads it, an MLX offset norm (`MlxLayout::plus_one`) made `From::LessOne`, and a tower's
+/// convolution stored with its channels last (`MlxLayout::turned`) `From::Turned`.
 fn outs_viewed(s: &Scheme, t: &Tensors, label: &str, own: &Overrides, l: Option<&MlxLayout>) -> Done<Option<Vec<Out>>> {
     let Some(mut o) = outs_with(s, t, label, own)? else { return Ok(None) };
     for x in o.iter_mut() {
         if x.from == From::Copy && l.is_some_and(|l| l.plus_one.contains(&x.name)) {
             x.from = From::LessOne;
+        }
+        if let (From::Copy, Some(stored)) = (&x.from, l.and_then(|l| l.turned.get(&x.name))) {
+            x.from = From::Turned(stored.clone());
         }
     }
     Ok(Some(o))
@@ -993,6 +1075,8 @@ pub enum From {
     Packed,
     /// A norm an MLX checkpoint stores as `1 + w` where the release keeps `w` (`MlxLayout::plus_one`): the stored values less one, in f32 (exact).
     LessOne,
+    /// A float convolution an MLX checkpoint stores with its channels last, at this shape (`MlxLayout::turned`): the same values, its channels second.
+    Turned(Vec<u64>),
     /// An MLX affine matrix of its own bits and group.
     Mlx {
         bits: u32,
@@ -1434,7 +1518,7 @@ pub fn decoded_with(config: &serde_json::Value, hf_quant: Option<&serde_json::Va
 
 /// What a command says the checkpoint holds (`AWQ INT4 (168 matrices)`).
 fn held(s: &Scheme, outs: &[Out]) -> String {
-    format!("{} ({} matrices)", s.name(), outs.iter().filter(|o| !matches!(o.from, From::Copy | From::LessOne)).count())
+    format!("{} ({} matrices)", s.name(), outs.iter().filter(|o| !matches!(o.from, From::Copy | From::LessOne | From::Turned(_))).count())
 }
 
 /// What the form `s` stores for each matrix, in words: the parts its readers compute a weight from (`said`).
@@ -1777,6 +1861,15 @@ fn copied(dtype: &str, dims: usize, bytes: Vec<u8>) -> (&'static str, Vec<u8>) {
     }
 }
 
+/// What the bytes of the tensor `o`, stored as `dtype`, are written as (`copied`), a convolution stored with its channels last turned.
+fn laid(o: &Out, dtype: &str, bytes: Vec<u8>) -> (&'static str, Vec<u8>) {
+    let (d, b) = copied(dtype, o.shape.len(), bytes);
+    match &o.from {
+        From::Turned(stored) => (d, turned(&b, stored, 2)),
+        _ => (d, b),
+    }
+}
+
 /// The small files of a checkpoint's directory the directory made keeps: every file but the weights, the config and the quantization's own files.
 fn kept(name: &str, size: u64) -> bool {
     const NOT: [&str; 4] = ["config.json", "quantize_config.json", "quant_config.json", "hf_quant_config.json"];
@@ -1928,10 +2021,14 @@ fn as_stored(o: &Out, t: &Tensors) -> Option<(u32, usize, String)> {
 }
 
 /// The bytes the matrices of `outs` that a run of the described model `d` holds take on the GPU as their files store them (`as_stored`; another matrix as
-/// the 16-bit copy has it): the embedding, the head where it is its own and every block's.
+/// the 16-bit copy has it): the embedding, the head where it is its own and every block's, and of a vision tower that is read the
+/// part a plan counts beside the text's weights (`sizes::classify`: a projector under a name of its own; the rest is a picture's, `plan::metal_shape`).
 fn held_as_stored(outs: &[Out], t: &Tensors, d: &crate::runtime::describe::Described) -> u64 {
+    let layers = d.desc.blocks.len();
+    let eyes = d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names());
+    let beside = eyes.filter(|n| crate::sizes::classify(n, layers) != crate::sizes::Part::Vision);
     let read: std::collections::BTreeSet<String> =
-        d.blocks.iter().flatten().flat_map(|(_, s)| s.names()).chain([d.embed.clone()]).chain(d.head.clone()).collect();
+        d.blocks.iter().flatten().flat_map(|(_, s)| s.names()).chain([d.embed.clone()]).chain(d.head.clone()).chain(beside).collect();
     outs.iter()
         .filter(|o| o.shape.len() >= 2 && read.contains(&o.name))
         .map(|o| match as_stored(o, t) {
@@ -2022,7 +2119,7 @@ impl Native {
 
     fn values(&self, o: &Out) -> Done<Vec<f32>> {
         let ck = &self.r.ck;
-        if !matches!(o.from, From::Copy | From::LessOne) {
+        if !matches!(o.from, From::Copy | From::LessOne | From::Turned(_)) {
             let v = decode(ck, &self.r.scheme, o, &self.label)?;
             return Ok(v.into_iter().map(|x| f32::from_bits((bf16_nearest(x) as u32) << 16)).collect());
         }
@@ -2031,7 +2128,7 @@ impl Native {
         let v = match o.from {
             From::LessOne => floats(&stored, &bytes).map(|v| v.into_iter().map(|x| x - 1.0).collect()),
             _ => {
-                let (d, b) = copied(&stored, o.shape.len(), bytes);
+                let (d, b) = laid(o, &stored, bytes);
                 floats(d, &b)
             }
         };
@@ -2186,7 +2283,7 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
             continue;
         }
         let bytes = match (&o.from, r.ck.get(&o.name)) {
-            (From::Copy, Some((_, t))) => copied(&t.dtype.clone(), o.shape.len(), get(&o.name)?).1,
+            (From::Copy | From::Turned(_), Some((_, t))) => laid(o, &t.dtype.clone(), get(&o.name)?).1,
             (From::LessOne, Some((_, t))) => {
                 let v = floats(&t.dtype, &get(&o.name)?).ok_or_else(|| refused(label, format!("{}: a norm stored as {}", o.name, t.dtype)))?;
                 v.iter().flat_map(|x| (x - 1.0).to_le_bytes()).collect()
@@ -2482,6 +2579,94 @@ fn resolve_model(a: &mut Args, plan: bool) -> Option<i32> {
             Some(r.code)
         }
     }
+}
+
+/// Whether a release's tensor is none of its text model's (`model.language_model.`, `lm_head`).
+#[cfg(feature = "dev")]
+fn beside_text(name: &str) -> bool {
+    !name.starts_with("model.language_model.") && !name.starts_with("lm_head.")
+}
+
+/// The release in `dir` as mlx-vlm converts it, in `out`: its names (`mlx_layout`), its convolutions' channels last, the norms of `MLX_ONE_PLUS` with their one, and
+/// the text model's products at 4 bits in groups of 64, each scale a power of two, so that a code's value is one of 16 bits. The tower's tensors `keep` takes
+/// alone. False where the release does not name its text model `model.language_model`: mlx-vlm's names of it are not known here.
+/// What the checks of an MLX checkpoint's images run on (`logitsmodel CASE DIR --servable --mlx OUT`): no release is converted by it.
+#[cfg(feature = "dev")]
+pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> crate::ffi::Result<bool> {
+    use crate::ffi::Error;
+    let io = |e: std::io::Error| Error(format!("{}: {e}", dir.display()));
+    let ck = Checkpoint::open(dir).map_err(io)?;
+    if !ck.names().any(|n| n.starts_with("model.language_model.layers.")) {
+        return Ok(false);
+    }
+    let mut c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(io)?).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    let text = c["text_config"]["model_type"].as_str().or(c["model_type"].as_str()).unwrap_or("").to_string();
+    let mut files: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+    for n in ck.names() {
+        let Some((_, t)) = ck.get(n) else { continue };
+        let bytes = ck.read(n).map_err(io)?;
+        let other = || Error(format!("{n}: stored as {}, where the form holds floats", t.dtype));
+        let dtype = ["BF16", "F32", "F16"].into_iter().find(|d| *d == t.dtype).ok_or_else(other)?;
+        if beside_text(n) {
+            if !keep(n) {
+                continue;
+            }
+            let from = n.find("vit_merger.").map_or_else(|| n.strip_prefix("model.").unwrap_or(n), |at| &n[at..]);
+            let (shape, size) = (&t.shape, if dtype == "F32" { 4 } else { 2 });
+            let last = shape.len() >= 4;
+            let (mut stored, mut b) = (shape.clone(), bytes);
+            if last {
+                let (outputs, inputs) = (shape[0] as usize, shape[1] as usize);
+                let cells = b.len() / size / outputs / inputs;
+                let at = |o: usize, x: usize, i: usize| ((o * inputs + i) * cells + x) * size;
+                b = (0..outputs * cells * inputs).flat_map(|k| b[at(k / inputs / cells, k / inputs % cells, k % inputs)..][..size].to_vec()).collect();
+                stored = [&shape[..1], &shape[2..], &shape[1..2]].concat();
+            }
+            files.push((from.to_string(), dtype, stored, b));
+            continue;
+        }
+        let to = n.strip_prefix("model.language_model.").map_or_else(|| format!("language_model.{n}"), |r| format!("language_model.model.{r}"));
+        let v = floats(dtype, &bytes).ok_or_else(other)?;
+        let one = MLX_ONE_PLUS.contains(&text.as_str()) && MLX_ONE_PLUS_NORMS.iter().any(|s| n.ends_with(s));
+        match &t.shape[..] {
+            [rows, cols] if n.ends_with("_proj.weight") && cols % 64 == 0 => {
+                let (rows, cols) = (*rows as usize, *cols as usize);
+                let (mut codes, mut scales, mut biases) = (Vec::new(), Vec::new(), Vec::new());
+                for g in v.chunks(64) {
+                    let most = g.iter().fold(1e-6f32, |m, x| m.max(x.abs()));
+                    let s = (most / 7.0).log2().ceil().exp2();
+                    scales.extend(bf16_nearest(s).to_le_bytes());
+                    biases.extend(bf16_nearest(-8.0 * s).to_le_bytes());
+                    codes.extend(g.chunks(2).map(|p| {
+                        let q = |x: f32| ((x / s).round() + 8.0).clamp(0.0, 15.0) as u8;
+                        q(p[0]) | q(p[1]) << 4
+                    }));
+                }
+                let x = to.trim_end_matches(".weight");
+                let (rows, groups) = (rows as u64, cols as u64 / 64);
+                files.push((format!("{x}.scales"), "BF16", vec![rows, groups], scales));
+                files.push((format!("{x}.biases"), "BF16", vec![rows, groups], biases));
+                files.push((to, "U32", vec![rows, cols as u64 / 8], codes));
+            }
+            [c, 1, k] if n.ends_with("conv1d.weight") => files.push((to, dtype, vec![*c, *k, 1], bytes)),
+            shape if one => files.push((to, "F32", shape.to_vec(), v.iter().flat_map(|x| (x + 1.0).to_le_bytes()).collect())),
+            shape => files.push((to, dtype, shape.to_vec(), bytes)),
+        }
+    }
+    std::fs::create_dir_all(out).map_err(io)?;
+    let list: Vec<_> = files.iter().map(|(n, t, s, b)| (n.as_str(), *t, s.clone(), &b[..])).collect();
+    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "mlx".to_string())], &list)?;
+    c["quantization"] = serde_json::json!({"group_size": 64, "bits": 4, "mode": "affine"});
+    c["quantization_config"] = c["quantization"].clone();
+    std::fs::write(out.join("config.json"), c.to_string()).map_err(io)?;
+    for e in std::fs::read_dir(dir).map_err(io)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if kept(&name, 0) {
+            std::fs::copy(e.path(), out.join(&name)).map_err(io)?;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3204,13 +3389,19 @@ mod tests {
             let c = crate::runtime::config::ModelConfig::load(&dir).unwrap();
             let d = crate::runtime::describe::describe_config(&c).unwrap();
             let sh = crate::plan::shape_of(&dir.to_string_lossy(), &c).unwrap();
-            let (weights, _) = crate::plan::cpu_bytes(&crate::plan::metal_shape(&sh, &c, Some(&dir)), 1024);
+            let on = crate::plan::metal_shape(&sh, &c, Some(&dir));
+            let (weights, _) = crate::plan::cpu_bytes(&on, 1024);
             let c = json::parse(config).unwrap();
             let s = scheme_of(&c, None, name).unwrap().unwrap();
             let (_, tensors, own, layout) = viewed(&s, &c, &t, name).unwrap();
             let outs = outs_viewed(&s, &tensors, name, &own, layout.as_ref()).unwrap().unwrap();
-            let read: std::collections::BTreeSet<String> = d.names();
+            // (its vision tower is planned beside its weights, with a picture's room: `metal_shape`; its projector, of a name of its own, among them)
+            let of_eyes = |n: &String| crate::sizes::classify(n, d.desc.blocks.len()) == crate::sizes::Part::Vision;
+            let (tower, read): (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) = d.names().into_iter().partition(of_eyes);
             let table = table_of(&outs);
+            let eyes: u64 = table.rows.iter().filter(|r| tower.contains(&r.name)).map(|r| r.bytes).sum();
+            assert_eq!(eyes > 0, name.starts_with("MiniCPM-V"), "{name}: {eyes} bytes of a tower");
+            assert!(on.own.unwrap() >= crate::plan::METAL_OWN + eyes, "{name}: {:?} planned beside its weights, {eyes} of its tower", on.own);
             let unpacked: u64 = table.rows.iter().filter(|r| read.contains(&r.name)).map(|r| r.bytes).sum();
             let stored = held_as_stored(&outs, &tensors, &d);
             let coded: u64 =
@@ -3927,10 +4118,60 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The small models that read images, as mlx-vlm converts them (`mlx_form`), made 16-bit directories: the tower's tensors are the release's, by name, shape
+    /// and byte, its config is kept, and nothing is said of a tower left unread. Without one of its tensors, or with a convolution whose shape fits both ways,
+    /// the tower is left whole and said.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_mlx_vlm_directory_keeps_the_releases_tower() {
+        let root = std::env::temp_dir().join(format!("glyd-quantized-mlxtower-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut ran = Vec::new();
+        for case in crate::logits::SEEING {
+            let (dir, src) = (root.join(case), root.join(format!("{case}-mlx")));
+            crate::logits::seeing(case, &dir).unwrap();
+            if !mlx_form(&dir, &src, &|_| true).unwrap() {
+                std::fs::remove_dir_all(&dir).unwrap();
+                continue;
+            }
+            let said = std::cell::RefCell::new(String::new());
+            let made = materialize(&src, case, &root.join("cache"), &|s: &str| said.borrow_mut().push_str(s)).unwrap().unwrap();
+            let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(made.join("config.json")).unwrap()).unwrap();
+            if c.get("vision_config").is_none() {
+                println!("MLX {case} | {said:?}");
+                assert!(said.borrow().contains("not read"), "{case}: a tower left, and not said");
+            } else {
+                let (a, b) = (Checkpoint::open(&dir).unwrap(), Checkpoint::open(&made).unwrap());
+                let mut n = 0;
+                for x in a.names().filter(|x| beside_text(x)) {
+                    let of = |k: &Checkpoint| (k.get(x).unwrap().1.shape.clone(), k.get(x).unwrap().1.dtype.clone(), k.read(x).unwrap());
+                    assert!(of(&a) == of(&b), "{case}: {x}");
+                    n += 1;
+                }
+                assert!(n > 10 && !said.borrow().contains("not read"), "{case}: {n}, {said:?}");
+                println!("MLX {case} | {n} tensors of its tower");
+                ran.push(case);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&src).unwrap();
+        }
+        assert!(ran.contains(&"minicpm-v") && ran.len() > 3, "{ran:?}");
+        let (dir, src) = (root.join("one"), root.join("less"));
+        crate::logits::seeing("minicpm-v", &dir).unwrap();
+        assert!(mlx_form(&dir, &src, &|n| !n.ends_with("position_embedding.weight")).unwrap());
+        let l = read_dir(&src, "less").unwrap().unwrap().layout.unwrap();
+        assert!(l.towers.contains(&"vision_tower".to_string()) && l.turned.is_empty(), "{:?}", l.towers);
+        assert_eq!(channels_first(&[8, 14, 14, 3]), Some(vec![8, 3, 14, 14]));
+        assert_eq!(channels_first(&[8, 3, 14, 14]), Some(vec![8, 3, 14, 14]));
+        assert_eq!(channels_first(&[8, 2, 14, 14, 3]), Some(vec![8, 3, 2, 14, 14]));
+        assert_eq!((channels_first(&[8, 3, 3, 3]), channels_first(&[8, 1, 2, 3])), (None, None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// MLX releases at 4 bits (their recorded headers, tests/fixtures/headers). MiniCPM-V 4.7's (mlx-vlm's conversions): the 1B's dense text model and
     /// the 35B-A3B's of 256 experts a layer in switch layers (the routers at 8 bits, as the block names them: each layer's 768 expert matrices, its
     /// router, its shared expert's three and its gate; the 10 full-attention layers' four products; the linear attention's are bf16 as converted)
-    /// decode under the release's names to what the description of the text model reads, every tensor; the towers are left. GLM-5.3-Flash's (the
+    /// decode under the release's names to what the description reads, every tensor, the towers' too. GLM-5.3-Flash's (the
     /// text model in transformers' wrapper, its experts one by one, the block naming modules by their path in the text model and a stack as
     /// `switch_mlp`, mixed 4, 5 and 6 bits) likewise.
     #[test]
@@ -3959,9 +4200,20 @@ mod tests {
                 assert_eq!(o.iter().filter(|x| x.name.ends_with(".experts.0.down_proj.weight")).count(), 40, "{f}");
             }
             let (made, t16) = decoded(&config, &t).unwrap();
-            // (mlx-vlm's towers are left with their config; GLM-5.3's conversion keeps its tower under the release's names, which its builder leaves)
-            let towers = l.as_ref().is_some_and(|l| !l.towers.is_empty());
-            assert!(made.get("generation_config").is_none() && (!towers || made.get("vision_config").is_none()), "{f}");
+            // (mlx-vlm's tower is the release's, tensor for tensor, its one convolution turned back; GLM-5.3's conversion keeps its under the release's names)
+            let l = l.unwrap();
+            assert!(made.get("generation_config").is_none() && l.towers.is_empty(), "{f}");
+            assert_eq!(made.get("vision_config").is_some(), f.starts_with("MiniCPM-V") || f.starts_with("GLM"), "{f}");
+            assert_eq!(l.turned.len(), usize::from(f.starts_with("MiniCPM-V")), "{f}");
+            if let Some(release) = f.strip_suffix("-4bit").filter(|_| f.starts_with("MiniCPM-V")) {
+                let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{release}.json"));
+                let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+                let own = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+                let beside = |n: &str| !n.contains("language_model.") && n != "lm_head.weight";
+                let want: BTreeMap<_, _> = own.rows.iter().filter(|r| beside(&r.name)).map(|r| (r.name.clone(), r.shape.clone())).collect();
+                let got: BTreeMap<_, _> = t16.iter().filter(|x| beside(x.0)).map(|(n, x)| (n.clone(), x.1.clone())).collect();
+                assert!(want.len() > 300 && got == want, "{f}: {} tensors of a tower, the release's {}", got.len(), want.len());
+            }
             let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
             let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
             d.check(&have, true).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
