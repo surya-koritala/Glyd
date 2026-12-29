@@ -336,17 +336,20 @@ fn files(root: &Path, dir: &Path, depth: usize, program: &'static str, out: &mut
     }
 }
 
-/// Why glyd does not run the model at `path`, a GGUF file or a folder of safetensors; None where it reads it.
+/// Why glyd does not run the model at `path`, a GGUF file or a folder of safetensors, without the path or name the reason begins with (the line says it); None
+/// where it reads it.
 fn refused(path: &Path) -> Option<String> {
-    if !path.is_dir() {
-        return crate::gguf::refused(path);
-    }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let text = match std::fs::read_to_string(path.join("config.json")) {
-        Ok(t) => t,
-        Err(e) => return Some(unreadable(&e)),
+    let why = if !path.is_dir() {
+        crate::gguf::refused(path)?
+    } else {
+        match std::fs::read_to_string(path.join("config.json")) {
+            Ok(text) => crate::quantized::refused_dir(path, &name).or_else(|| crate::support::family(&text, &name).err())?.what,
+            Err(e) => unreadable(&e),
+        }
     };
-    crate::quantized::refused_dir(path, &name).or_else(|| crate::support::family(&text, &name).err()).map(|r| r.what)
+    let (path, name) = (format!("{}: ", path.display()), format!("{name}: "));
+    Some(why.strip_prefix(&path).or_else(|| why.strip_prefix(&name)).unwrap_or(&why).to_string())
 }
 
 /// A reason in one line, of a length a table's last column has.
@@ -603,6 +606,7 @@ mod tests {
         assert_eq!(found.len(), 9);
         assert!(found.iter().all(|o| o.why.as_ref().is_some_and(|w| !w.is_empty() && !w.contains('\n'))), "{found:?}");
         let said = lines(&found);
+        assert!(!said.iter().any(|l| l.contains(&d.0.display().to_string())), "{said:?}");
         assert!(said.iter().any(|l| l.contains("does not run")) && !said.iter().any(|l| l.contains("glyd run MODEL")), "{said:?}");
         assert!(lines(&[]).is_empty());
     }
