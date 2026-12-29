@@ -1000,6 +1000,7 @@ impl DevFlag {
 /// `every_flag_the_sources_read_is_known` holds it to the flags the sources read, and says the line to add for one that is not here.
 pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("a"),
+    DevFlag::value("across"),
     DevFlag::value("after"),
     DevFlag::value("b"),
     DevFlag::switch("bar").but(&["quality"]),
@@ -1206,6 +1207,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("shapes"),
     DevFlag::value("share"),
     DevFlag::switch("shared-tile"),
+    DevFlag::switch("short"),
     DevFlag::value("side"),
     DevFlag::switch("sidecar"),
     DevFlag::switch("sim"),
