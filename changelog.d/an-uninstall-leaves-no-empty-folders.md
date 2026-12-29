@@ -1,0 +1,1 @@
+- `install.sh --uninstall` also takes out the folders that it leaves empty, and says where Glyd Code's conversations stay.

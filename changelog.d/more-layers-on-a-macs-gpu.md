@@ -1,5 +1,0 @@
-- A Mac's GPU runs many more kinds of layers: linear attention with its states, Mamba-2, gated short convolutions, attention with an output gate, the MLPs' other activations, gated residuals, norms after a block, experts in a latent space, routers with a bias, and a shared expert's gate. Models that need them ran on the processor before. A model with a kind the GPU does not run yet still goes to the processor, and says which kind it is.
-- On a Mac's GPU a model with recurrent layers serves several users, keeps the start of a conversation that is taken up again, and is planned with the memory its states take.
-- A mixture of experts saved at kestrel, linnet or wren loads on a Mac's GPU where its experts are held by rows, as the larger ones are: it was refused.
-- A quantized checkpoint that is unpacked first says how much memory its 16-bit weights need. On a Mac one whose config names no type of number was planned at twice that.
-- Ergo and Inkling saved at kestrel, linnet or wren load on the processor. The load stopped at a tensor that the save holds in another order than the release.

@@ -339,9 +339,9 @@ from the packed copy.
   that thinks before it answers thinks on the standard error, and its thinking takes at most half of that room: there it is closed for the
   model and the answer follows, with a line that says so. `--reasoning-budget N` gives the thinking N tokens (`-1`: no bound), and
   `--no-think` turns it off.
-- In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/?` lists these, and a
-  line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
-  shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
+- In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/speed` shows
+  or hides the speed under each answer (hidden at first), `/?` lists these, and a line that starts with `"""` begins a message of several
+  lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
 - `MODEL:LEVEL` picks a level: [Choosing a level](levels.md). `--context N` sets the context.
 - The chat page is at `http://localhost:8000` while it runs, or at the next free port, which the first line of the chat says: the same page and API as
   [serve](serve.md), from the one model that is loaded, for this computer alone. `glyd serve MODEL --host ADDRESS` is for other computers too. One answer

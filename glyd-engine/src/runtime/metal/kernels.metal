@@ -139,6 +139,29 @@ kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(
     }
 }
 
+// `rope` for a sequence with pictures: angle i turns by one of the three positions of the token's place pos[t] of the sequence, turns [context, 3] at
+// axis[i] (axis [dim / 2]: 0 the time, 1 the row, 2 the column; a picture's may be below 0). Groups (H, T).
+kernel void rope_three(device float* x [[buffer(0)]], device const uint* pos [[buffer(1)]], device const float* inv [[buffer(2)]],
+                       constant uint& H [[buffer(3)]], constant uint& hd [[buffer(4)]], constant uint& dim [[buffer(5)]], constant uint& style [[buffer(6)]],
+                       constant float& af [[buffer(7)]], device const int* turns [[buffer(8)]], device const uint* axis [[buffer(9)]],
+                       uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    device float* r = x + ((ulong)g.y * H + g.x) * hd;
+    device const int* at = turns + (ulong)pos[g.y] * 3;
+    uint half_ = dim / 2;
+    for (uint i = l; i < half_; i += 32) {
+        float a = float(at[axis[i]]) * inv[i];
+        float c = precise::cos(a) * af, s = precise::sin(a) * af;
+        if ((style & 2) != 0) {
+            c = float(bfloat(c));
+            s = float(bfloat(s));
+        }
+        uint i1 = (style & 1) == 0 ? i : 2 * i, i2 = (style & 1) == 0 ? i + half_ : 2 * i + 1;
+        float x1 = r[i1], x2 = r[i2];
+        r[i1] = x1 * c - x2 * s;
+        r[i2] = x2 * c + x1 * s;
+    }
+}
+
 // Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t], each value rounded once to the nearest bf16 (ties to even), as
 // an NVIDIA GPU's cache holds them: half the bytes to keep and to read. A position at or past ctx writes nothing (the host
 // refuses it first: this holds the cache's bound whatever the buffer holds when the pass runs). Groups (T).

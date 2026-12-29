@@ -1196,6 +1196,8 @@ pub struct Comp {
     pub head_mix: usize,
     /// The heads' mix held whole (`Mla::mix_whole`: role `mix` [heads, heads], the GGUF converter's I + V U^T, in place of `mix_u` and `mix_v`).
     pub mix_whole: bool,
+    /// The window's keys kept bf16, each value rounded once as it is cached, over f32 arithmetic (`Mla::kept`). No description says it.
+    pub kept: bool,
 }
 
 /// Where a V4.1 compressed attention's parts come from: None, the layer's own; Some(b), block b's of the description (the most recent source
@@ -3864,6 +3866,7 @@ impl ModelDesc {
             match &mut b.body {
                 Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::Kept,
                 Body::Mixer(Mixer::Mla(a)) => a.kept = true,
+                Body::Mixer(Mixer::Compressed(c)) => c.kept = true,
                 _ => {}
             }
         }

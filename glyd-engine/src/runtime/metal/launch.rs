@@ -188,6 +188,8 @@ pub struct RouteShape {
     pub rounded: bool,
     pub factor: f32,
     pub scale: f32,
+    /// The experts after them that every token takes.
+    pub sink: usize,
 }
 
 /// The most groups of experts `kind_route` takes.
@@ -379,7 +381,9 @@ impl Pass<'_> {
     }
 
     /// The router's choice `r` for each of `tokens` tokens: logits [tokens, routers experts] to ids and weights [tokens, topk]; `bias` and `each`, a value an
-    /// expert, where it has them. `plan`: made for these pairs too, of the first `held` experts (the others have no matrices), as `moe_route` makes it.
+    /// expert, where it has them; `sinks`, the numbers and the weights of the experts every token takes, [tokens, sink] each, where the router scores such;
+    /// `table`: the tokens, the experts of each entry of the vocabulary [entries, topk] and how many entries, where they are chosen so. `plan`: made for these
+    /// pairs too, of the first `held` experts (the others have no matrices), as `moe_route` makes it.
     #[allow(clippy::too_many_arguments)]
     pub fn route(
         &mut self,
@@ -389,19 +393,29 @@ impl Pass<'_> {
         each: Option<&Buf>,
         ids: &Buf,
         w: &Buf,
+        sinks: Option<(&Buf, &Buf)>,
+        table: Option<(&Buf, &Buf, usize)>,
         tokens: usize,
         held: usize,
         plan: Option<&Plan>,
     ) -> Result<()> {
         let (e, k) = (r.experts, r.topk);
         let grouped = r.groups.is_none_or(|(g, keep)| g > 0 && g <= GROUPS && e % g == 0 && keep > 0 && keep <= g);
-        if e == 0 || e > MOE_EXPERTS || k == 0 || k > e.min(MOE_TOPK) || r.score > 3 || r.routers == 0 || !grouped || held > e {
+        let sunk = r.sink <= MOE_TOPK && (r.sink == 0 || (sinks.is_some() && r.routers == 1 && r.score == 1));
+        if e == 0 || e > MOE_EXPERTS || k == 0 || k > e.min(MOE_TOPK) || r.score > 3 || r.routers == 0 || !grouped || held > e || !sunk {
             return err(format!("Metal kind_route: {r:?} (at most {MOE_TOPK} of {MOE_EXPERTS} experts, whole groups, at most {GROUPS})"));
         }
         let pairs = sz(&[4, tokens, k]);
-        need("kind_route", &[(logits, 0, sz(&[4, tokens, r.routers, e]), "logits"), (ids, 0, pairs, "choice"), (w, 0, pairs, "weights")])?;
+        need("kind_route", &[(logits, 0, sz(&[4, tokens, r.routers * e + r.sink]), "logits"), (ids, 0, pairs, "choice"), (w, 0, pairs, "weights")])?;
         for (b, what) in [(bias, "bias"), (each, "factors")] {
             need("kind_route", &[(b.unwrap_or(w), 0, if b.is_some() { sz(&[4, e]) } else { 0 }, what)])?;
+        }
+        let (all, theirs) = sinks.filter(|_| r.sink > 0).unwrap_or((ids, w));
+        let every = sz(&[4, tokens, r.sink]);
+        need("kind_route", &[(all, 0, every, "numbers"), (theirs, 0, every, "weights of the experts every token takes")])?;
+        let (token, table, entries) = table.unwrap_or((ids, ids, 0));
+        if entries > 0 {
+            need("kind_route", &[(token, 0, sz(&[4, tokens]), "tokens"), (table, 0, sz(&[4, entries, k]), "experts by token")])?;
         }
         // (one token's pairs are each an expert of its own: their plan is made by the same launch, as `moe_route`'s, where every expert has matrices)
         let alone = plan.filter(|_| tokens == 1 && held == e);
@@ -416,8 +430,22 @@ impl Pass<'_> {
         let flags = [r.zero, r.on_logits, r.rounded, bias.is_some(), each.is_some(), alone.is_some()].map(|f| f as u32);
         let mut words = vec![u(e)?, u(k)?, r.score, u(r.routers)?, r.renorm as u32, u(groups)?, u(keep)?];
         words.extend(flags);
+        words.extend([u(r.sink)?, u(entries)?]);
         words.extend([r.factor.to_bits(), r.scale.to_bits()]);
-        let a = [Arg::B(logits), Arg::B(ids), Arg::B(w), Arg::B(bias.unwrap_or(w)), Arg::B(each.unwrap_or(w)), Arg::Words(&words), Arg::B(list), Arg::B(runs)];
+        let a = [
+            Arg::B(logits),
+            Arg::B(ids),
+            Arg::B(w),
+            Arg::B(bias.unwrap_or(w)),
+            Arg::B(each.unwrap_or(w)),
+            Arg::Words(&words),
+            Arg::B(list),
+            Arg::B(runs),
+            Arg::B(all),
+            Arg::B(theirs),
+            Arg::B(token),
+            Arg::B(table),
+        ];
         self.run("kind_route", &a, (tokens, 1, 1))?;
         match (alone, plan) {
             (Some(p), _) => p.made(k, held),

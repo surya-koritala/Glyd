@@ -1,4 +1,0 @@
-- The chat page of `glyd serve` and of the background service has a new look, that of Glyd Code's page: the same typefaces, colours and marks, light or dark as the computer is set. It opens on a box to type in, with the model's name in it as the catalog has it (`granite4.2:3b:wren`); a new chat is one button, and thinking, the speed and the computer's live figures are in one menu. Code in an answer is coloured, copied from its head or with the whole answer, and the page fits a phone.
-- The chat page says that nothing typed leaves the computer only to a reader at that computer; opened from another one, it names the computer that has the model.
-- The speed under an answer is shown where the menu says so; it is off at first.
-- `GET /v1/models` of `glyd serve` has the catalog's name of the model as its `display_name`; its `id` is as it was.

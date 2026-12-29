@@ -172,6 +172,11 @@ fn a_chat_at_the_terminal_has_its_page_and_the_api_until_it_is_left() {
     assert_eq!(ask(port, "GET", "/v1/models", "example.com", "").0, 421);
     // the terminal is answered by the same model, and the page after it
     chat.types("hello");
+    // (no speed under the first answer: it is shown from where `/speed` asks for it)
+    chat.types("/speed");
+    chat.after("The speed under each answer: shown.");
+    assert!(!chat.said().contains("tokens/s"), "{}", chat.said());
+    chat.types("again");
     chat.after("tokens/s");
     assert_eq!(ask(port, "POST", "/v1/chat/completions", &own, question).0, 200);
     let said = chat.leaves();

@@ -1,1 +1,0 @@
-- The README shows the logo of who makes each supported model family.

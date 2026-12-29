@@ -1,1 +1,0 @@
-- On an H100 several prompts that arrive together have the states of their gated delta rule (Qwen) worked out side by side, where one prompt followed another. Replies do not change.

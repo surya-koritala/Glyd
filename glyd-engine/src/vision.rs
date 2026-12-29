@@ -1681,6 +1681,31 @@ impl Prep {
         })
     }
 
+    /// How the images are read, in words for the lines a loading model writes.
+    pub fn said(&self) -> String {
+        let most = self.most_tokens();
+        match (&self.tiles, &self.slices) {
+            _ if self.views.is_some() => {
+                let c = self.views.expect("matched");
+                let alone = if c.each { "" } else { " of an image alone in its prompt" };
+                format!("as an overview of {0} x {0} pixels and up to {1} crops of {2} x {2}{alone}, up to {most} tokens an image", c.whole, c.most, c.side)
+            }
+            _ if self.crops.is_some() => {
+                let c = self.crops.expect("matched");
+                format!("as an overview of {0} x {0} pixels and crops of {1} x {1}, up to {most} tokens an image", c.whole, c.side)
+            }
+            _ if self.pages.is_some() => {
+                let cut = self.pages.as_ref().expect("matched");
+                format!("as pages of up to {} tiles of {1} x {1} pixels, up to {most} tokens each", cut.most_tiles(), cut.side)
+            }
+            (Some((t, _)), _) => format!("as tiles of {0} x {0} pixels, up to {most} tokens each", t.side),
+            (_, Some((s, _))) => {
+                format!("as a thumbnail and up to {} slices of about {1} x {1} pixels each, up to {most} tokens an image", s.most, s.scale)
+            }
+            (None, None) => format!("up to {} pixels each ({most} tokens)", self.max_pixels),
+        }
+    }
+
     /// The most tokens an image is in the text.
     pub fn most_tokens(&self) -> usize {
         if let Some(c) = &self.tokens {
@@ -2717,6 +2742,45 @@ pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Ima
         order.push(item.clone());
     }
     Ok((out, order))
+}
+
+/// Where a prompt's images and clips lie: each one's runs of the prompt (its first token and its length, one after another its rows in order), and where the rows
+/// turn by three positions a token, the prompt's tokens' and the one after them.
+pub struct Laid {
+    pub runs: Vec<Vec<(usize, usize)>>,
+    pub pos: Vec<[i32; 3]>,
+    pub next: i32,
+}
+
+/// `images` in `prompt` (each one's place in it as many image tokens as its rows; a clip's the token `heard`), read as `prep` says; `turned`: their rows turn by
+/// three positions a token.
+pub fn laid(prep: &Prep, turned: bool, heard: Option<u32>, prompt: &[u32], images: &[Arc<Image>]) -> Result<Laid> {
+    let t = prep.image_token;
+    let grids: Vec<(usize, usize)> = images.iter().filter(|i| i.clip.is_none()).map(|i| i.grid()).collect();
+    // (the image token's places, an image's or a crop's of an image of slices, and the audio token's, a clip's; each as long as its rows)
+    let wanted: Vec<(usize, u32)> =
+        images.iter().flat_map(|i| i.runs().into_iter().map(|n| (n, if i.clip.is_some() { heard.unwrap_or(t) } else { t }))).collect();
+    let found = places_of(prompt, |x| x == t || Some(x) == heard, &wanted);
+    if found.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>() != wanted {
+        return err(format!(
+            "{} images and clips of {:?} tokens and places of {:?} tokens for them in the prompt",
+            images.len(),
+            wanted.iter().map(|w| w.0).collect::<Vec<_>>(),
+            found.iter().map(|r| r.1).collect::<Vec<_>>()
+        ));
+    }
+    let (pos, next) = match (turned, &prep.slices) {
+        (true, Some((s, _))) => {
+            let crops: Vec<(usize, usize)> = images.iter().flat_map(|i| i.slices.as_ref().map(|g| g.crops.clone()).unwrap_or_default()).collect();
+            let (pos, next) = canvas_positions(prompt, t, s, &crops)?;
+            (pos.into_iter().map(|p| p.map(|x| x as i32)).collect(), next as i32)
+        }
+        (true, None) => positions(prompt, t, &grids, prep.centred)?,
+        (false, _) => (Vec::new(), 0),
+    };
+    let mut found = found.into_iter().map(|r| (r.0, r.1));
+    let runs = images.iter().map(|img| found.by_ref().take(img.runs().len()).collect()).collect();
+    Ok(Laid { runs, pos, next })
 }
 
 /// The M-RoPE position (t, h, w) of each row of `ids` and the position after the last: a run of text from position p takes (p, p, p), (p + 1, ..) and so on; a run of `image` tokens (an image

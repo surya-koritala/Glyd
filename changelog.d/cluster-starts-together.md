@@ -1,0 +1,1 @@
+- Machines of a `glyd cluster` that start again at one moment, with a new plan or after another machine took over, come in side by side, and each starts its part once. The cluster is still experimental.
