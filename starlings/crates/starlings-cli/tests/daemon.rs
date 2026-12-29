@@ -1767,7 +1767,7 @@ fn catalog_service_initialization_collisions_report_bounded_phases_and_preserve_
                 "INIT_START_PHASE=entry\nINIT_START_PHASE=state_lock\n",
                 "INIT_START_PHASE=cache\nINIT_START_PHASE=authority_create\n",
                 "INIT_AUTHORITY_PHASE=directory_open\nINIT_AUTHORITY_PHASE=enrollment_create\n",
-                "INIT_AUTHORITY_PHASE=enrollment_sync\nINIT_AUTHORITY_PHASE=root_key\n",
+                "INIT_AUTHORITY_PHASE=root_key\n",
                 "INIT_AUTHORITY_PHASE=root_certificate\nINIT_AUTHORITY_PHASE=authority_publish\nSECURITY_"
             ),
             _ => unreachable!(),
@@ -2365,7 +2365,7 @@ fn ok(state: &Path, args: &[&str]) -> String {
             "INIT_START_PHASE=entry\nINIT_START_PHASE=state_lock\n",
             "INIT_START_PHASE=cache\nINIT_START_PHASE=authority_create\n",
             "INIT_AUTHORITY_PHASE=directory_open\nINIT_AUTHORITY_PHASE=enrollment_create\n",
-            "INIT_AUTHORITY_PHASE=enrollment_sync\nINIT_AUTHORITY_PHASE=root_key\n",
+            "INIT_AUTHORITY_PHASE=root_key\n",
             "INIT_AUTHORITY_PHASE=root_certificate\nINIT_AUTHORITY_PHASE=authority_publish\n",
             "INIT_AUTHORITY_PHASE=identity_key\nINIT_AUTHORITY_PHASE=coordinator_certificate\n",
             "INIT_AUTHORITY_PHASE=coordinator_publish\nINIT_AUTHORITY_PHASE=database_open\n",
@@ -9360,9 +9360,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     // (the API of each other machine, on one test machine)
     let fronts: Vec<u16> = (1..machines).map(|_| test_ports(2)).collect();
     // Nested state paths must still fit the Unix socket path bound on macOS.
-    // A new cluster makes about a hundred synced writes before it asks for others, and a disk that
-    // others keep busy takes most of a second for each: no wait below is for the disk, so the
-    // state is in memory where this machine has it.
+    // A new cluster makes some thirty synced writes before it asks for others and more with each
+    // of them, and a disk that others keep busy takes most of a second for each: no wait below is
+    // for the disk, so the state is in memory where this machine has it.
     let temp = tempfile::tempdir_in("/dev/shm")
         .or_else(|_| tempfile::tempdir_in("/tmp"))
         .unwrap();
@@ -10250,6 +10250,214 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     let refused = command().output().unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("saved split is outside"));
+}
+
+/// A disk whose synced writes a test counts, slows, or cuts the power at: a library that stands
+/// before the C library's `fsync` and `fdatasync` in every process of an `up`. A private file saved
+/// whole is synced through it (`fsync`), and then its directory by a system call of its own: that
+/// one is counted, and waited for, with the file's.
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
+struct TestDisk {
+    root: PathBuf,
+    path: std::ffi::OsString,
+    /// Keeps the programs, out of a folder that runs none.
+    programs: tempfile::TempDir,
+    _state: tempfile::TempDir,
+}
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
+impl TestDisk {
+    const LIBRARY: &str = r##"
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int synced(int fd, long call, int whole) {
+    char link[64], name[4096];
+    struct stat log;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, name, sizeof name - 1);
+    name[n > 0 ? n : 0] = 0;
+    /* (a file made without a name is "#INODE" here, one made with one is private-fs's own) */
+    int writes = whole && (strstr(name, "/.private-fs-") || strstr(name, "/#")) ? 2 : 1;
+    int to = open(getenv("TEST_DISK_LOG"), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (to < 0 || write(to, "++", writes) != writes || fstat(to, &log)) abort();
+    close(to);
+    const char *cut = getenv("TEST_DISK_CUT"), *us = getenv("TEST_DISK_US");
+    if (cut && log.st_size >= atol(cut)) kill(getpid(), SIGKILL);
+    if (us) usleep(atol(us) * writes);
+    return syscall(call, fd);
+}
+int fsync(int fd) { return synced(fd, SYS_fsync, 1); }
+int fdatasync(int fd) { return synced(fd, SYS_fdatasync, 0); }
+"##;
+    fn new() -> Self {
+        let state = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir_in("/tmp"))
+            .unwrap();
+        let root = state.path().canonicalize().unwrap();
+        let programs = tempfile::tempdir_in("/tmp").unwrap();
+        let repo = root.join("hub/models--fixture--model");
+        let revision = "a".repeat(40);
+        let model = repo.join("snapshots").join(&revision);
+        fs::create_dir_all(&model).unwrap();
+        fs::create_dir(repo.join("refs")).unwrap();
+        fs::write(repo.join("refs/main"), revision).unwrap();
+        fs::write(
+            model.join("config.json"),
+            br#"{"num_hidden_layers":2,"num_key_value_heads":1,"head_dim":4,"num_experts":0}"#,
+        )
+        .unwrap();
+        fs::write(model.join("tokenizer.json"), b"{}").unwrap();
+        let header = br#"{"model.embed_tokens.weight":{"data_offsets":[0,1]},"model.layers.0.weight":{"data_offsets":[1,2]},"model.layers.1.weight":{"data_offsets":[2,3]},"lm_head.weight":{"data_offsets":[3,4]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 4]);
+        fs::write(model.join("model.safetensors"), weights).unwrap();
+        fs::write(programs.path().join("disk.c"), Self::LIBRARY).unwrap();
+        // (written by a child shell: see `onboarding_with`)
+        let made = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cd "$1" && cc -shared -fPIC -o disk.so disk.c && printf '#!/bin/sh\nprintf "Fake GPU, 8.9, 16384, 16384, 580.0\\n"\n' > nvidia-smi && chmod 755 nvidia-smi"#)
+            .arg("sh")
+            .arg(programs.path())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let path = std::env::join_paths(
+            std::iter::once(programs.path().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        Self {
+            root,
+            path,
+            programs,
+            _state: state,
+        }
+    }
+    fn state(&self) -> PathBuf {
+        self.root.join("up/state")
+    }
+    fn log(&self) -> String {
+        log_text(self.root.join("up.log"))
+    }
+    /// The synced writes of the last `up` until now.
+    fn writes(&self) -> u64 {
+        fs::metadata(self.root.join("writes")).map_or(0, |m| m.len())
+    }
+    /// `up` of two machines, on this disk.
+    fn up(&self, disk: &[(&str, &str)]) -> Child {
+        let _ = fs::remove_file(self.root.join("writes"));
+        let log = fs::File::create(self.root.join("up.log")).unwrap();
+        Command::new(BIN)
+            .env("PATH", &self.path)
+            .env("LD_PRELOAD", self.programs.path().join("disk.so"))
+            .env("TEST_DISK_LOG", self.root.join("writes"))
+            .envs(disk.iter().copied())
+            .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
+            .env("STARLINGS_TEST_PORT_BASE", test_ports(UP_PORTS).to_string())
+            .env("HF_HUB_CACHE", self.root.join("hub"))
+            .arg("--state-dir")
+            .arg(self.state())
+            .args(["up", "--model", "fixture/model", "--machines", "2"])
+            .args(["--host", "127.0.0.1", "--engine", BIN, "--ctx", "128"])
+            .args(["--drafts", "0", "--yes"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    }
+    /// The synced writes until the join code is out.
+    fn code(&self, up: &mut Child) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.state().join("join-code-1.json").exists() {
+            assert!(up.try_wait().unwrap().is_none(), "{}", self.log());
+            assert!(Instant::now() < deadline, "no join code: {}", self.log());
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.writes()
+    }
+    fn stop(&self, mut up: Child) {
+        kill_all_of(&self.state());
+        let _ = up.kill();
+        up.wait().unwrap();
+    }
+}
+
+/// #1866: a new cluster's join code waits for few synced writes, and a disk that takes long for
+/// each of them (the times are a seventh of a disk's of 0.7 s, on which a daemon does not say in
+/// time that a permission or an invitation is saved) delays the code and does not lose it.
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
+#[test]
+fn pipeline_fake_engine_up_on_a_slow_disk_gives_its_join_code() {
+    let disk = TestDisk::new();
+    let mut up = disk.up(&[]);
+    let writes = disk.code(&mut up);
+    disk.stop(up);
+    eprintln!("synced writes before the join code: {writes}");
+    assert!((20..=36).contains(&writes), "{writes}");
+    assert!(!disk.log().contains("disk is slow"), "{}", disk.log());
+
+    fs::remove_dir_all(disk.state()).unwrap();
+    let mut up = disk.up(&[
+        ("TEST_DISK_US", "100000"),
+        ("STARLINGS_TEST_CONTROL_WAIT_MS", "430"),
+    ]);
+    disk.code(&mut up);
+    let coordinator = disk.state().join("coordinator");
+    let daemon = log_text(coordinator.join("daemon.log"));
+    assert!(daemon.contains("CONTROL_WAIT_EXPIRED"), "{daemon}");
+    let invitation = coordinator.join("stage1.json");
+    let words = ["cluster", "invite-status", invitation.to_str().unwrap()];
+    let active = ok(&coordinator, &words);
+    assert!(active.contains("active=true"), "{active}");
+    let said = disk.log();
+    disk.stop(up);
+    assert_eq!(said.matches("disk is slow now").count(), 1, "{said}");
+}
+
+/// #1866: `up` ended at each of the writes that make the cluster, the next start in the same state
+/// directory each time: none is refused, until the cluster is made; from then on what is there is
+/// not touched, and the start says what to do.
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
+#[test]
+fn pipeline_fake_engine_up_cut_short_as_it_makes_the_cluster_begins_anew() {
+    use std::os::unix::process::ExitStatusExt;
+    let disk = TestDisk::new();
+    let coordinator = disk.state().join("coordinator");
+    let mut cuts = 0;
+    while !coordinator.join("config.json").exists() {
+        cuts += 1;
+        assert!(cuts < 40);
+        let began_anew = coordinator.exists();
+        let ended = disk.up(&[("TEST_DISK_CUT", &cuts.to_string())]).wait();
+        let said = disk.log();
+        if !coordinator.join("config.json").exists() {
+            assert_eq!(ended.unwrap().signal(), Some(9), "{said}");
+        }
+        assert_eq!(said.contains("they are made anew"), began_anew, "{said}");
+    }
+    eprintln!("cut short at {cuts} writes");
+    assert!(cuts > 10, "{cuts}");
+    let key = fs::read(coordinator.join("authority.json")).unwrap();
+    let mut up = disk.up(&[]);
+    assert!(!up.wait().unwrap().success());
+    let said = disk.log();
+    assert!(said.contains("unfinished setup: remove it"), "{said}");
+    assert_eq!(fs::read(coordinator.join("authority.json")).unwrap(), key);
+    // the last cut before the cluster was made, and a whole start after it
+    fs::remove_dir_all(disk.state()).unwrap();
+    let cut = (cuts - 1).to_string();
+    let ended = disk.up(&[("TEST_DISK_CUT", &cut)]).wait().unwrap();
+    assert_eq!(ended.signal(), Some(9), "{}", disk.log());
+    let mut up = disk.up(&[]);
+    disk.code(&mut up);
+    disk.stop(up);
 }
 
 /// #200: `up` refuses before it starts anything, in words: a GPU report past what a GPU has (a
