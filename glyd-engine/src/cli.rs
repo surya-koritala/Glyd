@@ -4122,41 +4122,63 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             ui.borrow_mut().line(&format!("{what} is not loaded: {why}."));
         }
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
-        // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)
-        // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup; an embedding model or a reranker writes no reply)
-        if !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
-            let top = crate::dynamic::VERIFY_ROWS - 1;
-            let (on, by, k): (Box<dyn crate::draft::Drafter>, String, usize) = match &other {
-                Some(d) => {
-                    let most = a.num("draft-tokens", 8usize).map_err(|x| Refusal::new(x.msg, "--draft-tokens takes a number: --draft-tokens 4"))?;
-                    let dm = draft_model(d, &o, plan, dir, m, e.desc().vocab, most)?;
-                    let by = format!("with the draft model {}", dm.said());
-                    (Box::new(dm), by, most.clamp(1, top))
-                }
-                None => (Box::new(crate::draft::Lookup::default()), "by prompt lookup".to_string(), top),
-            };
-            // (which replies it guesses for is said once the engine's room is made, on which it can depend: `Gen::drafting`)
-            // (the room of a round of guesses, where the model needs one, is made only where the plan has it: else it would be taken from what the plan keeps for the rest. A head that the plan
-            // kept room for and this directory does not hold leaves its own)
-            let headless = plan.head.held().map_or(0, |h| h.bytes);
-            let made = match e.lookup_refusal() {
-                None if plan.guesses + headless < e.guess_room() => Err(format!(
-                    "the conversations take the GPU's memory, and none is left for the room in which a wrong guess is taken back ({}; a shorter --context or fewer --users leaves it)",
-                    gib(e.guess_room())
-                )),
-                _ => e.set_drafter(Some(on)),
-            };
-            match made {
-                Ok(()) => e.say_drafter(by, k),
-                Err(why) => ui.borrow_mut().line(&format!("Not drafted: {why}.")),
-            }
-        }
+        guess_ahead(a, &mut e, plan, dir, m, &o, other.as_deref(), ui)?;
     }
     let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
     let mut e: Box<dyn Gen> = Box::new(e);
     // (its sequences, their keys, values and states the plan's: the pools take its bytes, no more)
     e.take_plan(plan.users, plan.kv);
     Ok((e, bytes, vocab))
+}
+
+/// Guessing ahead turned on for the engine `e` of `plan`, a model whole on one GPU that no draft model of its own kind and no draft head follows, on every path that loads one: by the draft model
+/// `other` of any family, for which the plan kept the memory (loaded with the options `o`), else by prompt lookup; or why its replies are not guessed ahead, said.
+#[allow(clippy::too_many_arguments)]
+fn guess_ahead(
+    a: &Args,
+    e: &mut crate::dynamic::Dyn,
+    plan: &LoadPlan,
+    dir: &Path,
+    m: &ModelConfig,
+    o: &crate::dynamic::Opts,
+    other: Option<&Path>,
+    ui: &RefCell<Ui>,
+) -> Done<()> {
+    // (prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it; an embedding model or a reranker writes no reply)
+    if a.has("no-draft") || crate::runtime::context::Context::current().embedding.get().is_some() {
+        return Ok(());
+    }
+    // (the room of a round of guesses, where the model needs one, is made only where the plan has it: else it would be taken from what the plan keeps for the rest. A head that the plan
+    // kept room for and this directory does not hold leaves its own)
+    let headless = plan.head.held().map_or(0, |h| h.bytes);
+    let refused = e.lookup_refusal().or_else(|| {
+        (plan.guesses + headless < e.guess_room()).then(|| {
+            format!(
+                "the conversations take the GPU's memory, and none is left for the room in which a wrong guess is taken back ({}; a shorter --context or fewer --users leaves it)",
+                gib(e.guess_room())
+            )
+        })
+    });
+    if let Some(why) = refused {
+        ui.borrow_mut().line(&format!("Not drafted: {why}."));
+        return Ok(());
+    }
+    let top = crate::dynamic::VERIFY_ROWS - 1;
+    let (on, by, k): (Box<dyn crate::draft::Drafter>, String, usize) = match other {
+        Some(d) => {
+            let most = a.num("draft-tokens", 8usize).map_err(|x| Refusal::new(x.msg, "--draft-tokens takes a number: --draft-tokens 4"))?;
+            let dm = draft_model(d, o, plan, dir, m, e.desc().vocab, most)?;
+            let by = format!("with the draft model {}", dm.said());
+            (Box::new(dm), by, most.clamp(1, top))
+        }
+        None => (Box::new(crate::draft::Lookup::default()), "by prompt lookup".to_string(), top),
+    };
+    // (which replies it guesses for is said once the engine's room is made, on which it can depend: `Gen::drafting`)
+    match e.set_drafter(Some(on)) {
+        Ok(()) => e.say_drafter(by, k),
+        Err(why) => ui.borrow_mut().line(&format!("Not drafted: {why}.")),
+    }
+    Ok(())
 }
 
 /// The 12-bit lossless KV pages for `e` where its plan has them (`LoadPlan::kv12`: GLYD_KV=lossless asked for them for a server, its description's attention kinds
@@ -4641,13 +4663,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         _ if plan.kv12 => return Err(cannot("a plan of 12-bit KV pages holds the whole model on one GPU")),
         _ => {}
     }
-    // (prompt lookup is turned on for the block levels alone, in `open_lossy`)
-    if !e.drafts() && !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
-        // (a block draft model that was named is said to be left out: src/dynamic/split.rs's loaders of this route take none)
-        let named = draft_dir(a, Some(&dir)).filter(|d| block_draft_kind(d));
-        let left = named.map_or(String::new(), |d| format!(", so {} is not loaded", drafter_said(&d, &dir)));
-        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet{left}.", plan.level));
-    }
+    guess_ahead_dynamic(a, &mut e, &plan, &dir, &c, ui)?;
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;
     // (the weights the engine holds on one GPU; stages and layers across GPUs hold theirs on their own threads and say none: 0)
@@ -4659,6 +4675,39 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     let on = if distinct == 1 { format!("the {}", gpu_name(devices[0])) } else { format!("{distinct} GPUs") };
     let gpu = gpus.iter().find(|g| g.ordinal == devices[0]).unwrap_or(&first);
     dynamic_ready(a, e, words, &Ready { name: &name, served, dir: &dir, c: &c, hb, on, gpu, weights: total, t0, started })
+}
+
+/// `guess_ahead` for a model of the dynamic route: whole on one GPU, by the draft model of any family that the plan holds, else by prompt lookup. A draft model that was named or lies beside the
+/// model and is not loaded is said, with why.
+fn guess_ahead_dynamic(a: &Args, e: &mut crate::dynamic::split::Run, plan: &LoadPlan, dir: &Path, m: &ModelConfig, ui: &RefCell<Ui>) -> Done<()> {
+    use crate::dynamic::split::Run;
+    if a.has("no-draft") || crate::runtime::context::Context::current().embedding.get().is_some() {
+        return Ok(());
+    }
+    let named = draft_dir(a, Some(dir));
+    let not_loaded = |why: &str| named.iter().for_each(|d| ui.borrow_mut().line(&format!("Not loaded: {}, {why}.", drafter_said(d, dir))));
+    if e.drafts() {
+        not_loaded("as the model guesses ahead with its own draft head");
+        return Ok(());
+    }
+    let refused = match &*e {
+        Run::One(d) => d.lookup_refusal(),
+        Run::Split(_) | Run::Tp(_) => Some(format!("at the {} level no reply of a model over several GPUs is guessed ahead yet", plan.level)),
+    };
+    let (Run::One(d), None) = (e, &refused) else {
+        let left = named.map_or(String::new(), |d| format!(", so {} is not loaded", drafter_said(&d, dir)));
+        ui.borrow_mut().line(&format!("Not drafted: {}{left}.", refused.unwrap_or_default()));
+        return Ok(());
+    };
+    let other = named.as_deref().filter(|_| plan.draft > 0);
+    match named.as_deref().filter(|_| other.is_none()) {
+        Some(d) if own_draft_kind(d) => {
+            not_loaded(&format!("which guesses from what the model's layers leave: at the {} level no such draft model is loaded yet", plan.level))
+        }
+        Some(_) => not_loaded("for which the GPU has no room beside the model and its conversations"),
+        None => {}
+    }
+    guess_ahead(a, d, plan, dir, m, &crate::dynamic::split::plan_opts(plan).map_err(cannot)?, other, ui)
 }
 
 /// What the last lines of a dynamic-route load say and give the server: the model, where it is and since when.
