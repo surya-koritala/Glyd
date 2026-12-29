@@ -93,6 +93,9 @@ pub struct Router {
     /// each chosen weight rounded to bf16 after the scale (`kinds::Router::rounded`, Ergo's: a router its readers hold in bf16; its matrix's values are
     /// rounded as they are loaded, `dynamic::experts`)
     pub bf16_weights: bool,
+    /// (n, c): the rows of a block of n choose among the same c experts (`kinds::Router::capacity`): `moe_block_choice` takes the others out of the logits
+    /// before the choice, a pass's rows whole blocks from its first
+    pub capacity: Option<(usize, usize)>,
 }
 
 impl Router {
@@ -110,6 +113,7 @@ impl Router {
             groups_zero: false,
             zero: 0,
             bf16_weights: false,
+            capacity: None,
         }
     }
 
@@ -127,6 +131,7 @@ impl Router {
             groups_zero: false,
             zero: 0,
             bf16_weights: false,
+            capacity: None,
         }
     }
 
@@ -290,6 +295,15 @@ impl MoeCfg {
         }
         if r.groups_zero && r.groups.is_none() {
             return err("groups not kept at a choice score of 0, with no groups");
+        }
+        // (a choice a block of tokens makes together: one router's sigmoid scores and a bias, no groups, a token's experts among those kept)
+        if let Some((n, c)) = r.capacity {
+            let alone = r.routers == 1 && r.scoring == Scoring::Sigmoid && r.groups.is_none() && !r.bias_on_logits && r.zero == 0;
+            if n == 0 || c < k || c > e || !alone {
+                return err(format!(
+                    "{c} of {e} experts a block of {n} tokens under a router of {r:?}: one router's sigmoid scores, no groups, and at least {k} kept"
+                ));
+            }
         }
         if let Act::SwiGluOai { alpha, .. } = self.act {
             if !alpha.is_finite() {
@@ -983,6 +997,8 @@ pub struct MoeKern {
     select: Selects,
     /// The same choice, bit for bit, by the warp's own reductions, where it is taken: on Hopper GPUs. GLYD_ENGINE_CHOICE=1 and =0 (a development build's): on every GPU, on none.
     choose: Option<Selects>,
+    /// the experts a block of tokens chooses among together, before the choice (`Router::capacity`)
+    block_choice: crate::kt::moe_block_choice,
     // the activations between the experts' products, and the sums added a value at a time
     rows: RowKern,
     add: crate::kt::moe_add,
@@ -1093,6 +1109,7 @@ impl MoeKern {
             }
             .then(|| selects(dev, true))
             .transpose()?,
+            block_choice: dev.typed()?,
             rows: RowKern::load(dev)?,
             add: dev.typed()?,
             sum_host: dev.typed()?,
@@ -1155,6 +1172,13 @@ impl MoeKern {
         if t == 0 {
             return Ok(());
         }
+        // (a block of tokens chooses among the same experts: the others out of its rows' logits first)
+        if let Some((n, c)) = r.capacity {
+            if n == 0 || !t.is_multiple_of(n) || bias == 0 {
+                return err(format!("{t} tokens whose blocks of {n} choose {c} experts together: whole blocks, and a bias an expert, are wanted"));
+            }
+            launch!(self.block_choice, [(t / n) as u32, 1, 1], [256, 1, 1], smem (e * 4) as u32, s; logits, bias, t as i32, e as i32, n as i32, c as i32, r.flags())?;
+        }
         launch!(kern, [(t as u32).div_ceil(4), 1, 1], [128, 1, 1], s; logits, bias, escale, ids, wts, t as i32, e as i32, k as i32, r.flags(), r.scale)?;
         #[cfg(feature = "dev")]
         if let Some(seen) = ROUTES.lock().map_err(|_| crate::ffi::Error("the routes' lock".into()))?.as_mut() {
@@ -1202,6 +1226,10 @@ impl MoeKern {
                     }
                 }
                 row.iter_mut().zip(&b).for_each(|(l, b)| *l += b);
+                // (an expert its block of tokens did not keep: no number, `moe_block_choice`)
+                if r.capacity.is_some() {
+                    row.iter_mut().filter(|l| l.is_nan()).for_each(|l| *l = f32::NEG_INFINITY);
+                }
                 // (the choice within the best groups: an expert of a group that is not kept is out of it, or at a key of 0 where the router says so)
                 if let Some((g, keep)) = r.groups {
                     let per = e / g.max(1);
@@ -3968,7 +3996,18 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_choose8", "moe_choose80", "moe_add", "moe_sum_host"] {
+        for name in [
+            "moe_block_choice",
+            "moe_logits",
+            "moe_select8",
+            "moe_select16",
+            "moe_select32",
+            "moe_select80",
+            "moe_choose8",
+            "moe_choose80",
+            "moe_add",
+            "moe_sum_host",
+        ] {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"

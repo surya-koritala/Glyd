@@ -331,5 +331,6 @@ pub fn describe(c: &crate::nemotron::ConfigNemotronH, st: &Stage) -> Result<Mode
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }

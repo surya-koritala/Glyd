@@ -72,6 +72,7 @@ pub mod cpu_hbg;
 mod cpu_simd;
 pub mod crash;
 pub mod deepseek_v4;
+pub mod denoise;
 pub mod dense_hopper;
 pub mod dense_ram;
 #[cfg(test)]

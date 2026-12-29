@@ -55,8 +55,12 @@ pub struct KvCache {
 
 /// Whether the query at position `pos` attends to the key at position `key` (at or before it) under the attention's window: every key with none; the last
 /// `window` positions, the query's own among them; and where the window keeps the prompt (`Attn::prompt_kept`), the keys of the sequence's prompt too
-/// (`prompt` its length; None: every token so far is the prompt's).
+/// (`prompt` its length; None: every token so far is the prompt's). An attention over whole blocks (`Attn::block`): the keys up to the end of the query's block.
 pub fn in_window(a: &Attn, prompt: Option<u32>, pos: u32, key: u32) -> bool {
+    // (whole blocks, `Attn::block`: every key up to the end of the query's own block)
+    if let Some(n) = a.block {
+        return key / n as u32 <= pos / n as u32;
+    }
     match a.window {
         None => true,
         // (a two-sided window, EmbeddingGemma 2's: the key's distance either way, the keys after the query read in a pass that reads both ways)
@@ -1297,6 +1301,7 @@ mod tests {
             kv_in: false,
             prompt_kept: false,
             two_sided: false,
+            block: None,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();

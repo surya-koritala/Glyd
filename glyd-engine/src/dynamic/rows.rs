@@ -860,6 +860,9 @@ impl Dyn {
         if self.vis.is_some() {
             return Some("it reads images".into());
         }
+        if self.big.d.blocks.is_some() {
+            return Some("it is a text diffusion model, which writes a block of tokens at a time".into());
+        }
         None
     }
 
@@ -1350,7 +1353,8 @@ impl StepRoom {
             heads: d.heads(),
             calls: super::attn::calls_of(attns()),
             kv_heads: attns().filter(|a| a.lib_decode()).map(super::AttnOp::kv_heads).max().unwrap_or(1),
-            chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest) as u64,
+            // (and each row's last key, of a model that writes in blocks: `Dyn::pass_blocks`)
+            chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest + if d.blocks.is_some() { 4 * chunk } else { 0 }) as u64,
             round: StepRoom::parts(d.heads(), super::VERIFY_ROWS) as u64,
             score: super::score::most_bytes(d.vocab, d.hidden, chunk) as u64,
             tier: 0,
@@ -1517,7 +1521,7 @@ impl ExpertRow {
 /// (`StepRoom`). None: an operation of it takes a room for each row that grows with the context (an indexer's masks, a window that keeps the prompt) or is not counted (weighted picks, DeepSeek-V4's
 /// compressed attention), so that a long pass would cost its conversations their room.
 pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize, pass: usize) -> Option<u64> {
-    if d.v4.is_some() || super::keeps_prompt(d) {
+    if d.v4.is_some() || super::keeps_prompt(d) || d.blocks.is_some() {
         return None;
     }
     // (the positions, the ids, the lists of the rows, a picture's rows beside; and the larger partial sums of the library's prompt products (`Dyn`'s workspace), which grow with the rows for every matrix that
@@ -2783,6 +2787,9 @@ impl Dyn {
         }
         if self.drafting() {
             return err("an embedding model with a draft model: it writes no tokens to draft");
+        }
+        if self.big.d.blocks.is_some() {
+            return err(format!("{}: embeddings of a text diffusion model, whose passes are of whole blocks", self.big.d.family));
         }
         if !both_ways {
             return Ok(());
@@ -4151,6 +4158,7 @@ impl Dyn {
             || self.lora.is_some()
             || exact()
             || super::keeps_prompt(&self.big.d)
+            || self.big.d.blocks.is_some()
             // (nor images that are pages: a row's positions follow from its token, which the host reads before it launches the row)
             || self.vis.as_ref().is_some_and(|v| v.reads_pages())
             || !ModelStep::one_step(self)
@@ -5016,6 +5024,15 @@ impl ModelStep for Dyn {
     fn eos(&self) -> Vec<i64> {
         self.big.d.eos.clone()
     }
+    fn blocks(&self) -> Option<crate::runtime::kinds::BlockSteps> {
+        self.blocks_of()
+    }
+    fn block_pass(&mut self, slot: i32, start: usize, tokens: &[u32], read: crate::denoise::Read) -> Result<crate::denoise::Rows> {
+        self.pass_blocks(slot as usize, start, tokens, read)
+    }
+    fn block_keep(&mut self, slot: i32, start: usize, n: usize) -> Result<()> {
+        self.keep_blocks(slot as usize, start, n)
+    }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
         // (what an attention whose window keeps the prompt masks a row's keys by, `Dyn::prompt_is`: a sequence run again from its tokens, or copied back
         // from the host, is told again, its prompt's length and not what it wrote)
@@ -5578,10 +5595,15 @@ impl ModelStep for Dyn {
     /// A finished sequence stays in its slot for the conversation's next turn. Not with GLYD_ENGINE_KEEP=0 (its slot is emptied at once, as before), nor with
     /// GLYD_ENGINE_BATCH_PREFILL=0 or exact replies held one a pass (`ExactWay::OneAPass`), where every reply is to be the reply alone bit for bit: a turn that goes on
     /// in a kept slot runs the rest of its prompt in a pass of fewer rows than the whole prompt's, which is another kernel's (the module's note).
-    /// Nor a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
+    /// Nor a model that writes in blocks: a prompt goes on from whole blocks alone. Nor one whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
     /// the same token in a later request's prompt. Nor a GPU of a group that holds every layer across them, whose step keeps none (`split::Run`).
     fn keeps(&self) -> bool {
-        marks_kept() && !self.exact_one && (self.draft.is_none() || self.head_follows()) && !super::keeps_prompt(&self.big.d) && super::tp::comm().is_none()
+        marks_kept()
+            && !self.exact_one
+            && (self.draft.is_none() || self.head_follows())
+            && !super::keeps_prompt(&self.big.d)
+            && self.big.d.blocks.is_none()
+            && super::tp::comm().is_none()
     }
     /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it; else, where prompt lookup is on (`set_lookup`), a
     /// round of its drafts where it finds any (`lookup_round`).
@@ -5629,7 +5651,7 @@ impl ModelStep for Dyn {
     /// Not a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): a block's keys and values turn on where the prompt of the
     /// sequence that wrote them ended.
     fn shares_starts(&self) -> bool {
-        self.paged.is_some() && (self.cuts() || self.pooled()) && !super::keeps_prompt(&self.big.d)
+        self.paged.is_some() && (self.cuts() || self.pooled()) && !super::keeps_prompt(&self.big.d) && self.big.d.blocks.is_none()
     }
     fn snap_every(&self) -> usize {
         if self.paged.is_some() && !self.cuts() && self.pooled() {

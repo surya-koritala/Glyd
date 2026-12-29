@@ -383,6 +383,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if m.starts_with("gemma4") || nested.is_some_and(|t| t.starts_with("gemma4")) => Family::Gemma4,
         // (the plain dense kind: every model type the description builder's `llama` reading takes, whatever the release calls its architecture)
         _ if super::describe::LLAMA.contains(&nested.unwrap_or(m)) => Family::Qwen3,
+        // (LLaDA2 beside them, by its architecture: a text diffusion model, its description the whole of it)
+        _ if a == crate::runtime::describe::LLADA2 => Family::Layers,
         // (the families a description is the whole of: Domyn Edge, Granite Swash, Mellum 2, ..., MiniMax M3 by its wrapper's model type)
         _ if crate::runtime::describe::LAYERS.contains(&m) => Family::Layers,
         // (Intern-S2-Mobius by its text model's type: the Qwen3.5 layout with its routed experts in banks several layers read)

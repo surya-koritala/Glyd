@@ -234,6 +234,7 @@ pub fn describe(c: &ConfigG4) -> ModelDesc {
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     }
 }
 
@@ -342,6 +343,7 @@ pub fn describe_draft(dc: &ConfigG4, c: &ConfigG4) -> ModelDesc {
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     }
 }
 

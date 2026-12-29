@@ -558,6 +558,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
         correction: None,
         logit_chan: None,
         masked: m.head.masked,
+        blocks: None,
     })
 }
 

@@ -252,6 +252,14 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     let scale = if m.shared_average { r.scale * 0.5 } else { r.scale };
     // (experts every token takes, Inkling's: the core's experts after the routed ones, chosen by a choice bias past any score (`held`: `SINK_BIAS`), so that a
     // token takes them beside its routed ones and the chosen weights are divided by the sum over them all; one router's sigmoid scores, no groups)
+    if r.capacity.is_some()
+        && (scoring != Scoring::Sigmoid || !r.bias || r.routers != 1 || r.groups.is_some() || r.bias_on_logits || m.zero_experts + m.sink > 0)
+    {
+        return err(format!(
+            "experts of {m:?}: {}: beside sigmoid scores with a choice bias, one router, no groups and no experts of another sort",
+            kinds::Router::CAPACITY_NOT_RUN
+        ));
+    }
     if m.sink > 0
         && (scoring != Scoring::Sigmoid
             || r.routers != 1
@@ -282,6 +290,7 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         groups_zero: r.groups_zero,
         zero: m.zero_experts,
         bf16_weights: r.rounded,
+        capacity: r.capacity,
     };
     if r.groups_zero && r.groups.is_none() {
         return err(format!("experts of {m:?}: groups not kept at a rank of 0, with no groups"));
@@ -2864,6 +2873,7 @@ mod tests {
                 groups_zero: false,
                 learned_scale: false,
                 rounded: false,
+                capacity: None,
             },
             experts: 512,
             expert: mlp,

@@ -1213,6 +1213,9 @@ impl RefLayer {
             }
             Body::Ffn(Ffn::Moe(m)) => {
                 let take = self.take.pop_front();
+                if m.router.capacity.is_some() && take.is_none() {
+                    return err(crate::runtime::kinds::Router::CAPACITY_NOT_RUN);
+                }
                 // (a block that reads an earlier block's router and experts: that block's weights, `store`'s)
                 let bank = match (m.experts_from, store) {
                     (None, _) => None,
@@ -1396,6 +1399,13 @@ impl RefLayer {
     /// and values are made first (a pass in order, whose outputs are dropped), then each token's query is run over the others' keys and its own. The
     /// sequence's cache in the block is the input's alone and is let go after. Any other block runs as `forward_with` does.
     pub fn forward_both(&mut self, positions: &[u32], seq: u32, tokens: &[u32], x: &mut [f32]) -> Result<()> {
+        // (experts a block of tokens chooses together: each token's choice made from the whole pass's, then taken token by token)
+        if let Body::Ffn(Ffn::Moe(m)) = &self.block.body {
+            if m.router.capacity.is_some() && self.take.is_empty() {
+                let hs: Vec<Vec<f32>> = x.chunks(self.hidden).map(|xt| self.pre(xt).map(|(input, _)| self.norm_in(&input))).collect::<Result<_>>()?;
+                self.take = ffn::block_choices(m, &self.p, &hs, tokens)?.into();
+            }
+        }
         let Body::Mixer(Mixer::Attention(a)) = &self.block.body else { return self.forward_with(None, positions, &vec![seq; positions.len()], tokens, x) };
         if a.kv_from.is_some() || a.v_res || self.messages.is_some() || self.width() != self.hidden {
             return err("a pass that reads both ways over an attention that shares another block's keys, blends a value source, reads messages or streams");

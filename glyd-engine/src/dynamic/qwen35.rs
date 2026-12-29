@@ -408,6 +408,7 @@ pub fn describe(c: &crate::qwen35::Config35, st: &Stage) -> Result<ModelDesc> {
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 

@@ -630,21 +630,38 @@ impl RefModel {
     /// and per-layer inputs on one residual stream read both ways; any other is refused by name.
     pub fn hidden_rows(&mut self, tokens: &[u32], both: bool) -> Result<Vec<Vec<f32>>> {
         if both {
-            let e = self.desc.embed;
-            if e.streams > 1 || e.ngram.is_some() {
-                return err("a pass that reads both ways over several residual streams or an n-gram embedding: each reads the tokens before a token alone");
-            }
-            for (b, blk) in self.desc.blocks.iter().enumerate() {
-                let plain_rule = !matches!(blk.residual, Residual::Streams(_) | Residual::GatedStreams(_) | Residual::DepthMix(_) | Residual::Parallel);
-                let plain_body = matches!(blk.body, Body::Mixer(Mixer::Attention(_)) | Body::Ffn(_) | Body::PerLayer(_));
-                if !plain_rule || !plain_body || self.layers[b].enters.is_some() || self.layers[b].input_of().is_some() {
-                    return err(format!(
-                        "block {b}: a pass that reads both ways runs blocks of attention, feed-forward and per-layer inputs on one residual stream alone"
-                    ));
-                }
-            }
+            self.reads_both_ways()?;
         }
         let rows = self.forward_rows(tokens, 0, Rows::Hidden, both, &mut |_| {});
+        let at = self.slot.at;
+        self.release_slot(at);
+        rows
+    }
+
+    /// Whether its blocks run an input read both ways (`hidden_rows`, `block_rows`), or the refusal of the first that does not.
+    fn reads_both_ways(&self) -> Result<()> {
+        let e = self.desc.embed;
+        if e.streams > 1 || e.ngram.is_some() {
+            return err("a pass that reads both ways over several residual streams or an n-gram embedding: each reads the tokens before a token alone");
+        }
+        for (b, blk) in self.desc.blocks.iter().enumerate() {
+            let plain_rule = !matches!(blk.residual, Residual::Streams(_) | Residual::GatedStreams(_) | Residual::DepthMix(_) | Residual::Parallel);
+            let plain_body = matches!(blk.body, Body::Mixer(Mixer::Attention(_)) | Body::Ffn(_) | Body::PerLayer(_));
+            if !plain_rule || !plain_body || self.layers[b].enters.is_some() || self.layers[b].input_of().is_some() {
+                return err(format!(
+                    "block {b}: a pass that reads both ways runs blocks of attention, feed-forward and per-layer inputs on one residual stream alone"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A block step of a model that writes a block of tokens at a time (`kinds::BlockSteps`): the sequence `tokens` from its first, its last block as it
+    /// stands (masked positions and all), each token attending to every token up to the end of its own block (`Attn::block`): each token's logits. The
+    /// whole sequence is run and nothing is kept: a pass over the last block alone, on the keys the blocks before it left, computes these rows.
+    pub fn block_rows(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.reads_both_ways()?;
+        let rows = self.forward_rows(tokens, 0, Rows::Logits, true, &mut |_| {});
         let at = self.slot.at;
         self.release_slot(at);
         rows
@@ -662,6 +679,10 @@ impl RefModel {
     fn forward_rows(&mut self, tokens: &[u32], start: u32, rows: Rows, both: bool, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
         let (d, v, n) = (self.desc.hidden, self.desc.vocab, self.desc.embed.streams.max(1));
         let e = self.desc.embed;
+        // (an attention over whole blocks reads the keys after a query's own: such a model runs whole blocks, `block_rows`, not a token after another)
+        if !both && self.desc.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.block.is_some())) {
+            return err(crate::runtime::kinds::Attn::BLOCK_NOT_RUN);
+        }
         let mut x: Vec<f32> = Vec::with_capacity(tokens.len() * n * d);
         for &t in tokens {
             if t as usize >= v {
@@ -1205,6 +1226,7 @@ mod tests {
             kv_in: false,
             prompt_kept: false,
             two_sided: false,
+            block: None,
         };
         let mut layers = Vec::new();
         for k in 0..2 {
@@ -1289,6 +1311,7 @@ mod tests {
                 groups_zero: false,
                 learned_scale: false,
                 rounded: false,
+                capacity: None,
             },
             experts: ne,
             expert: mlp(),
