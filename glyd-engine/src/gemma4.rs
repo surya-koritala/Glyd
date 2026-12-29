@@ -226,7 +226,7 @@ impl ConfigG4 {
             softcap: f(c.get("final_logit_softcapping")).unwrap_or(0.0) as f32,
             max_pos: num("max_position_embeddings").unwrap_or(131_072),
             eos,
-            prefix: if draft { "model." } else { "model.language_model." }.to_string(),
+            prefix: if draft { "model." } else { m.prefix() }.to_string(),
         })
     }
 

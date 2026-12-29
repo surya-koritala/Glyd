@@ -4988,7 +4988,8 @@ fn dir_config(dir: &Path, name: &str) -> Done<Arc<ModelConfig>> {
         None => std::fs::read_to_string(dir.join("config.json")).map_err(|e| cannot(format!("{}: {e}", dir.display())))?,
     };
     let c = model_config_of(&text, name)?;
-    Ok(files_kept(&text, c, |c| c.with_files_in(dir)))
+    let c = files_kept(&text, c, |c| c.with_files_in(dir));
+    Ok(named_by(c, |c| c.with_names_in(dir)))
 }
 
 /// The parses of config.json texts this process has made (`model_config_of`), each with its files where a step read them (`files_kept`).
@@ -5011,10 +5012,37 @@ pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> 
 /// `c`, the parse of `text`, with what MODEL's checkpoint's tensors say (`sizes::Table::find`: a directory's headers, or the Hub's by ranges, no weights) where
 /// no builder takes it (`runtime::generic`); as it is elsewhere.
 pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> Arc<ModelConfig> {
-    files_kept(text, c, |c| match crate::sizes::Table::find(model) {
+    let c = files_kept(text, c, |c| match crate::sizes::Table::find(model) {
         Some(t) => c.with_files(&crate::runtime::generic::of_table(&t)),
         None => c,
+    });
+    named_by(c, |c| {
+        let name = levels::split_tag(model).0;
+        let here = Some(PathBuf::from(name)).filter(|d| d.join("config.json").exists()).or_else(|| Source::find(name).ok().map(|s| s.dir));
+        match here {
+            Some(dir) => c.with_names_in(&dir),
+            // (not here: the Hub's headers, which a plan reads too, asked for where the type is a wrapper's text model's by its name)
+            None if c.text_type.ends_with("_text") => match crate::sizes::Table::find(model) {
+                Some(t) => c.with_names(t.rows.iter().map(|r| r.name.as_str())),
+                None => c,
+            },
+            None => c,
+        }
     })
+}
+
+/// `c` with the prefix of its text model's tensors by `read` (`ModelConfig::with_names`), where the config is a text model's alone. Not kept as the text's
+/// parse: two checkpoints of one config.json may name their tensors two ways.
+fn named_by(c: Arc<ModelConfig>, read: impl FnOnce(ModelConfig) -> ModelConfig) -> Arc<ModelConfig> {
+    if c.nested || c.wrapped {
+        return c;
+    }
+    let read = read((*c).clone());
+    if read.wrapped {
+        Arc::new(read)
+    } else {
+        c
+    }
 }
 
 /// `c` (the parse of `text`) read with its files by `read` where no builder takes it and they were not read yet, kept as the text's parse for the steps after.

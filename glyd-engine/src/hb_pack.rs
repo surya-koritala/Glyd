@@ -645,7 +645,7 @@ pub fn run_opts(model: &str, out: &Path, threads: usize, usage: &Path, opts: &Op
 /// once a release (keyed by the config and the table), at a path that names no directory on a disk (`PLANNED_ROOT`): `HbDir::open`, `is_planned`,
 /// `planned_file` and `sizes::Table::from_dir` read it there.
 pub fn plan_dir(config: &str, table: &crate::sizes::Table, label: &str) -> Result<PathBuf> {
-    let c = ModelConfig::parse(config)?;
+    let c = ModelConfig::parse(config)?.with_names(table.rows.iter().map(|r| r.name.as_str()));
     let d = crate::runtime::describe::describe_config(&c)?;
     let layers = moe_layers(&d)?;
     if layers.is_empty() {
