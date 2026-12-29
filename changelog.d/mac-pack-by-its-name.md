@@ -1,1 +1,0 @@
-- On a Mac, and on a computer without a GPU, a model that comes already compressed (Nemotron 3.5 Lightning, for one) also loads through the background service and in `glyd code`. In 0.44.0 it stopped there with "packing … stopped"; `glyd run` with the model's name worked.
