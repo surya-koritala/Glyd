@@ -6,6 +6,14 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.44.1 — 2026-12-29
+
+- On a Mac, and on a computer without a GPU, a model that comes already compressed (Nemotron 3.5 Lightning, for one) also loads through the background service and in `glyd code`. In 0.44.0 it stopped there with "packing … stopped"; `glyd run` with the model's name worked.
+- On Windows, `glyd run` and `glyd serve` check before a model loads that Windows has room for it: what a model takes of the graphics card counts in Windows' memory for programs (RAM and page
+  file together) as well. Where the page file has to grow, glyd gives it time to; where the room cannot be had, the load is refused in one sentence with what is missing and the fix. `glyd doctor` says
+  the limit, what is free of it, and where a page file set by hand is too small for the card.
+- `glyd update` and `glyd code` take a folder as Windows writes it in `GLYD_RELEASE_URL` (`C:\dir`), as `install.ps1` does. What is taken from it is checked as before.
+
 ## v0.44.0 — 2026-12-28
 
 - `--draft DIR` takes a block draft model beside the other families that load whole on one GPU too: models with experts, with recurrent states, with several residual streams and Gemma 4 too, where it was other dense models alone. Beside a Llama, Mistral, Qwen2 or Qwen3 model without experts it is not loaded yet, at any level: the plan and the start say so, where they said nothing. A model whose layers leave nothing such a draft model can read is refused with it, and the start says why. Beside a model that has a draft head of its own the draft model named guesses in that head's place.
