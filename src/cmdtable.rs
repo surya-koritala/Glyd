@@ -836,12 +836,15 @@ pub const CMDS: &[Cmd] = &[
         name: "connect",
         args: "[TOOL]",
         summary: "what to give a program so that it talks to the server on this computer",
-        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, OpenCode and curl; nothing is changed. A server with \
+        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, \
+                 Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With --write they go into the tool's own file: what changes is shown, your other \
+                 settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. A server with \
                  --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
                  then say https and name the file to trust.",
         flags: &[],
         own: &[
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
+            Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
         ],
     },
     Cmd {

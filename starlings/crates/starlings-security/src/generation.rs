@@ -4,6 +4,7 @@ use crate::{
     Trust,
     authorization::{Access, LiveConnection},
     listener::Permit,
+    registry::Given,
     transport,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -129,11 +130,13 @@ impl Guard {
                         return Err(Error::Expired);
                     }
                     _phase = "coordinator_registry";
-                    if !state
-                        .registry
-                        .as_ref()
-                        .is_some_and(|r| r.online(live.peer.node, self.binding.epoch))
-                    {
+                    if !state.registry.as_ref().is_some_and(|r| {
+                        r.gives(
+                            Given::Control(self.binding.epoch),
+                            live.peer.node,
+                            Instant::now(),
+                        )
+                    }) {
                         return Err(Error::Expired);
                     }
                     _phase = "local_credential";

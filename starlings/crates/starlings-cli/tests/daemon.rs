@@ -3228,15 +3228,16 @@ fn registry_process_restart_partition_drain_and_revocation() {
     worker.child.wait().unwrap();
     let mut worker = Daemon::start(&device);
     let restarted = wait_status(&worker, "registry=online");
-    assert_eq!(value(&restarted, "epoch="), "2");
-    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=2"));
+    // (nothing was given in the first epoch: the worker's new program comes into it)
+    assert_eq!(value(&restarted, "epoch="), "1");
+    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=1"));
     mutation_once(&daemon.state, &["cluster", "stop"]);
     daemon.wait();
     wait_status(&worker, "registry=offline");
     let mut daemon = Daemon::start(&coordinator);
-    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=3"));
+    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=2"));
     let rejoined = wait_status(&worker, "registry=online");
-    assert_eq!(value(&rejoined, "epoch="), "3");
+    assert_eq!(value(&rejoined, "epoch="), "2");
     wait_node(&daemon, &node, "online");
     drain_once(&worker);
     wait_node(&daemon, &node, "draining");
@@ -6165,12 +6166,16 @@ fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
             let report = &reports_for(&cluster, std::slice::from_ref(&reply))[0];
             assert_eq!(report["stages"][0]["tokens"], tokens);
         }
+        // (a letter a token; tokens that are ready together come in one event)
         let events = reply.split("\ndata: ").skip(1).zip(&came);
-        let came: Vec<Duration> = (events.filter(|(e, _)| e.contains(r#""content":"f"#)))
-            .map(|(_, at)| *at)
+        let came: Vec<Duration> = events
+            .flat_map(|(e, at)| vec![*at; sse_text(&format!("data: {e}")).len()])
             .collect();
         assert_eq!(came.len(), tokens, "{reply}");
-        let stretch = came.windows(11).map(|w| (w[10] - w[0]) / 10).min().unwrap();
+        // (no stretch begins with a token that waited for the next)
+        let stretches = came.windows(11).filter(|w| w[0] != w[1]);
+        let stretch = stretches.map(|w| (w[10] - w[0]) / 10).min();
+        let stretch = stretch.unwrap_or(Duration::MAX);
         quickest = quickest.min(stretch);
         eprintln!("LINK answer={answer} between_tokens={stretch:.1?} rtt={rtt:?}");
         if quickest < limit {
@@ -8189,6 +8194,16 @@ fn stand_in_turns<P>(
         let duties = all.duties(machine);
         duties.iter().filter(|d| **d == duty).count()
     };
+    // How often a machine's worker started, and how often it was given another plan.
+    let starts = |machine: usize| {
+        let worker = log_text(states[machine].join("stage/daemon.log"));
+        assert!(!worker.contains("waits its turn"), "{}", all.told());
+        let own = log_text(&logs[machine]);
+        (
+            worker.matches("DAEMON_READY").count(),
+            own.matches("The cluster is planned again.").count(),
+        )
+    };
     let mut left: Vec<usize> = (0..states.len()).collect();
     let (mut leads, mut epoch) = (0, 0);
     for lost in 1..=2 {
@@ -8202,6 +8217,12 @@ fn stand_in_turns<P>(
             (count(leads, "coordinator"), count(leads, "standby")),
             (1, 4)
         );
+        let before: Vec<_> = (0..states.len())
+            .map(|k| match k {
+                0 => (0, 0),
+                _ => starts(k),
+            })
+            .collect();
         kill_all_of(&states[leads]);
         let since = Instant::now();
         left.retain(|k| *k != leads);
@@ -8214,6 +8235,11 @@ fn stand_in_turns<P>(
         all.said(leads, "READY: open ", 1);
         left.iter().for_each(|&k| all.served(fronts[k]));
         eprintln!("served again after {:?}", since.elapsed());
+        for &k in left.iter().filter(|k| **k != leads) {
+            let now = starts(k);
+            let (started, plans) = (now.0 - before[k].0, now.1 - before[k].1);
+            assert!(plans > 0 && started == plans, "{k}: {started} {plans}");
+        }
         let took = |k: &&usize| log_text(&logs[**k]).contains("TAKING OVER: ");
         assert_eq!(left.iter().filter(took).count(), 1, "{}", all.told());
         let log = log_text(states[leads].join("coordinator/daemon.log"));
@@ -8718,33 +8744,36 @@ fn between_the_two(
     other.args(["--at", &at, "--cluster", "lab"]);
     let said = refused(other);
     assert!(said.contains("another cluster than lab"), "{said}");
-    // (one whose GPU holds the model whole needs no cluster)
-    let programs = tempfile::tempdir_in("/tmp").unwrap();
-    let wrote = Command::new("/bin/sh")
+    // (one whose GPU holds the model whole needs no cluster. Where the first machine is a Mac, that
+    // is asked with the approval code)
+    if cfg!(not(target_os = "macos")) {
+        let programs = tempfile::tempdir_in("/tmp").unwrap();
+        let wrote = Command::new("/bin/sh")
         .arg("-c")
         .arg(r#"printf '#!/bin/sh\necho "Big GPU, 8.9, 1048576, 1048000, 580.0"\n' > "$1" && chmod 755 "$1""#)
         .arg("sh")
         .arg(programs.path().join("nvidia-smi"))
         .status()
         .unwrap();
-    assert!(wrote.success());
-    let path = std::env::join_paths(
-        std::iter::once(programs.path().to_path_buf())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let mut other = join();
-    other.env("PATH", path).args(["--at", &at]);
-    let said = refused(other);
-    assert!(
-        said.contains("this machine's GPU holds the model whole"),
-        "{said}"
-    );
-    let words = log_text(up_log);
-    assert!(
-        words.contains("is not let in: the model fits one of these GPUs whole (Big GPU)"),
-        "{words}"
-    );
+        assert!(wrote.success());
+        let path = std::env::join_paths(
+            std::iter::once(programs.path().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut other = join();
+        other.env("PATH", path).args(["--at", &at]);
+        let said = refused(other);
+        assert!(
+            said.contains("this machine's GPU holds the model whole"),
+            "{said}"
+        );
+        let words = log_text(up_log);
+        assert!(
+            words.contains("is not let in: the model fits one of these GPUs whole (Big GPU)"),
+            "{words}"
+        );
+    }
     // (none was a question here)
     assert_eq!(check_words(up_log).1, 0);
 

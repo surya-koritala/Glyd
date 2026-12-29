@@ -35,15 +35,18 @@ Glyd's goal is one unified, zero-Python Rust inference engine from an 8 GB lapto
 - **Real hardware gates only.** Never check off a `needs-gpu` acceptance criterion from a compile-only or mocked test; commit measured results under `benchmarks/`. GPU checks run on one 16 GB card; a model that does not fit it is held to code parity with the reference engines, and its hardware boxes stay open.
 - **Keep docs and GitHub in sync.** When closing an issue, update the epic checklist and this file in the same PR.
 
-## Where it stands (v0.43.0, 2026-12-23)
+## Where it stands (v0.44.1, 2026-12-29)
 
 Released and not there yet are listed apart. What has only run on one GPU, or never on real hardware, says so.
 
-**Released: v0.43.0** (2026-12-23; v0.42.0 on 2026-12-22, v0.41.0 on 2026-12-21, v0.40.0 and v0.39.0 on 2026-12-10, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
-- One program and no Python on any path. Installers for Linux (x86_64, aarch64) and Windows x86_64 (preview), PyPI, Homebrew, Docker images;
-  `glyd update` and uninstall. The installers put a small program in place and fetch the one package of GPU kernels this computer's GPU takes. An icon
-  in the menu bar or the system tray (`glyd tray`). On a Mac with Apple silicon dense models run on the Apple GPU; other models there, and a Linux machine with no
-  GPU, use the CPU backend (correct and slow).
+**Released: v0.44.0** (2026-12-28; v0.43.0 on 2026-12-23, v0.42.0 on 2026-12-22, v0.41.0 on 2026-12-21, v0.40.0 and v0.39.0 on 2026-12-10, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
+- One program and no Python on any path. One line installs it on Linux (x86_64, aarch64), Windows x86_64 and a Mac, offers a model that fits the computer
+  and opens a chat; PyPI, Homebrew, Docker images; `glyd update` and uninstall. The installers put a small program in place and fetch the one package of GPU
+  kernels this computer's GPU takes. An icon in the menu bar or the system tray (`glyd tray`).
+- Glyd Code (`glyd code`): a coding agent on a model of this computer, in the terminal or on a page of the browser, our own build of OpenCode (MIT; not made by
+  or affiliated with the OpenCode team).
+- On a Mac with Apple silicon most families' text models run on the Apple GPU, at penguin, kestrel, linnet and wren and for several users at once; the others there,
+  and a Linux machine with no GPU, use the CPU backend (correct and slow).
 - Model families, not single models: the README's table has 38 families, all on one executor from a description of layer kinds. Glyd follows the
   families released in the last six months; a model no builder knows is read from its own files where its layers are plain ones, and a
   daily check lists new releases and what each needs.
@@ -64,11 +67,12 @@ Released and not there yet are listed apart. What has only run on one GPU, or ne
   computer's memory, and a server that gives its GPU memory back when idle; gRPC for routers; HTTPS, a Unix socket, a step watchdog, and a runner of batch files.
 - Operating: a Helm chart (one GPU node has run it; the autoscaler and several replicas have not), Prometheus metrics with a dashboard and
   alerts, traces, and SBOMs in SPDX and CycloneDX. `glyd cluster` (one model over several machines, Macs and NVIDIA together
-  for some) goes on when a machine is lost, and is experimental: it is slow.
+  for some) goes on when a machine is lost, takes a machine in after both screens showed the same words, and answers on every machine what `glyd serve` answers.
+  It is experimental: it is slow, and its newest pieces have run on one computer alone.
 - For other programs: a Rust API and a C library (`glyd-engine-c`, ABI 1).
 - Hardware: NVIDIA Turing to Blackwell on Linux x86_64, driver R535 or newer; run on the 40 series, A10G, L4, T4 and an RTX PRO 4500 Blackwell; the packages
   for Hopper have not run on their GPU; Linux aarch64 run on a T4G; Windows x86_64 in preview;
-  AMD RDNA 3 and 4 and the MI300 series as a development build (`GLYD_HIP=1`), run in an emulator and on no card; Apple silicon by Metal for dense models at penguin;
+  AMD's Radeon RX 6000, 7000 and 9000 and the MI300 series as a preview, run on one small GPU inside a Ryzen and on no card; Apple silicon by Metal;
   other models there, and CPU-only machines, on the CPU backend.
 - Proof: real releases are checked on one RTX 4080 SUPER (16 GB) and an L4 (24 GB), with the records under `benchmarks/gpu/`; larger models rest
   on code parity with the reference engines and on small random models of their layouts in the GPU job. An end-to-end audit as a user runs
@@ -82,8 +86,8 @@ vLLM and Python.
 **Not there yet**: quantized GGUF files and AWQ, GPTQ and NVFP4 checkpoints run from their own packed codes on the GPU (they are decoded to
 16-bit weights at load); GPUs with NVLink or peer access, and more than four in a machine, run on real hardware (#194, #195); a cluster
 that is fast; the largest recent releases loaded (described and planned only);
-video; a fast CPU path; the lossy levels on Metal; AMD releases; code-signing certificates for Windows and macOS
-(#223); a published speed comparison with the other engines (the bar for 1.0.0, #845: speed work starts after the features).
+video; a fast CPU path; images on Metal; AMD releases run on a graphics card; code-signing certificates for Windows and macOS
+(#223); a published speed comparison with the other engines (the bar for 1.0.0, #845).
 
 ---
 

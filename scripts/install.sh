@@ -44,7 +44,7 @@
 #                     background service, the program's folder and the links to it it made. Models, the cache and the config file stay (it says where they are).
 set -eu
 
-GLYD_VERSION="${GLYD_VERSION:-0.43.0}"
+GLYD_VERSION="${GLYD_VERSION:-0.44.1}"
 DRIVER_MIN=580  # the NVIDIA driver the engine's CUDA 13 kernels need (install_engine lowers it, ENGINE_DRIVER_MIN, where the release carries CUDA 12's too)
 REPO=https://github.com/surya-koritala/Glyd
 SIGNED_FROM=0.34.0  # the first release whose tarballs are signed (.github/workflows/release.yml, release-gpu.yml; docs/verify-releases.md)
@@ -488,6 +488,17 @@ install_engine() {
   fi
 }
 
+# The folders an uninstall leaves with nothing in them (rmdir takes an empty one only): a folder that still holds a file, a conversation of glyd code's or the
+# settings, stays as it is.
+empty_dirs() {
+  data=${XDG_DATA_HOME:-$HOME/.local/share}/glyd
+  state=${XDG_STATE_HOME:-$HOME/.local/state}/glyd
+  conf=${XDG_CONFIG_HOME:-$HOME/.config}/glyd
+  for d in "$state/logs" "$state/crashes" "$conf/code" "$data" "$state" "$conf"; do
+    if [ -d "$d" ] && [ ! -L "$d" ] && rmdir "$d" 2>/dev/null; then gone="$gone $d"; fi
+  done
+}
+
 # What install_cli and install_engine put in, taken out again; what the models need is kept: the Hub's downloads, Glyd's cache and the config file.
 uninstall() {
   bin=${XDG_BIN_HOME:-$HOME/.local/bin}
@@ -508,12 +519,13 @@ uninstall() {
     if [ -d "$d" ]; then rm -rf "$d" && gone="$gone $d"; fi
   done
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/glyd-install.XXXXXX") && off_path
+  empty_dirs
   finish
   tmp=
   if [ -n "$gone" ]; then say "Removed:$gone"; else say "Nothing of this installer's is in $cli or $bin: nothing to remove."; fi
   cache=${GLYD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/glyd}
   hub=${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}
-  say "Kept: the models and the cache ($hub, $cache) and the config file (${XDG_CONFIG_HOME:-$HOME/.config}/glyd). Delete those folders to free the space."
+  say "Kept: the models and the cache ($hub, $cache) the config file (${XDG_CONFIG_HOME:-$HOME/.config}/glyd) and glyd code's conversations (${XDG_DATA_HOME:-$HOME/.local/share}/glyd/code). Delete those folders to free the space."
   first=$(command -v glyd 2>/dev/null || true)
   [ -z "$first" ] || say "Another glyd is still on your PATH: $first (Homebrew's, pip's or one of your own; this installer did not make it)."
 }

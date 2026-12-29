@@ -1,1 +1,0 @@
-- Models that look rows up in a table kept in the computer's memory (Qwen): the GPU begins a prompt's pass while those rows are gathered, where it waited for them. Replies do not change.

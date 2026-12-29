@@ -516,6 +516,44 @@ fn install_sh_puts_one_line_in_the_shells_startup_file_and_takes_it_out_again() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--uninstall` takes out the folders it leaves empty, and none that holds a file: a conversation, a setting or a link to somewhere else stays.
+#[cfg(unix)]
+#[test]
+fn install_sh_uninstall_takes_out_empty_folders_alone() {
+    let install = script("install.sh");
+    let un = sh_function(&install, "uninstall");
+    assert!(un.find("  empty_dirs\n").unwrap() > un.find("rm -rf \"$cli\"").unwrap(), "after the files");
+    let home = std::env::temp_dir().join(format!("glyd-install-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let run = || {
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -eu\ngone=\n{}\nempty_dirs\nprintf '%s' \"$gone\"", sh_function(&install, "empty_dirs")))
+            .env_clear()
+            .envs([("PATH", "/usr/bin:/bin"), ("HOME", home.to_str().unwrap())])
+            .output()
+            .expect("sh runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let [data, state, conf] = [".local/share/glyd", ".local/state/glyd", ".config/glyd"].map(|d| home.join(d));
+    for d in [data.clone(), state.join("logs"), conf.join("code")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    assert!(run().contains(".local/share/glyd"));
+    assert!(!data.exists() && !state.exists() && !conf.exists() && home.join(".local/share").exists());
+    assert_eq!(run(), "", "nothing left to take out");
+    std::fs::create_dir_all(data.join("code")).unwrap();
+    std::fs::write(data.join("code/opencode.db"), "a conversation").unwrap();
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(conf.join("config.toml"), "x").unwrap();
+    std::fs::create_dir_all(home.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(home.join("elsewhere"), &state).unwrap();
+    assert_eq!(run(), "");
+    assert!(data.join("code/opencode.db").exists() && conf.join("config.toml").exists() && state.exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Both installers go on with `glyd run` for a person alone (a terminal or a window, no CI, not asked to stop), where nothing is missing and the program installed says
 /// that its run needs no name: the words `With no MODEL` in `glyd help run`. install.sh gives it the terminal, as in `curl ... | sh` the input is the script.
 #[test]

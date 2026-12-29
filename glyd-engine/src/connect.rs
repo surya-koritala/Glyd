@@ -1,6 +1,9 @@
 //! `glyd connect [TOOL]`: what to give a program so that it talks to the Glyd server on this computer, with the server's real port and model where one runs. A program that takes a base URL (the OpenAI and Anthropic SDKs,
-//! Claude Code, LangChain, aider), one that talks to Ollama (Open WebUI, Continue, the `ollama` libraries), and a web UI in a container each get the lines that set them up, ready to paste; nothing is written or
-//! changed. The key is never printed: where the server has one (`GLYD_API_KEY` is set here), the lines say `$GLYD_API_KEY`.
+//! Claude Code, LangChain, aider), one that talks to Ollama (Open WebUI, Continue, the `ollama` libraries), a coding agent with a file of its own and a web UI in a container each get the lines that set them up, ready
+//! to paste; nothing is written or changed, but with `--write`, which puts them into the tool's file (`files`). The key is never printed or written: where the server has one (`GLYD_API_KEY` is set here), the lines
+//! say `$GLYD_API_KEY`.
+
+pub mod files;
 
 use crate::args::Args;
 use std::io::{Read, Write};
@@ -21,12 +24,20 @@ pub const OLLAMA_PORT: u16 = 11434;
 
 /// The tools that have lines here, with what each is.
 const TOOLS: &[(&str, &str)] = &[
-    ("openai", "the OpenAI SDKs, LangChain's ChatOpenAI, aider, and any program with an OpenAI base URL"),
+    ("openai", "the OpenAI SDKs, LangChain's ChatOpenAI, and any program with an OpenAI base URL"),
     ("anthropic", "the Anthropic SDKs and Claude Code"),
     ("ollama", "programs that talk to Ollama: the ollama libraries, LangChain's ChatOllama"),
     ("open-webui", "Open WebUI in a container"),
     ("continue", "Continue (VS Code and JetBrains): chat and autocomplete"),
     ("opencode", "OpenCode, a coding agent (glyd code opens it with nothing to set up)"),
+    ("codex", "Codex CLI, a coding agent (the Responses API)"),
+    ("qwen-code", "Qwen Code, a coding agent"),
+    ("kilo", "Kilo Code's command line, a coding agent"),
+    ("cline", "Cline's command line, a coding agent"),
+    ("goose", "Goose, an agent"),
+    ("pi", "Pi, a coding agent"),
+    ("hermes", "Hermes Agent"),
+    ("aider", "aider, which edits the files you name"),
     ("curl", "a request by hand"),
 ];
 
@@ -40,6 +51,37 @@ pub struct Found {
     pub model: String,
     /// The model's context window, where the server's list says it (the background service's does not).
     pub window: Option<usize>,
+}
+
+impl Found {
+    /// The server's address as a URL.
+    pub fn base(&self) -> String {
+        format!("{}://{}:{}", if self.tls_ca.is_some() { "https" } else { "http" }, self.host, self.port)
+    }
+
+    /// The model's name, or the word that stands for one where no server was found.
+    pub fn named(&self) -> &str {
+        if self.model.is_empty() {
+            "MODEL"
+        } else {
+            &self.model
+        }
+    }
+}
+
+/// The context below which a coding agent forgets its task: its instructions and tools alone are thousands of tokens.
+const AGENT_WINDOW: usize = 32_768;
+
+/// The tools that send an agent's instructions and tools with each request.
+const AGENTS: &[&str] = &["anthropic", "continue", "opencode", "codex", "qwen-code", "kilo", "cline", "goose", "pi", "hermes"];
+
+/// What is said of a server whose context is short for an agent: how to start it with more.
+fn short_window(tool: &str, f: &Found) -> Option<String> {
+    let w = f.window.filter(|w| *w < AGENT_WINDOW && AGENTS.contains(&tool))?;
+    Some(format!(
+        "the server has {w} tokens of context, and an agent needs at least {AGENT_WINDOW}: its instructions and tools take thousands before your first word. Start the server again with: glyd serve {} --context 65536",
+        f.named()
+    ))
 }
 
 /// A request's answer: (the status, the body).
@@ -179,14 +221,14 @@ pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(
 /// do not reach a server on this computer's own address except on the host's network.
 pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String> {
     let scheme = if f.tls_ca.is_some() { "https" } else { "http" };
-    let base = format!("{scheme}://{}:{}", f.host, f.port);
+    let base = f.base();
     // (over TLS: the programs trust the authority's file; a path that is not plain is the user's to give, as FILE)
     let ca = f.tls_ca.as_deref().map(|c| if plain_name(c) { c } else { "FILE" });
     let trust = ca.map_or(String::new(), |c| {
         format!("# the server's certificate is signed by the authority in {c}: Python (httpx, requests) and curl read SSL_CERT_FILE, Node NODE_EXTRA_CA_CERTS\nexport SSL_CERT_FILE={c}\n")
     });
     let k = if key { "$GLYD_API_KEY" } else { "none" };
-    let model = if f.model.is_empty() { "MODEL" } else { f.model.as_str() };
+    let model = f.named();
     let name = model.rsplit('/').next().unwrap_or(model);
     Some(match tool {
         "openai" => format!(
@@ -213,17 +255,30 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
                 )
             }
         }
-        "continue" => format!(
-            "# ~/.continue/config.yaml (add under models):\nmodels:\n  - name: Glyd\n    provider: openai\n    model: {model}\n    apiBase: {base}/v1\n    apiKey: {}\n    roles: [chat, edit, apply]\n  - name: Glyd autocomplete\n    provider: ollama\n    model: {model}\n    apiBase: {base}\n    roles: [autocomplete]\n",
-            if key { "YOUR_GLYD_API_KEY" } else { "none" }
+        "continue" => {
+            // (where there is a file already, what stands under `models:` is what it is given)
+            format!("# ~/.continue/config.yaml (where you have one: add the two models under its models:)\n{}", files::continue_yaml(f, if key { "YOUR_GLYD_API_KEY" } else { "none" }))
+        }
+        "hermes" => format!(
+            "{trust}# ~/.hermes/config.yaml (where you have one: its model: section)\n{}",
+            files::hermes_yaml(f, if key { "YOUR_GLYD_API_KEY" } else { "none" })
         ),
-        "opencode" => {
-            let given = crate::code::Given { name: model, base: &base, window: f.window.unwrap_or(32_768), images: false, thinks: None, key: key.then_some("GLYD_API_KEY") };
-            let text = serde_json::to_string_pretty(&crate::code::settings(&given)).unwrap_or_default();
-            format!(
-                "{trust}# OpenCode (https://opencode.ai): glyd code opens it on this model with nothing to set up. To have the model in every session of yours, put this in\n# ~/.config/opencode/opencode.json. \"context\" is the server's window{}\n{text}\n",
-                if f.window.is_some() { "" } else { ": set it to your model's" }
-            )
+        "aider" => format!(
+            "{trust}# aider: it reads the server from these, and is told which files to work on\nexport OPENAI_API_BASE={base}/v1\nexport OPENAI_API_KEY={k}\naider --model openai/{model}\n"
+        ),
+        // (Cline keeps its provider and its key in a file of its own, which its `auth` command writes)
+        "cline" => format!("{trust}# Cline: its own command keeps the server in its settings\ncline auth --provider openai --apikey {k} --modelid {model} --baseurl {base}/v1\ncline\n"),
+        "opencode" | "codex" | "qwen-code" | "kilo" | "goose" | "pi" => {
+            let home = std::path::PathBuf::from(crate::os::home());
+            let shown = Found { model: model.to_string(), ..f.clone() };
+            let (text, start) = files::text_of(tool, "", &shown, key).ok()?;
+            let own = ["codex", "goose"].contains(&tool);
+            let mut say = format!("{trust}# {}", files::path_of(tool, &home).map_or(String::new(), |p| crate::os::tilde(&p)));
+            say += if own { " (a file of its own)" } else { " (where you have one: these entries beside yours)" };
+            if f.window.is_none() {
+                say += "\n# the context is the server's window: set it to your model's";
+            }
+            format!("{say}\n{}\n# then:\n{start}\n", text.trim_end())
         }
         "curl" => format!(
             "curl -s{} {base}/v1/chat/completions -H 'Content-Type: application/json'{} -d '{{\"model\":\"{name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Say hi\"}}]}}'\n",
@@ -251,7 +306,7 @@ pub fn connect(a: &Args) -> i32 {
     };
     let key = std::env::var("GLYD_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| std::env::var("VLLM_API_KEY").ok().filter(|k| !k.is_empty()));
     let tool = a.pos.get(1).map(String::as_str);
-    if let Some(t) = tool.filter(|t| !TOOLS.iter().any(|(n, _)| n == t) && !["claude", "claude-code", "langchain", "aider", "openwebui"].contains(t)) {
+    if let Some(t) = tool.filter(|t| !TOOLS.iter().any(|(n, _)| n == t) && !["claude", "claude-code", "langchain", "openwebui", "qwen"].contains(t)) {
         eprintln!("glyd: connect {t}: not a tool it knows. The ones it does:");
         for (n, what) in TOOLS {
             eprintln!("  {n:<11} {what}");
@@ -260,10 +315,16 @@ pub fn connect(a: &Args) -> i32 {
     }
     let tool = tool.map(|t| match t {
         "claude" | "claude-code" => "anthropic",
-        "langchain" | "aider" => "openai",
+        "langchain" => "openai",
+        "qwen" => "qwen-code",
         "openwebui" => "open-webui",
         t => t,
     });
+    let to_file = a.has("write");
+    if to_file && tool.is_none() {
+        eprintln!("glyd: connect --write: name the tool whose file it is: {}", files::WRITES.join(", "));
+        return 1;
+    }
     let tls = match a.flag("tls-ca").map(|f| (f, tls_client(f))) {
         None => None,
         Some((f, Ok(cfg))) => Some((f.to_string(), cfg)),
@@ -292,12 +353,62 @@ pub fn connect(a: &Args) -> i32 {
     if found.is_some() {
         eprintln!("glyd: the server at {}://{}:{} serves {}", if f.tls_ca.is_some() { "https" } else { "http" }, f.host, f.port, f.model);
     }
+    if let Some(t) = tool.filter(|_| to_file) {
+        if found.as_ref().is_none_or(|f| f.model.is_empty()) {
+            eprintln!("glyd: nothing is written: the tool's file needs the model's name, which a running server says");
+            return 1;
+        }
+        return write_file(t, &f, key.is_some());
+    }
     let linux = cfg!(target_os = "linux");
     let tools: Vec<&str> = tool.map_or(TOOLS.iter().map(|(n, _)| *n).collect(), |t| vec![t]);
     for t in tools {
         if let Some(text) = settings(t, &f, key.is_some(), linux) {
             println!("{text}");
         }
+    }
+    if let Some(say) = tool.and_then(|t| short_window(t, &f)) {
+        eprintln!("glyd: {say}");
+    }
+    0
+}
+
+/// `--write`: the tool's file with the server in it. What changes is shown, then written, the file as it was kept beside it.
+fn write_file(tool: &str, f: &Found, key: bool) -> i32 {
+    let home = std::path::PathBuf::from(crate::os::home());
+    let p = match files::plan(tool, f, key, &home) {
+        Ok(p) => p,
+        Err(why) => {
+            eprintln!("glyd: connect {tool} --write: {why}");
+            return 1;
+        }
+    };
+    let name = crate::os::tilde(&p.path);
+    let change = files::change(&std::fs::read_to_string(&p.path).unwrap_or_default(), &p.text);
+    if change.is_empty() {
+        println!("{name} has this server already.");
+    } else {
+        println!("{name}:\n{change}");
+        match files::write(&p) {
+            Ok(Some(kept)) => println!("Written. The file as it was: {}", crate::os::tilde(&kept)),
+            Ok(None) => println!("Written."),
+            Err(e) => {
+                eprintln!("glyd: {name} could not be written: {e}");
+                return 1;
+            }
+        }
+    }
+    println!("Start it with: {}", p.start);
+    if key {
+        println!("(the server's key is read from GLYD_API_KEY, which has to be set where the tool is started)");
+    }
+    if let Some(ca) = &f.tls_ca {
+        println!(
+            "(the server's certificate is signed by the authority in {ca}: SSL_CERT_FILE or, for a Node program, NODE_EXTRA_CA_CERTS has to name that file)"
+        );
+    }
+    if let Some(say) = short_window(tool, f) {
+        eprintln!("glyd: {say}");
     }
     0
 }
@@ -335,12 +446,15 @@ mod tests {
         assert!(s("curl", true, true).contains("Authorization: Bearer $GLYD_API_KEY"));
         // OpenCode: its settings as a file of its own reads them, the key by its variable's name, the window as the server says it
         let o = s("opencode", true, true);
-        let v: serde_json::Value = serde_json::from_str(&o[o.find('{').unwrap()..]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&o[o.find('{').unwrap()..=o.rfind('}').unwrap()]).unwrap();
         assert_eq!(v["model"], "glyd/Qwen/Qwen3-8B");
         assert_eq!(v["providers"]["glyd"]["settings"]["baseURL"], "http://127.0.0.1:8001/v1");
         assert_eq!(v["providers"]["glyd"]["settings"]["apiKey"], "{env:GLYD_API_KEY}");
         assert_eq!(v["providers"]["glyd"]["models"]["Qwen/Qwen3-8B"]["limit"]["context"], 40_960);
-        assert!(!s("opencode", false, true).contains("apiKey") && !o.contains("set it to your model's"), "{o}");
+        assert!(
+            !s("opencode", false, true).contains("apiKey") && !o.contains("set it to your model's") && o.contains("opencode --model glyd/Qwen/Qwen3-8B"),
+            "{o}"
+        );
         // the key itself is in none of them
         for (t, _) in TOOLS {
             assert!(!settings(t, &f, true, true).unwrap().contains("sk-"), "{t}");
