@@ -1,0 +1,1 @@
+- A long session with a coding agent reads less again on models with recurrent layers: the place at the end of each question is kept in the prefix cache, so the next question goes on from there, where a long piece of work on the last one had pushed every earlier place out.

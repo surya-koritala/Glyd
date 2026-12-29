@@ -1468,6 +1468,8 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
     // (`draft: false`: no speculative decoding for this request, its tokens made a step each; the same tokens, greedy or drawn)
     p.no_draft = v.get("draft").and_then(Value::as_bool) == Some(false);
+    // (a chat whose last message is a person's: the next question goes on from here, and a tool's answer is in the middle of one)
+    p.question = v.get("messages").and_then(Value::as_array).and_then(|m| m.last()?.get("role")?.as_str()) == Some("user");
     p.allowed = ids_of(v, "allowed_token_ids");
     samplers_into(v, p);
     // the operator's default arguments first: whatever the request gives goes over them (`enable_thinking` is the engine's own flag, as below)
@@ -7797,6 +7799,15 @@ pub(crate) mod tests {
         assert_eq!((d.max_new, d.params.temperature, d.ignore_eos), (4096, 1.0, false));
         // vLLM's ignore_eos: a reply of the length asked for
         assert!(request_of(&json::parse(r#"{"prompt":"p","ignore_eos":true,"max_tokens":8}"#).unwrap(), 4096, &Params::default()).ignore_eos);
+        // a chat that ends with a person's message is a question; one that ends with a tool's answer, and a plain prompt, are none
+        for (body, question) in [
+            (r#"{"messages":[{"role":"system","content":"s"},{"role":"user","content":"q"}]}"#, true),
+            (r#"{"messages":[{"role":"user","content":"q"},{"role":"tool","content":"a"}]}"#, false),
+            (r#"{"messages":[]}"#, false),
+            (r#"{"prompt":"q"}"#, false),
+        ] {
+            assert_eq!(request_of(&json::parse(body).unwrap(), 4096, &Params::default()).params.question, question, "{body}");
+        }
         // #145: `draft: false` turns speculative decoding off for the request; true or absent leaves it on; another value is refused in words
         assert!(request_of(&json::parse(r#"{"prompt":"p","draft":false}"#).unwrap(), 4096, &Params::default()).params.no_draft);
         for on in [r#"{"prompt":"p","draft":true}"#, r#"{"prompt":"p"}"#, r#"{"prompt":"p","draft":null}"#] {
