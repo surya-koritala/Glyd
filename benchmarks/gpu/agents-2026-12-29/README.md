@@ -33,6 +33,13 @@ again by a new start of the agent. The numbers are the server's own (`/metrics`)
 - On the dense model Codex 0.180.0 was told to go on once: the model had ended a turn with what it was about to do and no call. Continue's `cn` 1.5.47 was told twice: its first two starts there ended
   with nothing printed.
 
+## Runs that are not in the file
+
+- Some runs were cut off when the server's time on the card ended: Codex, Hermes Agent, Qwen Code and Kilo Code on the dense model, aider (twice) and Hermes Agent on the mixture of experts. All but
+  Kilo Code's were made again. aider's two were without `--max-chat-history-tokens`: in the second the test had passed, and aider was still shortening its history minutes later.
+- Four runs on the dense model (Claude Code, `cn`, Hermes Agent, Qwen Code), which all passed, shared the server two at a time by mistake, so their counts are not theirs alone; they were made again.
+- Claude Code ran with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` on the dense model and without it on the mixture of experts.
+
 ## Not run
 
 - Kilo Code and Pi on the dense model.
