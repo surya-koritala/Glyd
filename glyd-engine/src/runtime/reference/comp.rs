@@ -37,6 +37,10 @@ pub struct CompState {
     pub cands: BTreeMap<u32, (usize, Vec<usize>)>,
     pub take: std::collections::VecDeque<Vec<usize>>,
     pub picked: Option<Vec<super::mla::Picked>>,
+    /// Of an attention that keeps bf16 over f32 sums (`Comp::kept`), where a check asks: the window's keys another engine kept of the tokens to come, in the
+    /// place of the rounding of the reference's own, and each token's before any rounding (`mla::LatentCache`'s `kept` and `made_f32`).
+    pub kept: std::collections::VecDeque<Vec<f32>>,
+    pub made_f32: Option<Vec<Vec<f32>>>,
 }
 
 impl CompState {
@@ -261,7 +265,18 @@ pub fn step(c: &Comp, p: &Params, st: &mut CompState, x: &[f32], pos: u32) -> Re
         return err("a compressed attention's indexer turns as its attention does: a pairing of its own is a latent attention's indexer's");
     }
     let (qr, q) = queries(c, p, x, pos)?;
-    st.win.push((pos, key(c, p, x, pos)?));
+    let mut k = key(c, p, x, pos)?;
+    if c.kept {
+        if let Some(made) = st.made_f32.as_mut() {
+            made.push(k.clone());
+        }
+        k = match st.kept.pop_front() {
+            Some(other) if other.len() == k.len() => other,
+            Some(other) => return err(format!("a compressed attention's kept key of {} values for {}", other.len(), k.len())),
+            None => k.into_iter().map(super::bf16).collect(),
+        };
+    }
+    st.win.push((pos, k));
     // the compressed entries this query may read
     let mut chosen = Vec::new();
     if c.ratio > 0 {
@@ -358,6 +373,7 @@ mod tests {
             gate: None,
             head_mix: 0,
             mix_whole: false,
+            kept: false,
         }
     }
 

@@ -46,13 +46,13 @@ GLM | GLM-5.3-Flash | runs
 GLM | GLM-5.3 | runs
 GLM | runtime/glm53_model | runs
 GLM | runtime/glm53flash_model | runs
-DeepSeek | deepseek_v41_config | lacks compressed attention; a router of another score than softmax or sigmoid
-DeepSeek | deepseek_v41_tiny_config | lacks compressed attention; a router of another score than softmax or sigmoid
-DeepSeek | DeepSeek-V4-Flash-0731 | lacks compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table
-DeepSeek | DeepSeek-V4-Flash-DSpark | lacks compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table
-DeepSeek | DeepSeek-V4-Pro-DSpark | lacks compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table
-DeepSeek | DeepSeek-V4.1-Flash-1017 | lacks compressed attention; a router of another score than softmax or sigmoid
-DeepSeek | runtime/dsv4_model | lacks compressed attention; a router of another score than softmax or sigmoid; experts chosen by a table
+DeepSeek | deepseek_v41_config | runs
+DeepSeek | deepseek_v41_tiny_config | runs
+DeepSeek | DeepSeek-V4-Flash-0731 | runs
+DeepSeek | DeepSeek-V4-Flash-DSpark | runs
+DeepSeek | DeepSeek-V4-Pro-DSpark | runs
+DeepSeek | DeepSeek-V4.1-Flash-1017 | runs
+DeepSeek | runtime/dsv4_model | runs
 Muse | Muse-Glimmer-1.5-30B | runs
 Muse | Muse-Glimmer-30B | runs
 Muse | Muse-Spark-Open-816B-A42B | runs
@@ -80,7 +80,7 @@ LFM | LFM3-1.7B | runs
 LFM | LFM3-VL-2B | runs
 MiMo | MiMo-V2.6-Flash-RL | runs
 MiniMax | MiniMax-M3.1-Flash | runs
-ERNIE | ERNIE-5.5-Flash-Preview-BF16 | lacks compressed attention; several routers; a router's learned factors; an output gate made of a query latent; a latent attention's heads mixed with each other
+ERNIE | ERNIE-5.5-Flash-Preview-BF16 | runs
 Hunyuan | Hy4-flash | runs
 Hunyuan | Hy4-preview | runs
 Hunyuan | Hy4 | runs
@@ -103,15 +103,15 @@ Nanbeige | Nanbeige4.2-3B | runs
 Nanbeige | Nanbeige4.3-3B-FP8 | runs
 Nanbeige | Nanbeige4.3-3B-oQ8e | runs
 Nanbeige | Nanbeige4.3-3B | runs
-Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 | lacks an L2 norm; the normalized residual; the normalized attention; queries and keys normed by another norm than RMS; the normalized MLP; looped depth that starts again from its entry
-Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8 | lacks an L2 norm; the normalized residual; the normalized attention; queries and keys normed by another norm than RMS; the normalized MLP; looped depth that starts again from its entry
-Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4 | lacks an L2 norm; the normalized residual; the normalized attention; queries and keys normed by another norm than RMS; the normalized MLP; looped depth that starts again from its entry
-LongCat | LongCat-Flash-Chat | lacks experts that are the identity; experts that read an earlier block's input
-LongCat | LongCat-Flash-Lite | lacks n-gram tables averaged with the embedding; experts that are the identity; experts that read an earlier block's input
-Inkling | Inkling-2-Mini | lacks looped depth of several residual rows; looped depth that starts again from its entry
+Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 | runs
+Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8 | runs
+Dory | NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4 | runs
+LongCat | LongCat-Flash-Chat | runs
+LongCat | LongCat-Flash-Lite | runs
+Inkling | Inkling-2-Mini | lacks looped depth of several residual rows; looped depth whose passes read the pass before
 Inkling | Inkling-2-Small-MXFP8 | runs
-Inkling | Inkling-Small | lacks an MLP times a learned factor; a router's learned factors; experts every token takes
-Inkling | Inkling | lacks an MLP times a learned factor; a router's learned factors; experts every token takes
+Inkling | Inkling-Small | runs
+Inkling | Inkling | runs
 dots | dots3-note-prev | runs
 MiniCPM | MiniCPM-OCR-1.0 | runs
 MiniCPM | MiniCPM-V-4.7-1B-4bit | runs
@@ -123,7 +123,7 @@ Alpamayo | Alpamayo2-Edge | runs
 Alpamayo | Alpamayo2-Super | runs
 Ergo | Ergo-bf16 | runs
 Ergo | Ergo-mxfp8 | runs
-Intern | Intern-S2-Mobius | lacks more experts than a router's kernel takes (1,024, 32 a token); experts several layers read
+Intern | Intern-S2-Mobius | runs
 Unlimited OCR | Unlimited-OCR-2 | lacks an indexer by the entmax of its blocks; an indexer within a window, over another layer's keys or of another layer's choice
 Unlimited OCR | Unlimited-OCR-W4A16-GPTQ | runs
 Unlimited OCR | Unlimited-OCR | runs
@@ -132,27 +132,8 @@ Apertus | apertus1p5_config | runs
 ModernBERT | multilingual-reranker-small | lacks a window on both sides
 
 # A kind the Mac's GPU lacks, and the README's families with a release of it
-2 | a router's learned factors | ERNIE, Inkling
-2 | compressed attention | DeepSeek, ERNIE
-2 | looped depth that starts again from its entry | Dory, Inkling
-1 | a latent attention's heads mixed with each other | ERNIE
-1 | a router of another score than softmax or sigmoid | DeepSeek
 1 | a window on both sides | ModernBERT
-1 | an L2 norm | Dory
-1 | an MLP times a learned factor | Inkling
 1 | an indexer by the entmax of its blocks | Unlimited OCR
 1 | an indexer within a window, over another layer's keys or of another layer's choice | Unlimited OCR
-1 | an output gate made of a query latent | ERNIE
-1 | experts chosen by a table | DeepSeek
-1 | experts every token takes | Inkling
-1 | experts several layers read | Intern
-1 | experts that are the identity | LongCat
-1 | experts that read an earlier block's input | LongCat
 1 | looped depth of several residual rows | Inkling
-1 | more experts than a router's kernel takes (1,024, 32 a token) | Intern
-1 | n-gram tables averaged with the embedding | LongCat
-1 | queries and keys normed by another norm than RMS | Dory
-1 | several routers | ERNIE
-1 | the normalized MLP | Dory
-1 | the normalized attention | Dory
-1 | the normalized residual | Dory
+1 | looped depth whose passes read the pass before | Inkling

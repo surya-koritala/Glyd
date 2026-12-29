@@ -9,7 +9,7 @@
 set -euo pipefail
 E=$1
 shift
-[ $# -gt 0 ] || set -- dense granite mellum gemma4 cohere2-moe qwen35 qwen35moe qwen4x glm-dsa kimi
+[ $# -gt 0 ] || set -- dense granite mellum gemma4 cohere2-moe qwen35 qwen35moe qwen4x glm-dsa kimi deepseek-v41 dory ernie intern
 # (a model whose sparse attention is drawn by an entmax: no kernel of it yet)
 LACKS=unlimited-ocr-2
 # (GitHub's Macs have 7 GB, of which less than 5 are free: the 6 GB that a start keeps for the system would refuse the smallest model there)
@@ -60,7 +60,7 @@ for c in "$@"; do
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     # (each lossy level in turn: three models hold all three; the packer makes no lossy level of these families)
     case $c in
-        qwen4x* | glm-* | kimi*) lossy="" ;;
+        qwen4x* | glm-* | kimi* | deepseek-* | ernie) lossy="" ;;
         *)
             # shellcheck disable=SC2086
             set -- $levels

@@ -1,0 +1,1 @@
+- A Mac's GPU runs compressed attention, experts chosen by a table or read by several layers, up to 4,096 experts, normalized blocks, and the other kinds that the DeepSeek, ERNIE, Dory, LongCat and Intern models and the larger Inkling ones are made of. Models that need them ran on the processor before.
