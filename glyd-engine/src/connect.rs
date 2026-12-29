@@ -230,12 +230,14 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
     let k = if key { "$GLYD_API_KEY" } else { "none" };
     let model = f.named();
     let name = model.rsplit('/').next().unwrap_or(model);
+    let window = f.window.map_or(String::new(), |w| format!("export CLAUDE_CODE_MAX_CONTEXT_TOKENS={w}\n"));
     Some(match tool {
         "openai" => format!(
             "# OpenAI SDKs, LangChain (ChatOpenAI), aider, and the rest that read these:\n{trust}export OPENAI_BASE_URL={base}/v1\nexport OPENAI_API_KEY={k}\n# the model name is any: the server answers with the one it runs ({model})\n# Python:  OpenAI(base_url=\"{base}/v1\", api_key=\"{k}\")\n"
         ),
+        // (Claude Code takes the context of a model it does not know for 1M tokens unless it is told)
         "anthropic" => format!(
-            "# Claude Code and the Anthropic SDKs:\n{trust}export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_API_KEY={k}\nexport ANTHROPIC_MODEL={name}\nexport ANTHROPIC_SMALL_FAST_MODEL={name}\nclaude\n# to keep its own model and have this computer's as tools:  claude mcp add glyd -- glyd mcp\n# Python:  Anthropic(base_url=\"{base}\", api_key=\"{k}\")\n"
+            "# Claude Code and the Anthropic SDKs:\n{trust}export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_API_KEY={k}\nexport ANTHROPIC_MODEL={name}\nexport ANTHROPIC_SMALL_FAST_MODEL={name}\n{window}claude\n# to keep its own model and have this computer's as tools:  claude mcp add glyd -- glyd mcp\n# Python:  Anthropic(base_url=\"{base}\", api_key=\"{k}\")\n"
         ),
         "ollama" => format!(
             "# the ollama libraries and programs that read OLLAMA_HOST:\n{trust}export OLLAMA_HOST={base}\n# Python:  ollama.Client(host=\"{base}\"{})\n# LangChain: ChatOllama(base_url=\"{base}\", model=\"{model}\")\n# (a program that wants Ollama's own port: glyd serve ... --ollama-port 11434)\n",
@@ -263,8 +265,10 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
             "{trust}# ~/.hermes/config.yaml (where you have one: its model: section)\n{}",
             files::hermes_yaml(f, if key { "YOUR_GLYD_API_KEY" } else { "none" })
         ),
+        // (aider shortens the history of a model it does not know from 1024 tokens on, with a request of its own each time)
         "aider" => format!(
-            "{trust}# aider: it reads the server from these, and is told which files to work on\nexport OPENAI_API_BASE={base}/v1\nexport OPENAI_API_KEY={k}\naider --model openai/{model}\n"
+            "{trust}# aider: it reads the server from these, and is told which files to work on\nexport OPENAI_API_BASE={base}/v1\nexport OPENAI_API_KEY={k}\naider --model openai/{model} --max-chat-history-tokens {}\n",
+            (f.window.unwrap_or(32_768) / 8).clamp(1024, 8192)
         ),
         // (Cline keeps its provider and its key in a file of its own, which its `auth` command writes)
         "cline" => format!("{trust}# Cline: its own command keeps the server in its settings\ncline auth --provider openai --apikey {k} --modelid {model} --baseurl {base}/v1\ncline\n"),
@@ -428,6 +432,10 @@ mod tests {
         assert!(s("openai", false, true).contains("OPENAI_BASE_URL=http://127.0.0.1:8001/v1") && s("openai", false, true).contains("OPENAI_API_KEY=none"));
         assert!(s("openai", true, true).contains("OPENAI_API_KEY=$GLYD_API_KEY"));
         let a = s("anthropic", false, true);
+        // (the window as the server says it; none is made up where it does not)
+        assert!(a.contains("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=40960\nclaude\n"), "{a}");
+        let unsaid = settings("anthropic", &Found { window: None, ..f.clone() }, false, true).unwrap();
+        assert!(!unsaid.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), "{unsaid}");
         assert!(a.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:8001\n") && a.contains("ANTHROPIC_MODEL=Qwen3-8B"), "{a}");
         assert!(s("ollama", false, true).contains("OLLAMA_HOST=http://127.0.0.1:8001") && s("ollama", true, true).contains("headers="));
         // Open WebUI: on Linux the host's network (the server is on this computer's own address), elsewhere Docker Desktop's name for it
@@ -455,6 +463,8 @@ mod tests {
             !s("opencode", false, true).contains("apiKey") && !o.contains("set it to your model's") && o.contains("opencode --model glyd/Qwen/Qwen3-8B"),
             "{o}"
         );
+        // aider: as much of the history as the window has room for, the window as the server says it
+        assert!(s("aider", false, true).contains("aider --model openai/Qwen/Qwen3-8B --max-chat-history-tokens 5120\n"), "{}", s("aider", false, true));
         // the key itself is in none of them
         for (t, _) in TOOLS {
             assert!(!settings(t, &f, true, true).unwrap().contains("sk-"), "{t}");

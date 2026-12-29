@@ -1907,6 +1907,11 @@ fn read_dir(dir: &Path, label: &str) -> Done<Option<Read>> {
     Ok(outs_viewed(&scheme, &tensors_of(&ck), label, &own, layout.as_ref())?.map(|outs| Read { config, text, scheme, ck, outs, layout }))
 }
 
+/// Why the quantized checkpoint in `dir` (called `label`) is not decoded; None for one that is, and for a directory of another kind. Only headers are read.
+pub fn refused_dir(dir: &Path, label: &str) -> Option<Refusal> {
+    read_dir(dir, label).err()
+}
+
 fn sanitized(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect()
 }

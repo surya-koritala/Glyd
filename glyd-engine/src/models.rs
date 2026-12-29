@@ -325,9 +325,14 @@ impl Resolved {
     }
 }
 
-/// Whether `arg` is something other than a short name: a Hub id (it has a `/`), a path, a GGUF file, a Windows drive, or a file or directory here (`exists`).
+/// Whether `arg` is something other than a short name: a model of Ollama's (`ollama:NAME`), a Hub id (it has a `/`), a path, a GGUF file, a Windows drive, or a file or directory here (`exists`).
 fn is_location(arg: &str, exists: &dyn Fn(&str) -> bool) -> bool {
-    arg.contains('/') || arg.contains('\\') || arg.starts_with(['.', '~']) || arg.to_ascii_lowercase().ends_with(".gguf") || exists(arg)
+    crate::others::is_ollama(arg)
+        || arg.contains('/')
+        || arg.contains('\\')
+        || arg.starts_with(['.', '~'])
+        || arg.to_ascii_lowercase().ends_with(".gguf")
+        || exists(arg)
 }
 
 /// `arg` as a short name of the manifest: Ok(None) where it is not one (a Hub id, a path: the rest of the engine takes it as it is), Err where it looks like a name and is not in the
@@ -1168,7 +1173,7 @@ fn json_str(s: &str) -> String {
 
 /// `glyd ls [--all] [--json]`: the models downloaded (name, level, size on disk, repo), and the packed copies made for this GPU; `--all` adds the names the manifest has that are not downloaded.
 pub fn ls(a: &Args) -> i32 {
-    ls_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root())
+    ls_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root(), &crate::others::find())
 }
 
 /// What `ls` lists: the models in the Hub's cache, each with its decoded copies; the LoRA adapters apart (each with the base its config names); and what the
@@ -1253,10 +1258,10 @@ fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(Strin
     out
 }
 
-/// `ls` over the Hub's cache `cache` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
+/// `ls` over the Hub's cache `cache`, the models of other programs `others` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
 /// the engine's cache: `store::cache_root`). What the engine's cache holds for a model that is not downloaded (its Hub files taken out by `huggingface-cli
 /// delete-cache`, another install or by hand) is listed apart, by the name `glyd rm` takes it out by.
-fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
+fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::others::Other]) -> i32 {
     let (m, cache, packed) = (m, cache.to_path_buf(), packed.to_path_buf());
     let root = packed.parent().unwrap_or(&packed).to_path_buf();
     let Listing { local, copies, adapters, left: groups } = listing(m, &cache, &packed);
@@ -1329,9 +1334,10 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
             })
             .collect();
         println!(
-            "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"unclaimed_decoded_bytes\":{unclaimed},\"left\":[{}],\"cache\":{},\"packed\":{}}}",
+            "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"unclaimed_decoded_bytes\":{unclaimed},\"left\":[{}],\"others\":{},\"cache\":{},\"packed\":{}}}",
             items.join(","),
             left_json.join(","),
+            crate::others::json(others),
             json_str(&cache.to_string_lossy()),
             json_str(&packed.to_string_lossy())
         );
@@ -1355,6 +1361,8 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
             }
         }
     };
+    // (what other programs keep on this computer, by what to type for each)
+    let other_lines = || crate::others::lines(others).iter().for_each(|l| println!("{l}"));
     // (what the engine's cache holds besides: the packed copies, and what was made for models that are not downloaded, each under the name glyd rm takes)
     let rest = || {
         if packed_bytes > 0 {
@@ -1385,6 +1393,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
     if local.is_empty() && missing.is_empty() {
         println!("No models downloaded ({}). glyd pull NAME downloads one (glyd ls --all: the names).", cache.display());
         adapter_lines();
+        other_lines();
         rest();
         return 0;
     }
@@ -1397,6 +1406,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         println!("\n- : no model card of it is here; glyd pull NAME fetches the card (and nothing that is here already)");
     }
     adapter_lines();
+    other_lines();
     rest();
     0
 }
@@ -1593,7 +1603,7 @@ pub fn remove_in(arg: &str, m: &Manifest, cache: &Path, packed_root: &Path) -> R
 ///   and records, the decoded copies by the names and sizes of the repo's files where they are there, by the repo they record, and by the files `listed`
 ///   gives where the repo is gone and a copy records none;
 /// - a place in the engine's cache as `ls` shows it (`gguf/STEM-KEY`, a pack's name): that directory, and the packs of a copy;
-/// - a GGUF file of this computer's: the copies decoded from it and their packs (the file stays).
+/// - a GGUF file of this computer's, or a model of Ollama's (`ollama:NAME`): the copies decoded from it and their packs (the file stays).
 ///
 /// Only directories `scan` and `made_in` find are taken out, never a path made of `arg`. Err: why nothing was taken out, in words.
 pub fn remove_with(
@@ -1605,10 +1615,12 @@ pub fn remove_with(
 ) -> Result<Vec<Removed>, String> {
     // (the copies decoded from GGUF files and quantized checkpoints are beside the packed copies, in the engine's cache: `store::cache_root`)
     let root = packed_root.parent().unwrap_or(packed_root);
-    // a GGUF file of this computer's: its decoded copies and their packs (the file is the user's, and stays)
-    if arg.to_ascii_lowercase().ends_with(".gguf") && Path::new(arg).is_file() {
+    // a GGUF file of this computer's, or a model of Ollama's by its name there: its decoded copies and their packs (the file is the user's, and stays)
+    let blob = if crate::others::is_ollama(arg) { Some(crate::others::ollama_model(arg).map_err(|r| r.what)?.0) } else { None };
+    let file = blob.as_deref().unwrap_or(arg);
+    if blob.is_some() || arg.to_ascii_lowercase().ends_with(".gguf") && Path::new(arg).is_file() {
         let mut gone = Vec::new();
-        remove_copies(arg, gguf_copies(root, &file_named(Path::new(arg))), root, packed_root, &mut gone);
+        remove_copies(arg, gguf_copies(root, &file_named(Path::new(file))), root, packed_root, &mut gone);
         if gone.is_empty() {
             return Err(format!("{arg}: no copy decoded from it is kept (glyd ls shows what is)"));
         }
@@ -2214,8 +2226,8 @@ mod tests {
         assert_eq!(said("org/old"), None, "no card here: not known, and nothing made up");
         let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", "https://huggingface.co");
         assert_eq!((j["name"].as_str(), j["card"].as_str()), (Some("apache-2.0"), Some("https://huggingface.co/org/stated")));
-        assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed")), 0);
-        assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed")), 0);
+        assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);
+        assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2403,7 +2415,7 @@ mod tests {
         assert_eq!(decoded_copies(&dir("org/m-GGUF"), "org/m-GGUF", &root), vec![sized(&q4), sized(&q8)]);
         assert_eq!(decoded_copies(&dir("org/q-GPTQ"), "org/q-GPTQ", &root), vec![(qc.clone(), 700)]);
         assert_eq!(all_copies(&root).len(), 5);
-        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed, &[]), 0);
         // rm REPO: the repo, its copies and their packs; nothing of another's
         let gone = remove_in("org/m-GGUF", &m, &cache, &packed).unwrap();
         let decoded: Vec<&str> = gone.iter().filter_map(|g| g.decoded.as_deref()).collect();
@@ -2580,8 +2592,8 @@ mod tests {
         let dory_bytes = dir_bytes(&dory) + dir_bytes(&dory_pack);
         assert_eq!(l.left[2].1.iter().map(|x| x.bytes).sum::<u64>(), dory_bytes);
         assert_eq!(l.left[0].1[0].file.as_deref(), Some("Aion-Q4_K_M.gguf"), "a copy that records no repo is said by its file");
-        assert_eq!(ls_in(&Args::from(["ls".to_string()]), &m, &cache, &packed), 0);
-        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string()]), &m, &cache, &packed, &[]), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed, &[]), 0);
 
         let rm = |arg: &str, listed: &dyn Fn(&str) -> Option<Vec<(String, u64)>>| remove_with(arg, &m, &cache, &packed, listed);
         // rm REPO: what records the repo (the copy and its pack), its files gone

@@ -1,13 +1,16 @@
 //! `glyd bench`: one benchmark harness (R8). It puts fixed prompts at fixed concurrencies on an OpenAI-compatible server over HTTP and writes the speed as JSON, `glyd-bench/1` (docs/bench.md).
 //!
-//!   glyd-engine bench MODEL[:LEVEL] [--suite gate|bar|full|arrive|chat|shared | --loads short:1,4k:8,4k+250ms:8,1k*4:8,same4k+250ms:8,...] [--runs 5] [--warmup 1] [--max-tokens 128] [--ctx N] [--out FILE] [--label TEXT]
+//!   glyd-engine bench MODEL[:LEVEL] [--suite gate|bar|full|arrive|chat|shared|long|batch | --loads short:1,4k:8,4k+250ms:8,1k*4:8,same4k+250ms:8,talk+4rps:200,...] [--runs 5] [--warmup 1] [--max-tokens 128] [--ctx N] [--out FILE] [--label TEXT]
 //!                     [--against URL] [--weights-gib G] [--bandwidth-gbs B] [--port P] [--draft DIR] [--no-draft | --draft-compare] [--eval gsm8k[:N]] [--quality [--quality-ref RESULT.json]]
+//!                     [--ttft-ms X] [--itl-ms X] [--rate 4 | 1,2,4 | 1..32 [--requests 100] [--burstiness 1] [--good-share 0.9]] [--seed N]
 //!       starts `serve MODEL` of this program (or measures the server at --against, whatever program it is: vLLM, llama.cpp, SGLang) and measures each load: per load, one warm-up round and `runs` rounds
 //!       of N simultaneous requests, every prompt different from its first token on (no prefix to share). Time to first token, inter-token latency, decode tokens/s a user and in all, prefill tokens/s,
 //!       each as the runs' mean, standard deviation, median and the runs themselves; the peak GPU memory; and the decode rate as a share of the ceiling (the weights' bytes a token over the memory's
 //!       bandwidth: the engine's own weights from /v1/glyd/info, else --weights-gib). --draft-compare: the loads measured twice, on a server that drafts and on one with --no-draft, each
 //!       load's decode tokens/s a user both ways and their ratio kept (`draft_speedup`, `without_draft`).
 //!       Loads of speculative decoding: `--suite draft` (`short` and `edit`, one at a time: a reply that writes the prompt's text out again with a change).
+//!       --ttft-ms, --itl-ms: the goodput of each load, its requests a second that met the targets (src/bench/goodput.rs). --rate: the loads' requests sent at a rate by a seeded schedule,
+//!       none waiting for an earlier reply, each timed from its moment in the schedule; of several rates, the highest at which enough requests met the targets.
 //!   glyd-engine bench --compare BASE.json CAND.json [--history DIR] [--z 3] [--floor 0.003] [--kl-max 0.005] [--synthetic F]
 //!       the regression gate: each metric of each load of CAND against BASE's, a regression where it is worse by more than the noise band: z times the measured spread of the runs of both files
 //!       (the standard error of two medians) and, where DIR holds earlier results on the same machine, of the medians from one session to another. Exit 0 within the band, 1 a regression, 2 not
@@ -23,6 +26,9 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod goodput;
+use goodput::{drawn, Answered, Arrivals, Of, Open, Point, Score, Tally};
 
 pub const SCHEMA: &str = "glyd-bench/1";
 
@@ -54,19 +60,20 @@ impl Rng {
     }
 }
 
-/// The tokens a prompt kind is about (None: a short question). `same4k` is the 4k prompt whose notes are the same in every request (`prompt`).
+/// The tokens a prompt kind is about (None: a short question, or `talk`, whose length is each request's own). `same4k` is the 4k prompt whose notes are the
+/// same in every request (`prompt`), and `agent` begins with as many, its tools.
 pub(crate) fn kind_tokens(kind: &str) -> Result<Option<usize>> {
-    Ok(match kind.strip_prefix("same").filter(|k| *k != "short").unwrap_or(kind) {
-        "short" | "edit" => None,
+    Ok(match kind.strip_prefix("same").filter(|k| !["short", "talk", "agent"].contains(k)).unwrap_or(kind) {
+        "short" | "edit" | "talk" => None,
         "1k" => Some(1024),
         "2k" => Some(2048),
-        "4k" => Some(4096),
+        "4k" | "agent" => Some(4096),
         "8k" => Some(8192),
         "16k" => Some(16384),
         "32k" => Some(32768),
         // (a prompt of N tokens, as `plancheck` fills the context a plan allows: 27852t)
         t if t.strip_suffix('t').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= 64) => t.strip_suffix('t').and_then(|n| n.parse().ok()),
-        _ => return err(format!("prompt {kind}: short, edit, 1k, 2k, 4k, 8k, 16k or 32k, same1k to same32k, or NNNt (NNN tokens, 64 or more)")),
+        _ => return err(format!("prompt {kind}: short, edit, talk, agent, 1k, 2k, 4k, 8k, 16k or 32k, same1k to same32k, or NNNt (NNN tokens, 64 or more)")),
     })
 }
 
@@ -74,32 +81,40 @@ pub(crate) fn kind_tokens(kind: &str) -> Result<Option<usize>> {
 /// that the later prompts come in while the earlier replies are being written (what a server's round does with both is in the first-token times and the gaps' 99th percentile). `1k*4` is a
 /// conversation of 4 turns that begins with the 1k prompt: each later turn sends the conversation so far (the prompts and the replies) and a short question more, as a chat does, so what a
 /// server keeps of a prompt it has seen shows in the later turns' first token (`ttft_later_s`) and in the share of prompt tokens found in its cache (`prefix_hit_rate`, a glyd server's).
-/// `1k*4+250ms` is both; `4k` alone is one request each, all of them at once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `1k*4+250ms` is both; `4k` alone is one request each, all of them at once. `4k+2rps` is 4k prompts that come at 2 a second by a seeded schedule (`Arrivals`), whatever the server has
+/// answered by then; a conversation (`1k*4+2rps`) begins so, and its later turns follow its replies.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Kind<'a> {
     prompt: &'a str,
     gap: Duration,
     turns: usize,
+    arrivals: Option<Arrivals>,
 }
 
 fn kind_parts(kind: &str) -> Result<Kind<'_>> {
-    let bad = || Error(format!("prompt {kind}: KIND, KIND+GAPms (as 4k+250ms), KIND*TURNS (as 1k*4) or KIND*TURNS+GAPms"));
-    let (rest, gap) = match kind.split_once('+') {
-        None => (kind, Duration::ZERO),
-        Some((k, gap)) => (k, Duration::from_millis(gap.strip_suffix("ms").and_then(|g| g.parse::<u64>().ok()).filter(|&g| g > 0).ok_or_else(bad)?)),
+    let bad = || {
+        Error(format!("prompt {kind}: KIND, KIND+GAPms (as 4k+250ms), KIND+RATErps (as 4k+2rps, or 4k+2rps~0.5 for bursts), KIND*TURNS (as 1k*4), or KIND*TURNS with either"))
+    };
+    let (rest, gap, arrivals) = match kind.split_once('+') {
+        None => (kind, Duration::ZERO, None),
+        Some((k, at)) => match at.strip_suffix("ms") {
+            Some(gap) => (k, Duration::from_millis(gap.parse::<u64>().ok().filter(|&g| g > 0).ok_or_else(bad)?), None),
+            None => (k, Duration::ZERO, Some(Arrivals::parse(at).ok_or_else(bad)?)),
+        },
     };
     let (prompt, turns) = match rest.split_once('*') {
         None => (rest, 1),
         Some((k, t)) => (k, t.parse::<usize>().ok().filter(|&t| (2..=64).contains(&t)).ok_or_else(bad)?),
     };
-    Ok(Kind { prompt, gap, turns })
+    Ok(Kind { prompt, gap, turns, arrivals })
 }
 
 /// A prompt of the kind, different from every other seed's from the first token on. The long ones are random words (about 1.09 tokens a word) and a question that ignores them.
 /// A `same` kind (`same4k`): the notes are the same in every request and the question, which is last, is the seed's own: requests that begin alike and end apart, as those
 /// of an application with one long system prompt do (what a server shares of a start it has run shows in their first token).
+/// `talk` is a question of its own length (`drawn`), as people's are; `agent` is a task that begins with the same tools in every request.
 pub fn prompt(kind: &str, seed: u64) -> Result<String> {
-    let same = kind.starts_with("same");
+    let same = kind.starts_with("same") || kind == "agent";
     Ok(match kind_tokens(kind)? {
         // (an edit: a short program to write out again with one change, most of the reply the prompt's own text, as an editor's requests are)
         None if kind == "edit" => {
@@ -112,19 +127,47 @@ pub fn prompt(kind: &str, seed: u64) -> Result<String> {
                 lines.join("\n")
             )
         }
+        None if kind == "talk" => {
+            // (what the question and the chat's own marks take is about 30 tokens)
+            let of_words = drawn(kind, Of::Prompt, seed, 0).unwrap_or(0).saturating_sub(30);
+            let topic = TOPICS[seed as usize % TOPICS.len()];
+            match filler(seed, of_words) {
+                words if words.is_empty() => format!("[{seed}] Explain {topic} in detail."),
+                words => format!("[{seed}] {words}\n\nIgnoring the words above, explain {topic} in detail."),
+            }
+        }
         None => format!("[{seed}] Explain {}, in detail, in about 300 words.", TOPICS[seed as usize % TOPICS.len()]),
         Some(n) => {
-            let words: Vec<&str> = WORDS.split_whitespace().collect();
-            let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ (if same { n as u64 } else { seed }).wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
-            let body: Vec<&str> = (0..((n.saturating_sub(50)) as f64 / 1.09) as usize).map(|_| words[(r.next() % words.len() as u64) as usize]).collect();
-            if same {
-                let topic = TOPICS[seed as usize % TOPICS.len()];
-                format!("Here are some notes:\n{}\n\n[{seed}] Ignoring the notes, explain {topic}, in detail, in about 300 words.", body.join(" "))
+            let body = filler(if same { n as u64 } else { seed }, n.saturating_sub(50));
+            let topic = TOPICS[seed as usize % TOPICS.len()];
+            if kind == "agent" {
+                format!("You work step by step with these tools:\n{body}\n\n[{seed}] Task: find out {topic}. Say what you do first, and why.")
+            } else if same {
+                format!("Here are some notes:\n{body}\n\n[{seed}] Ignoring the notes, explain {topic}, in detail, in about 300 words.")
             } else {
-                format!("[{seed}] Here are some notes:\n{}\n\nIgnoring the notes, write a long, detailed essay about the history of bridges.", body.join(" "))
+                format!("[{seed}] Here are some notes:\n{body}\n\nIgnoring the notes, write a long, detailed essay about the history of bridges.")
             }
         }
     })
+}
+
+/// Random words of about `tokens` tokens (1.09 a word), the same for the same seed.
+fn filler(seed: u64, tokens: usize) -> String {
+    let words: Vec<&str> = WORDS.split_whitespace().collect();
+    let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let body: Vec<&str> = (0..(tokens as f64 / 1.09) as usize).map(|_| words[(r.next() % words.len() as u64) as usize]).collect();
+    body.join(" ")
+}
+
+/// What a conversation of the kind says in its turn `turn` (1: the second), its own for every seed and turn: a short question, or what an agent's tool gave back.
+fn next_turn(kind: &str, seed: u64, turn: usize) -> String {
+    match drawn(kind, Of::Result, seed, turn) {
+        Some(n) => format!(
+            "[{seed}.{turn}] The result of that step:\n{}\n\nSay what you do next, and why.",
+            filler(seed.wrapping_mul(64).wrapping_add(turn as u64), n)
+        ),
+        None => format!("[{seed}.{turn}] Say more about the part of that which is least obvious, in about 100 words."),
+    }
 }
 
 /// A suite's loads, (prompt kind, simultaneous requests).
@@ -140,15 +183,21 @@ pub fn suite(name: &str) -> Result<Vec<(String, usize)>> {
         // prompts that come in while other replies are being written: 8 requests, each begun a while after the one before
         "arrive" => mk(&["short+100ms", "1k+250ms", "4k+500ms"], &[8]),
         // conversations: 4 turns each, alone and 8 at once (a prompt cache's work: the later turns resend what the server has seen)
-        "chat" => mk(&["1k*4", "4k*4"], &[1, 8]),
+        // and single requests of the lengths people's have, each its own
+        "chat" => mk(&["1k*4", "4k*4", "talk"], &[1, 8]),
         // requests that begin alike (one long start, each its own question), 8 of them 250 ms apart, and 8 conversations of 4 turns that begin so: what a server shares of
         // a start it has run, and whether it holds eight conversations that have 4k tokens in common where it does not hold eight of 4k apart
-        "shared" => mk(&["same1k+250ms", "same4k+250ms", "same4k*4"], &[8]),
+        // and 8 agents of 8 turns, whose tools are the same 4k and whose later turns bring what a tool gave back
+        "shared" => mk(&["same1k+250ms", "same4k+250ms", "same4k*4", "agent*8"], &[8]),
+        // long prompts, alone and 4 at once
+        "long" => mk(&["16k", "32k"], &[1, 4]),
+        // a batch: requests of all lengths handed over at once, more of them than run together (what counts is the tokens a second in all)
+        "batch" => mk(&["talk"], &[64, 256]),
         // P20's occupancy check (a datacenter GPU's, 1x H100): one-token decode and batched decode, each load's decode as a share of the ceiling (`pct_of_ceiling`)
         "occupancy" => mk(&["short"], &[1, 8, 32, 64]),
         // speculative decoding's loads (with --draft-compare): a reply alone that writes its own text, and one that writes the prompt's out again with a change
         "draft" => mk(&["short", "edit"], &[1]),
-        s => return err(format!("--suite {s}: gate, bar, full, arrive, chat, shared, occupancy or draft")),
+        s => return err(format!("--suite {s}: gate, bar, full, arrive, chat, shared, long, batch, occupancy or draft")),
     })
 }
 
@@ -177,6 +226,9 @@ struct Req {
     last: Option<Instant>,
     gaps: Vec<f64>,
     error: Option<String>,
+    /// How long after its moment in the schedule it was sent (zero where it has none), and when it ended, whole or failed.
+    late: Duration,
+    done: Option<Instant>,
 }
 
 pub(crate) fn agent() -> crate::net::Client {
@@ -186,22 +238,38 @@ pub(crate) fn agent() -> crate::net::Client {
 /// One streamed chat completion of a prompt of the kind (`send`).
 fn one(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed: u64, max_tokens: usize) -> Req {
     match prompt(kind, seed) {
-        Ok(content) => send(agent, url, model, &json!([{"role": "user", "content": content}]), max_tokens).0,
+        Ok(content) => converse(agent, url, model, &Talk { kind, seed, turns: 1, max_tokens, content, from: None }).pop().unwrap_or_default(),
         Err(e) => Req { error: Some(e.msg), ..Req::default() },
     }
 }
 
-/// A conversation of `turns` turns that begins with a prompt of the kind: each turn sends the messages so far and gets a reply, and the next adds that reply and a short question of its
-/// own (different for every seed and turn). The turns' requests in order; a turn that fails ends the conversation there.
-fn converse(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed: u64, turns: usize, max_tokens: usize) -> Vec<Req> {
-    let content = match prompt(kind, seed) {
-        Ok(c) => c,
-        Err(e) => return vec![Req { error: Some(e.msg), ..Req::default() }],
-    };
-    let mut messages = vec![json!({"role": "user", "content": content})];
+/// A conversation to have (`converse`), or one request: one of a single turn.
+struct Talk<'a> {
+    kind: &'a str,
+    seed: u64,
+    turns: usize,
+    /// The most tokens of a reply; a kind whose replies have lengths of their own (`drawn`) has those, up to this.
+    max_tokens: usize,
+    /// The first turn's text (`prompt`).
+    content: String,
+    /// The first turn's moment in the schedule, which its times are taken from (None: from when it is sent).
+    from: Option<Instant>,
+}
+
+/// A conversation of `turns` turns that begins with a prompt of the kind: each turn sends the messages so far and gets a reply, and the next adds that reply and a text of its
+/// own (`next_turn`, different for every seed and turn). The turns' requests in order; a turn that fails ends the conversation there.
+fn converse(agent: &crate::net::Client, url: &str, model: &str, talk: &Talk) -> Vec<Req> {
+    let mut messages = vec![json!({"role": "user", "content": talk.content})];
     let mut out = Vec::new();
-    for turn in 0..turns {
-        let (mut r, reply) = send(agent, url, model, &Value::Array(messages.clone()), max_tokens);
+    for turn in 0..talk.turns {
+        let mut body = json!({"model": model, "messages": messages, "max_tokens": talk.max_tokens, "temperature": 0, "stream": true,
+            "stream_options": {"include_usage": true}, "chat_template_kwargs": {"enable_thinking": false}});
+        if let Some(n) = drawn(talk.kind, Of::Reply, talk.seed, turn) {
+            // (the reply is as long as was drawn, where the server knows the field, as this one, vLLM and SGLang do)
+            body["max_tokens"] = json!(n.min(talk.max_tokens));
+            body["ignore_eos"] = json!(true);
+        }
+        let (mut r, reply) = send(agent, url, &body, talk.from.filter(|_| turn == 0));
         r.turn = turn;
         let failed = r.error.is_some();
         out.push(r);
@@ -209,28 +277,28 @@ fn converse(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed
             break;
         }
         messages.push(json!({"role": "assistant", "content": reply}));
-        messages.push(
-            json!({"role": "user", "content": format!("[{seed}.{}] Say more about the part of that which is least obvious, in about 100 words.", turn + 1)}),
-        );
+        messages.push(json!({"role": "user", "content": next_turn(talk.kind, talk.seed, turn + 1)}));
     }
     out
 }
 
-/// One streamed chat completion of `messages`: the time to the first content, each gap between chunks, the tokens (the server's usage, else the chunks); and the reply's text.
-fn send(agent: &crate::net::Client, url: &str, model: &str, messages: &Value, max_tokens: usize) -> (Req, String) {
+/// One streamed chat completion, `body`: the time to the first content from `from` (None: from now), each gap between chunks, the tokens (the server's usage, else the chunks); and the
+/// reply's text. A stream that says an error or stops before the reply is said to have ended is a request that failed, however much of it came.
+fn send(agent: &crate::net::Client, url: &str, body: &Value, from: Option<Instant>) -> (Req, String) {
     let mut out = Req::default();
     let mut text = String::new();
-    let body = json!({"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": true,
-        "stream_options": {"include_usage": true}, "chat_template_kwargs": {"enable_thinking": false}});
-    let t0 = Instant::now();
+    let sent = Instant::now();
+    let t0 = from.unwrap_or(sent);
+    out.late = sent.saturating_duration_since(t0);
     let mut resp = match agent.post(&format!("{url}/v1/chat/completions")).and_then(|r| r.header("Content-Type", "application/json").send(body.to_string())) {
         Ok(r) => r,
         Err(e) => {
             out.error = Some(e.to_string());
+            out.done = Some(Instant::now());
             return (out, text);
         }
     };
-    let (mut chunks, mut usage_tokens) = (0u64, None);
+    let (mut chunks, mut usage_tokens, mut ended) = (0u64, None, false);
     for line in BufReader::new(resp.body_mut().as_reader()).lines() {
         let Ok(line) = line else {
             out.error = Some("the stream broke".into());
@@ -239,9 +307,15 @@ fn send(agent: &crate::net::Client, url: &str, model: &str, messages: &Value, ma
         let Some(data) = line.trim().strip_prefix("data:") else { continue };
         let data = data.trim();
         if data == "[DONE]" || data.is_empty() {
+            ended |= !data.is_empty();
             continue;
         }
         let Ok(d) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(e) = d.get("error").filter(|e| !e.is_null()) {
+            out.error = Some(e["message"].as_str().map_or_else(|| e.to_string(), str::to_string));
+            break;
+        }
+        ended |= d["choices"][0]["finish_reason"].is_string();
         if let Some(u) = d.get("usage").filter(|u| !u.is_null()) {
             usage_tokens = u["completion_tokens"].as_u64();
             out.prompt_tokens = u["prompt_tokens"].as_u64();
@@ -263,6 +337,10 @@ fn send(agent: &crate::net::Client, url: &str, model: &str, messages: &Value, ma
     if out.first.is_none() && out.error.is_none() {
         out.error = Some("no content came".into());
     }
+    if !ended && out.error.is_none() {
+        out.error = Some("the stream stopped before the reply had ended".into());
+    }
+    out.done = Some(Instant::now());
     (out, text)
 }
 
@@ -312,40 +390,55 @@ struct Round {
     prefill: Option<f64>,
     errors: usize,
     prompt_tokens: Option<f64>,
+    tally: Tally,
 }
 
-/// The `n` requests of a round, in the order they are begun: at once, or each `gap` after the one before (`kind_parts`).
-fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> Vec<Req> {
-    let seeds: Vec<u64> = (0..n)
+/// The `n` requests of a round, in the order they are begun: at once, each `gap` after the one before, or by the schedule of their rate (`kind_parts`); and when the round began. A request
+/// is begun at its moment whatever the ones before it wait for. One of a schedule is timed from that moment, not from when this program got to send it; the others from when they are sent.
+fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> (Vec<Req>, Instant) {
+    let failed = |e: String| vec![Req { error: Some(e), ..Req::default() }];
+    let k = kind_parts(kind).unwrap_or(Kind { prompt: kind, gap: Duration::ZERO, turns: 1, arrivals: None });
+    // (the texts are made before the clock starts: a long one takes longer to make than a short gap)
+    let texts: Vec<(u64, Result<String>)> = (0..n)
         .map(|_| {
             *seed += 1;
-            *seed
+            (*seed, prompt(k.prompt, *seed))
         })
         .collect();
-    let k = kind_parts(kind).unwrap_or(Kind { prompt: kind, gap: Duration::ZERO, turns: 1 });
-    std::thread::scope(|s| {
-        let hs: Vec<_> = seeds
-            .iter()
-            .enumerate()
-            .map(|(i, &sd)| {
-                s.spawn(move || {
-                    std::thread::sleep(k.gap * i as u32);
-                    if k.turns > 1 {
-                        converse(agent, url, model, k.prompt, sd, k.turns, max_tokens)
-                    } else {
-                        vec![one(agent, url, model, k.prompt, sd, max_tokens)]
-                    }
+    let moments: Vec<Duration> = match k.arrivals {
+        Some(a) => goodput::schedule(n, a, *seed).into_iter().map(Duration::from_secs_f64).collect(),
+        None => (0..n as u32).map(|i| k.gap * i).collect(),
+    };
+    let began = Instant::now();
+    let reqs = std::thread::scope(|s| {
+        let hs: Vec<_> = texts
+            .into_iter()
+            .zip(moments)
+            .map(|((seed, text), at)| {
+                let at = began + at;
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                let from = k.arrivals.map(|_| at);
+                std::thread::Builder::new().spawn_scoped(s, move || match text {
+                    Ok(content) => converse(agent, url, model, &Talk { kind: k.prompt, seed, turns: k.turns, max_tokens, content, from }),
+                    Err(e) => failed(e.msg),
                 })
             })
             .collect();
-        hs.into_iter().flat_map(|h| h.join().unwrap_or_else(|_| vec![Req { error: Some("the client's thread failed".into()), ..Req::default() }])).collect()
-    })
+        hs.into_iter()
+            .flat_map(|h| match h {
+                Ok(h) => h.join().unwrap_or_else(|_| failed("the client's thread failed".into())),
+                Err(e) => failed(format!("the client could not start a thread for it: {e}")),
+            })
+            .collect()
+    });
+    (reqs, began)
 }
 
 fn round(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> Round {
-    let reqs = requests(agent, url, model, kind, n, seed, max_tokens);
+    let (reqs, began) = requests(agent, url, model, kind, n, seed, max_tokens);
+    let parts = kind_parts(kind).ok();
     // (requests begun one after another: their prompts are not one pass, and prompt tokens over the slowest first token is no rate)
-    let at_once = kind_parts(kind).is_ok_and(|k| k.gap.is_zero() && k.turns == 1);
+    let at_once = parts.is_some_and(|k| k.gap.is_zero() && k.turns == 1 && k.arrivals.is_none());
     let ok: Vec<&Req> = reqs.iter().filter(|r| r.error.is_none() && r.ttft.is_some()).collect();
     let tps = |r: &Req| match (r.first, r.last) {
         (Some(f), Some(l)) if l > f && r.tokens > 1 => Some((r.tokens - 1) as f64 / l.duration_since(f).as_secs_f64()),
@@ -359,6 +452,18 @@ fn round(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usiz
     };
     let after_first: u64 = ok.iter().map(|r| r.tokens.saturating_sub(1)).sum();
     let prompt_total: Option<u64> = ok.iter().map(|r| r.prompt_tokens).sum();
+    let answered = ok.iter().map(|r| Answered {
+        ttft_ms: r.ttft.unwrap_or(0.0) * 1000.0,
+        itl_ms: r.first.zip(r.last).filter(|_| r.tokens > 1).map(|(f, l)| l.duration_since(f).as_secs_f64() * 1000.0 / (r.tokens - 1) as f64),
+        tokens: r.tokens,
+        prompt_tokens: r.prompt_tokens,
+    });
+    let tally = Tally {
+        asked: n * parts.map_or(1, |k| k.turns),
+        answered: answered.collect(),
+        seconds: reqs.iter().filter_map(|r| r.done).max().map_or(0.0, |d| d.duration_since(began).as_secs_f64()),
+        late_ms: reqs.iter().map(|r| r.late.as_secs_f64() * 1000.0).fold(0.0, f64::max),
+    };
     let slowest_first = ok.iter().filter_map(|r| r.ttft).fold(f64::NEG_INFINITY, f64::max);
     Round {
         ttft: median(&ok.iter().filter(|r| r.turn == 0).filter_map(|r| r.ttft).collect::<Vec<_>>()),
@@ -370,6 +475,7 @@ fn round(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usiz
         prefill: prompt_total.filter(|_| at_once && slowest_first.is_finite() && slowest_first > 0.0).map(|p| p as f64 / slowest_first),
         errors: reqs.len() - ok.len(),
         prompt_tokens: median(&ok.iter().filter_map(|r| r.prompt_tokens.map(|p| p as f64)).collect::<Vec<_>>()),
+        tally,
     }
 }
 
@@ -737,6 +843,9 @@ pub fn measure(a: &Args) -> Result<()> {
         if a.has("against") || a.has("no-draft") {
             return err("--draft-compare starts this program's server twice, with speculative decoding and with --no-draft: not with --against or --no-draft");
         }
+        if a.flag("rate").is_some_and(|r| r.contains("..")) {
+            return err("--draft-compare measures the same loads twice, and a search (--rate LO..HI) finds its own: name the rates, as --rate 1,2,4");
+        }
         let mut on = measure_one(a)?;
         let mut plain = a.clone();
         plain.flags.push(("no-draft".to_string(), None));
@@ -793,11 +902,14 @@ fn measure_one(a: &Args) -> Result<Value> {
     if against.is_none() && model_arg.is_none() {
         return err("bench MODEL[:LEVEL] (this program's `serve` is measured), or bench --against URL (any OpenAI-compatible server)");
     }
-    let loads = match a.flag("loads") {
+    let mut loads = match a.flag("loads") {
         Some(l) => parse_loads(l)?,
         None => suite(a.flag("suite").unwrap_or("gate"))?,
     };
-    let (runs, warmup, max_tokens): (usize, usize, usize) = (a.num("runs", 5)?, a.num("warmup", 1)?, a.num("max-tokens", 128)?);
+    let open = Open::of(a, &mut loads)?;
+    // (a round of requests at a rate is as long as the requests over the rate, and holds enough of them to say what they met: one)
+    let (runs, warmup, max_tokens): (usize, usize, usize) = (a.num("runs", if open.rated() { 1 } else { 5 })?, a.num("warmup", 1)?, a.num("max-tokens", 128)?);
+    let first_seed: u64 = a.num("seed", 1000)?;
     if runs == 0 {
         return err("--runs 0");
     }
@@ -844,23 +956,34 @@ fn measure_one(a: &Args) -> Result<Value> {
     let quiet = a.has("quiet");
     // (what the server runs at once, as its plan holds it: fewer than a load sends, and the rest wait in its queue)
     let concurrency = info.as_ref().and_then(|i| i["limits"]["concurrency"].as_u64()).map(|c| c as usize);
-    if let Some(n) = held_note(loads.iter().map(|l| l.1).max().unwrap_or(1), concurrency) {
+    // (requests that come at a rate are not all there at once: whether they wait is what is measured)
+    let at_a_rate = |kind: &str| open.rated() || kind_parts(kind).is_ok_and(|k| k.arrivals.is_some());
+    if let Some(n) = held_note(loads.iter().filter(|l| !at_a_rate(&l.0)).map(|l| l.1).max().unwrap_or(1), concurrency) {
         eprintln!("bench: {n}");
     }
-    let mut seed = 1000u64;
+    let mut seed = first_seed;
+    let wide = if loads.iter().any(|l| at_a_rate(&l.0)) { 24 } else { 12 };
     // (a warm-up that is not a load of the matrix: kernels, graphs and the server's own caches)
     let _ = one(&agent, &url, &model, "short", 0, 16);
     let _ = one(&agent, &url, &model, "1k", 1, 16);
     if !quiet {
         eprintln!(
-            "{:<12} {:>5} {:>9} {:>14} {:>16} {:>12} {:>12} {:>10}",
+            "{:<wide$} {:>5} {:>9} {:>14} {:>16} {:>12} {:>12} {:>10}",
             "load", "runs", "prompt", "first token s", "decode tok/s user", "total tok/s", "prefill tok/s", "of ceiling"
         );
     }
     let mut cells = Vec::new();
-    for (kind, n) in &loads {
+    // (one load, measured: its cell, and the share of its requests that met the targets)
+    let mut measured = |kind: &str, n: usize, warmup: usize| {
+        let parts = kind_parts(kind).ok();
+        let arrivals = parts.and_then(|k| k.arrivals);
+        // (lengths of each request's own, of its prompt or its reply; --max-tokens cuts them where it is given)
+        let own_lengths = parts.is_some_and(|k| drawn(k.prompt, Of::Reply, 0, 0).is_some());
+        let max_tokens = if own_lengths && !a.has("max-tokens") { usize::MAX } else { max_tokens };
+        // (a load at a rate is warmed up by a few of its requests at once, not by waiting for them to come)
+        let warm = if arrivals.is_some() { (kind.split('+').next().unwrap_or(kind), n.min(8)) } else { (kind, n) };
         for _ in 0..warmup {
-            round(&agent, &url, &model, kind, *n, &mut seed, max_tokens);
+            round(&agent, &url, &model, warm.0, warm.1, &mut seed, max_tokens);
         }
         // (a glyd server's count of prompt tokens run and of those found in its cache, around the measured rounds)
         let counts = || get_json(&format!("{url}/stats")).and_then(|v| Some((v["prompt_tokens"].as_f64()?, v["prefix_hit_tokens"].as_f64()?)));
@@ -868,7 +991,8 @@ fn measure_one(a: &Args) -> Result<Value> {
         // (GLYD_PROF=1, a development build's: the server's GPU profile of the measured rounds alone, src/dynamic/prof.rs; its server's, which has the variable too)
         let prof = || crate::dynamic::prof::on().then(|| get_json(&format!("{url}/v1/glyd/prof?reset=1"))).flatten();
         prof();
-        let rs: Vec<Round> = (0..runs).map(|_| round(&agent, &url, &model, kind, *n, &mut seed, max_tokens)).collect();
+        let rs: Vec<Round> = (0..runs).map(|_| round(&agent, &url, &model, kind, n, &mut seed, max_tokens)).collect();
+        let score = Score::of(&rs.iter().map(|r| r.tally.clone()).collect::<Vec<_>>(), open.targets);
         let profile = prof();
         let hit_rate = before.zip(counts()).filter(|(b, a)| a.0 > b.0).map(|(b, a)| (a.1 - b.1) / (a.0 - b.0));
         let later = col_of(&rs, &|r| r.ttft_later);
@@ -882,7 +1006,7 @@ fn measure_one(a: &Args) -> Result<Value> {
         if !quiet {
             let m = |x: &[f64]| median(x).map_or("-".to_string(), |v| if v < 10.0 { format!("{v:.3}") } else { format!("{v:.1}") });
             eprintln!(
-                "{:<12} {:>5} {:>9} {:>14} {:>16} {:>12} {:>12} {:>10}{}",
+                "{:<wide$} {:>5} {:>9} {:>14} {:>16} {:>12} {:>12} {:>10}{}",
                 format!("{kind} x{n}"),
                 runs,
                 pt.map_or("-".into(), |p| format!("{p:.0}")),
@@ -893,9 +1017,17 @@ fn measure_one(a: &Args) -> Result<Value> {
                 pct(&decode).map_or("-".into(), |p| format!("{:.0}%", p * 100.0)),
                 if errors > 0 { format!("  ({errors} requests failed)") } else { String::new() }
             );
+            if arrivals.is_some() || own_lengths || open.targets.any() {
+                eprintln!("{}", score.text().lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"));
+            }
         }
-        let mut cell = json!({"prompt": kind, "conc": n, "prompt_tokens": pt, "errors": errors,
+        // (no one figure for the prompts of a load whose requests have lengths of their own: `requests` has their spread)
+        let mut cell = json!({"prompt": kind, "conc": n, "prompt_tokens": pt.filter(|_| !own_lengths), "errors": errors,
             "ttft_s": stats(&ttft), "decode_tps_per_user": stats(&decode), "itl_ms": stats(&itl), "itl_p99_ms": stats(&itl99), "agg_tps": stats(&agg), "prefill_tps": stats(&prefill)});
+        score.put(&mut cell);
+        if let Some(x) = arrivals {
+            cell["arrivals"] = json!({"rate": x.rate, "burstiness": goodput::shape(x.burstiness)});
+        }
         if !later.is_empty() {
             // (a conversation's later turns, and the share of the prompt tokens the server found in its cache: 0 where every turn is run from its first token)
             cell["ttft_later_s"] = stats(&later);
@@ -921,7 +1053,26 @@ fn measure_one(a: &Args) -> Result<Value> {
             }
             cell["gpu_profile"] = p;
         }
-        cells.push(cell);
+        (cell, score.share())
+    };
+    let mut sweeps = Vec::new();
+    for (kind, n) in &loads {
+        if !open.rated() {
+            cells.push(measured(kind, *n, warmup).0);
+            continue;
+        }
+        let mut points: Vec<Point> = Vec::new();
+        while let Some(rate) = open.next(&points) {
+            let (cell, share) = measured(&Arrivals { rate, burstiness: open.burstiness }.name(kind), *n, if points.is_empty() { warmup } else { 0 });
+            cells.push(cell);
+            points.push(Point { rate, share });
+        }
+        if open.targets.any() {
+            if !quiet {
+                eprintln!("{}", open.answer(kind, &points));
+            }
+            sweeps.push(open.sweep(kind, *n, &points));
+        }
     }
     let mut quality = a.flag("eval").map(|e| match e.strip_prefix("gsm8k") {
         Some(rest) => {
@@ -961,7 +1112,7 @@ fn measure_one(a: &Args) -> Result<Value> {
     let peak_mib = peak.finish();
     let after = gpu_now();
     let level = info.as_ref().and_then(|i| i["level"]["effective"].as_str());
-    let result = json!({
+    let mut result = json!({
         "schema": SCHEMA,
         "label": a.flag("label").unwrap_or(""),
         "recorded_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -977,13 +1128,16 @@ fn measure_one(a: &Args) -> Result<Value> {
         "server": {"against": against, "engine": a.flag("engine").unwrap_or(if server.is_some() { "glyd" } else { "" }), "started_by_bench": server.is_some(), "users": server.as_ref().map(|_| users),
             "concurrency": concurrency},
         "config": {"suite": a.flag("suite").unwrap_or(if a.flag("loads").is_some() { "loads" } else { "gate" }), "loads": loads.iter().map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>(),
-            "runs": runs, "warmup": warmup, "max_tokens": max_tokens},
+            "runs": runs, "warmup": warmup, "max_tokens": max_tokens, "seed": first_seed, "open_loop": open.config(a)},
         "contention": {"busy_before": busy, "utilization_median_pct": util, "before": before, "after": after},
         "idle_mib": idle,
         "peak_mib": peak_mib,
         "quality": quality,
         "cells": cells,
     });
+    if !sweeps.is_empty() {
+        result["rate_sweep"] = Value::Array(sweeps);
+    }
     drop(server);
     if busy {
         eprintln!(
@@ -1833,7 +1987,7 @@ mod tests {
         let url = format!("http://{addr}");
         let mut seed = 0;
         let began = Instant::now();
-        let reqs = requests(&agent(), &url, "fake", "short+150ms", 3, &mut seed, 12);
+        let (reqs, _) = requests(&agent(), &url, "fake", "short+150ms", 3, &mut seed, 12);
         assert!(reqs.iter().all(|r| r.error.is_none() && r.tokens > 0), "{:?}", reqs.iter().map(|r| r.error.clone()).collect::<Vec<_>>());
         for (i, r) in reqs.iter().enumerate() {
             let sent = r.first.expect("a first token") - Duration::from_secs_f64(r.ttft.expect("a time to the first token"));
@@ -1863,7 +2017,7 @@ mod tests {
         let addr = crate::server::tests::serve_fake(f, None, 8);
         let url = format!("http://{addr}");
         let mut seed = 1000;
-        let reqs = requests(&agent(), &url, "fake", "short+2ms", 256, &mut seed, 6);
+        let (reqs, _) = requests(&agent(), &url, "fake", "short+2ms", 256, &mut seed, 6);
         let failed: Vec<_> = reqs.iter().filter_map(|r| r.error.clone()).collect();
         assert!(failed.is_empty(), "{} of 256 failed: {:?}", failed.len(), &failed[..failed.len().min(3)]);
         assert!(reqs.iter().all(|r| r.tokens > 0 && r.ttft.is_some()));
@@ -1885,7 +2039,8 @@ mod tests {
         let addr = crate::server::tests::serve_fake_in(f, None, 4, false, None, &[], rt);
         let url = format!("http://{addr}");
         let stats = || get_json(&format!("{url}/stats")).map(|v| (v["prompt_tokens"].as_f64().unwrap(), v["prefix_hit_tokens"].as_f64().unwrap())).unwrap();
-        let turns = converse(&agent(), &url, "fake", "short", 7, 3, 24);
+        let talk = Talk { kind: "short", seed: 7, turns: 3, max_tokens: 24, content: prompt("short", 7).unwrap(), from: None };
+        let turns = converse(&agent(), &url, "fake", &talk);
         let errors = || turns.iter().map(|r| r.error.clone()).collect::<Vec<_>>();
         assert_eq!(turns.iter().map(|r| r.turn).collect::<Vec<_>>(), vec![0, 1, 2], "{:?}", errors());
         assert!(turns.iter().all(|r| r.error.is_none() && r.tokens > 0), "{:?}", errors());
@@ -2002,14 +2157,14 @@ mod tests {
         assert!(parse_loads("short").is_err() && parse_loads("short:0").is_err());
         // requests one after another: the kind carries the time between them, and is the load's name in the result
         assert_eq!(parse_loads("4k+250ms:8").unwrap(), vec![("4k+250ms".to_string(), 8)]);
-        assert_eq!(kind_parts("4k+250ms").unwrap(), Kind { prompt: "4k", gap: Duration::from_millis(250), turns: 1 });
-        assert_eq!(kind_parts("short").unwrap(), Kind { prompt: "short", gap: Duration::ZERO, turns: 1 });
+        assert_eq!(kind_parts("4k+250ms").unwrap(), Kind { prompt: "4k", gap: Duration::from_millis(250), turns: 1, arrivals: None });
+        assert_eq!(kind_parts("short").unwrap(), Kind { prompt: "short", gap: Duration::ZERO, turns: 1, arrivals: None });
         // a conversation: the turns, with or without a time between the conversations' starts
-        assert_eq!(kind_parts("1k*4").unwrap(), Kind { prompt: "1k", gap: Duration::ZERO, turns: 4 });
-        assert_eq!(kind_parts("1k*4+250ms").unwrap(), Kind { prompt: "1k", gap: Duration::from_millis(250), turns: 4 });
+        assert_eq!(kind_parts("1k*4").unwrap(), Kind { prompt: "1k", gap: Duration::ZERO, turns: 4, arrivals: None });
+        assert_eq!(kind_parts("1k*4+250ms").unwrap(), Kind { prompt: "1k", gap: Duration::from_millis(250), turns: 4, arrivals: None });
         assert_eq!(parse_loads("1k*4:8").unwrap(), vec![("1k*4".to_string(), 8)]);
         assert!(parse_loads("1k*1:8").is_err() && parse_loads("1k*x:8").is_err() && parse_loads("5k*4:8").is_err());
-        assert!(suite("chat").unwrap().iter().all(|(k, _)| kind_parts(k).unwrap().turns == 4));
+        assert!(suite("chat").unwrap().iter().all(|(k, _)| k == "talk" || kind_parts(k).unwrap().turns == 4));
         // requests that begin alike: the notes the same for every seed, the question the seed's own, and last
         let (a, b) = (prompt("same1k", 1).unwrap(), prompt("same1k", 2).unwrap());
         let alike = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
@@ -2017,7 +2172,7 @@ mod tests {
         assert!(prompt("same4k", 1).unwrap().len() > 3 * a.len() && prompt("1k", 1).unwrap().starts_with("[1] "));
         assert_eq!(parse_loads("same4k+250ms:8").unwrap(), vec![("same4k+250ms".to_string(), 8)]);
         assert!(parse_loads("sameshort:1").is_err() && parse_loads("same5k:1").is_err());
-        assert!(suite("shared").unwrap().iter().all(|(k, n)| *n == 8 && k.starts_with("same")));
+        assert!(suite("shared").unwrap().iter().all(|(k, n)| *n == 8 && (k.starts_with("same") || k == "agent*8")));
         assert!(parse_loads("4k+250:8").is_err() && parse_loads("4k+0ms:8").is_err() && parse_loads("5k+250ms:8").is_err());
         assert!(suite("arrive").unwrap().iter().all(|(k, n)| *n == 8 && !kind_parts(k).unwrap().gap.is_zero()));
     }

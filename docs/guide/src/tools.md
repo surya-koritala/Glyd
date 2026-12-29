@@ -317,7 +317,8 @@ the server with room for them and the work (`glyd serve MODEL --context 65536`).
 tool calls; the model's words decide how well it works, so give it a model that calls tools.
 
 **Claude Code.** `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=none claude`. Add `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` so that it
-does not call its maker's other services. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
+does not call its maker's other services. It takes the context of a model it does not know for 1M tokens: `CLAUDE_CODE_MAX_CONTEXT_TOKENS` gives it the server's
+`--context`, and `glyd connect claude` prints it, so that a long session is shortened in time. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
 Before its system prompt Claude Code writes a line for its own provider, `x-anthropic-billing-header:` and a list of `cc_NAME=VALUE;`, which is another in each
 session. The server leaves out exactly this line, and only where it stands at the very start of the system prompt, so that a new session finds the instructions
 and tools of the last one already read. No other word of a prompt is changed for this: a line that is not of this form is read as it was sent.
@@ -344,7 +345,8 @@ then the line it prints. For one task without questions: `qwen -y "TASK"`, `kilo
 **Cline** (`npm i -g cline`). `glyd connect cline` prints the `cline auth` line that puts the server into its settings. `cline "TASK"` runs one task; in a folder it has not been
 told to trust it needs `CLINE_TRUST_WORKSPACE=1`.
 
-**aider** (`aider-chat`). It takes the server from two variables and edits the files you name; `--test-cmd "CMD" --auto-test` has it run your tests after each edit.
+**aider** (`aider-chat`). It takes the server from two variables and edits the files you name; `--test-cmd "CMD" --auto-test` has it run your tests after each edit. It shortens the history of a model that it does not know early, with a
+request of its own each time: the line that `glyd connect aider` prints has `--max-chat-history-tokens` for the server's context.
 
 **Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). `glyd connect hermes` prints its
 `~/.hermes/config.yaml`, with the server as a custom provider. `context_length` there is the server's `--context`. `max_tokens` is set too: without it Hermes asks for the whole
@@ -384,9 +386,6 @@ tests again until they pass; a check then runs the tests itself and sees that th
 | Claude Code | 2.1.337 | 2026-12-10 | `glyd connect claude` |
 | Continue's `cn` | 1.5.47 | 2026-12-10 | `glyd connect continue` |
 
-`cn` 1.5.47 did not pass the longer task in its two runs on 2026-12-29: in one it mended both faults, but no run of the tests was seen and it ended with an error; in the
-other the model wrote its first call in a form that is no call, and the session ended there.
-
 **Chats.** Two turns, with streaming; the second asks for what the first one said.
 
 | Tool | Version | Ran on | Set up with |
@@ -395,22 +394,47 @@ other the model wrote its first call in a form that is no call, and the session 
 | AnythingLLM | 1.21.0 | 2026-12-29 | its Generic OpenAI provider |
 | `llm` (command line) | 0.38 | 2026-12-29 | an entry in its `extra-openai-models.yaml` |
 
-**Not working yet.**
-
-| Tool | Version | Ran on | What is missing |
-| :--- | :--- | :--- | :--- |
-| OpenHands (command line) | 1.16.0 | 2026-12-29 | installed from PyPI it does not start: a package it uses, `authlib`, is not installed with it |
-
 The records: [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) (a Nemotron model at wren on a 16 GB card) and
 [2026-12-10](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients) (a Qwen model at wren on a 24 GB card). All of them ran on Linux.
+
+## Coding agents at a longer task
+
+One task for every agent, against a server with a context of 65,536 tokens on a 16 GB card, on 2026-12-29: a project of eight small files whose test stops at the first of seven
+faults, each behind the last, and at a function that is still to be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be
+told twice to go on. A check then runs the test itself, and sees that the agent ran it and left it as it was.
+
+The agents did it on a dense Nemotron model (penguin) and on a Nemotron mixture of experts (wren); Kilo Code and Pi have run on the second alone. A cell has the requests it took and the share of its prompts, after the first,
+that the server had in its cache; the last column is that share for one more question in the same session, taken up again by a new start of the agent.
+
+| Agent | Version | Dense | Mixture of experts | Taken up again (dense, experts) |
+| :--- | :--- | :--- | :--- | :--- |
+| OpenCode | 2.7.0 | 23, 96% | 27, 96% | 0%, 28% |
+| Cline (command line) | 3.0.77 | 40, 98% | 32, 97% | -, - |
+| OpenHands (command line) | 1.16.0 | 26, 98% | 34, 93% | 99%, 94% |
+| Goose | 1.64.0 | 30, 98% | 37, 99% | 0%, 24% |
+| Codex CLI | 0.180.0 | 24, 97% | 36, 92% | 99%, 92% |
+| aider | 0.86.2 | 14, 14% | 4, 0% | 22%, 0% |
+| Claude Code | 2.1.358 | 28, 98% | 27, 93% | 99%, 96% |
+| Continue's `cn` | 1.5.47 | 28, 86% | 36, 84% | 2%, 0% |
+| Hermes Agent | 0.19.0 | 32, 98% | 46, 95% | 78%, 87% |
+| Qwen Code | 0.34.0 | 26, 98% | 44, 95% | 0%, 68% |
+| Kilo Code (command line) | 7.11.3 | not run | 26, 99% | -, 60% |
+| Pi | 1.12.0 | not run | 46, 98% | -, 0% |
+
+Whether a session that is taken up again is found depends on the agent and the model. Some agents send the model's earlier thoughts back with each turn, and these models' templates
+leave them out once a new question comes, so the prompt changes from there on. aider sends its files anew in each request. Cline 3.0.77 takes a session up again in a terminal's
+window alone, so it was not asked. OpenHands was installed from its own release: from PyPI, 1.16.0 does not start, since `authlib`, which it imports, is not installed with it.
+
+The [record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) has every run, prompt by prompt. To run it on your model:
+`tests/clients/agents_check.sh http://127.0.0.1:8000 --glyd "$(command -v glyd)" --only opencode,codex`, against a server started with `GLYD_ENGINE_CACHED_USAGE=1`, on Linux with
+Docker.
 
 ## What is checked
 
 The clients are checked in [tests/clients/](https://github.com/surya-koritala/Glyd/tree/main/tests/clients): `run.sh URL [KEY]`
 runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks, each with the newest release of its library, against a
-running server; `agents_check.sh URL` runs Claude Code, Continue's `cn`, OpenCode and Hermes Agent, each in a throwaway environment, through the shorter task of What works and
-checks the file each wrote, its reply and its record of the session; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
-called through each of its connections. All of them but OpenCode ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
+running server; `agents_check.sh URL --glyd PATH` runs twelve coding agents, each in a throwaway environment, through the longer task above; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
+called through each of its connections. `run.sh`'s checks and Open WebUI's ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
 ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients)). Open WebUI runs a tool and asks for the
 reply in a chat of its own page; to a caller of its API it hands the model's call, which is what the check sees.
 

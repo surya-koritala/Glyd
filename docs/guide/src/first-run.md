@@ -62,6 +62,10 @@ An older model (Gemma 4 12B, released 2026-05-23, is one from 2026-06-08 on) sti
 
 ## GGUF files
 
+A model that Ollama, LM Studio or llama.cpp has on this computer needs no second download: `glyd ls` lists what is there, with what to type for each. The pages
+for people who come from [Ollama](from-ollama.md), [llama.cpp](from-llama-cpp.md), [LM Studio](from-lm-studio.md) and [vLLM](from-vllm.md) put their commands
+beside Glyd's.
+
 A GGUF file runs where it holds 16-bit weights (BF16, or F16 and F32 where every value is a bf16 value) or quantized ones of the types below.
 The model can be the file, any part of a split file, a directory of GGUF files or a Hub repo of them. Of several files the BF16 one is taken,
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
