@@ -596,6 +596,20 @@ pub trait ModelStep {
     fn replied(&mut self, _slot: i32, _at: usize, _tokens: &[u32]) -> Result<()> {
         Ok(())
     }
+    /// The blocks a text diffusion model writes in, a slot step's: its sequences then run by `block_pass` and `block_keep` alone, and no prompt pass or decode step is
+    /// asked for. None: a model that writes a token at a time.
+    fn blocks(&self) -> Option<crate::runtime::kinds::BlockSteps> {
+        None
+    }
+    /// `tokens` at `start` of the sequence in `slot`, which holds that many: whole blocks, each row reading every key up to its block's end. What `read` asks of
+    /// the rows. The sequence is as long after it as before: the same places may be run again.
+    fn block_pass(&mut self, _slot: i32, _start: usize, _tokens: &[u32], _read: crate::denoise::Read) -> Result<crate::denoise::Rows> {
+        Err(Error("this engine runs no model that writes in blocks".into()))
+    }
+    /// The `n` tokens at `start` that the sequence's last pass ran are the sequence's: it goes on after them.
+    fn block_keep(&mut self, _slot: i32, _start: usize, _n: usize) -> Result<()> {
+        Err(Error("this engine runs no model that writes in blocks".into()))
+    }
     /// `tokens` at positions `start` on into `pages`; with `last`, the sample after the final token.
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>>;
     /// Whether a prompt's log-probabilities are made in its own passes (`score`), or why each of its tokens is read a step instead (`Seq::scoring`).
@@ -1153,6 +1167,15 @@ pub(crate) fn steps_field(f: &crate::ops::Figures) -> String {
 impl ModelStep for &mut dyn ModelStep {
     fn window(&self) -> usize {
         (**self).window()
+    }
+    fn blocks(&self) -> Option<crate::runtime::kinds::BlockSteps> {
+        (**self).blocks()
+    }
+    fn block_pass(&mut self, slot: i32, start: usize, tokens: &[u32], read: crate::denoise::Read) -> Result<crate::denoise::Rows> {
+        (**self).block_pass(slot, start, tokens, read)
+    }
+    fn block_keep(&mut self, slot: i32, start: usize, n: usize) -> Result<()> {
+        (**self).block_keep(slot, start, n)
     }
     fn exact(&self) -> bool {
         (**self).exact()
@@ -1722,6 +1745,8 @@ struct Seq {
     paused: Option<std::time::Instant>,
     /// Since when a counted reply has waited for its count (`held`), where it waits now (`Sched::count_late`).
     held_since: Option<std::time::Instant>,
+    /// Of a model that writes in blocks: the block it is on (`Sched::block_round`). It stands while the sequence waits, whose tokens it turns on alone.
+    writer: Option<crate::denoise::Writer>,
 }
 
 /// The least tokens of a scored prompt's piece beside rows that decode, whatever its head took before (`Sched::score_part`): a slow pass starves no prompt. A shorter
@@ -2555,6 +2580,7 @@ impl<B: ModelStep> Sched<B> {
         let lookup = if be.one_step() { be.rides() } else { None };
         let copies = if be.one_step() && be.head_most() > 0 { be.rides_beside() } else { None };
         let padded = !be.steps_between();
+        let whole_blocks = be.blocks().is_some();
         let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_pass_fixed());
         let lengths = if heads > 0 { be.head_lengths() } else { Vec::new() };
         let (emit, batches) = std::sync::mpsc::channel::<Vec<(Sender<Ev>, Ev)>>();
@@ -2580,6 +2606,8 @@ impl<B: ModelStep> Sched<B> {
             #[cfg(feature = "dev")]
             copies_waited: false,
             swap: match crate::tune!("GLYD_ENGINE_SWAP").as_deref() {
+                // (a sequence written in blocks is run again from its tokens: a swap's room is counted a token at a time)
+                _ if whole_blocks => SwapMode::Never,
                 Some("0") => SwapMode::Never,
                 Some("1") => SwapMode::Always,
                 _ => SwapMode::ByCost,
@@ -3423,6 +3451,18 @@ impl<B: ModelStep> Sched<B> {
 
     pub fn submit(&mut self, mut s: Submit) {
         self.next_id += 1;
+        // (a model that writes in blocks: what a request asks that is not so written is refused by name, before it waits)
+        let writer = match self.be.blocks().map(|b| match crate::denoise::refusal(&s.reply, !s.images.is_empty()) {
+            Some(why) => Err(Error::of(Kind::Request, why)),
+            None => crate::denoise::Writer::new(b, !s.reply.params.greedy()),
+        }) {
+            Some(Err(e)) => {
+                self.pending.push((s.out, Ev::End(Err(e))));
+                self.flush();
+                return;
+            }
+            w => w.and_then(Result::ok),
+        };
         let greedy = s.reply.params.greedy();
         let mut sampler = Sampler::new(s.reply.params.clone(), &s.prompt);
         if s.reply.params.min_tokens > 0 {
@@ -3504,6 +3544,7 @@ impl<B: ModelStep> Sched<B> {
             short: None,
             paused: None,
             held_since: None,
+            writer,
         };
         // (its tokens follow the prompt as tokens it wrote: run with the prompt, or read a step each where replies are exact, as a sequence sent
         // back for room is; its thinking followed through them)
@@ -3790,6 +3831,13 @@ impl<B: ModelStep> Sched<B> {
         }
         let admitted = self.stats.prompt != came;
         self.stats.admit_ns += ta.elapsed().as_nanos() as u64;
+        if self.be.blocks().is_some() {
+            self.block_round()?;
+            self.flush();
+            self.stats.tick_ns += t.elapsed().as_nanos() as u64;
+            self.gauges();
+            return Ok(());
+        }
         if self.be.one_step() {
             // (a round is one step: a token for every sequence that is decoding and, beside them, the prompts' chunks; nothing waits for the other's pass)
             self.round_one_step()?;
@@ -5950,6 +5998,69 @@ impl<B: ModelStep> Sched<B> {
             self.stats.wide_tokens = self.stats.wide_tokens.max(used as u64);
         }
         Ok(picks)
+    }
+
+    /// A round of a model that writes in blocks (`ModelStep::blocks`): a pass for every running sequence, the oldest first, each its own: whole blocks of its prompt, or its
+    /// block once more (`denoise::Writer::turn`). A counted reply that is ahead of its count waits, as in a decode step; the count then trails by a block at the most.
+    fn block_round(&mut self) -> Result<()> {
+        let ids: Vec<u64> = self.active.iter().filter(|s| !held(s, 0)).map(|s| s.id).collect();
+        ids.into_iter().try_for_each(|id| self.block_turn(id))
+    }
+
+    /// Sequence `id`'s pass of the round. A block that is settled is sent whole, a token after another, up to the token that ends the reply; what the block holds after it is
+    /// no part of the reply.
+    fn block_turn(&mut self, id: u64) -> Result<()> {
+        use crate::denoise::Turn;
+        let (most, window) = (self.be.part(), self.be.window());
+        // (a sequence sent back to wait for another's room is not here any more)
+        let Some(i) = self.active.iter().position(|s| s.id == id) else { return Ok(()) };
+        let s = &self.active[i];
+        let done = s.done;
+        let Some(w) = s.writer.as_ref() else { return Err(Error("a sequence with no block, of a model that writes in them".into())) };
+        let Some(n) = w.next(s.tokens.len(), done, most, window) else { return self.finish(i, Finish::Length) };
+        let size = w.size();
+        if !self.ensure_pages(id, done + n)? {
+            return Ok(());
+        }
+        let Some(i) = self.active.iter().position(|s| s.id == id) else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let s = &mut self.active[i];
+        let sampler = if s.greedy { None } else { Some(&mut s.sampler) };
+        let turn = s.writer.as_mut().expect("above").turn(&mut self.be, s.pages[0], &s.tokens, done, n, sampler)?;
+        let ns = t.elapsed().as_nanos() as u64;
+        self.stats.steps += 1;
+        match turn {
+            Turn::Known(n) => {
+                let prompt = n.min(s.prompt.saturating_sub(done));
+                s.done += n;
+                self.stats.prefill_ns += ns;
+                self.stats.pass_ns += ns;
+                self.stats.pass_tokens += n as u64;
+                self.stats.prefill_rounds += 1;
+                self.stepped(ns, prompt, 0, 0);
+                self.tell(i);
+            }
+            Turn::Again => {
+                self.stats.decode_ns += ns;
+                self.stepped(ns, 0, 0, 0);
+            }
+            Turn::Wrote { tokens, stands } => {
+                s.prefilling = false;
+                self.stats.decode_ns += ns;
+                self.stats.rows += tokens.len() as u64;
+                self.stepped(ns, 0, tokens.len(), (done + size) as u64);
+                for tok in tokens {
+                    if let Some(f) = self.accept(i, tok, None) {
+                        return self.finish(i, f);
+                    }
+                }
+                if stands {
+                    self.be.block_keep(self.active[i].pages[0], done, size)?;
+                    self.active[i].done += size;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those

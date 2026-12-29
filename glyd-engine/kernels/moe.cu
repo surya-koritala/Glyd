@@ -447,6 +447,36 @@ extern "C" __global__ void __launch_bounds__(128) moe_choose80(const float* logi
     moe_select_t<80, true>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
 
+// The experts a block of tokens chooses among together (LLaDA2's block routing, `Router::capacity`): the rows of logits [T, E] in blocks of n from the first,
+// a block of 256 threads each. An expert's score of the block is its largest choice score, sigmoid(l) + bias, over the block's rows; the c largest stay (equal
+// scores: the smaller expert), and every other expert's logit becomes no number in each of the block's rows, which moe_select never chooses and never adds: the
+// selection after it is each token's own among those kept. With MOE_BF16 the logits are rounded to bf16 first, as moe_select rounds them. After SGLang's
+// block_topk_triton (python/sglang/srt/models/llada2.py; Apache License 2.0; Copyright 2023-2026 SGLang Team).
+extern "C" __global__ void __launch_bounds__(256) moe_block_choice(float* logits, const float* bias, int T, int E, int n, int c, int flags) {
+    extern __shared__ float best[];  // [E]
+    const int from = blockIdx.x * n;
+    if (from >= T) return;  // (a whole block of threads)
+    const int rows = T - from < n ? T - from : n;
+    float* const L = logits + (size_t)from * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        float m = -INFINITY;
+        for (int r = 0; r < rows; r++) {
+            float l = L[(size_t)r * E + e];
+            if (flags & MOE_BF16) l = b2f(f2b(l));
+            m = fmaxf(m, 1.f / (1.f + expf(-l)) + bias[e]);
+        }
+        best[e] = m;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        const float mine = best[e];
+        int before = 0;  // the experts that come before it
+        for (int o = 0; o < E; o++) before += best[o] > mine || (best[o] == mine && o < e);
+        if (before < c) continue;
+        for (int r = 0; r < rows; r++) L[(size_t)r * E + e] = __uint_as_float(0x7fc00000u);
+    }
+}
+
 // ---- between the experts' two products, and after them ------------------------------------------------------------------------------------
 // One exp and one tanh that the GPU and the expert cache's host compute to the bit (src/cpu_fp4.rs `exp_one`, `tanh_one`: the same constants by their bits, the same
 // operations in the same order), for the activations the host computes beside the GPU (situ, the release's weighted SiLU): Cephes' expf and tanhf, relative error about 1e-7,

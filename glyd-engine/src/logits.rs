@@ -11303,6 +11303,7 @@ mod tests {
                 groups_zero: false,
                 learned_scale: false,
                 rounded: false,
+                capacity: None,
             },
             experts: 2,
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },

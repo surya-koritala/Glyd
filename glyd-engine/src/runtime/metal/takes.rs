@@ -336,6 +336,7 @@ fn attention(a: &Attn) -> Vec<&'static str> {
     put(a.kv_in, "keys and values of inputs of their own");
     put(a.prompt_kept, "a window that keeps the prompt");
     put(a.two_sided, "a window on both sides");
+    put(a.block.is_some(), "an attention over whole blocks");
     if let Some(x) = &a.indexer {
         put(
             true,
@@ -457,6 +458,7 @@ fn moe(m: &Moe) -> Vec<&'static str> {
         (r.routers != 1, "several routers"),
         (r.expert_scale || r.learned_scale, "a router's learned factors"),
         (r.rounded, "a router rounded to 16 bits"),
+        (r.capacity.is_some(), "experts a block of tokens chooses together"),
         (m.shared_gate, "a shared expert's gate"),
         (m.shared_average, "a shared expert averaged with the others"),
         (m.latent.is_some(), "experts in a latent space"),

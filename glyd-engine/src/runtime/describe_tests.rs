@@ -12223,3 +12223,165 @@ fn glm5_next_describes_its_vision_tower() {
     let toy = describe(&fixture("glm5_next_toy_config.json")).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(toy.tower.is_none() && toy.vision.is_none());
 }
+
+/// LLaDA2's small config: two layers, a dense one and one of experts that a block of 4 tokens chooses together (3 of 6, two a token).
+fn llada2_config() -> serde_json::Value {
+    serde_json::json!({
+        "architectures": ["LLaDA2MoeModelLM"], "model_type": "llada2_moe", "hidden_size": 16, "num_hidden_layers": 2, "vocab_size": 156896,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8, "rms_norm_eps": 1e-6, "tie_word_embeddings": false, "hidden_act": "silu",
+        "use_bias": false, "use_qkv_bias": false, "use_qk_norm": true, "rope_theta": 10000.0, "max_position_embeddings": 256, "intermediate_size": 24,
+        "num_experts": 6, "num_experts_per_tok": 2, "num_shared_experts": 1, "moe_intermediate_size": 12, "first_k_dense_replace": 1,
+        "moe_router_enable_expert_bias": true, "score_function": "sigmoid", "norm_topk_prob": true, "routed_scaling_factor": 2.5,
+        "block_size": 4, "expert_capacity": 3
+    })
+}
+
+/// A small random LLaDA2 on the reference, its rows of whole blocks held to the model written out here: the attention of each token over every key up to the end
+/// of its own block, half-turned rotary pairs, the norms a head; the experts a block's best three by their largest sigmoid and bias, a token's two of those,
+/// divided by their sum and scaled, beside the shared expert. And what the last block holds changes no row before it; a pass of a token after another is refused.
+#[test]
+fn llada2_blocks_are_the_model_written_out() {
+    let mut d = describe(&llada2_config()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.steps, Some(super::kinds::BlockSteps { size: 4, mask: 156_895, edits: None }));
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), d.names(), "a shape for every tensor");
+    d.desc.f32_arithmetic();
+    let shapes = d.shapes.clone();
+    let w = |n: &str| -> Vec<f32> {
+        let len = shapes.get(n).unwrap_or_else(|| panic!("no tensor {n}")).iter().product();
+        let (lo, hi) = if n.contains("norm") { (0.8, 1.2) } else { (-0.4, 0.4) };
+        super::reference::testing::fill(n, len, lo, hi)
+    };
+    let mut m = RefModel::load(&d, &|n: &str| shapes.get(n).map(|s| (s.clone(), w(n)))).unwrap_or_else(|e| panic!("{}", e.msg));
+
+    let mul = |a: &[f32], x: &[f32]| -> Vec<f32> { a.chunks(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum()).collect() };
+    let norm = |g: &[f32], x: &[f32]| -> Vec<f32> {
+        let s = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 1e-6).sqrt();
+        x.iter().zip(g).map(|(v, g)| v / s * g).collect()
+    };
+    let turn = |x: &mut [f32], p: usize| {
+        for i in 0..4 {
+            let (s, c) = (p as f32 / 10000f32.powf(2.0 * i as f32 / 8.0)).sin_cos();
+            let (a, b) = (x[i], x[i + 4]);
+            (x[i], x[i + 4]) = (a * c - b * s, b * c + a * s);
+        }
+    };
+    let mlp = |at: &str, x: &[f32]| -> Vec<f32> {
+        let (g, u) = (mul(&w(&format!("{at}.gate_proj.weight")), x), mul(&w(&format!("{at}.up_proj.weight")), x));
+        mul(&w(&format!("{at}.down_proj.weight")), &g.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect::<Vec<_>>())
+    };
+    let written = |toks: &[u32]| -> Vec<f32> {
+        let embed = w("model.word_embeddings.weight");
+        let mut x: Vec<Vec<f32>> = toks.iter().map(|&t| embed[t as usize * 16..][..16].to_vec()).collect();
+        for l in 0..2 {
+            let t = |n: &str| w(&format!("model.layers.{l}.{n}"));
+            let (qkv, dense) = (t("attention.query_key_value.weight"), t("attention.dense.weight"));
+            let (qn, kn, inn) = (t("attention.query_layernorm.weight"), t("attention.key_layernorm.weight"), t("input_layernorm.weight"));
+            let rows: Vec<Vec<f32>> = x.iter().map(|h| mul(&qkv, &norm(&inn, h))).collect();
+            // (4 query heads of 8, then 2 key heads and 2 value heads, each read by two query heads)
+            let head = |p: usize, at: usize, g: &[f32]| {
+                let mut v = norm(g, &rows[p][at * 8..][..8]);
+                turn(&mut v, p);
+                v
+            };
+            let add: Vec<Vec<f32>> = (0..x.len())
+                .map(|p| {
+                    let end = (p / 4 + 1) * 4;
+                    let out: Vec<f32> = (0..4)
+                        .flat_map(|h| {
+                            let q = head(p, h, &qn);
+                            let e: Vec<f32> =
+                                (0..end).map(|j| (q.iter().zip(head(j, 4 + h / 2, &kn)).map(|(a, b)| a * b).sum::<f32>() / 8f32.sqrt()).exp()).collect();
+                            let z: f32 = e.iter().sum();
+                            (0..8).map(|c| (0..end).map(|j| e[j] / z * rows[j][(6 + h / 2) * 8 + c]).sum::<f32>()).collect::<Vec<_>>()
+                        })
+                        .collect();
+                    mul(&dense, &out)
+                })
+                .collect();
+            x.iter_mut().zip(&add).for_each(|(x, a)| x.iter_mut().zip(a).for_each(|(x, a)| *x += a));
+            let post = t("post_attention_layernorm.weight");
+            let hs: Vec<Vec<f32>> = x.iter().map(|h| norm(&post, h)).collect();
+            let at = format!("model.layers.{l}.mlp");
+            let add: Vec<Vec<f32>> = if l == 0 {
+                hs.iter().map(|h| mlp(&at, h)).collect()
+            } else {
+                let (gate, bias) = (t("mlp.gate.weight"), t("mlp.gate.expert_bias"));
+                let s: Vec<Vec<f32>> = hs.iter().map(|h| mul(&gate, h).iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect()).collect();
+                let best = |of: &dyn Fn(usize) -> f32, from: &[usize], k: usize| {
+                    let mut o = from.to_vec();
+                    o.sort_by(|&a, &b| of(b).total_cmp(&of(a)));
+                    o.truncate(k);
+                    o
+                };
+                (0..hs.len())
+                    .map(|p| {
+                        let block = p / 4 * 4..(p / 4 + 1) * 4;
+                        let kept = best(&|e| block.clone().map(|j| s[j][e] + bias[e]).fold(f32::MIN, f32::max), &[0, 1, 2, 3, 4, 5], 3);
+                        let own = best(&|e| s[p][e] + bias[e], &kept, 2);
+                        let z: f32 = own.iter().map(|&e| s[p][e]).sum();
+                        let mut y = mlp(&format!("{at}.shared_experts"), &hs[p]);
+                        for e in own {
+                            let v = mlp(&format!("{at}.experts.{e}"), &hs[p]);
+                            y.iter_mut().zip(v).for_each(|(y, v)| *y += v * s[p][e] / z * 2.5);
+                        }
+                        y
+                    })
+                    .collect()
+            };
+            x.iter_mut().zip(&add).for_each(|(x, a)| x.iter_mut().zip(a).for_each(|(x, a)| *x += a));
+        }
+        let (last, head) = (w("model.norm.weight"), w("lm_head.weight"));
+        x.iter().flat_map(|h| mul(&head, &norm(&last, h))).collect()
+    };
+    let mut toks = vec![5, 90, 17, 3000, 42, 7, 156_895, 156_895];
+    let got = m.block_rows(&toks).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_close(&got.concat(), &written(&toks), 1e-4, "llada2's blocks");
+    toks[7] = 11;
+    let other = m.block_rows(&toks).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(other[..4] == got[..4], "a block reads nothing of the next");
+    assert!(other[4] != got[4], "a token reads those after it in its block");
+    assert_eq!(m.forward(&toks, 0).unwrap_err().msg, super::kinds::Attn::BLOCK_NOT_RUN);
+}
+
+/// What LLaDA2's reader does not run is refused by the key that asks for it.
+#[test]
+fn llada2_refuses_what_its_reader_does_not_run() {
+    for (key, v) in [
+        ("use_bias", serde_json::json!(true)),
+        ("mask_token_id", serde_json::json!(7)),
+        ("block_size", serde_json::json!(6)),
+        ("expert_capacity", serde_json::json!(1)),
+        ("delete_token_id", serde_json::json!(9)),
+        ("rope_scaling", serde_json::json!({"rope_type": "unknown"})),
+        ("some_new_key", serde_json::json!(1)),
+    ] {
+        let mut c = llada2_config();
+        c[key] = v;
+        assert!(describe(&c).is_err(), "{key}");
+    }
+    let mut c = llada2_config();
+    (c["delete_token_id"], c["split_token_id"]) = (9.into(), 10.into());
+    assert_eq!(describe(&c).unwrap_or_else(|e| panic!("{}", e.msg)).steps.unwrap().edits, Some(super::kinds::BlockEdits { delete: 9, split: 10 }));
+}
+
+/// LLaDA2 in the dense lowering: its blocks go with it, no 12-bit pages and no guesses, its router holds the block's capacity, and the lowerings that run a token at a time
+/// refuse it by name.
+#[test]
+fn llada2_lowers_with_its_blocks() {
+    use crate::dynamic::{experts, kv12, lower, split};
+    let mut c = llada2_config();
+    // (heads as wide as the kernels take)
+    (c["head_dim"], c["hidden_size"], c["moe_intermediate_size"], c["intermediate_size"]) = (64.into(), 256.into(), 128.into(), 512.into());
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let m = lower::dense(&d, vec![1], 256).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(m.blocks, d.steps);
+    assert!(kv12::shapes(&m).iter().all(Option::is_none));
+    let (_, moe, _) = experts::of_layers(&d, (0, 2), 2).next().expect("a layer of experts");
+    let (c, _) = experts::cfg_shared(moe, 256, 128).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((c.router.capacity, c.router.top_k), (Some((4, 3)), 2));
+    assert_eq!(split::runs(&d).unwrap_err().msg, super::kinds::Attn::BLOCK_NOT_RUN);
+    // (a layer whose tokens are mixed another way, or blocks the description does not say)
+    let mut other = d.clone();
+    other.steps = None;
+    assert!(lower::dense(&other, vec![1], 256).is_err());
+}

@@ -2183,6 +2183,28 @@ two places on the job's GPU, sliced and in stages, for random models of each kin
 4080 SUPER's, an L4's and an L40S's; across GPUs, the two places of these checks were on one card, so neither separate cards nor GPUs of
 different models together.
 
+## Text diffusion models
+
+A text diffusion model writes a block of tokens at a time: the block starts as masks, the model reads it whole, both ways, over several
+passes, and each pass settles the tokens it is sure of. The engine has the block step for one family, LLaDA2, in 16-bit (penguin) on one
+NVIDIA GPU, for `glyd run` and `glyd serve`. **It has not been run on a GPU yet**, so `glyd supports` does not list the family.
+
+- **What the next pass is fed** is a rule. A release whose config names `delete_token_id` and `split_token_id` takes `indel`, which also
+  changes tokens it has settled and lets the model take a position out or put one in; every other takes `confidence`, which settles the
+  tokens above 0.95 and at least one a pass. `GLYD_DENOISE=confidence`, `edit` or `indel` names one; one that the model cannot take is
+  refused at the start.
+- **With a temperature** each masked position is drawn from its row (top_p, top_k and min_p as everywhere) and the rule is `confidence`.
+- **Streaming** sends a block's tokens together, once the block is settled. An end token, a stop token, a stop string and `max_tokens` cut the
+  reply inside a block, at the token they name.
+- **The context** ends on a whole block: a reply stops, with the finish reason `length`, where its next block would pass the context.
+- **Several requests** are served at once, each its own pass in turn. A prompt always runs from its first token: nothing is kept for a later
+  request.
+
+What a request asks for that turns on the tokens before each token is refused by name, with a 400: output held to a grammar or a tool call
+held to its schema, log-probabilities, penalties, `logit_bias`, allowed lists and forbidden words, `min_tokens`, mirostat and adaptive-p, a
+thinking budget, a LoRA adapter. Refused when the model loads: a draft model, `--exact-replies`, the levels below 16 bits, a model larger
+than the GPU, several GPUs, and every backend but NVIDIA's.
+
 ## A request by its id: status and cancel
 
 A reply's `id` is `chatcmpl-` (a chat) or `cmpl-` (a plain completion) and the request's `request_id`, or 32 hex digits, 128 random bits, where it gave

@@ -1695,6 +1695,18 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (an attention over whole blocks, and experts a block of tokens chooses together, are the dense lowering's alone: a text diffusion model's, whose
+    // passes are of whole blocks, `ModelDesc::blocks`)
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.block.is_some())) {
+        if let Some(p) = open(crate::runtime::kinds::Attn::BLOCK_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.router.capacity.is_some())) {
+        if let Some(p) = open(crate::runtime::kinds::Router::CAPACITY_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a block's norm times a low-rank gate of its normed value, A.X-K2's: the lowering of the latent attention on plain residuals runs it before a
     // block (`PLAIN_RUNS`, `Op::NormGate`); after a block, no lowering does)
     let gated = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::GatedRms;
@@ -1807,6 +1819,8 @@ pub const DENSE_RUNS: &[&str] = &[
     DEINTERLEAVED_NOT_RUN,
     crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN,
     crate::runtime::kinds::Head::MASK_NOT_RUN,
+    crate::runtime::kinds::Attn::BLOCK_NOT_RUN,
+    crate::runtime::kinds::Router::CAPACITY_NOT_RUN,
 ];
 
 /// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a

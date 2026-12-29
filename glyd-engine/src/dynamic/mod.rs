@@ -16,6 +16,7 @@ pub mod block;
 mod choice;
 mod comp;
 pub mod deepseek_v4;
+mod denoise;
 mod draft_model;
 mod drawn;
 #[cfg(feature = "dev")]
@@ -1095,9 +1096,12 @@ pub struct ModelDesc {
     /// The vocabulary entries [from, to) the head never writes (`kinds::Head::masked`): each row's logits of them filled with the bytes of
     /// `kinds::Head::MASKED` after the head's every other step, before its best token is taken; None: none.
     pub masked: Option<(u32, u32)>,
+    /// The blocks a text diffusion model writes in (`Described::steps`): its passes are of whole blocks, each row reading every key up to its block's end
+    /// (`Dyn::pass_blocks`), and no other pass of it runs; None: a model that writes a token at a time.
+    pub blocks: Option<crate::runtime::kinds::BlockSteps>,
 }
 
-/// The derived form, with `host`, `context`, `correction`, `logit_chan` and `masked` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
+/// The derived form, with `host`, `context`, `correction`, `logit_chan`, `masked` and `blocks` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
 /// recorded digest is of this text). `stored` is not said: it is how the checkpoint is read, not what the executor runs.
 impl std::fmt::Debug for ModelDesc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1143,6 +1147,9 @@ impl std::fmt::Debug for ModelDesc {
         }
         if let Some(m) = self.masked {
             s.field("masked", &m);
+        }
+        if let Some(b) = &self.blocks {
+            s.field("blocks", b);
         }
         s.finish()
     }
@@ -2791,6 +2798,8 @@ pub struct Dyn {
     sums: Option<Buf>,
     /// The room a prompt's log-probabilities are made in, by its own passes (src/dynamic/score.rs).
     score: Option<score::Room>,
+    /// Each row's last key in a pass of whole blocks (src/dynamic/denoise.rs); made at the first.
+    ends: Option<Buf>,
     /// The room a draw's query of a row answers in (src/dynamic/rows.rs `query_room`: its bins, or its tokens).
     qroom: Option<Buf>,
     /// Launched steps landed with a later one queued, whose expert cache's end of a step is owed (src/dynamic/rows.rs `quiet`).
@@ -2829,6 +2838,10 @@ pub(crate) fn keeps_prompt(d: &ModelDesc) -> bool {
 /// product groups the pass's rows), a cache or state other than the attention kind's rings (the rows past the kept ones are written over) and the gated delta
 /// rule's (its convolution and recurrence run again over the kept rows). None: the description verifies.
 fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
+    // (a model that writes in blocks has no row that decodes to check a guess in)
+    if d.blocks.is_some() {
+        return Some(&d.first);
+    }
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| unverifiable(op))
 }
 
@@ -2884,7 +2897,7 @@ fn unverifiable(op: &Op) -> bool {
 /// sequence's last inputs, held beside its state (`held_alone`). The rest are drafted one sequence at a time (`Dyn::verify_rows`), or not.
 pub(super) fn rides(d: &ModelDesc) -> bool {
     let every = |rides: fn(&Op) -> bool| std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(rides);
-    every(|op| op_rides(op) || pools_ride(op) || inputs_ride(op)) && (!held_alone(d) || held_rows::notes(d).is_ok())
+    d.blocks.is_none() && every(|op| op_rides(op) || pools_ride(op) || inputs_ride(op)) && (!held_alone(d) || held_rows::notes(d).is_ok())
 }
 
 /// The operations of `d` whose state is their sequence's last inputs where it holds rows (`held_rows::inputs`), one of each kind: its name, and the number of its state.
@@ -4084,6 +4097,20 @@ impl Dyn {
                 tp::comm().is_some()
             ));
         }
+        // (a model that writes in blocks: one GPU's passes of whole blocks, with nothing drafted beside them)
+        if d.blocks.is_some() && (draft.is_some() || !whole || tp::comm().is_some()) {
+            return err(format!(
+                "{}: a text diffusion model with a draft model ({}), its layers cut over GPUs ({}) or a group of GPUs ({}): it runs on one GPU, with none",
+                d.family,
+                draft.is_some(),
+                !whole,
+                tp::comm().is_some()
+            ));
+        }
+        // (the rule its blocks are written by, refused here where the setting names one it cannot take)
+        if let Some(b) = &d.blocks {
+            crate::denoise::Rule::of(b, std::env::var(crate::denoise::SETTING).ok().as_deref())?;
+        }
         // (masks for every position a sequence can hold: the positions the rotary's tables are made for)
         let kept = picked::KeptRun::new(d, ch, (ctx + one + 16).min(d.max_pos))?;
         let ones = if moes().any(|m| m.weigh_act) {
@@ -4335,6 +4362,7 @@ impl Dyn {
             procg: None,
             sums: None,
             score: None,
+            ends: None,
             qroom: None,
             owed: 0,
             vis: None,
@@ -4348,7 +4376,12 @@ impl Dyn {
         // (a block that reads the router's choices on the host, an expert cache's, is not captured; nor a model whose attention's window keeps the prompt,
         // whose masks are made of each row's prompt length as the host holds it when a pass is launched: every pass of it is eager, the pieces' and the
         // decode rows' graphs with it, which are taken where this one is)
-        if o.graph && !keeps_prompt(&e.big.d) && e.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable())) {
+        // (nor a model that writes in blocks: a graph is a step's of a row a sequence, which it never runs)
+        if o.graph
+            && !keeps_prompt(&e.big.d)
+            && e.big.d.blocks.is_none()
+            && e.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable()))
+        {
             e.capture_graph()?;
             e.rgraph_on = true;
         }
@@ -6128,6 +6161,9 @@ impl Dyn {
     unsafe fn forward(&self, p: &Part, n: usize, pos: (u64, u64), head: usize) -> Result<()> {
         let (s, queue) = (self.dev.stream, std::time::Instant::now());
         let _pass = crate::device::pass_of(n);
+        if p.d.blocks.is_some() && !self.both.get() {
+            return err(format!("{}: {}", p.d.family, denoise::WHOLE_ALONE));
+        }
         // (a pass of pieces (src/dynamic/pieces.rs): a capture queues nothing but its pieces' operations, captured; a replay launches each piece's graph in its place)
         let mode = if std::ptr::eq(p, &self.big) { self.pmode.get() } else { pieces::Mode::Eager };
         // (a capture or a warm-up of the pieces queues nothing but their operations: no preparation, no operation between them, no head)
@@ -7312,6 +7348,9 @@ impl Dyn {
         if !self.stage.first || !self.stage.last {
             return Some(format!("{fam} in stages is not drafted"));
         }
+        if self.big.d.blocks.is_some() {
+            return Some(format!("{fam} is not drafted: a text diffusion model writes a block of tokens at a time"));
+        }
         if let Some(op) = unverifiable_op(&self.big.d).filter(|_| !rides(&self.big.d)) {
             return Some(format!(
                 "{fam} is not drafted: its operation {} is not checked row after row in one pass, or not gone back in when a draft is not kept",
@@ -7601,6 +7640,10 @@ impl crate::conv::Gen for Dyn {
         if let Some(v) = self.vis.as_mut() {
             let images = std::mem::take(&mut v.next);
             v.set(self.seq, prompt, &images)?;
+        }
+        if self.blocks_of().is_some() {
+            let slot = self.seq as i32;
+            return crate::denoise::reply(self, slot, prompt, o, each);
         }
         let greedy = o.params.greedy();
         let mut sampler = crate::sampler::Sampler::new(o.params.clone(), prompt);

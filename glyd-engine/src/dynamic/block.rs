@@ -296,6 +296,7 @@ fn lower_as(d: &Drafter, big: &ModelDesc, joined: bool) -> Result<ModelDesc> {
         correction: None,
         logit_chan: None,
         masked,
+        blocks: None,
     };
     match desc.narrow_slot() {
         Some(why) => err(format!("{WHAT}: {why}")),

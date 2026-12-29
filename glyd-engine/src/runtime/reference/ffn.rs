@@ -265,6 +265,37 @@ pub fn route_scaled(
     Ok(Routed { ids, w, own, gap, rank })
 }
 
+/// The experts each token of a pass takes where a block of tokens chooses together (`Router::capacity`): `hs` the block's normed inputs, a token each from
+/// the sequence's first of a block on. An expert's score of a block of n tokens is its largest rank over them, the best c stay (equal scores: the smaller
+/// expert), and a token takes its best `top_k` among them by its own ranks, in that order. A pass's last block may hold fewer tokens.
+pub fn block_choices(m: &Moe, p: &Params, hs: &[Vec<f32>], tokens: &[u32]) -> Result<Vec<Vec<usize>>> {
+    let r = &m.router;
+    let Some((n, c)) = r.capacity else { return err("a block's choice of a router whose tokens choose alone") };
+    if n == 0 || r.top_k > c || c > m.experts || r.score != RouterScore::Sigmoid || !r.bias || r.groups.is_some() || r.routers != 1 {
+        return err(format!(
+            "{c} of {} experts a block of {n} tokens under {r:?}: sigmoid scores with a bias, one router, no groups, top_k at most {c}",
+            m.experts
+        ));
+    }
+    let ranks: Vec<Vec<f32>> =
+        hs.iter().enumerate().map(|(t, h)| Ok(route_of(m, p, h, tokens.get(t).copied().unwrap_or(0), None)?.rank)).collect::<Result<_>>()?;
+    Ok(ranks.chunks(n).flat_map(|block| capped(block, c, r.top_k)).collect())
+}
+
+/// The choices of one block's tokens from their ranks an expert: `block_choices`' rule.
+pub fn capped(block: &[Vec<f32>], c: usize, top_k: usize) -> Vec<Vec<usize>> {
+    let best = |v: &[f32], from: &[usize], k: usize| -> Vec<usize> {
+        let mut ord = from.to_vec();
+        ord.sort_by(|&a, &b| v[b].total_cmp(&v[a]).then(a.cmp(&b)));
+        ord.truncate(k);
+        ord
+    };
+    let experts = block.first().map_or(0, Vec::len);
+    let most: Vec<f32> = (0..experts).map(|e| block.iter().map(|r| r[e]).fold(f32::NEG_INFINITY, f32::max)).collect();
+    let kept = best(&most, &(0..experts).collect::<Vec<_>>(), c);
+    block.iter().map(|r| best(r, &kept, top_k)).collect()
+}
+
 /// One token through the MoE layer (`token`: its id, for hash routing).
 pub fn moe(m: &Moe, p: &Params, x: &[f32], token: u32) -> Result<Vec<f32>> {
     Ok(moe_routed(m, p, x, token)?.0)
@@ -501,6 +532,7 @@ mod tests {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         }
     }
 

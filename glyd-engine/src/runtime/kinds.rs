@@ -796,6 +796,29 @@ pub struct Attn {
     /// model's pass, `reference::model::RefModel::hidden_rows`); a pass that reads in order has none after it, and the window is the plain one. Only with
     /// `window`. False elsewhere.
     pub two_sided: bool,
+    /// The attention of a model that writes a block of tokens at a time (`BlockSteps`): the sequence is cut into blocks of this many positions from its
+    /// first token, and a query at position p attends to every key up to the end of its own block, those after it in the block too: j < (p / n + 1) n.
+    /// A block runs whole, in a pass of its own or among whole blocks. Only with no `window`. None elsewhere: a key at or before the query.
+    pub block: Option<usize>,
+}
+
+/// How a model writes its text a block of tokens at a time (a text diffusion model): the sequence is cut into blocks of `size` positions, every attention
+/// is over whole blocks (`Attn::block`), and a new block begins as `size` positions of the token `mask`. Each pass runs the block as it stands; what the
+/// next pass is fed is made of its logits by a rule (`crate::denoise::Rule`), not by the model; when the block is settled its keys and values stand and
+/// the next block begins. With `edits` the model was trained to say two tokens that change the block's length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSteps {
+    pub size: usize,
+    pub mask: u32,
+    pub edits: Option<BlockEdits>,
+}
+
+/// The two tokens a block's position may say instead of a token of the text (LLaDA2's `delete_token_id` and `split_token_id`): `delete` takes the position
+/// out, `split` puts a masked position before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockEdits {
+    pub delete: u32,
+    pub split: u32,
 }
 
 /// Inkling 2's L2 clips (`Inkling2L2Clip`, `Inkling2ScaledL2Clip`): a vector v becomes v min(1, t / (|v| + 1e-6)), |v| its L2 length, in f32, the
@@ -920,6 +943,11 @@ impl Attn {
     pub const PROMPT_KEPT_NOT_RUN: &'static str = "an attention whose window keeps the prompt (a token the model writes attends to the whole prompt and to \
                                                    its last positions, the keys between masked), which the executor does not run yet";
 
+    /// The refusal of an attention over whole blocks (`Attn::block`) by a lowering that does not run one: the CPU reference computes it, the executor runs
+    /// it in the dense lowering of plain layers (`dynamic::lower::dense`), a pass of whole blocks at a time (`Dyn::pass_blocks`).
+    pub const BLOCK_NOT_RUN: &'static str = "an attention that reads a whole block of tokens both ways (a model that writes a block at a time), which this \
+                                              route does not run yet";
+
     /// Why a model with a window that keeps the prompt keeps no finished sequence in its slot and finds no start in the cache (the scheduler's step,
     /// `dynamic::rows`: `keeps`, `shares_starts`; what `keepcheck` says of such a case): what a token computed turns on where its sequence's prompt
     /// ended. A token the model wrote read the prompt and its last positions alone (and, with DASH, the prompt's blocks alone remotely); as a token of
@@ -929,7 +957,7 @@ impl Attn {
                                                     request's prompt's token reads, so each request runs its prompt whole";
 }
 
-/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in`, `prompt_kept` and `two_sided` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in`, `prompt_kept`, `two_sided` and `block` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -985,6 +1013,9 @@ impl std::fmt::Debug for Attn {
         }
         if self.two_sided {
             s.field("two_sided", &self.two_sided);
+        }
+        if let Some(n) = &self.block {
+            s.field("block", n);
         }
         s.finish()
     }
@@ -1540,9 +1571,16 @@ pub struct Router {
     /// SGLang's routers of the family round the matrix at load as well): its matrix's values, stored fp32, rounded to bf16 before the product, which is
     /// accumulated in fp32, and each chosen weight rounded to bf16 after the scale. False elsewhere: a router is read as stored, its weights fp32.
     pub rounded: bool,
+    /// (n, c): the tokens of a block of n positions choose among the same c experts (LLaDA2's `block_size` and `expert_capacity`): an expert's score of the
+    /// block is its largest choice score (its sigmoid plus its bias) over the block's tokens, the c largest stay (equal scores: the smaller expert), and each
+    /// token takes its `top_k` among them, weighed by its own scores as without it. Only with sigmoid scores, a bias, one router and no groups, and
+    /// top_k <= c. None elsewhere: a token chooses alone.
+    pub capacity: Option<(usize, usize)>,
 }
 
 impl Router {
+    /// The refusal of a choice a block of tokens makes together (`Router::capacity`) by a route that does not run one: the CPU reference computes it.
+    pub const CAPACITY_NOT_RUN: &'static str = "experts a block of tokens chooses together, which this route does not run yet";
     /// The refusal of a router's learned scalar (`Router::learned_scale`) by a lowering that does not run one: the CPU reference computes it.
     pub const LEARNED_SCALE_NOT_RUN: &'static str = "a router whose weights are times a learned scalar, which the executor does not run yet";
 
@@ -1591,6 +1629,9 @@ impl std::fmt::Debug for Router {
         }
         if self.rounded {
             s.field("rounded", &self.rounded);
+        }
+        if let Some(c) = &self.capacity {
+            s.field("capacity", c);
         }
         s.finish()
     }
