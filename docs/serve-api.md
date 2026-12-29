@@ -40,6 +40,10 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
+- `--group-leader HOST:PORT` with `--group-size`, `--group-rank`, `--group-secret` and `--group-interface` (experimental, off by default, not run on two
+  machines yet) puts every layer across the GPUs of several Linux machines, gathered with NCCL. The machine of rank 0 has the server; the others run its steps and
+  answer no requests. When a machine of the group is lost, the requests end with an error and every process of the group ends, the leader's with status 4, as after a
+  GPU error. A sleeping server keeps its weights on the GPUs. See the guide, Several GPUs.
 - `--with MODEL2` serves a second model from the same process, on the same GPU: MODEL on its port and MODEL2 on `--with-port N`, else the next
   free port after MODEL's. Each is a server of its own (its scheduler, its `/v1/glyd/info`, `/metrics` and requests); the first loads as it would alone and takes
   up to half of the memory left for its keys and values, then the second loads in what is left and takes the rest. Both are models the description executor serves (each loads as `serve` would load it alone, as MODEL:wren).

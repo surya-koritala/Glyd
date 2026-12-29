@@ -1450,6 +1450,46 @@ pub fn open_tp_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32]) -> Res
     Ok(Run::Tp(super::tp::Tp::with(nl, eos, devices, o, make)?))
 }
 
+/// The model of `dir` a plan puts across the GPUs of several machines (src/dynamic/span/), as the leader opens it: on this machine's `devices` and, by a message to each,
+/// on the others' (`machines`). A refused plan never comes here: every expert is on the GPUs (`cli::load_group`).
+pub fn open_group(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, machines: super::span::Machines, devices: &[i32]) -> Result<Run> {
+    let sp = plan.spread.as_ref().ok_or_else(|| Error("a plan of the dynamic route spreads the model (Spread)".into()))?;
+    let o = plan_opts(plan)?;
+    let nccl = crate::nccl::lib()?;
+    let load = super::span::msg::Load {
+        ids: [nccl.id()?, nccl.id()?],
+        counts: machines.counts(),
+        ctx: o.ctx,
+        chunk: o.chunk,
+        part: o.part,
+        graph: o.graph,
+        twelve: plan.layout == crate::weights::Layout::Twelve,
+        coded: sp.coded,
+        exact: super::exact(),
+    };
+    let (nl, eos, make) = maker(dir, m)?;
+    let mut run = Run::Tp(super::tp::Tp::over_machines(nl, eos, devices, &o, make, machines, &load)?);
+    crate::conv::Gen::take_plan(&mut run, plan.users, plan.kv);
+    Ok(run)
+}
+
+/// The same on another machine (`machine`) of the group: the leader's load of the model of `dir` on this one's `devices`, then its steps, until it ends the group.
+/// `begun`: told once the leader's load is here.
+pub fn follow_group(dir: &Path, m: &ModelConfig, mut joined: super::span::Joined, machine: usize, devices: &[i32], begun: &dyn Fn()) -> Result<()> {
+    use crate::weights::Layout;
+    let load = joined.load()?;
+    begun();
+    super::set_exact(load.exact);
+    if load.coded {
+        crate::ffi::Lib::find()?.f8h_plain(Some(false))?;
+    }
+    let layout = Some(if load.twelve { Layout::Twelve } else { Layout::Tiered });
+    let o = Opts { ctx: load.ctx, chunk: load.chunk, part: load.part, graph: load.graph, device: devices.first().copied().unwrap_or(0), layout };
+    let (nl, _, make) = maker(dir, m)?;
+    let vocab = m.num("vocab_size").ok_or_else(|| Error("config.json: no vocab_size".into()))?;
+    super::tp::follow(nl, vocab, devices, machine, &o, make, joined, &load)
+}
+
 /// What a stage of the model of `dir` in a process of its own (src/dynamic/range.rs, `glyd-engine rangeworker`) is loaded with, the same for every description
 /// `open` cuts into stages: its layers, end tokens and stage loader (`maker`: every expert on the stage's GPU, as its level holds it), and its description
 /// lowered from the config as that loader lowers it (`lowered_described`: the boundary's slots and widths, the vocabulary), before a weight is read. A

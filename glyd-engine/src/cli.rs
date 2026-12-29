@@ -1556,6 +1556,8 @@ fn weights_stay(a: &Args) -> Option<&'static str> {
         Some("--with: two models share it")
     } else if a.has("keep-weights") {
         Some("--keep-weights: a process of their own holds them")
+    } else if crate::dynamic::span::wanted(a) {
+        Some("a group of machines: the others hold their part of them")
     } else {
         None
     }
@@ -1825,6 +1827,11 @@ pub fn serve(a: &Args) -> i32 {
         Ok(m) => crate::vision::set_media(m),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),
     }
+    // (this process one of several machines': its place, and NCCL's sockets on the interface named, before anything opens NCCL)
+    let group = match crate::dynamic::span::asked(a).and_then(|p| p.map(|p| p.ready_nccl().map(|_| p)).transpose()) {
+        Ok(p) => p,
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    };
     // (the model's files for other computers: refused where they could not be given, before anything is read)
     if a.has("share-weights") {
         if let Err(r) = server::share::begin(a) {
@@ -1857,10 +1864,20 @@ pub fn serve(a: &Args) -> i32 {
     if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
         return fail(&ui, &r);
     }
+    if let Some(p) = group.as_ref().filter(|p| !p.leads()) {
+        return match follow(a, p, &ui) {
+            Ok(()) => {
+                ui.borrow_mut().line("The leader ended the group.");
+                0
+            }
+            Err(r) => fail(&ui, &r),
+        };
+    }
     // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
     let given = crate::variant::served().map_or_else(|| a.pos.get(1).cloned().unwrap_or_default(), |v| v.name.clone());
     // (a server never stops for an answer: a step it asks about is taken only with --yes)
-    let (a, layout) = match served(a, &ui) {
+    let level = if group.is_some() { grouped(a).map(|a| (a, Some(Layout::Tiered))) } else { served(a, &ui) };
+    let (a, layout) = match level {
         Ok(x) => x,
         Err(r) => return fail(&ui, &r),
     };
@@ -3060,6 +3077,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => {}
     }
     let name = said_name(&model);
+    if crate::dynamic::span::wanted(a) {
+        return Err(not_across(&name));
+    }
     let (gpu, gpus) = gpus_pick(a)?;
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
@@ -4270,6 +4290,9 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    if let Some(p) = crate::dynamic::span::asked(a)? {
+        return load_group(a, &p, model, family, served, &dir, ui);
+    }
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
@@ -4374,39 +4397,189 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);
     crate::plan::first_use(&mut e, c.num("vocab_size").unwrap_or(0));
-    let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
+    let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
+    let on = if distinct == 1 { format!("the {}", gpu_name(devices[0])) } else { format!("{distinct} GPUs") };
+    let gpu = gpus.iter().find(|g| g.ordinal == devices[0]).unwrap_or(&first);
+    dynamic_ready(a, e, &Ready { name: &name, family, served, dir: &dir, c: &c, hb, on, gpu, weights: total, t0, started })
+}
+
+/// What the last lines of a dynamic-route load say and give the server: the model, where it is and since when.
+struct Ready<'a> {
+    name: &'a str,
+    family: &'a str,
+    served: &'a str,
+    dir: &'a Path,
+    c: &'a ModelConfig,
+    hb: bool,
+    on: String,
+    gpu: &'a Gpu,
+    weights: u64,
+    t0: Instant,
+    started: f64,
+}
+
+/// A dynamic-route model that is loaded, with its tokenizer, chat template and sampling defaults, as `load_lossy` gives one.
+fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, r: &Ready) -> Done<Loaded> {
+    let Ready { name, family, served, dir, c, .. } = *r;
+    let tok = Tok::load_with(dir, c).map_err(cannot)?;
     // (DeepSeek-V4's and Kimi-K3's releases have their chat formats in Python alone: ours as templates)
     let own = match family {
         "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
         "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
         _ => None,
     };
-    let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
-    let mut defaults = sampler::generation_defaults(&dir);
+    let chat = Chat::serving(dir, own, template_file(a)).map_err(cannot)?;
+    let mut defaults = sampler::generation_defaults(dir);
     sampling_defaults(a, &mut defaults)?;
-    let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
-    let on = if distinct == 1 { format!("the {}", gpu_name(devices[0])) } else { format!("{distinct} GPUs") };
     // (served, the users it holds are said once its step is made: `serve_lossy`)
     let line = format!(
-        "Ready in {}: {name} on {on}, {} of weights, {} tokens of context{}.",
-        fmt_time(t0.elapsed().as_secs_f64()),
-        gib(total),
+        "Ready in {}: {name} on {}, {} of weights, {} tokens of context{}.",
+        fmt_time(r.t0.elapsed().as_secs_f64()),
+        r.on,
+        gib(r.weights),
         e.capacity(),
         if served.is_empty() { ", one user at a time" } else { "" }
     );
     let info = (!served.is_empty()).then(|| {
         let held = e.held();
-        let gpu = gpus.iter().find(|g| g.ordinal == devices[0]).unwrap_or(&first);
-        let (level, exact, words) = if hb {
+        let (level, exact, words) = if r.hb {
             ("hummingbird", false, "hummingbird level: the routed experts a few bits each, packed by their use, the rest the release's weights exactly")
         } else {
             ("penguin", true, "penguin level: the release's weights exactly")
         };
-        let about = about(served, &dir, requested(served, a.has("lossy")), level, exact, words, held.as_ref(), Some(gpu));
-        server::Info { about, gpu: Some(devices[0]), held, concurrency: 1, window: e.capacity(), refused: &[], started }
+        let about = about(served, dir, requested(served, a.has("lossy")), level, exact, words, held.as_ref(), Some(r.gpu));
+        server::Info { about, gpu: Some(r.gpu.ordinal), held, concurrency: 1, window: e.capacity(), refused: &[], started: r.started }
     });
     let vocab = c.num("vocab_size").unwrap_or(0);
     Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
+}
+
+/// The refusal of a model a group of machines does not run: its layers are not sliced across GPUs.
+fn not_across(name: &str) -> Refusal {
+    Refusal::unsupported(
+        format!("{name} is not put across GPUs a layer at a time, so a group of machines has nothing to share of it"),
+        "Leave out the --group options: one machine runs it, where its GPUs hold it",
+    )
+}
+
+/// The arguments and the level of a model that a group of machines serves (src/dynamic/span/): penguin, every weight exact. Neither the planner's level nor the
+/// ladder's is asked for, which are of this machine alone.
+fn grouped(a: &Args) -> Done<Args> {
+    crate::plan::margin_init(a)?;
+    crate::dynamic::set_exact(a.has("exact-replies"));
+    let (model, asked) = level(a.pos.get(1).map_or("", String::as_str), a.has("lossy")).map(|(m, l)| (m.to_string(), l))?;
+    let layout = run_level(&model, asked)?;
+    match layout {
+        None => return Err(unrun(&model)),
+        Some(Layout::Tiered) => {}
+        Some(l) => {
+            return Err(Refusal::new(
+                format!("{}: a group of machines serves the penguin level alone, and this is {}", said_name(&model), level_name(l)),
+                "Name the model with no level: every weight is then the release's",
+            ))
+        }
+    }
+    table_check(&model, layout)?;
+    let mut a = a.clone();
+    if let Some(m) = a.pos.get_mut(1) {
+        *m = model;
+    }
+    Ok(a)
+}
+
+/// `load_dynamic` of the machine that leads a group: the others joined and the same, the plan made over every machine's GPUs, and the model loaded on all of them
+/// at once. No speed is said or kept: the planner does not count the machines' network yet.
+fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &str, served: &str, dir: &Path, ui: &RefCell<Ui>) -> Done<Loaded> {
+    let (t0, started, name) = (Instant::now(), crate::monitor::clock(), said_name(model));
+    let c = dir_config(dir, &name)?;
+    let (gpus, first) = dynamic_gpus(a)?;
+    let line = |l: &str| ui.borrow_mut().line(l);
+    let me = crate::dynamic::span::hello(p, "penguin", dir, &gpus).map_err(cannot)?;
+    let machines = crate::dynamic::span::gather(p, &me, &line).map_err(cannot)?;
+    let mut targets: Vec<Target> = gpus.iter().map(target).collect();
+    let host = targets.first().and_then(|t| t.host);
+    targets.extend(machines.others().into_iter().map(|(ordinal, name, cc, total, free)| Target {
+        ordinal,
+        name,
+        cc,
+        total,
+        free,
+        host,
+        cublas: None,
+        rate: 0.0,
+        own_host: None,
+    }));
+    let planned = plan_in(a, &name, family, dir, &c, false, &targets).and_then(|plan| group_holds(&name, &plan, &targets).map(|_| plan));
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(r) => {
+            machines.refuse(&r.what);
+            return Err(r);
+        }
+    };
+    let (total, all) = (plan.weights_on_gpu(), targets.len());
+    let on = format!("{all} GPUs of {} machines", p.machines);
+    line(&format!(
+        "{name} ({family}): about {} on {on} at {}, every layer across them, gathered by NCCL over {} (not encrypted: a private network). Experimental.",
+        gib(total),
+        dynamic_level_words(Layout::Tiered),
+        p.interface
+    ));
+    if plan.spread.as_ref().is_some_and(|s| s.coded) {
+        crate::ffi::Lib::find().and_then(|l| l.f8h_plain(Some(false))).map_err(cannot)?;
+    }
+    let devices: Vec<i32> = gpus.iter().map(|g| g.ordinal).collect();
+    for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
+        line(&l);
+    }
+    ui.borrow_mut().moving(&format!("Reading {name} and loading it onto the GPUs of every machine"));
+    crate::load_watch::expect_gpu((total + plan.kv) / all as u64 * devices.len() as u64);
+    let opened = crate::dynamic::split::open_group(dir, &c, &plan, machines, &devices);
+    crate::load_mode::finish(dir);
+    let e = opened.map_err(cannot)?;
+    dynamic_ready(a, e, &Ready { name: &name, family, served, dir, c: &c, hb: false, on, gpu: &first, weights: total, t0, started })
+}
+
+/// Whether a plan is one a group of machines runs: every layer across all of the GPUs `on`, nothing of it in a computer's memory, and each GPU with room for its share.
+fn group_holds(name: &str, plan: &LoadPlan, on: &[Target]) -> Done<()> {
+    let sp = plan.spread.as_ref().filter(|s| s.across && !plan.kv12).ok_or_else(|| not_across(name))?;
+    if sp.host_bytes > 0 || sp.dense > 0 {
+        return Err(Refusal::unsupported(
+            format!("{name} does not fit the GPUs of these machines, and a group keeps no part of a model in the computers' memory yet"),
+            "Add a machine or GPUs with more memory free, or ask for less context (--context 4096)",
+        ));
+    }
+    for t in on {
+        let share = sp.devices.iter().position(|&d| d == t.ordinal).and_then(|k| sp.stage_bytes.get(k)).copied().ok_or_else(|| not_across(name))?;
+        if share > t.free {
+            return Err(Refusal::unsupported(
+                format!("{name} takes about {} of each GPU across these {}, and a {} of them has {} free", gib(share), on.len(), t.name, gib(t.free)),
+                "Add a machine or GPUs with more memory free, or ask for less context (--context 4096)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `serve` of a machine that joins a group (`--group-rank` past 0): no server and no scheduler, the leader's steps on this machine's GPUs until it ends the group.
+fn follow(a: &Args, p: &crate::dynamic::span::Place, ui: &RefCell<Ui>) -> Done<()> {
+    let a = &grouped(a)?;
+    let model = a.need(1, "MODEL")?.to_string();
+    let name = said_name(&model);
+    let family = dynamic_family(&model).ok_or_else(|| not_across(&name))?;
+    let dir = dynamic_dir(a, &model, &name, family, false, ui)?;
+    let c = dir_config(&dir, &name)?;
+    let (gpus, _) = dynamic_gpus(a)?;
+    let line = |l: &str| ui.borrow_mut().line(l);
+    let me = crate::dynamic::span::hello(p, "penguin", &dir, &gpus).map_err(cannot)?;
+    let joined = crate::dynamic::span::join(p, &me, &line).map_err(cannot)?;
+    line("Joined: waiting for the other machines and the leader's plan.");
+    let devices: Vec<i32> = gpus.iter().map(|g| g.ordinal).collect();
+    let begun = || line(&format!("Loading this machine's part of {name}; the leader has the server."));
+    crate::dynamic::split::follow_group(&dir, &c, joined, p.machine, &devices, &begun).map_err(|e| {
+        let code = if e.sticky() { crate::ui::DEVICE_LOST } else { 1 };
+        Refusal { code, ..cannot(e.msg) }
+    })
 }
 
 /// The engine of a dynamic-route plan from the directory `dir` (src/dynamic/split.rs `open_plan`: it loads what the plan says), the flags' copy-or-compute policy
