@@ -6625,8 +6625,9 @@ pub mod sizing {
         if !served(a) || !whole || apart || headed || p.draft > 0 || p.kv12 || a.has("with") {
             return p;
         }
-        // (a loader of the dynamic route turns no guessing on: `cli::open_dynamic`)
-        let guessed = p.head.held().is_some() || p.kind != Kind::Dynamic && guesses_asked(a);
+        // (on the dynamic route a model whole on one GPU is guessed ahead where the plan has the room of a round: `with_guesses`)
+        let room_there = || p.kind != Kind::Dynamic || looks_up_dynamic(a, &p) && p.guesses >= crate::dynamic::guess_room(low);
+        let guessed = p.head.held().is_some() || guesses_asked(a) && room_there();
         let head = if p.head.held().is_some() { head } else { &[] };
         let spare = p.free.saturating_sub(p.gpu_total());
         let more = crate::dynamic::notes_planned(low, p.users, guessed)
@@ -6705,6 +6706,34 @@ pub mod sizing {
             plain.reserve -= room;
         }
         plain
+    }
+
+    /// Whether the replies of the dynamic route's plan `p` are guessed ahead by a drafter that `cli::guess_ahead` turns on: asked for, on a model whole on one GPU in bf16 pages, of a row whose
+    /// loader drafts with no head of its own.
+    pub(crate) fn looks_up_dynamic(a: &Args, p: &LoadPlan) -> bool {
+        guesses_asked(a) && whole_on_one(p) && !p.kv12 && !crate::support::row_named(p.family).is_some_and(|r| r.drafts)
+    }
+
+    /// The dynamic route's plan `p` of the model `low` in `dir` with what guessing ahead takes: a draft model of any family (`draft_model_bytes`), where it leaves the model whole on the GPU for as many
+    /// users, else none; and the room of a round of guesses, by the rule of the block levels (`guessed_or_plain`). `plan` makes the plan whose engine works in so many bytes more.
+    fn with_guesses(a: &Args, dir: Option<&Path>, low: &crate::dynamic::ModelDesc, p: LoadPlan, plan: impl Fn(u64) -> Done<LoadPlan>) -> Done<LoadPlan> {
+        if !looks_up_dynamic(a, &p) {
+            return Ok(p);
+        }
+        let fits = |more: u64| plan(more).ok().filter(|w| whole_on_one(w) && w.users >= p.users && w.layout == p.layout && spread_coded(w) == spread_coded(&p));
+        let draft = draft_model_bytes(a, dir, p.layout, Some(p.context))?;
+        let beside = (draft > 0).then(|| fits(draft)).flatten();
+        let draft = if beside.is_some() { draft } else { 0 };
+        let room = guess_room(a, low);
+        let guessed = (room > 0).then(|| fits(draft + room)).flatten().map(|g| LoadPlan { guesses: room, ..g });
+        let p = guessed_or_plain(guessed, beside.unwrap_or(p), room);
+        // (the draft model's bytes are said apart from the engine's work)
+        Ok(LoadPlan { work: p.work - draft, draft, ..p })
+    }
+
+    /// Whether the plan `p` holds FP8 matrices coded (`Spread::coded`).
+    fn spread_coded(p: &LoadPlan) -> bool {
+        p.spread.as_ref().is_some_and(|s| s.coded)
     }
 
     impl Needs {
@@ -10219,14 +10248,16 @@ pub mod sizing {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users)
         let low = lowered(name, c, ctx + DYN_CHUNK + 16)?;
         let bf16 = Some(crate::dynamic::SeqRoom::of(&low, ctx, DYN_CHUNK));
-        let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
-            size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider, &low, seq, pages)
+        let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool, more: u64| {
+            size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider + more, &low, seq, pages)
         };
+        // (in bf16 with what guessing ahead takes: the 12-bit pages are not guessed ahead)
+        let plain = || held(bf16.clone(), false, 0).and_then(|p| with_guesses(a, dir, &low, p, |more| held(bf16.clone(), false, more)));
         let Some(t) = (if twelve_pages(a) { crate::dynamic::SeqRoom::pages(&low, ctx, DYN_CHUNK) } else { None }) else {
-            return held(bf16, false).map(|p| with_notes(a, p, &low, &[]));
+            return plain().map(|p| with_notes(a, p, &low, &[]));
         };
         let fewer = bf16.as_ref().is_some_and(|b| t.most_bytes(users) <= b.most_bytes(users));
-        match (held(bf16, false), held(Some(t), true)) {
+        match (plain(), held(Some(t), true, 0)) {
             (Ok(b), Ok(p)) => Ok(if twelve_always() || fewer { p } else { b }),
             (Err(_), Ok(p)) => Ok(p),
             (b, _) => b,
@@ -11066,7 +11097,7 @@ pub mod sizing {
             work,
             draft: 0,
             head: Head::None,
-            // (this route's loader turns no guessing on: `cli::open_dynamic`)
+            // (what guessing ahead takes comes after: `with_guesses`)
             guesses: 0,
             reserve: used.len() as u64 * crate::plan::CONTEXT_FLOOR,
             free,
@@ -11866,6 +11897,7 @@ mod tests {
     /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
     /// Written anew 2026-12-29 for the plans cut over GPUs: the mixes' plain matrices are with the GPU of their layer, the tower's room is the first GPU's, and each end's
     /// matrices are with the stage that holds them (`sizing::Ends`).
+    /// And for the lossless plans of a model whole on one GPU whose states a wrong guess is taken back in: they have the room of a round of guesses (`sizing::with_guesses`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

@@ -872,6 +872,13 @@ impl crate::conv::Gen for Run {
             Run::Split(_) | Run::Tp(_) => None,
         }
     }
+    /// One GPU: which of the engine's replies are guessed ahead (`Dyn::drafted`); stages and layers across GPUs say it at their load.
+    fn drafting(&self) -> Option<String> {
+        match self {
+            Run::One(e) => crate::conv::Gen::drafting(e),
+            Run::Split(_) | Run::Tp(_) => None,
+        }
+    }
     /// One GPU: the engine's pools are the plan's (`Dyn::take_plan`); stages and layers across GPUs hold the plan's sequences at most (`as_step`), each its
     /// rings and states made when the scheduler asks for them.
     fn take_plan(&mut self, users: usize, kv: u64) {
