@@ -282,7 +282,15 @@ impl Front {
     /// Whether the holder of `token` may ask for replies here.
     pub fn admits(&self, token: &str) -> Result<(), Fault> {
         let served = self.ask(|way| way.serves(Some(token.as_bytes())))?;
-        self.same(&served)
+        let same = self.same(&served);
+        // (a key of one model has that one named to it, whichever the cluster was started with)
+        if same.is_err() && served.model != self.model {
+            let own = self.ask(|way| way.serves(None))?;
+            if self.same(&own).is_ok() {
+                return Err(for_another());
+            }
+        }
+        same
     }
     /// Whether a request would run now.
     pub fn ready(&self) -> Result<(), Fault> {
@@ -381,6 +389,13 @@ impl Front {
             }
         }
     }
+}
+/// A key that is good, for another model of the cluster than the one asked here.
+fn for_another() -> Fault {
+    Fault::new(
+        Why::Forbidden,
+        "this key is for another model of the cluster than the one that answers here",
+    )
 }
 fn f64_of(x: f32) -> f64 {
     x.to_string().parse().unwrap_or_else(|_| f64::from(x))

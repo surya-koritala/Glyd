@@ -127,6 +127,13 @@ pub(super) struct Fits {
     pace: Option<f64>,
     /// Whether the plan says that this computer is slow with it, where there is no such figure (a Mac's).
     slow: bool,
+    /// The bytes that Windows' page file has to grow by for it (`room::Programs`): of the disk, beside its download.
+    pub(super) grows: u64,
+}
+
+/// Whether `glyd fit` says that Windows has too little memory for programs for the load, which is refused then (src/room.rs).
+fn short_of_programs(v: &Value) -> bool {
+    v["windows_memory"]["missing_bytes"].as_u64().is_some_and(|n| n > 0)
 }
 
 /// Where a model's weights are.
@@ -153,6 +160,9 @@ impl Fits {
         if ladder["loads"] == false || steps().any(|s| s["kind"].as_str().is_some_and(|k| k.ends_with("_in_ram")) && !takes(v, s)) {
             return None;
         }
+        if short_of_programs(v) {
+            return None;
+        }
         let kind = v["placement"]["kind"].as_str().unwrap_or("");
         let (all, on) = (v["weights_bytes"].as_u64(), v["weights_on_gpu_bytes"].as_u64());
         let place = match () {
@@ -169,6 +179,7 @@ impl Fits {
             place,
             pace: v["tokens_per_second"].as_f64(),
             slow: v["placement"]["slow"] == true,
+            grows: v["windows_memory"]["grows_bytes"].as_u64().unwrap_or(0),
         })
     }
 
@@ -226,10 +237,10 @@ fn planned_for(whose: Whose, name: &str, context: Option<usize>, plan: Plans) ->
                 return Ok(Some(f));
             }
             // (a lower level has more of its experts on the card, and of a slow one less is read for a token. One that the name gives is the person's, and a plan of
-            // whole layers in the computer's memory is made only where no level is whole on the card)
+            // whole layers in the computer's memory is made only where no level is whole on the card. And a lower level takes less of Windows' memory for programs)
             let steps = v["degrade"]["steps"].as_array().is_some_and(|l| l.iter().any(|s| s["kind"] == "experts_in_ram"));
             let slow = v["placement"]["slow"] == true;
-            let level = v["level"].as_str().filter(|_| (steps || slow) && crate::levels::split_tag(name).1.is_none()).unwrap_or("");
+            let level = v["level"].as_str().filter(|_| (steps || slow || short_of_programs(&v)) && crate::levels::split_tag(name).1.is_none()).unwrap_or("");
             let mut lowest = None;
             for l in under(level) {
                 let name = format!("{name}:{l}");
@@ -432,7 +443,7 @@ type Found<'m> = (Fits, &'m Entry, u64);
 /// `room`: the free bytes, where they can be told.)
 fn to_offer<'m>(ranked: Vec<(Fits, &'m Entry)>, room: Option<u64>, looks: Looks<'_, 'm>) -> Result<Vec<Found<'m>>, Stop> {
     let (well, rest): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|(f, _)| f.grade() == WELL);
-    let mut there = |some| Ok::<_, Stop>(looks(some)?.into_iter().filter(|f| goes_on(room, f.2)).collect::<Vec<_>>());
+    let mut there = |some| Ok::<_, Stop>(looks(some)?.into_iter().filter(|f| goes_on(room, f.2 + f.0.grows)).collect::<Vec<_>>());
     let mut found = there(well)?;
     found.sort_by(|a, b| (a.2 > SOON).cmp(&(b.2 > SOON)).then(better(&a.0, &b.0)));
     for one in rest {
@@ -745,7 +756,7 @@ mod tests {
     use serde_json::json;
 
     fn fits(name: &str, billions: f64, context: usize, place: Place, pace: Option<f64>) -> Fits {
-        Fits { name: name.into(), whose: Agent, parameters: billions * 1e9, context, place, pace, slow: false }
+        Fits { name: name.into(), whose: Agent, parameters: billions * 1e9, context, place, pace, slow: false, grows: 0 }
     }
 
     use Place::{Card, Experts, Memory, Processor};
@@ -903,6 +914,35 @@ mod tests {
         assert_eq!(look("moe:30b:kestrel", "kestrel", slow), (None, vec!["moe:30b:kestrel".into(); 2]));
         assert_eq!(under("penguin").collect::<Vec<_>>(), ["kestrel", "linnet", "wren"]);
         assert_eq!((under("wren").count(), under("").count()), (0, 0));
+    }
+
+    /// On Windows a model whose load would be refused for want of memory for programs is not offered (src/room.rs): a lower level of it that has the room is, and one
+    /// the page file grows for needs that much of the disk beside its download.
+    #[test]
+    fn a_model_that_windows_has_no_memory_for_is_not_offered() {
+        let look = |name: &str, short_at: &[&str]| {
+            let f = planned_for(Agent, name, None, &mut |n, context| {
+                let level = crate::levels::split_tag(n).1.unwrap_or_else(|| "penguin".into());
+                let missing = if short_at.contains(&level.as_str()) { 3 * GB } else { 0 };
+                Ok(Some(
+                    json!({"level": level, "context": context.unwrap_or(8192), "parameters": 27e9, "tokens_per_second": 60.0, "placement": {"kind": "gpu"},
+                               "windows_memory": {"grows_bytes": 2 * GB, "missing_bytes": missing}, "degrade": {"loads": true, "steps": []}}),
+                ))
+            });
+            f.ok().flatten().map(|f| (f.name.clone(), f.grade(), f.grows))
+        };
+        assert_eq!(look("a:27b", &[]), Some(("a:27b".into(), WELL, 2 * GB)));
+        assert_eq!(look("a:27b", &["penguin", "kestrel"]), Some(("a:27b:linnet".into(), WELL, 2 * GB)));
+        assert_eq!(look("a:27b", &["penguin", "kestrel", "linnet", "wren"]), None);
+        // (a level that the name gives is the person's)
+        assert_eq!(look("a:27b:kestrel", &["kestrel"]), None);
+        let m = catalog();
+        let e = &m.families[0].models[0];
+        let on = |room: u64| {
+            let f = Fits { grows: 2 * GB, ..fits("a:27b", 27.0, 32_768, Card, Some(60.0)) };
+            to_offer(vec![(f, e)], Some(room), &mut |some| Ok(some.into_iter().map(|(f, e)| (f, e, 10 * GB)).collect())).ok().unwrap().len()
+        };
+        assert_eq!((on(12 * GB), on(14 * GB)), (0, 1));
     }
 
     /// A Mac's plan has no figure of its speed. Where it says that the computer is slow with a model, a lower level is looked at, and a model that is slow at every

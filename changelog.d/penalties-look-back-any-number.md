@@ -1,0 +1,1 @@
+- `dry_penalty_last_n` and `repeat_last_n` take a number of any size: one past the conversation means all of it.

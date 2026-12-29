@@ -2917,6 +2917,8 @@ pub struct Serving {
     /// Each stage's control request sequence: increasing across requests and restarts (it starts
     /// at the clock's microseconds), one request applied at a time.
     sequences: Vec<std::sync::Mutex<u64>>,
+    /// Its model was stopped: nothing waits for its stages to serve again.
+    ended: std::sync::atomic::AtomicBool,
 }
 impl Serving {
     pub fn new(route: PipelineRoute) -> std::sync::Arc<Self> {
@@ -2930,11 +2932,24 @@ impl Serving {
                 .map(|_| std::sync::Mutex::new(now))
                 .collect(),
             route,
+            ended: false.into(),
         })
     }
 }
+/// The model that `current` serves was stopped: a request whose stage goes ends, and is not held
+/// for the plan after this one, since there is none.
+pub fn end(current: &Current) {
+    serving(current)
+        .ended
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+fn ended(current: &Current) -> bool {
+    serving(current)
+        .ended
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
 pub type Current = std::sync::RwLock<std::sync::Arc<Serving>>;
-fn serving(current: &Current) -> std::sync::Arc<Serving> {
+pub(crate) fn serving(current: &Current) -> std::sync::Arc<Serving> {
     current
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3090,7 +3105,17 @@ impl Answer {
             self.refuse(&Fault::new(Why::Lost, words));
             return;
         }
-        let failure = crate::inference::failure(error, self.request_id);
+        self.fails(crate::inference::failure(error, self.request_id));
+    }
+    /// Its model was stopped while the request ran or waited.
+    fn stopped(&mut self) {
+        if self.asked.tokens().is_some() {
+            self.refuse(&Fault::new(Why::Stopped, "the model was stopped"));
+            return;
+        }
+        self.fails(stopped(self.request_id));
+    }
+    fn fails(&mut self, failure: starlings_protocol::WireError) {
         if let Some(sse) = &mut self.sse {
             let _ = sse.fail(&failure);
         } else if let Some(response) = self.response.take() {
@@ -3164,6 +3189,9 @@ impl Answer {
         let mut said: Option<Instant> = None;
         while Instant::now() < until {
             watch.check().ok()?;
+            if ended(current) {
+                return None;
+            }
             let serving = serving(current);
             if let Ok(epoch) = reader.registry_epoch()
                 && all_serve(reader, &serving.route, epoch.number)
@@ -3259,8 +3287,13 @@ pub fn dispatch(
     // A session on every stage (GLY-190, #1308): its data listeners carry this request. Held
     // until this function returns, on every path.
     let (client, watch) = (answer.client()?.client(), answer.client()?.watch()?);
-    let mut taken = match sessions.take(client, WAIT_LIMIT, || watch.check().is_err()) {
+    let left = || watch.check().is_err() || ended(current);
+    let mut taken = match sessions.take(client, WAIT_LIMIT, left) {
         Ok(taken) => taken,
+        Err(NoSession::Gone) if ended(current) => {
+            answer.stopped();
+            return Err(Error::Capacity);
+        }
         // (no one to answer)
         Err(NoSession::Gone) => return Err(Error::Transport),
         Err(why) => {
@@ -3273,7 +3306,9 @@ pub fn dispatch(
     // plan this route was approved with (a stage that loads, or restarts, with another plan is
     // not scheduled). The usual answer of a cluster that is not ready.
     if !serves_plan(reader, route, epoch.number) {
-        if answer.asked.tokens().is_some() {
+        if ended(current) {
+            answer.stopped();
+        } else if answer.asked.tokens().is_some() {
             answer.refuse(&waits(reader, route, epoch.number));
         } else if let Some(response) = answer.response.take() {
             let _ = response.fail(&not_ready(request_id));
@@ -3319,6 +3354,10 @@ pub fn dispatch(
             Ok(Run::Paused { .. }) => Error::Expired,
             Err(error) => error,
         };
+        if ended(current) {
+            answer.stopped();
+            return Err(error);
+        }
         let goes_on = answer.goes_on(error, begun.elapsed(), started, &serving.route);
         if !goes_on {
             answer.fail(error);
@@ -3459,6 +3498,17 @@ fn stops_serving(
             return false;
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+/// A request whose model was stopped while it ran or waited.
+fn stopped(request_id: RequestId) -> starlings_protocol::WireError {
+    starlings_protocol::WireError {
+        error: starlings_protocol::ErrorDetail {
+            code: starlings_protocol::ErrorDetailCode::CapacityUnavailable,
+            message: "The model was stopped on this cluster".into(),
+            request_id,
+            retryable: false,
+        },
     }
 }
 /// A request that came before every stage serves the cluster's plan: refused, nothing run.

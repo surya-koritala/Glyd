@@ -28,10 +28,13 @@
 # `serve --exact-replies`: requests with images, clips and text alone, each the same tokens and log-probabilities by itself and among the others. Then a model that reads text alone (the `granite`
 # case): an image is refused in words. No release is downloaded and no picture fetched: the pictures are made by the check and sent as
 # data: URLs.
+# Then MLX_FORM, the models among them whose text is named as mlx-vlm's conversions are read: each written in that form (`--mlx`) and served, its images
+# read by the release's checks and the start saying that they are read.
 # usage: ci_serve_images.sh ENGINE     env PORT (8354)
 set -euo pipefail
 E=$1
 PORT=${PORT:-8354}
+MLX_FORM="lfm3-vl granite-vision minicpm-v glm-vl intern-vl north muse-glimmer"
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -96,6 +99,22 @@ for c in lfm3-vl granite-vision docling-vl cosmos-vl inkling2-vl step5-vl dots-v
         || { echo "$c: serve --exact-replies did not say that it reads images and that the mode is on"; tail -20 "$tmp/serve-$c.log"; exit 1; }
     echo "ok   $c with --exact-replies: replies to images the same alone and among others"
 done
+mlx=0
+for c in $MLX_FORM; do
+    echo "== $c, an MLX checkpoint"
+    rm -rf "${tmp:?}/$c"
+    "$E" logitsmodel "$c" "$tmp/$c" --servable --mlx "$tmp/$c-mlx" > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
+    served "$c-mlx" see "$tmp/$c"
+    log="$tmp/serve-$c-mlx.log"
+    if ! grep -q "MLX affine INT4" "$log" || ! grep -q "^images: " "$log" || grep -q "^images: off\|are not read" "$log"; then
+        echo "$c: the server did not say that it reads an MLX checkpoint and its images"
+        tail -40 "$log"
+        exit 1
+    fi
+    mlx=$((mlx + 1))
+    rm -rf "${tmp:?}/$c" "$tmp/$c-mlx"
+done
+echo "ok   $mlx small models as MLX checkpoints served with images"
 echo "== granite (text alone)"
 "$E" logitsmodel granite "$tmp/granite" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
 served granite text

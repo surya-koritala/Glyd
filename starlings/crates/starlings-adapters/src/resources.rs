@@ -13,6 +13,30 @@ use std::{
 };
 use sysinfo::{Components, DiskRefreshKind, Disks, MemoryRefreshKind, System};
 
+/// The disk that `path`, which is there, is on: a number that names it on this computer, and what is
+/// free there for this user.
+pub fn disk_of(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let on = std::fs::metadata(path).ok()?.dev();
+        let disk = rustix::fs::statvfs(path).ok()?;
+        Some((on, disk.f_bavail.saturating_mul(disk.f_frsize)))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = std::path::absolute(path).ok()?;
+        let storage = DiskRefreshKind::nothing().with_storage();
+        let disks = Disks::new_with_refreshed_list_specifics(storage).ok()?;
+        let on = disks
+            .iter()
+            .enumerate()
+            .filter(|(_, disk)| path.starts_with(disk.mount_point()))
+            .max_by_key(|(_, disk)| disk.mount_point().components().count())?;
+        Some((on.0 as u64, on.1.available_space()))
+    }
+}
+
 pub const TELEMETRY_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize)]

@@ -36,9 +36,17 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod beside;
+mod files;
+mod keys;
+pub(crate) use keys::command as key_command;
 pub(crate) mod leave;
 mod meet;
 pub(crate) use meet::joining;
+/// Whether `name` is a model's name on the Hub.
+pub(crate) fn hub_name_ok(name: &str) -> bool {
+    meet::hub_ok(&[name.to_owned(), "0".repeat(40)])
+}
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -105,14 +113,26 @@ fn ui_address() -> String {
 fn stage_port(stage: usize) -> u16 {
     base() + 19 + 10 * stage as u16
 }
+/// The models of one machine, by the slot each has of its ports (#200): the one its cluster was
+/// started with has the first, whether the machine serves it now or not.
+const SLOTS: u32 = starlings_security::MOST_STAGES as u32;
+/// The port of a stage by its machine's place and its slot there: the others' are after those of
+/// the machine's coordinator.
+fn slot_port(place: usize, slot: u32) -> u16 {
+    match slot {
+        0 => stage_port(place),
+        _ => stage_port(place) + 6 + slot as u16,
+    }
+}
 /// The first of a machine's data ports, one a session in a row from there, by its place: beside
 /// its stage's port in a setup of one or two sessions, in a block of their own in one of more.
 /// `most`: the sessions of the setup's first plan (`Options::most`), so that a later plan of fewer
-/// needs no other port let through (#200).
-fn data_port(place: usize, most: u32) -> u16 {
-    match most {
-        0..=2 => stage_port(place) + 1,
-        _ => base() + 100 + (crate::pipeline::MAX_SESSIONS * place) as u16,
+/// needs no other port let through (#200). A model of a later slot has a block of its own.
+fn data_port((place, slot): (usize, u32), most: u32) -> u16 {
+    let block = cluster_plan::MAX_MEMBERS * slot as usize + place;
+    match (slot, most) {
+        (0, 0..=2) => stage_port(place) + 1,
+        _ => base() + 100 + (crate::pipeline::MAX_SESSIONS * block) as u16,
     }
 }
 /// The port of a machine's coordinator, by its place (#582): the first machine's is the cluster's,
@@ -254,6 +274,8 @@ struct Options {
     /// The form every stage loads the weights in: the plan's (before the plan, the engine's own
     /// choice, for `describe` alone).
     form: cluster_plan::Form,
+    /// Its slot on this machine (`slot_port`).
+    slot: u32,
 }
 impl Options {
     /// The options of `args`; a model file whose stamp is the one in the seal of `state` (the
@@ -289,6 +311,7 @@ impl Options {
             level: None,
             files: String::new(),
             form: cluster_plan::Form::default(),
+            slot: 0,
         };
         let mut standby = None;
         let mut args = args.iter();
@@ -670,12 +693,21 @@ struct PlanCode {
     sessions: u32,
     #[serde(default)]
     most: u32,
+    /// #200: the slot of this model on each stage's machine; empty: the first on every one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slots: Vec<u32>,
     /// The model's name to a client, the same on every machine wherever its files are there
     /// (`api::words::told`).
     #[serde(default)]
     name: String,
 }
 impl PlanCode {
+    fn slots(&self) -> Vec<u32> {
+        match self.slots.is_empty() {
+            true => vec![0; self.nodes.len()],
+            false => self.slots.clone(),
+        }
+    }
     fn places(&self) -> Vec<u32> {
         if self.places.is_empty() {
             (0..self.nodes.len() as u32).collect()
@@ -1017,22 +1049,24 @@ fn ask_wait(ended: &mut VecDeque<Instant>, now: Instant) -> Duration {
         _ => Duration::ZERO,
     }
 }
-/// This binary's own command, as the operator would type it; its output, or why it failed.
-fn cli(state: &Path, args: &[&str]) -> Result<String> {
+/// `ask` of the daemon in `state`, once it takes another command.
+pub(crate) fn in_turn<T>(state: &Path, ask: impl FnOnce() -> T) -> T {
     static ENDED: Mutex<BTreeMap<PathBuf, VecDeque<Instant>>> = Mutex::new(BTreeMap::new());
     let ended = || ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let pause = ask_wait(ended().entry(state.into()).or_default(), Instant::now());
     thread::sleep(pause);
-    let out = crate::app::this_program()?
-        .args(args)
-        .arg("--state-dir")
-        .arg(state)
-        .output();
+    let answer = ask();
     ended()
         .entry(state.into())
         .or_default()
         .push_back(Instant::now());
-    let out = out.map_err(|e| e.to_string())?;
+    answer
+}
+/// This binary's own command, as the operator would type it; its output, or why it failed.
+fn cli(state: &Path, args: &[&str]) -> Result<String> {
+    let mut command = crate::app::this_program()?;
+    command.args(args).arg("--state-dir").arg(state);
+    let out = in_turn(state, || command.output()).map_err(|e| e.to_string())?;
     let text =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -1068,7 +1102,7 @@ fn read_json(path: &Path) -> serde_json::Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
-fn confirm(question: &str, yes: bool) -> Result<()> {
+pub(crate) fn confirm(question: &str, yes: bool) -> Result<()> {
     if yes {
         return Ok(());
     }
@@ -1472,14 +1506,14 @@ fn stage_route(
         environment.insert("STARLINGS_TEST_PHASE_GATE".into(), gate);
     }
     let digest = |path: &Path| program_sum(path);
-    let data = data_port(place, o.most);
+    let data = data_port((place, o.slot), o.most);
     let at = |s: u16| SocketAddr::from((host, data + s));
     // (`describe`, before any plan, is of one)
     let sessions = o.sessions.max(1);
     let last = total == Some(range[1]);
     Ok(StageRoute {
         version: Version,
-        listen: (control, stage_port(place)).into(),
+        listen: (control, slot_port(place, o.slot)).into(),
         data_listen: at(0),
         executable: o.engine.clone(),
         executable_sha256: digest(&o.engine)?,
@@ -1850,7 +1884,7 @@ fn ports(hosts: &[IpAddr], places: &[u32], most: u32) -> Vec<String> {
     let n = hosts.len();
     let name = |k: usize| machine_words(places[k], hosts[k]);
     let port = |k: usize| stage_port(places[k] as usize);
-    let data = |k: usize| port_words(data_port(places[k] as usize, most), most);
+    let data = |k: usize| port_words(data_port((places[k] as usize, 0), most), most);
     (0..n)
         .map(|k| match k {
             0 => format!(
@@ -2188,11 +2222,18 @@ fn invite(coordinator: &Path, role: &str, dir: &Path) -> Result<PathBuf> {
     Ok(invite)
 }
 fn permit(coordinator: &Path, node: &str, manifest: &Digest, action: &str) -> Result<String> {
-    let scopes = write(
-        coordinator,
-        "scopes.json",
-        &serde_json::json!([{"model": manifest, "action": action}]),
-    )?;
+    permit_all(coordinator, node, [manifest], action)
+}
+/// ... of these models, and of none that it had before.
+fn permit_all<'a>(
+    coordinator: &Path,
+    node: &str,
+    models: impl IntoIterator<Item = &'a Digest>,
+    action: &str,
+) -> Result<String> {
+    let scope = |model| serde_json::json!({"model": model, "action": action});
+    let scopes: Vec<_> = models.into_iter().map(scope).collect();
+    let scopes = write(coordinator, "scopes.json", &scopes)?;
     cli(
         coordinator,
         &["cluster", "permissions", node, &scopes.to_string_lossy()],
@@ -2388,6 +2429,9 @@ struct SavedUp {
     /// This machine is no longer where the others enrolled: each plan tells them where it is.
     #[serde(default)]
     moved: bool,
+    /// #200: the slot of this model on each machine, by its place; empty: the first on every one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slots: Vec<u32>,
     /// The model's name to a client (`PlanCode::name`).
     #[serde(default)]
     name: String,
@@ -2544,9 +2588,15 @@ struct SavedJoin {
     /// Where the cluster's coordinator can be (`PlanCode::coordinators`, #582).
     #[serde(default)]
     coordinators: Vec<SocketAddr>,
+    /// The model's slot on this machine (`slot_port`).
+    #[serde(default, skip_serializing_if = "is_first")]
+    slot: u32,
     /// `PlanCode::name`.
     #[serde(default)]
     name: String,
+}
+fn is_first(slot: &u32) -> bool {
+    *slot == 0
 }
 
 impl SavedJoin {
@@ -2575,6 +2625,7 @@ impl SavedJoin {
             sessions: self.sessions,
             most: self.most.max(self.sessions),
             form: self.form.clone(),
+            slot: self.slot,
             ..o.clone()
         }
     }
@@ -2876,7 +2927,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             ("client", client.clone()),
         ] {
             let node = enroll_local(coordinator, role, &dir)?;
-            permit(coordinator, &node, &manifest, "infer")?;
+            match role {
+                "client" => keys::permit_client(coordinator, &node, &manifest)?,
+                _ => drop(permit(coordinator, &node, &manifest, "infer")?),
+            }
             nodes.push(node);
         }
         let limits = members.iter().map(|m| m.free).collect();
@@ -2942,7 +2996,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         let mut nodes = Vec::new();
         for (role, dir) in [("worker", stage_dir(0)), ("client", client.clone())] {
             let node = enroll_local(coordinator, role, &dir)?;
-            permit(coordinator, &node, &manifest, "infer")?;
+            match role {
+                "client" => keys::permit_client(coordinator, &node, &manifest)?,
+                _ => drop(permit(coordinator, &node, &manifest, "infer")?),
+            }
             nodes.push(node);
         }
         let me = Member {
@@ -3010,6 +3067,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             coordinators,
             sessions: o.sessions,
             most: o.most,
+            slots: Vec::new(),
             name: name.clone(),
         })?;
         publish(coordinator, 1, &plan_text)?;
@@ -3105,9 +3163,11 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             level,
             announced,
             moved,
+            slots: Vec::new(),
             name,
         },
         gpus: gpus.len().min(2),
+        taken: BTreeMap::new(),
         o,
         environment,
         state: state.into(),
@@ -3225,6 +3285,8 @@ struct Cluster {
     local: Vec<(PathBuf, usize)>,
     /// This machine's GPUs, two at most (`SavedUp::gpus`).
     gpus: usize,
+    /// What other models have booked of each machine, by its place (#200): not planned with.
+    taken: BTreeMap<u32, u64>,
     saved: SavedUp,
 }
 /// The approved records of a plan: this machine's stages, the pipeline, and what every stage says
@@ -3247,11 +3309,16 @@ impl Cluster {
     /// The port of a stage's control listener: its machine's place's, whatever layers it serves,
     /// so that a plan without a lost machine needs no other port let through.
     fn port(&self, stage: usize) -> u16 {
-        stage_port(self.saved.places[stage] as usize)
+        slot_port(self.saved.places[stage] as usize, self.slot(stage))
+    }
+    fn slot(&self, stage: usize) -> u32 {
+        let place = self.saved.places[stage] as usize;
+        self.saved.slots.get(place).copied().unwrap_or(0)
     }
     /// The first of its data ports, likewise.
     fn data_port(&self, stage: usize) -> u16 {
-        data_port(self.saved.places[stage] as usize, self.o.most)
+        let place = self.saved.places[stage] as usize;
+        data_port((place, self.slot(stage)), self.o.most)
     }
     fn place_of(&self, stage: usize) -> String {
         match self.remote(stage) {
@@ -3295,15 +3362,19 @@ impl Cluster {
     }
     /// The plan as the other machines are given it (`PlanCode`).
     fn plan_text(&self) -> Result<String> {
+        encode(&self.plan_code()?)
+    }
+    fn plan_code(&self) -> Result<PlanCode> {
         let stages = self.stages();
-        encode(&PlanCode {
+        Ok(PlanCode {
             nodes: self.saved.nodes[..stages].to_vec(),
             hosts: self.hosts(),
-            members: self
-                .saved
-                .places
-                .iter()
-                .map(|&p| self.saved.roster.get(p as usize).map(|m| m.member.clone()))
+            members: (self.saved.places.iter().zip(&self.saved.limits))
+                .map(|(&p, &free)| {
+                    let member = self.saved.roster.get(p as usize)?.member.clone();
+                    // (what the plan went by)
+                    Some(Member { free, ..member })
+                })
                 .collect::<Option<_>>()
                 .ok_or("no record of the machines' GPUs")?,
             boundary: self.boundary.clone(),
@@ -3313,6 +3384,10 @@ impl Cluster {
             coordinators: self.coordinators(),
             sessions: self.saved.sessions,
             most: self.saved.most,
+            slots: match self.saved.slots.is_empty() {
+                true => Vec::new(),
+                false => (0..stages).map(|k| self.slot(k)).collect(),
+            },
             name: self.name(),
         })
     }
@@ -3356,10 +3431,15 @@ impl Cluster {
         }
         let mut locals: Vec<(PathBuf, StageRoute)> = Vec::new();
         for (&k, (dir, gpu)) in own.iter().zip(&self.local) {
-            let control = if k == 0 {
+            // (another model's first stage is on this machine or on any other: its place is one)
+            let control = if k == 0 && self.slot(k) == 0 {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
             } else {
                 saved.host
+            };
+            let o = &Options {
+                slot: self.slot(k),
+                ..o.clone()
             };
             let (stage, described) = local_stage(
                 o,
@@ -3796,36 +3876,8 @@ impl Cluster {
     /// A new key for API clients on this machine (the UI holds its own), in a file of the owner's
     /// alone. `keep_key` keeps it good.
     fn new_key(&self) -> Result<()> {
-        let coordinator = &self.coordinator();
-        let manifest = &self.saved.manifest;
-        let token = coordinator.join("token.json");
-        let _ = fs::remove_file(&token);
-        let scopes = write(
-            coordinator,
-            "scopes.json",
-            &serde_json::json!([{"model": manifest, "action": "infer"}]),
-        )?;
-        cli(
-            coordinator,
-            &[
-                "cluster",
-                "token",
-                self.saved.nodes.last().ok_or("no client")?,
-                &scopes.to_string_lossy(),
-                &key_seconds().to_string(),
-                &token.to_string_lossy(),
-            ],
-        )?;
-        if crate::api::front::whole_api() {
-            // (the token as a client's setting takes it, in a file of the owner's alone)
-            let own = private(coordinator)?;
-            let key = starlings_security::ClientToken::load(&own, "token.json")
-                .map_err(|e| format!("token.json: {e:?}"))?
-                .bearer();
-            own.write_atomic_durable("api-key", key.as_bytes())
-                .map_err(|e| format!("api-key: {e:?}"))?;
-        }
-        Ok(())
+        let client = self.saved.nodes.last().ok_or("no client")?;
+        keys::own(&self.coordinator(), client, &self.saved.manifest)
     }
     /// The file the key is in.
     fn key_file(&self) -> PathBuf {
@@ -3898,6 +3950,13 @@ impl Cluster {
                 self.key_file().display()
             );
         }
+        if keys::wide(coordinator)? {
+            println!(
+                "  the key is for every model this cluster runs, now and later; `{}` makes one \
+                 for a single model, which is the one to give to others",
+                crate::app::typed("key MODEL")
+            );
+        }
         println!("Ctrl-C stops everything.");
         Ok(())
     }
@@ -3909,7 +3968,14 @@ impl Cluster {
     /// nothing is changed yet.
     fn planned_for(&self, set: &[usize]) -> Result<(Self, Records)> {
         let machines: Vec<Machine> = set.iter().map(|&m| self.saved.roster[m].clone()).collect();
-        let members: Vec<Member> = machines.iter().map(|m| m.member.clone()).collect();
+        let left = |m: &Machine| {
+            let taken = self.taken.get(&m.place).copied().unwrap_or(0);
+            Member {
+                free: m.member.free.saturating_sub(taken),
+                ..m.member.clone()
+            }
+        };
+        let members: Vec<Member> = machines.iter().map(left).collect();
         let mut next = self.clone();
         let plan = |sessions| {
             cluster_plan::plan(
@@ -4023,7 +4089,7 @@ impl Cluster {
         self.start_stages(&records, daemons)?;
         let mut roll = Roll::new(Instant::now());
         let mut calls = Calls::new(&self.saved);
-        let done = self.settled(&records, stop, &mut calls, lost.is_some());
+        let done = self.settled(&records, stop, &mut calls, lost.is_some(), &mut || ());
         match done {
             Ok(()) => self.announce()?,
             Err(_) if stop.load(Ordering::Relaxed) && lost.is_some() => return Ok(Led::Stopped),
@@ -4043,7 +4109,7 @@ impl Cluster {
         self.replaced()
             .then(|| "another machine coordinates the cluster".into())
     }
-    /// `ready`, given up where a machine of the plan has another address or, where it `replans`,
+    /// `ready`, with what else is seen to `meanwhile`, given up where a machine of the plan has another address or, where it `replans`,
     /// is lost meanwhile (it is planned without in its turn), or where another machine
     /// coordinates. While one is missing, the cluster is announced to it.
     fn settled(
@@ -4052,9 +4118,11 @@ impl Cluster {
         stop: &AtomicBool,
         calls: &mut Calls,
         replans: bool,
+        meanwhile: &mut dyn FnMut(),
     ) -> Result<()> {
         let mut asked = Instant::now();
         self.ready(records, stop, || {
+            meanwhile();
             if asked.elapsed() < HEALTH_EVERY {
                 return None;
             }
@@ -4111,27 +4179,12 @@ impl Cluster {
     /// its next start.
     fn follows(&self) -> Result<(Joined, SavedJoin)> {
         let saved = &self.saved;
-        let worker = &self.local[0].0;
-        let me = &saved.roster[saved.me as usize];
         let at = (0..self.stages())
             .find(|&k| self.remote(k).is_none())
             .ok_or("this machine is not in the plan")?;
         // (an earlier coordinator's: the one that acts now gives its own)
-        let _ = fs::remove_file(worker.join(crate::cluster::COPY_FILE));
-        let joined = Joined {
-            node: me.node.clone(),
-            host: saved.host,
-            first: first_of(worker)?,
-            index: saved.me,
-            member: Some(me.member.clone()),
-            environment: self.environment.clone(),
-            state: self.state.clone(),
-            worker: worker.clone(),
-            o: self.o.clone(),
-            layers: self.layers,
-            boundary: self.boundary.clone(),
-            gpus: self.gpus,
-        };
+        let _ = fs::remove_file(self.local[0].0.join(crate::cluster::COPY_FILE));
+        let joined = self.part()?;
         let stage = SavedJoin {
             range: saved.ranges[at],
             index: saved.me,
@@ -4151,11 +4204,32 @@ impl Cluster {
             revision: saved.revision,
             member: joined.member.clone(),
             coordinators: self.coordinators(),
+            slot: 0,
             name: self.saved.name.clone(),
         };
         write(&self.state, "join.json", &stage)?;
         fs::remove_file(self.state.join("up.json")).map_err(|e| e.to_string())?;
         Ok((joined, stage))
+    }
+    /// This machine as one among the cluster's.
+    fn part(&self) -> Result<Joined> {
+        let saved = &self.saved;
+        let worker = &self.local[0].0;
+        let me = &saved.roster[saved.me as usize];
+        Ok(Joined {
+            node: me.node.clone(),
+            host: saved.host,
+            first: first_of(worker)?,
+            index: saved.me,
+            member: Some(me.member.clone()),
+            environment: self.environment.clone(),
+            state: self.state.clone(),
+            worker: worker.clone(),
+            o: self.o.clone(),
+            layers: self.layers,
+            boundary: self.boundary.clone(),
+            gpus: self.gpus,
+        })
     }
     /// The cluster's whole API on this machine, asked of its own coordinator until what is
     /// returned is dropped; nothing where the coordinator answers it itself.
@@ -4192,15 +4266,22 @@ impl Cluster {
         let (mut announced, mut serves) = (ready, ready);
         // (`announce` wrote it a moment ago)
         let mut key = Key::new(SystemTime::now());
+        let mut others = keys::Others::default();
         let mut health = Health::new(self.stages());
         let mut told = std::collections::BTreeSet::new();
         let (mut holds, mut split) = (false, false);
         // (the plan has a machine where it is no longer; when each last moved; for how many looks
         // this one has not had its address)
         let (mut stale, mut moves, mut away) = (false, BTreeMap::new(), 0);
+        let mut beside = beside::Beside::new(self);
         loop {
+            beside.serves = serves;
             let next = Instant::now() + HEALTH_EVERY;
-            if !daemons.supervise(stop, || Instant::now() >= next)? {
+            let due = || {
+                beside.tick(self);
+                Instant::now() >= next
+            };
+            if !daemons.supervise(stop, due)? {
                 return Ok(Led::Stopped);
             }
             if self.replaced() {
@@ -4279,6 +4360,7 @@ impl Cluster {
             }
             if announced {
                 self.keep_key(&mut key);
+                others.keep(&coordinator);
             }
             let cut = seen.iter().flatten().any(|p| p.split);
             if cut && !split {
@@ -4299,6 +4381,11 @@ impl Cluster {
                 self.moves(&moved)?;
                 stale |= moved.iter().any(|(m, _)| serving.contains(m));
                 moves.extend(moved.iter().map(|(m, _)| (*m, now)));
+            }
+            // (memory that another model gives back may hold what was refused)
+            let booked = beside.booked();
+            if std::mem::replace(&mut self.taken, booked) != self.taken {
+                roll.refused = None;
             }
             // (after `moves`: a plan that is made again anyway is made with those that stayed)
             let until = Instant::now() + HEALTH_EVERY;
@@ -4350,7 +4437,8 @@ impl Cluster {
             roll.planned(Instant::now());
             stale = false;
             health = Health::new(self.stages());
-            let done = self.settled(&records, stop, calls, true);
+            beside.serves = false;
+            let done = self.settled(&records, stop, calls, true, &mut || beside.tick(self));
             if stop.load(Ordering::Relaxed) {
                 println!("Stopping.");
                 return Ok(Led::Stopped);
@@ -4975,10 +5063,12 @@ fn join_in(state: &Path, args: &[OsString]) -> Result<()> {
              of the machines lose the first."
         );
     }
+    println!("{}", files::MAY);
     confirm(
         &format!(
             "Serve layers {}..{} here (and others of this model, where the machines are planned \
-             again without a lost one)?",
+             again without a lost one; and parts of other models of which this machine has the \
+             files, where the cluster's operator starts them)?",
             range[0], range[1]
         ),
         joined.o.yes,
@@ -5222,6 +5312,11 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
             saved.host
         );
     }
+    println!(
+        "  With it this machine serves parts of other models of which it has the files, where the \
+         cluster's operator starts them."
+    );
+    println!("{}", files::MAY);
     confirm("Serve the saved stage again?", o.yes)?;
     if host != saved.host || o.at.is_some() {
         saved.host = host;
@@ -5275,6 +5370,7 @@ fn gpus_ready(o: &Options, device: Option<&serde_json::Value>) -> Result<Vec<Mem
 
 /// Another machine of a cluster, as it knows itself and the first one: what a plan is checked
 /// against.
+#[derive(Clone)]
 struct Joined {
     o: Options,
     environment: BTreeMap<String, String>,
@@ -5311,9 +5407,13 @@ impl Joined {
     /// model files or enrolment do not is refused, named.
     fn placed(&self, revision: u64, plan: &PlanCode) -> Result<Option<SavedJoin>> {
         let (o, host) = (&self.o, self.host);
-        let places = plan.places();
+        let (places, slots) = (plan.places(), plan.slots());
         let stages = plan.nodes.len();
+        // (the cluster's own plan has the first slot on every machine, another model's none of them)
+        let slot = |s: &u32| (o.slot == 0) == (*s == 0) && *s < SLOTS;
         if places.len() != stages
+            || slots.len() != stages
+            || !slots.iter().all(slot)
             || !valid_places(&places, stages_of(o.machines))
             || plan.members.len() != stages
             || plan.ranges.len() != stages
@@ -5325,9 +5425,14 @@ impl Joined {
         let Some(at) = plan.nodes.iter().position(|n| *n == self.node) else {
             return Ok(None);
         };
+        // (other models may have some of its memory by now: never more is planned with than it had)
+        let member = |m: &Member| Member {
+            free: m.free.min(plan.members[at].free),
+            ..m.clone()
+        };
         if places[at] != self.index
             || plan.hosts[at] != host
-            || self.member.as_ref().is_some_and(|m| *m != plan.members[at])
+            || (self.member.as_ref()).is_some_and(|m| member(m) != plan.members[at])
         {
             return Err("the plan is not of this cluster or this machine".into());
         }
@@ -5413,22 +5518,25 @@ impl Joined {
         };
         check_form(&formed, &self.state.join("describe"))?;
         let check = plan_check(&planned.form, &planned.ranges, &plan.hosts, &o.model_files)?;
-        println!("The plan:");
-        let shown: Vec<String> = plan
-            .hosts
-            .iter()
-            .enumerate()
-            .map(|(k, h)| match k == at {
-                true => format!("this machine ({h})"),
-                false => h.to_string(),
-            })
-            .collect();
-        print_plan(&planned, &plan.members, &shown);
-        println!(
-            "  plan check {} (the first machine shows it)",
-            short(&check)
-        );
-        print_ports(&plan.hosts, &places, most, &plan.coordinators);
+        // (of another model, the screen of the machine that was asked says it)
+        if o.slot == 0 {
+            println!("The plan:");
+            let shown: Vec<String> = plan
+                .hosts
+                .iter()
+                .enumerate()
+                .map(|(k, h)| match k == at {
+                    true => format!("this machine ({h})"),
+                    false => h.to_string(),
+                })
+                .collect();
+            print_plan(&planned, &plan.members, &shown);
+            println!(
+                "  plan check {} (the first machine shows it)",
+                short(&check)
+            );
+            print_ports(&plan.hosts, &places, most, &plan.coordinators);
+        }
         // (#1310: where this stage's requests connect: the next stage's data listeners, at the
         // ports its machine's place gives. The last stage's next is the first machine's, whose
         // address is the one this machine enrolled with, or one the plan has it coordinate at; any
@@ -5442,7 +5550,7 @@ impl Joined {
                 plan.hosts[next], self.first
             ));
         }
-        let port = data_port(places[next] as usize, most);
+        let port = data_port((places[next] as usize, slots[next]), most);
         Ok(Some(SavedJoin {
             range: planned.ranges[at],
             index: self.index,
@@ -5464,6 +5572,7 @@ impl Joined {
             revision,
             member: self.member.clone(),
             coordinators: plan.coordinators.clone(),
+            slot: slots[at],
             name: plan.name.clone(),
         }))
     }
@@ -5565,6 +5674,7 @@ impl Joined {
         &self,
         saved: &SavedJoin,
         revision: u64,
+        hand: &mut beside::Hand,
         daemons: &mut Daemons,
         stop: &AtomicBool,
     ) -> Result<Went> {
@@ -5579,7 +5689,11 @@ impl Joined {
             let copied = || waits && self.copy().exists();
             let next = Instant::now() + HEALTH_EVERY;
             let due = || Instant::now() >= next;
-            if !daemons.supervise(stop, || self.turned(revision) || copied() || due())? {
+            let until = || {
+                hand.tick(self);
+                self.turned(revision) || copied() || due()
+            };
+            if !daemons.supervise(stop, until)? {
                 return Ok(Went::Stopped);
             }
             if self.taken() {
@@ -5646,6 +5760,7 @@ impl Joined {
             boundary: self.boundary.clone(),
             local: vec![(self.worker.clone(), 0)],
             gpus: self.gpus,
+            taken: BTreeMap::new(),
             saved,
         };
         Ok((cluster, lost))
@@ -5661,6 +5776,7 @@ impl Joined {
         let mut revision = saved.revision;
         let mut placed = true;
         let mut door = (self.door(&saved), saved.coordinators.clone());
+        let mut hand = beside::Hand::default();
         loop {
             if planned_again(&self.worker, revision) {
                 println!("The cluster is planned again.");
@@ -5708,11 +5824,11 @@ impl Joined {
                 door = (self.door(&saved), saved.coordinators.clone());
             }
             let went = if placed {
-                self.serve_one(&saved, daemons, stop)?
+                self.serve_one(&saved, &mut hand, daemons, stop)?
             } else {
                 // (its worker goes on answering, and takes the next plan)
                 self.answers(daemons, &saved.coordinators)?;
-                self.wait(&saved, revision, daemons, stop)?
+                self.wait(&saved, revision, &mut hand, daemons, stop)?
             };
             match went {
                 Went::Stopped => return Ok(None),
@@ -5751,18 +5867,10 @@ impl Joined {
         set_routes(&self.worker, coordinators, self.host)?;
         daemons.start(&self.worker, &[])
     }
-    /// Serves one plan's stage.
-    fn serve_one(
-        &self,
-        saved: &SavedJoin,
-        daemons: &mut Daemons,
-        stop: &AtomicBool,
-    ) -> Result<Went> {
-        let worker = &self.worker;
-        let o = &saved.held(&self.o);
-        let [start, end] = saved.range;
+    /// The record of a stage that this machine serves.
+    fn stage(&self, saved: &SavedJoin) -> Result<StageRoute> {
         let (mut stage, _) = local_stage(
-            o,
+            &saved.held(&self.o),
             self.layers,
             saved.range,
             (saved.limit, saved.bytes, saved.kept),
@@ -5771,6 +5879,20 @@ impl Joined {
             saved.plan.as_ref(),
         )?;
         stage.reach = saved.reach.clone();
+        Ok(stage)
+    }
+    /// Serves one plan's stage.
+    fn serve_one(
+        &self,
+        saved: &SavedJoin,
+        hand: &mut beside::Hand,
+        daemons: &mut Daemons,
+        stop: &AtomicBool,
+    ) -> Result<Went> {
+        let worker = &self.worker;
+        let o = &self.o;
+        let [start, end] = saved.range;
+        let stage = self.stage(saved)?;
         // (#1316: as `up`'s stages: the stamps of the files read, for the stage's daemon and the
         // next `join`)
         let seal = |dir: &Path| {
@@ -5787,6 +5909,7 @@ impl Joined {
         let mut failed = None;
         let (mut unanswered, mut look) = (Unanswered::default(), Instant::now() + HEALTH_EVERY);
         wait(stop, Duration::from_secs(900), "loading", || {
+            hand.tick(self);
             if Instant::now() >= look {
                 unanswered.look(&cli(worker, &["cluster", "status"]), self.at(saved));
                 look = Instant::now() + HEALTH_EVERY;
@@ -5807,7 +5930,7 @@ impl Joined {
         if !turned() {
             println!("READY: serving layers {start}..{end}. Ctrl-C stops.");
         }
-        self.wait(saved, saved.revision, daemons, stop)
+        self.wait(saved, saved.revision, hand, daemons, stop)
     }
     /// Where the coordinator is asked.
     fn at(&self, saved: &SavedJoin) -> IpAddr {
@@ -6524,7 +6647,7 @@ mod tests {
         }
     }
 
-    fn options() -> Options {
+    pub(super) fn options() -> Options {
         Options {
             model: PathBuf::from("/model"),
             from_first: false,
@@ -6550,6 +6673,7 @@ mod tests {
             level: None,
             files: "a release of 1 weight file (0.0 GB)".into(),
             form: cluster_plan::Form::default(),
+            slot: 0,
         }
     }
 
@@ -6644,6 +6768,7 @@ mod tests {
             named: true,
             announced: None,
             moved: false,
+            slots: Vec::new(),
             name: "org/model".into(),
         };
         saved.validate(&o, 2, 2).unwrap();

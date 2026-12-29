@@ -52,7 +52,7 @@ impl Downloads {
         let mut why = Ok(());
         for (fits, e) in ranked.into_iter().filter(|(f, _)| f.grade() > 0) {
             match which::as_downloaded(&wanted, fits, e, room) {
-                Ok(Some((fits, bytes))) if bytes > 0 && which::goes_on(which::room_on_the_disk(&self.cache), bytes) => {
+                Ok(Some((fits, bytes))) if bytes > 0 && which::goes_on(which::room_on_the_disk(&self.cache), bytes + fits.grows) => {
                     self.looked().found.push(which::Offer::of(fits, e, bytes, &self.cache));
                 }
                 Ok(_) => {}
