@@ -16,11 +16,10 @@ glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollam
 - Ollama's file is read where it is. Glyd never changes, moves or deletes it, and nothing is downloaded.
 - The first run decodes it into a 16-bit copy in Glyd's own cache, 2 bytes a weight, so it takes more disk and GPU memory than the file
   ([Quantized GGUF files](first-run.md#quantized-gguf-files) has the details). `glyd rm ollama:MODEL` takes that copy out again and leaves Ollama's file.
-- The chat template and the sampling defaults are the ones in the model's file. Ollama's own template, system prompt and parameters for it are not read:
-  put what you need in a Modelfile for `glyd create`.
+- The chat template and the sampling defaults are the ones in the model's file. Ollama's own template, system prompt and parameters for it are not read.
 - Not run: a cloud model, a model Ollama keeps as one file a tensor or in several files, and one with an adapter in Ollama's form. Images
   are not read by a model from Ollama's folder; the model's own release on the Hub reads them where its family does.
-- The folder is `$OLLAMA_MODELS`, else `~/.ollama/models`, and on Linux also that of the service Ollama's installer sets up
+- The folders looked in are `$OLLAMA_MODELS`, `~/.ollama/models`, and on Linux that of the service Ollama's installer sets up
   (`/usr/share/ollama/.ollama/models`), where your account may read it.
 - The background service takes a model by its name in Glyd's catalog or on the Hub, not `ollama:MODEL`; `glyd serve ollama:MODEL` serves one of Ollama's.
 
