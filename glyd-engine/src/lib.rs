@@ -27,6 +27,7 @@ macro_rules! tmark {
     };
 }
 
+pub mod amd;
 pub mod args;
 pub mod backend;
 pub mod batch;
@@ -235,6 +236,8 @@ pub mod qx_trellis;
 pub mod reader;
 #[cfg(feature = "dev")]
 pub mod report;
+/// Room for a model on Windows before it loads.
+pub mod room;
 pub mod runtime;
 pub mod sampler;
 pub mod sched;

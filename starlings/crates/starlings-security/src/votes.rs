@@ -102,9 +102,8 @@ pub(crate) struct Offered {
 /// that the cluster's authority has for this cluster alone, and a number has its standby's place in
 /// it: a proof is good for one number of one holder in one cluster, and for one use of it.
 ///
-/// It lasts as long as the authority's key does. A machine that held a copy and was taken out of
-/// the cluster knows both; it is refused by its certificate, and only a cluster that is set up anew
-/// is rid of what it knows (docs/standby.md).
+/// It lasts as long as the authority's key does: a cluster that is set up anew has another
+/// (docs/standby.md).
 #[derive(Clone, Debug)]
 pub(crate) struct Key(hmac::Key);
 impl Key {

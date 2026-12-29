@@ -34,7 +34,7 @@ glyd engine 0.36.1
   GPU library   none: the engine runs its own kernels
   cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
   backend CUDA  detected (driver CUDA 13.0), accepted
-  backend ROCm  not in this build: the releases have kernels for NVIDIA's GPUs only so far (AMD's are built from source: docs/backends.md)
+  backend ROCm  not used: this program has kernels for AMD GPUs too, and the NVIDIA GPU here is used
   backend Metal not detected (the Apple GPU's backend: a Mac's)
   backend CPU   built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow (the default where no GPU is found; --device cpu where there is one)
   GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
@@ -71,8 +71,8 @@ runs. With several GPUs it is the one with the most free memory.
 
 Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a machine without one) the line says
 `none found:` and that models run on the CPU backend here: a note, not counted, since `glyd run` and `glyd serve` work there
-(correct and slow; see `backend CPU`). On a Mac the line is a note too: it names the Apple GPU, says that dense
-models and plain mixtures of experts run on it (the Metal backend) and the other kinds on the CPU backend; there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
+(correct and slow; see `backend CPU`). On a Mac the line is a note too: it names the Apple GPU, says that
+the models whose layers are all built for it run on it (the Metal backend) and the others on the CPU backend (`glyd fit MODEL` says which of the two runs a model); there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
 there and fails to read the GPU. Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU
 (`--gpus all`); an empty `CUDA_VISIBLE_DEVICES` hides every GPU.
 
@@ -132,14 +132,19 @@ the failure.
 
 ## backend ROCm (`backend-rocm`)
 
-AMD GPUs. A release says `not in this build`: AMD's kernels are in a program made from source with `GLYD_HIP=1` (or `GLYD_HIP=also`,
-beside NVIDIA's). In that program the line says detected, and accepted or rejected with the reason; or not detected, where AMD's HIP
-runtime shows no GPU, and the `GPU` line then says what to check; or not used, where the program has both vendors' kernels and an
-NVIDIA GPU is here. A note, not counted.
+AMD GPUs, a preview. `not in this build` stands where the program has no kernels for them: on aarch64 and on a Mac, or in a build of your own
+without `GLYD_HIP`. In the others the line says detected, and accepted (a preview) or rejected with the reason; or not detected, where AMD's HIP
+runtime shows no GPU; or not used, where the program has both vendors' kernels and an NVIDIA GPU is here. A note, not counted.
+
+On Linux the `GPU` line says why an AMD GPU that is here is not used. A problem (counted), with its fix, where Glyd has kernels for
+the GPU and one step is missing: the user may not open it, AMD's runtime is not here ([AMD's runtime](backends.md#amds-runtime)), or
+a container that asks for it by name (`GLYD_BACKEND`, `HIP_VISIBLE_DEVICES`) was not given it. A note, where another container was not
+given it, where Glyd has no kernels for it, or where it is the two compute units inside a desktop Ryzen, which the processor is faster
+than.
 
 ## backend Metal (`backend-metal`)
 
-Apple GPUs, on which the engine runs dense models and plain mixtures of experts at penguin, kestrel, linnet and wren. On a Mac the line says detected, with the GPU's name and its working-set limit (the
+Apple GPUs, on which the engine runs the models whose layers are all built for them, at penguin, kestrel, linnet and wren. On a Mac the line says detected, with the GPU's name and its working-set limit (the
 memory Metal recommends a program keep on the GPU, `recommendedMaxWorkingSetSize`; `sudo sysctl iogpu.wired_limit_mb=N` raises it
 until the next restart), and what the backend runs; the GPU line names the GPU and its unified memory too. Elsewhere, not
 detected. A note, not counted.
@@ -169,6 +174,15 @@ The computer's memory: what is available, the total, what the plans keep for the
 experts' experts held in memory. A container's memory limit lowers what is available. A note (not counted) when less than
 2 GiB is left after the system's share. Fix: a smaller model or a lower level, more memory, or `--host-memory GIB`. Where the
 system does not say (a system that is not Linux or Windows), the line says so.
+
+## commit limit (`commit`)
+
+Printed only on Windows: how much memory Windows can still promise to programs, and the most it can now (its commit limit: the RAM and the page file
+together). What a model takes of a graphics card under WDDM counts there too, so a model that fits the card also needs that much here. The line says how the page
+file is set. Before a model loads, glyd checks that the room is there and gives Windows time to make the page file larger; where the room does not come, the load is
+refused with what is missing. A note (not counted) when the page file is set by hand, or there is none, and a model that fills the card would not fit. Fix: let
+Windows set the page file's size, or give it a larger one, and restart Windows. Where Windows sets the size, the most it lets the file reach depends on the drive
+and is not known here.
 
 ## shared memory (`shared-memory`)
 

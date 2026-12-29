@@ -109,7 +109,7 @@ impl Config {
             .map_err(security_fs)
     }
 }
-fn security_fs(_: impl std::fmt::Display) -> String {
+pub(crate) fn security_fs(_: impl std::fmt::Display) -> String {
     "PRIVATE_STATE_REQUIRED: unsafe or existing state refused".into()
 }
 pub fn read<T: DeserializeOwned>(directory: &PrivateDir, name: &str) -> Result<T> {
@@ -148,19 +148,20 @@ pub struct Paths {
     pub state: PathBuf,
     pub cache: PathBuf,
 }
+/// The state directory where the command names none.
+pub(crate) fn usual_state() -> Result<PathBuf> {
+    Ok(dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .ok_or("HOME_UNAVAILABLE: use --state-dir")?
+        .join("starlings"))
+}
 impl Paths {
     pub fn parse(args: &[OsString]) -> Result<(Self, &[OsString])> {
         let (state, rest) = if args.first().is_some_and(|a| a == "--state-dir") {
             let path = PathBuf::from(args.get(1).ok_or(USAGE)?);
             (path, &args[2..])
         } else {
-            (
-                dirs::state_dir()
-                    .or_else(dirs::data_local_dir)
-                    .ok_or("HOME_UNAVAILABLE: use --state-dir")?
-                    .join("starlings"),
-                args,
-            )
+            (usual_state()?, args)
         };
         absolute(&state)?;
         let cache = if args.first().is_some_and(|a| a == "--state-dir") {
@@ -239,6 +240,8 @@ pub enum Command {
         text: String,
     },
     Standing,
+    /// The cluster as this coordinator sees it, left in its directory (`api::status`).
+    View,
     Drain,
     Stop,
     /// `Stop`, for a daemon that is started again at once.
@@ -485,6 +488,24 @@ pub fn run(args: &[OsString]) -> Result<()> {
     {
         return crate::up::join(&paths.state, rest);
     }
+    if let [cmd, rest @ ..] = args
+        && cmd == "status"
+    {
+        let json = match rest {
+            [] => false,
+            [flag] if flag == "--json" => true,
+            _ => return Err("status takes --json, and --state-dir".into()),
+        };
+        // (a daemon's own directory: what it says of itself, as before)
+        if json || crate::api::status::is_ours(&paths.state) || !paths.state.exists() {
+            return crate::api::status::run(&paths.state, json);
+        }
+    }
+    let own = [OsString::from("cluster"), "status".into()];
+    let args = match args {
+        [cmd] if cmd == "status" => &own,
+        args => args,
+    };
     let [prefix, rest @ ..] = args else {
         return Err(USAGE.into());
     };
@@ -492,6 +513,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Err(USAGE.into());
     }
     let command = match rest {
+        // (a daemon's own directory, or one that a daemon answers in, is marked below)
+        [cmd]
+            if cmd == "leave"
+                && !["config.json", "admin.cap"]
+                    .iter()
+                    .any(|own| paths.state.join(own).exists()) =>
+        {
+            return crate::up::leave::run(&paths.state);
+        }
         [cmd] if cmd == "diagnostics" => {
             let bundle = crate::diagnostics::collect(&paths.state);
             return crate::diagnostics::write(&bundle, std::io::stdout().lock())
@@ -698,7 +728,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         _ => return Err(USAGE.into()),
     };
     let asked = match command {
-        Command::Status | Command::Nodes => answers(&paths.state),
+        Command::Status | Command::Nodes | Command::Revoke { .. } => answers(&paths.state),
         _ => paths.state.clone(),
     };
     let reply: Reply = match admin_call(&asked, &command) {

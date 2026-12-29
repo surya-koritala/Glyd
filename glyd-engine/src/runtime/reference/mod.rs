@@ -921,6 +921,7 @@ pub fn message_gate(h: &[f32], m: &[f32], down: W, forget: W, gain: W, eps: f32)
 pub type Hc = (Vec<f32>, Vec<Vec<f32>>);
 
 /// A sequence's state in one layer.
+#[derive(Clone)]
 pub enum SeqState {
     Attention(attention::KvCache),
     Mla(mla::LatentCache),

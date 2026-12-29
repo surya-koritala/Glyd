@@ -115,8 +115,9 @@ const AGAIN = 2
 const planned = (info: typeof Info.Type | undefined) => info && JSON.stringify([info.limits, info.capabilities, info.modalities, info.chat_template])
 
 /**
- * What Glyd says of its models: the context window of each one in memory, and whether it calls tools, reads images and thinks. The settings name the models; how large
- * a window one gets is planned when it is loaded. A model that is not in memory is not asked about, since the question would load it.
+ * What Glyd says of its models: the context window of each one in memory, and whether it calls tools, reads images and thinks. The settings name the models that were on
+ * this computer at the start; one that came later (downloaded from the list of models, or by another window) is added once it is in memory and calls tools. How large a
+ * window one gets is planned when it is loaded. A model that is not in memory is not asked about, since the question would load it.
  *
  * It comes after the settings' own plugin, so that a model loaded again with another window is not kept to the one the settings began with.
  */
@@ -127,6 +128,8 @@ export const make = (interval: Duration.Input = "5 seconds") =>
       const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
       const config = yield* Config.Service
       const known = new Map<string, typeof Info.Type>()
+      /** the models that the settings do not name */
+      const later = new Set<string>()
       /** how many looks ago each model that is in memory was asked about */
       const asked = new Map<string, number>()
       let shown: Seen[] = []
@@ -143,6 +146,7 @@ export const make = (interval: Duration.Input = "5 seconds") =>
         for (const [id, info] of known)
           models.update(providerID, id, (model) => {
             const window = info.limits.context_tokens
+            if (later.has(id)) model.name = id
             model.modelID = Model.ID.make(id)
             model.limit = { ...model.limit, context: window, output: replyRoom(window) }
             model.capabilities = {
@@ -173,11 +177,14 @@ export const make = (interval: Duration.Input = "5 seconds") =>
         const here = own(base)
         const silent = [...named].map((id): Seen => ({ id, here, state: "silent" }))
         const list = yield* read("/v1/models", List).pipe(Effect.tapError(() => show(silent)))
-        const now = new Map(silent.map((one) => [one.id, one]))
+        // (the background service lists a level that it packed itself only while that is in memory)
+        const service = list.data.some((item) => item.status !== undefined)
+        const now = new Map(silent.map((one): [string, Seen] => [one.id, service ? { ...one, state: "unloaded" } : one]))
         let news = false
         for (const item of list.data) {
-          if (!named.has(item.id)) continue
-          if ((item.status ?? "loaded") !== "loaded") {
+          const loaded = (item.status ?? "loaded") === "loaded"
+          if (!named.has(item.id) && !later.has(item.id) && !(loaded && service)) continue
+          if (!loaded) {
             // (what it is loaded with next may be another window; until then the last one is the best guess)
             asked.delete(item.id)
             now.set(item.id, { id: item.id, here, state: item.status === "loading" ? "loading" : "unloaded" })
@@ -188,9 +195,14 @@ export const make = (interval: Duration.Input = "5 seconds") =>
           if (ago === undefined || ago >= AGAIN) {
             const info = yield* read(`/v1/glyd/info?model=${encodeURIComponent(item.id)}`, Info)
             asked.set(item.id, 0)
+            if (!named.has(item.id) && !later.has(item.id)) {
+              if (!info.capabilities?.includes("tools")) continue
+              later.add(item.id)
+            }
             news ||= planned(known.get(item.id)) !== planned(info)
             known.set(item.id, info)
           } else asked.set(item.id, ago + 1)
+          if (!known.has(item.id)) continue
           now.set(item.id, seen(item.id, here, item.status !== undefined, known.get(item.id)!))
         }
         yield* show([...now.values()])

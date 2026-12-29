@@ -11,8 +11,8 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use starlings_protocol::{
-    ClusterId, Decimal, FixtureMode, NodeCapabilities, NodeCapabilitiesState, NodeId, SnapshotId,
-    Version,
+    ClusterId, Decimal, FixtureMode, MachineFacts, NodeCapabilities, NodeCapabilitiesState, NodeId,
+    SnapshotId, Version,
 };
 use std::{
     cell::Cell,
@@ -142,6 +142,9 @@ struct Heartbeat {
     /// With `draining`: it starts again by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+    /// With `draining`: it leaves the cluster.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    leaves: bool,
     sample: Option<ResourceSample>,
     #[serde(default)]
     keep_alive: bool,
@@ -166,6 +169,11 @@ struct Heartbeat {
     /// The release of the program that says this (none: one from before they said it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release: Option<String>,
+    /// What this machine says of itself for the people who run the cluster (`MachineFacts`), now
+    /// and then. Read apart from the rest: facts that cannot be read are no reason to take the
+    /// machine for gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    facts: Option<serde_json::Value>,
 }
 /// All that is read of a removed machine's heartbeat: which one its answer is for. Its numbers, its
 /// word, its sample and where it says it is are not looked at.
@@ -189,6 +197,7 @@ impl From<FromRemoved> for Heartbeat {
             proof: None,
             draining: false,
             again: false,
+            leaves: false,
             sample: None,
             keep_alive: false,
             notice: None,
@@ -197,6 +206,7 @@ impl From<FromRemoved> for Heartbeat {
             vote: None,
             at: None,
             release: None,
+            facts: None,
         }
     }
 }
@@ -370,6 +380,7 @@ struct Observation {
     received: Observed,
     draining: bool,
     sample: Option<(ResourceSample, Observed)>,
+    facts: Option<(MachineFacts, Observed)>,
 }
 pub(crate) struct Registry {
     pub epoch: AuthorityEpoch,
@@ -695,6 +706,14 @@ impl Registry {
                 // Exact repeats retain their original age, including after omission.
                 _ => old_sample.cloned(),
             };
+            let said = request.facts.clone().and_then(MachineFacts::read);
+            let facts = match said {
+                Some(facts) => Some((facts, Observed::at(now))),
+                None => self
+                    .nodes
+                    .get_mut(&member.node)
+                    .and_then(|o| o.facts.take()),
+            };
             self.nodes.insert(
                 member.node,
                 Observation {
@@ -707,6 +726,7 @@ impl Registry {
                     received: Observed::at(now),
                     draining: request.draining,
                     sample,
+                    facts,
                 },
             );
         }
@@ -991,6 +1011,18 @@ impl Authority {
             age_ms: age.as_millis().try_into().map_err(|_| Error::Capacity)?,
         }))
     }
+    /// What `node` last said of itself, and how long ago: kept after it falls silent, so that a
+    /// machine that went away still has its name. For people to read; nothing decides on it.
+    pub fn registry_facts(&self, node: NodeId) -> Result<Option<(MachineFacts, Duration)>> {
+        let state = self.access.lock()?;
+        state.member(node)?;
+        let registry = state.registry.as_ref().ok_or(Error::Denied)?;
+        Ok(registry
+            .nodes
+            .get(&node)
+            .and_then(|o| o.facts.as_ref())
+            .and_then(|(facts, at)| Some((facts.clone(), at.elapsed(Instant::now())?))))
+    }
 }
 
 pub enum RegistryRequest {
@@ -1267,10 +1299,11 @@ impl PendingHeartbeat {
                     if reply.offer.is_some() {
                         return Ok(reply);
                     }
-                    let word = match (self.request.draining, self.request.again) {
-                        (false, _) => Word::Stays,
-                        (true, false) => Word::Stops,
-                        (true, true) => Word::Restarts,
+                    let word = match &self.request {
+                        said if !said.draining => Word::Stays,
+                        said if said.leaves => Word::Leaves,
+                        said if said.again => Word::Restarts,
+                        _ => Word::Stops,
                     };
                     let node = self.member.node;
                     registry.presences.heard(node, self.connection, word);
@@ -1378,6 +1411,7 @@ pub(crate) struct FenceState {
     status: NodeStatus,
     draining: bool,
     again: bool,
+    leaves: bool,
     routes: Vec<(RouteSummary, Option<Observed>)>,
     /// So many heartbeats in a row a coordinator that proved its key closed the connection on
     /// without an answer.
@@ -1501,6 +1535,12 @@ impl RegistryFence {
         (state.draining, state.again) = (true, true);
         Ok(())
     }
+    /// `drain`, for a machine that leaves the cluster: its coordinator is told so.
+    pub fn leave(&self) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Denied)?;
+        (state.draining, state.leaves) = (true, true);
+        Ok(())
+    }
 }
 /// Whether the coordinator that the machine of `state` enrolled with is at `address` now, where it
 /// takes heartbeats: it proves its key there, before this machine shows its own. Nothing is asked.
@@ -1534,6 +1574,11 @@ pub struct RegistryClient {
     copy: Option<Vec<u8>>,
     at: Option<IpAddr>,
     release: Option<String>,
+    /// What to say of this machine with the next heartbeat (`say`), whether the last ones that
+    /// said it got no answer, and how often one that said nothing then got one.
+    facts: Option<serde_json::Value>,
+    unanswered: bool,
+    facts_refused: u8,
     silence: Duration,
     asked: Instant,
     /// Which of those that can coordinate has this machine's word, where none does.
@@ -1590,6 +1635,7 @@ impl RegistryClient {
             status: NodeStatus::Offline,
             draining: false,
             again: false,
+            leaves: false,
             routes: Vec::new(),
             unanswered: 0,
         })));
@@ -1607,6 +1653,9 @@ impl RegistryClient {
             copy: None,
             at: None,
             release: None,
+            facts: None,
+            unanswered: false,
+            facts_refused: 0,
             silence: Duration::ZERO,
             asked: Instant::now(),
             choice: Choice::new(lot(), None),
@@ -1631,6 +1680,14 @@ impl RegistryClient {
     /// Why the coordinator that was asked last does not take this machine in, where it said so.
     pub fn refused(&self) -> Option<Refused> {
         self.refused
+    }
+    /// Says `facts` of this machine with the next heartbeat. A coordinator of a release that knows
+    /// no such thing drops the whole heartbeat: after one that got no answer the next goes without
+    /// facts, and once two such pairs were answered only without, none are said again.
+    pub fn say(&mut self, facts: MachineFacts) {
+        if self.facts_refused < 2 && !self.unanswered {
+            self.facts = serde_json::to_value(facts.bounded()).ok();
+        }
     }
     /// Asks for a notice later than revision `held` (0: none held) from the next heartbeat on.
     pub fn ask_notice(&mut self, held: u64) {
@@ -1735,13 +1792,13 @@ impl RegistryClient {
             .monotonic
             .saturating_duration_since(since)
             .min(REGISTRY_TTL);
-        let (draining, again) = {
+        let (draining, again, leaves) = {
             let fence = self.fence.0.lock().map_err(|_| Error::Denied)?;
-            (fence.draining, fence.again)
+            (fence.draining, fence.again, fence.leaves)
         };
         self.refused = None;
         let vote = self.vote(started.monotonic)?;
-        let request = Heartbeat {
+        let mut request = Heartbeat {
             version: Version,
             boot: self.saved.boot,
             boot_id: self.boot_id,
@@ -1750,6 +1807,7 @@ impl RegistryClient {
             proof: self.saved.proof,
             draining,
             again,
+            leaves,
             sample,
             keep_alive: self.persistent,
             notice: self.held,
@@ -1760,7 +1818,18 @@ impl RegistryClient {
             vote,
             at: self.at,
             release: self.release.clone(),
+            facts: self.facts.take(),
         };
+        // (a sample is worth more than facts: where a record cannot hold both, the facts wait)
+        if request.facts.as_ref().is_some_and(|facts| {
+            let bytes =
+                |record: serde_json::Result<Vec<u8>>| record.map_or(usize::MAX, |r| r.len());
+            bytes(serde_json::to_vec(facts)) > MachineFacts::MOST
+                || bytes(serde_json::to_vec(&request)) > crate::MAX_RECORD
+        }) {
+            request.facts = None;
+        }
+        self.unanswered |= request.facts.is_some();
         let route = self.next_route;
         let given = vote.is_some_and(|v| v.given);
         self.choice.asks(route);
@@ -1809,6 +1878,8 @@ impl RegistryClient {
             if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
                 return Err(Error::Replay);
             }
+            // (one that answers so knows of facts)
+            self.unanswered = false;
             self.choice.offered(route, offer, given);
             return Err(Error::Denied);
         }
@@ -1816,6 +1887,7 @@ impl RegistryClient {
             if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
                 return Err(Error::Replay);
             }
+            self.unanswered = false;
             self.refused = Some(refused);
             return Err(Error::Denied);
         }
@@ -1837,6 +1909,12 @@ impl RegistryClient {
         self.accept(reply, started)?;
         self.silence = Duration::ZERO;
         self.choice.heard();
+        if std::mem::take(&mut self.unanswered) {
+            self.facts_refused = match request.facts {
+                Some(_) => 0,
+                None => self.facts_refused + 1,
+            };
+        }
         if let Some((sha256, bytes)) = copy {
             (self.holds, self.copy) = (Some(sha256), Some(bytes));
         }
@@ -2009,6 +2087,7 @@ impl RegistryFence {
             status: NodeStatus::Online,
             draining: false,
             again: false,
+            leaves: false,
             routes: Vec::new(),
             unanswered: 0,
         })))
@@ -2057,6 +2136,7 @@ mod tests {
             epoch,
             draining: false,
             again: false,
+            leaves: false,
             sample: None,
             keep_alive: false,
             notice: None,
@@ -2066,6 +2146,7 @@ mod tests {
             proof: None,
             release: None,
             at: None,
+            facts: None,
         }
     }
     /// #582: a worker that asks gets the coordinator's notice once, a later one when there is one,
@@ -2217,9 +2298,9 @@ mod tests {
         let refuses = state.registry.as_ref().unwrap().refuses;
         assert_eq!(refuses, Refused::Unfollowed);
     }
-    /// A machine that was taken out may still know the key of the numbers. At the coordinator and
-    /// at a standby, the two that are told a number, it hears that it was taken out, and nothing
-    /// that it says is looked at: no number, with its proof or not, nor whether it is one at all.
+    /// A machine that was taken out hears so at the coordinator and at a standby, the two that are
+    /// told a number, and nothing that it says is looked at: no number, with its proof or not, nor
+    /// whether it is one at all.
     #[test]
     fn nothing_that_a_removed_machine_says_is_read() {
         let (_temp, path, mut authority, files) = setup();
@@ -2649,6 +2730,7 @@ mod tests {
             state.registry.as_ref().unwrap().given.set(true);
         }
         let mut third = started();
+        third.say(MachineFacts::default());
         for asked in 1..=4 {
             let waits = (
                 Err(Error::Capacity),
@@ -2657,11 +2739,105 @@ mod tests {
             );
             assert_eq!(asks(&mut third), waits, "asked {asked} times");
             assert!(!third.fence().turned_away().unwrap(), "asked {asked} times");
+            assert!(!third.unanswered, "it was told");
         }
         let mut state = authority.access.lock().unwrap();
         state.registry.as_mut().unwrap().last_worker_restart = None;
         drop(state);
         assert_eq!(asks(&mut third), (Ok(()), Ok(()), None), "its turn");
+    }
+    /// What a machine says of itself reaches the coordinator with a heartbeat, stays when later
+    /// ones say nothing, and is never a reason to refuse one: not when it cannot be read, and not
+    /// to a coordinator that knows no such thing, which soon hears none again.
+    #[test]
+    fn a_machines_facts_never_cost_it_a_heartbeat() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "facts-worker");
+        let node = worker.node();
+        // (each heartbeat here is a connection of its own, one after another in one second)
+        let budget = ListenerBudget::with_share(32);
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget).unwrap();
+        let address = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "facts-pin", address, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "facts-pin").unwrap();
+        let mut client =
+            RegistryClient::open(&path.parent().unwrap().join("device"), worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        // (whether the coordinator heard facts; `older` drops what it does not know, as a record
+        // with a field too many is dropped)
+        let exchange = |client: &mut RegistryClient, older: bool| {
+            thread::scope(|s| {
+                let reader = authority.enrollment_reader().unwrap();
+                let server = s.spawn(|| {
+                    let RegistryRequest::Heartbeat(pending) =
+                        listener.accept().unwrap().registry(reader).unwrap()
+                    else {
+                        panic!("wrong ALPN")
+                    };
+                    let said = pending.request.facts.is_some();
+                    if !(said && older) {
+                        pending.respond().unwrap();
+                    }
+                    said
+                });
+                let answered = client.heartbeat(None).is_ok();
+                (server.join().unwrap(), answered)
+            })
+        };
+        let named = |name: &str| MachineFacts {
+            name: name.into(),
+            load: Some(12),
+            ..MachineFacts::default()
+        };
+        let known = || authority.registry_facts(node).unwrap().map(|(f, _)| f);
+        // (the first answer gives the epoch: nothing of a machine is taken before it has it)
+        assert_eq!(exchange(&mut client, false), (false, true));
+        assert_eq!(known(), None);
+        client.say(named("atlas"));
+        assert_eq!(exchange(&mut client, false), (true, true));
+        assert_eq!(known(), Some(named("atlas")));
+        assert_eq!(exchange(&mut client, false), (false, true), "said once");
+        assert_eq!(known(), Some(named("atlas")), "and still known");
+
+        for unreadable in [
+            serde_json::json!(["a", "list"]),
+            serde_json::json!("atlas"),
+            serde_json::json!(null),
+        ] {
+            client.facts = Some(unreadable);
+            assert!(exchange(&mut client, false).1);
+            assert_eq!(known(), Some(named("atlas")));
+        }
+        // (a later release's: what it says more is left out, and the rest is known)
+        let later = serde_json::json!({"name": "cedar", "load": 12, "later": true});
+        client.facts = Some(later);
+        assert_eq!(exchange(&mut client, false), (true, true));
+        assert_eq!(known(), Some(named("cedar")));
+        // More than their share of a record stays at home, and the heartbeat goes.
+        client.facts = Some(serde_json::json!("x".repeat(MachineFacts::MOST)));
+        assert_eq!(exchange(&mut client, false), (false, true));
+
+        for _ in 0..2 {
+            client.say(named("atlas"));
+            assert_eq!(exchange(&mut client, true), (true, false));
+            assert_eq!(exchange(&mut client, true), (false, true));
+        }
+        client.say(named("atlas"));
+        assert_eq!(exchange(&mut client, true), (false, true), "none again");
+        // (one heartbeat lost on the way is no such coordinator)
+        client.facts_refused = 0;
+        client.say(named("bear"));
+        assert_eq!(exchange(&mut client, true), (true, false));
+        client.say(named("bear"));
+        assert_eq!(exchange(&mut client, false), (false, true));
+        assert_eq!(client.facts_refused, 1);
+        client.say(named("bear"));
+        assert_eq!(exchange(&mut client, false), (true, true));
+        assert_eq!(client.facts_refused, 0);
+        assert_eq!(known(), Some(named("bear")));
+        assert!(authority.registry_facts(authority.identity.node()).is_ok());
     }
     #[test]
     fn reply_phase_output_is_opt_in_bounded_redacted_and_preserves_results() {

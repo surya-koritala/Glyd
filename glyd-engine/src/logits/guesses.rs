@@ -5,7 +5,7 @@
 use super::{assistant, draft_model, dyn_opts, level_layout, load_drafting_dyn, load_dyn, random_dyn_with, served_at_once, DynOpts, Hist, CLEAR_LEAD};
 use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The random models `usercheck all --lookup` takes, a case of each family's layout (src/draft.rs).
 pub const LOOKUP_CASES: &[&str] = &[
@@ -342,11 +342,30 @@ pub(super) fn users_looked_up(case: &str, level: &str, users: usize, tokens: usi
     if let (By::Head(_), None) = (by, dir) {
         // (the case's random model with its head, which both engines load: the one without it and the one that drafts)
         let made = std::env::temp_dir().join(format!("glyd-usercheck-head-{case}-{}", std::process::id()));
-        let r = draft_model(case, &made).and_then(|()| users_guessed(case, level, users, tokens, by, Some(&made), false));
+        let r = draft_model(case, &made)
+            .and_then(|()| packed_once(case, level, &made))
+            .and_then(|at| users_guessed(case, level, users, tokens, by, Some(&at), false));
         let _ = std::fs::remove_dir_all(&made);
         return r;
     }
     users_guessed(case, level, users, tokens, by, dir, dir.is_some())
+}
+
+/// The save of the case's random model that `packed_once` makes, in the model's own directory.
+const PACKED: &str = "packed";
+
+/// Where the engines of this check load the case's random model from, which is in `made`. At a lossy level that is a save of it in there, packed once: the check loads it some
+/// thirty times, and packing it anew each time was most of its time. (The release itself is loaded and packed by `draftcheck`.) A draft model of its own beside it is no part of
+/// a save, the lossless level packs as it loads, and a family that has no save at the level (`pack_refusal`) is loaded as it is.
+fn packed_once(case: &str, level: &str, made: &Path) -> Result<PathBuf> {
+    let family = crate::runtime::config::ModelConfig::load(made)?.family().map(crate::support::row);
+    let saved = |l: &glyd_gpu::save::Layout| family.is_some_and(|f| f.pack_refusal(*l, case, case).is_none());
+    let Some(layout) = level_layout(level)?.filter(|l| !BLOCK_CASES.contains(&case) && !KEYLESS.contains(&case) && saved(l)) else {
+        return Ok(made.to_path_buf());
+    };
+    let (at, threads) = (made.join(PACKED), std::thread::available_parallelism().map_or(4, |n| n.get()));
+    crate::pack::run_with(&made.to_string_lossy(), &at, threads, layout, true)?;
+    Ok(at)
 }
 
 /// The random models whose draft head, or draft model, follows every sequence of the steps.
@@ -1631,7 +1650,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         fails += after_scored_prompts(case, &mut e, &prompts, k, own_bits)?;
         fails += as_many_as_pay(case, dir, &mut e, &prompts, 0, [own_bits, exact])?;
         // (and with adapters, whose steps are not launched ahead: the head guesses for the model's own requests alone, `Sched`'s `draftable`)
-        let adapters = crate::loracheck::random_adapters(dir, &dir.join("adapters"), 2)?;
+        // (they are drawn to the size of the release's own matrices, which a save of it has in codes)
+        let release = dir.parent().filter(|_| dir.ends_with(PACKED)).unwrap_or(dir);
+        let adapters = crate::loracheck::random_adapters(release, &dir.join("adapters"), 2)?;
         let chunk = crate::sched::ModelStep::chunk(&e);
         let mut adapted = load_drafting_dyn(case, dir, &DynOpts { chunk, ..o }, k)?;
         adapted.adapt(dir, &crate::runtime::config::ModelConfig::load(dir)?, &adapters, crate::lora::Pool::default())?;

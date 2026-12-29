@@ -8,7 +8,7 @@ table=$here/glyd-engine/src/vendor/rocm.rs
 lib=$(ls "$rocm"/lib/libamdhip64.so.[0-9] | sort -V | tail -1)
 grep -q "\"$(basename "$lib")\"" "$table" || { echo "the engine does not open $(basename "$lib"), which this ROCm has: LIBS in $table" >&2; exit 1; }
 
-names=$(sed -n 's/^    ("cu[A-Za-z0-9_]*", "\(hip[A-Za-z0-9]*\)"),$/\1/p' "$table"; echo hipDeviceGetAttribute)
+names=$(sed -n 's/^    ("cu[A-Za-z0-9_]*", "\(hip[A-Za-z0-9]*\)"),$/\1/p' "$table"; printf '%s\n' hipDeviceGetAttribute hipGetDeviceCount hipDeviceGet)
 has=$(nm -D --defined-only "$lib" | awk '{ sub(/@.*/, "", $3); print $3 }' | sort -u)
 missing=$(comm -23 <(sort -u <<< "$names") - <<< "$has")
 [ -z "$missing" ] || { echo "$(basename "$lib") has no function of these names:" $missing >&2; exit 1; }

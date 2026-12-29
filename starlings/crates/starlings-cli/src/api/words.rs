@@ -67,8 +67,14 @@ pub fn words(model: &Path, context: u32) -> Result<Digest, String> {
     starlings_protocol::content_hash(&(context, files)).map_err(|e| e.to_string())
 }
 
-/// What the coordinator of the model at `model` holds the cluster's machines to.
-pub(crate) fn held_to(model: &Path, context: u32) -> Result<crate::routes::PipelineFront, String> {
+/// What the coordinator of the model at `model`, which clients know as `name`, holds the
+/// cluster's machines to.
+pub(crate) fn held_to(
+    model: &Path,
+    name: String,
+    level: &str,
+    context: u32,
+) -> Result<crate::routes::PipelineFront, String> {
     let read = fs::read(model.join("config.json"));
     let config: serde_json::Value = read
         .map_err(|e| e.to_string())
@@ -80,6 +86,8 @@ pub(crate) fn held_to(model: &Path, context: u32) -> Result<crate::routes::Pipel
         .and_then(|n| u32::try_from(n).ok())
         .ok_or("the model's config.json does not say its vocab_size")?;
     Ok(crate::routes::PipelineFront {
+        name,
+        level: level.into(),
         words: words(model, context)?,
         vocabulary,
     })
@@ -158,8 +166,13 @@ mod tests {
             r#"{"text_config":{"vocab_size":300}}"#,
         )
         .unwrap();
-        assert_eq!(held_to(&snapshot, 64).unwrap().vocabulary, 300);
+        assert_eq!(
+            held_to(&snapshot, "org/b".into(), "penguin", 64)
+                .unwrap()
+                .vocabulary,
+            300
+        );
         fs::write(snapshot.join("config.json"), "{}").unwrap();
-        assert!(held_to(&snapshot, 64).is_err());
+        assert!(held_to(&snapshot, "org/b".into(), "penguin", 64).is_err());
     }
 }

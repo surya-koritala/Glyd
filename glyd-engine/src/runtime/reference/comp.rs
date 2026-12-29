@@ -25,7 +25,7 @@ pub struct Pool {
 /// `take`: a check's picks for the queries to come, each in turn (another engine's), in the place of this layer's own indexer's choice (an empty one: its
 /// own); `picked`, where Some, each query's choice as the kinds' reference records them (`mla::Picked`, an entry a pool of its own): the indexer's own
 /// beside the one taken, the visible entries' scores (those its candidate blocks leave out, -inf). A layer that reads another's picks has none of either.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CompState {
     pub win: Vec<(u32, Vec<f32>)>,
     pub comp: Pool,

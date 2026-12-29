@@ -118,7 +118,7 @@ kernel void add_scaled(device float* x [[buffer(0)]], device const float* o [[bu
 
 // The rotary turn of every head of every token in place: x [T, H, hd], the first `dim` values of a head turned to its token's position pos[t] by the
 // angles pos inv[i] (inv [dim / 2]), cos and sin in f32 times `af`; pairs (i, i + dim / 2) (style 0, transformers' rotate_half) or (2i, 2i + 1)
-// (style 1). Groups (H, T).
+// (style 1); style 2 and 3 the same with cos and sin rounded to bf16. Groups (H, T).
 kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(1)]], device const float* inv [[buffer(2)]],
                  constant uint& H [[buffer(3)]], constant uint& hd [[buffer(4)]], constant uint& dim [[buffer(5)]], constant uint& style [[buffer(6)]],
                  constant float& af [[buffer(7)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
@@ -128,7 +128,11 @@ kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(
     for (uint i = l; i < half_; i += 32) {
         float a = p * inv[i];
         float c = precise::cos(a) * af, s = precise::sin(a) * af;
-        uint i1 = style == 0 ? i : 2 * i, i2 = style == 0 ? i + half_ : 2 * i + 1;
+        if ((style & 2) != 0) {
+            c = float(bfloat(c));
+            s = float(bfloat(s));
+        }
+        uint i1 = (style & 1) == 0 ? i : 2 * i, i2 = (style & 1) == 0 ? i + half_ : 2 * i + 1;
         float x1 = r[i1], x2 = r[i2];
         r[i1] = x1 * c - x2 * s;
         r[i2] = x2 * c + x1 * s;

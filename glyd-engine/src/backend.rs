@@ -36,6 +36,17 @@ pub struct Made {
     pub image: &'static [u8],
 }
 
+/// AMD's HIP runtime as a release has it beside the packages (`HIP`, None in a build that was given none: build.rs, GLYD_HIP_RUNTIME): its version, the sha256 and size of
+/// its archive, the bytes it unpacks to, and each file in it with its sha256. src/amd.rs brings it where an AMD GPU waits for it, and opens it as it is known here.
+#[derive(Debug)]
+pub struct Hip {
+    pub version: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+    pub unpacked: u64,
+    pub files: &'static [(&'static str, &'static str)],
+}
+
 include!(concat!(env!("OUT_DIR"), "/packages.rs"));
 
 /// The digest of the kernels' sources this program was built from, which a package's manifest names.
@@ -54,6 +65,11 @@ pub fn makes(v: Vendor) -> bool {
 /// Whose GPUs the package called `name` is for.
 pub fn vendor_of(name: &str) -> Option<Vendor> {
     MADE.iter().find(|m| m.name == name).map(|m| m.vendor)
+}
+
+/// Whether this program has kernels for AMD's GPUs of the compute capability `cc`.
+pub fn runs_on_amd(cc: (i32, i32)) -> bool {
+    MADE.iter().any(|m| m.vendor == Vendor::Amd && m.archs.contains(&((cc.0 * 10 + cc.1) as u32)))
 }
 
 // ---- what a package is worth on a GPU ----------------------------------------------------------------------------------------------------------------------
@@ -153,7 +169,7 @@ pub fn folder() -> PathBuf {
 
 /// The folders a package is looked for in: `backends` beside the program (an install made for computers with no network, a container), then `folder`. A stage of
 /// a cluster runs as a sealed copy of the program, which lies beside nothing: GLYD_BESIDE names the folder the copy was made from.
-fn folders() -> Vec<PathBuf> {
+pub(crate) fn folders() -> Vec<PathBuf> {
     let beside = program_folder(std::env::var_os("GLYD_BESIDE"), std::env::current_exe().ok()).map(|d| d.join("backends"));
     beside.into_iter().filter(|d| d.is_dir()).chain([folder()]).collect()
 }
@@ -237,6 +253,11 @@ pub fn asset(m: &Made) -> String {
     format!("glyd-backend-v{}-{}-{}.tar.gz", label(), platform(), m.name)
 }
 
+/// The file of AMD's runtime in the release (src/amd.rs).
+pub(crate) fn hip_asset() -> String {
+    format!("glyd-hip-runtime-v{}-{}.tar.gz", label(), platform())
+}
+
 /// What a package says of itself.
 pub fn manifest(m: &Made) -> Value {
     json!({
@@ -257,7 +278,7 @@ pub fn manifest(m: &Made) -> Value {
 }
 
 /// A tar of `files`, the same bytes for the same files (no time, no owner).
-fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, bytes) in files {
         let mut h = [0u8; 512];
@@ -283,7 +304,7 @@ fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// The plain files of a tar, by the last part of their names. A file that says it goes on past the end is refused.
-fn untar(tar: &[u8]) -> std::result::Result<Vec<(String, &[u8])>, String> {
+pub(crate) fn untar(tar: &[u8]) -> std::result::Result<Vec<(String, &[u8])>, String> {
     let text = |b: &[u8]| String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or_default()).trim().to_string();
     let (mut at, mut v) = (0usize, Vec::new());
     while let Some(h) = tar.get(at..at + 512) {
@@ -343,16 +364,19 @@ fn put(dir: &Path, m: &Made, kernels: &[u8], about: &Value) -> std::io::Result<P
     Ok(to)
 }
 
+/// The files of a folder that are packages of kernels by their names.
+fn packages_of(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let named = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("glyd-backend-") && n.to_string_lossy().ends_with(".tar.gz"));
+    let mut v: Vec<PathBuf> = std::fs::read_dir(folder)?.filter_map(|e| Some(e.ok()?.path())).filter(named).collect();
+    v.sort();
+    Ok(v)
+}
+
 /// A package's file, or every package's file of a folder, installed in `dir`: for a computer with no network.
 pub fn install(from: &Path, made: &'static [Made], dir: &Path) -> std::result::Result<Vec<&'static Made>, String> {
     let said = |e: std::io::Error| format!("{}: {e}", from.display());
     let files: Vec<PathBuf> = if from.is_dir() {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(from)
-            .map_err(said)?
-            .filter_map(|e| Some(e.ok()?.path()))
-            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("glyd-backend-") && n.to_string_lossy().ends_with(".tar.gz")))
-            .collect();
-        v.sort();
+        let v = packages_of(from).map_err(said)?;
         if v.is_empty() {
             return Err(format!("{} holds no package of kernels (glyd-backend-*.tar.gz)", from.display()));
         }
@@ -370,13 +394,58 @@ pub fn install(from: &Path, made: &'static [Made], dir: &Path) -> std::result::R
     Ok(done)
 }
 
-/// Where the release's files are: GLYD_RELEASE_URL (a mirror, or `file:///DIR`), else the release of this version.
+/// Where the release's files are: GLYD_RELEASE_URL (a mirror, or a folder: `net::folder`), else the release of this version.
 fn release_url() -> String {
     std::env::var("GLYD_RELEASE_URL")
         .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| format!("https://github.com/surya-koritala/Glyd/releases/download/v{}", label()))
+}
+
+/// Where a file of the release is read from: GLYD_RELEASE_URL's folder, or over the network. `shown` is what is said of it: a mirror's address may hold a user and a
+/// password.
+pub(crate) struct Source {
+    url: String,
+    pub shown: String,
+    local: Option<PathBuf>,
+}
+
+impl Source {
+    /// The release's file `asset`; refused where nothing is downloaded (offline) and it is in no folder.
+    pub fn of(asset: &str) -> std::result::Result<Source, String> {
+        let base = release_url();
+        let url = format!("{}/{asset}", base.trim_end_matches('/'));
+        // (GLYD_RELEASE_URL may name a folder, as file:///DIR or, for install.ps1, as the folder itself)
+        let local = crate::net::folder(&base).or_else(|| Path::new(&base).is_dir().then(|| PathBuf::from(&base))).map(|d| d.join(asset));
+        if let (None, Some(by)) = (&local, crate::net::offline()) {
+            return Err(format!("nothing is downloaded offline ({by})"));
+        }
+        Ok(Source { shown: crate::net::shown(&url), url, local })
+    }
+
+    /// Its bytes, `most` of them at most.
+    pub fn read(&self, most: u64) -> std::result::Result<Vec<u8>, String> {
+        if let Some(f) = &self.local {
+            return std::fs::read(f).map_err(|e| e.to_string());
+        }
+        let ask = || -> std::result::Result<Vec<u8>, String> {
+            let mut r = crate::net::get(&self.url).map_err(|e| e.to_string())?.call().map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            r.body_mut().as_reader().take(most).read_to_end(&mut v).map_err(|e| e.to_string())?;
+            Ok(v)
+        };
+        ask().map_err(|e| e.replace(&self.url, &self.shown))
+    }
+}
+
+/// `dir` made, and held against a second process that fetches into it, until what this gives is dropped.
+pub(crate) fn one_at_a_time(dir: &Path) -> std::result::Result<std::fs::File, String> {
+    let said = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(said)?;
+    let lock = std::fs::File::create(dir.join(".lock")).map_err(said)?;
+    let _ = lock.lock();
+    Ok(lock)
 }
 
 /// `m` fetched from the release and put in `folder`; a second process that wants it waits for the first's.
@@ -391,33 +460,15 @@ pub fn fetch(m: &'static Made, say: &dyn Fn(&str)) -> Result<PathBuf> {
         return Ok(f);
     }
     let by_file = "On a computer with a connection download it from the release, copy it here, and run glyd backend install FILE";
-    let url = format!("{}/{}", release_url(), asset(m));
-    // (what is said of it: a mirror's address may hold a user and a password)
-    let shown = crate::net::shown(&url);
-    // (GLYD_RELEASE_URL may name a folder, as file:///DIR or, for install.ps1, as the folder itself)
-    let local = url.strip_prefix("file://").map(PathBuf::from).or_else(|| Path::new(&release_url()).is_dir().then(|| Path::new(&release_url()).join(asset(m))));
-    if let (None, Some(by)) = (&local, crate::net::offline()) {
-        return Err(bad(format!("nothing is downloaded offline ({by}). {by_file} ({})", asset(m))));
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
-    let lock = std::fs::File::create(dir.join(".lock")).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
-    let _ = lock.lock();
+    let from = Source::of(&asset(m)).map_err(|e| bad(format!("{e}. {by_file} ({})", asset(m))))?;
+    let _held = one_at_a_time(&dir).map_err(bad)?;
     if let Some(f) = there(&dir) {
         return Ok(f);
     }
+    let shown = &from.shown;
     say(&format!("Fetching this GPU's kernels: {} ({shown})", m.name));
-    let bytes = match &local {
-        Some(f) => std::fs::read(f).map_err(|e| bad(format!("{}: {e}", f.display())))?,
-        None => {
-            let ask = || -> std::result::Result<Vec<u8>, String> {
-                let mut r = crate::net::get(&url).map_err(|e| e.to_string())?.call().map_err(|e| e.to_string())?;
-                let mut v = Vec::new();
-                r.body_mut().as_reader().take(m.size + (1 << 20)).read_to_end(&mut v).map_err(|e| e.to_string())?;
-                Ok(v)
-            };
-            ask().map_err(|e| bad(format!("{shown}: {}. {by_file}", e.replace(&url, &shown))))?
-        }
-    };
+    let bytes =
+        from.read(m.size + (1 << 20)).map_err(|e| bad(if from.local.is_some() { format!("{shown}: {e}") } else { format!("{shown}: {e}. {by_file}") }))?;
     let (got, kernels, about) = opened(&bytes, MADE).map_err(|e| bad(format!("{shown}: {e}")))?;
     if got.name != m.name {
         return Err(bad(format!("{shown} holds {}", got.name)));
@@ -843,8 +894,10 @@ pub fn named_runs(ordinal: i32) -> Result<()> {
     ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok()).map(|_| ())
 }
 
-/// Before the service starts a model's server, which downloads nothing: the kernels of the GPUs here fetched where a core program has not got them.
+/// Before the service starts a model's server, which downloads nothing: the kernels of the GPUs here fetched where a core program has not got them, and AMD's runtime
+/// where a GPU waits for it.
 pub fn ready() -> Result<()> {
+    crate::amd::bring(&|line| eprintln!("glyd service: {line}"))?;
     if !CORE {
         return Ok(());
     }
@@ -1142,11 +1195,17 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
             Ok(())
         }
         "fetch" => {
+            if names.is_empty() {
+                crate::amd::bring(&|line| println!("{line}")).map_err(|e| e.msg)?;
+            }
             let wanted: Vec<&'static Made> = if a.has("all") {
                 MADE.iter().collect()
             } else if names.is_empty() {
                 let gpus: Vec<On> = (0..crate::dev::Dev::count().unwrap_or(0)).filter_map(|i| crate::dev::Dev::seen(i).ok()).collect();
                 if gpus.is_empty() {
+                    if let Some((what, fix)) = crate::amd::state().step() {
+                        return Err(format!("{what}. {fix}"));
+                    }
                     println!("No GPU here that this Glyd has kernels for: there are none to fetch (glyd doctor says what is found).");
                     return Ok(());
                 }
@@ -1178,7 +1237,14 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
                 return Err("install FILE: a package from the release (glyd-backend-*.tar.gz), or a folder of them".into());
             }
             for n in names {
-                for m in install(Path::new(n), MADE, &dir)? {
+                let from = Path::new(n);
+                if let Some(to) = crate::amd::install(from, &dir)? {
+                    println!("AMD's runtime (HIP) is in {}", crate::os::tilde(&to));
+                    if !from.is_dir() || packages_of(from).is_ok_and(|v| v.is_empty()) {
+                        continue;
+                    }
+                }
+                for m in install(from, MADE, &dir)? {
                     println!("{} is in {}", m.name, crate::os::tilde(&dir.join(file_name(m))));
                 }
             }
@@ -1202,6 +1268,11 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
                     println!("removed {}", crate::os::tilde(&f));
                     gone += 1;
                 }
+            }
+            for d in crate::amd::old(&dir).into_iter().filter(|_| a.has("old")) {
+                std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+                println!("removed {}", crate::os::tilde(&d));
+                gone += 1;
             }
             if gone == 0 {
                 println!("Nothing to remove in {}.", crate::os::tilde(&dir));
@@ -1265,6 +1336,7 @@ mod tests {
         amd("rocm-rdna4", &["gfx12-generic"], &[120]),
         amd("rocm-cdna3", &["gfx942"], &[94]),
         amd("rocm-cdna4", &["gfx950"], &[95]),
+        amd("rocm-rdna2", &["gfx10-3-generic"], &[103]),
     ];
 
     fn none(_: &str) -> Option<String> {
@@ -1306,15 +1378,17 @@ mod tests {
         assert_eq!((s.points, s.why.as_str()), (0, "it has sm_75, and this GPU is of compute capability 8.9"));
     }
 
-    /// AMD's GPUs take their own generation's package and none of NVIDIA's, whose compute capabilities they share numbers with (gfx9.0: Hopper's 9.0; gfx10.0 and
+    /// AMD's GPUs take their own generation's package and none of NVIDIA's, whose compute capabilities they share numbers with (gfx9.0: Hopper's 9.0; gfx10.3 and
     /// gfx12.0: Blackwell's), and NVIDIA's none of AMD's; a GPU with no package and a runtime too old for one are refused in AMD's words.
     #[test]
     fn a_vendors_gpus_take_its_own_packages_alone() {
         let on = |cc, driver| ranked(RELEASE, Vendor::Amd, cc, driver, &none).unwrap().iter().map(|(m, _)| m.name).collect::<Vec<_>>();
-        for (cc, name) in [((11, 0), "rocm-rdna3"), ((11, 5), "rocm-rdna3"), ((12, 0), "rocm-rdna4"), ((9, 4), "rocm-cdna3"), ((9, 5), "rocm-cdna4")] {
+        for (cc, name) in
+            [((10, 3), "rocm-rdna2"), ((11, 0), "rocm-rdna3"), ((11, 5), "rocm-rdna3"), ((12, 0), "rocm-rdna4"), ((9, 4), "rocm-cdna3"), ((9, 5), "rocm-cdna4")]
+        {
             assert_eq!(on(cc, 70_253_211), [name], "{cc:?}");
         }
-        assert!(on((9, 0), 70_253_211).is_empty() && on((10, 3), 70_253_211).is_empty() && on((11, 0), 60_342_131).is_empty());
+        assert!(on((9, 0), 70_253_211).is_empty() && on((10, 1), 70_253_211).is_empty() && on((11, 0), 60_342_131).is_empty());
         let why = |i: usize, v, cc, driver| score(&RELEASE[i], v, cc, driver).why;
         assert_eq!(RELEASE[12].name, "rocm-rdna3");
         assert_eq!(why(12, Vendor::Amd, (11, 0), 70_253_211), "machine code for this GPU (gfx11-generic)");

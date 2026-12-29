@@ -35,7 +35,7 @@ not a legal opinion or a project license selection.
 | [rcgen](https://github.com/rustls/rcgen) | 0.14.10 | MIT OR Apache-2.0 | Key, CSR and certificate generation; CSR signature verification |
 | [ring](https://github.com/briansmith/ring) | 0.17.14 | Apache-2.0 AND ISC | Shared crypto provider and OS randomness |
 | [x509-parser](https://github.com/rusticata/x509-parser) | 0.18.1 | MIT OR Apache-2.0 | Complete DER consumption and certificate/public-key inspection |
-| [private-fs](https://github.com/orielhaim/private-fs) | 0.1.0, a copy with one change in `third_party/private-fs` | MIT OR Apache-2.0 | Native protected file creation, validation and durable publication |
+| [private-fs](https://github.com/orielhaim/private-fs) | 0.1.0, a copy with two changes in `third_party/private-fs` | MIT OR Apache-2.0 | Native protected file creation, validation and durable publication |
 | [rusqlite](https://github.com/rusqlite/rusqlite) | 0.40.2 | MIT | Atomic invitation/member transactions |
 | libsqlite3-sys | 0.38.2 | MIT wrapper; bundled SQLite public domain | Reproducible SQLite build on four CI platforms |
 | [tempfile](https://github.com/Stebalien/tempfile) | 3.27.0, test only | MIT OR Apache-2.0 | Isolated temporary test directories |

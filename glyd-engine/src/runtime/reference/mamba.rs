@@ -10,6 +10,7 @@ use crate::ffi::{err, Result};
 use crate::runtime::kinds::Mamba2;
 
 /// A sequence's state in one layer: each convolution channel's last `conv - 1` inputs (oldest first) and the scan's state [heads, head_dim, state].
+#[derive(Clone)]
 pub struct MambaState {
     pub conv: Vec<f32>,
     pub s: Vec<f32>,

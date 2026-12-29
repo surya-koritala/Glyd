@@ -3,13 +3,26 @@
 //!
 //! What is here: the GPU as the planner and the doctor see it (`probe`: its name, whether its memory is the computer's, and the working set Metal
 //! recommends, the most a program should keep on it); the device, its buffers in the memory the CPU and the GPU share and a pass of kernels (`gpu`);
-//! the backend behind the layer-kind seam (`seam`); a dense model run whole on the GPU, or a range of its layers as a stage of a pipeline (`model`); a range
-//! worker's stage on it (`stage`: `glyd-engine rangeworker` on a Mac).
+//! the backend behind the layer-kind seam (`seam`); the layer kinds it runs and does not, in words (`takes`), each block's launches (`program`, with the
+//! kinds' own checked launchers in `launch`); a model run whole on the GPU, or a range of its layers as a stage of a pipeline (`model`); a range worker's
+//! stage on it (`stage`: `glyd-engine rangeworker` on a Mac).
 
+pub mod takes;
+
+#[cfg(target_os = "macos")]
+mod forms;
 #[cfg(target_os = "macos")]
 pub mod gpu;
 #[cfg(target_os = "macos")]
+mod launch;
+#[cfg(target_os = "macos")]
+mod memory;
+#[cfg(target_os = "macos")]
 pub mod model;
+#[cfg(target_os = "macos")]
+mod pools;
+#[cfg(target_os = "macos")]
+mod program;
 #[cfg(target_os = "macos")]
 pub mod quant;
 #[cfg(target_os = "macos")]
@@ -18,6 +31,13 @@ pub mod saved;
 pub mod seam;
 #[cfg(target_os = "macos")]
 pub mod stage;
+#[cfg(target_os = "macos")]
+mod streams;
+
+#[cfg(all(test, feature = "dev", target_os = "macos"))]
+mod families;
+#[cfg(all(test, feature = "dev"))]
+mod small;
 
 /// The computer's Apple GPU as Metal says it.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,18 +67,26 @@ impl AppleGpu {
     }
 }
 
+/// The positions of a sequence whose recurrent states the backend keeps at once (`model::States`): what a pass reads, what it writes, and the marked one.
+pub const STATE_SETS: usize = 3;
+
 /// Whether the Metal backend runs the description of the model whose config is `c`, or why not, in words (none but a Mac's build runs it).
 pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
     let d = crate::runtime::describe::describe_config(c)?;
     #[cfg(target_os = "macos")]
     {
-        model::runs_all(&d)
+        takes::runs_all(&d)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = d;
         crate::ffi::err("the Metal backend is a Mac's")
     }
+}
+
+/// What the backend holds of the model of config `c` beside its weights and its keys and values (`takes::beside`): bytes a position, and bytes.
+pub fn beside(c: &crate::runtime::config::ModelConfig) -> (f64, u64) {
+    crate::runtime::describe::describe_config(c).map_or((0.0, 0), |d| takes::beside(&d))
 }
 
 /// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone: a release's own

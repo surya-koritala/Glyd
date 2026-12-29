@@ -1,19 +1,20 @@
 #!/bin/sh
 # Glyd's installer:  curl -LsSf https://getglyd.com/install.sh | sh
 #
-# On Linux with an NVIDIA GPU (x86_64 or aarch64) it installs Glyd: the compression program and Glyd's engine (Rust, no Python: `glyd run`, `serve`,
+# On Linux with an NVIDIA GPU (x86_64 or aarch64) or an AMD one (x86_64) it installs Glyd: the compression program and Glyd's engine (Rust, no Python: `glyd run`, `serve`,
 # `pull`, `fit` and the rest), from the release's tarballs, each checked against the sha256 the release lists and its signature; it sets up the
 # background service and ends with what `glyd doctor` finds, in short, and the command to type next. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
-# engine (linked in) runs dense models on the Apple GPU (from 0.41.0) and the others on the CPU backend (correct and slow). On a Linux machine with no
-# NVIDIA GPU, or one older than the engine runs on (Turing or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
-# Glyd's engine too, which runs models there on the CPU backend. On Linux it says first, in one line, the GPU it found (its name, its driver and its
-# compute capability, as nvidia-smi gives them) and what it installs for it; --engine=gpu|cpu|none chooses instead.
+# engine (linked in) runs dense models on the Apple GPU (from 0.41.0) and the others on the CPU backend (correct and slow). On a Linux machine with neither,
+# or one older than the engine runs on (NVIDIA: Turing or newer; AMD: RX 6000 or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
+# Glyd's engine too, which runs models there on the CPU backend. An AMD GPU needs AMD's runtime (HIP), which the program brings from the release where the
+# computer has none, with no sudo. On Linux it says first, in one line, the GPU it found (its name, its driver and its compute capability, as nvidia-smi gives them; an AMD one is
+# read from /sys) and what it installs for it; --engine=gpu|cpu|none chooses instead.
 #
 # All of it is under your home directory, and there is no sudo. What it puts there:
 #   Glyd     the release pinned below: glyd (Glyd's engine linked into it, where the engine is installed), glyd-store and the link glyd-engine, in
 #            ~/.local/share/glyd/cli (XDG_DATA_HOME); links to them in ~/.local/bin (XDG_BIN_HOME). Beside glyd where the engine is: glyd-tray, the icon that
 #            glyd tray shows (docs/tray.md)
-#   service  on Linux with an NVIDIA GPU, a user unit of this account that answers on 127.0.0.1:11434 (docs/service.md), unless GLYD_NO_SERVICE=1
+#   service  on Linux with a GPU, a user unit of this account that answers on 127.0.0.1:11434 (docs/service.md), unless GLYD_NO_SERVICE=1
 # It stops, before it downloads anything, where ~/.local/bin/glyd is not a link of its own: it does not replace a program it did not make.
 # The whole script is one function, called on its last line, so a download that is cut short runs nothing.
 #
@@ -35,10 +36,10 @@
 #                     computer, says how large its download is and asks before it
 #   GLYD_VERBOSE      1: every step in full, as a log has it
 #   GLYD_ENGINE       gpu, cpu or none, or the option --engine=gpu|cpu|none (curl -LsSf https://getglyd.com/install.sh | sh -s -- --engine=cpu): on Linux, what to
-#                     install whatever GPU it finds: gpu, the compression program and Glyd's engine for an NVIDIA GPU (with the service and glyd doctor), even
+#                     install whatever GPU it finds: gpu, the compression program and Glyd's engine for a GPU (with the service and glyd doctor), even
 #                     where no GPU answers yet (a driver to be installed after); cpu, the program and the engine, which runs models on the CPU backend
 #                     (correct and slow); none, the compression program alone. On a Mac there is one build, which is installed.
-#   GLYD_CPU_ENGINE   1: on Linux with no NVIDIA GPU, as --engine=cpu
+#   GLYD_CPU_ENGINE   1: on Linux with no GPU Glyd runs on, as --engine=cpu
 #   GLYD_UNINSTALL    1, or the option --uninstall (curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall): take out what this installer put in: the
 #                     background service, the program's folder and the links to it it made. Models, the cache and the config file stay (it says where they are).
 set -eu
@@ -52,7 +53,7 @@ COSIGN_SHA256_linux_x86_64=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bb
 COSIGN_SHA256_linux_aarch64=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2
 COSIGN_SHA256_darwin_arm64=9f9b8cd557cf2e5b3df3373a00baa005a86b02391e3e06dd0ce37b3a1533d3a4
 # who may have signed a tarball: the release workflow that builds it (release.yml for the compression program's, release-gpu.yml for the engine's), run for exactly this
-# version's tag (GLYD_VERIFY_IDENTITY replaces the whole identity, for the dry run of a release from a branch)
+# version's tag (for the dry run of a release from a branch GLYD_VERIFY_REF, refs/heads/BRANCH, replaces the tag, and GLYD_VERIFY_IDENTITY the whole identity)
 
 say() { printf '==> %s\n' "$*"; }
 # A person at a terminal reads a few lines; a log (output that is no terminal) and GLYD_VERBOSE=1 have every step.
@@ -115,7 +116,7 @@ verify_signature() {
   fi
   cosign=$(find_cosign) || die "cosign is needed to check $3's signature, and could not be found or downloaded for $os on $arch. Install it (https://docs.sigstore.dev/cosign/system_config/installation/), or GLYD_SKIP_VERIFY=1 to install without the check."
   if ! "$cosign" verify-blob --bundle "$tmp/$3.sigstore.json" \
-      --certificate-identity "${GLYD_VERIFY_IDENTITY:-$REPO/.github/workflows/$4@refs/tags/v$GLYD_VERSION}" \
+      --certificate-identity "${GLYD_VERIFY_IDENTITY:-$REPO/.github/workflows/$4@${GLYD_VERIFY_REF:-refs/tags/v$GLYD_VERSION}}" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com "$2" >"$tmp/cosign.log" 2>&1; then
     cat "$tmp/cosign.log" >&2
     die "$3 is not signed by Glyd's release workflows (cosign refused it, above): it is not installed. Run this again; if it happens again, tell the Glyd project."
@@ -318,11 +319,29 @@ nvidia_card() {
   return 1
 }
 
-# What this installer puts in on Linux: sets choice to gpu (the compression program and Glyd's engine for an NVIDIA GPU), cpu (the program and the engine,
-# which runs models on the CPU backend) or none (the compression program alone), from the GPU found (gpu_found) or from GLYD_ENGINE (--engine=...), and
+# Whether Linux's own driver lists a GPU of AMD's that Glyd has kernels for (its compute part, which /sys shows to anyone): the Radeon RX 6000 cards and newer, the larger GPUs
+# inside Ryzen AI processors, Instinct MI300 and newer. A processor's few compute units (under 8: a desktop Ryzen has 2) are none: the processor itself is faster.
+amd_card() {
+  for node in "${GLYD_KFD:-/sys/class/kfd/kfd/topology/nodes}"/*/properties; do
+    [ -r "$node" ] || continue
+    gfx=0 simds=0 per=0
+    while read -r prop value; do
+      case $prop in gfx_target_version) gfx=$value ;; simd_count) simds=$value ;; simd_per_cu) per=$value ;; esac
+    done <"$node"
+    # (100300 is gfx1030, 110501 gfx1151, 90402 gfx942)
+    case $gfx in 1003[0-9][0-9] | 11[0-9][0-9][0-9][0-9] | 12[0-9][0-9][0-9][0-9] | 904[0-9][0-9] | 905[0-9][0-9]) ;; *) continue ;; esac
+    if [ "$per" -gt 0 ] && [ $((simds / per)) -ge 8 ]; then return 0; fi
+  done
+  return 1
+}
+
+# What this installer puts in on Linux: sets choice to gpu (the compression program and Glyd's engine for the GPU found), cpu (the program and the engine,
+# which runs models on the CPU backend) or none (the compression program alone), from the GPU found (gpu_found, amd_card) or from GLYD_ENGINE (--engine=...), and
 # says in one line what it found and what it installs. A GPU of compute capability under 7.5 (older than Turing) is one the engine does not run on.
 choose() {
-  found=$(gpu_found)
+  found=$(gpu_found) amd=''
+  # (no AMD GPU is looked for beside one of NVIDIA's that answers; on x86-64 alone, for which AMD has its runtime)
+  if [ -z "$found" ] && [ "$arch" = x86_64 ] && amd_card; then amd=1 found="AMD graphics card||"; fi
   gname=${found%%|*}
   rest=${found#*|}
   gdriver=${rest%%|*}
@@ -339,7 +358,7 @@ choose() {
           nodriver=1
           say "This computer has an NVIDIA card, but its driver is not installed: installing Glyd, which uses the card once the driver is there"
         else
-          say "No NVIDIA card here: installing Glyd to run models on this computer's processor, which is slow"
+          say "No graphics card here that Glyd runs on: installing Glyd to run models on this computer's processor, which is slow"
         fi
       elif [ -z "$found" ]; then
         choice=none
@@ -449,7 +468,14 @@ install_engine() {
   "$cli/glyd-engine" --version >/dev/null 2>&1 || die "Glyd's engine does not start on this machine ($cli/glyd-engine --version): it needs Linux with glibc 2.28 or newer."
   ln -sf "$cli/glyd-engine" "$bin/glyd-engine"
   step "$("$cli/glyd-engine" --version | head -n 1) is installed in $cli beside glyd (no Python)"
-  # This GPU's kernels, checked by the program against the sha256 it was built with (a computer with no NVIDIA GPU: none, and it says so)
+  # (an AMD GPU, and a release whose engine has no kernels for one: the processor runs the models, and this says so)
+  if [ -n "${amd:-}" ] && ! "$cli/glyd" backend list 2>/dev/null | grep -q 'rocm-'; then
+    amd='' found=''
+    say "Glyd $GLYD_VERSION runs on NVIDIA graphics cards and has nothing for AMD's yet: models run on this computer's processor, which is slow"
+  elif [ -n "${amd:-}" ]; then
+    say "AMD graphics cards are a preview: if something goes wrong, glyd doctor says what it sees, and github.com/surya-koritala/Glyd/issues is the place to tell it"
+  fi
+  # This GPU's kernels, checked by the program against the sha256 it was built with, and AMD's runtime where an AMD GPU has none (a computer with no GPU: none, and it says so)
   case $ename in
     glyd-core-*) quietly "$cli/glyd" backend fetch || warn "this GPU's kernels were not fetched (above): the first glyd run does it, or glyd backend fetch." ;;
   esac
@@ -506,7 +532,7 @@ ended() {
   if ! "$bin/glyd" doctor $short; then
     next_is "glyd doctor" "Do what each fix: line above says first: this then checks again."
   elif [ -z "${found:-}" ]; then
-    say "No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor."
+    [ "${choice:-}" = gpu ] && [ -z "${GLYD_ENGINE:-}" ] || say "No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor."
     next_is "glyd fit granite4.2:3b" "It says whether that model fits this computer's memory." "glyd run granite4.2:3b then runs it, on the CPU until a GPU answers."
   else
     next_is "glyd run granite4.2:3b" "glyd ls --all lists the models of the last six months, and glyd pull MODEL" "downloads one without running it."
@@ -546,7 +572,7 @@ main() {
   if [ "$os" = Darwin ]; then
     case "${GLYD_ENGINE:-cpu}" in cpu) ;; *) say "--engine=$GLYD_ENGINE: a Mac has one build, glyd with the engine linked in, which this installs." ;; esac
     [ -z "$brief" ] || say "Downloading Glyd $GLYD_VERSION for this Mac"
-    step "This computer is a Mac: Glyd runs dense models on its GPU (Metal; nothing more to install) and the others on the CPU backend (correct and slow), and compresses files."
+    step "This computer is a Mac: Glyd runs a model on its GPU (Metal; nothing more to install) where all of its layers are built for it, any other on the CPU backend (correct and slow), and compresses files."
     engine_follows=1
     install_cli
     if [ -n "$brief" ]; then installed; fi
@@ -580,7 +606,8 @@ main() {
   elif [ "$choice" = none ]; then
     install_cli
   elif [ "$arch" = x86_64 ] || [ "$arch" = aarch64 ]; then
-    step "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: the compression program and Glyd's engine (Rust, no Python)"
+    if [ -n "${amd:-}" ]; then with=" with an AMD GPU"; else with=${found:+ with an NVIDIA GPU}; fi
+    step "Installing Glyd on Linux$with: the compression program and Glyd's engine (Rust, no Python)"
     engine_follows=1
     install_cli
     install_engine

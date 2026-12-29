@@ -3193,6 +3193,7 @@ pub fn dispatch(
     reader: &EnrollmentReader,
     current: &Current,
     sessions: &Sessions,
+    board: &crate::api::view::Board,
 ) -> Result<()> {
     let mut serving = serving(current);
     let mut epoch = reader.registry_epoch()?;
@@ -3208,6 +3209,13 @@ pub fn dispatch(
                     Why::Failed,
                     "its coordinator was started without the model's files",
                 )),
+            };
+        }
+        Admitted::View => {
+            let view = board.json();
+            return match view.and_then(|v| crate::api::view::for_a_client(&v)) {
+                Some(view) => response.json(&view),
+                None => response.refuse(&loads("its coordinator starts")),
             };
         }
         Admitted::Tokens(ask) => {
@@ -3422,7 +3430,7 @@ fn serves_plan(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal)
 fn all_serve(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal) -> bool {
     (0..route.plan.stages.len()).all(|i| stage_serves(reader, route, i, epoch))
 }
-fn stage_serves(
+pub(crate) fn stage_serves(
     reader: &EnrollmentReader,
     route: &PipelineRoute,
     i: usize,
