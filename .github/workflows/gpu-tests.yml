@@ -206,6 +206,9 @@ jobs:
           GLYD_SKINNY=all "$E" roundcheck gemma4 --level wren > "$RUNNER_TEMP/tile.log" 2>&1 || { cat "$RUNNER_TEMP/tile.log"; exit 1; }
           cat "$RUNNER_TEMP/tile.log"; grep -q "^PASS 64 rows a step, .* against the step of 17" "$RUNNER_TEMP/tile.log" || { echo "no step of 64 rows was held to the step of 17"; exit 1; }
           rode qwen35 4
+      - name: The commands of the guide's pages for people who come from another program that need a GPU (glyd-engine/tests/moving_pages)
+        if: matrix.part == 2 && inputs.scope == 'all'
+        run: cargo test --release --locked -p glyd-engine --test moving_pages -- --ignored --nocapture
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
       - name: Every pack format in tests/data/packs decodes on this GPU to its release's sha256 and its recorded logits (packcheck.rs)

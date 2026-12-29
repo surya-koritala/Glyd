@@ -61,6 +61,8 @@ crate_of() {
   case "$1" in
     # (the engine's build puts it in the packages of kernels that `glyd backend export` writes: glyd-engine/src/backend.rs)
     NOTICE) echo glyd-engine ;;
+    # (the pages whose commands the engine's tests read and run: glyd-engine/tests/moving_pages.rs)
+    docs/guide/src/from-*.md) echo glyd-engine ;;
     *.md | docs/* | changelog.d/* | research/* | benchmarks/* | cards/* | tools/* | ibis/* | winget/* | docker/* | deploy/* | site/* | .github/* | LICENSE* | .gitignore | .gitattributes) echo none ;;
     # (files the engine takes by their path, with no edge to their crates in Cargo.lock: glyd-engine/src/lib.rs, src/net.rs)
     glyd-store/src/bucket.rs) echo "glyd-store glyd-engine" ;;
@@ -229,6 +231,9 @@ L
   # case: NOTICE is in the engine's build, LICENSE in none
   out=$(cd "$d" && echo NOTICE | bash "$self" HEAD | xargs)
   [ "$out" = glyd-engine ] || bad "NOTICE changed: want glyd-engine, got '$out'"
+  # case: a page whose commands the engine's tests run reaches the engine
+  out=$(cd "$d" && echo docs/guide/src/from-ollama.md | bash "$self" HEAD | xargs)
+  [ "$out" = glyd-engine ] || bad "a page of commands changed: want glyd-engine, got '$out'"
   out=$(cd "$d" && echo LICENSE | bash "$self" HEAD | xargs)
   [ "$out" = none ] || bad "LICENSE changed: want none, got '$out'"
   out=$(cd "$d" && printf 'docs/x.md\nchangelog.d/a.md\n' | bash "$self" HEAD | xargs)
@@ -250,7 +255,7 @@ L
   [ "$out" = all ] || bad "an unknown file: want all, got '$out'"
   out=$(cd "$d" && printf 'starlings/crates/starlings-cli/src/main.rs\n' | bash "$self" HEAD | xargs)
   [ "$out" = starlings-cli ] || bad "a Starlings file: want starlings-cli, got '$out'"
-  echo "crates selftest: a lock change reaches the crates whose closure holds it (by version where the lock names two), a crate its dependents, docs nothing, an unknown file all;"
+  echo "crates selftest: a lock change reaches the crates whose closure holds it (by version where the lock names two), a crate its dependents, a page of commands the engine, other docs nothing, an unknown file all;"
   echo "  --safe answers all where the reading fails, says nothing or names no crates"
 }
 

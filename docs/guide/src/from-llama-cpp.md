@@ -27,7 +27,7 @@ glyd ls                                     # what is on this computer
 | `llama-server -m model.gguf` | `glyd serve ./model.gguf` |
 | `llama-server` with `--models-dir` (several models) | `glyd service` |
 | `llama-server --cache-list` | `glyd ls` |
-| `llama-bench` | `glyd bench` |
+| `llama-bench` | `glyd bench MODEL` |
 | `llama-quantize`, `llama-imatrix`, `convert_hf_to_gguf.py` | none: Glyd runs the release's safetensors as they are, and a [level](levels.md) sets the size |
 
 ## Flags
