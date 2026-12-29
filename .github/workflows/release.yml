@@ -14,8 +14,9 @@ run-name: ${{ inputs.task == 'candidate' && format('Candidate {0}', github.sha) 
 #                   linked: the CPU backend), and the PyPI wheels of the glyd program (cargo xtask wheel: no Python code), each wheel checked (cargo xtask
 #                   wheel-check: no Python either) and its program run
 #   kernels         the engine's kernels for NVIDIA's GPUs, compiled once for every system: a job for each generation of GPUs, side by side
-#   engine          Glyd's engine (glyd with the engine linked, CUDA 13 and CUDA 12 kernels) for Linux x86_64 and aarch64 (glibc 2.28), and engine-bundle
-#                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
+#   cli-mac-engine  the Mac's glyd with the engine, beside cli; cli-mac packs the Mac's tarball from the two
+#   engine          Glyd's engine (glyd with the engine linked, CUDA 13 and CUDA 12 kernels) for Linux x86_64 and aarch64 (glibc 2.28), the full program and the
+#                   core one side by side, and engine-bundle packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
 #   glyd-code       Glyd Code, the coding agent that `glyd code` opens (code/: OpenCode at a fixed version with our patches), for Linux x86_64 and aarch64, macOS arm64 and
 #                   Windows x86_64, each built and tried with every call out refused on a machine of its own system; and the sources of its parts under the LGPL.
 #                   glyd-code-page: its page for the browser, built once for each state of its sources and kept
@@ -379,8 +380,9 @@ jobs:
 
   cli:
     # The compression program, its libraries and the PyPI wheel of each platform. Linux in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28, its gcc-toolset),
-    # so they run on any glibc 2.28 system, and the wheel's check holds the program to the wheel's tag (cargo xtask wheel-check: what auditwheel checked). The Mac's tarball holds glyd with the engine linked (the CPU backend); its wheel
-    # is the compression program alone, as on Linux (PyPI takes at most 100 MB a file, and the engine is install.sh's).
+    # so they run on any glibc 2.28 system, and the wheel's check holds the program to the wheel's tag (cargo xtask wheel-check: what auditwheel checked). The Mac's wheel
+    # is the compression program alone, as on Linux (PyPI takes at most 100 MB a file, and the engine is install.sh's); its tarball holds glyd with the engine linked, which
+    # cli-mac-engine builds beside this job, and cli-mac packs with this job's glyd-store and libraries.
     name: CLI ${{ matrix.name }}
     needs: plan
     if: needs.plan.outputs.build == 'true'
@@ -425,46 +427,34 @@ jobs:
         if: needs.plan.outputs.real != 'true'
         run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
       - name: Build
-        # (what "Package binaries" takes and no more: the engine alone is 20 minutes of GitHub's Mac, and it is built below where a package has it)
-        run: cargo build --release -p glyd -p glyd-store -p glyd-tray
-      # The Mac's tarball: glyd with the engine linked, which runs models on the CPU backend there (glyd run, serve, fit and doctor; no GPU code is
-      # used on a Mac). The wheel stays the compression program alone, as on Linux: it is made from the codec's glyd, kept aside first.
-      - name: The Mac's glyd with the engine linked (the CPU backend)
-        if: runner.os == 'macOS'
-        run: |
-          set -e
-          # (kept under its own name: the wheel's script is named after the file, and must be glyd)
-          mkdir -p "$RUNNER_TEMP/codec" && cp target/release/glyd "$RUNNER_TEMP/codec/glyd"
-          cargo build --release -p glyd --bin glyd --features engine
-          # (the menu bar's icon beside it, a program of its own: glyd tray, docs/tray.md)
-          cargo build --release -p glyd-tray
-          target/release/glyd-tray --version | grep -qx "glyd-tray $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          target/release/glyd --version | tee "$RUNNER_TEMP/version.txt"
-          grep -q '^engine: linked' "$RUNNER_TEMP/version.txt" || { echo "the Mac's glyd has no engine linked"; exit 1; }
-          # (no GPU here: doctor says the CPU backend runs the models, and fit plans one on it from its config alone)
-          target/release/glyd doctor --json > "$RUNNER_TEMP/doctor.json" || true
-          grep -q '"backend-cpu"' "$RUNNER_TEMP/doctor.json" || { echo "glyd doctor printed no CPU backend line"; exit 1; }
+        # (what the packages take and no more: the engine alone is 20 minutes of GitHub's Mac, and it is built below where a package has it)
+        run: cargo build --release -p glyd -p glyd-store ${{ runner.os != 'macOS' && '-p glyd-tray' || '' }}
       - name: Package binaries
+        if: runner.os != 'macOS'
         run: |
           set -e
           DIR="glyd-$LABEL-${{ matrix.name }}"
           mkdir -p "$DIR"
-          cp target/release/glyd target/release/glyd-store "$DIR/"
-          if [ -f target/release/glyd-tray ]; then cp target/release/glyd-tray "$DIR/"; fi
-          cp target/release/libglyd_store.* target/release/libglyd.* "$DIR/" 2>/dev/null || true
+          cp target/release/glyd target/release/glyd-store target/release/glyd-tray "$DIR/"
+          cp target/release/libglyd_store.* target/release/libglyd.* "$DIR/"
           rm -f "$DIR"/*.d "$DIR"/*.rlib
           cp include/glyd.h LICENSE NOTICE README.md "$DIR/"
           tar -czf "$DIR.tar.gz" "$DIR"
-          (shasum -a 256 "$DIR.tar.gz" 2> /dev/null || sha256sum "$DIR.tar.gz") > "$DIR.tar.gz.sha256"
+          sha256sum "$DIR.tar.gz" > "$DIR.tar.gz.sha256"
+      - name: What the Mac's tarball has of this build (glyd-store and the libraries)
+        if: runner.os == 'macOS'
+        run: |
+          set -e
+          mkdir part && cp target/release/glyd-store target/release/libglyd_store.* target/release/libglyd.* part/
+          rm -f part/*.d part/*.rlib
+          # (a tar: an artifact keeps no file's mode)
+          tar -cf mac-codec.tar -C part .
       - name: "The PyPI wheel (cargo xtask wheel: the glyd program as the wheel's one script, no Python code)"
         env:
           PLATFORM: ${{ matrix.wheel }}
         run: |
           set -e
-          # (a Mac's tarball has the engine linked; its wheel is the codec's glyd, kept aside before that build)
-          bin=target/release/glyd
-          if [ -f "$RUNNER_TEMP/codec/glyd" ]; then bin="$RUNNER_TEMP/codec/glyd"; fi
-          cargo xtask wheel --bin "$bin" --version "$VERSION" --platform "$PLATFORM" --out wheels
+          cargo xtask wheel --bin target/release/glyd --version "$VERSION" --platform "$PLATFORM" --out wheels
           ls -l wheels
           # plan checked the version files (a release's against its tag); this, that the wheel is of that version
           [ "$(ls wheels)" = "glyd-$VERSION-py3-none-$PLATFORM.whl" ] || { echo "the wheel is not glyd-$VERSION-py3-none-$PLATFORM.whl"; exit 1; }
@@ -491,6 +481,13 @@ jobs:
           echo "$out" | grep -qE "$says" || { echo "glyd run did not say how to get the engine"; exit 1; }
           ! echo "$out" | grep -qiE 'vllm|pip install' || { echo "glyd run names another way to run the model"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: mac-codec
+          path: mac-codec.tar
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os != 'macOS'
         with:
           name: tarballs-${{ matrix.name }}
           path: |
@@ -505,6 +502,93 @@ jobs:
       - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
         if: always() && runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+  cli-mac-engine:
+    # The Mac's glyd with the engine linked, which runs models there (glyd run, serve, fit and doctor), and the menu bar's icon: for cli-mac, beside the cli job
+    name: CLI macos-arm64 (glyd with the engine)
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ${{ fromJSON(needs.plan.outputs.mac) }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: The job's own home (the owner's Mac)
+        if: runner.environment == 'self-hosted'
+        run: bash .github/scripts/own-home.sh
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      - name: The rehearsal's version (in this run only)
+        if: needs.plan.outputs.real != 'true'
+        run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
+      - name: Build
+        run: |
+          set -e
+          cargo build --release -p glyd --bin glyd --features engine
+          # (the menu bar's icon beside it, a program of its own: glyd tray, docs/tray.md)
+          cargo build --release -p glyd-tray
+          target/release/glyd-tray --version | grep -qx "glyd-tray $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          target/release/glyd --version | tee "$RUNNER_TEMP/version.txt"
+          grep -q '^engine: linked' "$RUNNER_TEMP/version.txt" || { echo "the Mac's glyd has no engine linked"; exit 1; }
+          # (no GPU here: doctor says the CPU backend runs the models, and fit plans one on it from its config alone)
+          target/release/glyd doctor --json > "$RUNNER_TEMP/doctor.json" || true
+          grep -q '"backend-cpu"' "$RUNNER_TEMP/doctor.json" || { echo "glyd doctor printed no CPU backend line"; exit 1; }
+          tar -cf mac-engine.tar -C target/release glyd glyd-tray
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-engine
+          path: mac-engine.tar
+          if-no-files-found: error
+
+  cli-mac:
+    # The Mac's tarball, from the two builds: glyd with the engine and glyd-tray (cli-mac-engine), glyd-store and the libraries (cli)
+    name: CLI macos-arm64 (tarball)
+    needs: [plan, cli, cli-mac-engine]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      LABEL: ${{ needs.plan.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: include
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "mac-{codec,engine}"
+          path: parts
+          merge-multiple: true
+      - name: Package
+        run: |
+          set -euo pipefail
+          DIR="glyd-$LABEL-macos-arm64"
+          mkdir "$DIR"
+          tar -xf parts/mac-codec.tar -C "$DIR"
+          tar -xf parts/mac-engine.tar -C "$DIR"
+          cp include/glyd.h LICENSE NOTICE README.md "$DIR/"
+          have=$(cd "$DIR" && LC_ALL=C && printf '%s ' *)
+          [ "$have" = "LICENSE NOTICE README.md glyd glyd-store glyd-tray glyd.h libglyd.a libglyd.dylib libglyd_store.a libglyd_store.dylib " ] || { echo "not what the Mac's tarball has: $have"; exit 1; }
+          for f in glyd glyd-store glyd-tray; do [ -x "$DIR/$f" ] || { echo "$f is not executable"; exit 1; }; done
+          tar --owner=0 --group=0 -czf "$DIR.tar.gz" "$DIR"
+          sha256sum "$DIR.tar.gz" > "$DIR.tar.gz.sha256"
+          tar -tzvf "$DIR.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarballs-macos-arm64
+          path: |
+            glyd-*.tar.gz
+            glyd-*.tar.gz.sha256
+          if-no-files-found: error
 
   kernels:
     # The engine's kernels for NVIDIA's GPUs (glyd-engine/build.rs), compiled once for every system the release is for: a job for each generation of GPUs, CUDA 13's
@@ -635,8 +719,10 @@ jobs:
     # architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_75, 80, 86, 89, 90a, 100 and 120) and CUDA 12.9's beside it (the
     # kernels a driver of CUDA 12 loads), stripped, on Rocky Linux 8 (glibc 2.28), with the build machine's paths remapped. It opens the CUDA driver at run time;
     # nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Rust by rustup (its files checked against Rust's signed hashes).
+    # Two programs, each in a job of its own, side by side: the full one with every package of kernels inside (and from it the packages as files, and the tray's icon), and the
+    # core one, which has none of them but the SHA-256 of each. engine-bundle has the second take the packages of the first.
     # Its kernels are those the jobs `kernels` compiled, and AMD's of `kernels-amd` in the x86_64 one, with AMD's HIP runtime as a file beside the packages (src/amd.rs).
-    name: Engine ${{ matrix.name }}
+    name: Engine ${{ matrix.name }} (${{ matrix.kind }})
     needs: [plan, kernels, kernels-amd]
     if: needs.plan.outputs.build == 'true'
     timeout-minutes: 60
@@ -645,6 +731,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        kind: [full, core]
+        name: [linux-x86_64, linux-aarch64]
         include:
           - {os: ubuntu-latest, name: linux-x86_64}
           - {os: ubuntu-24.04-arm, name: linux-aarch64}
@@ -661,6 +749,7 @@ jobs:
       REAL: ${{ needs.plan.outputs.real }}
       VERSION: ${{ needs.plan.outputs.version }}
       AMD: ${{ needs.plan.outputs.amd == 'true' && matrix.name == 'linux-x86_64' }}
+      KIND: ${{ matrix.kind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -708,48 +797,47 @@ jobs:
           fi
           [ "$(ls .fatbin/*.fatbin | wc -l)" = "$many" ] || { ls -l .fatbin; echo "not the $many packages of kernels"; exit 1; }
           export GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin"
-          time cargo build --release --locked -p glyd-engine --no-default-features
-          mkdir engine && cp target/release/glyd-engine engine/
-          # glyd, the one program: the compression program with this engine linked (its `engine` feature takes the engine's library without its development
-          # commands, the build just made, so cargo builds only glyd's own code now). The tarball (engine-bundle) holds it, and glyd-engine as a link to it.
-          time cargo build --release --locked -p glyd --features engine --bin glyd
-          cp target/release/glyd engine/
-          # the system tray's icon beside it (glyd tray, docs/tray.md): pure Rust, no toolkit's library
-          cargo build --release --locked -p glyd-tray
-          cp target/release/glyd-tray engine/
-          # the packages of kernels as the release's files, and the core program, which has none of them inside but the SHA-256 of each (docs/backends.md)
-          engine/glyd backend export packages
-          time GLYD_ENGINE_CORE=1 cargo build --release --locked -p glyd --features engine --bin glyd
-          cp target/release/glyd engine/glyd-core
-          for f in packages/*.tar.gz; do GLYD_BACKENDS="$PWD/taken" engine/glyd-core backend install "$f"; done
-          [ "$(ls taken/*.fatbin | wc -l)" = "$many" ] || { echo "the core program took $(ls taken) and not $many packages"; exit 1; }
-          if [ "$AMD" = true ]; then
-            cp "$GLYD_HIP_RUNTIME" "packages/glyd-hip-runtime-v$VERSION-linux-x86_64.tar.gz"
-            cp "${GLYD_HIP_RUNTIME%.tar.gz}-sources.tar.gz" "packages/glyd-hip-runtime-v$VERSION-linux-x86_64-sources.tar.gz"
+          # glyd, the one program: the compression program with this engine linked (its `engine` feature takes the engine's library without its development commands). The tarballs
+          # (engine-bundle) hold it, and glyd-engine as a link to it.
+          mkdir engine
+          if [ "$KIND" = core ]; then
+            # the core program, which has none of the packages of kernels inside but the SHA-256 of each (docs/backends.md), and of AMD's runtime
+            time GLYD_ENGINE_CORE=1 cargo build --release --locked -p glyd --features engine --bin glyd
+            cp target/release/glyd engine/glyd-core
+            if [ "$AMD" = true ]; then sha256sum < "$GLYD_HIP_RUNTIME" > engine/hip-runtime.sum; fi
+          else
+            time cargo build --release --locked -p glyd --features engine --bin glyd
+            cp target/release/glyd engine/
+            # the system tray's icon beside it (glyd tray, docs/tray.md): pure Rust, no toolkit's library
+            cargo build --release --locked -p glyd-tray
+            cp target/release/glyd-tray engine/
+            # the packages of kernels as the release's files
+            engine/glyd backend export packages
+            [ "$(ls packages/*.tar.gz | wc -l)" = "$many" ] || { ls -l packages; echo "not $many packages"; exit 1; }
+            if [ "$AMD" = true ]; then
+              cp "$GLYD_HIP_RUNTIME" "packages/glyd-hip-runtime-v$VERSION-linux-x86_64.tar.gz"
+              cp "${GLYD_HIP_RUNTIME%.tar.gz}-sources.tar.gz" "packages/glyd-hip-runtime-v$VERSION-linux-x86_64-sources.tar.gz"
+            fi
           fi
       - name: Check (glibc 2.28, the system's libraries only; stripped)
         run: |
           set -e
           source /opt/rh/gcc-toolset-13/enable
-          for f in engine/glyd-engine engine/glyd engine/glyd-core engine/glyd-tray; do
+          for f in engine/glyd*; do
             needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
             top() { objdump -T "$f" | grep -oE "$1_[0-9]+(\.[0-9]+)*" | sed "s/$1_//" | sort -uV | tail -1; }
             echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $(top GLIBC)"
             [ "$(printf '%s\n' "$(top GLIBC)" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "$f needs GLIBC $(top GLIBC), past 2.28"; exit 1; }
             ! readelf -S "$f" | grep -qE '\.symtab|\.debug' || { echo "$f is not stripped"; exit 1; }
           done
-          cd engine && sha256sum glyd-engine glyd glyd-core glyd-tray > glyd-engine.sha256 && cat glyd-engine.sha256
+          cd engine && sha256sum glyd* > "$KIND.sha256" && cat "$KIND.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: glyd-engine-${{ matrix.name }}
-          path: |
-            engine/glyd-engine
-            engine/glyd
-            engine/glyd-core
-            engine/glyd-tray
-            engine/glyd-engine.sha256
+          name: glyd-engine-${{ matrix.name }}-${{ matrix.kind }}
+          path: engine/*
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.kind == 'full'
         with:
           name: engine-bundle-packages-${{ matrix.name }}
           path: packages/*.tar.gz
@@ -842,10 +930,11 @@ jobs:
   engine-bundle:
     # The engine's tarball for each Linux architecture, what install.sh puts beside the compression program on Linux with an NVIDIA GPU: glyd with the engine
     # linked, glyd-engine as a link to it, LICENSE and NOTICE. Its GPU kernels are in the program, which loads no GPU library: none ships beside it, and this fails where
-    # the tarball holds one or the program links one. The very program the engine job built (its sha256 checked again), packed on a machine with no CUDA.
+    # the tarball holds one or the program links one. The very programs the engine jobs built (their sha256 checked again), packed on a machine
+    # of their architecture with no CUDA, once the core program has taken every package of the full one.
     name: Engine tarball ${{ matrix.name }}
     needs: [plan, engine]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -853,8 +942,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: linux-x86_64}
-          - {name: linux-aarch64}
+          - {name: linux-x86_64, os: ubuntu-latest}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -866,15 +955,28 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: glyd-engine-${{ matrix.name }}
+          pattern: glyd-engine-${{ matrix.name }}-*
           path: engine
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-bundle-packages-${{ matrix.name }}
+          path: packages
       - name: The tarball (glyd with the engine linked, glyd-engine as a link to it, LICENSE, NOTICE; no GPU library) and its sha256
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           NAME: ${{ matrix.name }}
+          AMD: ${{ needs.plan.outputs.amd == 'true' && matrix.name == 'linux-x86_64' }}
         run: |
           set -euo pipefail
-          (cd engine && sha256sum -c glyd-engine.sha256)
+          (cd engine && sha256sum -c full.sha256 && sha256sum -c core.sha256 && chmod +x glyd glyd-core glyd-tray)
+          # (the core program takes each package by the SHA-256 it was built with, and so AMD's runtime later: the two builds are of the same kernels and the same runtime)
+          many=12; [ "$AMD" != true ] || many=17
+          for f in packages/glyd-backend-*.tar.gz; do GLYD_BACKENDS="$PWD/taken" engine/glyd-core backend install "$f"; done
+          [ "$(ls taken/*.fatbin | wc -l)" = "$many" ] || { echo "the core program took $(ls taken) and not $many packages"; exit 1; }
+          if [ "$AMD" = true ]; then
+            [ "$(sha256sum < "packages/glyd-hip-runtime-v$VERSION-linux-x86_64.tar.gz")" = "$(cat engine/hip-runtime.sum)" ] || { echo "the core program was built with another file of AMD's runtime"; exit 1; }
+          fi
           # (the program links no GPU library: it opens the driver and cuBLAS by their system names, and its kernels are its own)
           if ldd engine/glyd | grep -i libglyd_gpu; then echo "glyd links Glyd's GPU library, which the engine no longer loads" >&2; exit 1; fi
           # (two of the same layout: glyd-engine-* with every package of kernels inside, and glyd-core-* with none, which install.sh and glyd update take)
@@ -902,13 +1004,17 @@ jobs:
 
   # Windows x86_64: glyd.exe (the compression program with Glyd's engine linked), built with CUDA 13.0.3's nvcc and CUDA 12.9.1's (NVCC12: the kernels a driver of
   # CUDA 12 loads) in engine-windows-exe, then checked, zipped and installed by scripts/install.ps1 on a machine with no CUDA in engine-windows. No GPU library
-  # ships: the kernels are in the program, which opens nvcuda.dll. The CUDA toolkits are NVIDIA's network installers, checked against the sha256 written here, the
+  # ships: the kernels are in the program, which opens nvcuda.dll. The full program and the core one are a job each, side by side, as on Linux. The CUDA toolkits are NVIDIA's network installers, checked against the sha256 written here, the
   # compiler and the runtime only (.github/scripts/cuda-windows.ps1). Built here, not run on a GPU. A rehearsal takes the compiled kernels from the Actions cache.
   # (windows-2022: its Visual Studio 2022 is the host compiler CUDA 13.0 and 12.9 list; windows-latest has Visual Studio 2026, whose STL asks for CUDA 13.4 or newer)
   engine-windows-exe:
-    name: Engine windows-x86_64 (build)
+    name: Engine windows-x86_64 (build, ${{ matrix.kind }})
     needs: [plan, kernels, kernels-amd]
     if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [full, core]
     runs-on: windows-2022
     timeout-minutes: 100
     permissions:
@@ -923,6 +1029,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
       AMD: ${{ needs.plan.outputs.amd }}
+      KIND: ${{ matrix.kind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -964,36 +1071,31 @@ jobs:
           if ($env:AMD -eq 'true') { $many = 15; $env:GLYD_HIP = 'also'; $env:GLYD_HIP_ARCHS = 'gfx10-3-generic gfx11-generic gfx12-generic' }
           if (@(Get-ChildItem .fatbin\*.fatbin).Count -ne $many) { throw "not the $many packages of kernels" }
           $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin'
+          # (core: the program with none of the packages of kernels inside but the SHA-256 of each: docs/backends.md)
+          if ($env:KIND -eq 'core') { $env:GLYD_ENGINE_CORE = '1' }
           cargo build --release --locked -p glyd --features engine --bin glyd
           if ($LASTEXITCODE) { throw 'cargo build glyd failed' }
-          # (the notification area's icon beside it, a program of its own: glyd tray, docs/tray.md)
-          cargo build --release --locked -p glyd-tray
-          if ($LASTEXITCODE) { throw 'cargo build glyd-tray failed' }
-          # the packages of kernels as the release's files, and the core program, which has none of them inside but the SHA-256 of each (docs/backends.md)
-          New-Item -ItemType Directory -Force kept | Out-Null
-          Copy-Item target\release\glyd.exe kept\glyd.exe
-          & .\kept\glyd.exe backend export packages
-          if ($LASTEXITCODE) { throw 'glyd backend export failed' }
-          $env:GLYD_ENGINE_CORE = '1'
-          cargo build --release --locked -p glyd --features engine --bin glyd
-          if ($LASTEXITCODE) { throw 'cargo build of the core glyd failed' }
-          Copy-Item target\release\glyd.exe kept\glyd-core.exe
-          Copy-Item kept\glyd.exe target\release\glyd.exe
-          Copy-Item kept\glyd-core.exe target\release\glyd-core.exe
-          $env:GLYD_BACKENDS = Join-Path $PWD 'taken'
-          & .\kept\glyd-core.exe backend install packages
-          if ($LASTEXITCODE) { throw 'the core program did not take the packages' }
-          if (@(Get-ChildItem taken\*.fatbin).Count -ne $many) { throw "the core program did not take $many packages" }
-          Get-ChildItem target\release\glyd.exe, target\release\glyd-core.exe | Select-Object FullName, Length
+          New-Item -ItemType Directory -Force made | Out-Null
+          if ($env:KIND -eq 'core') { Copy-Item target\release\glyd.exe made\glyd-core.exe }
+          else {
+            Copy-Item target\release\glyd.exe made\glyd.exe
+            # (the notification area's icon beside it, a program of its own: glyd tray, docs/tray.md)
+            cargo build --release --locked -p glyd-tray
+            if ($LASTEXITCODE) { throw 'cargo build glyd-tray failed' }
+            Copy-Item target\release\glyd-tray.exe made\glyd-tray.exe
+            # the packages of kernels as the release's files
+            & .\made\glyd.exe backend export packages
+            if ($LASTEXITCODE) { throw 'glyd backend export failed' }
+            if (@(Get-ChildItem packages\*.tar.gz).Count -ne $many) { throw "not $many packages" }
+          }
+          Get-ChildItem made | Select-Object FullName, Length
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: glyd-exe-windows
-          path: |
-            target/release/glyd.exe
-            target/release/glyd-core.exe
-            target/release/glyd-tray.exe
+          name: glyd-exe-windows-${{ matrix.kind }}
+          path: made/*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.kind == 'full'
         with:
           name: engine-bundle-packages-windows
           path: packages/*.tar.gz
@@ -1071,17 +1173,30 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: glyd-exe-windows
+          pattern: glyd-exe-windows-*
           path: target/release
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-bundle-packages-windows
+          path: packages
       - name: Check (the program starts; the system's DLLs alone), the zip, and install.ps1 on it
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           SEMVER: ${{ needs.plan.outputs.semver }}
+          AMD: ${{ needs.plan.outputs.amd }}
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = 'target\release\glyd.exe'
           & $exe --version
           if ($LASTEXITCODE) { throw 'glyd.exe does not start' }
+          # (the core program takes every package of the full one, by the SHA-256 it was built with; in a folder of this check's own)
+          $many = if ($env:AMD -eq 'true') { 15 } else { 12 }
+          $env:GLYD_BACKENDS = Join-Path $PWD 'taken'
+          & .\target\release\glyd-core.exe backend install packages
+          if ($LASTEXITCODE) { throw 'the core program did not take the packages' }
+          if (@(Get-ChildItem taken\*.fatbin).Count -ne $many) { throw "the core program did not take $many packages" }
+          Remove-Item Env:GLYD_BACKENDS
           # imports: the system's DLLs only (the C runtime is linked in: .cargo/config.toml)
           # (pdh, combase and powrprof: the performance counters, COM's base and the power settings, which `glyd cluster` reads the machine's load through; all are Windows' own)
           # (dumpbin of the Visual Studio vswhere finds, the 64-bit host's: Visual Studio 2022 lives under Program Files, not Program Files (x86))
@@ -1326,9 +1441,9 @@ jobs:
     # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
     # nothing, takes the build's files as they are, and runs pinned actions only. docs/verify-releases.md says how to check them.
     name: Sign the CLI's files
-    needs: [plan, promote, cli, glyd-code]
+    needs: [plan, promote, cli, cli-mac, glyd-code]
     # (the files: the candidate's, or this run's. The jobs of the other way are skipped, so each job from here on names the results it needs)
-    if: ${{ !cancelled() && (needs.promote.result == 'success' || needs.cli.result == 'success' && needs.glyd-code.result == 'success') }}
+    if: ${{ !cancelled() && (needs.promote.result == 'success' || needs.cli.result == 'success' && needs.cli-mac.result == 'success' && needs.glyd-code.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

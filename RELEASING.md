@@ -34,7 +34,8 @@ are dry runs. **The tag's run** publishes those files and builds none: it goes f
      very commit and passed, that every job of it but the GPU machine's install check ran on GitHub's machines, and that the build
      provenance GitHub signed for that run names exactly these files with these sha256. Otherwise the release stops there.
 2. **build** (the candidate; not in the tag's run after it): the GPU kernels, one job for each generation of GPU, compiled once for every system; then the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
-   engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the zip
+   engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels; the program with every package of kernels and the core one side by side), the Mac's
+   program with the engine beside its compression program, and the Windows x86_64 zip; each checked where it was built, the zip
    installed, and the wheels by `cargo xtask wheel-check` (what PyPI takes, RECORD's digests, the program against the wheel's tag), with
    no Python.
 3. **sign**, in both runs: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
