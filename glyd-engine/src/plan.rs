@@ -4367,6 +4367,18 @@ pub struct Planned {
     pub recognised: bool,
 }
 
+impl Planned {
+    /// What the chosen plan's load commits of Windows' memory for programs, and that memory as it is (`room::of_a_plan`): of this computer's own plan alone.
+    pub(crate) fn programs(&self, a: &crate::args::Args) -> Option<(u64, crate::room::Programs)> {
+        if a.has("machine") || a.has("cluster") {
+            return None;
+        }
+        let load = self.plan.chosen.as_ref()?.load.as_ref()?;
+        let main = sizing_inputs(a, &self.machine, true).map(|(main, ..)| (main as i32, self.machine.devices[main].free));
+        crate::room::of_a_plan(load, main)
+    }
+}
+
 // ---- a release given by its files ------------------------------------------------------------------------------------------------------------------------------------------
 
 /// A release given to the planner by its files rather than looked for on this computer or the Hub: its name as `fit` takes it (ORG/NAME), its config.json,
@@ -5200,6 +5212,10 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         s += &l.text();
     }
     s += &host_text(p, &f.machine, f.margin);
+    if let Some((need, programs)) = f.programs(a) {
+        v["windows_memory"] = programs.json(need);
+        s += &programs.line(need);
+    }
     if let Some(l) = &load {
         s += &format!("Load mode {}: {}.\n", mode.name(), l.text());
     }
