@@ -5,7 +5,7 @@
 # says that the model runs on the Metal backend, tests/clients/small_check.py's checks pass, the second start of a lossy level packs nothing, and with
 # --exact-replies four replies made at once are each the reply alone. Then a model with a kind of layer that Metal does not have: its start says which, in
 # one line, that it runs on the processor, and it answers there; and `--device metal` refuses it. Then small models that read images at penguin, held by
-# tests/clients/image_check.py as on an NVIDIA GPU, and with --exact-replies, which leaves the tower off; a clip of audio is refused in words.
+# tests/clients/image_check.py as on an NVIDIA GPU, and with --exact-replies, each reply the same alone and among others; a clip of audio is refused in words.
 # usage: ci_serve_mac.sh ENGINE [CASE...]     env PORT (8355), SEEING (the cases of the images' part)
 set -euo pipefail
 E=$1
@@ -26,12 +26,12 @@ levels="kestrel linnet wren"
 done_=0
 
 # served NAME DIR:LEVEL DEVICE [FLAG...]: the server started with FLAGs, the checks against it, its log in $log; 1 where one failed. DEVICE `eyes`: the
-# images' checks on the Metal device; `closed`: those of a model whose tower is left off.
+# images' checks on the Metal device; `same`: those of its replies with --exact-replies.
 served() {
     local name=$1 model=$2 device=$3 server up=0 status=0 exact="" ctx=1024
     shift 3
     case " $* " in *" --exact-replies "*) exact=exact ;; esac
-    case $device in eyes | closed) ctx=2048 ;; esac
+    case $device in eyes | same) ctx=2048 ;; esac
     # (Unlimited OCR's crops: up to 3,793 tokens a picture)
     case $name in unlimited-vl*) ctx=8192 ;; esac
     log="$tmp/serve-$name.log"
@@ -47,7 +47,7 @@ served() {
         # shellcheck disable=SC2086
         case $device in
             eyes) python3 "$here/tests/clients/image_check.py" see "http://127.0.0.1:$PORT" "${model%:*}" deaf || status=1 ;;
-            closed) python3 "$here/tests/clients/image_check.py" text "http://127.0.0.1:$PORT" exact || status=1 ;;
+            same) python3 "$here/tests/clients/image_check.py" exact "http://127.0.0.1:$PORT" "${model%:*}" deaf || status=1 ;;
             *) python3 "$here/tests/clients/small_check.py" "http://127.0.0.1:$PORT" "$device" $exact || status=1 ;;
         esac
     else
@@ -108,8 +108,8 @@ for c in $SEEING; do
     grep -q "runs on the Metal backend of the" "$log" || failed "$c: the start does not say that it runs on the Metal backend"
     grep "^images: " "$log" || failed "$c: the start does not say how it reads images"
     ! grep -q "^images: off" "$log" || failed "$c: images are off"
-    served "$c-exact" "$tmp/$c:penguin" closed --exact-replies || failed "$c with --exact-replies: failed"
-    grep -q "^images: off with --exact-replies" "$log" || failed "$c: serve --exact-replies did not say that the tower is off"
+    served "$c-exact" "$tmp/$c:penguin" same --exact-replies || failed "$c with --exact-replies: failed"
+    ! grep -q "^images: off" "$log" || failed "$c with --exact-replies: images are off"
     seen=$((seen + 1))
     rm -rf "${tmp:?}/$c" "$tmp/cache"
 done

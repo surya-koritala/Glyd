@@ -25,7 +25,7 @@
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
 # Ollama's `images`; for Muse Spark's, clips of audio too (its audio tower on two clips, one resampled from 16 kHz; then `input_audio` and
 # `audio_url` parts and Ollama's `images` carrying a clip, a clip's tokens between its marks, MP3 and a clip past its bound refused); and
-# `serve --exact-replies`, which leaves a model's towers off and serves its text, an image or a clip refused in words. Then a model that reads text alone (the `granite`
+# `serve --exact-replies`: requests with images, clips and text alone, each the same tokens and log-probabilities by itself and among the others. Then a model that reads text alone (the `granite`
 # case): an image is refused in words. No release is downloaded and no picture fetched: the pictures are made by the check and sent as
 # data: URLs.
 # usage: ci_serve_images.sh ENGINE     env PORT (8354)
@@ -42,13 +42,15 @@ python3 "$here/tests/clients/image_check.py" make "$tmp/img"
 
 # serve DIR, then the check's mode against it
 served() {
-    local c=$1 mode=$2 log="$tmp/serve-$1.log" server up=0 status=0 ctx=2048
+    local c=$1 mode=$2 log="$tmp/serve-$1.log" server up=0 status=0 ctx=2048 users=2
     shift 2
     # (Unlimited OCR's crops: up to 3,793 tokens a picture)
     case $c in unlimited-vl | unlimited2-vl) ctx=8192 ;; esac
+    # (the replies among others: four at a time)
+    [ "$mode" = exact ] && users=4
     # (SERVE_FLAGS: more flags of serve, --exact-replies)
     # shellcheck disable=SC2086
-    "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx "$ctx" --users 2 ${SERVE_FLAGS:-} > "$log" 2>&1 &
+    "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx "$ctx" --users "$users" ${SERVE_FLAGS:-} > "$log" 2>&1 &
     server=$!
     for _ in $(seq 1 150); do
         if curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null; then up=1; break; fi
@@ -87,12 +89,12 @@ for c in lfm3-vl granite-vision docling-vl cosmos-vl inkling2-vl step5-vl dots-v
     if [ "$c" = muse ]; then
         grep -q "^audio: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads audio"; tail -40 "$tmp/serve-$c.log"; exit 1; }
     fi
-    # (exact replies: a prompt's image and clip rows are not held to the bit, so `serve --exact-replies` leaves the towers off, says so at its start and
-    # serves text exactly: an image and a clip are refused 400 on every API, in words that name the flag, and a text request is answered)
-    SERVE_FLAGS=--exact-replies served "$c" text exact
-    grep -q "^images: off with --exact-replies" "$tmp/serve-$c.log" && grep -q "^Exact replies" "$tmp/serve-$c.log" \
-        || { echo "$c: serve --exact-replies did not say the towers are off and the mode is on"; tail -20 "$tmp/serve-$c.log"; exit 1; }
-    echo "ok   $c with --exact-replies: text served exactly, images and clips refused in words"
+    # (exact replies: a request with an image or a clip is the same tokens and log-probabilities alone, beside others, arriving while others are answered and
+    # asked again; the start says that the mode is on and how images are read)
+    SERVE_FLAGS=--exact-replies served "$c" exact "$tmp/$c"
+    grep -q "^images: " "$tmp/serve-$c.log" && ! grep -q "^images: off" "$tmp/serve-$c.log" && grep -q "^Exact replies" "$tmp/serve-$c.log" \
+        || { echo "$c: serve --exact-replies did not say that it reads images and that the mode is on"; tail -20 "$tmp/serve-$c.log"; exit 1; }
+    echo "ok   $c with --exact-replies: replies to images the same alone and among others"
 done
 echo "== granite (text alone)"
 "$E" logitsmodel granite "$tmp/granite" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
