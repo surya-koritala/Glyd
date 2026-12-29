@@ -3724,7 +3724,7 @@ fn catalog_service_survives_failure_and_retains_pins_on_drain_and_restart() {
 
 /// The ports `up` and `join` of up to five machines use from their base: every machine's own, and
 /// its data ports, one a session (`up::data_port`).
-#[cfg(feature = "test-backend")]
+#[cfg(all(feature = "test-backend", unix))]
 const UP_PORTS: u32 = 100 + 5 * 16;
 /// ... and those of two machines that run one model more, whose data ports come after eight
 /// machines' of the first.
