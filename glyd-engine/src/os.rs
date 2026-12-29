@@ -381,7 +381,7 @@ pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -
 
 #[cfg(windows)]
 pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
-    win::inherited(std::os::windows::io::AsRawSocket::as_raw_socket(l) as *mut std::ffi::c_void, || c.spawn())
+    win::inherited(l, || c.spawn())
 }
 
 /// The number `l` has in a program that `spawn_holding` started with it.
@@ -784,9 +784,10 @@ pub mod win {
         out
     }
 
-    /// `spawn` run while `handle` is one that a process started now gets too.
-    pub fn inherited<T>(handle: *mut c_void, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    /// `spawn` run while `socket` is one that a process started now gets too.
+    pub fn inherited<T>(socket: &impl std::os::windows::io::AsRawSocket, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         const HANDLE_FLAG_INHERIT: u32 = 1;
+        let handle = socket.as_raw_socket() as *mut c_void;
         // SAFETY: a handle of this process's own, open here until after the start; the call changes a flag of it.
         if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
             return Err(std::io::Error::last_os_error());

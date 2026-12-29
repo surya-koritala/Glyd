@@ -83,8 +83,6 @@ pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
 pub(crate) use rows::BLOCK_ROWS;
-#[cfg(target_os = "macos")]
-pub(crate) use rows::MEDIA_OFF_EXACT;
 pub(crate) use rows::{
     by_cost_asked, free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, takes_every_guess, twelve_bit_rings, unplanned, HeadRoom,
     SeqRoom, StepRoom,
