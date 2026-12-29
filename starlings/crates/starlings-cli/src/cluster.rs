@@ -2,13 +2,14 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use starlings_protocol::{ClusterId, NodeId, Version};
 use starlings_security::{
-    Authority, Identity, Invitation, PrivateDir, Role, StateLock, admin_call,
+    Authority, Identity, Invitation, OwnNode, PrivateDir, Role, StateLock, admin_call,
 };
 use std::{
     ffi::OsString,
     io::{Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
+    time::Instant,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -975,6 +976,128 @@ fn init(paths: Paths, addresses: Vec<SocketAddr>) -> Result<()> {
     }
     output
 }
+/// A cluster that `state` coordinates at `listen`, made with the nodes `own` of this machine as its
+/// members, each with its state directory: all that `init`, and `invite`, `prepare`, `approve`,
+/// `join` and `permissions` for each of them, would leave, before a daemon runs. `config.json` of
+/// the coordinator is written last: without it this was cut short, and nothing was started from
+/// any of the directories. The nodes, in the order of `own`.
+pub(crate) fn found(
+    state: &Path,
+    listen: SocketAddr,
+    own: Vec<(PathBuf, OwnNode)>,
+) -> Result<Vec<String>> {
+    let paths = |state: &Path| Paths {
+        state: state.into(),
+        cache: state.join("cache"),
+    };
+    let unused = |paths: &Paths| -> Result<StateLock> {
+        let lock = paths.lock_new()?;
+        match ["config.json", "pending.json", "left.json"]
+            .iter()
+            .any(|name| paths.state.join(name).exists())
+        {
+            true => Err("ALREADY_INITIALIZED: use a separate state directory".into()),
+            false => Ok(lock),
+        }
+    };
+    let coordinator = paths(state);
+    let lock = unused(&coordinator)?;
+    finished(state, "authority.json")?;
+    coordinator.cache()?;
+    let (dirs, own): (Vec<_>, Vec<_>) = own.into_iter().unzip();
+    let began = Instant::now();
+    let (authority, identities) = Authority::create_with(state, &own, |_| ()).map_err(security)?;
+    crate::disk::took(6, began.elapsed());
+    let config = |identity: &Identity, cache_dir| Config {
+        version: Version,
+        role: identity.role(),
+        cluster: identity.cluster(),
+        node: identity.node(),
+        listen: None,
+        additional_listen: Vec::new(),
+        routes: Vec::new(),
+        source: None,
+        at: None,
+        cache_dir,
+    };
+    for (dir, identity) in dirs.iter().zip(&identities) {
+        let node = paths(dir);
+        let lock = unused(&node)?;
+        node.cache()?;
+        authority
+            .save_own(lock.directory(), identity, listen, crate::app::release())
+            .map_err(security)?;
+        config(identity, node.cache).save(lock.directory())?;
+    }
+    Config {
+        listen: Some(listen),
+        ..config(authority.identity(), coordinator.cache)
+    }
+    .save(lock.directory())?;
+    Ok(identities.iter().map(|i| i.node().to_string()).collect())
+}
+/// Takes away what `found` left in `state` and the directories `own` where it was cut short: only
+/// what it writes, and only where the coordinator has no `config.json`, before which nothing is
+/// started from them. Whether there was such a setup; an error where one is being made now, or
+/// where anything else is in one of them, and then nothing is taken away.
+pub(crate) fn clear_unfinished(state: &Path, own: &[PathBuf]) -> Result<bool> {
+    const WRITES: [&str; 11] = [
+        "authority.json",
+        "bootstrap.json",
+        "cache",
+        "config.json",
+        "coordinator.json",
+        "daemon.lock",
+        "enrollment.sqlite",
+        "enrollment.sqlite-journal",
+        "identity.json",
+        "ready.json",
+        "runtime.lock",
+    ];
+    if !state.exists() || state.join("config.json").exists() {
+        return Ok(false);
+    }
+    // (the coordinator's last: a removal cut short is done again)
+    let parts: Vec<&Path> = (own.iter().map(PathBuf::as_path))
+        .filter(|part| part.exists())
+        .chain([state])
+        .collect();
+    let mut locks = Vec::new();
+    for part in &parts {
+        locks.push(StateLock::acquire(part).map_err(security)?);
+    }
+    if state.join("config.json").exists() {
+        return Ok(false);
+    }
+    let mut files = Vec::new();
+    for part in &parts {
+        for entry in std::fs::read_dir(part).map_err(storage)? {
+            let entry = entry.map_err(storage)?;
+            let name = entry.file_name();
+            let name = name.to_str().unwrap_or_default();
+            let ours = WRITES.contains(&name)
+                || (name.starts_with(".private-fs-") && name.ends_with(".tmp"));
+            let empty = || std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.next().is_none());
+            let folder = entry.file_type().map_err(storage)?.is_dir();
+            if !ours || folder != (name == "cache") || (folder && !empty()) {
+                return Err(format!("{} is not of a setup", entry.path().display()));
+            }
+            files.push((entry.path(), folder));
+        }
+    }
+    drop(locks);
+    for (path, folder) in files {
+        match folder {
+            true => std::fs::remove_dir(path),
+            false => std::fs::remove_file(path),
+        }
+        .map_err(storage)?;
+    }
+    for part in parts {
+        std::fs::remove_dir(part).map_err(storage)?;
+    }
+    Ok(true)
+}
 /// The key this machine asks to join `cluster` with, made where it has none yet.
 fn pending(paths: &Paths, cluster: starlings_protocol::ClusterId) -> Result<Identity> {
     let lock = paths.lock_new()?;
@@ -1313,6 +1436,42 @@ pub fn mark_left(directory: &PrivateDir, config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// What a cut-short `found` left is taken away and made again; a coordinator that was made, and
+    /// a directory with anything else in it, stay as they are.
+    #[test]
+    fn an_unfinished_cluster_is_cleared_and_nothing_else_is() {
+        let temp = crate::private_tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (state, node) = (root.join("coordinator"), root.join("stage0"));
+        let own = [node.clone()];
+        let clear = || super::clear_unfinished(&state, &own);
+        let found = || {
+            let role = super::Role::Worker;
+            let scopes = vec![starlings_security::every_model()];
+            let one = super::OwnNode { role, scopes };
+            let at = "127.0.0.1:9741".parse().unwrap();
+            super::found(&state, at, vec![(node.clone(), one)])
+        };
+        assert_eq!(clear(), Ok(false));
+        assert_eq!(found().unwrap().len(), 1);
+        assert_eq!(clear(), Ok(false));
+        assert!(found().unwrap_err().contains("ALREADY_INITIALIZED"));
+        assert!(node.join("identity.json").exists());
+        std::fs::remove_file(state.join("config.json")).unwrap();
+        for other in [node.join("notes.txt"), state.join("cache/model")] {
+            std::fs::write(&other, b"mine").unwrap();
+            assert!(clear().unwrap_err().contains("is not of a setup"));
+            assert!(state.join("authority.json").exists() && node.join("identity.json").exists());
+            std::fs::remove_file(other).unwrap();
+        }
+        let held = super::StateLock::acquire(&state).unwrap();
+        assert!(clear().unwrap_err().contains("PROFILE_IN_USE"));
+        drop(held);
+        assert_eq!(clear(), Ok(true));
+        assert!(!state.exists() && !node.exists());
+        found().unwrap();
+    }
+
     /// A machine's own words in a list are printed as a list, and write nothing to the terminal.
     #[test]
     fn an_answer_writes_nothing_to_the_terminal() {

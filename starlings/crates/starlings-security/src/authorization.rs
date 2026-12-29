@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
-const MAX_SCOPES: usize = 32;
+pub(crate) const MAX_SCOPES: usize = 32;
 pub(crate) const OVERLAP_SECONDS: i64 = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

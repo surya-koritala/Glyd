@@ -51,7 +51,7 @@ pub use authorization::{
 };
 pub use enrollment::{
     ApprovedEnrollment, Authority, EnrollmentReader, Identity, Invitation, InvitationIssuer,
-    PendingEnrollment, Role, Trust,
+    OwnNode, PendingEnrollment, Role, Trust,
 };
 pub use private_fs::PrivateDir;
 use serde::{Serialize, de::DeserializeOwned};
