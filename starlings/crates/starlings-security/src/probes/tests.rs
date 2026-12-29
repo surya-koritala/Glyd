@@ -176,6 +176,7 @@ fn authenticated_real_transfers_do_not_consume_the_persistent_heartbeat_slot() {
                 thread::sleep(Duration::from_millis(1));
             }
         });
+        assert!(!authority.test_given());
         let mut observation = measure(
             &route,
             &worker,
@@ -185,6 +186,7 @@ fn authenticated_real_transfers_do_not_consume_the_persistent_heartbeat_slot() {
         )
         .unwrap();
         let server_report = server.join().unwrap();
+        assert!(authority.test_given(), "a measurement counts");
         let server_report = &server_report.report;
         let report = observation.current(&registry.fence()).unwrap();
         let inputs = observation

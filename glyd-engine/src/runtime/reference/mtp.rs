@@ -444,6 +444,7 @@ mod tests {
             gate: None,
             head_mix: 0,
             mix_whole: false,
+            kept: false,
         };
         let mlp = Mlp {
             act: Act::Silu,

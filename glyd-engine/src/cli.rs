@@ -2681,6 +2681,8 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         (input.read_line(&mut line).unwrap_or(0) > 0).then_some(line)
     };
     let styled = term::styled(tty);
+    // (the speed under each answer: hidden from a person until /speed asks for it; a script that talks through a pipe reads it as before)
+    let mut speed = !tty;
     loop {
         let Some(typed) = read("> ") else {
             eprintln!(); // (Ctrl-D leaves the prompt's line)
@@ -2697,6 +2699,11 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             Line::Think => {
                 thinking = if thinking == Some(false) { None } else { Some(false) };
                 eprintln!("Thinking {}.", if thinking == Some(false) { "off" } else { "on" });
+                continue;
+            }
+            Line::Speed => {
+                speed = !speed;
+                eprintln!("The speed under each answer: {}.", if speed { "shown" } else { "hidden" });
                 continue;
             }
             Line::Help => {
@@ -2747,12 +2754,13 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         match ended {
             Some(Ok(o)) => {
                 let secs = t0.elapsed().as_secs_f64();
-                eprintln!(
-                    "({} tokens, {:.1} tokens/s{})",
-                    o.completion_tokens,
-                    o.completion_tokens as f64 / secs,
-                    if abort.load(Ordering::Relaxed) { ", stopped" } else { "" }
-                );
+                let stopped = abort.load(Ordering::Relaxed);
+                match term::speed(o.completion_tokens, secs, stopped).filter(|_| speed) {
+                    Some(line) => eprintln!("{line}"),
+                    // (an answer that Ctrl-C ended says so all the same)
+                    None if stopped => eprintln!("(stopped)"),
+                    None => {}
+                }
                 let (used, length) = (o.prompt_tokens + o.completion_tokens, o.finish == crate::sched::Finish::Length);
                 if said.trim().is_empty() {
                     messages.pop();
@@ -6139,13 +6147,13 @@ mod tests {
     /// else it says why as before.
     #[test]
     fn a_mac_says_why_a_model_runs_on_its_processor() {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/headers/Unlimited-OCR-2.json")).unwrap();
         let h: serde_json::Value = serde_json::from_str(&text).unwrap();
         let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
         let lacks = crate::runtime::metal::takes::runs_all(&crate::runtime::describe::describe_config(&c).unwrap()).unwrap_err().msg;
         let line = on_the_cpu_line("m", Some(&lacks), "no GPU was found");
         assert!(line.starts_with("m runs on the processor, which is slower: a Mac's GPU does not run "), "{line}");
-        assert!(line.matches("several routers").count() == 1 && line.ends_with('.') && !line.contains('\n'), "{line}");
+        assert!(line.matches("an indexer by the entmax of its blocks").count() == 1 && line.ends_with('.') && !line.contains('\n'), "{line}");
         assert!(!line.contains("no GPU was found"), "{line}");
         assert!(on_the_cpu_line("m", None, "no GPU was found").ends_with("(no GPU was found)."));
     }

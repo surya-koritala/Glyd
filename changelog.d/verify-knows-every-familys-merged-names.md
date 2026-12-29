@@ -1,1 +1,0 @@
-- `glyd verify` takes the packs that glyd makes of Cosmos, Inkling, Ricursive and Step models at kestrel, linnet and wren. It refused them before, as if they were damaged ("tensors are not its own"). The packs were right, and nothing has to be downloaded or compressed again.

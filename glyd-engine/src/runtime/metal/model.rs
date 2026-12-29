@@ -8,16 +8,17 @@
 use super::gpu::{cache_rows, Buf, Gpu, HeadRule};
 use super::launch::Stretch;
 use super::memory::Memory;
-use super::program::{every_expert, lower, Around, Batch, Block, Many, NormW, Place, Roles, Scratch, Seen, X};
+use super::program::{every_expert, lower, Around, Batch, Block, Many, NormW, Place, Roles, Scratch, Seen, ENTRY, X};
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
+use super::sight::{Pictures, Sight};
 use super::STATE_SETS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
 use crate::runtime::describe::Source;
-use crate::runtime::kinds::{Body, Collapse, Mixer, ModelDesc, Norm, Rounding};
+use crate::runtime::kinds::{Between, Body, Collapse, Ffn, Mixer, ModelDesc, Norm, Rounding};
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
 use crate::sched::{Finish, Launched, ModelStep, PrefillJob, Reply, Row, Sample, Samples};
@@ -141,6 +142,8 @@ struct Seq {
     index: Vec<Buf>,
     text: Vec<u32>,
     states: States,
+    /// Its prompt's pictures (`ModelStep::images`).
+    pictures: Pictures,
 }
 
 /// The states of a sequence's recurrent layers, each block's one after another, at three of its positions: a pass reads the states of the sequence's end (`now`)
@@ -261,6 +264,9 @@ pub struct MetalModel {
     pub cut: Cut,
     /// What a pass runs before the first block and after the last.
     around: Around,
+    /// How the model reads pictures; None: text alone. Those the next reply's prompt has (`Gen::see`).
+    sight: Option<Sight>,
+    next_images: Vec<Arc<crate::vision::Image>>,
     blocks: Vec<Block>,
     /// The n-gram memories, each block's and the embedding's.
     memories: Vec<Memory>,
@@ -291,31 +297,52 @@ pub struct MetalModel {
     cost: super::PassCost,
 }
 
-/// A block a pass of the GPU runs, in order: which of the blocks held, whether the residual goes through the final norm before it (the first block of a
-/// looped run's later pass, `Between::FinalNorm`), which of a sequence's keys and values it reads (`Seq::kv`), and where its states and its index caches begin
+/// A block a pass of the GPU runs, in order: which of the blocks held, what the residual goes through before it (the first block of a looped
+/// run's pass), which of a sequence's keys and values it reads (`Seq::kv`), and where its states and its index caches begin
 /// among the sequence's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Step {
     block: usize,
-    renorm: bool,
+    before: Before,
     kv: usize,
     states: usize,
     index: usize,
+    /// The first of the index caches of the block whose it reads, and how many.
+    other: (usize, usize),
 }
 
-/// The steps of `order` (each a block and whether the residual is normed before it): each pass of a block has keys and values, and states, of its own; an attention
+/// What the residual goes through before the first block of a looped run's pass: nothing; the final norm (`Between::FinalNorm`, a later pass's); or the final
+/// norm and the run's normed entry added, which the first pass's start takes (`Between::FinalNormPlusEntry`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Nothing,
+    Norm,
+    Enter,
+    Again,
+}
+
+/// The steps of `order` (each a block and what the residual goes through before it): each pass of a block has keys and values, and states, of its own; an attention
 /// that shares an earlier block's reads those of the block's last pass before it.
-fn steps(order: impl Iterator<Item = (usize, bool)>, blocks: &[Block]) -> Result<Vec<Step>> {
-    let (mut kv, mut states, mut index, mut last) = (0, 0, 0, std::collections::HashMap::new());
+fn steps(order: impl Iterator<Item = (usize, Before)>, blocks: &[Block]) -> Result<Vec<Step>> {
+    let (mut kv, mut states, mut index) = (0, 0, 0);
+    let (mut last, mut pools) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     order
-        .map(|(block, renorm)| {
+        .map(|(block, before)| {
             let b = &blocks[block];
             let at = match b.kv_from {
                 Some(j) => *last.get(&j).ok_or_else(|| Error(format!("block {block}: no keys and values in block {j}, which it shares")))?,
                 None => kv,
             };
-            let step = Step { block, renorm, kv: at, states, index };
+            let other = match b.index_from {
+                Some(j) => {
+                    let at = *pools.get(&j).ok_or_else(|| Error(format!("block {block}: no closed pools in block {j}, which it reads")))?;
+                    (at, blocks[j].index.len())
+                }
+                None => (0, 0),
+            };
+            let step = Step { block, before, kv: at, states, index, other };
             last.insert(block, at);
+            pools.insert(block, index);
             kv += b.kv.is_some() as usize;
             states += b.states.len();
             index += b.index.len();
@@ -341,14 +368,16 @@ impl MetalModel {
         held: Weights,
         layers: Option<(usize, usize)>,
     ) -> Result<(MetalModel, Vec<(String, usize)>)> {
-        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
+        let (mut d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
         let what = |e: Error| e.context(&format!("{label}: the Metal backend"));
+        let map = super::memory::token_map(&mut d, dir).map_err(what)?;
         let cut = match layers {
             Some((a, b)) => Cut::of(a, b, block_layers(&d).map_err(what)?.last().map_or(0, |l| l + 1)).map_err(what)?,
             None => Cut::WHOLE,
         };
         let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        let src = crate::runtime::reference::model::described_source(&ck, &d);
+        let stored = crate::runtime::reference::model::described_source(&ck, &d);
+        let src = |n: &str| if n == super::memory::TOKEN_MAP { map.as_ref().map(|m| (vec![m.len()], m.clone())) } else { stored(n) };
         let keep = keeps(&d, &cut).map_err(what)?;
         let (packed, layouts) = match held {
             Weights::Release => (std::collections::HashMap::new(), Vec::new()),
@@ -357,7 +386,49 @@ impl MetalModel {
         };
         let mut m = Self::from_parts_cut(gpu, &d, (&src, Some(&ck)), packed, ctx, cut).map_err(what)?;
         m.eos_of(dir, c);
+        if cut.whole() {
+            m.open_sight(dir, &d, &src);
+        }
         Ok((m, layouts))
+    }
+
+    /// The vision tower of the model `d` in `dir` opened, where it has one, and how its images are read told to the requests' threads (`vision::PREP`). One the
+    /// backend does not run leaves the model served for text, the reason said and added to the refusal of an image.
+    fn open_sight(&mut self, dir: &Path, d: &Described, src: Tensors) {
+        if let Some(why) = &d.blind {
+            return images_off(why);
+        }
+        match Sight::open(&self.gpu, dir, d, &|n, _| src(n)) {
+            Ok(None) => {}
+            Ok(Some(_)) if self.exact => {
+                eprintln!(
+                    "images: off with --exact-replies (a prompt's image rows are not held to the bit): text is served, a request with an image is refused"
+                );
+                crate::dynamic::set_media_off(crate::dynamic::MEDIA_OFF_EXACT.to_string());
+            }
+            Ok(Some(s)) => {
+                eprintln!("images: {}", s.prep.said());
+                let _ = crate::vision::PREP.set(s.prep.clone());
+                self.sight = Some(s);
+            }
+            Err(e) => images_off(&e.msg),
+        }
+    }
+
+    /// The eyes it reads pictures with, where it has them.
+    #[cfg(test)]
+    pub fn eyes(&self) -> Option<&Sight> {
+        self.sight.as_ref()
+    }
+
+    /// The sequence in `slot` begins with `prompt`, whose images are `images`, in order; none: a text.
+    fn pictures(&mut self, slot: usize, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
+        self.seqs[slot].pictures = match &self.sight {
+            Some(s) => s.sequence(&self.gpu, prompt, images, self.ctx)?,
+            None if images.is_empty() => Pictures::default(),
+            None => return Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string())),
+        };
+        Ok(())
     }
 
     /// The save in `dir` (a glyd-v7 directory: a lossy level's, kestrel's, linnet's or wren's, or penguin's) on the Apple GPU, its packs kept as they are
@@ -421,6 +492,10 @@ impl MetalModel {
         let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
         let src = |name: &str| n.tensor(name);
         let mut m = Self::from_parts_cut(gpu, &d, (&src, None), packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
+        // (its tower's convolution is stored with its axes in another order than a release's, which nothing here turns back)
+        if d.tower.is_some() || d.desc.vision.is_some() {
+            images_off("the vision tower of an MLX checkpoint is not read on a Mac's GPU; the model's release or a level of it reads images there");
+        }
         m.eos_of(dir, c);
         Ok((m, widths))
     }
@@ -587,22 +662,55 @@ impl MetalModel {
         if let (Some(g), true) = (&desc.embed.ngram, cut.first) {
             memories.push(Memory::of_embedding(g, dm, &d.extra, src, ck)?);
         }
-        let around = Around::of(&desc, Roles::new(&gpu, &own, &mut packed, src)?, cut.first, cut.last)?;
+        let mut around = Around::of(&desc, Roles::new(&gpu, &own, &mut packed, src)?, cut.first, cut.last)?;
+        around.enters = d.looped.is_some_and(|l| l.between == Between::FinalNormPlusEntry);
         // (each block's launches, its tensors read as they are made; a block of another block's keys names it by its place among those held)
         let first = (0..d.blocks.len()).position(held).unwrap_or(0);
         let mut blocks = Vec::with_capacity(desc.blocks.len());
         let layer_of: Vec<usize> = (0..d.blocks.len()).filter(|&i| held(i)).map(|i| of_layer[i]).collect();
+        // (the block that reads block `j`'s normed input: one register holds it until then, so no other block leaves its own between them)
+        let input_of = |i: usize| if let Body::Ffn(Ffn::Moe(m)) = &desc.blocks[i].body { m.input_of } else { None };
+        let reads_input = |j: usize| (j + 1..desc.blocks.len()).rev().find(|&i| input_of(i) == Some(j));
+        for (i, j) in (0..desc.blocks.len()).filter_map(|i| input_of(i).map(|j| (i, j))) {
+            if j >= i || held(i) != held(j) || (j + 1..i).any(|k| reads_input(k).is_some()) {
+                return err(format!("block {i}: it reads the normed input of block {j}, and another block's is held between them"));
+            }
+        }
         // (the choice a latent attention leaves for one after it that shares it: a list for every head, by blocks of so many positions)
-        let mut lent = None;
+        let (mut lent, mut made_by) = (None, None);
+        let mut runs: Option<(usize, (usize, usize))> = None;
         for (i, (b, roles)) in desc.blocks.iter().zip(&d.blocks).enumerate().filter(|(i, _)| held(*i)) {
             let what = |e: Error| e.context(&format!("block {i}"));
+            // (a compressed attention's parts that are another block's: its closed pools, the last choice made, the runs left to choose in)
+            let comp = if let Body::Mixer(Mixer::Compressed(c)) = &b.body { Some(c) } else { None };
+            let share = comp.and_then(|c| c.share.as_ref());
+            let pools = match share.and_then(|s| s.entries) {
+                Some(j) if !held(j) || j >= i => return err(format!("block {i}: it reads the closed pools of block {j}, which it does not hold")),
+                j => j.and_then(|j| blocks.get(j - first).and_then(|b: &Block| b.pools)),
+            };
             let at = Place {
                 after_parallel: i > 0 && desc.blocks[i - 1].residual == crate::runtime::kinds::Residual::Parallel,
                 layered: desc.embed.per_layer.map_or((0, 0), |l| (l.layers, l.dim)),
                 rows: Many::of(&desc, i),
                 ctx,
                 lent,
+                lends: reads_input(i).is_some(),
+                pools,
+                chosen: share.is_some_and(|s| s.picks.is_some() && s.picks == made_by),
+                runs: runs.filter(|r| share.and_then(|s| s.candidates) == Some(r.0)).map(|r| r.1),
             };
+            let chooses = match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => a.indexer.is_some(),
+                Body::Mixer(Mixer::Mla(a)) => a.indexer.as_ref().is_some_and(|x| !x.shared),
+                Body::Mixer(Mixer::Compressed(c)) => c.ratio > 0 && c.indexer.is_some() && share.is_none_or(|s| s.picks.is_none()),
+                _ => false,
+            };
+            if chooses {
+                made_by = Some(i);
+            }
+            if let (Some(c), Some((each, _))) = (comp, share.and_then(|s| s.publish)) {
+                runs = Some((i, (c.ratio, each)));
+            }
             // (what an n-gram memory's tables hold is the host's)
             let on_gpu: Vec<_> = roles.iter().filter(|(r, _)| r != "ngram" && r != "ngram_map").cloned().collect();
             if let Body::Ngram(n) = &b.body {
@@ -611,7 +719,17 @@ impl MetalModel {
             if let Body::Mixer(Mixer::Mla(a)) = &b.body {
                 lent = a.indexer.as_ref().and_then(|x| if x.shared { lent } else { Some((1, x.block.max(1))) });
             }
-            let mut made = lower(dm, b, at, Roles::new(&gpu, &on_gpu, &mut packed, src).map_err(what)?).map_err(what)?;
+            // (the router and the experts of an earlier block's that this one reads)
+            let bank = match &b.body {
+                Body::Ffn(Ffn::Moe(m)) => m.experts_from,
+                _ => None,
+            };
+            let bank = match bank {
+                Some(j) if !held(j) || j >= i => return err(format!("block {i}: it reads the experts of block {j}, which it does not hold")),
+                j => j.and_then(|j| blocks.get(j - first).and_then(|b: &Block| b.shared.as_ref())),
+            };
+            let mut made = lower(dm, b, at, Roles::new(&gpu, &on_gpu, &mut packed, src).map_err(what)?, bank).map_err(what)?;
+            made.index_from = made.index_from.map(|j| j - first);
             made.kv_from = match made.kv_from {
                 Some(j) if !held(j) => return err(format!("block {i}: it reads the keys of block {j}, which another stage holds")),
                 j => j.map(|j| j - first),
@@ -627,10 +745,16 @@ impl MetalModel {
             (true, None, e) => e.as_ref().map_or(0.0, Lin::work),
         };
         let run = match &d.looped {
-            None => steps((0..blocks.len()).map(|b| (b, false)), &blocks)?,
+            None => steps((0..blocks.len()).map(|b| (b, Before::Nothing)), &blocks)?,
             Some(l) => {
-                let normed = l.between == crate::runtime::kinds::Between::FinalNorm;
-                steps(d.order().into_iter().map(|(b, pass)| (b, normed && pass > 0 && b == l.blocks.0)), &blocks)?
+                let before = |b: usize, pass: usize| match l.between {
+                    _ if b != l.blocks.0 => Before::Nothing,
+                    Between::FinalNorm if pass > 0 => Before::Norm,
+                    Between::FinalNormPlusEntry if pass > 0 => Before::Again,
+                    Between::FinalNormPlusEntry => Before::Enter,
+                    _ => Before::Nothing,
+                };
+                steps(d.order().into_iter().map(|(b, pass)| (b, before(b, pass))), &blocks)?
             }
         };
         let mut cost = super::PassCost { params: head_w, attn: Vec::new() };
@@ -643,6 +767,8 @@ impl MetalModel {
             desc,
             cut,
             around,
+            sight: None,
+            next_images: Vec::new(),
             blocks,
             memories,
             run,
@@ -741,6 +867,7 @@ impl MetalModel {
             + self.around.bytes()
             + self.embed.as_ref().map_or(0, Lin::bytes)
             + self.head.as_ref().map_or(0, Lin::bytes)
+            + self.sight.as_ref().map_or(0, |s| s.tower.bytes())
     }
 
     /// Each layer's weights' bytes, its keys' and values' bytes a token (f32; every pass's of a looped run) and its recurrent states' (one set of them), by the
@@ -822,6 +949,7 @@ impl MetalModel {
             return err(format!("no slot {slot}"));
         }
         self.empty(slot);
+        self.seqs[slot].pictures = Pictures::default();
         Ok(())
     }
 
@@ -1054,6 +1182,10 @@ impl MetalModel {
         }
         // (each slot's keys and values, made the first time it runs)
         runs.iter().try_for_each(|r| self.make_caches(r.slot))?;
+        // (the pictures whose rows it is the first to reach)
+        if let Some(sight) = &self.sight {
+            runs.iter().try_for_each(|r| sight.read(&self.gpu, &mut self.seqs[r.slot].pictures, r.start, r.start + r.len))?;
+        }
         let pos: Vec<u32> = runs.iter().flat_map(|r| r.start..r.start + r.len).map(|p| p as u32).collect();
         let most = pos.iter().map(|&p| p as usize + 1).max().unwrap_or(1);
         // (and the states each run reads and writes, where the model has recurrent layers)
@@ -1127,6 +1259,23 @@ impl MetalModel {
         }
         let (f, s) = (&self.flights[now], &self.scratch);
         let g = self.gpu.clone();
+        // (each run's rows of the batch)
+        let rows: Vec<std::ops::Range<usize>> = runs
+            .iter()
+            .scan(0, |at, r| {
+                *at += r.len;
+                Some(*at - r.len..*at)
+            })
+            .collect();
+        // (set `set` of the pictures' rows to their tokens' rows of the residual, in their place or, `plus`, added)
+        let laid = |p: &mut super::gpu::Pass, set: usize, plus: bool| -> Result<()> {
+            let Some(sight) = &self.sight else { return Ok(()) };
+            for (r, rows) in runs.iter().zip(&rows) {
+                let of = sight.laid(&self.seqs[r.slot].pictures, set, r.start, r.len, rows.start)?;
+                of.iter().try_for_each(|l| l.launch(p, &s.regs[X], t * d, plus))?;
+            }
+            Ok(())
+        };
         let mut p = g.pass()?;
         p.written(written);
         p.exact(self.exact);
@@ -1137,24 +1286,33 @@ impl MetalModel {
             // (times the embedding's factor in bf16, as the reference)
             e.embed(&mut p, &f.token, &s.regs[X], t, crate::runtime::reference::bf16(self.desc.embed.scale))?;
         }
-        // (each run's rows of the batch)
-        let rows: Vec<std::ops::Range<usize>> = runs
-            .iter()
-            .scan(0, |at, r| {
-                *at += r.len;
-                Some(*at - r.len..*at)
-            })
-            .collect();
         // (block `at`'s rows of its n-gram memory, or the embedding's)
         let memo = |at: Option<usize>| self.memories.iter().position(|m| m.block == at).and_then(|i| f.memo.get(i));
         let batch = |runs, memo| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs, memo };
         if embed.is_some() {
+            let over = self.sight.as_ref().is_none_or(Sight::over_embeddings);
+            if over {
+                laid(&mut p, 0, false)?;
+            }
             self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new(), memo(None))))?;
+            if !over {
+                laid(&mut p, 0, false)?;
+            }
         }
         for step in &self.run {
-            // (a looped run's next pass: the residual through the final norm, in place)
-            if let (true, Some(fw)) = (step.renorm, &self.final_norm) {
-                fw.launch(&mut p, &s.regs[X], 0, &s.regs[X], 0, t)?;
+            // (a looped run's pass: the residual through the final norm, in place, and the run's entry, normed so, added)
+            if let (true, Some(fw)) = (step.before != Before::Nothing, &self.final_norm) {
+                let (x, entry) = (&s.regs[X], &s.regs[ENTRY]);
+                fw.launch(&mut p, x, 0, x, 0, t)?;
+                if step.before == Before::Enter {
+                    p.part(x, (d, 0), entry, (d, 0), t, d, false)?;
+                }
+                if step.before != Before::Norm {
+                    p.add_scaled(x, entry, t * d, 1.0)?;
+                }
+            }
+            if let Some(sight) = &self.sight {
+                sight.before(step.block).try_for_each(|set| laid(&mut p, set, true))?;
             }
             let block = &self.blocks[step.block];
             let mut seen = Vec::with_capacity(runs.len());
@@ -1166,8 +1324,10 @@ impl MetalModel {
                     Ok(Stretch { at: rows.start, tokens: r.len, from: two.0, to: two.1, fresh: r.start == 0 })
                 });
                 let index = q.index.get(step.index..step.index + block.index.len()).unwrap_or(&[]);
+                let other = q.index.get(step.other.0..step.other.0 + step.other.1).unwrap_or(&[]);
                 let (prompt, states) = (q.prompt.unwrap_or(ctx), states.collect::<Result<_>>()?);
-                seen.push(Seen { rows: rows.clone(), start: r.start, prompt, kv: q.kv.get(step.kv), states, index });
+                let turns = q.pictures.turns.as_ref();
+                seen.push(Seen { rows: rows.clone(), start: r.start, prompt, kv: q.kv.get(step.kv), states, index, turns, other });
             }
             let batch = batch(seen, memo(Some(step.block)));
             block.ops.iter().try_for_each(|o| o.launch(&mut p, s, &batch))?;
@@ -1373,11 +1533,10 @@ impl ModelStep for MetalModel {
         self.seqs[t] = dst;
         Ok(n)
     }
-    fn images(&mut self, _slot: i32, _prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
-        match images.is_empty() {
-            true => Ok(()),
-            false => Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string())),
-        }
+    fn images(&mut self, slot: i32, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
+        // (a model that runs one sequence is asked of the slot -1, its only one)
+        let s = if slot < 0 { 0 } else { self.slot(&[slot])? };
+        self.pictures(s, prompt, images)
     }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
         self.logits_of(self.landed, row)
@@ -1386,13 +1545,20 @@ impl ModelStep for MetalModel {
         for &p in pages {
             let s = self.slot(&[p])?;
             self.empty(s);
+            self.seqs[s].pictures = Pictures::default();
         }
         Ok(())
     }
 }
 
-/// What the Metal backend says of a prompt with images.
-pub const NO_IMAGES: &str = "the Metal backend reads text alone: a model's vision tower does not run on it yet";
+/// Images are off, and `why`: said as the model loads, and kept for the refusal of a request with an image.
+fn images_off(why: &str) {
+    eprintln!("images: off ({why}): text is served, a request with an image is refused");
+    crate::dynamic::set_media_off(format!(" ({why})"));
+}
+
+/// What a prompt with images is refused with where the model has no eyes here (`MetalModel::open_sight` said why as it loaded).
+pub const NO_IMAGES: &str = "this model reads text alone on this Mac's GPU";
 
 impl crate::conv::Gen for MetalModel {
     fn capacity(&self) -> usize {
@@ -1409,10 +1575,11 @@ impl crate::conv::Gen for MetalModel {
     }
 
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {
-        match images.is_empty() {
-            true => Ok(()),
-            false => err(NO_IMAGES),
+        if self.sight.is_none() && !images.is_empty() {
+            return Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string()));
         }
+        self.next_images = images;
+        Ok(())
     }
 
     fn own_speed(&self) -> bool {
@@ -1425,6 +1592,8 @@ impl crate::conv::Gen for MetalModel {
         }
         self.empty(0);
         self.seqs[0].prompt = Some(prompt.len());
+        let images = std::mem::take(&mut self.next_images);
+        self.pictures(0, prompt, &images)?;
         // (a greedy reply's next step is launched before the one it goes on from is waited for: it reads that one's token on the GPU)
         let greedy = o.params.greedy();
         let ahead = greedy && self.overlaps();
@@ -1566,6 +1735,7 @@ pub(crate) mod tests {
     enum Kept<'a> {
         Keys(&'a mut crate::runtime::reference::attention::KvCache, [usize; 2]),
         Latents(&'a mut crate::runtime::reference::mla::LatentCache, usize),
+        Window(&'a mut crate::runtime::reference::comp::CompState, usize),
     }
 
     impl Kept<'_> {
@@ -1573,7 +1743,7 @@ pub(crate) mod tests {
         fn widths(&self) -> [usize; 2] {
             match self {
                 Kept::Keys(_, w) => *w,
-                Kept::Latents(_, w) => [*w, 0],
+                Kept::Latents(_, w) | Kept::Window(_, w) => [*w, 0],
             }
         }
 
@@ -1582,6 +1752,7 @@ pub(crate) mod tests {
             match self {
                 Kept::Keys(c, _) => (c.kept, c.made) = (rows.map(|[k, v]| (k, v)).collect(), Some(Vec::new())),
                 Kept::Latents(c, _) => (c.kept, c.made_f32) = (rows.map(|[k, _]| k).collect(), Some(Vec::new())),
+                Kept::Window(c, _) => (c.kept, c.made_f32) = (rows.map(|[k, _]| k).collect(), Some(Vec::new())),
             }
         }
 
@@ -1590,6 +1761,7 @@ pub(crate) mod tests {
             match self {
                 Kept::Keys(c, _) => (c.made.take().unwrap().into_iter().map(|(k, v)| [k, v]).collect(), c.kept.len()),
                 Kept::Latents(c, _) => (c.made_f32.take().unwrap().into_iter().map(|k| [k, Vec::new()]).collect(), c.kept.len()),
+                Kept::Window(c, _) => (c.made_f32.take().unwrap().into_iter().map(|k| [k, Vec::new()]).collect(), c.kept.len()),
             }
         }
 
@@ -1599,6 +1771,7 @@ pub(crate) mod tests {
             match self {
                 Kept::Keys(c, _) => c.made.iter().flatten().map(|x| x.0.clone()).collect(),
                 Kept::Latents(c, _) => c.made_f32.iter().flatten().cloned().collect(),
+                Kept::Window(c, _) => c.made_f32.iter().flatten().cloned().collect(),
             }
         }
 
@@ -1607,6 +1780,7 @@ pub(crate) mod tests {
             match self {
                 Kept::Keys(c, _) => c.k.iter().zip(&c.v).map(|(k, v)| [&k[..], &v[..]]).collect(),
                 Kept::Latents(c, _) => c.lat.iter().map(|k| [&k[..], &[][..]]).collect(),
+                Kept::Window(c, _) => c.win.iter().map(|(_, k)| [&k[..], &[][..]]).collect(),
             }
         }
     }
@@ -1628,6 +1802,10 @@ pub(crate) mod tests {
                 }
                 Body::Mixer(Mixer::Mla(a)) if a.kv_from.is_none() => match l.seqs.entry(slot).or_insert_with(|| SeqState::Mla(Default::default())) {
                     SeqState::Mla(c) => Some((at, Kept::Latents(c, a.kv_lora + a.rope_dim))),
+                    _ => None,
+                },
+                Body::Mixer(Mixer::Compressed(a)) => match l.seqs.entry(slot).or_insert_with(|| SeqState::Comp(Default::default())) {
+                    SeqState::Comp(c) => Some((at, Kept::Window(c, a.head_dim))),
                     _ => None,
                 },
                 _ => None,
@@ -1856,10 +2034,10 @@ pub(crate) mod tests {
     /// The reference `want` run anew on `tokens` with roundings of its own from start to end, beside what `m` holds of them in slot 0 and the logits `got`
     /// it gave of the last: printed and not judged. How many of each layer's kept keys and values are another bf16, and how far the logits are off: what a
     /// step of bf16, right on both sides, comes to over the layers.
-    fn on_its_own(want: &mut RefModel, m: &MetalModel, tokens: &[u32], got: &[f32], what: &str) {
+    fn on_its_own(want: &mut RefModel, m: &MetalModel, (tokens, run): (&[u32], Run), got: &[f32], what: &str) {
         want.clear();
         want.prompt_is(m.seqs[0].prompt.map(|n| n as u32));
-        let a = want.forward_last(tokens, 0).unwrap();
+        let a = run(want, tokens, 0);
         assert_eq!(m.seqs[0].held, tokens.len(), "{what}: the tokens Metal holds");
         let mut moved = Vec::new();
         for ((k, v), (_, c)) in m.seqs[0].kv.iter().zip(caches(want)) {
@@ -1907,7 +2085,7 @@ pub(crate) mod tests {
                 assert_eq!(tg, tw, "qk {qk}, step {step}: the greedy token");
                 if step == 8 {
                     println!("qk {qk}: the largest distance from the f32 reference {:.2e}, from the rounded one {:.2e}", worst.0, worst.1);
-                    on_its_own(&mut want_f32, &m, &tokens, &got, &what);
+                    on_its_own(&mut want_f32, &m, (&tokens, &mut plainly), &got, &what);
                     break;
                 }
                 let pos = prompt.len() + step;
@@ -2183,7 +2361,9 @@ pub(crate) mod tests {
             held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
         })
         .unwrap();
-        RefModel::load(&d, &|n| crate::runtime::cpu::saved_tensor(&held, n)).unwrap()
+        let mut m = RefModel::load(&d, &|n| crate::runtime::cpu::saved_tensor(&held, n)).unwrap();
+        crate::runtime::cpu::put_token_map(&mut m, dir).unwrap();
+        m
     }
 
     /// How many of the keys and values the sequence in slot `s` of `m` holds are another bf16 than those of the same tokens in slot 0 of `whole`.
@@ -2201,9 +2381,22 @@ pub(crate) mod tests {
     /// reference's logits.
     #[cfg(feature = "dev")]
     pub fn slot_held_to(want: &mut RefModel, m: &MetalModel, s: usize, text: &[u32], got: &[f32], what: &str) -> (f32, Vec<f32>) {
+        slot_held_to_by(want, m, s, (text, &mut plainly), got, what)
+    }
+
+    /// The reference run on tokens from a position on: the logits of the last. `plainly`, or on a prompt with pictures (`seen::Looks::run`).
+    pub type Run<'a> = &'a mut dyn FnMut(&mut RefModel, &[u32], u32) -> Vec<f32>;
+
+    fn plainly(r: &mut RefModel, tokens: &[u32], start: u32) -> Vec<f32> {
+        r.forward_last(tokens, start).unwrap()
+    }
+
+    /// `slot_held_to`, the reference run as `run` runs it.
+    #[cfg(feature = "dev")]
+    pub fn slot_held_to_by(want: &mut RefModel, m: &MetalModel, s: usize, (text, run): (&[u32], Run), got: &[f32], what: &str) -> (f32, Vec<f32>) {
         want.clear();
         want.prompt_is(m.seqs[s].prompt.map(|n| n as u32));
-        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| r.forward_last(text, 0).unwrap());
+        let a = on_the_kept(want, std::slice::from_ref(m), s, 0, what, |r| run(r, text, 0));
         let off = rel(got, &a);
         assert!(off <= 1e-4, "{what}: off the f32 reference by {off:.2e}");
         assert_eq!(crate::runtime::cpu::largest(got).token, crate::runtime::cpu::largest(&a).token, "{what}: the greedy token");
@@ -2282,22 +2475,38 @@ pub(crate) mod tests {
         made.len()
     }
 
-    /// `m` against the reference `want` in f32 arithmetic: a prompt of 37 tokens in passes of 16, then eight decode steps; each step's logits within 1e-4
-    /// of the largest and the same greedy token. Returns the largest distance.
+    /// The tokens of a check's prompt for the model `d`: 37, or three more than the largest pool of a compressed attention holds, so that one has closed.
+    pub fn prompt_tokens(d: &ModelDesc) -> usize {
+        let of = |b: &crate::runtime::kinds::Block| if let Body::Mixer(Mixer::Compressed(c)) = &b.body { c.ratio } else { 0 };
+        let largest = d.blocks.iter().map(of).max().unwrap_or(0);
+        if largest > 34 {
+            largest + 3
+        } else {
+            37
+        }
+    }
+
+    /// `m` against the reference `want` in f32 arithmetic: a prompt (`prompt_tokens`) in passes of 16, then eight decode steps; each step's logits within
+    /// 1e-4 of the largest and the same greedy token. Returns the largest distance.
     pub fn held_to(m: &mut MetalModel, want: &mut RefModel, what: &str) -> f32 {
+        let prompt: Vec<u32> = (0..prompt_tokens(&want.desc) as u32).map(|i| (i * 37 + 11) % 512).collect();
+        held_to_by(m, want, (&prompt, &mut plainly), what)
+    }
+
+    /// `held_to` on the tokens `prompt`, the reference run as `run` runs it.
+    pub fn held_to_by(m: &mut MetalModel, want: &mut RefModel, (prompt, run): (&[u32], Run), what: &str) -> f32 {
         want.clear();
         head_in_f32(m);
-        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
         m.chunk = 16;
         let mut got = Vec::new();
         for (i, part) in prompt.chunks(16).enumerate() {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
-        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| r.forward_last(&prompt, 0).unwrap());
+        let mut a = on_the_kept(want, std::slice::from_ref(m), 0, 0, what, |r| run(r, prompt, 0));
         // (the prompt ends here: an attention whose window keeps it reads no other token past the window)
         m.seqs[0].prompt = Some(prompt.len());
         want.prompt_is(Some(prompt.len() as u32));
-        let (mut worst, mut tokens) = (0.0f32, prompt.clone());
+        let (mut worst, mut tokens) = (0.0f32, prompt.to_vec());
         for pos in prompt.len()..prompt.len() + 9 {
             let off = rel(&got, &a);
             worst = worst.max(off);
@@ -2306,10 +2515,10 @@ pub(crate) mod tests {
             assert_eq!(token, crate::runtime::cpu::largest(&a).token, "{what}, position {pos}: the greedy token");
             tokens.push(token);
             got = m.forward_last(0, &[token], pos).unwrap();
-            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| r.forward_last(&[token], pos as u32).unwrap());
+            a = on_the_kept(want, std::slice::from_ref(m), 0, pos, what, |r| run(r, &[token], pos as u32));
         }
         println!("{what}: the largest distance from the f32 reference {worst:.2e}");
-        on_its_own(want, m, &tokens, &got, what);
+        on_its_own(want, m, (&tokens, run), &got, what);
         worst
     }
 
@@ -2781,7 +2990,7 @@ pub(crate) mod tests {
                 got = m.forward_last(0, &[t], pos).unwrap();
                 a = on_the_kept(&mut want, std::slice::from_ref(&m), 0, pos, what, |r| r.forward_last(&[t], pos as u32).unwrap());
             }
-            on_its_own(&mut want, &m, &tokens, &got, what);
+            on_its_own(&mut want, &m, (&tokens, &mut plainly), &got, what);
             println!("{what}: {} bytes held ({held16} as 16-bit), off the reference by at most {worst:.2e}", m.weights_bytes());
             // (the checkpoint's file changed, then gone)
             let file = src.join("model.safetensors");
@@ -2864,7 +3073,7 @@ pub(crate) mod tests {
         }
         let cfg = serde_json::json!({
             "architectures": ["GraniteMoeSWAForCausalLM"], "model_type": "granitemoe_swa", "hidden_size": 256, "intermediate_size": 128,
-            "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 512, "num_local_experts": 2048,
+            "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 512, "num_local_experts": 8192,
             "num_experts_per_tok": 2, "tie_word_embeddings": true
         });
         let d = crate::runtime::describe::describe(&cfg).unwrap();

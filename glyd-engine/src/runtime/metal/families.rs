@@ -2,30 +2,48 @@
 //! level, a prompt in parts and the replies after it, several users in one pass, a conversation taken up again from a marked position. A kernel made wrong on
 //! purpose has to be seen.
 use super::gpu::{Gpu, SOURCE};
-use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, keeps_prompt, kept_apart, recurs, slot_held_to};
+use super::model::tests::{a_step_is_seen, f32_reference, head_in_f32, held_to, keeps_prompt, kept_apart, prompt_tokens, recurs, slot_held_to};
 use super::model::MetalModel;
 use super::small;
 use super::takes::{kinds, RUNS};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Act, Attn, Between, Block, Body, Ffn, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight, Residual, RouterScore};
+use crate::runtime::kinds::{
+    Act, Attn, Between, Block, Body, Comp, Ffn, GateFrom, Mixer, Mla, Mlp, ModelDesc, Moe, Norm, NormKind, NormWeight, Residual, RouterScore,
+};
 use crate::runtime::reference::model::RefModel;
 use crate::sched::{ModelStep, PrefillJob, Row};
 use crate::weights::Layout;
 use std::path::Path;
 use std::sync::Arc;
 
+/// The positions a check's model has room for: 128, or 192 where its prompt is longer (`prompt_tokens`).
+fn room(d: &ModelDesc) -> usize {
+    if prompt_tokens(d) > 37 {
+        192
+    } else {
+        128
+    }
+}
+
+/// `room` of the release in `dir`.
+fn room_of(dir: &Path, c: &ModelConfig) -> usize {
+    room(&crate::runtime::describe::describe_dir_of(dir, c).unwrap().0.desc)
+}
+
 /// The reference of the release in `dir`, its sums f32 and its keys and values bf16 as the backend's.
-fn reference(dir: &Path, c: &ModelConfig) -> RefModel {
+pub fn reference(dir: &Path, c: &ModelConfig) -> RefModel {
     let (mut d, _) = crate::runtime::describe::describe_dir_of(dir, c).unwrap();
     d.desc.f32_over_bf16_keys();
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
     let src = crate::runtime::reference::model::described_source(&ck, &d);
-    RefModel::load(&d, &src).unwrap()
+    let mut m = RefModel::load(&d, &src).unwrap();
+    crate::runtime::cpu::put_token_map(&mut m, dir).unwrap();
+    m
 }
 
 /// What `f` stops with, or None where it runs to its end.
-fn stops(f: impl FnOnce()) -> Option<String> {
+pub fn stops(f: impl FnOnce()) -> Option<String> {
     let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
     let words = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
     Some(words.unwrap_or_else(|| "a panic with no words".into()))
@@ -68,7 +86,7 @@ impl Held {
     fn put(&mut self, dir: &Path, c: &ModelConfig, m: &MetalModel, off: f32) {
         let d = crate::runtime::describe::describe_dir_of(dir, c).unwrap().0;
         // (what a plan counts of its index caches is what they hold, a pool begun counted whole)
-        let (held, planned) = (m.index_bytes() as f64, super::takes::beside(&d).0 * super::gpu::cache_rows(128) as f64);
+        let (held, planned) = (m.index_bytes() as f64, super::takes::beside(&d).0 * super::gpu::cache_rows(room(&d.desc)) as f64);
         assert!(held >= planned - 1.0 && held <= planned * 1.05, "{}: {held} bytes of index caches, {planned} planned", dir.display());
         let of = kinds(&d).names();
         for (h, _) in self.0.iter_mut().zip(RUNS).filter(|(_, k)| of.contains(k)) {
@@ -85,7 +103,7 @@ impl Held {
     }
 }
 
-/// Each small model as released: a prompt of 37 tokens in passes of 16 and nine steps after it, the logits and the greedy tokens the reference's (`held_to`,
+/// Each small model as released: a prompt (`prompt_tokens`) in passes of 16 and nine steps after it, the logits and the greedy tokens the reference's (`held_to`,
 /// which also runs the reference on its own numbers from start to end).
 #[test]
 fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
@@ -93,7 +111,7 @@ fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
     let mut held = Held::new();
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
-        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, room_of(dir, &c)).unwrap();
         let off = held_to(&mut m, &mut reference(dir, &c), name);
         held.put(dir, &c, &m, off);
     });
@@ -109,7 +127,7 @@ fn a_key_one_step_off_is_seen_in_a_mixed_model() {
     let of = ["lfm3", "minicpm", "nemotron", "qwen35", "qwen35moe"];
     each(Some(&of), |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
-        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, room_of(dir, &c)).unwrap();
         layers += a_step_is_seen(&mut m, &mut reference(dir, &c), name);
     });
     println!("a step seen in each of {layers} layers");
@@ -126,7 +144,7 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     let mut penguins = 0;
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
-        let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
+        let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, room_of(dir, &c)).unwrap();
         let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
         penguin.put(dir, &c, &m, off);
         let has_them = small::lossy(&c);
@@ -142,7 +160,7 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
                 _ => crate::pack::run_with(&dir.to_string_lossy(), &save, 2, level, true).unwrap(),
             }
             let c = ModelConfig::load(&save).unwrap();
-            let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
+            let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, room_of(dir, &c)).unwrap();
             let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
             lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.put(&save, &c, &m, off));
             std::fs::remove_dir_all(&save).unwrap();
@@ -164,8 +182,25 @@ fn users_and_talks_on_one_model_are_each_their_own() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut judged = [0usize; 2];
     // (each state a sequence has of its own: keys and values, a convolution's rows, Mamba-2's, the two delta rules', latents, a cache a pass of looped depth, the
-    // prompt's end that a window reads, the last tokens an n-gram memory reads, an indexer's keys and its pools)
-    let of = ["dense", "hunyuan", "inkling2", "lfm3", "ling", "ling_looped", "minimax", "nemotron", "qwen35", "qwen35moe", "qwen4x", "step5", "unlimited_ocr"];
+    // prompt's end that a window reads, the last tokens an n-gram memory reads, an indexer's keys and its pools, a compressed attention's, another layer's)
+    let of = [
+        "deepseek_v4",
+        "deepseek_v41",
+        "dense",
+        "hunyuan",
+        "inkling",
+        "inkling2",
+        "lfm3",
+        "ling",
+        "ling_looped",
+        "minimax",
+        "nemotron",
+        "qwen35",
+        "qwen35moe",
+        "qwen4x",
+        "step5",
+        "unlimited_ocr",
+    ];
     each(Some(&of), |name, dir| {
         for exact in [true, false] {
             judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
@@ -182,7 +217,7 @@ fn users_and_talks(gpu: &Arc<Gpu>, name: &str, dir: &Path, exact: bool) -> usize
     let name = &format!("{name}{}", if exact { ", exact" } else { "" });
     let c = ModelConfig::load(dir).unwrap();
     let load = || {
-        let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+        let mut m = MetalModel::load(gpu.clone(), dir, &c, room_of(dir, &c)).unwrap();
         m.set_exact(exact);
         head_in_f32(&mut m);
         m
@@ -287,7 +322,7 @@ fn a_wrong_kernel_of_each_kind_is_seen() {
         let c = ModelConfig::load(dir).unwrap();
         let mut want = reference(dir, &c);
         let mut check = |gpu: &Arc<Gpu>, what: &str| {
-            let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
+            let mut m = MetalModel::load(gpu.clone(), dir, &c, room_of(dir, &c)).unwrap();
             stops(|| {
                 held_to(&mut m, &mut want, what);
             })
@@ -329,6 +364,10 @@ fn latents(d: &mut Described, f: impl Fn(&mut Mla)) {
             f(a)
         }
     })
+}
+
+fn compressed(d: &mut Described) -> impl Iterator<Item = &mut Comp> {
+    d.desc.blocks.iter_mut().filter_map(|b| if let Body::Mixer(Mixer::Compressed(c)) = &mut b.body { Some(c) } else { None })
 }
 
 fn mixtures(d: &mut Described, f: impl Fn(&mut Moe)) {
@@ -374,6 +413,23 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         "a LayerNorm" => norms(d, |n| n.kind = if n.kind == NormKind::Layer { NormKind::Rms } else { n.kind }),
         "an L2 norm" => norms(d, |n| n.kind = if n.kind == NormKind::L2 { NormKind::Rms } else { n.kind }),
         "an RMS norm with a gate" => norms(d, |n| n.kind = if n.kind == NormKind::GatedRms { NormKind::Rms } else { n.kind }),
+        "compressed attention" => return turned(d, &["o_a"]),
+        // (the first that reads another's, over its window alone)
+        "compressed attention over another layer's pools" => {
+            let first = compressed(d).find(|c| c.share.is_some_and(|s| s.entries.is_some())).expect("a reader of another's pools");
+            (first.ratio, first.indexer, first.share) = (0, None, None);
+        }
+        "compressed attention that chooses among its pools" => compressed(d).flat_map(|c| &mut c.indexer).for_each(|x| x.top_k = 4096),
+        "an output gate made of a query latent" => {
+            compressed(d).flat_map(|c| &mut c.gate).for_each(|g| another(&mut g.act));
+            latents(d, |a| a.gate.iter_mut().filter(|g| g.from == GateFrom::Latent).for_each(|g| another(&mut g.act)));
+        }
+        "a latent attention's heads mixed with each other" => {
+            compressed(d).for_each(|c| (c.head_mix, c.mix_whole) = (0, false));
+            latents(d, |a| (a.head_mix, a.mix_whole) = (0, false));
+        }
+        "experts chosen by a table" => mixtures(d, |m| m.router.hash = false),
+        "several routers" => return turned(d, &["router"]),
         "an RMS norm whose weight scales its input" => {
             norms(d, |n| n.weight = if n.weight == NormWeight::InputPlusOne { NormWeight::PlusOne } else { n.weight })
         }
@@ -394,6 +450,7 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
             let l = d.looped.as_mut().expect("a loop");
             l.between = if l.between == Between::AsIs { Between::FinalNorm } else { Between::AsIs };
         }
+        "looped depth that starts again from its entry" => d.looped.as_mut().expect("a loop").between = Between::FinalNorm,
         "attention with biases" => return turned(d, &["q_bias", "k_bias", "v_bias", "qkv_bias", "o_bias"]),
         "an attention's output gate" | "an attention's output gate, a value a head" => attentions(d, |a| a.gate.iter_mut().for_each(|g| another(&mut g.act))),
         "a norm of the heads' outputs" => attentions(d, |a| a.gate.iter_mut().for_each(|g| g.norm = None)),
@@ -442,6 +499,17 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         "a norm of each expert's output" => mixtures(d, |m| m.out_norm = None),
         "a shared expert's gate" => mixtures(d, |m| m.shared_gate = false),
         "a shared expert averaged with the others" => mixtures(d, |m| m.shared_average = false),
+        "experts that are the identity" | "more than 1,024 experts" => return turned(d, &["router"]),
+        "experts that read an earlier block's input" => mixtures(d, |m| m.input_of = None),
+        "experts every token takes" => return turned(d, &["sink_gate_up"]),
+        // (each reader the bank of another block)
+        "experts several layers read" => {
+            let of = |b: &Block| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some(m.experts_from) } else { None };
+            let holds: Vec<usize> = (0..d.desc.blocks.len()).filter(|&i| of(&d.desc.blocks[i]) == Some(None)).collect();
+            let first = d.desc.blocks.iter().filter_map(|b| of(b).flatten()).min().expect("a block that reads another's experts");
+            let other = *holds.iter().find(|&&i| i != first).expect("two banks");
+            mixtures(d, |m| m.experts_from = m.experts_from.map(|j| if j == first { other } else { first }));
+        }
         "a norm of the embedding" => d.desc.embed.norm = None,
         // (the layers' own inputs in the opposite order)
         "inputs a layer made at the embedding" => {
@@ -526,8 +594,10 @@ fn a_kind_left_out_of_a_model_is_seen() {
         let c = ModelConfig::load(dir).unwrap();
         let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
         let mut want = reference(dir, &c);
-        let (as_it_is, _) = crate::runtime::describe::describe_dir_of(dir, &c).unwrap();
-        let whole = crate::runtime::reference::model::described_source(&ck, &as_it_is);
+        let (mut as_it_is, _) = crate::runtime::describe::describe_dir_of(dir, &c).unwrap();
+        let map = super::memory::token_map(&mut as_it_is, dir).unwrap();
+        let stored = crate::runtime::reference::model::described_source(&ck, &as_it_is);
+        let whole = |n: &str| if n == super::memory::TOKEN_MAP { map.clone().map(|m| (vec![m.len()], m)) } else { stored(n) };
         let mut check = |kind: Option<&str>| {
             let mut d = as_it_is.clone();
             let turned = kind.map_or(Vec::new(), |k| without(k, &mut d));
@@ -540,7 +610,7 @@ fn a_kind_left_out_of_a_model_is_seen() {
                 })
             };
             let what = format!("{name}{}", kind.map_or(String::new(), |k| format!(", without {k}")));
-            let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 128).unwrap_or_else(|e| panic!("{what}: not loaded: {}", e.msg));
+            let mut m = MetalModel::from_described(gpu.clone(), &d, &src, room(&d.desc)).unwrap_or_else(|e| panic!("{what}: not loaded: {}", e.msg));
             stops(|| {
                 held_to(&mut m, &mut want, &what);
             })

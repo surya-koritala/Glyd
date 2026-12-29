@@ -1,1 +1,0 @@
-- A download at the terminal says how much is there from the start, and how long the rest takes once its pace is known, after about eight seconds. It said hours in the first second, and again after the connection had stood still. What a stopped download had fetched already is no longer counted as its speed when it goes on.

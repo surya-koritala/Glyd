@@ -5,7 +5,7 @@ versions, no separate model versions.
 
 | Where | What carries X.Y.Z |
 |---|---|
-| GitHub, surya-koritala/Glyd | tag `vX.Y.Z` and a release page with its 76 files (36 of them packages of GPU kernels) |
+| GitHub, surya-koritala/Glyd | tag `vX.Y.Z` and a release page with its 101 files (44 of them packages of GPU kernels) |
 | PyPI | `glyd` X.Y.Z (a wheel of the glyd program for each platform) |
 | GitHub Container Registry | `ghcr.io/surya-koritala/glyd:X.Y.Z` (the engine) and `:X.Y.Z-cpu`, amd64 and arm64 |
 | Homebrew | surya-koritala/homebrew-glyd formula X.Y.Z |
@@ -31,7 +31,7 @@ in the same run (`gh run rerun RUN --failed`); nothing before it is done again.
    no Python.
 3. **sign**: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
    (a piece of the same run, kept under the name every released verifier checks; docs/verify-releases.md).
-4. **release**: the 76 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
+4. **release**: the 101 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
    is published once every file is there.
 5. **pypi**, **docker**: `glyd` to PyPI by trusted publishing; the images built from the release's own files, run, pushed and tagged.
 6. **release-files**: `Formula/glyd.rb` and the winget manifests regenerated from the release's files, as the run's artifact.

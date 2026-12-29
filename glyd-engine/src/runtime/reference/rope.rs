@@ -107,6 +107,37 @@ pub fn apply_mrope_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [i32
     turn_at(r, inv, af, x, |i| pos[r.mrope_axis(i)], super::bf16)
 }
 
+/// The three positions of a sequence's tokens while a check runs the reference on a prompt with pictures (`within`): a rotary of M-RoPE turns the token at place
+/// p by them, as `apply_mrope` does, and any other by p.
+#[cfg(test)]
+pub mod places {
+    use super::Rope;
+    use std::cell::RefCell;
+    thread_local!(static AT: RefCell<Vec<[i32; 3]>> = const { RefCell::new(Vec::new()) });
+
+    /// `f` with the tokens at the positions `at`, in this thread.
+    pub fn within<T>(at: &[[i32; 3]], f: impl FnOnce() -> T) -> T {
+        // (put back where `f` stops with a panic that a check catches too)
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                AT.take();
+            }
+        }
+        let _back = Back;
+        AT.set(at.to_vec());
+        f()
+    }
+
+    pub fn of(r: &Rope, p: u32) -> Option<[i32; 3]> {
+        r.mrope?;
+        AT.with_borrow(|at| match at.is_empty() {
+            true => None,
+            false => Some(*at.get(p as usize).unwrap_or_else(|| panic!("no positions are given for the token at {p}"))),
+        })
+    }
+}
+
 /// The rotation of a head, angle i at the position `pos(i)`.
 fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rd: impl Fn(f32) -> f32) {
     turn_with(r, inv, af, x, pos, &rd, &rd)
@@ -119,6 +150,10 @@ fn turn_at(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) ->
 
 /// `turn` with the cos and sin rounded by `rt` and each product and sum by `rd`.
 fn turn_with(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rt: impl Fn(f32) -> f32, rd: impl Fn(f32) -> f32) {
+    #[cfg(test)]
+    if let Some(three) = places::of(r, pos(0)) {
+        return turned(r, inv, af, x, |i| three[r.mrope_axis(i)] as f32, rt, rd);
+    }
     turned(r, inv, af, x, |i| pos(i) as f32, rt, rd)
 }
 
@@ -245,6 +280,19 @@ mod tests {
             // (an angle of the row's or the column's differs where its turn is past f32's last place: every one of the faster ones)
             assert!(if axis == 0 { same } else { !same || i >= 24 }, "angle {i}");
         }
+        // (a token at place 1 of a sequence whose places are given turns as `apply_mrope` at them, a rotary of one position as ever, and nothing is left after)
+        let at = [[0; 3], [5, 9, 2]];
+        let (mut given, mut one) = (x.clone(), x.clone());
+        places::within(&at, || {
+            apply(&r, &inv, af, &mut given, 1);
+            apply(&Rope::plain(1e8, 128), &inv, af, &mut one, 1);
+        });
+        let (mut after, mut own) = (x.clone(), x.clone());
+        apply(&r, &inv, af, &mut after, 1);
+        apply(&Rope::plain(1e8, 128), &inv, af, &mut own, 1);
+        assert!(given == m && given != after && after == own && one == own);
+        assert!(std::panic::catch_unwind(|| places::within(&at[..1], || places::of(&Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, 128) }, 1))).is_err());
+        assert_eq!(places::of(&r, 1), None, "the places of a check that stopped");
     }
 
     /// The bf16 form: each pair as bf16(bf16(a c) - bf16(b s)) and bf16(bf16(b c) + bf16(a s)) with bf16 cos and sin, by hand; and not the
