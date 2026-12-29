@@ -8609,6 +8609,20 @@ pub(crate) mod tests {
             assert!(offsets.windows(2).all(|w| w[1] > w[0]));
             assert!((f64_of(at(l, &["token_logprobs", "0"])) - (10.0 - lse)).abs() < 1e-6);
             assert_eq!(at(l, &["top_logprobs", "0"]).as_object().unwrap().len(), 2);
+            // (the token itself is always listed, as OpenAI's API and vLLM have it: alone where none of the likeliest was asked for, one more than were asked for
+            // where it is not one of them)
+            for (extra, most) in [(r#""logprobs":0"#, 1), (r#""logprobs":1,"temperature":2,"top_k":100,"seed":7"#, 2)] {
+                let (_, body) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"hello there","max_tokens":40,"ignore_eos":true,{extra}}}"#));
+                let d = json::parse(&body).unwrap();
+                let l = at(&d, &["choices", "0", "logprobs"]);
+                let list = |k: &str| at(l, &[k]).as_array().unwrap().to_vec();
+                let mut longest = 0;
+                for ((t, x), top) in list("tokens").iter().zip(list("token_logprobs")).zip(list("top_logprobs")) {
+                    assert_eq!(top.get(t.as_str().unwrap()), Some(&x), "{extra}: {body}");
+                    longest = longest.max(top.as_object().unwrap().len());
+                }
+                assert_eq!(longest, most, "{extra}: {body}");
+            }
             // the refusals, in vLLM's words
             for (path, extra, want) in [
                 ("/v1/chat/completions", r#""logprobs":true,"top_logprobs":21"#, "greater than max allowed: 20"),
@@ -12776,6 +12790,46 @@ pub(crate) mod tests {
         let n = at(&c, &["usage", "prompt_tokens"]).as_u64().unwrap() as usize;
         assert_eq!(at(&c, &["prompt_logprobs"]).as_array().map(<[Value]>::len), Some(n));
         assert!(at(&c, &["prompt_logprobs", "1"]).as_object().is_some_and(|o| o.len() == 1), "0 likeliest: the token's own alone");
+    }
+
+    /// The request an evaluation harness scores a text's likelihood with (lm-evaluation-harness's `local-completions`): several texts as token ids, `echo` with
+    /// `logprobs: 1` and one token of reply. The harness reads a text's figures by position and drops the last entry as the reply's, so each choice lists exactly
+    /// the text's tokens and one more, also where that one ends the reply; its place's likeliest is among `top_logprobs`, never below the token's own; and a text
+    /// has the same figures alone and beside others.
+    #[test]
+    fn a_harness_scores_texts_given_as_token_ids() {
+        let texts: Vec<Vec<u32>> = vec![(1..=40).collect(), vec![7, 9], (100..=171).collect(), vec![5, 5, 5, 6]];
+        for ends in [false, true] {
+            let mut f = Fake::new(64, 32);
+            if ends {
+                f.eos = texts.iter().map(|t| crate::sched::tests::next_of(t) as i64).collect();
+            }
+            let addr = serve_fake_with(f, None, 2, false, None, &[]);
+            let ask = |prompt: String| {
+                let (st, b) = call(
+                    addr,
+                    "/v1/completions",
+                    &format!(r#"{{"model":"m","prompt":{prompt},"temperature":0,"max_tokens":1,"logprobs":1,"seed":1234,"echo":true}}"#),
+                );
+                assert_eq!(st, 200, "{b}");
+                at(&json::parse(&b).unwrap(), &["choices"]).as_array().unwrap().to_vec()
+            };
+            let together = ask(format!("{texts:?}"));
+            assert_eq!(together.len(), texts.len());
+            for (i, (c, text)) in together.iter().zip(&texts).enumerate() {
+                assert_eq!(at(c, &["index"]).as_u64(), Some(i as u64));
+                let list = |k: &str| at(c, &["logprobs", k]).as_array().unwrap().to_vec();
+                let (own, top) = (list("token_logprobs"), list("top_logprobs"));
+                assert_eq!((own.len(), top.len(), list("tokens").len()), (text.len() + 1, text.len() + 1, text.len() + 1), "ends {ends}, text {i}");
+                assert_eq!((&own[0], &top[0]), (&Value::Null, &Value::Null));
+                for (x, t) in own.iter().zip(&top).skip(1) {
+                    let best = t.as_object().unwrap().iter().map(|(_, v)| f64_of(v)).fold(f64::NEG_INFINITY, f64::max);
+                    assert!(f64_of(x) <= best && best <= 0.0, "ends {ends}, text {i}: {x:?} against {best}");
+                }
+                let alone = ask(format!("{text:?}"));
+                assert_eq!(json::to_compact(at(&alone[0], &["logprobs"])), json::to_compact(at(c, &["logprobs"])), "ends {ends}, text {i}");
+            }
+        }
     }
 
     /// The fields that shape a reply, honoured as vLLM's are: the stop string kept in the text, the special tokens left out of it unless asked for, the stop tokens, the tokens allowed, a plain completion that echoes its

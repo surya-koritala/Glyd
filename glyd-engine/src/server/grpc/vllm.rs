@@ -20,6 +20,8 @@ struct Told {
     text: bool,
     ids: bool,
     scores: bool,
+    /// The most candidates of each of the reply's tokens (the completion lists the token itself after them where it is not one of them).
+    listed: usize,
     prompt_ids: bool,
     prompt_scores: bool,
     /// The most candidates of each of the prompt's tokens (-1: every one).
@@ -145,13 +147,16 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
         None if b.has("structured_outputs") || b.has("thinking_token_budget") => b.text("reasoning_ended", "prompt"),
         None => {}
     }
-    let (o, mut most) = (r.response.unwrap_or_default(), 0);
+    let (o, mut most, mut of_reply) = (r.response.unwrap_or_default(), 0, usize::MAX);
     if let Some(x) = o.skip_special_tokens {
         b.truth("skip_special_tokens", x);
     }
     if o.output_logprobs {
         match listed(o.output_candidates)? {
-            Listed::Top(k) => b.count("logprobs", k),
+            Listed::Top(k) => {
+                b.count("logprobs", k);
+                of_reply = usize::try_from(k).unwrap_or(usize::MAX);
+            }
             Listed::Named(l) => {
                 b.count("logprobs", 0);
                 b.ids("logprob_token_ids", &l);
@@ -180,6 +185,7 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
         text: o.output_text.unwrap_or(true),
         ids: o.output_token_ids,
         scores: o.output_logprobs,
+        listed: of_reply,
         prompt_ids: o.prompt_token_ids,
         prompt_scores: o.prompt_logprobs,
         most,
@@ -224,7 +230,8 @@ fn output(told: &Told, p: Piece, made: &mut u32, cached: Option<u32>) -> Sequenc
     *made += p.ids.len() as u32;
     let mut o = SequenceOutput { index: p.index, num_tokens: p.ids.len() as u32, ..SequenceOutput::default() };
     if told.scores {
-        for s in p.scored {
+        for mut s in p.scored {
+            s.top.truncate(told.listed);
             o.logprobs.push(s.logprob);
             o.ranks.push(s.rank);
             // (each candidate's place is its place in the list, which is the likeliest's first; a list the request named has the places its own scores give)

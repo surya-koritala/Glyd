@@ -1547,6 +1547,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   `-1` (the whole vocabulary). Up to 64 at a place come from the GPU's largest logits; past 64 a step of such a request reads the model's whole row, and a
   prompt's log-probabilities the whole row of each of its tokens, which is slower. vLLM's `--max-logprobs -1` (no cap, so a request may ask for the whole
   vocabulary) is refused at the start: each token would carry a list of the vocabulary's size, megabytes of JSON a token, read from the whole row each step.
+  A plain completion's `top_logprobs` object always has the token itself, as OpenAI's API and vLLM have it: with `logprobs: N` a place lists the N likeliest, and
+  the token after them where it is not one of them, so N + 1 at the most (`logprobs: 0`: the token alone). Tokens of one text, as pieces of a character are, are
+  one entry, the likeliest's.
 - `logprob_token_ids: [ids]` (vLLM's field, with `logprobs`): each place's log-probabilities list the chosen token's, then each id asked for once, in place of
   the likeliest (a chat's `top_logprobs`, a plain completion's `top_logprobs` object), of the model's row as the others are: their logits are gathered where
   the GPU makes the row's candidates, else the row is read. Refused in vLLM's words: without `logprobs`, more than 256 ids, an id outside the vocabulary.

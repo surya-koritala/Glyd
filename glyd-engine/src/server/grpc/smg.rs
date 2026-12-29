@@ -116,12 +116,13 @@ fn top_of(l: impl Iterator<Item = (u32, f32)>) -> TopLogProbs {
     TopLogProbs { values, token_ids }
 }
 
-/// The reply's scores: a list of the likeliest a token where the request asked for any.
-fn scores_of(ids: &[u32], scored: &[Scored], listed: bool) -> Option<OutputLogProbs> {
+/// The reply's scores: a list of the likeliest a token, `listed` of them, where the request asked for any (the completion lists the token itself after them where it is
+/// not one of them).
+fn scores_of(ids: &[u32], scored: &[Scored], listed: usize) -> Option<OutputLogProbs> {
     (!scored.is_empty()).then(|| OutputLogProbs {
         token_logprobs: scored.iter().map(|s| s.logprob).collect(),
         token_ids: ids.to_vec(),
-        top_logprobs: scored.iter().filter(|_| listed).map(|s| top_of(s.top.iter().copied())).collect(),
+        top_logprobs: scored.iter().filter(|_| listed > 0).map(|s| top_of(s.top.iter().take(listed).copied())).collect(),
     })
 }
 
@@ -143,7 +144,7 @@ async fn generate(call: &Call, (body, count): (Vec<u8>, conns::Held)) -> Done {
     drop(body);
     let (id, stream) = (named(&r.request_id)?, r.stream);
     let params = r.sampling_params.clone().unwrap_or_default();
-    let (listed, of_prompt) = (params.logprobs.unwrap_or(0) != 0, params.prompt_logprobs);
+    let (listed, of_prompt) = (params.logprobs.map_or(0, |k| k.max(0) as usize), params.prompt_logprobs);
     let (b, n) = completion_of(&call.ctx, r)?;
     let mut reply = Reply::ask(call, b, n, stream && of_prompt.is_none(), id, count).await?;
     let mut prompt: Vec<u32> = Vec::new();
