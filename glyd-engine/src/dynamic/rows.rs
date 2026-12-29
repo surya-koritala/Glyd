@@ -779,9 +779,6 @@ pub fn set_exact(on: bool) {
 /// Why this process's model reads no images or clips although its config says it could (`set_media_off`), in the words a refusal of one adds.
 static MEDIA_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Its words where the towers are left off for exact replies (`Dyn::see_with`, `metal::MetalModel`): the model is served for text.
-pub(crate) const MEDIA_OFF_EXACT: &str = " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)";
-
 /// This process's model is served for text alone, for the reason `why`: a request with an image or a clip is refused with it after the text-only words
 /// (`media_off_note`). The first reason said stands.
 pub(crate) fn set_media_off(why: String) {
@@ -838,9 +835,13 @@ impl Dyn {
     /// Why exact replies (`exact`) are held for this model by neither way (`ExactWay`), in words; None where one way holds them. Refused: a draft model (its rounds
     /// verify several tokens in one pass, and a sequence sent back runs again a step each), an expert
     /// cache that has the computer compute some pairs (the host sums a pair in another order than the GPU, and which pairs it takes turns on the copies' timing:
-    /// `logits::host_experts`), layers in the computer's memory, 12-bit pages (a step they cannot store is taken back and run again another way, by what else is in
-    /// the pools), and a vision tower made (a prompt's image rows were never held to the bit beside other requests'; with the mode on at load the towers are
-    /// left off and the model is served for text, `Dyn::see_with`, so this is said only of a tower made another way).
+    /// `logits::host_experts`), and layers in the computer's memory.
+    ///
+    /// Held, whichever way the layers take:
+    ///   - images and clips: a tower reads one at a time, cut by its shape alone, and its rows are copied to their tokens' places in the pass
+    ///     (`Dyn::stage_images`); from there they are a prompt's rows as any other, each turned by its own position (`Dyn::rope3`);
+    ///   - 12-bit pages: whatever form a page took by what the pools held, each reader makes the bf16 values of it before it adds, and a step whose page found no
+    ///     room is discarded and its sequence run again as it first ran (`Sched::replays`). A prompt's rows read the pages unpacked (`Dyn::attn_read`).
     pub(crate) fn exact_refusal(&self) -> Option<String> {
         if self.draft.is_some() {
             return Some("it runs with a draft model, whose rounds verify several tokens in one pass (--no-draft serves it without)".into());
@@ -854,11 +855,8 @@ impl Dyn {
         if self.big.ram.is_some() {
             return Some("some of its layers are kept in the computer's memory".into());
         }
-        if self.lossless.is_some() {
-            return Some("its keys and values are in 12-bit pages (GLYD_KV=lossless)".into());
-        }
-        if self.vis.is_some() {
-            return Some("it reads images".into());
+        if self.big.d.blocks.is_some() {
+            return Some("it is a text diffusion model, which writes a block of tokens at a time".into());
         }
         None
     }
@@ -938,7 +936,7 @@ impl Dyn {
     /// Why this model's replies cannot be held exact the batched way (`ExactWay::Batched`), in words; None where they can. Held: a model (a stage of one: its own
     /// layers; a matrix sliced across GPUs as a whole one is) with no
     /// draft model, whose layers are products of packed matrices, norms, activations and sums that act on each row alone and dense attention that reads every key
-    /// (no window, no picked or masked keys), its keys and values in bf16 pages. Everything else takes the one-a-pass way (or is refused, `exact_refusal`) until it
+    /// (no window, no picked or masked keys), its keys and values in bf16 or 12-bit pages. Everything else takes the one-a-pass way (or is refused, `exact_refusal`) until it
     /// is shown to hold batched: experts (a product over the experts groups the pass's rows by expert), recurrent layers, latent and compressed attention, sliding
     /// windows, matrices held as released in FP8 or dense.
     pub(crate) fn batched_refusal(&self) -> Option<String> {
@@ -1350,7 +1348,8 @@ impl StepRoom {
             heads: d.heads(),
             calls: super::attn::calls_of(attns()),
             kv_heads: attns().filter(|a| a.lib_decode()).map(super::AttnOp::kv_heads).max().unwrap_or(1),
-            chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest) as u64,
+            // (and each row's last key, of a model that writes in blocks: `Dyn::pass_blocks`)
+            chunk: (d.widths.iter().sum::<usize>() * chunk * 2 + widest + if d.blocks.is_some() { 4 * chunk } else { 0 }) as u64,
             round: StepRoom::parts(d.heads(), super::VERIFY_ROWS) as u64,
             score: super::score::most_bytes(d.vocab, d.hidden, chunk) as u64,
             tier: 0,
@@ -1517,7 +1516,7 @@ impl ExpertRow {
 /// (`StepRoom`). None: an operation of it takes a room for each row that grows with the context (an indexer's masks, a window that keeps the prompt) or is not counted (weighted picks, DeepSeek-V4's
 /// compressed attention), so that a long pass would cost its conversations their room.
 pub(crate) fn longer_pass(d: &super::ModelDesc, moe: &[ExpertRow], chunk: usize, pass: usize) -> Option<u64> {
-    if d.v4.is_some() || super::keeps_prompt(d) {
+    if d.v4.is_some() || super::keeps_prompt(d) || d.blocks.is_some() {
         return None;
     }
     // (the positions, the ids, the lists of the rows, a picture's rows beside; and the larger partial sums of the library's prompt products (`Dyn`'s workspace), which grow with the rows for every matrix that
@@ -2783,6 +2782,9 @@ impl Dyn {
         }
         if self.drafting() {
             return err("an embedding model with a draft model: it writes no tokens to draft");
+        }
+        if self.big.d.blocks.is_some() {
+            return err(format!("{}: embeddings of a text diffusion model, whose passes are of whole blocks", self.big.d.family));
         }
         if !both_ways {
             return Ok(());
@@ -4151,6 +4153,7 @@ impl Dyn {
             || self.lora.is_some()
             || exact()
             || super::keeps_prompt(&self.big.d)
+            || self.big.d.blocks.is_some()
             // (nor images that are pages: a row's positions follow from its token, which the host reads before it launches the row)
             || self.vis.as_ref().is_some_and(|v| v.reads_pages())
             || !ModelStep::one_step(self)
@@ -5016,6 +5019,15 @@ impl ModelStep for Dyn {
     fn eos(&self) -> Vec<i64> {
         self.big.d.eos.clone()
     }
+    fn blocks(&self) -> Option<crate::runtime::kinds::BlockSteps> {
+        self.blocks_of()
+    }
+    fn block_pass(&mut self, slot: i32, start: usize, tokens: &[u32], read: crate::denoise::Read) -> Result<crate::denoise::Rows> {
+        self.pass_blocks(slot as usize, start, tokens, read)
+    }
+    fn block_keep(&mut self, slot: i32, start: usize, n: usize) -> Result<()> {
+        self.keep_blocks(slot as usize, start, n)
+    }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
         // (what an attention whose window keeps the prompt masks a row's keys by, `Dyn::prompt_is`: a sequence run again from its tokens, or copied back
         // from the host, is told again, its prompt's length and not what it wrote)
@@ -5578,10 +5590,15 @@ impl ModelStep for Dyn {
     /// A finished sequence stays in its slot for the conversation's next turn. Not with GLYD_ENGINE_KEEP=0 (its slot is emptied at once, as before), nor with
     /// GLYD_ENGINE_BATCH_PREFILL=0 or exact replies held one a pass (`ExactWay::OneAPass`), where every reply is to be the reply alone bit for bit: a turn that goes on
     /// in a kept slot runs the rest of its prompt in a pass of fewer rows than the whole prompt's, which is another kernel's (the module's note).
-    /// Nor a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
+    /// Nor a model that writes in blocks: a prompt goes on from whole blocks alone. Nor one whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
     /// the same token in a later request's prompt. Nor a GPU of a group that holds every layer across them, whose step keeps none (`split::Run`).
     fn keeps(&self) -> bool {
-        marks_kept() && !self.exact_one && (self.draft.is_none() || self.head_follows()) && !super::keeps_prompt(&self.big.d) && super::tp::comm().is_none()
+        marks_kept()
+            && !self.exact_one
+            && (self.draft.is_none() || self.head_follows())
+            && !super::keeps_prompt(&self.big.d)
+            && self.big.d.blocks.is_none()
+            && super::tp::comm().is_none()
     }
     /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it; else, where prompt lookup is on (`set_lookup`), a
     /// round of its drafts where it finds any (`lookup_round`).
@@ -5629,7 +5646,7 @@ impl ModelStep for Dyn {
     /// Not a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): a block's keys and values turn on where the prompt of the
     /// sequence that wrote them ended.
     fn shares_starts(&self) -> bool {
-        self.paged.is_some() && (self.cuts() || self.pooled()) && !super::keeps_prompt(&self.big.d)
+        self.paged.is_some() && (self.cuts() || self.pooled()) && !super::keeps_prompt(&self.big.d) && self.big.d.blocks.is_none()
     }
     fn snap_every(&self) -> usize {
         if self.paged.is_some() && !self.cuts() && self.pooled() {
@@ -5925,6 +5942,9 @@ impl ModelStep for Dyn {
     /// its end; and copied back for a start that finds it there.
     fn host_block_bytes(&self) -> Option<usize> {
         self.host_bytes()
+    }
+    fn host_room(&self, blocks: usize) -> Option<(usize, u64)> {
+        self.host_room_of(blocks)
     }
     fn host_spill(&mut self, limit: u64) {
         self.host_on(limit);

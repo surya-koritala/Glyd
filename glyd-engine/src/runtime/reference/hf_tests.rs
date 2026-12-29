@@ -60,6 +60,7 @@ fn attn(heads: usize, kv_heads: usize, head_dim: usize, rope: Option<Rope>) -> A
         kv_in: false,
         prompt_kept: false,
         two_sided: false,
+        block: None,
     }
 }
 
@@ -294,6 +295,7 @@ fn glm53_moe() {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -337,6 +339,7 @@ fn deepseek_v4_moe() {
                 groups_zero: false,
                 learned_scale: false,
                 rounded: false,
+                capacity: None,
             },
             experts: 8,
             expert: silu_mlp(Some(1.0)),
@@ -381,6 +384,7 @@ fn qwen38_moe() {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -502,6 +506,7 @@ fn glm53_mtp_head() {
             groups_zero: false,
             learned_scale: false,
             rounded: false,
+            capacity: None,
         },
         experts: 8,
         expert: silu_mlp(None),

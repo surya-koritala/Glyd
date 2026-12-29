@@ -64,12 +64,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &glyd_gpu::safetensors::Checkpoint, level: crate::weights::Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {
-        super::experts::of_layers(&kinds, st.layers, 2)
-            .map(|(ix, moe, roles)| {
-                crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
-                super::experts::block(moe, roles, hidden, ck, level, (ix, &held))
-            })
-            .collect()
+        super::experts::blocks(super::experts::of_layers(&kinds, st.layers, 2), hidden, ck, level, &held)
     };
     let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), ..Default::default() };
     Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing).map_err(|e| e.context(&label))

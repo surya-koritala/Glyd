@@ -341,8 +341,8 @@ pub fn resolve(arg: &str, m: &Manifest) -> Result<Option<Resolved>, String> {
     resolve_with(arg, m, &|p| Path::new(p).exists())
 }
 
-/// `resolve`, with what is a file or directory here given (a test's).
-fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Result<Option<Resolved>, String> {
+/// `resolve`, with what is a file or directory here given (a test's; nothing is, for a word that is a name or nothing: `glyd mcp`).
+pub(crate) fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Result<Option<Resolved>, String> {
     if is_location(arg, exists) {
         return Ok(None);
     }
@@ -398,7 +398,7 @@ fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Resul
 
 /// The model word of a command's arguments made a Hub id where it is a short name (one line says which). Err: the refusal, for the caller to print; exit 1.
 pub fn resolve_args(a: &mut Args) -> Result<(), String> {
-    const TAKES_MODEL: [&str; 11] = ["run", "serve", "fetch", "pull", "prepare", "preflight", "supports", "costs", "fit", "verify", "rm"];
+    const TAKES_MODEL: [&str; 12] = ["run", "serve", "render", "fetch", "pull", "prepare", "preflight", "supports", "costs", "fit", "verify", "rm"];
     // (and `pack` at a level: without one it is a development command, or glyd-gpu's)
     if !a.pos.first().is_some_and(|c| TAKES_MODEL.contains(&c.as_str()) || c == "pack" && a.has("level")) {
         return Ok(());
@@ -688,7 +688,7 @@ fn repo_of_dir(name: &str) -> Option<String> {
     (!org.is_empty() && !model.is_empty()).then(|| format!("{org}/{model}"))
 }
 
-fn dir_of_repo(repo: &str) -> String {
+pub(crate) fn dir_of_repo(repo: &str) -> String {
     format!("models--{}", repo.replace('/', "--"))
 }
 
@@ -700,7 +700,7 @@ pub fn repo_of_path(p: &Path) -> Option<String> {
 
 /// The base model of a PEFT LoRA adapter's repo in the Hub's cache (`dir`: its snapshots hold `adapter_config.json` and no `config.json`), as its config
 /// names it (empty where it names none); None for a model's repo.
-fn adapter_base(dir: &Path) -> Option<String> {
+pub(crate) fn adapter_base(dir: &Path) -> Option<String> {
     let snaps: Vec<PathBuf> = std::fs::read_dir(dir.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
     if snaps.iter().any(|s| s.join("config.json").exists()) {
         return None;

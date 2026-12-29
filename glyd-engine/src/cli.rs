@@ -33,6 +33,10 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `glyd render` (src/cli/render.rs).
+mod render;
+pub use render::render;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Ctrl-C: it stops the answer being written (and returns to the prompt) where a reply is running, else it leaves.
@@ -505,6 +509,18 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
+    // (matrices held at the size of the GGUF file or the FP4 release they come from: read from it as it loads, where a packed copy would hold them decoded)
+    if (crate::gguf_held::of(&dir).is_some() && crate::gguf_held::lossless(layout))
+        || (crate::fp4_held::of(&dir).is_some() && crate::fp4_held::lossless(layout))
+    {
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        return Ok((dir, None, layout));
+    }
+    // (a server that takes new weights while it runs: at the lossless levels it reads the release as it loads, so that a checkpoint as it was trained can take its place)
+    if a.has("weights-dir") && crate::gguf_held::lossless(layout) {
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        return Ok((dir, None, layout));
+    }
     // (a lossy level of a row the packer saves only where it is asked to and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
     // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
     let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
@@ -656,7 +672,7 @@ fn status_file(a: &Args) {
 // ---- run and serve --------------------------------------------------------------------------------------------------------------------------------
 
 /// The API key: --api-key, else GLYD_API_KEY or VLLM_API_KEY (the variable is the safer: a flag is in the process list).
-fn api_key(a: &Args) -> Option<String> {
+pub(crate) fn api_key(a: &Args) -> Option<String> {
     key_of(a.flag("api-key"), &|k| std::env::var(k).ok())
 }
 
@@ -684,6 +700,10 @@ fn logs_of(a: &Args) -> Done<server::logs::Logs> {
 fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     let host = a.flag("host").unwrap_or("127.0.0.1");
     if let Some(why) = server::bind_refusal(host, api_key(a).is_some(), a.has("insecure-no-auth")) {
+        return Err(Refusal::new(why, "GLYD_API_KEY=KEY glyd serve MODEL --host ADDRESS"));
+    }
+    // (tool servers run programs: on an address others can reach they need the key, whatever --insecure-no-auth says)
+    if let Some(why) = crate::config::current().and_then(|r| r.file.mcp.as_ref()).and_then(|m| m.refusal(host, api_key(a).is_some())) {
         return Err(Refusal::new(why, "GLYD_API_KEY=KEY glyd serve MODEL --host ADDRESS"));
     }
     server::set_access(server::parse_access(a.flag("allowed-origins"), a.flag("allowed-hosts")).map_err(|e| Refusal::new(e, ""))?);
@@ -1556,6 +1576,52 @@ fn weights_stay(a: &Args) -> Option<&'static str> {
         Some("--with: two models share it")
     } else if a.has("keep-weights") {
         Some("--keep-weights: a process of their own holds them")
+    } else if crate::dynamic::span::wanted(a) {
+        Some("a group of machines: the others hold their part of them")
+    } else {
+        None
+    }
+}
+
+/// What `--weights-dir` is refused with where new weights cannot be put in the place of the served ones: `why`.
+fn no_new_weights(why: impl std::fmt::Display) -> Refusal {
+    Refusal::unsupported(
+        format!("--weights-dir: this server's weights are not replaced while it runs: {why}"),
+        "Leave --weights-dir out, and start the server again for other weights (docs/serve-api.md, New weights while the server runs)",
+    )
+}
+
+/// Why a server started so takes no new weights while it runs, by its flags; None: nothing of them stands in the way.
+fn weights_fixed(a: &Args) -> Option<&'static str> {
+    if a.has("lora") || a.has("lora-dir") {
+        Some("LoRA adapters are served with them, trained on the ones it started with")
+    } else if a.has("with") {
+        Some("--with: two models share the GPU's memory")
+    } else if a.has("keep-weights") {
+        Some("--keep-weights: a process of their own holds them")
+    } else if a.has("share-weights") {
+        Some("--share-weights: other computers load them from here")
+    } else if a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
+        Some("--load-mode stream: they are not read from this disk")
+    } else {
+        None
+    }
+}
+
+/// Why the model of `plan`, read from `dir` at `layout`, takes no new weights while it is served; None: it does.
+fn plan_fixed(plan: &LoadPlan, dir: &Path, model: &str, layout: Layout) -> Option<&'static str> {
+    let source = dir.to_string_lossy();
+    let several = |s: &crate::plan::Spread| s.across || s.devices.iter().collect::<std::collections::BTreeSet<_>>().len() > 1;
+    if crate::quantized::lossy_source(&source).or_else(|| crate::quantized::lossy_source(model)).is_some() {
+        Some("they are a GGUF file's or a quantized checkpoint's")
+    } else if layout == Layout::Hummingbird {
+        Some("the hummingbird level's packs are made by a pass over the model")
+    } else if plan.experts.is_some() || plan.spread.as_ref().is_some_and(|s| s.host_bytes > 0) {
+        Some("some of its experts are in the computer's memory")
+    } else if plan.spread.as_ref().is_some_and(|s| s.dense > 0) {
+        Some("some of its layers are in the computer's memory")
+    } else if plan.spread.as_ref().is_some_and(several) {
+        Some("the model is on several GPUs")
     } else {
         None
     }
@@ -1825,6 +1891,11 @@ pub fn serve(a: &Args) -> i32 {
         Ok(m) => crate::vision::set_media(m),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),
     }
+    // (this process one of several machines': its place, and NCCL's sockets on the interface named, before anything opens NCCL)
+    let group = match crate::dynamic::span::asked(a).and_then(|p| p.map(|p| p.ready_nccl().map(|_| p)).transpose()) {
+        Ok(p) => p,
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    };
     // (the model's files for other computers: refused where they could not be given, before anything is read)
     if a.has("share-weights") {
         if let Err(r) = server::share::begin(a) {
@@ -1833,6 +1904,10 @@ pub fn serve(a: &Args) -> i32 {
     }
     // (weights that stay on the GPU between servers: refused where they could not, before anything is read)
     if let Err(r) = crate::kept::asked(a) {
+        return fail(&RefCell::new(Ui::new()), &r);
+    }
+    // (a role of the two that share one model's work, and what does not go with it)
+    if let Err(r) = server::apart::asked(a) {
         return fail(&RefCell::new(Ui::new()), &r);
     }
     if let Some(with) = a.flag("with") {
@@ -1844,6 +1919,12 @@ pub fn serve(a: &Args) -> i32 {
     // socket where there is none, or beside what it does not go with)
     if let Err(r) = unix_check(a).and_then(|_| access_check(a)).and_then(|_| tls_check(a)) {
         return fail(&ui, &r);
+    }
+    // (the routes glyd render asks by: refused where the address and the key do not allow them)
+    if a.has("engine-api") {
+        if let Err(r) = server::tokens::begin(a) {
+            return fail(&ui, &r);
+        }
     }
     // (and a chat template file that does not parse, or a default for it that is not one)
     if let Err(r) = template_check(a) {
@@ -1857,10 +1938,20 @@ pub fn serve(a: &Args) -> i32 {
     if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
         return fail(&ui, &r);
     }
+    if let Some(p) = group.as_ref().filter(|p| !p.leads()) {
+        return match follow(a, p, &ui) {
+            Ok(()) => {
+                ui.borrow_mut().line("The leader ended the group.");
+                0
+            }
+            Err(r) => fail(&ui, &r),
+        };
+    }
     // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
     let given = crate::variant::served().map_or_else(|| a.pos.get(1).cloned().unwrap_or_default(), |v| v.name.clone());
     // (a server never stops for an answer: a step it asks about is taken only with --yes)
-    let (a, layout) = match served(a, &ui) {
+    let level = if group.is_some() { grouped(a).map(|a| (a, Some(Layout::Tiered))) } else { served(a, &ui) };
+    let (a, layout) = match level {
         Ok(x) => x,
         Err(r) => return fail(&ui, &r),
     };
@@ -2023,6 +2114,30 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             Err(why) => return fail(ui, &Refusal::new(format!("--kv-file-dir {d}: {why}"), "Give a directory that exists, for this account's KV files")),
         }
     }
+    // (the config file's tool servers, whose tools the model is offered: src/mcp.rs)
+    match crate::mcp::started() {
+        Ok(Some(set)) => {
+            let _ = crate::runtime::context::Context::current().tools.set(set);
+        }
+        Ok(None) => {}
+        Err(why) => return fail(ui, &Refusal::new(why, "The config file's [mcp] section says the tool servers (docs/config.md)")),
+    }
+    // (and the folder new weights are loaded from while it runs, #262)
+    let weights = &crate::runtime::context::Context::current().weights;
+    if let Some(d) = a.flag("weights-dir") {
+        if let Some(why) = weights_fixed(a).or(pair.map(|_| "--with: two models share the GPU's memory")) {
+            return fail(ui, &no_new_weights(why));
+        }
+        match crate::server::kv_file_dir(d) {
+            Ok(p) => weights.allow(p),
+            Err(why) => {
+                return fail(
+                    ui,
+                    &Refusal::new(format!("--weights-dir {d}: {why}"), "Give a folder that exists, which holds each set of weights in a folder of its own"),
+                )
+            }
+        }
+    }
     // (when it sleeps by itself, and why it keeps its weights on the GPU where it does: a model beside another's keeps them, whichever of the two it is)
     let rest = &crate::runtime::context::Context::current().rest;
     if let Some(why) = weights_stay(a).or(pair.map(|_| "--with: two models share it")) {
@@ -2040,6 +2155,15 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
     };
+    if weights.on() {
+        // (what the server does with them besides is read once, as it starts: the pooling, a head of its own)
+        if crate::runtime::context::Context::current().embedding.get().is_some() {
+            return fail(ui, &no_new_weights("the model gives vectors or scores"));
+        }
+        if let Err(why) = rest.dir.get().map_or(Err("its directory is not known".to_string()), |d| weights.serves(&d)) {
+            return fail(ui, &no_new_weights(why));
+        }
+    }
     let loaded_as = name.clone();
     let name = served_as_given(name, &mut info);
     // (#257: `--served-model-name A,B`: the model is served as A, and B is another name of it in the model list)
@@ -2212,6 +2336,25 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         rt: crate::runtime::context::Context::current(),
     });
     server::describe(&shared);
+    // (prompts read by one process and answered by another: which of the two this one is, checked before the load)
+    if let Ok(Some((side, at))) = server::apart::asked(a) {
+        let r = match side {
+            _ if shared.rt.embedding.get().is_some() => Err("an embedding model or a reranker writes no answers".to_string()),
+            server::apart::Side::Prompts => server::apart::listen(&shared, &tx, at).map(|_| ()),
+            server::apart::Side::Answers => server::apart::answers(&shared, at),
+        };
+        if let Err(why) = r {
+            return fail(
+                ui,
+                &Refusal::new(format!("--role: {why}"), "Serve it without --role and --handover, or give both servers a free port of this computer"),
+            );
+        }
+        ui.borrow_mut().line(&match side {
+            server::apart::Side::Prompts => format!("Reads prompts for the glyd serve of this model with --role answers --handover {at}."),
+            server::apart::Side::Answers => format!("Its longer prompts are read by the glyd serve of this model with --role prompts --handover {at}."),
+        });
+    }
+    crate::start::lap(crate::start::SERVER);
     if let Err(r) = publish_cache(ui, a, &kv_topic) {
         return fail(ui, &r);
     }
@@ -2282,6 +2425,53 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
     // (#451: one turn for each engine: a server that slept with its weights off the GPU loads another in this one's place)
     let mut engine = Some(e);
     let (mut kept, mut first) = (None, Vec::new());
+    // (#262: the command as it loads the weights served now, once they were replaced: MODEL their directory)
+    let mut replaced: Option<Args> = None;
+    // (whether an engine made while the server runs holds a request of the context the server started with, by which requests are let in)
+    let holds = |e: &mut Box<dyn Gen>| -> Done<()> {
+        let whole = e.capacity();
+        match e.as_step(users) {
+            Ok(Some((_, step))) => match step.window().min(whole) {
+                n if n < window => Err(cannot(format!("the GPU's free memory holds {n} tokens of context, where the server has {window}"))),
+                _ => Ok(()),
+            },
+            Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
+            Err(err) => Err(cannot(err)),
+        }
+    };
+    // (the engine of `load`'s weights, the old one gone, or of the first later update's that loads: until then no request is answered. None: the server stops)
+    let replace = |load: server::weights::Load, first: &mut Vec<server::Job>| -> Option<(Box<dyn Gen>, Args)> {
+        if let Some(log) = &shared.rt.kv_events {
+            log.push(vec![crate::kv_events::Event::Cleared]);
+        }
+        let mut l = load;
+        loop {
+            let t = Instant::now();
+            let mut with = Args { pos: a.pos.clone(), flags: a.flags.clone() };
+            with.pos[1] = l.dir.to_string_lossy().into_owned();
+            let made = load_lossy(&with, layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| {
+                holds(&mut e)?;
+                l.whole().map_err(|why| cannot(format!("its files were written to while they were read: {why}")))?;
+                Ok(e)
+            });
+            match made {
+                Ok(e) => {
+                    weights.loaded(&l, matches!(shared.operator.fingerprint, server::Fingerprint::Full | server::Fingerprint::Hash));
+                    ui.borrow_mut().line(&format!("New weights are served, from {}, after {:.1} s.", l.dir.display(), t.elapsed().as_secs_f64()));
+                    hold_tables(ui, chatting.is_some());
+                    l.tell(Ok(()));
+                    return Some((e, with));
+                }
+                Err(r) => {
+                    let why = format!("the new weights did not load: {}", r.what);
+                    ui.borrow_mut().line(&format!("Note: {why}. No request is answered until an update succeeds."));
+                    weights.broke(&why);
+                    l.tell(Err((500, why.clone())));
+                    l = server::weights::until_good(&shared, &rx, &tx, first, &why)?;
+                }
+            }
+        }
+    };
     loop {
         let Some(e) = engine.as_mut() else { return 0 };
         let left = match e.as_step(users) {
@@ -2295,6 +2485,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
                 crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
                 let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
                 match (sched.host_tier_state(), a.has("kv-host-memory")) {
+                    ((false, Some(why)), _) if a.has("handover") => {
+                        ui.borrow_mut().line(&format!("Note: --role: no prompt is handed over, for the host tier of KV pages is off: {why}."))
+                    }
                     ((false, Some(why)), true) => ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}.")),
                     ((true, _), _) => ui.borrow_mut().line(&crate::runtime::context::Context::current().figures.kv_host.line()),
                     _ => {}
@@ -2307,14 +2500,25 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
             Err(err) => return fail(ui, &cannot(err)),
         };
-        let server::sleep::Left::Asleep { kept: blocks, jobs, out } = left else { return 0 };
+        let (blocks, jobs, out) = match left {
+            server::sleep::Left::Stopped => return 0,
+            server::sleep::Left::Asleep { kept, jobs, out } => (kept, jobs, out),
+            server::sleep::Left::Replaced { load, jobs } => {
+                // (nothing of the old weights is kept: the engine goes with its cache and the host tier's blocks, and what routes by them is told)
+                drop(engine.take());
+                first = jobs;
+                let Some((e, with)) = replace(load, &mut first) else { return 0 };
+                (engine, replaced) = (Some(e), Some(with));
+                continue;
+            }
+        };
         (kept, first) = (blocks, jobs);
         // the weights leave the GPU, and their files are held in the computer's memory
         let on_gpu = || crate::dev::held_by_context().iter().map(|h| h.live).sum::<u64>();
         let before = on_gpu();
         drop(engine.take());
         let given = before.saturating_sub(on_gpu());
-        let (files, held) = rest.dir.get().map(|d| server::sleep::hold(d)).unwrap_or_default();
+        let (files, held) = rest.dir.get().map(|d| server::sleep::hold(&d)).unwrap_or_default();
         rest.asleep(server::sleep::WEIGHTS, given, held);
         let where_ = if held > 0 {
             format!("its {} MiB of files are held in the computer's memory", held >> 20)
@@ -2326,14 +2530,39 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         while engine.is_none() {
             let Some(who) = server::sleep::until_wanted(&shared, &rx, &tx, &mut first) else { return 0 };
             let t = Instant::now();
-            let made = load_lossy(a, layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| match e.as_step(users) {
-                Ok(Some(_)) => Ok(e),
-                Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
-                Err(err) => Err(cannot(err)),
-            });
+            // (#262: the files it reads are those of the weights it served, before the load and after it, or it serves none)
+            let mut changed = weights.again().err();
+            let made = match &changed {
+                Some(why) => Err(cannot(why)),
+                None => load_lossy(replaced.as_ref().unwrap_or(a), layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| {
+                    if weights.on() {
+                        holds(&mut e)?;
+                        changed = weights.again().err();
+                        return changed.as_ref().map_or(Ok(e), |why| Err(cannot(why)));
+                    }
+                    match e.as_step(users) {
+                        Ok(Some(_)) => Ok(e),
+                        Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
+                        Err(err) => Err(cannot(err)),
+                    }
+                }),
+            };
+            if let Some(why) = changed {
+                drop(made);
+                let why = format!("the server slept, and the weights it served are not there to load again: {why}");
+                ui.borrow_mut().line(&format!("Note: {why}. No request is answered until an update succeeds."));
+                weights.broke(&why);
+                server::sleep::tell(who, Err((503, why.clone())));
+                let Some((e, with)) = server::weights::until_good(&shared, &rx, &tx, &mut first, &why).and_then(|l| replace(l, &mut first)) else { return 0 };
+                // (the blocks kept over the sleep are the old weights')
+                (engine, replaced, kept) = (Some(e), Some(with), None);
+                rest.awake(t.elapsed());
+                continue;
+            }
             match made {
                 Ok(e) => {
                     engine = Some(e);
+                    crate::start::lap(crate::start::SERVER);
                     rest.awake(t.elapsed());
                     ui.borrow_mut().line(&format!("Awake after {:.1} s.", t.elapsed().as_secs_f64()));
                     hold_tables(ui, chatting.is_some());
@@ -2350,6 +2579,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             }
         }
         drop(files);
+        if let Some(d) = rest.dir.get() {
+            crate::load_mode::woken(&d);
+        }
     }
 }
 
@@ -3018,7 +3250,7 @@ fn plan_level(a: &Args, model: &str, layout: Layout, c: &ModelConfig, gen: Optio
     }
     let name = said_name(model);
     supported_in(&name, c)?;
-    let cfg = Config::of(c, "config.json", gen).map_err(cannot)?;
+    let cfg = Config { held: crate::plan::sizing::dense_held(model, c), ..Config::of(c, "config.json", gen).map_err(cannot)? };
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     let (_, _, p) = qwen3_plan(a, &cfg, &name, gpu, Some(layout).filter(|l| *l != Layout::Tiered), users)?;
     shape_checks(&name, &cfg)?;
@@ -3037,8 +3269,27 @@ fn load_lossy(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<
 /// `/v1/glyd/info` says of it where it is served.
 type Loaded = (Box<dyn Gen>, Tok, Option<Chat>, Params, usize, String, Option<server::Info>);
 
+/// The model's tokenizer and chat template, read on a thread of their own while the weights load (a large vocabulary takes a quarter of a second and more to
+/// parse, and no weight waits for it). What fails in them is said where they are asked for (`join`), after what fails in the load.
+struct Words(std::thread::JoinHandle<crate::ffi::Result<(Tok, Option<Chat>)>>);
+
+impl Words {
+    /// `dir`'s, by its config `c`; the template `own` where the release's files give none, the operator's `file` where one is given.
+    fn read(dir: &Path, c: &ModelConfig, own: Option<&'static str>, file: Option<&Path>) -> Words {
+        let (dir, c, file) = (dir.to_path_buf(), c.clone(), file.map(Path::to_path_buf));
+        Words(std::thread::spawn(move || Ok((Tok::load_with(&dir, &c)?, Chat::serving(&dir, own, file.as_deref())?))))
+    }
+
+    fn join(self) -> Done<(Tok, Option<Chat>)> {
+        self.0.join().unwrap_or_else(|p| std::panic::resume_unwind(p)).map_err(cannot)
+    }
+}
+
 /// (`load_lossy`, whose moving line may still be there.)
 fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loaded> {
+    use crate::start::{self, lap};
+    crate::runtime::context::Context::current().start.begin(crate::ops::start());
+    lap(start::PROGRAM);
     let (t0, started) = (Instant::now(), crate::monitor::clock());
     let model = a.need(1, "MODEL")?.to_string();
     // (`--image-pixels N`: the most pixels an image is resized to, where the model reads images; before the model loads its tower)
@@ -3050,8 +3301,12 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
             .ok_or_else(|| Refusal::new(format!("--image-pixels {p}: a number of pixels"), "As --image-pixels 1048576"))?;
         let _ = crate::dynamic::images::MAX_PIXELS.set(n);
     }
+    let replaces = crate::runtime::context::Context::current().weights.on();
     // (no GPU here, or --device cpu: the CPU backend)
     if on_cpu(a)? {
+        if replaces {
+            return Err(no_new_weights("the model runs on the processor or a Mac's GPU"));
+        }
         return load_cpu(a, layout, served, ui);
     }
     match dynamic_family(&model) {
@@ -3060,7 +3315,11 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => {}
     }
     let name = said_name(&model);
+    if crate::dynamic::span::wanted(a) {
+        return Err(not_across(&name));
+    }
     let (gpu, gpus) = gpus_pick(a)?;
+    lap(start::GPU);
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
@@ -3068,14 +3327,23 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     let adapters = lora_asked(a, served)?;
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
     let (dir, packed, layout) = level_dir(a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
-    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, which then readies nothing for a reply, neither drafting nor its first reply timed)
     embedding_of(&model, &dir, served)?;
     say_rounded(&name, &dir, ui);
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
+    lap(start::FILES);
+    let words = Words::read(&dir, &c, None, template_file(a));
     let plan = plan_level(a, &model, layout, &c, read("generation_config.json").as_deref(), &gpu, &gpus, packed.as_deref())?;
+    lap(start::PLAN);
+    if replaces {
+        let cached = packed.is_none() && saves_experts(&c, layout);
+        if let Some(why) = plan_fixed(&plan, &dir, &model, layout).or(cached.then_some("its experts' packs are kept in the cache")) {
+            return Err(no_new_weights(why));
+        }
+    }
     // (the GPUs the plan's stages are on, where its layers are cut: `open_lossy` opens them)
     let used: Vec<&Gpu> = match &plan.spread {
         Some(sp) => gpus.iter().filter(|g| sp.devices.contains(&g.ordinal)).collect(),
@@ -3159,6 +3427,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     crate::load_watch::expect_gpu(on_gpu + plan.kv);
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
+    lap(start::EXECUTOR);
     if let Some(l) = crate::stream::read_line(&dir) {
         ui.borrow_mut().line(&l);
     }
@@ -3168,8 +3437,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
-    let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
-    let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    lap(start::TIMED);
+    let (tok, chat) = words.join()?;
+    lap(start::TOKENIZER);
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -3492,7 +3762,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
             }
         },
     };
-    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
     say_rounded(&name, &dir, ui);
@@ -4266,11 +4536,20 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     crate::plan::sizing::name_pack(a);
     let adapters = lora_asked(a, served)?;
     let dir = dynamic_dir(a, model, &name, family, hb, ui)?;
-    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    crate::start::lap(crate::start::FILES);
+    if let Some(p) = crate::dynamic::span::asked(a)? {
+        return load_group(a, &p, model, family, served, &dir, ui);
+    }
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
+    crate::start::lap(crate::start::PLAN);
+    if let Some(why) = plan_fixed(&plan, &dir, model, layout).filter(|_| crate::runtime::context::Context::current().weights.on()) {
+        return Err(no_new_weights(why));
+    }
+    let words = Words::read(&dir, &c, own_template(Some(family)), template_file(a));
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
     let (total, coded, across) = (plan.weights_on_gpu(), sp.coded, sp.across);
@@ -4342,6 +4621,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     crate::load_watch::expect_gpu(total + plan.kv);
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
+    crate::start::lap(crate::start::EXECUTOR);
     if let Some(l) = crate::stream::read_line(&dir) {
         ui.borrow_mut().line(&l);
     }
@@ -4374,39 +4654,208 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);
     crate::plan::first_use(&mut e, c.num("vocab_size").unwrap_or(0));
-    let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
-    // (DeepSeek-V4's and Kimi-K3's releases have their chat formats in Python alone: ours as templates)
-    let own = match family {
-        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
-        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
-        _ => None,
-    };
-    let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
-    let mut defaults = sampler::generation_defaults(&dir);
-    sampling_defaults(a, &mut defaults)?;
+    crate::start::lap(crate::start::TIMED);
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct == 1 { format!("the {}", gpu_name(devices[0])) } else { format!("{distinct} GPUs") };
+    let gpu = gpus.iter().find(|g| g.ordinal == devices[0]).unwrap_or(&first);
+    dynamic_ready(a, e, words, &Ready { name: &name, served, dir: &dir, c: &c, hb, on, gpu, weights: total, t0, started })
+}
+
+/// What the last lines of a dynamic-route load say and give the server: the model, where it is and since when.
+struct Ready<'a> {
+    name: &'a str,
+    served: &'a str,
+    dir: &'a Path,
+    c: &'a ModelConfig,
+    hb: bool,
+    on: String,
+    gpu: &'a Gpu,
+    weights: u64,
+    t0: Instant,
+    started: f64,
+}
+
+/// A dynamic-route model that is loaded, with its tokenizer, chat template and sampling defaults, as `load_lossy` gives one.
+fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, words: Words, r: &Ready) -> Done<Loaded> {
+    let Ready { name, served, dir, c, .. } = *r;
+    let (tok, chat) = words.join()?;
+    crate::start::lap(crate::start::TOKENIZER);
+    let mut defaults = sampler::generation_defaults(dir);
+    sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
     let line = format!(
-        "Ready in {}: {name} on {on}, {} of weights, {} tokens of context{}.",
-        fmt_time(t0.elapsed().as_secs_f64()),
-        gib(total),
+        "Ready in {}: {name} on {}, {} of weights, {} tokens of context{}.",
+        fmt_time(r.t0.elapsed().as_secs_f64()),
+        r.on,
+        gib(r.weights),
         e.capacity(),
         if served.is_empty() { ", one user at a time" } else { "" }
     );
     let info = (!served.is_empty()).then(|| {
         let held = e.held();
-        let gpu = gpus.iter().find(|g| g.ordinal == devices[0]).unwrap_or(&first);
-        let (level, exact, words) = if hb {
+        let (level, exact, words) = if r.hb {
             ("hummingbird", false, "hummingbird level: the routed experts a few bits each, packed by their use, the rest the release's weights exactly")
         } else {
             ("penguin", true, "penguin level: the release's weights exactly")
         };
-        let about = about(served, &dir, requested(served, a.has("lossy")), level, exact, words, held.as_ref(), Some(gpu));
-        server::Info { about, gpu: Some(devices[0]), held, concurrency: 1, window: e.capacity(), refused: &[], started }
+        let about = about(served, dir, requested(served, a.has("lossy")), level, exact, words, held.as_ref(), Some(r.gpu));
+        server::Info { about, gpu: Some(r.gpu.ordinal), held, concurrency: 1, window: e.capacity(), refused: &[], started: r.started }
     });
     let vocab = c.num("vocab_size").unwrap_or(0);
     Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
+}
+
+/// The refusal of a model a group of machines does not run: its layers are not sliced across GPUs.
+fn not_across(name: &str) -> Refusal {
+    Refusal::unsupported(
+        format!("{name} is not put across GPUs a layer at a time, so a group of machines has nothing to share of it"),
+        "Leave out the --group options: one machine runs it, where its GPUs hold it",
+    )
+}
+
+/// The arguments and the level of a model that a group of machines serves (src/dynamic/span/): penguin, every weight exact. Neither the planner's level nor the
+/// ladder's is asked for, which are of this machine alone.
+fn grouped(a: &Args) -> Done<Args> {
+    crate::plan::margin_init(a)?;
+    crate::dynamic::set_exact(a.has("exact-replies"));
+    let (model, asked) = level(a.pos.get(1).map_or("", String::as_str), a.has("lossy")).map(|(m, l)| (m.to_string(), l))?;
+    let layout = run_level(&model, asked)?;
+    match layout {
+        None => return Err(unrun(&model)),
+        Some(Layout::Tiered) => {}
+        Some(l) => {
+            return Err(Refusal::new(
+                format!("{}: a group of machines serves the penguin level alone, and this is {}", said_name(&model), level_name(l)),
+                "Name the model with no level: every weight is then the release's",
+            ))
+        }
+    }
+    table_check(&model, layout)?;
+    let mut a = a.clone();
+    if let Some(m) = a.pos.get_mut(1) {
+        *m = model;
+    }
+    Ok(a)
+}
+
+/// `load_dynamic` of the machine that leads a group: the others joined and the same, the plan made over every machine's GPUs, and the model loaded on all of them
+/// at once. No speed is said or kept: the planner does not count the machines' network yet.
+fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &str, served: &str, dir: &Path, ui: &RefCell<Ui>) -> Done<Loaded> {
+    let (t0, started, name) = (Instant::now(), crate::monitor::clock(), said_name(model));
+    let c = dir_config(dir, &name)?;
+    let (gpus, first) = dynamic_gpus(a)?;
+    let line = |l: &str| ui.borrow_mut().line(l);
+    // (whole experts a GPU, and the file of their counts: read before the other machines are waited for)
+    let wide = match crate::dynamic::wide::asked(a)? {
+        Some(_) => crate::dynamic::wide::Ask::of(a, &crate::runtime::describe::describe_dir_of(dir, &c).map_err(cannot)?.0, &name)?,
+        None => None,
+    };
+    let me = crate::dynamic::span::hello(p, "penguin", dir, &gpus).map_err(cannot)?;
+    let machines = crate::dynamic::span::gather(p, &me, &line).map_err(cannot)?;
+    let mut targets: Vec<Target> = gpus.iter().map(target).collect();
+    let host = targets.first().and_then(|t| t.host);
+    targets.extend(machines.others().into_iter().map(|(ordinal, name, cc, total, free)| Target {
+        ordinal,
+        name,
+        cc,
+        total,
+        free,
+        host,
+        cublas: None,
+        rate: 0.0,
+        own_host: None,
+    }));
+    let planned = plan_in(a, &name, family, dir, &c, false, &targets).and_then(|plan| group_holds(&name, &plan, &targets).map(|_| plan));
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(r) => {
+            machines.refuse(&r.what);
+            return Err(r);
+        }
+    };
+    let (total, all) = (plan.weights_on_gpu(), targets.len());
+    let on = format!("{all} GPUs of {} machines", p.machines);
+    line(&format!(
+        "{name} ({family}): about {} on {on} at {}, every layer across them, gathered by NCCL over {} (not encrypted: a private network). Experimental.",
+        gib(total),
+        dynamic_level_words(Layout::Tiered),
+        p.interface
+    ));
+    if let Some(w) = &wide {
+        line(&format!("Experimental: {}.", crate::dynamic::wide::counts_words(w)));
+    }
+    if plan.spread.as_ref().is_some_and(|s| s.coded) {
+        crate::ffi::Lib::find().and_then(|l| l.f8h_plain(Some(false))).map_err(cannot)?;
+    }
+    let devices: Vec<i32> = gpus.iter().map(|g| g.ordinal).collect();
+    for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
+        line(&l);
+    }
+    ui.borrow_mut().moving(&format!("Reading {name} and loading it onto the GPUs of every machine"));
+    crate::load_watch::expect_gpu((total + plan.kv) / all as u64 * devices.len() as u64);
+    let opened = crate::dynamic::split::open_group(dir, &c, &plan, machines, &devices, wide);
+    crate::load_mode::finish(dir);
+    let e = opened.map_err(cannot)?;
+    let words = Words::read(dir, &c, own_template(Some(family)), template_file(a));
+    dynamic_ready(a, e, words, &Ready { name: &name, served, dir, c: &c, hb: false, on, gpu: &first, weights: total, t0, started })
+}
+
+/// Whether a plan is one a group of machines runs: every layer across all of the GPUs `on`, nothing of it in a computer's memory, and each GPU with room for its share.
+fn group_holds(name: &str, plan: &LoadPlan, on: &[Target]) -> Done<()> {
+    let sp = plan.spread.as_ref().filter(|s| s.across && !plan.kv12).ok_or_else(|| not_across(name))?;
+    if sp.host_bytes > 0 || sp.dense > 0 {
+        return Err(Refusal::unsupported(
+            format!("{name} does not fit the GPUs of these machines, and a group keeps no part of a model in the computers' memory yet"),
+            "Add a machine or GPUs with more memory free, or ask for less context (--context 4096)",
+        ));
+    }
+    for t in on {
+        let share = sp.devices.iter().position(|&d| d == t.ordinal).and_then(|k| sp.stage_bytes.get(k)).copied().ok_or_else(|| not_across(name))?;
+        if share > t.free {
+            let (copies, fix) = match sp.wide.filter(|w| w.copies > 0) {
+                Some(w) => (
+                    format!(", {} copies of a layer's experts on each", w.copies),
+                    "Ask for fewer copies (--expert-copies), or add a machine or GPUs with more memory free",
+                ),
+                None => (String::new(), "Add a machine or GPUs with more memory free, or ask for less context (--context 4096)"),
+            };
+            return Err(Refusal::unsupported(
+                format!("{name} takes about {} of each GPU across these {}{copies}, and a {} of them has {} free", gib(share), on.len(), t.name, gib(t.free)),
+                fix,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `serve` of a machine that joins a group (`--group-rank` past 0): no server and no scheduler, the leader's steps on this machine's GPUs until it ends the group.
+fn follow(a: &Args, p: &crate::dynamic::span::Place, ui: &RefCell<Ui>) -> Done<()> {
+    let a = &grouped(a)?;
+    let model = a.need(1, "MODEL")?.to_string();
+    let name = said_name(&model);
+    let family = dynamic_family(&model).ok_or_else(|| not_across(&name))?;
+    let dir = dynamic_dir(a, &model, &name, family, false, ui)?;
+    let c = dir_config(&dir, &name)?;
+    let (gpus, _) = dynamic_gpus(a)?;
+    let line = |l: &str| ui.borrow_mut().line(l);
+    let me = crate::dynamic::span::hello(p, "penguin", &dir, &gpus).map_err(cannot)?;
+    let joined = crate::dynamic::span::join(p, &me, &line).map_err(cannot)?;
+    line("Joined: waiting for the other machines and the leader's plan.");
+    let devices: Vec<i32> = gpus.iter().map(|g| g.ordinal).collect();
+    let begun = || line(&format!("Loading this machine's part of {name}; the leader has the server."));
+    crate::dynamic::split::follow_group(&dir, &c, joined, p.machine, &devices, &begun).map_err(|e| {
+        let code = if e.sticky() { crate::ui::DEVICE_LOST } else { 1 };
+        Refusal { code, ..cannot(e.msg) }
+    })
+}
+
+/// Our chat template for a family whose releases have none: DeepSeek-V4's and Kimi-K3's have their chat formats in Python alone.
+fn own_template(family: Option<&str>) -> Option<&'static str> {
+    match family? {
+        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
+        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
+        _ => None,
+    }
 }
 
 /// The engine of a dynamic-route plan from the directory `dir` (src/dynamic/split.rs `open_plan`: it loads what the plan says), the flags' copy-or-compute policy

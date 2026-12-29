@@ -19,11 +19,18 @@
 //! A step of several sequences is one pass for all their rows, on every GPU at once (`Cmd::Round`): each GPU's thread runs the step one GPU's scheduler runs
 //! (src/dynamic/rows.rs), so a product, and the gather after it, is made once for the step's rows and not once a row, and one command a GPU carries the step.
 //! What cannot run so (`Dyn::apart_across`) keeps a pass a sequence, decided for the whole group before its first request (`Tp::hold`).
+//!
+//! A group may span processes on several machines (src/dynamic/span/): each has the threads of its own GPUs, their places counted over all the machines', and gathers
+//! with NCCL. The leader's process has a thread for each other machine too (`remote`), which a command goes to as to a GPU's, and which hands it over as a message;
+//! the other machine's process gives it to its own GPUs' threads (`follow`). Its answers come back with no samples: every GPU has the logits whole, and the first
+//! one's are read.
 
+use super::span::{msg, Joined, Machine, Machines, Ties};
+use super::wide::{Ask, Wide};
 use super::{Opts, Stage};
 use crate::dev::{Buf, Dev};
 use crate::ffi::NcclId;
-use crate::ffi::{err, Error, Result, Stream};
+use crate::ffi::{err, Error, Kind, Result, Stream};
 use crate::launch;
 use crate::nccl::Communicator;
 use crate::sched::{PrefillJob, Row, Sample, Samples};
@@ -49,10 +56,20 @@ const CHANNELS: usize = 2;
 const MIN_BYTES: usize = 16 << 20;
 /// How long a GPU waits for another's slice (kernels/tp.cu's 10 s).
 const WAIT: Duration = Duration::from_secs(10);
+/// Of a group over machines: how long its GPUs have to come together at the start, and how long its threads have to end.
+const MEET: Duration = Duration::from_secs(300);
+const LEAVE: Duration = Duration::from_secs(15);
 
 /// What the GPUs' threads share while they set up: the GPUs, and each one's staging and flags to tell the others.
 pub struct Group {
+    /// This process's GPUs, the place of the first among the group's, and how many the group has.
     devices: Vec<i32>,
+    first: usize,
+    n: usize,
+    /// The machines the group is over, where it is over several.
+    span: Option<Span>,
+    /// This process's GPUs that joined the group and gathered right (`Comm::join`).
+    met: std::sync::atomic::AtomicUsize,
     /// The staging and flags in the computer's memory (`Room::Host`): the GPUs do not all reach each other directly, or GLYD_TP_HOST=1 asks for it.
     host: bool,
     posted: Mutex<Vec<Option<[[u64; 3]; CHANNELS]>>>,
@@ -64,26 +81,52 @@ pub struct Group {
     nccl: Option<Mutex<Option<[NcclId; CHANNELS]>>>,
     /// Every GPU's place in them, which a failed one's thread stops (`fail`).
     joined: Mutex<Vec<Arc<crate::nccl::Handle>>>,
-    /// When a GPU's thread first answered the command being run with an error.
-    failed: Mutex<Option<Instant>>,
+    /// When a GPU's thread first answered the command being run with an error, and the error's words.
+    failed: Mutex<Option<(Instant, String)>>,
     /// What the GPUs' engines share beyond the gathers, made by the first that asks (`Comm::shared`): the expert cache's host tier and plans.
     extra: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Each GPU holds whole experts (`--wide-experts`), and not a slice of the rows of every one.
+    wide: Option<Arc<Wide>>,
+}
+
+/// A group over several machines, as one of their processes holds it: what ties them together, and each machine's GPUs, the leader's first.
+struct Span {
+    ties: Arc<Ties>,
+    counts: Vec<usize>,
 }
 
 impl Group {
     pub fn new(devices: &[i32]) -> Arc<Group> {
+        Group::over(devices, None, None)
+    }
+
+    /// The group whose GPUs on this computer are `devices`; `span`: this machine's place among the machines it is over, and the ids of its NCCL communicators.
+    /// `wide`: how the GPUs hold whole experts, where they do.
+    fn over(devices: &[i32], span: Option<(Span, usize, [NcclId; CHANNELS])>, wide: Option<Ask>) -> Arc<Group> {
+        let (span, first, n, nccl) = match span {
+            Some((s, machine, ids)) => {
+                let (first, n) = (s.counts[..machine].iter().sum(), s.counts.iter().sum());
+                (Some(s), first, n, Some(Mutex::new(Some(ids))))
+            }
+            None => (None, 0, devices.len(), crate::nccl::asked().then(|| Mutex::new(None))),
+        };
         let shared = devices.iter().enumerate().any(|(i, d)| devices[..i].contains(d));
         let host = !reach(devices) || crate::tune!("GLYD_TP_HOST").is_some_and(|v| v == "1");
         Arc::new(Group {
             devices: devices.to_vec(),
+            first,
+            n,
+            span,
+            met: Default::default(),
             host,
             posted: Mutex::new(vec![None; devices.len()]),
             barrier: Meet::new(devices.len()),
             shared,
-            nccl: crate::nccl::asked().then(|| Mutex::new(None)),
+            nccl,
             joined: Mutex::new(Vec::new()),
             failed: Mutex::new(None),
             extra: Mutex::new(None),
+            wide: wide.map(Wide::new),
         })
     }
 
@@ -96,14 +139,39 @@ impl Group {
         }
     }
 
-    /// This GPU's place in each of the group's communicators (`Comm::join`, every GPU's thread at once).
+    /// The GPU at place `k` of the group, in words.
+    fn name(&self, k: usize) -> String {
+        let Some(s) = &self.span else { return format!("GPU {}", self.devices.get(k).copied().unwrap_or(-1)) };
+        let mut at = k;
+        for (m, &n) in s.counts.iter().enumerate() {
+            if at < n {
+                return format!("GPU {at} of machine {m}");
+            }
+            at -= n;
+        }
+        format!("GPU {k}")
+    }
+
+    /// An error where the group is over machines and has ended: one after which this process serves nothing more.
+    fn lost(&self) -> Result<()> {
+        match self.span.as_ref().and_then(|s| s.ties.lost()) {
+            Some(why) => {
+                let experts = self.wide.as_ref().map_or(String::new(), |w| w.lost_words());
+                Err(Error::of(Kind::Device { status: 719, sticky: true }, format!("the group of machines ended: {why}{experts} (719)")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// This process's GPU `rank`'s place in each of the group's communicators (`Comm::join`, every GPU's thread at once).
     fn communicators(&self, rank: usize) -> Result<Vec<Communicator>> {
         let Some(ids) = &self.nccl else { return Ok(Vec::new()) };
         if self.shared {
             return err("NCCL takes a GPU once in a group, and one is named twice");
         }
         let poisoned = || Error("the GPUs' group is poisoned".into());
-        if rank == 0 {
+        // (a group over machines was given them)
+        if rank == 0 && self.span.is_none() {
             let lib = crate::nccl::lib()?;
             *ids.lock().map_err(|_| poisoned())? = Some([lib.id()?, lib.id()?]);
         }
@@ -112,11 +180,18 @@ impl Group {
         let ids = ids.lock().map_err(|_| poisoned())?.ok_or_else(|| Error("the group's NCCL ids were not made".into()))?;
         let mut out = Vec::new();
         for id in ids {
-            let c = Communicator::join(id, self.devices.len(), rank)?;
+            let c = Communicator::join(id, self.n, self.first + rank)?;
             self.joined.lock().map_err(|_| poisoned())?.push(c.handle());
             out.push(c);
         }
         Ok(out)
+    }
+
+    /// An answer that is an error is remembered, the first of a command's.
+    fn note(&self, out: &Out) {
+        if let (Some(e), Ok(mut f)) = (out.failure(), self.failed.lock()) {
+            f.get_or_insert_with(|| (Instant::now(), e.msg.clone()));
+        }
     }
 
     /// A GPU's thread of the group has failed: every wait of the others' (now or later) fails too, instead of waiting for it.
@@ -128,6 +203,11 @@ impl Group {
     /// NCCL's own waits have no end: a GPU that waits for a failed one's slice goes on from here, and every later gather of the group is an error.
     fn stop(&self) {
         let joined = self.joined.lock().map(|j| j.clone()).unwrap_or_default();
+        // (over machines the others may be past stopping theirs: nothing here waits for it)
+        if self.span.is_some() {
+            joined.into_iter().for_each(|h| drop(std::thread::Builder::new().spawn(move || h.stop())));
+            return;
+        }
         // (each in a thread of its own: stopping one waits until the group's others are being stopped too)
         std::thread::scope(|s| joined.iter().for_each(|h| drop(s.spawn(|| h.stop()))));
     }
@@ -229,6 +309,7 @@ pub struct Comm {
     gather: crate::kt::tp_gather,
     gather_ll: Option<crate::kt::tp_gather_ll>,
     spread: crate::kt::tp_spread,
+    rows: crate::kt::tp_rows,
     /// This GPU in the group's NCCL communicators, a channel each (none: the group gathers with its own kernels).
     nccl: Vec<Communicator>,
     ch: Vec<Chan>,
@@ -267,10 +348,10 @@ pub fn comm() -> Option<Rc<Comm>> {
 }
 
 impl Comm {
-    /// This thread's GPU (`dev`, current) joins the group as `rank`: it can reach every other GPU of the group (peer access; two places on one GPU share its
+    /// This thread's GPU (`dev`, current) joins the group as `rank` of this process's GPUs: it can reach every other GPU of the group (peer access; two places on one GPU share its
     /// memory), makes its staging and flags, and waits for the others' to make its table of them. Every GPU of the group calls it at once.
     pub fn join(g: &Arc<Group>, rank: usize, dev: &Dev) -> Result<Rc<Comm>> {
-        let n = g.devices.len();
+        let n = g.n;
         // (GPUs that reach each other write each other's staging directly; others gather through the computer's memory, which needs no peer access)
         if !g.host && g.nccl.is_none() {
             for &peer in g.devices.iter().filter(|&&p| p != dev.ordinal) {
@@ -310,12 +391,13 @@ impl Comm {
         let ll = crate::tune!("GLYD_TP_LL").is_none_or(|v| v != "0");
         let gather_ll = if ll { Some(dev.typed::<crate::kt::tp_gather_ll>()?) } else { None };
         let c = Rc::new(Comm {
-            rank,
+            rank: g.first + rank,
             n,
             group: g.clone(),
             gather: dev.typed()?,
             gather_ll,
             spread: dev.typed()?,
+            rows: dev.typed()?,
             nccl,
             ch,
             streams: RefCell::new(Vec::new()),
@@ -324,6 +406,7 @@ impl Comm {
             seen: RefCell::new(Default::default()),
         });
         c.check(dev)?;
+        g.met.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(c)
     }
 
@@ -351,11 +434,12 @@ impl Comm {
             let mut got = vec![0u16; self.n * sl];
             y.read(0, &mut got)?;
             if let Some(q) = (0..self.n).find(|&q| (0..sl).any(|i| got[q * sl + i] != word(q, i))) {
-                let d = self.group.devices.get(q).copied().unwrap_or(-1);
                 return err(format!(
-                    "GPU {} reads what GPU {d} wrote to it wrong: the GPUs' writes to each other ({}) do not arrive intact on this machine",
-                    dev.ordinal,
-                    self.group.gathers()
+                    "{} reads what {} wrote to it wrong: the GPUs' writes to each other ({}) do not arrive intact {}",
+                    self.group.name(self.rank),
+                    self.group.name(q),
+                    self.group.gathers(),
+                    if self.group.span.is_some() { "between these machines" } else { "on this machine" }
                 ));
             }
         }
@@ -377,11 +461,7 @@ impl Comm {
             (None, Err(e)) => Out::Done(Err(e)),
             _ => out,
         };
-        if out.failure().is_some() {
-            if let Ok(mut f) = self.group.failed.lock() {
-                f.get_or_insert_with(Instant::now);
-            }
-        }
+        self.group.note(&out);
         out
     }
 
@@ -408,8 +488,33 @@ impl Comm {
 
     /// The group's places on this GPU: one, or as many as a check names it.
     pub(super) fn places_here(&self) -> u64 {
-        let here = self.group.devices.get(self.rank);
+        let here = self.group.devices.get(self.rank - self.group.first);
         self.group.devices.iter().filter(|&d| Some(d) == here).count().max(1) as u64
+    }
+
+    /// How the group's GPUs hold whole experts, where they do.
+    pub(super) fn wide(&self) -> Option<Arc<Wide>> {
+        self.group.wide.clone()
+    }
+
+    /// The machine each of the group's GPUs is in.
+    pub(super) fn machines(&self) -> Vec<usize> {
+        match &self.group.span {
+            Some(s) => s.counts.iter().enumerate().flat_map(|(m, &n)| std::iter::repeat_n(m, n)).collect(),
+            None => vec![0; self.n],
+        }
+    }
+
+    /// `rows` rows of `bytes` bytes copied on this GPU on stream `s`: from a buffer and a list of its rows to a buffer and a list of its rows (int32 on the device; 0: in order).
+    ///
+    /// # Safety
+    /// The buffers are live device buffers on this GPU that hold the rows the lists name, 16-byte aligned, and do not overlap.
+    pub(super) unsafe fn copy_rows(&self, s: Stream, src: (u64, u64), dst: (u64, u64), rows: usize, bytes: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let blocks = (rows * bytes / 16).div_ceil(256).clamp(1, 4096) as u32;
+        launch!(self.rows, [blocks, 1, 1], [256, 1, 1], s; src.0, src.1, dst.0, dst.1, rows as i32, (bytes / 16) as i32)
     }
 
     /// The same answers as plain data, for a loader's other threads.
@@ -552,9 +657,9 @@ pub(super) struct Shape {
 
 /// A step as the GPUs' threads are told it: a token of each sequence that decodes (its slot, the token, its place), and prompts' chunks beside them (the slot, the
 /// first token's place, the tokens, whether the token after them is wanted). One, shared by every GPU's command.
-struct Batch {
-    rows: Vec<(i32, u32, usize)>,
-    chunks: Vec<(i32, usize, Vec<u32>, bool)>,
+pub(super) struct Batch {
+    pub rows: Vec<(i32, u32, usize)>,
+    pub chunks: Vec<(i32, usize, Vec<u32>, bool)>,
 }
 
 impl Batch {
@@ -596,7 +701,7 @@ fn slot_of(pages: &[i32]) -> usize {
     pages.first().map_or(0, |&p| p.max(0) as usize)
 }
 
-enum Cmd {
+pub(super) enum Cmd {
     Reset,
     /// Sequence `slot` empty again (its tokens none, its states zeroed).
     ResetSlot(usize),
@@ -636,7 +741,7 @@ enum Cmd {
     TakeExact(bool),
 }
 
-enum Out {
+pub(super) enum Out {
     Done(Result<()>),
     Sample(Result<Sample>),
     Passed(Result<Option<Sample>>),
@@ -651,7 +756,7 @@ enum Out {
 }
 
 impl Out {
-    fn failure(&self) -> Option<&Error> {
+    pub fn failure(&self) -> Option<&Error> {
         match self {
             Out::Done(Err(e)) | Out::Sample(Err(e)) | Out::Logits(Err(e)) | Out::Logprob(Err(e)) | Out::Passed(Err(e)) => Some(e),
             Out::Stepped(Err(e)) | Out::Apart(Err(e)) | Out::Shape(Err(e)) => Some(e),
@@ -660,10 +765,12 @@ impl Out {
     }
 }
 
+/// A GPU's thread, or another machine's (`remote`): each command it takes is answered once a GPU, `gpus` times.
 struct Worker {
     tx: Option<Sender<Cmd>>,
     rx: Receiver<Out>,
     h: Option<std::thread::JoinHandle<()>>,
+    gpus: usize,
 }
 
 /// A model with every layer on each of `devices`, a thread each: every command goes to all of them, and the first one's answer is the model's.
@@ -698,6 +805,14 @@ fn gone() -> Error {
     Error("a GPU's thread of the group ended".into())
 }
 
+/// `gone`, and a group over machines over with it.
+fn dead(g: &Group) -> Error {
+    if let Some(s) = &g.span {
+        s.ties.lose("a GPU's thread of it ended");
+    }
+    g.lost().err().unwrap_or_else(gone)
+}
+
 /// Every GPU's load answered (each thread's first answer); the first error that is not another's failure is the one told, once every thread has ended: those
 /// whose own load went well free their engines first, where a caller that goes on (a refused model's process ends at once) would take the GPU from under them.
 fn loaded(w: &mut [Worker]) -> Result<()> {
@@ -729,6 +844,298 @@ fn end(w: &mut [Worker]) {
     }
 }
 
+/// A thread for each of `devices`, this process's GPUs of the group `g`, that makes its engine (`make`), says how that went, and runs the commands it is told.
+fn threads(nl: usize, devices: &[i32], o: &Opts, make: &super::split::MakeStage, g: &Arc<Group>) -> Result<Vec<Worker>> {
+    let mut w = Vec::new();
+    for (rank, &device) in devices.iter().enumerate() {
+        let (tx, crx) = channel::<Cmd>();
+        let (otx, rx) = channel::<Out>();
+        let (make, mut o, g) = (make.clone(), o.clone(), g.clone());
+        o.device = device;
+        let h = std::thread::Builder::new()
+            .name(format!("glyd-gpu-{rank}"))
+            .spawn(move || {
+                let made = Dev::new(device).and_then(|dev| Comm::join(&g, rank, &dev)).and_then(|c| {
+                    CURRENT.with(|x| *x.borrow_mut() = Some(c));
+                    make(Stage::whole(nl), &o)
+                });
+                let mut e = match made {
+                    Ok(e) => e,
+                    Err(x) => {
+                        // (the others' waits for this one fail rather than wait)
+                        g.fail();
+                        // (its place in the group is freed here, its context current: not as the thread's own storage ends)
+                        CURRENT.with(|x| *x.borrow_mut() = None);
+                        let _ = otx.send(Out::Done(Err(x)));
+                        return;
+                    }
+                };
+                let _ = otx.send(Out::Done(Ok(())));
+                let group = comm();
+                while let Ok(c) = crx.recv() {
+                    let out = match c {
+                        Cmd::Reset => Out::Done(e.select(0).and_then(|_| e.reset())),
+                        // (a sequence in the pools gives its blocks back, as one GPU's scheduler has it do)
+                        Cmd::ResetSlot(slot) if e.paged.is_some() => Out::Done(crate::sched::ModelStep::release(&mut e, &[slot as i32])),
+                        Cmd::ResetSlot(slot) => Out::Done(e.select(slot).and_then(|_| e.reset())),
+                        Cmd::Apart(n) => Out::Apart(e.set_head_rows(n).and_then(|_| e.apart_across(n))),
+                        Cmd::Together(n) => Out::Shape(e.serve_across(n)),
+                        Cmd::Eager => Out::Done(e.rows_eager_only()),
+                        Cmd::Round(b) => Out::Stepped(b.run(&mut e)),
+                        Cmd::Seqs(n) => Out::Done(e.set_head_rows(n).and_then(|_| e.add_seqs(n.saturating_sub(e.seqs().0)))),
+                        Cmd::Rows { slot, tokens, at, head, chunk, keep } => {
+                            Out::Passed(super::split::stage_job(&mut e, slot, &tokens, at, &mut Vec::new(), head, chunk, keep))
+                        }
+                        Cmd::Fresh(n) => {
+                            e.cands.fresh(n);
+                            Out::Done(Ok(()))
+                        }
+                        Cmd::Many => Out::Flag(e.draft.is_none() && super::rows::one_sequence_op(&e.big.d).is_none()),
+                        Cmd::Prefill(t) => Out::Sample(e.select(0).and_then(|_| e.prefill(&t))),
+                        Cmd::Step(t) => Out::Sample(e.select(0).and_then(|_| e.step(t))),
+                        Cmd::Logits => Out::Logits(e.logits()),
+                        Cmd::Logprob(l) => Out::Logprob(e.logprob(l)),
+                        Cmd::Describe => Out::Text(e.describe()),
+                        Cmd::Row(a) => Out::Row(super::split::row_ask(&mut e, a)),
+                        Cmd::ExactPart => match e.exact_part() {
+                            Ok(b) => Out::Flag(b),
+                            Err(x) => Out::Done(Err(x)),
+                        },
+                        Cmd::TakeExact(b) => {
+                            e.take_exact_part(b);
+                            Out::Done(Ok(()))
+                        }
+                    };
+                    let out = match &group {
+                        Some(g) => g.told(out),
+                        None => out,
+                    };
+                    if otx.send(out).is_err() {
+                        break;
+                    }
+                }
+                // (the engine is freed on its own thread, its context current)
+                drop(e);
+                CURRENT.with(|x| *x.borrow_mut() = None);
+            })
+            .map_err(|x| Error(format!("a GPU's thread: {x}")))?;
+        w.push(Worker { tx: Some(tx), rx, h: Some(h), gpus: 1 });
+    }
+    Ok(w)
+}
+
+/// The most time a command has on a group over machines: past it the group has ended. Making room for sequences makes graphs and pools; a prompt whole goes
+/// by its length.
+fn most(c: &Cmd) -> Duration {
+    Duration::from_secs(match c {
+        Cmd::Apart(_) | Cmd::Together(_) | Cmd::Seqs(_) | Cmd::ExactPart | Cmd::TakeExact(_) => 600,
+        Cmd::Prefill(t) => 120 + t.len() as u64 / 100,
+        _ => 120,
+    })
+}
+
+/// A command (`c` makes it, one a thread) to every thread of `w` at once: their gathers wait for each other. Each GPU's answer, errors as they are.
+fn ask(w: &[Worker], g: &Group, c: &dyn Fn() -> Result<Cmd>) -> Result<Vec<Out>> {
+    g.lost()?;
+    g.failed.lock().map(|mut f| *f = None).unwrap_or(());
+    let (t0, mut within) = (Instant::now(), WAIT);
+    for wk in w {
+        let c = c()?;
+        within = most(&c);
+        wk.tx.as_ref().ok_or_else(gone)?.send(c).map_err(|_| dead(g))?;
+    }
+    let mut got = Vec::new();
+    for wk in w {
+        for _ in 0..wk.gpus {
+            got.push(answer(w, g, wk, t0, within)?);
+        }
+    }
+    Ok(got)
+}
+
+/// A GPU's answer to the command being run. One that waits in a gather of NCCL's for a GPU that has failed has `WAIT` to answer, as a gather of the engine's
+/// own kernels gives it: then the group is stopped. A group over machines ends there, and where the command, begun at `t0`, takes longer than `within`.
+fn answer(w: &[Worker], g: &Group, wk: &Worker, t0: Instant, within: Duration) -> Result<Out> {
+    loop {
+        match wk.rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(o) => return Ok(o),
+            Err(RecvTimeoutError::Disconnected) => return Err(dead(g)),
+            Err(RecvTimeoutError::Timeout) => {
+                let ended = w.iter().any(|w| w.h.as_ref().is_some_and(|h| h.is_finished()));
+                let failed = g.failed.lock().ok().and_then(|f| f.clone()).filter(|f| f.0.elapsed() > WAIT);
+                let Some(s) = &g.span else {
+                    if ended || failed.is_some() {
+                        g.stop();
+                    }
+                    continue;
+                };
+                if let Some((_, why)) = failed {
+                    s.ties.lose(&why);
+                } else if ended {
+                    s.ties.lose("a GPU's thread of it ended");
+                } else if t0.elapsed() > within {
+                    s.ties.lose(&format!("a step was not answered within {} s", within.as_secs()));
+                }
+                if let Err(e) = g.lost() {
+                    g.stop();
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// `loaded` of a group over machines: each GPU's load as it answered it. The group ends where one failed and others wait for it, or its GPUs do not come together.
+fn loads(w: &[Worker], g: &Group, ties: &Ties) -> Result<Vec<Out>> {
+    let (t0, mut failed, mut got) = (Instant::now(), None, Vec::new());
+    for wk in w.iter().flat_map(|wk| std::iter::repeat_n(wk, wk.gpus)) {
+        let o = loop {
+            match wk.rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(o) => break o,
+                Err(RecvTimeoutError::Disconnected) => return Err(dead(g)),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if failed.is_none() {
+                failed = g.failed.lock().ok().and_then(|f| f.clone());
+            }
+            if let Some((_, why)) = failed.as_ref().filter(|f| f.0.elapsed() > WAIT) {
+                ties.lose(why);
+            } else if t0.elapsed() > MEET && g.met.load(std::sync::atomic::Ordering::Acquire) < g.devices.len() {
+                ties.lose(&format!("its GPUs did not come together over NCCL within {} s", MEET.as_secs()));
+            }
+            if let Err(e) = g.lost() {
+                g.stop();
+                return Err(e);
+            }
+        };
+        if let Some(e) = o.failure() {
+            failed.get_or_insert_with(|| (Instant::now(), e.msg.clone()));
+        }
+        got.push(o);
+    }
+    Ok(got)
+}
+
+/// The threads of a group over machines told to end, and waited for no longer than `LEAVE`: one may wait in the driver or in NCCL for a machine that is gone.
+fn leave(w: &mut [Worker]) {
+    w.iter_mut().for_each(|wk| wk.tx = None);
+    let t0 = Instant::now();
+    for h in w.iter_mut().filter_map(|wk| wk.h.take()) {
+        while !h.is_finished() && t0.elapsed() < LEAVE {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// The leader's thread of another machine: `load`, then every command, as a message to it, and its GPUs' answers.
+fn remote(m: Machine, g: &Arc<Group>, ties: &Arc<Ties>, load: Vec<u8>) -> Result<Worker> {
+    let (tx, crx) = channel::<Cmd>();
+    let (otx, rx) = channel::<Out>();
+    let Machine { mut conn, machine, gpus } = m;
+    let (g, ties) = (g.clone(), ties.clone());
+    let h = std::thread::Builder::new()
+        .name(format!("glyd-machine-{machine}"))
+        .spawn(move || {
+            let mut say = |kind: u8, body: &[u8]| -> Result<Vec<Out>> {
+                conn.send(kind, body)?;
+                match conn.recv()? {
+                    (msg::ANSWER, b) => msg::read_answers(&b, gpus, machine),
+                    (k, _) => err(format!("it answered with a message of kind {k}")),
+                }
+            };
+            let mut r = say(msg::LOAD, &load);
+            loop {
+                match r {
+                    Ok(outs) => {
+                        for o in outs {
+                            g.note(&o);
+                            if otx.send(o).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => return ties.lose(&format!("machine {machine}: {}", e.msg)),
+                }
+                let Ok(c) = crx.recv() else { break };
+                r = msg::step(&c).and_then(|b| say(msg::STEP, &b));
+            }
+            if ties.lost().is_none() {
+                let why = g.failed.lock().ok().and_then(|f| f.clone()).map_or(String::new(), |f| f.1);
+                let _ = conn.send(msg::END, &msg::text(if ties.unserved() { &why } else { "" }));
+            }
+        })
+        .map_err(|x| Error(format!("a machine's thread: {x}")))?;
+    Ok(Worker { tx: Some(tx), rx, h: Some(h), gpus })
+}
+
+/// Another machine's part of a group that its leader leads (`joined`): the model `make` builds on each of `devices`, sliced as the leader's `load` says, and then
+/// the leader's steps, until it ends the group. `vocab`: the tokens a step may name. An error is why the group ended.
+pub(super) fn follow(
+    nl: usize,
+    vocab: usize,
+    devices: &[i32],
+    machine: usize,
+    o: &Opts,
+    make: super::split::MakeStage,
+    joined: Joined,
+    load: &msg::Load,
+) -> Result<()> {
+    let Joined { conn, ties } = joined;
+    if load.counts.get(machine) != Some(&devices.len()) {
+        return err(format!("the leader counts {:?} GPUs a machine, and machine {machine} has {}", load.counts, devices.len()));
+    }
+    let g = Group::over(devices, Some((Span { ties: ties.clone(), counts: load.counts.clone() }, machine, load.ids)), load.wide.clone());
+    let mut w = threads(nl, devices, o, &make, &g)?;
+    let bounds = msg::Bounds { ctx: o.ctx.div_ceil(16) * 16, vocab, seqs: 1 };
+    let r = steps(&w, &g, conn, &ties, bounds);
+    if r.is_err() {
+        g.fail();
+    }
+    leave(&mut w);
+    r
+}
+
+/// The leader's steps on this machine's threads `w`, each answered when all of them have, until it ends the group.
+fn steps(w: &[Worker], g: &Group, mut conn: super::span::Link, ties: &Ties, mut b: msg::Bounds) -> Result<()> {
+    let mut run = || -> Result<String> {
+        let mut outs = loads(w, g, ties)?;
+        loop {
+            conn.send(msg::ANSWER, &msg::answers(&outs)?)?;
+            let body = match conn.recv()? {
+                (msg::STEP, body) => body,
+                (msg::END, why) => return msg::read_text(&why),
+                (k, _) => return err(format!("the leader sent a message of kind {k} where a step comes")),
+            };
+            // (read once before any GPU is told: a step that does not hold is no GPU's)
+            let c = msg::read_step(&body, &b)?;
+            outs = ask(w, g, &|| msg::read_step(&body, &b))?;
+            if let Cmd::Seqs(n) = c {
+                b.seqs = b.seqs.max(n);
+            }
+            if let Some(Out::Shape(Ok(s))) = outs.first() {
+                b.seqs = s.seqs.min(msg::SEQS);
+            }
+        }
+    };
+    match run() {
+        Ok(why) => {
+            ties.finish();
+            if why.is_empty() {
+                Ok(())
+            } else {
+                err(why)
+            }
+        }
+        Err(e) => {
+            ties.lose(&e.msg);
+            Err(g.lost().err().unwrap_or(e))
+        }
+    }
+}
+
 impl Tp {
     /// The model `make` builds (`Stage::whole`) on each of `devices` (two places on one GPU check the gathers on a machine with one), its rows sliced
     /// across them.
@@ -736,84 +1143,46 @@ impl Tp {
         if devices.len() < 2 {
             return err("the layers across GPUs need two GPUs at least");
         }
-        let g = Group::new(devices);
-        let mut w = Vec::new();
-        for (rank, &device) in devices.iter().enumerate() {
-            let (tx, crx) = channel::<Cmd>();
-            let (otx, rx) = channel::<Out>();
-            let (make, mut o, g) = (make.clone(), o.clone(), g.clone());
-            o.device = device;
-            let h = std::thread::Builder::new()
-                .name(format!("glyd-gpu-{rank}"))
-                .spawn(move || {
-                    let made = Dev::new(device).and_then(|dev| Comm::join(&g, rank, &dev)).and_then(|c| {
-                        CURRENT.with(|x| *x.borrow_mut() = Some(c));
-                        make(Stage::whole(nl), &o)
-                    });
-                    let mut e = match made {
-                        Ok(e) => e,
-                        Err(x) => {
-                            // (the others' waits for this one fail rather than wait)
-                            g.fail();
-                            // (its place in the group is freed here, its context current: not as the thread's own storage ends)
-                            CURRENT.with(|x| *x.borrow_mut() = None);
-                            let _ = otx.send(Out::Done(Err(x)));
-                            return;
-                        }
-                    };
-                    let _ = otx.send(Out::Done(Ok(())));
-                    let group = comm();
-                    while let Ok(c) = crx.recv() {
-                        let out = match c {
-                            Cmd::Reset => Out::Done(e.select(0).and_then(|_| e.reset())),
-                            // (a sequence in the pools gives its blocks back, as one GPU's scheduler has it do)
-                            Cmd::ResetSlot(slot) if e.paged.is_some() => Out::Done(crate::sched::ModelStep::release(&mut e, &[slot as i32])),
-                            Cmd::ResetSlot(slot) => Out::Done(e.select(slot).and_then(|_| e.reset())),
-                            Cmd::Apart(n) => Out::Apart(e.set_head_rows(n).and_then(|_| e.apart_across(n))),
-                            Cmd::Together(n) => Out::Shape(e.serve_across(n)),
-                            Cmd::Eager => Out::Done(e.rows_eager_only()),
-                            Cmd::Round(b) => Out::Stepped(b.run(&mut e)),
-                            Cmd::Seqs(n) => Out::Done(e.set_head_rows(n).and_then(|_| e.add_seqs(n.saturating_sub(e.seqs().0)))),
-                            Cmd::Rows { slot, tokens, at, head, chunk, keep } => {
-                                Out::Passed(super::split::stage_job(&mut e, slot, &tokens, at, &mut Vec::new(), head, chunk, keep))
-                            }
-                            Cmd::Fresh(n) => {
-                                e.cands.fresh(n);
-                                Out::Done(Ok(()))
-                            }
-                            Cmd::Many => Out::Flag(e.draft.is_none() && super::rows::one_sequence_op(&e.big.d).is_none()),
-                            Cmd::Prefill(t) => Out::Sample(e.select(0).and_then(|_| e.prefill(&t))),
-                            Cmd::Step(t) => Out::Sample(e.select(0).and_then(|_| e.step(t))),
-                            Cmd::Logits => Out::Logits(e.logits()),
-                            Cmd::Logprob(l) => Out::Logprob(e.logprob(l)),
-                            Cmd::Describe => Out::Text(e.describe()),
-                            Cmd::Row(a) => Out::Row(super::split::row_ask(&mut e, a)),
-                            Cmd::ExactPart => match e.exact_part() {
-                                Ok(b) => Out::Flag(b),
-                                Err(x) => Out::Done(Err(x)),
-                            },
-                            Cmd::TakeExact(b) => {
-                                e.take_exact_part(b);
-                                Out::Done(Ok(()))
-                            }
-                        };
-                        let out = match &group {
-                            Some(g) => g.told(out),
-                            None => out,
-                        };
-                        if otx.send(out).is_err() {
-                            break;
-                        }
-                    }
-                    // (the engine is freed on its own thread, its context current)
-                    drop(e);
-                    CURRENT.with(|x| *x.borrow_mut() = None);
-                })
-                .map_err(|x| Error(format!("a GPU's thread: {x}")))?;
-            w.push(Worker { tx: Some(tx), rx, h: Some(h) });
-        }
+        // (a development build's GLYD_TP_WIDE=N: whole experts, N beside each GPU's share: what `tpcheck` holds to one GPU's logits, on one card or on two)
+        let wide = crate::tune!("GLYD_TP_WIDE").and_then(|v| v.parse().ok()).map(|copies| Ask { copies, ..Ask::default() });
+        let g = Group::over(devices, None, wide);
+        let mut w = threads(nl, devices, o, &make, &g)?;
         loaded(&mut w)?;
         let mut tp = Tp::of(w, o.chunk.max(1), o.ctx.div_ceil(16) * 16, eos, g);
+        tp.many = matches!(tp.one(Cmd::Many)?, Out::Flag(true));
+        Ok(tp)
+    }
+
+    /// The model `make` builds on each of this machine's `devices` and on every GPU of the other machines (`machines`), which are told `load`: every layer across
+    /// all of them, the first of `devices` the group's first GPU.
+    pub(super) fn over_machines(
+        nl: usize,
+        eos: Vec<i64>,
+        devices: &[i32],
+        o: &Opts,
+        make: super::split::MakeStage,
+        mut machines: Machines,
+        load: &msg::Load,
+    ) -> Result<Tp> {
+        let (bytes, ties) = (load.bytes()?, machines.ties.clone());
+        let g = Group::over(devices, Some((Span { ties: ties.clone(), counts: load.counts.clone() }, 0, load.ids)), load.wide.clone());
+        let mut far = Vec::new();
+        for m in std::mem::take(&mut machines.all) {
+            far.push(remote(m, &g, &ties, bytes.clone())?);
+        }
+        let mut w = threads(nl, devices, o, &make, &g)?;
+        w.extend(far);
+        // (let go where a load failed, as `drop` does: the others told why, the threads not waited for past their time)
+        let mut tp = Tp::of(w, o.chunk.max(1), o.ctx.div_ceil(16) * 16, eos, g);
+        let answers = loads(&tp.w, &tp.group, &ties)?;
+        let mut errs: Vec<Error> = answers.iter().filter_map(|o| o.failure()).map(|e| Error(e.msg.clone())).collect();
+        if !errs.is_empty() {
+            let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
+            let e = errs.swap_remove(pick);
+            tp.group.failed.lock().map(|mut f| *f = Some((Instant::now(), e.msg.clone()))).unwrap_or(());
+            return Err(e);
+        }
+        ties.serve();
         tp.many = matches!(tp.one(Cmd::Many)?, Out::Flag(true));
         Ok(tp)
     }
@@ -830,43 +1199,25 @@ impl Tp {
 
     /// `c` to every GPU's thread (at once: their gathers wait for each other), each one's answer, or the first error any gave.
     fn every(&self, c: impl Fn() -> Cmd) -> Result<Vec<Out>> {
-        self.group.failed.lock().map(|mut f| *f = None).unwrap_or(());
-        for wk in &self.w {
-            wk.tx.as_ref().ok_or_else(gone)?.send(c()).map_err(|_| gone())?;
+        let got = ask(&self.w, &self.group, &|| Ok(c()))?;
+        // (a GPU whose context is gone: over machines the group is over with it)
+        if let (Some(s), Some(e)) = (&self.group.span, got.iter().filter_map(Out::failure).find(|e| e.sticky())) {
+            s.ties.lose(&e.msg);
+            self.group.lost()?;
         }
-        let mut got = Vec::new();
-        let mut bad = None;
-        for wk in &self.w {
-            let o = self.answer(wk)?;
-            bad = bad.or(o.failure().map(|e| e.msg.clone()));
-            got.push(o);
-        }
-        match bad {
-            Some(e) => Err(Error(e)),
+        match got.iter().find_map(Out::failure) {
+            Some(e) => Err(Error(e.msg.clone())),
             None => Ok(got),
         }
     }
 
-    /// A GPU's answer to the command being run. One that waits in a gather of NCCL's for a GPU that has failed has `WAIT` to answer, as a gather of the
-    /// engine's own kernels gives it: then the group is stopped.
-    fn answer(&self, wk: &Worker) -> Result<Out> {
-        loop {
-            match wk.rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(o) => return Ok(o),
-                Err(RecvTimeoutError::Disconnected) => return Err(gone()),
-                Err(RecvTimeoutError::Timeout) => {
-                    let ended = self.w.iter().any(|w| w.h.as_ref().is_some_and(|h| h.is_finished()));
-                    let failed = self.group.failed.lock().ok().and_then(|f| *f);
-                    if ended || failed.is_some_and(|t| t.elapsed() > WAIT) {
-                        self.group.stop();
-                    }
-                }
-            }
-        }
-    }
-
     fn one(&self, c: Cmd) -> Result<Out> {
+        self.group.lost()?;
+        let within = most(&c);
         self.w[0].tx.as_ref().ok_or_else(gone)?.send(c).map_err(|_| gone())?;
+        if self.group.span.is_some() {
+            return answer(&self.w, &self.group, &self.w[0], Instant::now(), within);
+        }
         self.w[0].rx.recv().map_err(|_| gone())
     }
 
@@ -905,7 +1256,7 @@ impl Tp {
         }
         self.apart = self.apart_for(n)?;
         if let Some(why) = &self.apart {
-            eprintln!("glyd: a step of several users across the {} GPUs is a pass a user, not one for all: {why}", self.w.len());
+            eprintln!("glyd: a step of several users across the {} GPUs is a pass a user, not one for all: {why}", self.group.n);
             match self.all(|| Cmd::Seqs(n))? {
                 Out::Done(r) => r?,
                 _ => return Err(gone()),
@@ -944,7 +1295,7 @@ impl Tp {
         for (k, o) in self.every(|| Cmd::Apart(n))?.into_iter().enumerate() {
             match o {
                 Out::Apart(Ok(None)) => {}
-                Out::Apart(Ok(Some(why))) => return Ok(Some(format!("{why} (GPU {})", self.group.devices.get(k).copied().unwrap_or(-1)))),
+                Out::Apart(Ok(Some(why))) => return Ok(Some(format!("{why} ({})", self.group.name(k)))),
                 _ => return Err(gone()),
             }
         }
@@ -1096,7 +1447,9 @@ impl Tp {
             (None, Some(why)) => format!(", a step of {} sequences a pass each: {why}", self.seqs()),
             _ => String::new(),
         };
-        format!("{} GPUs, every layer sliced across them, gathered {}{steps}; GPU 0: {first}", self.w.len(), self.group.gathers())
+        let of = self.group.span.as_ref().map_or(String::new(), |s| format!(" of {} machines", s.counts.len()));
+        let experts = if self.group.wide.is_some() { ", each its own whole experts" } else { "" };
+        format!("{} GPUs{of}, every layer sliced across them{experts}, gathered {}{steps}; GPU 0: {first}", self.group.n, self.group.gathers())
     }
 
     pub fn capacity(&self) -> usize {
@@ -1156,7 +1509,16 @@ impl super::split::AsksRows for Tp {
 
 impl Drop for Tp {
     fn drop(&mut self) {
-        end(&mut self.w);
+        match &self.group.span {
+            None => end(&mut self.w),
+            Some(s) => {
+                s.ties.finish();
+                leave(&mut self.w);
+            }
+        }
+        if let Some(said) = self.group.wide.as_ref().and_then(|w| w.save()) {
+            eprintln!("glyd: {said}");
+        }
     }
 }
 
@@ -1702,7 +2064,7 @@ mod tests {
                     }
                 }
             });
-            w.push(Worker { tx: Some(tx), rx, h: Some(h) });
+            w.push(Worker { tx: Some(tx), rx, h: Some(h), gpus: 1 });
             told.push(heard);
         }
         // (a place's GPU is asked nothing: one GPU reaches itself)
@@ -1762,7 +2124,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             ended.store(true, Ordering::SeqCst);
         });
-        Worker { tx: Some(tx), rx, h: Some(h) }
+        Worker { tx: Some(tx), rx, h: Some(h), gpus: 1 }
     }
 
     /// A model one GPU of the group refuses: its error, and not another's that it broke, is the one told, and only once every thread has ended. Left to
@@ -1782,5 +2144,121 @@ mod tests {
         assert!(ended.iter().all(|x| !x.load(Ordering::SeqCst)) && w.iter().all(|x| x.tx.is_some()));
         end(&mut w);
         assert!(ended.iter().all(|x| x.load(Ordering::SeqCst)));
+    }
+
+    /// A thread that answers as a GPU of a group over machines would, its load first, no model in it: what it was told goes to the receiver beside it.
+    fn stand_in() -> (Worker, Receiver<String>) {
+        let ((tx, crx), (otx, rx), (say, heard)) = (channel::<Cmd>(), channel::<Out>(), channel());
+        let h = std::thread::spawn(move || {
+            let _ = otx.send(Out::Done(Ok(())));
+            while let Ok(c) = crx.recv() {
+                let sample = |t: u32| Sample { token: t + 100, logit: 0.0, logprob: None };
+                let (what, out) = match c {
+                    Cmd::Round(b) => {
+                        let rows = b.rows.iter().map(|r| sample(r.1)).collect();
+                        let ends = b.chunks.iter().map(|c| c.3.then(|| sample(c.2[c.2.len() - 1]))).collect();
+                        (format!("{:?} {:?}", b.rows, b.chunks), Out::Stepped(Ok((rows, ends))))
+                    }
+                    _ => ("another".into(), Out::Done(Ok(()))),
+                };
+                if say.send(what).is_err() || otx.send(out).is_err() {
+                    break;
+                }
+            }
+        });
+        (Worker { tx: Some(tx), rx, h: Some(h), gpus: 1 }, heard)
+    }
+
+    const LOAD: msg::Load = msg::Load {
+        ids: [NcclId([1; 128]), NcclId([2; 128])],
+        counts: Vec::new(),
+        ctx: 1024,
+        chunk: 256,
+        part: 0,
+        graph: true,
+        twelve: false,
+        coded: false,
+        exact: false,
+        wide: None,
+    };
+
+    fn part(ties: &Arc<Ties>, machine: usize) -> Arc<Group> {
+        Group::over(&[0], Some((Span { ties: ties.clone(), counts: vec![1, 1] }, machine, LOAD.ids)), None)
+    }
+
+    /// The leader's group of a stand-in here and the machine of `m`, loaded.
+    fn led(mut m: Machines) -> (Tp, Receiver<String>) {
+        let ties = m.ties.clone();
+        let g = part(&ties, 0);
+        let (here, heard) = stand_in();
+        let load = msg::Load { counts: vec![1, 1], ..LOAD }.bytes().unwrap();
+        let w = vec![here, remote(m.all.pop().unwrap(), &g, &ties, load).unwrap()];
+        assert_eq!(loads(&w, &g, &ties).unwrap().len(), 2);
+        ties.serve();
+        let mut tp = Tp::of(w, 256, 1024, Vec::new(), g);
+        tp.more = vec![0; 7];
+        (tp, heard)
+    }
+
+    /// A machine that joined, its one GPU a stand-in, following until the leader ends the group.
+    fn following(mut joined: Joined) -> (std::thread::JoinHandle<Result<()>>, Receiver<String>) {
+        let (w, heard) = stand_in();
+        let h = std::thread::spawn(move || {
+            assert_eq!(joined.load()?.counts, [1, 1]);
+            let g = part(&joined.ties, 1);
+            steps(&[w], &g, joined.conn, &joined.ties, msg::Bounds { ctx: 1024, vocab: 1000, seqs: 8 })
+        });
+        (h, heard)
+    }
+
+    /// A step reaches the other machine's GPU as this one's, its samples are the first GPU's, and the group ended in good order ends the other machine so.
+    #[test]
+    fn a_step_crosses_to_another_machine() {
+        let (m, joined) = super::super::span::tests::pair();
+        let (other, there) = following(joined);
+        let (mut tp, here) = led(m);
+        let slots = [[2], [0]];
+        let jobs = [PrefillJob { pages: &slots[0], start: 0, tokens: &[5, 6, 7], last: true }];
+        assert_eq!(tp.round(&[], &jobs).unwrap().1[0].map(|s| s.token), Some(107));
+        assert_eq!(tp.round(&[Row::new(9, 3, &slots[0])], &[]).unwrap().0[0].token, 109);
+        let told: Vec<String> = here.try_iter().collect();
+        assert_eq!((told.len(), told), (2, there.try_iter().collect::<Vec<_>>()));
+        drop(tp);
+        other.join().unwrap().unwrap();
+    }
+
+    /// A leader that is gone ends the machine that follows it, and with an error.
+    #[test]
+    fn a_lost_leader_ends_the_machines_that_follow() {
+        let (m, joined) = super::super::span::tests::pair();
+        let (other, _there) = following(joined);
+        let (tp, _here) = led(m);
+        let t0 = Instant::now();
+        tp.group.span.as_ref().unwrap().ties.lose("a test's word");
+        assert!(other.join().unwrap().unwrap_err().sticky());
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A machine that falls silent in a step, its connections open: the step ends with an error that ends the server, soon, and every step after at once.
+    #[test]
+    fn a_silent_machine_ends_the_group() {
+        let (m, [mut work, _beat]) = super::super::span::tests::mute();
+        let there = std::thread::spawn(move || {
+            assert_eq!(work.recv().unwrap().0, msg::LOAD);
+            work.send(msg::ANSWER, &msg::answers(&[Out::Done(Ok(()))]).unwrap()).unwrap();
+            work
+        });
+        let (mut tp, _here) = led(m);
+        let _work = there.join().unwrap();
+        let t0 = Instant::now();
+        let slot = [0];
+        let step = |tp: &mut Tp| tp.round(&[Row::new(9, 0, &slot)], &[]).map(|_| ()).unwrap_err();
+        let e = step(&mut tp);
+        assert!(e.sticky() && e.msg.contains("machine 1"), "{e:?}");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert!(step(&mut tp).sticky() && t0.elapsed() < Duration::from_millis(500));
+        drop(tp);
+        assert!(t0.elapsed() < LEAVE);
     }
 }

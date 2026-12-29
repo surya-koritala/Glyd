@@ -2,8 +2,8 @@
 
 # The config file
 
-`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it can also be given as a flag or as an
-environment variable, and the file is never needed: with none, the commands start as they always have.
+`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it but the tool
+servers (`[mcp]`, below) can also be given as a flag or as an environment variable, and the file is never needed: with none, the commands start as they always have.
 
 ```toml
 [global]
@@ -97,12 +97,14 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `enable_log_outputs` | `--enable-log-outputs` | `GLYD_ENABLE_LOG_OUTPUTS` | true or false | off | A line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag) |
 | `enable_log_requests` | `--enable-log-requests` | `GLYD_ENABLE_LOG_REQUESTS` | true or false | off | A line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag) |
 | `exact_replies` | `--exact-replies` | `GLYD_EXACT_REPLIES` | true or false | off | A request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md) |
+| `expert_copies` | `--expert-copies N` | `GLYD_EXPERT_COPIES` | an integer | 0 | Experimental, with --wide-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU |
 | `fingerprint_mode` | `--fingerprint-mode MODE` | `GLYD_FINGERPRINT_MODE` | a string | full | What a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null) |
 | `fingerprint_value` | `--fingerprint-value TEXT` | `GLYD_FINGERPRINT_VALUE` | a string | none | The system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag) |
 | `first_token_target` | `--first-token-target X` | `GLYD_FIRST_TOKEN_TARGET` | a number | none | A time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503 |
 | `frequency_penalty` | `--frequency-penalty X` | `GLYD_FREQUENCY_PENALTY` | a number | 0 | The default frequency_penalty of a request that names none |
 | `goal` | `--goal WORD` | `GLYD_GOAL` | a string | the highest level that loads | What the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context) |
 | `grpc_port` | `--grpc-port N` | `GLYD_GRPC_PORT` | an integer | none | Also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate |
+| `handover` | `--handover ADDRESS` | `GLYD_HANDOVER` | a string | none | The address of this computer that a server with --role prompts listens on for the prompts it reads, and one with --role answers asks: 127.0.0.1:8100 |
 | `host` | `--host ADDRESS` | `GLYD_HOST` | a string | 127.0.0.1 | The address to listen on (127.0.0.1 unless said; another address opens it to the network) |
 | `host_margin` | `--host-margin GIB` | `GLYD_HOST_MARGIN` | a number | 6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB | The computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things |
 | `host_memory` | `--host-memory GIB` | `GLYD_HOST_MEMORY` | a number | what the plan finds free | The computer's memory a mixture of experts may use for its experts |
@@ -150,7 +152,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `ollama_port` | `--ollama-port N` | `GLYD_OLLAMA_PORT` | an integer | none | Also listen on this port, where it is free (Ollama's own is 11434) |
 | `platform_answer_bytes` | `--platform-answer-bytes N` | `GLYD_PLATFORM_ANSWER_BYTES` | an integer | 33554432 (32 MiB) | The most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times |
 | `platform_routes` | `--platform-routes LIST` | `GLYD_PLATFORM_ROUTES` | a string, or a list | none | A managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080 |
-| `port` | `--port N` | `GLYD_PORT` | an integer | 8000 for glyd serve, 11434 for glyd service, 11435 for glyd broker | The port (a port in use is an error, not a move, where it is the service's) |
+| `port` | `--port N` | `GLYD_PORT` | an integer | 8000 for glyd serve and glyd render, 11434 for glyd service, 11435 for glyd broker | The port (a port in use is an error, not a move, where it is the service's) |
 | `prefill_schedule_interval` | `--prefill-schedule-interval N` | `GLYD_PREFILL_SCHEDULE_INTERVAL` | an integer | 1 (every round) | Prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token |
 | `presence_penalty` | `--presence-penalty X` | `GLYD_PRESENCE_PENALTY` | a number | 0 | The default presence_penalty of a request that names none |
 | `priority_scheduling_preemption_threshold` | `--priority-scheduling-preemption-threshold N` | `GLYD_PRIORITY_SCHEDULING_PREEMPTION_THRESHOLD` | an integer | none (only for room) | With --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag) |
@@ -163,6 +165,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `responses_store_bytes` | `--responses-store-bytes N` | `GLYD_RESPONSES_STORE_BYTES` | an integer | 268435456 (256 MiB) | The most bytes of text the kept responses hold, the one used longest ago going first |
 | `responses_store_ttl` | `--responses-store-ttl TIME` | `GLYD_RESPONSES_STORE_TTL` | a string (`"5m"`), or seconds | 30m | How long a kept response stays once it is not used: 90s, 30m, 2h, never |
 | `return_tokens_as_token_ids` | `--return-tokens-as-token-ids` | `GLYD_RETURN_TOKENS_AS_TOKEN_IDS` | true or false | off | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
+| `role` | `--role ROLE` | `GLYD_ROLE` | a string | both | What this server does of a model served by two processes on this computer: prompts (it reads them for the other), answers (it has the clients, and writes) or both. New; --handover says where the two meet |
 | `running_timeout` | `--running-timeout SECS` | `GLYD_RUNNING_TIMEOUT` | an integer | 0 (none) | A sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none |
 | `samplers` | `--samplers LIST` | `GLYD_SAMPLERS` | a string, or a list | top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd) | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last) |
 | `scheduling_policy` | `--scheduling-policy POLICY` | `GLYD_SCHEDULING_POLICY` | a string | fcfs | The order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first |
@@ -186,6 +189,8 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | `--wait-cap SECS` | `GLYD_WAIT_CAP` | an integer | none | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | `--waiting-timeout SECS` | `GLYD_WAITING_TIMEOUT` | an integer | 0 (none) | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | `--watchdog-timeout SECS` | `GLYD_WATCHDOG_TIMEOUT` | an integer | 300, or 20 times the plan's predicted step where that is longer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+| `weights_dir` | `--weights-dir DIR` | `GLYD_WEIGHTS_DIR` | a string | none | The folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off |
+| `wide_experts` | `--wide-experts` | `GLYD_WIDE_EXPERTS` | true or false | off | Experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level |
 | `write_deadline_max` | `--write-deadline-max SECS` | `GLYD_WRITE_DEADLINE_MAX` | an integer | 0 | The most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
 | `default_model` | none | none | a string | true | The model of a request to the service that names none, and the one its chat page (/chat) opens with |
@@ -212,11 +217,13 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `embed_batch_wait` | a string | The longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once |
 | `enable_force_include_usage` | true or false | Every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag) |
 | `exact_replies` | true or false | A request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md) |
+| `expert_copies` | an integer | Experimental, with --wide-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU |
 | `fingerprint_mode` | a string | What a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null) |
 | `fingerprint_value` | a string | The system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag) |
 | `first_token_target` | a number | A time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503 |
 | `frequency_penalty` | a number | The default frequency_penalty of a request that names none |
 | `goal` | a string | What the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context) |
+| `handover` | a string | The address of this computer that a server with --role prompts listens on for the prompts it reads, and one with --role answers asks: 127.0.0.1:8100 |
 | `image_fetch_timeout` | an integer | The most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it |
 | `keep_alive` | a string (`"5m"`), or seconds | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
 | `key_policy` | a table (or its JSON as a string) | Rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY \| sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10], "requests_per_minute": 60, "tokens_per_minute": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After |
@@ -260,6 +267,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `responses_store_bytes` | an integer | The most bytes of text the kept responses hold, the one used longest ago going first |
 | `responses_store_ttl` | a string (`"5m"`), or seconds | How long a kept response stays once it is not used: 90s, 30m, 2h, never |
 | `return_tokens_as_token_ids` | true or false | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
+| `role` | a string | What this server does of a model served by two processes on this computer: prompts (it reads them for the other), answers (it has the clients, and writes) or both. New; --handover says where the two meet |
 | `running_timeout` | an integer | A sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none |
 | `samplers` | a string, or a list | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last) |
 | `scheduling_policy` | a string | The order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first |
@@ -276,6 +284,44 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | an integer | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | an integer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+| `weights_dir` | a string | The folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off |
+| `wide_experts` | true or false | Experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level |
+
+## Tool servers: `[mcp]`
+
+New, and off unless this section is there. It lists tool servers (the Model Context Protocol) whose tools the server offers the model and runs itself:
+[Tools the server runs](guide/src/server-tools.md) says how. The keys are the file's alone, with no flag and no variable.
+
+```toml
+[mcp]
+max_calls = 8
+
+[mcp.servers.files]                 # its tools are told to the model as files__NAME
+command = "mcp-files"
+args = ["--read-only", "/srv/docs"]
+tools = ["search", "read"]
+
+[mcp.servers.tickets]
+url = "https://tickets.example.com/mcp"
+token_env = "TICKETS_TOKEN"
+tools = ["find"]
+```
+
+| Key | Holds | Where nothing sets it | What |
+| :--- | :--- | :--- | :--- |
+| `max_calls` | an integer | 16 | The most calls run for one request, 1 to 1000 |
+| `max_seconds` | an integer | 300 | The seconds from a request's start in which its calls are run, 1 to 86400 |
+| `max_bytes` | an integer | 262144 | The most bytes of results one request's calls may bring, 1024 to 67108864 |
+| `servers.NAME.command` | a string | none | The program to start, which speaks the protocol on its standard input and output. A name is looked for in PATH; no shell reads it |
+| `servers.NAME.args` | a list of strings | none | The program's arguments, each as it is |
+| `servers.NAME.env` | a table of strings | none | Variables the program is given beside the few it always has (PATH, HOME, the language, the folder for temporary files) |
+| `servers.NAME.pass_env` | a list of strings | none | Names of variables of Glyd's own environment that the program is given too; none that begins with GLYD_ |
+| `servers.NAME.cwd` | a string | Glyd's | The directory the program is started in |
+| `servers.NAME.url` | a string | none | In place of a command: the address of a server that speaks the protocol over HTTP. A redirect is not followed |
+| `servers.NAME.headers` | a table of strings | none | Headers sent to that address with each message |
+| `servers.NAME.token_env` | a string | none | The variable of Glyd's environment that holds the token sent to that address (`Authorization: Bearer`) |
+| `servers.NAME.tools` | a list of strings | no tool | The names of the tools the model may call; `["*"]` is every tool the server has |
+| `servers.NAME.timeout` | an integer | 30 | The seconds one call may take, 1 to 3600 |
 
 ## Flags that the file does not set
 
@@ -286,6 +332,13 @@ These are a command line's or the environment's alone.
 | `--api-key KEY` | `GLYD_API_KEY` | The API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps) |
 | `--config FILE` | `GLYD_CONFIG` | The config file to read in place of the default one (docs/config.md); none reads no file |
 | `--device WHERE` | `GLYD_DEVICE` | Where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU |
+| `--engine-api` | `GLYD_ENGINE_API` | Answer glyd render: the token-level routes it sends its requests to, GET /v1/glyd/engine and POST /v1/glyd/engine/generate, guarded by the server's key; an address other computers reach needs that key or --tls-client-auth required, whatever else is given |
+| `--expert-counts FILE` | `GLYD_EXPERT_COUNTS` | Experimental, with --wide-experts: the file of how often each expert is chosen: the experts and their copies are placed by it at the start, and the leader adds this run's counts to it at its end (it is made where it is not there; not given, every expert counts alike) |
+| `--group-interface NAME` | `GLYD_GROUP_INTERFACE` | With --group-leader, the network interface NCCL sends the GPUs' slices over, not encrypted: one on a private network |
+| `--group-leader HOST:PORT` | `GLYD_GROUP_LEADER` | Experimental: every layer across the GPUs of several machines (Linux, NCCL), each running this command; the address of the one that leads and has the server |
+| `--group-rank N` | `GLYD_GROUP_RANK` | With --group-leader, which of the machines this one is: 0 leads |
+| `--group-secret FILE` | `GLYD_GROUP_SECRET` | With --group-leader, the file every machine of the group holds the same copy of (32 characters or more, this account's alone to read): the keys of the machines' encrypted channel are made of it |
+| `--group-size N` | `GLYD_GROUP_SIZE` | With --group-leader, how many machines the group has: 2 to 16 |
 | `--keep-weights MINUTES` | `GLYD_KEEP_WEIGHTS` | Keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA) |
 | `--lora NAME=PATH` | `GLYD_LORA` | A LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id (for glyd service and glyd code a path is written as one, as in ./NAME); a request whose model is NAME runs with it (once for each adapter) |
 | `--lora-dir DIR` | `GLYD_LORA_DIR` | The directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start |

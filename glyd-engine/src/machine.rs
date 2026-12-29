@@ -265,6 +265,7 @@ mod tests {
             max_pos: 40960,
             tie: false,
             eos: vec![],
+            held: None,
         }
     }
 

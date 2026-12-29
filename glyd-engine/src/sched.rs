@@ -371,6 +371,11 @@ pub trait ModelStep {
     fn host_block_bytes(&self) -> Option<usize> {
         None
     }
+    /// What `blocks` blocks another engine of this step's form sends may take on the host, the last with a recurrent model's states: the most bytes of one, and of
+    /// all. None: `host_block_bytes` each.
+    fn host_room(&self, _blocks: usize) -> Option<(usize, u64)> {
+        None
+    }
     /// The block in page `page` (a cached page no one holds, about to be taken for another use) copied to the host in the form it is held: bf16 pages as their bytes,
     /// lossless 12-bit pages as they are, with a recurrent model's states where it marks the block. None where it cannot be had.
     fn host_block(&mut self, _page: i32) -> Result<Option<crate::kv_host::HostBlock>> {
@@ -595,6 +600,20 @@ pub trait ModelStep {
     /// before them are reads them (a reply's page markers, src/vision/walk.rs); any other needs nothing of them.
     fn replied(&mut self, _slot: i32, _at: usize, _tokens: &[u32]) -> Result<()> {
         Ok(())
+    }
+    /// The blocks a text diffusion model writes in, a slot step's: its sequences then run by `block_pass` and `block_keep` alone, and no prompt pass or decode step is
+    /// asked for. None: a model that writes a token at a time.
+    fn blocks(&self) -> Option<crate::runtime::kinds::BlockSteps> {
+        None
+    }
+    /// `tokens` at `start` of the sequence in `slot`, which holds that many: whole blocks, each row reading every key up to its block's end. What `read` asks of
+    /// the rows. The sequence is as long after it as before: the same places may be run again.
+    fn block_pass(&mut self, _slot: i32, _start: usize, _tokens: &[u32], _read: crate::denoise::Read) -> Result<crate::denoise::Rows> {
+        Err(Error("this engine runs no model that writes in blocks".into()))
+    }
+    /// The `n` tokens at `start` that the sequence's last pass ran are the sequence's: it goes on after them.
+    fn block_keep(&mut self, _slot: i32, _start: usize, _n: usize) -> Result<()> {
+        Err(Error("this engine runs no model that writes in blocks".into()))
     }
     /// `tokens` at positions `start` on into `pages`; with `last`, the sample after the final token.
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>>;
@@ -1104,6 +1123,9 @@ pub fn stats_json_of(rt: &Context) -> String {
     let experts = crate::offload::stats_field();
     // (the host tier of KV pages, where it was asked for: on with its figures, or off with why; src/kv_host.rs)
     let experts = format!("{experts}{}", rt.figures.kv_host.stats_field(rt.tell_cached.load(Relaxed)));
+    // (prompts read by one process and answered by another, where this one is either: src/server/apart.rs)
+    let apart = rt.apart.get().map(|a| a.stats_field(rt.tell_cached.load(Relaxed), rt.figures.kv_host.reserved.load(Relaxed))).unwrap_or_default();
+    let experts = format!("{experts}{apart}");
     // (the scheduler's steps and the sequences sent back by why, #589: the same figures as /metrics')
     let experts = format!("{experts}{}", steps_field(&rt.figures));
     // a development build's figures are all of them; a release build's are the counts a user reads
@@ -1153,6 +1175,15 @@ pub(crate) fn steps_field(f: &crate::ops::Figures) -> String {
 impl ModelStep for &mut dyn ModelStep {
     fn window(&self) -> usize {
         (**self).window()
+    }
+    fn blocks(&self) -> Option<crate::runtime::kinds::BlockSteps> {
+        (**self).blocks()
+    }
+    fn block_pass(&mut self, slot: i32, start: usize, tokens: &[u32], read: crate::denoise::Read) -> Result<crate::denoise::Rows> {
+        (**self).block_pass(slot, start, tokens, read)
+    }
+    fn block_keep(&mut self, slot: i32, start: usize, n: usize) -> Result<()> {
+        (**self).block_keep(slot, start, n)
     }
     fn exact(&self) -> bool {
         (**self).exact()
@@ -1225,6 +1256,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn host_block_bytes(&self) -> Option<usize> {
         (**self).host_block_bytes()
+    }
+    fn host_room(&self, blocks: usize) -> Option<(usize, u64)> {
+        (**self).host_room(blocks)
     }
     fn host_block(&mut self, page: i32) -> Result<Option<crate::kv_host::HostBlock>> {
         (**self).host_block(page)
@@ -1722,6 +1756,8 @@ struct Seq {
     paused: Option<std::time::Instant>,
     /// Since when a counted reply has waited for its count (`held`), where it waits now (`Sched::count_late`).
     held_since: Option<std::time::Instant>,
+    /// Of a model that writes in blocks: the block it is on (`Sched::block_round`). It stands while the sequence waits, whose tokens it turns on alone.
+    writer: Option<crate::denoise::Writer>,
 }
 
 /// The least tokens of a scored prompt's piece beside rows that decode, whatever its head took before (`Sched::score_part`): a slow pass starves no prompt. A shorter
@@ -2395,6 +2431,8 @@ pub struct Sched<B: ModelStep> {
     store: crate::kv_host::HostPages,
     /// The host tier of KV pages (`host_tier`; None: off).
     host: Option<HostTier>,
+    /// The rooms open for blocks other engines send (`kv_reserve`), by their numbers.
+    rooms: std::collections::HashMap<u64, Room>,
     /// The operator's settings (`knobs`), and the rounds that ran a step (`Knobs::prefill_interval` counts them).
     knobs: Knobs,
     rounds: u64,
@@ -2491,6 +2529,38 @@ impl Fair {
     }
 }
 
+/// The key (`Submit::key`) of the prompts an engine reads for another (src/server/apart.rs): they take turns among the keys as one key's do, and are counted
+/// to none here, for the engine that writes the answers charges the request's own.
+pub const FOR_ANOTHER: u64 = u64::MAX;
+
+/// Room kept in the host tier for a prompt's blocks that another engine reads (`Sched::kv_reserve`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub room: u64,
+    /// The prompt's blocks to be read: from the block `from` (those before are held here) up to the block `upto`.
+    pub from: usize,
+    pub upto: usize,
+    /// The most bytes of one of them, and of all.
+    pub block_bytes: usize,
+    pub bytes: u64,
+    /// This engine's form of its blocks (`ModelStep::host_form`).
+    pub form: String,
+}
+
+/// An open room: the bytes kept free still, the names of the prompt's blocks and how many were held here before, the blocks in the tier that stay while it is
+/// open, and the stop flag of the sequence it was given to.
+struct Room {
+    /// The priority and the key of the request it is for (`Submit`'s).
+    who: (i32, u64),
+    /// The tokens of the blocks that came, until they are charged to that key: as its sequence is let in, or as the room closes without.
+    owed: usize,
+    bytes: u64,
+    keys: Vec<u128>,
+    from: usize,
+    pinned: Vec<u128>,
+    seq: Option<Arc<AtomicBool>>,
+}
+
 /// The scheduler's host tier of KV pages (its blocks by name in the store, `Sched::store`): the bytes a block takes there, and the rates of the copies the scheduler
 /// makes itself (shared pages' blocks: `spill`, `copy_back`; a slot step's are its own, `ModelStep::host_copies`), which a copy back is priced at.
 struct HostTier {
@@ -2555,6 +2625,7 @@ impl<B: ModelStep> Sched<B> {
         let lookup = if be.one_step() { be.rides() } else { None };
         let copies = if be.one_step() && be.head_most() > 0 { be.rides_beside() } else { None };
         let padded = !be.steps_between();
+        let whole_blocks = be.blocks().is_some();
         let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_pass_fixed());
         let lengths = if heads > 0 { be.head_lengths() } else { Vec::new() };
         let (emit, batches) = std::sync::mpsc::channel::<Vec<(Sender<Ev>, Ev)>>();
@@ -2580,6 +2651,8 @@ impl<B: ModelStep> Sched<B> {
             #[cfg(feature = "dev")]
             copies_waited: false,
             swap: match crate::tune!("GLYD_ENGINE_SWAP").as_deref() {
+                // (a sequence written in blocks is run again from its tokens: a swap's room is counted a token at a time)
+                _ if whole_blocks => SwapMode::Never,
                 Some("0") => SwapMode::Never,
                 Some("1") => SwapMode::Always,
                 _ => SwapMode::ByCost,
@@ -2648,6 +2721,7 @@ impl<B: ModelStep> Sched<B> {
             wrote: Default::default(),
             store,
             host: None,
+            rooms: Default::default(),
             knobs: Knobs::default(),
             rounds: 0,
             memory: Memory {
@@ -3229,6 +3303,11 @@ impl<B: ModelStep> Sched<B> {
     /// by name, on the GPU or in the host tier, each of its full blocks as the host tier holds it (one held on the GPU alone copied there first, and left on the
     /// GPU): the form they are in (`ModelStep::host_form`) and the names and blocks, in order. Err where the host tier is off: its blocks are what a file holds.
     pub fn kv_save(&mut self, tokens: &[u32], scope: u64) -> Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)> {
+        self.kv_read(tokens, scope, 0, usize::MAX)
+    }
+
+    /// `kv_save` of at most `most` blocks, those from the block `from` on: none where that block is not held (yet).
+    pub fn kv_read(&mut self, tokens: &[u32], scope: u64, from: usize, most: usize) -> Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)> {
         let off = || {
             Error(format!(
                 "KV blocks are saved from the host tier of KV pages, which is off: {}",
@@ -3241,15 +3320,17 @@ impl<B: ModelStep> Sched<B> {
         let form = self.be.host_form().ok_or_else(off)?;
         let root = block_root(scope);
         let keys = block_names(root, tokens);
+        let upto = from.saturating_add(most).min(keys.len());
+        let asked = keys.get(from..upto).unwrap_or_default();
         self.be.make_current()?;
         if self.free.is_some() {
-            let missing: Vec<u128> = keys.iter().copied().filter(|&k| !self.store.contains(k)).collect();
+            let missing: Vec<u128> = asked.iter().copied().filter(|&k| !self.store.contains(k)).collect();
             self.be.host_save(&missing)?;
             self.host_keep();
         } else {
-            let pages = self.pager.lookup_in(root, tokens, keys.len());
+            let pages = self.pager.lookup_in(root, tokens, upto);
             let mut copied = Ok(());
-            for (i, &p) in pages.iter().enumerate() {
+            for (i, &p) in pages.iter().enumerate().skip(from) {
                 if self.store.contains(keys[i]) {
                     continue;
                 }
@@ -3269,8 +3350,128 @@ impl<B: ModelStep> Sched<B> {
             self.be.release(&freed)?;
             copied?;
         }
-        let held = keys.iter().map_while(|&k| self.store.peek(k).map(|b| (k, b.clone()))).collect();
+        let held = asked.iter().map_while(|&k| self.store.peek(k).map(|b| (k, b.clone()))).collect();
         Ok((form, held))
+    }
+
+    /// #202 (src/server/apart.rs): room in the host tier for the blocks of a prompt that another engine reads, before it reads them. The prompt's whole blocks
+    /// but its last token's, up to the last place this engine can go on from; those it holds already, on the GPU or in the tier, are not asked for, and stay in the
+    /// tier while the room is open. None: fewer than `least` blocks are left to read. Err, why there is no room. The room is open until `kv_release`, or until
+    /// the sequence it was given to (`kv_handed`) waits no more. `who`: the priority and the key of the request.
+    pub fn kv_reserve(&mut self, tokens: &[u32], scope: u64, least: usize, who: (i32, u64)) -> std::result::Result<Option<Space>, String> {
+        let Some(each) = self.host.as_ref().map(|h| h.bytes) else {
+            return Err(format!("the host tier of KV pages is off: {}", self.rt.figures.kv_host.off.get().map_or("--kv-host-memory 0", String::as_str)));
+        };
+        let Some(form) = self.be.host_form() else { return Err(crate::kv_host::NO_HOST_COPY.into()) };
+        let unit = self.be.snap_every().max(PAGE);
+        let upto = tokens.len().saturating_sub(1) / unit * unit / PAGE;
+        let keys = block_names(block_root(scope), &tokens[..upto * PAGE]);
+        let from = self.start_held(&keys);
+        if upto < from + least.max(1) {
+            return Ok(None);
+        }
+        let blocks = upto - from;
+        let (block_bytes, bytes) = self.be.host_room(blocks).unwrap_or((each, (each * blocks) as u64));
+        let pinned: Vec<u128> = keys[..from].iter().copied().filter(|&k| self.store.contains(k)).collect();
+        for &k in &pinned {
+            self.store.pin(k, true);
+        }
+        static ROOMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = ROOMS.fetch_add(1, Relaxed);
+        self.rooms.insert(id, Room { who, owed: 0, bytes: 0, keys, from, pinned, seq: None });
+        if let Err(why) = self.store.reserve(bytes) {
+            self.kv_release(id);
+            return Err(why);
+        }
+        self.rooms.get_mut(&id).expect("just made").bytes = bytes;
+        self.gauges();
+        Ok(Some(Space { room: id, from, upto, block_bytes, bytes, form }))
+    }
+
+    /// The blocks room `id` was kept for, all of them, put in the host tier: each read against the step's shape before any enters it. Err: why none did (the
+    /// room is open still, for `kv_release`).
+    pub fn kv_fill(&mut self, id: u64, form: &str, blocks: Vec<(u128, crate::kv_host::HostBlock)>) -> std::result::Result<(), String> {
+        let Some(room) = self.rooms.get_mut(&id) else { return Err("the room for these blocks was given back".into()) };
+        let ours = self.be.host_form().unwrap_or_default();
+        if ours != form {
+            return Err(format!("the blocks are of another engine's form ({form}; this one's is {ours})"));
+        }
+        if !blocks.iter().map(|b| b.0).eq(room.keys[room.from..].iter().copied()) {
+            return Err("the blocks are not those of the prompt the room was kept for".into());
+        }
+        let size: u64 = blocks.iter().map(|b| b.1.size()).sum();
+        if size > room.bytes {
+            return Err(format!("the blocks are {size} bytes, where {} were kept for them", room.bytes));
+        }
+        for (i, (k, b)) in blocks.iter().enumerate() {
+            self.be.host_check(*k, b).map_err(|why| format!("block {i} is not one this engine reads: {why}"))?;
+        }
+        self.store.unreserve(std::mem::take(&mut room.bytes));
+        let mut parent = room.from.checked_sub(1).map(|i| room.keys[i]);
+        for (k, b) in blocks {
+            self.store.put(k, parent, crate::kv_host::Part::Prompt, b)?;
+            self.store.pin(k, true);
+            room.pinned.push(k);
+            room.owed += PAGE;
+            parent = Some(k);
+        }
+        self.gauges();
+        Ok(())
+    }
+
+    /// The request room `id` was kept for, submitted: its blocks stay while it waits, and are copied to the GPU whatever the copy is priced at.
+    pub fn kv_handed(&mut self, id: u64, sub: Submit) {
+        if let Some(r) = self.rooms.get_mut(&id) {
+            r.seq = Some(sub.abort.clone());
+        }
+        self.submit(sub);
+        self.settle_rooms();
+    }
+
+    /// Room `id` closed, where it is open: what was kept free is the tier's again, and its blocks may go as any others.
+    pub fn kv_release(&mut self, id: u64) {
+        let Some(room) = self.rooms.remove(&id) else { return };
+        if room.owed > 0 {
+            self.charge_prompt(room.who, room.owed);
+        }
+        self.store.unreserve(room.bytes);
+        for k in room.pinned {
+            if !self.rooms.values().any(|r| r.pinned.contains(&k)) {
+                self.store.pin(k, false);
+            }
+        }
+        self.gauges();
+    }
+
+    /// Whether a room is open for blocks on their way (the server does not sleep then).
+    pub fn rooms_open(&self) -> bool {
+        !self.rooms.is_empty()
+    }
+
+    /// The rooms of the sequences that wait no more (let in, ended or stopped) closed.
+    fn settle_rooms(&mut self) {
+        if self.rooms.is_empty() {
+            return;
+        }
+        let waits = |seq: &Arc<AtomicBool>| self.waiting.iter().any(|s| Arc::ptr_eq(&s.abort, seq));
+        let done: Vec<u64> = self.rooms.iter().filter(|(_, r)| r.seq.as_ref().is_some_and(|s| !waits(s))).map(|(&id, _)| id).collect();
+        for id in done {
+            self.kv_release(id);
+        }
+    }
+
+    /// Where another engine read the prompt of the sequence whose stop flag is `seq`: the tokens of it that were held here before.
+    fn handed(&self, seq: &Arc<AtomicBool>) -> Option<usize> {
+        self.rooms.values().find(|r| r.seq.as_ref().is_some_and(|s| Arc::ptr_eq(s, seq))).map(|r| r.from * PAGE)
+    }
+
+    /// How many of the blocks `keys` names, from the first on, this engine holds a start of that it can go on from: on the GPU, with the host tier's after them.
+    fn start_held(&self, keys: &[u128]) -> usize {
+        if self.free.is_some() {
+            return self.be.held_by_name(keys).max(self.be.host_reach(keys, &|k| self.store.peek(k)).0) / PAGE;
+        }
+        let gpu = self.pager.cached_by_names(keys);
+        gpu + self.store.resume(&keys[gpu..], false)
     }
 
     /// #594: the blocks of a file (`kv_save`'s, in order, each after the one before it) put in the host tier under their names, so that a request that begins
@@ -3423,6 +3624,18 @@ impl<B: ModelStep> Sched<B> {
 
     pub fn submit(&mut self, mut s: Submit) {
         self.next_id += 1;
+        // (a model that writes in blocks: what a request asks that is not so written is refused by name, before it waits)
+        let writer = match self.be.blocks().map(|b| match crate::denoise::refusal(&s.reply, !s.images.is_empty()) {
+            Some(why) => Err(Error::of(Kind::Request, why)),
+            None => crate::denoise::Writer::new(b, !s.reply.params.greedy()),
+        }) {
+            Some(Err(e)) => {
+                self.pending.push((s.out, Ev::End(Err(e))));
+                self.flush();
+                return;
+            }
+            w => w.and_then(Result::ok),
+        };
         let greedy = s.reply.params.greedy();
         let mut sampler = Sampler::new(s.reply.params.clone(), &s.prompt);
         if s.reply.params.min_tokens > 0 {
@@ -3504,6 +3717,7 @@ impl<B: ModelStep> Sched<B> {
             short: None,
             paused: None,
             held_since: None,
+            writer,
         };
         // (its tokens follow the prompt as tokens it wrote: run with the prompt, or read a step each where replies are exact, as a sequence sent
         // back for room is; its thinking followed through them)
@@ -3669,6 +3883,7 @@ impl<B: ModelStep> Sched<B> {
         self.rt.figures.kv_pages_held.store(pages.saturating_sub(self.available()) as u64, Relaxed);
         if let Some(h) = &self.host {
             self.rt.figures.kv_host.set(&self.store);
+            self.rt.figures.kv_host.reserved.store(self.store.reserved(), Relaxed);
             let copies = self.be.host_copies().unwrap_or(crate::kv_host::Copies { rates: h.rates, ..Default::default() });
             self.rt.figures.kv_host.set_copies(&copies);
         }
@@ -3776,6 +3991,7 @@ impl<B: ModelStep> Sched<B> {
         self.price_again();
         let came = self.stats.prompt;
         let gathering = self.admit()?;
+        self.settle_rooms();
         if gathering && self.active.is_empty() && self.loading.is_empty() {
             // (nothing runs while a batch gathers: the round waits a moment, not a spin)
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3790,6 +4006,13 @@ impl<B: ModelStep> Sched<B> {
         }
         let admitted = self.stats.prompt != came;
         self.stats.admit_ns += ta.elapsed().as_nanos() as u64;
+        if self.be.blocks().is_some() {
+            self.block_round()?;
+            self.flush();
+            self.stats.tick_ns += t.elapsed().as_nanos() as u64;
+            self.gauges();
+            return Ok(());
+        }
         if self.be.one_step() {
             // (a round is one step: a token for every sequence that is decoding and, beside them, the prompts' chunks; nothing waits for the other's pass)
             self.round_one_step()?;
@@ -3867,6 +4090,7 @@ impl<B: ModelStep> Sched<B> {
             self.rt.figures.finished("error", s.began, &s.trace, s.generated);
             self.pending.push((s.out.clone(), Ev::End(Err(err.clone()))));
         }
+        self.settle_rooms();
         self.empty_all();
         self.flush();
         self.gauges();
@@ -4657,14 +4881,16 @@ impl<B: ModelStep> Sched<B> {
             s.chain = block_names(root, &s.tokens[..hit.len() * PAGE]).last().copied().unwrap_or(root);
             s.published = hit.len();
             s.done = hit.len() * PAGE;
-            s.found(s.done);
+            // (what another engine read for it was not found in the cache)
+            let found = self.handed(&s.abort).map_or(s.done, |n| n.min(s.done));
+            s.found(found);
             s.pages = hit;
             s.prefilling = true;
             s.after.clear();
             self.stats.prompt += s.tokens.len() as u64;
-            self.stats.hit += s.done as u64;
+            self.stats.hit += found as u64;
             if first {
-                self.let_in(&s, s.tokens.len() - s.done);
+                self.let_in(&s, s.tokens.len() - found);
             }
             // (the names its start was looked for by while it waited: not needed while it runs)
             s.head_names = None;
@@ -4681,10 +4907,26 @@ impl<B: ModelStep> Sched<B> {
         let a = rt.admission();
         let (p, k) = a.label_of(s.priority, s.key, &mut self.labels);
         rt.figures.admitted(&p, &k);
-        if a.keys.is_some() {
-            self.fair.charge(s.key, uncached as i64);
-            rt.figures.charged(&k, uncached as u64);
-            rt.key_limits.spend(s.key, uncached as u64, std::time::Instant::now());
+        // (with them what another engine read for it: charged here, once)
+        if let Some(r) = self.rooms.values_mut().find(|r| r.seq.as_ref().is_some_and(|q| Arc::ptr_eq(q, &s.abort))) {
+            r.owed = 0;
+        }
+        self.charge_prompt((s.priority, s.key), uncached);
+    }
+
+    /// `tokens` of a prompt charged to the key of a request (`who`: its priority and its key), where the operator shares the turns among keys. A prompt read for
+    /// another engine (`FOR_ANOTHER`) takes its turns and is counted to no key.
+    fn charge_prompt(&mut self, who: (i32, u64), tokens: usize) {
+        let rt = self.rt.clone();
+        let a = rt.admission();
+        if a.keys.is_none() {
+            return;
+        }
+        self.fair.charge(who.1, tokens as i64);
+        if who.1 != FOR_ANOTHER {
+            let (_, k) = a.label_of(who.0, who.1, &mut self.labels);
+            rt.figures.charged(&k, tokens as u64);
+            rt.key_limits.spend(who.1, tokens as u64, std::time::Instant::now());
         }
     }
 
@@ -4702,17 +4944,7 @@ impl<B: ModelStep> Sched<B> {
 
     /// A token made for a sequence of the key `key`, charged to it where the operator shares the turns among keys.
     fn made(&mut self, priority: i32, key: u64) {
-        if self.rt.admission().keys.is_none() {
-            return;
-        }
-        let rt = self.rt.clone();
-        let a = rt.admission();
-        {
-            self.fair.charge(key, 1);
-            let (_, k) = a.label_of(priority, key, &mut self.labels);
-            rt.figures.charged(&k, 1);
-            rt.key_limits.spend(key, 1, std::time::Instant::now());
-        }
+        self.charge_prompt((priority, key), 1);
     }
 
     /// The waiting sequence let in next (`admit`), of those not held back (`held`; with the batch wait, `batch`, of those that have run). With none of the
@@ -4958,7 +5190,9 @@ impl<B: ModelStep> Sched<B> {
         let (back, out) = self.be.host_price(keys, n).unwrap_or((want.len() * h.bytes, want.len() * h.bytes));
         let rates = self.be.host_copies().map_or(h.rates, |c| c.rates);
         let copy = rates.secs(back, out);
-        let paid = crate::kv_host::pays(copy, n - gpu, self.stats.pass_tokens, self.stats.pass_ns);
+        // (blocks another engine sent for this very prompt were asked for: they are not weighed against reading it here)
+        let sent = self.rooms.values().any(|r| r.seq.is_some() && r.keys.last().is_some_and(|k| keys.contains(k)));
+        let paid = sent || crate::kv_host::pays(copy, n - gpu, self.stats.pass_tokens, self.stats.pass_ns);
         if self.trace {
             eprintln!(
                 "sched {:.4} host tier: {} blocks back for {} tokens ({gpu} on the GPU): {back} bytes back and {out} out at {:.3e} and {:.3e} bytes/s, {:?} s; the prompts ran {} tokens in {} ns: {}",
@@ -5040,6 +5274,7 @@ impl<B: ModelStep> Sched<B> {
     fn copy_back(&mut self, s: &Seq, root: u128, most: usize, pages: &mut Vec<i32>) -> Result<()> {
         let names = block_names(root, &s.tokens[..most * PAGE]);
         let have = pages.len();
+        let sent = self.handed(&s.abort).is_some();
         let h = self.host.as_mut().expect("on");
         self.store.tick();
         let n = self.store.resume(&names[have..], false);
@@ -5047,7 +5282,7 @@ impl<B: ModelStep> Sched<B> {
             return Ok(());
         }
         // (each block's bytes back, and as many out first: a page a copy takes may hold a block that goes to the host)
-        if !crate::kv_host::pays(h.rates.secs(n * h.bytes, n * h.bytes), n * PAGE, self.stats.pass_tokens, self.stats.pass_ns) {
+        if !sent && !crate::kv_host::pays(h.rates.secs(n * h.bytes, n * h.bytes), n * PAGE, self.stats.pass_tokens, self.stats.pass_ns) {
             self.store.stats.declined += 1;
             return Ok(());
         }
@@ -5164,16 +5399,18 @@ impl<B: ModelStep> Sched<B> {
         s.chain = s.published.checked_sub(1).and_then(|b| keys.get(b)).copied().unwrap_or_else(|| block_root(s.scope));
         s.head_names = None;
         (s.done, s.prefilling) = (held, true);
-        s.found(held);
+        // (what another engine read for it was not found in the cache)
+        let found = self.handed(&s.abort).map_or(held, |n| n.min(held));
+        s.found(found);
         s.after.clear();
         self.stats.prompt += s.tokens.len() as u64;
-        self.stats.hit += held as u64;
+        self.stats.hit += found as u64;
         self.stats.window_lost += (lost > 0) as u64;
         self.stats.window_lost_tokens += lost as u64;
         if first {
             // (one sent back for room asks for nothing new)
             s.used = self.host_used(&keys, held / PAGE);
-            self.let_in(&s, s.tokens.len().saturating_sub(held));
+            self.let_in(&s, s.tokens.len().saturating_sub(found));
         }
         if self.host.as_ref().is_some_and(|h| h.whole) {
             self.be.host_spare(slot, s.used == 0);
@@ -5950,6 +6187,69 @@ impl<B: ModelStep> Sched<B> {
             self.stats.wide_tokens = self.stats.wide_tokens.max(used as u64);
         }
         Ok(picks)
+    }
+
+    /// A round of a model that writes in blocks (`ModelStep::blocks`): a pass for every running sequence, the oldest first, each its own: whole blocks of its prompt, or its
+    /// block once more (`denoise::Writer::turn`). A counted reply that is ahead of its count waits, as in a decode step; the count then trails by a block at the most.
+    fn block_round(&mut self) -> Result<()> {
+        let ids: Vec<u64> = self.active.iter().filter(|s| !held(s, 0)).map(|s| s.id).collect();
+        ids.into_iter().try_for_each(|id| self.block_turn(id))
+    }
+
+    /// Sequence `id`'s pass of the round. A block that is settled is sent whole, a token after another, up to the token that ends the reply; what the block holds after it is
+    /// no part of the reply.
+    fn block_turn(&mut self, id: u64) -> Result<()> {
+        use crate::denoise::Turn;
+        let (most, window) = (self.be.part(), self.be.window());
+        // (a sequence sent back to wait for another's room is not here any more)
+        let Some(i) = self.active.iter().position(|s| s.id == id) else { return Ok(()) };
+        let s = &self.active[i];
+        let done = s.done;
+        let Some(w) = s.writer.as_ref() else { return Err(Error("a sequence with no block, of a model that writes in them".into())) };
+        let Some(n) = w.next(s.tokens.len(), done, most, window) else { return self.finish(i, Finish::Length) };
+        let size = w.size();
+        if !self.ensure_pages(id, done + n)? {
+            return Ok(());
+        }
+        let Some(i) = self.active.iter().position(|s| s.id == id) else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let s = &mut self.active[i];
+        let sampler = if s.greedy { None } else { Some(&mut s.sampler) };
+        let turn = s.writer.as_mut().expect("above").turn(&mut self.be, s.pages[0], &s.tokens, done, n, sampler)?;
+        let ns = t.elapsed().as_nanos() as u64;
+        self.stats.steps += 1;
+        match turn {
+            Turn::Known(n) => {
+                let prompt = n.min(s.prompt.saturating_sub(done));
+                s.done += n;
+                self.stats.prefill_ns += ns;
+                self.stats.pass_ns += ns;
+                self.stats.pass_tokens += n as u64;
+                self.stats.prefill_rounds += 1;
+                self.stepped(ns, prompt, 0, 0);
+                self.tell(i);
+            }
+            Turn::Again => {
+                self.stats.decode_ns += ns;
+                self.stepped(ns, 0, 0, 0);
+            }
+            Turn::Wrote { tokens, stands } => {
+                s.prefilling = false;
+                self.stats.decode_ns += ns;
+                self.stats.rows += tokens.len() as u64;
+                self.stepped(ns, 0, tokens.len(), (done + size) as u64);
+                for tok in tokens {
+                    if let Some(f) = self.accept(i, tok, None) {
+                        return self.finish(i, f);
+                    }
+                }
+                if stands {
+                    self.be.block_keep(self.active[i].pages[0], done, size)?;
+                    self.active[i].done += size;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those
@@ -7387,6 +7687,9 @@ pub(crate) mod tests {
         pub decoded: Arc<std::sync::atomic::AtomicUsize>,
         /// A model that says these tokens after any prompt (then the end token 0), for the tests of what is made of a reply's text; `script_from` is the length of the prompt it was begun after.
         pub script: Option<Vec<u32>>,
+        /// A model that says the first of these scripts, the second after a prompt that has the token here once, the third where it has it twice, and so on: a
+        /// chat whose tool results each begin with that token.
+        pub rounds: Option<(u32, Vec<Vec<u32>>)>,
         pub script_from: usize,
         /// A model that goes on to its answer once its thinking is closed: after the reply's first of these tokens (the closing mark's last), it says the tokens
         /// that follow here, then the end token 0, whatever the script holds for those places.
@@ -7514,6 +7817,7 @@ pub(crate) mod tests {
                 prefilled: Default::default(),
                 decoded: Default::default(),
                 script: None,
+                rounds: None,
                 script_from: 0,
                 answer: None,
                 batch: 1,
@@ -7541,6 +7845,10 @@ pub(crate) mod tests {
                 if let Some(at) = toks[self.script_from.min(n)..n].iter().position(|t| t == mark) {
                     return answer.get(n - self.script_from - at - 1).copied().unwrap_or(0);
                 }
+            }
+            if let Some((result, rounds)) = &self.rounds {
+                let k = toks[..self.script_from.min(n)].iter().filter(|t| *t == result).count();
+                return rounds.get(k).and_then(|s| s.get(n - self.script_from)).copied().unwrap_or(0);
             }
             match &self.script {
                 Some(s) => s.get(n - self.script_from).copied().unwrap_or(0),
@@ -14571,6 +14879,217 @@ pub(crate) mod tests {
         assert_eq!(u.store.blocks(), 0);
         let mut off = Sched::new(Fake::new(64, 32), 1);
         assert!(off.kv_save(&conv, 0).is_err() && off.kv_restore(&form, blocks).is_err());
+    }
+
+    /// #202: a prompt another engine read goes on here as one read here: room kept, the blocks put in it, the sequence let in on them (the same tokens; only what
+    /// is after the last whole block run; none of it counted as cached), and the room closed. On shared pages and on a slot step.
+    #[test]
+    fn a_prompt_read_by_another_engine_goes_on_as_one_read_here() {
+        fn go<A: ModelStep, B: ModelStep>(mut reads: Sched<A>, mut writes: Sched<B>) {
+            let p = prompt(1, 70);
+            ask_in(&mut reads, &p[..64], 1, 5);
+            let space = writes.kv_reserve(&p, 5, 1, (0, 0)).unwrap().unwrap();
+            assert_eq!((space.from, space.upto, writes.store.reserved()), (0, 4, space.bytes));
+            assert!(space.bytes > 0 && writes.rooms_open());
+            // (as they are sent: from a block on, so many at once)
+            let (form, mut blocks) = reads.kv_read(&p[..64], 5, 0, 3).unwrap();
+            assert_eq!(blocks.len(), 3);
+            blocks.extend(reads.kv_read(&p[..64], 5, 3, 32).unwrap().1);
+            assert_eq!((form.as_str(), blocks.len()), (space.form.as_str(), 4));
+            assert!(reads.kv_read(&p[..64], 6, 0, 32).unwrap().1.is_empty(), "another scope's names find nothing");
+            writes.kv_fill(space.room, &form, blocks).unwrap();
+            assert_eq!((writes.store.reserved(), writes.store.blocks()), (0, 4));
+            let (tx, rx) = channel();
+            let cached = Arc::new(AtomicU32::new(9));
+            let sub = Submit {
+                prompt: p.clone(),
+                reply: reply(8),
+                out: tx,
+                abort: Default::default(),
+                resumed: Default::default(),
+                cached: cached.clone(),
+                created: Default::default(),
+                scope: 5,
+                pin: 0,
+                priority: 0,
+                key: 0,
+                images: Vec::new(),
+            };
+            writes.kv_handed(space.room, sub);
+            assert!(writes.rooms_open(), "its sequence waits still");
+            // (prompts priced at next to nothing: the copy is made all the same, for it was asked for)
+            (writes.stats.pass_tokens, writes.stats.pass_ns) = (1_000_000_000, 1);
+            run(&mut writes);
+            assert_eq!((collect(&rx).0, cached.load(Relaxed)), (reference(&p, 8), 0));
+            assert_eq!((writes.store.stats.returned, writes.rooms_open(), writes.store.reserved()), (4, false, 0));
+            // (and it is found by the next request of its scope as any prompt read here, by no other's)
+            assert!(writes.kv_reserve(&p, 5, 1, (0, 0)).unwrap().is_none());
+            let other = writes.kv_reserve(&p, 6, 1, (0, 0)).unwrap().unwrap();
+            assert_eq!(other.from, 0);
+            writes.kv_release(other.room);
+        }
+        let pages = || Sched::new(Fake::new(64, 32), 1).in_context(Context::new()).host_tier(1 << 20);
+        go(pages(), pages());
+        let slots = || {
+            let mut f = SlotFake::new(3, 512, 16);
+            (f.keeps, f.name_cap) = (true, Some(64));
+            Sched::new(f, 3).in_context(Context::new()).host_tier(1 << 20)
+        };
+        go(slots(), slots());
+    }
+
+    /// A request of the key `key` for `n` tokens after `p`, not sent yet, and its events.
+    fn asked(p: &[u32], n: usize, key: u64) -> (Submit, Receiver<Ev>) {
+        let (out, rx) = channel();
+        let sub = Submit {
+            prompt: p.to_vec(),
+            reply: reply(n),
+            out,
+            abort: Default::default(),
+            resumed: Default::default(),
+            cached: Default::default(),
+            created: Default::default(),
+            scope: 0,
+            pin: 0,
+            priority: 0,
+            key,
+            images: Vec::new(),
+        };
+        (sub, rx)
+    }
+
+    /// #202: a prompt another engine read is charged to its key where its answer is written, once and whole: as it is let in, as one read here is (on shared pages
+    /// and on a slot step); and where its request ends before that, or its room is given back, as the room closes. The reading side counts it to no key.
+    #[test]
+    fn a_prompt_another_engine_read_is_charged_once_to_its_key() {
+        fn go<B: ModelStep>(make: impl Fn(Arc<Context>) -> Sched<B>) {
+            let engine = || {
+                let rt = Context::new();
+                let keys = crate::ops::KeyPolicy { keys: vec![(1, crate::ops::KeyRule::new("a"))], other: crate::ops::KeyRule::new("other") };
+                rt.admission.set(crate::ops::Admission { keys: Some(keys), ..Default::default() }).unwrap();
+                make(rt)
+            };
+            let charged = |s: &Sched<B>| -> u64 {
+                let life = crate::ops::Life::default();
+                let text = crate::ops::render_of(&s.rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+                let of = |l: &str| l.starts_with("glyd_key_tokens_total{").then(|| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap() as u64);
+                text.lines().filter_map(of).sum()
+            };
+            let p = prompt(1, 70);
+            let mut reads = engine();
+            let (sub, rx) = asked(&p[..64], 1, FOR_ANOTHER);
+            reads.submit(sub);
+            run(&mut reads);
+            assert_eq!((collect(&rx).0.len(), charged(&reads)), (1, 0));
+            let (form, blocks) = reads.kv_read(&p[..64], 0, 0, 32).unwrap();
+            assert_eq!(blocks.len(), 4);
+            // one engine's charge for the request, and for the same one again
+            let mut one = engine();
+            let whole = |s: &mut Sched<B>| {
+                let (sub, rx) = asked(&p, 8, 1);
+                s.submit(sub);
+                run(s);
+                assert_eq!(collect(&rx).0, reference(&p, 8));
+            };
+            whole(&mut one);
+            let first = charged(&one);
+            assert!(first >= 70, "{first}");
+            whole(&mut one);
+            let second = charged(&one) - first;
+            assert!(second < first);
+            // handed over and let in
+            let mut s = engine();
+            let space = s.kv_reserve(&p, 0, 1, (0, 1)).unwrap().unwrap();
+            s.kv_fill(space.room, &form, blocks.clone()).unwrap();
+            assert_eq!(charged(&s), 0, "not before it is let in");
+            let (sub, rx) = asked(&p, 8, 1);
+            s.kv_handed(space.room, sub);
+            run(&mut s);
+            assert_eq!((collect(&rx).0, charged(&s), s.rooms_open()), (reference(&p, 8), first, false));
+            whole(&mut s);
+            assert_eq!(charged(&s), first + second);
+            // the blocks came and the request ended before it was let in, or the room was given back: what was read for it is charged
+            for ended in [true, false] {
+                let mut s = engine();
+                let space = s.kv_reserve(&p, 0, 1, (0, 1)).unwrap().unwrap();
+                s.kv_fill(space.room, &form, blocks.clone()).unwrap();
+                if ended {
+                    let (sub, _rx) = asked(&p, 8, 1);
+                    sub.abort.store(true, Relaxed);
+                    s.kv_handed(space.room, sub);
+                    run(&mut s);
+                } else {
+                    s.kv_release(space.room);
+                }
+                assert_eq!((charged(&s), s.rooms_open()), (64, false));
+            }
+            // no block came: the prompt is read here, and charged as any
+            let mut s = engine();
+            let space = s.kv_reserve(&p, 0, 1, (0, 1)).unwrap().unwrap();
+            s.kv_release(space.room);
+            assert_eq!(charged(&s), 0);
+            whole(&mut s);
+            assert_eq!(charged(&s), first);
+        }
+        go(|rt| Sched::new(Fake::new(64, 32), 1).in_context(rt).host_tier(1 << 20));
+        go(|rt| {
+            let mut f = SlotFake::new(3, 512, 16);
+            (f.keeps, f.name_cap) = (true, Some(64));
+            Sched::new(f, 3).in_context(rt).host_tier(1 << 20)
+        });
+    }
+
+    /// #202: each way a room ends leaves nothing kept: blocks that are not the prompt's, of another form, damaged or too large are refused and none enters the tier; a
+    /// sequence that ends before it is let in closes its room; no room is no room, and says so; a room given back twice is given back once.
+    #[test]
+    fn a_room_that_is_not_filled_is_given_back() {
+        let p = prompt(1, 70);
+        let mut reads = Sched::new(Fake::new(64, 32), 1).host_tier(1 << 20);
+        ask_in(&mut reads, &p[..64], 1, 0);
+        let (form, blocks) = reads.kv_read(&p[..64], 0, 0, 32).unwrap();
+        let mut s = Sched::new(Fake::new(64, 32), 1).host_tier(1 << 20);
+        let mut cut = blocks.clone();
+        cut.pop();
+        let mut short = blocks.clone();
+        short[2].1.bytes.pop();
+        let mut large = blocks.clone();
+        large[2].1.bytes = vec![0; 4096];
+        let mut turned = blocks.clone();
+        turned.swap(0, 1);
+        for (form, blocks) in [("bytes-1", blocks.clone()), (form.as_str(), cut), (form.as_str(), short), (form.as_str(), large), (form.as_str(), turned)] {
+            let space = s.kv_reserve(&p, 0, 1, (0, 0)).unwrap().unwrap();
+            assert!(s.kv_fill(space.room, form, blocks).is_err());
+            assert_eq!((s.store.blocks(), s.store.reserved()), (0, space.bytes));
+            s.kv_release(space.room);
+            s.kv_release(space.room);
+            assert_eq!((s.store.reserved(), s.rooms_open()), (0, false));
+            assert!(s.kv_fill(space.room, "", Vec::new()).is_err(), "a room given back takes nothing");
+        }
+        // stopped before it is let in: its room closes, its blocks stay as any others, free to go
+        let space = s.kv_reserve(&p, 0, 1, (0, 0)).unwrap().unwrap();
+        s.kv_fill(space.room, &form, blocks.clone()).unwrap();
+        let (sub, rx) = asked(&p, 8, 0);
+        sub.abort.store(true, Relaxed);
+        s.kv_handed(space.room, sub);
+        run(&mut s);
+        assert_eq!((collect(&rx).1, s.rooms_open(), s.store.blocks()), (Finish::Stopped, false, 4));
+        s.store.set_named_limit(0);
+        assert_eq!(s.store.blocks(), 0, "none is held once the room is closed");
+        // no room: a tier of two blocks for a prompt of four; and one whose blocks two rooms share keeps them until both are closed
+        let mut small = Sched::new(Fake::new(64, 32), 1).host_tier(2 * 4 * PAGE as u64);
+        assert!(small.kv_reserve(&p, 0, 1, (0, 0)).unwrap_err().contains("the host tier holds"));
+        assert_eq!((small.store.reserved(), small.rooms_open()), (0, false));
+        let mut both = Sched::new(Fake::new(64, 32), 1).host_tier(1 << 20);
+        both.kv_restore(&form, blocks[..2].to_vec()).unwrap();
+        let (a, b) = (both.kv_reserve(&p, 0, 1, (0, 0)).unwrap().unwrap(), both.kv_reserve(&p, 0, 1, (0, 0)).unwrap().unwrap());
+        assert_eq!((a.from, b.from), (2, 2));
+        both.kv_release(a.room);
+        both.store.set_named_limit(0);
+        assert_eq!(both.store.blocks(), 2);
+        both.kv_release(b.room);
+        both.store.set_named_limit(0);
+        assert_eq!(both.store.blocks(), 0);
+        assert!(Sched::new(Fake::new(64, 32), 1).kv_reserve(&p, 0, 1, (0, 0)).unwrap_err().contains("is off"));
     }
 
     #[test]

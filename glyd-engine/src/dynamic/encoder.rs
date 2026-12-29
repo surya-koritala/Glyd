@@ -231,6 +231,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     })
 }
 

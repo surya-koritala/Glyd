@@ -378,6 +378,12 @@ pub fn cost(bytes: &[u8], to: usize, per_token: usize) -> Result<(usize, usize)>
     Ok((frames * 4 + table + out * 4 + kept, kept))
 }
 
+/// What a WAV file's header says of its waveform: its rate, its channels, and the frames its data has.
+pub(crate) fn extent(bytes: &[u8]) -> Result<(usize, usize, usize)> {
+    let h = head(bytes)?;
+    Ok((h.rate, h.channels, h.data.len() / (h.width * h.channels)))
+}
+
 /// The header of a WAV file (`wav`'s refusals of it in its words).
 fn head(bytes: &[u8]) -> Result<Head<'_>> {
     let u16le = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);

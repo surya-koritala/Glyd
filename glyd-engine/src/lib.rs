@@ -72,6 +72,7 @@ pub mod cpu_hbg;
 mod cpu_simd;
 pub mod crash;
 pub mod deepseek_v4;
+pub mod denoise;
 pub mod dense_hopper;
 pub mod dense_ram;
 #[cfg(test)]
@@ -109,10 +110,12 @@ mod families;
 pub mod ffi;
 pub mod fold;
 pub mod formats;
+mod fp4_held;
 pub mod gemma4;
 pub mod gguf;
 pub mod gguf_arch;
 pub mod gguf_base;
+mod gguf_held;
 mod gguf_iq_grids;
 pub mod gguf_pre;
 pub mod gguf_quant;
@@ -177,6 +180,8 @@ pub mod levels;
 pub mod library;
 /// A model's license as the Hub states it, and the release's license files beside what Glyd makes of it (#243).
 pub mod license;
+/// A file of speech read as a waveform and cut into pieces, for the transcription routes (src/server/speech.rs).
+pub mod listen;
 pub mod load_mode;
 pub mod load_watch;
 #[cfg(feature = "dev")]
@@ -186,6 +191,7 @@ pub mod lora;
 pub mod loracheck;
 pub mod machine;
 pub mod mapped;
+pub mod mcp;
 pub mod mix_parts;
 pub mod models;
 pub mod moe;
@@ -252,6 +258,7 @@ pub mod sizes;
 pub mod skinny;
 #[cfg(feature = "dev")]
 pub mod stacked;
+pub mod start;
 pub mod status;
 pub mod store;
 /// A model's weights read from the Hub, a bucket or a web server as it loads, with no copy on this computer's disk (`--load-mode stream`).

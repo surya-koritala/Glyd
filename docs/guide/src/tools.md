@@ -325,6 +325,8 @@ and tools of the last one already read. No other word of a prompt is changed for
 What Claude Code says of its surroundings (the folder, the shell, the date) comes as a system message behind your first words, and is read there; a model whose
 chat template takes a system message only at the start reads it at the end of your turn.
 
+To keep Claude Code's own model and give it yours as tools: `claude mcp add glyd -- glyd mcp` ([Glyd as a tool server](mcp.md)).
+
 **Continue** (its editor extension and its command line `cn`, `npm i -g @continuedev/cli`). Both read `~/.continue/config.yaml`, which `glyd connect continue`
 prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --auto` runs one task with its tools allowed; each session is kept in
 `~/.continue/sessions/`.

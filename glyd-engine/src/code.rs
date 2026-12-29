@@ -643,14 +643,14 @@ fn up_of(port: u16, name: &str, v: &Value) -> Option<Up> {
 
 /// This account's servers are asked with its secret and its key.
 #[derive(Clone)]
-struct Asker {
-    secret: String,
-    key: Option<String>,
+pub(crate) struct Asker {
+    pub(crate) secret: String,
+    pub(crate) key: Option<String>,
 }
 
 impl Asker {
     /// `GET path`, or `POST` with a body, to the server or the service on `port`, on the connection it proved the secret on. Err: why there is no answer, in words.
-    fn ask(&self, role: Role, port: u16, path: &str, body: Option<&str>, most: Duration) -> Result<Value, String> {
+    pub(crate) fn ask(&self, role: Role, port: u16, path: &str, body: Option<&str>, most: Duration) -> Result<Value, String> {
         let what = if matches!(role, Role::Service) { "the background service" } else { "the server" };
         let method = if body.is_some() { "POST" } else { "GET" };
         // (a request that manages the service is signed for this port and this minute)
@@ -676,17 +676,17 @@ impl Asker {
 }
 
 /// How long a server's description of itself may take.
-const ANSWER: Duration = Duration::from_secs(10);
+pub(crate) const ANSWER: Duration = Duration::from_secs(10);
 
 /// What answers on a port.
-enum There {
+pub(crate) enum There {
     Ours,
     /// A server that says it is Glyd's and does not prove that it is this account's.
     Unproved,
 }
 
 /// The ports of `ports` where a `glyd serve` answers, each looked at on a thread of its own (a port where nothing listens takes two seconds to say so on Windows).
-fn servers_at(secret: &str, ports: &[u16]) -> Vec<(u16, There)> {
+pub(crate) fn servers_at(secret: &str, ports: &[u16]) -> Vec<(u16, There)> {
     let look = |p: u16| match service::proved_conn(("127.0.0.1", p), secret, Role::Serve) {
         Ok(_) => Some(There::Ours),
         Err(NotSent::Silent(_)) => None,
@@ -701,7 +701,7 @@ fn servers_at(secret: &str, ports: &[u16]) -> Vec<(u16, There)> {
 }
 
 /// Whether `model`, as the person named it, is the one a server calls `name` and runs at `level`. A name with no level is the model at any.
-fn same_model(model: &str, name: &str, level: Option<&str>) -> bool {
+pub(crate) fn same_model(model: &str, name: &str, level: Option<&str>) -> bool {
     if model == name {
         return true;
     }
@@ -841,7 +841,7 @@ fn instead(why: &str, code: i32, held: Vec<(Role, Up)>, says: Option<&mut Says>)
 type Says<'a> = dyn FnMut(&str) -> Result<bool, Stop> + 'a;
 
 /// The name the service lists the model `spec` under (its `/v1/models`): a request may name one in more than one way.
-fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest, here: &[crate::models::Local]) -> Option<String> {
+pub(crate) fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest, here: &[crate::models::Local]) -> Option<String> {
     here.iter().map(service::local_id).find(|id| service::spec_of(id, manifest, here).is_ok_and(|s| s.arg == spec.arg))
 }
 
@@ -1807,7 +1807,7 @@ impl Drop for Page {
     }
 }
 
-fn base64(b: &[u8]) -> String {
+pub(crate) fn base64(b: &[u8]) -> String {
     const OF: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     b.chunks(3)
         .flat_map(|c| {

@@ -164,7 +164,7 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// A model name that is safe to write into a shell line: letters, digits and `. _ : / - @ +` (a repo's or a path's name); else it is not used.
-fn plain_name(s: &str) -> bool {
+pub(crate) fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-@+".contains(&b))
 }
 
@@ -237,7 +237,7 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
         ),
         // (Claude Code takes the context of a model it does not know for 1M tokens unless it is told)
         "anthropic" => format!(
-            "# Claude Code and the Anthropic SDKs:\n{trust}export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_API_KEY={k}\nexport ANTHROPIC_MODEL={name}\nexport ANTHROPIC_SMALL_FAST_MODEL={name}\n{window}claude\n# Python:  Anthropic(base_url=\"{base}\", api_key=\"{k}\")\n"
+            "# Claude Code and the Anthropic SDKs:\n{trust}export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_API_KEY={k}\nexport ANTHROPIC_MODEL={name}\nexport ANTHROPIC_SMALL_FAST_MODEL={name}\n{window}claude\n# to keep its own model and have this computer's as tools:  claude mcp add glyd -- glyd mcp\n# Python:  Anthropic(base_url=\"{base}\", api_key=\"{k}\")\n"
         ),
         "ollama" => format!(
             "# the ollama libraries and programs that read OLLAMA_HOST:\n{trust}export OLLAMA_HOST={base}\n# Python:  ollama.Client(host=\"{base}\"{})\n# LangChain: ChatOllama(base_url=\"{base}\", model=\"{model}\")\n# (a program that wants Ollama's own port: glyd serve ... --ollama-port 11434)\n",

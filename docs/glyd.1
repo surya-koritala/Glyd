@@ -150,7 +150,13 @@ Flags:
 .br
 \-\-enable\-log\-requests
 .br
+\-\-engine\-api
+.br
 \-\-exact\-replies
+.br
+\-\-expert\-copies N
+.br
+\-\-expert\-counts FILE
 .br
 \-\-fingerprint\-mode MODE
 .br
@@ -162,7 +168,19 @@ Flags:
 .br
 \-\-goal WORD
 .br
+\-\-group\-interface NAME
+.br
+\-\-group\-leader HOST:PORT
+.br
+\-\-group\-rank N
+.br
+\-\-group\-secret FILE
+.br
+\-\-group\-size N
+.br
 \-\-grpc\-port N
+.br
+\-\-handover ADDRESS
 .br
 \-\-host ADDRESS
 .br
@@ -286,6 +304,8 @@ Flags:
 .br
 \-\-return\-tokens\-as\-token\-ids
 .br
+\-\-role ROLE
+.br
 \-\-running\-timeout SECS
 .br
 \-\-samplers LIST
@@ -337,6 +357,10 @@ Flags:
 \-\-weights\-address URL
 .br
 \-\-weights\-broker URL
+.br
+\-\-weights\-dir DIR
+.br
+\-\-wide\-experts
 .br
 \-\-write\-deadline\-max SECS
 .br
@@ -675,7 +699,7 @@ bash: source <(glyd completion bash). zsh: glyd completion zsh > a file named _g
 .B glyd fit MODEL[:LEVEL]
 What a run would do on this computer, before anything is downloaded.
 .br
-The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer.
+The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer. \-\-fleet answers how many replicas a workload needs, and on which of the GPU types of \-\-offer (the names \-\-machine takes): the requests a second, the tokens of a request and the targets in, the replicas, the GPUs and level of each and its users out. Each figure is said to be measured (\-\-measured) or predicted; no fleet is answered from a prediction outside what the planner's own runs cover (exit 3).
 .br
 Flags:
 .br
@@ -690,6 +714,8 @@ Flags:
 \-\-devices LIST
 .br
 \-\-exact\-replies
+.br
+\-\-expert\-copies N
 .br
 \-\-goal WORD
 .br
@@ -709,19 +735,43 @@ Flags:
 .br
 \-\-users N
 .br
+\-\-wide\-experts
+.br
 \-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
+\-\-fleet: the replicas and the GPUs a workload needs, in place of one computer's plan: with \-\-rate, \-\-prompt\-tokens, \-\-output\-tokens, \-\-offer and a target
+.br
+\-\-headroom X: of \-\-fleet: the share of what a replica carries that is kept free (0.3)
+.br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-itl\-ms X: of \-\-fleet: the target for the mean time between a reply's tokens, in milliseconds
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
+\-\-measured LIST: of \-\-fleet: NAME=WHERE for GPU types of \-\-offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)
+.br
 \-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
+.br
+\-\-offer LIST: of \-\-fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as \-\-machine has them and the price yours, of one GPU an hour
+.br
+\-\-output\-tokens N: of \-\-fleet: the tokens a reply has
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
+\-\-prompt\-tokens N: of \-\-fleet: the tokens a request's prompt has
+.br
+\-\-rate X: of \-\-fleet: the requests that come a second
+.br
+\-\-shared\-prefix X: of \-\-fleet: the share of a prompt's tokens that requests have in common and a replica's cache holds, 0 to 1 (0)
+.br
 \-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+.br
+\-\-ttft\-ms X: of \-\-fleet: the target for the time to a first token, in milliseconds
+.br
+\-\-write\-values FILE: of \-\-fleet: write the answer to FILE as values of the Helm chart, with the bounds and targets of its autoscaling
 .TP
 .B glyd doctor [\-\-short] [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
@@ -767,6 +817,125 @@ Flags:
 \-\-host ADDRESS
 .br
 \-\-port N
+.TP
+.B glyd render [MODEL] \-\-engine URL[,URL...]
+Serve the API of glyd serve with the model running in other processes: the text here, the tokens there.
+.br
+New. A server with the routes of glyd serve (OpenAI's, Anthropic's, the Responses API) that loads no model and needs no GPU: it holds the tokenizer, the chat template and the readers of tool calls and reasoning, and sends each request's token ids to an engine, a glyd serve MODEL \-\-engine\-api of the same release and the same model; another is refused by name. With several engines each request goes to the one that runs the fewest of this server's. MODEL (a folder, or a name on the Hub) is left out where the engine says which it serves; the small files alone are downloaded. The engines' key is given as GLYD_ENGINE_KEY; a client's own key is not passed on. Images, audio and LoRA adapters are refused here. The config file and the flags' variables are not read. docs/serve\-api.md says the rest.
+.br
+Flags:
+.br
+\-\-access\-log
+.br
+\-\-allowed\-hosts LIST
+.br
+\-\-allowed\-origins LIST
+.br
+\-\-api\-key KEY
+.br
+\-\-chat\-template FILE
+.br
+\-\-chat\-template\-kwargs JSON
+.br
+\-\-drain\-delay SECS
+.br
+\-\-drain\-timeout SECS
+.br
+\-\-enable\-force\-include\-usage
+.br
+\-\-enable\-log\-outputs
+.br
+\-\-enable\-log\-requests
+.br
+\-\-fingerprint\-mode MODE
+.br
+\-\-fingerprint\-value TEXT
+.br
+\-\-frequency\-penalty X
+.br
+\-\-host ADDRESS
+.br
+\-\-insecure\-no\-auth
+.br
+\-\-ipv6\-share\-prefix BITS
+.br
+\-\-key\-policy JSON
+.br
+\-\-max\-body\-bytes N
+.br
+\-\-max\-body\-bytes\-per\-address N
+.br
+\-\-max\-concurrent\-requests N
+.br
+\-\-max\-connections\-per\-address N
+.br
+\-\-max\-in\-flight N
+.br
+\-\-max\-log\-len N
+.br
+\-\-max\-logprobs N
+.br
+\-\-metrics\-no\-auth
+.br
+\-\-min\-p X
+.br
+\-\-min\-read\-rate BYTES
+.br
+\-\-no\-think
+.br
+\-\-offline
+.br
+\-\-port N
+.br
+\-\-presence\-penalty X
+.br
+\-\-reasoning\-budget N
+.br
+\-\-reasoning\-budget\-message TEXT
+.br
+\-\-reasoning\-effort\-map JSON
+.br
+\-\-repetition\-penalty X
+.br
+\-\-responses\-store N
+.br
+\-\-responses\-store\-bytes N
+.br
+\-\-responses\-store\-ttl TIME
+.br
+\-\-return\-tokens\-as\-token\-ids
+.br
+\-\-samplers LIST
+.br
+\-\-scheduling\-policy POLICY
+.br
+\-\-served\-model\-name NAME[,NAME...]
+.br
+\-\-sse\-keep\-alive\-interval SECS
+.br
+\-\-stream\-interval N
+.br
+\-\-temperature X
+.br
+\-\-tls\-cert FILE
+.br
+\-\-tls\-client\-auth MODE
+.br
+\-\-tls\-client\-ca FILE
+.br
+\-\-tls\-handshakes\-per\-address N
+.br
+\-\-tls\-key FILE
+.br
+\-\-tool\-strict LEVEL
+.br
+\-\-top\-k N
+.br
+\-\-top\-p X
+.br
+\-\-write\-deadline\-max SECS
+.br
+\-\-engine URL[,URL...]: the engines, each by its scheme, host and port (http://10.0.0.5:8000): glyd serve started with \-\-engine\-api
 .TP
 .B glyd keeper [stop]
 The weights kept on the GPUs between servers (glyd serve \-\-keep\-weights MINUTES); stop lets them go.
@@ -1195,6 +1364,21 @@ Flags:
 .br
 \-\-write: put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen\-code, goose, continue, hermes)
 .TP
+.B glyd mcp
+The models of this computer as tools for a coding agent or a desktop app.
+.br
+A tool server of the Model Context Protocol, which the agent starts itself and speaks with on its standard input and output; no port is opened. In Claude Code: claude mcp add glyd \-\- glyd mcp. Its tools list the models that are here and that run, ask one, embed texts and plan a model. They reach this account's glyd serve and background service (\-\-port), download nothing, and unless a flag allows it read no file and neither start nor stop a model. A server with an API key needs GLYD_API_KEY in the environment the agent gives glyd mcp.
+.br
+Flags:
+.br
+\-\-config FILE
+.br
+\-\-port N
+.br
+\-\-allow\-start: the tools may load a model through the background service, and unload one
+.br
+\-\-images FOLDER: the tools may send a PNG or JPEG of this folder, and of those in it, to a model that reads images
+.TP
 .B glyd code [MODEL] [\-\- WORDS] | \-\-remove
 A coding agent in this folder, on a model that runs on this computer.
 .br
@@ -1324,8 +1508,17 @@ a line on the standard error with each answer's body (the users' text: replies, 
 .B \-\-enable\-log\-requests
 a line on the standard error with each request's body (the users' text: prompts, messages), its first \-\-max\-log\-len characters; never a header (vLLM's flag)
 .TP
+.B \-\-engine\-api
+answer glyd render: the token\-level routes it sends its requests to, GET /v1/glyd/engine and POST /v1/glyd/engine/generate, guarded by the server's key; an address other computers reach needs that key or \-\-tls\-client\-auth required, whatever else is given
+.TP
 .B \-\-exact\-replies
 a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
+.TP
+.B \-\-expert\-copies N
+experimental, with \-\-wide\-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU
+.TP
+.B \-\-expert\-counts FILE
+experimental, with \-\-wide\-experts: the file of how often each expert is chosen: the experts and their copies are placed by it at the start, and the leader adds this run's counts to it at its end (it is made where it is not there; not given, every expert counts alike)
 .TP
 .B \-\-fingerprint\-mode MODE
 what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (\-\-fingerprint\-value), none (null)
@@ -1342,8 +1535,26 @@ the default frequency_penalty of a request that names none
 .B \-\-goal WORD
 what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max\-context (the longest context)
 .TP
+.B \-\-group\-interface NAME
+with \-\-group\-leader, the network interface NCCL sends the GPUs' slices over, not encrypted: one on a private network
+.TP
+.B \-\-group\-leader HOST:PORT
+experimental: every layer across the GPUs of several machines (Linux, NCCL), each running this command; the address of the one that leads and has the server
+.TP
+.B \-\-group\-rank N
+with \-\-group\-leader, which of the machines this one is: 0 leads
+.TP
+.B \-\-group\-secret FILE
+with \-\-group\-leader, the file every machine of the group holds the same copy of (32 characters or more, this account's alone to read): the keys of the machines' encrypted channel are made of it
+.TP
+.B \-\-group\-size N
+with \-\-group\-leader, how many machines the group has: 2 to 16
+.TP
 .B \-\-grpc\-port N
 also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate
+.TP
+.B \-\-handover ADDRESS
+the address of this computer that a server with \-\-role prompts listens on for the prompts it reads, and one with \-\-role answers asks: 127.0.0.1:8100
 .TP
 .B \-\-host ADDRESS
 the address to listen on (127.0.0.1 unless said; another address opens it to the network)
@@ -1552,6 +1763,9 @@ how long a kept response stays once it is not used: 90s, 30m, 2h, never
 .B \-\-return\-tokens\-as\-token\-ids
 every log\-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id
 .TP
+.B \-\-role ROLE
+what this server does of a model served by two processes on this computer: prompts (it reads them for the other), answers (it has the clients, and writes) or both. New; \-\-handover says where the two meet
+.TP
 .B \-\-running\-timeout SECS
 a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none
 .TP
@@ -1636,6 +1850,12 @@ this server's address as other computers reach it, told to the broker of \-\-wei
 .B \-\-weights\-broker URL
 the glyd broker at URL (http://HOST:11435): with \-\-share\-weights it is told that this server has the model, and with \-\-load\-mode stream it is asked who has it, and the weights are read from those servers first
 .TP
+.B \-\-weights\-dir DIR
+the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off
+.TP
+.B \-\-wide\-experts
+experimental, with a group of machines (\-\-group\-leader; fit: with \-\-collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level
+.TP
 .B \-\-write\-deadline\-max SECS
 the most seconds the whole of an answer of a stated length may take to write, whatever its length (see \-\-min\-read\-rate); 0: no ceiling
 .TP
@@ -1655,6 +1875,9 @@ not supported (glyd supports MODEL: the engine does not run it)
 .TP
 .B GLYD_API_KEY
 The API key that guards /v1 of glyd serve and the service.
+.TP
+.B GLYD_ENGINE_KEY
+The key glyd render asks its engines with.
 .TP
 .B GLYD_CACHE
 Where packed models are kept.

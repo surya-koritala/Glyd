@@ -11,6 +11,7 @@ pub const COMMANDS: &[&str] = &[
     "run",
     "serve",
     "connect",
+    "mcp",
     "code",
     "doctor",
     "login",
@@ -37,6 +38,7 @@ pub const COMMANDS: &[&str] = &[
     "fit",
     "rangeworker",
     "broker",
+    "render",
     "keeper",
     "weightkeeper",
     "backend",
@@ -70,6 +72,8 @@ pub type Dev<'a> = Option<&'a dyn Fn(&str, &Args) -> Result<()>>;
 
 /// The program as `prog` ("glyd-engine" or "glyd"): `args` are the words after its name; an error is said as `prog: ...` and exits 1.
 pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
+    // (the program's beginning, which its uptime and its start's parts count from: src/start.rs)
+    let _ = crate::ops::start();
     // (this program can be started again to ask a package of kernels in a process of its own; a library's host program cannot: src/backend.rs)
     crate::backend::HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
@@ -244,6 +248,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("serve") => std::process::exit(crate::cli::serve(&a)),
         // which servers hold which pack, for machines that load it from them (src/broker.rs)
         Some("broker") => std::process::exit(crate::broker::cmd(&a)),
+        // the server of `serve` with its engines in other processes (src/server/render.rs)
+        Some("render") => std::process::exit(crate::cli::render(&a)),
         // the weights kept between servers, and the process that keeps them (`serve --keep-weights` starts it)
         Some("keeper") => std::process::exit(crate::kept::cmd(&a)),
         Some("weightkeeper") => std::process::exit(crate::kept::run(&a)),
@@ -253,6 +259,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),
+        // the models of this computer as tools of a coding agent or a desktop app, on the standard input and output (src/mcp/serve.rs)
+        Some("mcp") => std::process::exit(crate::mcp::serve::cmd(&a)),
         // OpenCode, a coding agent of its own project, opened on the model that runs here (src/code.rs)
         Some("code") => std::process::exit(crate::code::code(&a)),
         Some("login") => std::process::exit(crate::cli::login(&a)),

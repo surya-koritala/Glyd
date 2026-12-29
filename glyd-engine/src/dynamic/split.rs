@@ -1450,6 +1450,55 @@ pub fn open_tp_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32]) -> Res
     Ok(Run::Tp(super::tp::Tp::with(nl, eos, devices, o, make)?))
 }
 
+/// The model of `dir` a plan puts across the GPUs of several machines (src/dynamic/span/), as the leader opens it: on this machine's `devices` and, by a message to each,
+/// on the others' (`machines`). A refused plan never comes here: every expert is on the GPUs (`cli::load_group`). `wide`: how the GPUs hold whole experts, where they do.
+pub fn open_group(
+    dir: &Path,
+    m: &ModelConfig,
+    plan: &crate::plan::LoadPlan,
+    machines: super::span::Machines,
+    devices: &[i32],
+    wide: Option<super::wide::Ask>,
+) -> Result<Run> {
+    let sp = plan.spread.as_ref().ok_or_else(|| Error("a plan of the dynamic route spreads the model (Spread)".into()))?;
+    let o = plan_opts(plan)?;
+    let nccl = crate::nccl::lib()?;
+    let load = super::span::msg::Load {
+        ids: [nccl.id()?, nccl.id()?],
+        counts: machines.counts(),
+        ctx: o.ctx,
+        chunk: o.chunk,
+        part: o.part,
+        graph: o.graph,
+        twelve: plan.layout == crate::weights::Layout::Twelve,
+        coded: sp.coded,
+        exact: super::exact(),
+        wide,
+    };
+    let (nl, eos, make) = maker(dir, m)?;
+    let mut run = Run::Tp(super::tp::Tp::over_machines(nl, eos, devices, &o, make, machines, &load)?);
+    crate::conv::Gen::take_plan(&mut run, plan.users, plan.kv);
+    Ok(run)
+}
+
+/// The same on another machine (`machine`) of the group: the leader's load of the model of `dir` on this one's `devices`, then its steps, until it ends the group.
+/// `begun`: told once the leader's load is here.
+pub fn follow_group(dir: &Path, m: &ModelConfig, mut joined: super::span::Joined, machine: usize, devices: &[i32], begun: &dyn Fn()) -> Result<()> {
+    use crate::gpu_ops::GpuOps;
+    use crate::weights::Layout;
+    let load = joined.load()?;
+    begun();
+    super::set_exact(load.exact);
+    if load.coded {
+        crate::ffi::Lib::find()?.f8h_plain(Some(false))?;
+    }
+    let layout = Some(if load.twelve { Layout::Twelve } else { Layout::Tiered });
+    let o = Opts { ctx: load.ctx, chunk: load.chunk, part: load.part, graph: load.graph, device: devices.first().copied().unwrap_or(0), layout };
+    let (nl, _, make) = maker(dir, m)?;
+    let vocab = m.num("vocab_size").ok_or_else(|| Error("config.json: no vocab_size".into()))?;
+    super::tp::follow(nl, vocab, devices, machine, &o, make, joined, &load)
+}
+
 /// What a stage of the model of `dir` in a process of its own (src/dynamic/range.rs, `glyd-engine rangeworker`) is loaded with, the same for every description
 /// `open` cuts into stages: its layers, end tokens and stage loader (`maker`: every expert on the stage's GPU, as its level holds it), and its description
 /// lowered from the config as that loader lowers it (`lowered_described`: the boundary's slots and widths, the vocabulary), before a weight is read. A
@@ -1695,6 +1744,18 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (an attention over whole blocks, and experts a block of tokens chooses together, are the dense lowering's alone: a text diffusion model's, whose
+    // passes are of whole blocks, `ModelDesc::blocks`)
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.block.is_some())) {
+        if let Some(p) = open(crate::runtime::kinds::Attn::BLOCK_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.router.capacity.is_some())) {
+        if let Some(p) = open(crate::runtime::kinds::Router::CAPACITY_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a block's norm times a low-rank gate of its normed value, A.X-K2's: the lowering of the latent attention on plain residuals runs it before a
     // block (`PLAIN_RUNS`, `Op::NormGate`); after a block, no lowering does)
     let gated = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::GatedRms;
@@ -1807,6 +1868,8 @@ pub const DENSE_RUNS: &[&str] = &[
     DEINTERLEAVED_NOT_RUN,
     crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN,
     crate::runtime::kinds::Head::MASK_NOT_RUN,
+    crate::runtime::kinds::Attn::BLOCK_NOT_RUN,
+    crate::runtime::kinds::Router::CAPACITY_NOT_RUN,
 ];
 
 /// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a

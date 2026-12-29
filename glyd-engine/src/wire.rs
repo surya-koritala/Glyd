@@ -45,7 +45,8 @@ pub fn chat_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool) -> String {
 }
 
 /// A plain completion's log-probabilities of the tokens `lps`, as the legacy API has them: `text_offset` (where each token's text begins in the reply, from `*offset`, which moves on), `token_logprobs`, `tokens`
-/// and `top_logprobs` (for each token an object of the likeliest tokens' text and log-probability).
+/// and `top_logprobs` (for each token an object of the likeliest tokens' text and log-probability, and last the token itself where it is not one of them: OpenAI's
+/// API and vLLM list it always, so there may be one more than were asked for. Tokens of one text are one entry, the likeliest's, which is the first).
 pub fn text_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool, offset: &mut usize) -> String {
     let mut cache = HashMap::new();
     let (mut offsets, mut lp_list, mut tokens, mut tops) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -56,7 +57,7 @@ pub fn text_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool, offset: &mut usize) ->
         lp_list.push(lp_num(lp.logprob));
         let mut seen: Vec<String> = Vec::new();
         let mut top = Vec::new();
-        for &(id, l) in &lp.top {
+        for (id, l) in lp.top.iter().copied().chain([(lp.token, lp.logprob)]) {
             let s = token_text(tok, id, as_ids, &mut cache);
             if !seen.contains(&s) {
                 top.push(format!("{}:{}", jstr(&s), lp_num(l)));
@@ -151,7 +152,7 @@ mod tests {
         let got = text_logprobs(&t, &lps, false, &mut at);
         assert_eq!(
             got,
-            "{\"text_offset\":[0,2],\"token_logprobs\":[-0.25,-9999],\"tokens\":[\"Hi\",\"é\"],\"top_logprobs\":[{\"Hi\":-0.25,\" there\":-1.5},{}]}"
+            "{\"text_offset\":[0,2],\"token_logprobs\":[-0.25,-9999],\"tokens\":[\"Hi\",\"é\"],\"top_logprobs\":[{\"Hi\":-0.25,\" there\":-1.5},{\"é\":-9999}]}"
         );
         assert_eq!(at, 3);
         assert_eq!(usage(10, 5), "{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}");
@@ -188,7 +189,7 @@ mod tests {
         assert_eq!(
             echo_logprobs(&t, 1, &lps, &reply, false),
             "{\"text_offset\":[0,2,8,9],\"token_logprobs\":[null,-1.5,-3,-0.1],\"tokens\":[\"Hi\",\" there\",\"é\",\"Hi\"],\
-             \"top_logprobs\":[null,{\"Hi\":-0.25,\" there\":-1.5},{\"Hi\":-0.5},{}]}"
+             \"top_logprobs\":[null,{\"Hi\":-0.25,\" there\":-1.5},{\"Hi\":-0.5,\"é\":-3},{\"Hi\":-0.1}]}"
         );
         assert_eq!(echo_logprobs(&t, 2, &[], &[], false), "{\"text_offset\":[0],\"token_logprobs\":[null],\"tokens\":[\" there\"],\"top_logprobs\":[null]}");
         // (ids shown: each token is its id, whatever its text is alone)

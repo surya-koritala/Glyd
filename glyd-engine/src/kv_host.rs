@@ -261,6 +261,8 @@ pub struct HostPages {
     whole: u64,
     limit: u64,
     held: u64,
+    /// The bytes kept free for blocks that are on their way from another engine (`reserve`): no block and no image takes them.
+    reserved: u64,
     map: HashMap<u128, Entry>,
     /// The blocks held after each name (by their parent's name, held or not: a block may come before its parent, a chain's pages being taken back from its end).
     kids: HashMap<u128, u32>,
@@ -281,6 +283,7 @@ impl HostPages {
             whole: limit,
             limit,
             held: 0,
+            reserved: 0,
             map: HashMap::new(),
             kids: HashMap::new(),
             leaves: BTreeSet::new(),
@@ -344,6 +347,36 @@ impl HostPages {
         self.held
     }
 
+    /// `bytes` of the tier kept free from now on for blocks another engine sends, blocks by name evicted for them, the least recently used first. Err, why there is
+    /// no such room; nothing is kept then.
+    pub fn reserve(&mut self, bytes: u64) -> Result<(), String> {
+        let past = |s: &Self| s.held + s.reserved + bytes > s.limit || s.held + s.reserved + s.images.made + bytes > s.whole;
+        // (told before a block goes for room that cannot be made)
+        if self.reserved + bytes > self.limit {
+            return Err(format!("{bytes} bytes, where the host tier holds {} and {} are kept for others", self.limit, self.reserved));
+        }
+        while past(self) {
+            if self.held + self.reserved + bytes <= self.limit && self.images.give_back_one().is_some() {
+                continue;
+            }
+            if !self.evict_one(None) {
+                return Err(format!("{bytes} bytes, where the host tier's blocks that cannot go hold {}", self.held));
+            }
+        }
+        self.reserved += bytes;
+        Ok(())
+    }
+
+    /// `bytes` that `reserve` kept given back.
+    pub fn unreserve(&mut self, bytes: u64) {
+        self.reserved -= bytes;
+    }
+
+    /// The bytes kept free for blocks on their way.
+    pub fn reserved(&self) -> u64 {
+        self.reserved
+    }
+
     /// The images held now, and the bytes of memory the store holds for them (its segments, whether images fill them or not).
     pub fn images(&self) -> usize {
         self.images.held.len()
@@ -367,12 +400,12 @@ impl HostPages {
             Some(at) => at,
             None => {
                 self.images.make.as_ref()?;
-                while self.held + self.images.made + len as u64 > self.whole {
+                while self.held + self.reserved + self.images.made + len as u64 > self.whole {
                     if !self.evict_one(None) {
                         return None;
                     }
                 }
-                let size = (self.images.segment.max(len) as u64).min(self.whole - self.held - self.images.made) as usize;
+                let size = (self.images.segment.max(len) as u64).min(self.whole - self.held - self.reserved - self.images.made) as usize;
                 let seg = (self.images.make.as_mut().expect("checked"))(size)?;
                 let size = seg.bytes;
                 let i = match self.images.segs.iter().position(Option::is_none) {
@@ -464,8 +497,8 @@ impl HostPages {
             return Err(format!("a block of {size} bytes, where the host tier holds {}", self.limit));
         }
         // (within the tier's share, and with the images' memory within the whole: a segment no image holds goes back to the computer first)
-        while self.held + size > self.limit || self.held + self.images.made + size > self.whole {
-            if self.held + size <= self.limit && self.images.give_back_one().is_some() {
+        while self.held + self.reserved + size > self.limit || self.held + self.reserved + self.images.made + size > self.whole {
+            if self.held + self.reserved + size <= self.limit && self.images.give_back_one().is_some() {
                 continue;
             }
             let own: Option<Order> =
@@ -476,7 +509,7 @@ impl HostPages {
             }
             if !self.evict_one(Some(key)) {
                 self.stats.refused += 1;
-                return Err(match self.held + size <= self.limit {
+                return Err(match self.held + self.reserved + size <= self.limit {
                     true => format!("the host store's {} bytes for sequences sent back for room are held by them", self.images.made),
                     false => format!("the host tier's {} bytes are held by blocks that cannot go", self.held),
                 });
@@ -802,6 +835,8 @@ pub fn pays(copy: Option<f64>, tokens: usize, pass_tokens: u64, pass_ns: u64) ->
 pub struct Gauges {
     pub limit: AtomicU64,
     pub held: AtomicU64,
+    /// The bytes kept free for blocks on their way from another engine (`HostPages::reserve`), told in /stats' `handover`.
+    pub reserved: AtomicU64,
     pub blocks: AtomicU64,
     pub stored: AtomicU64,
     pub returned: AtomicU64,
@@ -834,6 +869,7 @@ impl Gauges {
         Gauges {
             limit: AtomicU64::new(0),
             held: AtomicU64::new(0),
+            reserved: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
             stored: AtomicU64::new(0),
             returned: AtomicU64::new(0),

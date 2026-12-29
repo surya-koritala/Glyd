@@ -1,0 +1,8 @@
+flags 0: touch 14.5 GB/s, register 74.2 GB/s, driver's allocation 2.8 GB/s
+flags 1: touch 30.1 GB/s, register 77.8 GB/s, driver's allocation 2.8 GB/s
+16 threads that map, write, unmap 8 MiB: touch 11.1 GB/s, register 43.1 GB/s, driver's allocation 2.5 GB/s
+4 threads: touch 25.6 GB/s, register 63.6 GB/s, driver's allocation 2.8 GB/s
+16 threads of 256 MiB: touch 4.1 GB/s, register 31.2 GB/s, driver's allocation 0.8 GB/s
+16 threads of 8 MiB, large pages: touch 11.1 GB/s, register 45.5 GB/s, driver's allocation 2.6 GB/s
+device alloc 0
+12 GiB of the GPU held, flags 1: touch 28.7 GB/s, register 77.2 GB/s, driver's allocation 2.8 GB/s

@@ -540,6 +540,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         v4: Some(V4Dims { heads: nh, idx_heads: ih, topk: itop, window: c0.window, all_ratio, sim, o_groups: og, idx_ratio }),
         logit_chan: None,
         masked: None,
+        blocks: None,
     };
     // (a vocabulary whose rows do not pack: the logits' width and the mask here, the two tables' zero rows where the plan is loaded, `deepseek_v4::ends_rows`)
     Ok((super::lower::pack_ends(desc)?, plan))

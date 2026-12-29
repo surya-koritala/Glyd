@@ -130,12 +130,7 @@ pub fn load_stage_hb(
     };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
-        super::experts::of_ffn_layers(&kinds, st.layers)
-            .map(|(ix, m, roles)| {
-                crate::status::STATUS.beat(); // (a layer's expert file takes a moment to read)
-                super::experts::block(m, roles, hidden, ck, level, (ix, &held))
-            })
-            .collect()
+        super::experts::blocks(super::experts::of_ffn_layers(&kinds, st.layers), hidden, ck, level, &held)
     };
     Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
 }
@@ -184,12 +179,7 @@ pub fn stage_held(
     };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
-        super::experts::of_ffn_layers(&kinds, st.layers)
-            .map(|(ix, m, roles)| {
-                crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
-                super::experts::block(m, roles, hidden, ck, level, (ix, &held))
-            })
-            .collect()
+        super::experts::blocks(super::experts::of_ffn_layers(&kinds, st.layers), hidden, ck, level, &held)
     };
     // (the head's experts are none of the saved copy's: read from `dir` at the level, a release's tensors packed as they are read, a packed directory's packs
     // as saved, `Described::as_saved`)
@@ -306,7 +296,7 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
     };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
-        super::experts::of_ffn_layers(&kinds, st.layers).map(|(ix, m, roles)| super::experts::block(m, roles, hidden, ck, level, (ix, &held))).collect()
+        super::experts::blocks(super::experts::of_ffn_layers(&kinds, st.layers), hidden, ck, level, &held)
     };
     let head = |ck: &Checkpoint, _: Layout| head_blocks(&kinds, c.layers, ck, level, &held);
     let spec = draft.filter(|_| st.last).map(|k| head_spec(dir, m, o, k, &head)).transpose()?;
@@ -527,12 +517,7 @@ pub fn load_cached_stage(dir: &Path, m: &ModelConfig, o: &Opts, k: &Caching, st:
             stored: None,
             saved: None,
         };
-        super::experts::of_ffn_layers(&kinds, st.layers)
-            .map(|(ix, m, roles)| {
-                crate::status::STATUS.beat();
-                super::experts::block(m, roles, hidden, ck, Layout::Hummingbird, (ix, &held))
-            })
-            .collect()
+        super::experts::blocks(super::experts::of_ffn_layers(&kinds, st.layers), hidden, ck, Layout::Hummingbird, &held)
     };
     let e = Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing { hi: k.hi, ..Default::default() })?;
     common.fill_page_tables();

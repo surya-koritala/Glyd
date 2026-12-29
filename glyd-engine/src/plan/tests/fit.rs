@@ -631,6 +631,7 @@ fn the_ladder_takes_its_steps_in_order_and_prices_them() {
         devices: vec![0],
         across: false,
         nccl: false,
+        wide: None,
         coded: false,
         twelve: false,
         places: vec![26],

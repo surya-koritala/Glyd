@@ -876,6 +876,24 @@ fn a_machine_of_several_gpus_is_one_placement() {
         assert!(why(nccl(&q27, &["--split", "20", "--devices", "0,1"])).contains("--split cuts the layers"));
         let mpi = fit_report(&args(&["fit", &q27, "--machine", &l4, "--collectives", "mpi"])).err().unwrap();
         assert!(mpi.what.contains("own or nccl"), "{}", mpi.what);
+        // (`--wide-experts`: the same four GPUs each with a quarter of a layer's experts whole and the exchange's room, more bytes with copies,
+        // no speed and no command; copies past a GPU's room, a dense model and the options without each other refused)
+        let moe = model("MiniCPM-V-4.7-35B-A3B");
+        let of = |more: &[&str]| nccl(&moe, more).map(|f| (f.plan.chosen.as_ref().and_then(|c| c.load.clone()), f));
+        let sliced = of(&[]).unwrap().0.unwrap().spread.unwrap();
+        assert!(sliced.across && sliced.wide.is_none(), "{sliced:?}");
+        let (lp, f) = of(&["--wide-experts"]).unwrap();
+        let (lp, c) = (lp.unwrap(), f.plan.chosen.as_ref().unwrap());
+        let sp = lp.spread.clone().unwrap();
+        let w = sp.wide.unwrap();
+        assert!(sp.across && (w.places, w.experts, w.copies) == (64, 256, 0) && w.room == crate::dynamic::wide::room_bytes(sizing::DYN_CHUNK * 8, 4), "{sp:?}");
+        assert!(c.unmodelled == Some(WIDE_UNMODELLED) && Launch::of(&moe, c, &f.machine).is_none());
+        assert!(lp.text().contains("64 whole experts a layer of 256 on each, 0 of them beside its share"), "{}", lp.text());
+        let copied = of(&["--wide-experts", "--expert-copies", "2"]).unwrap().0.unwrap().spread.unwrap();
+        assert!(copied.wide.unwrap().places == 66 && copied.stage_bytes[0] > sp.stage_bytes[0], "{copied:?}");
+        assert!(why(nccl(&moe, &["--wide-experts", "--expert-copies", "192"])).contains("whole experts of a layer's 256"));
+        assert!(why(nccl(&q27, &["--wide-experts"])).contains("it has no experts"));
+        assert!(why(nccl(&moe, &["--expert-copies", "2"])).contains("is of --wide-experts"));
     }
     let (_, parts, _, _) = plan(&q27, "8xh100");
     assert!(whole_on_one(&parts) && parts.iter().filter(|p| p.holds == Holds::Nothing).count() == 7);

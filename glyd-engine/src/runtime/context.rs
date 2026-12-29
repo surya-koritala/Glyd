@@ -56,6 +56,8 @@ pub struct Context {
     /// The directory a conversation's KV blocks are saved to and restored from (`--kv-file-dir`, made absolute where its server starts; #594,
     /// `server::kvfile`): none, the routes are off.
     pub kv_files: std::sync::OnceLock<std::path::PathBuf>,
+    /// The server's part where one engine process reads the prompts and another writes the answers (`--role`, `server::apart`): unset, it does both.
+    pub apart: OnceLock<Arc<crate::server::apart::Apart>>,
     /// What each API key used of its minute, where the operator bounds a key's requests or tokens a minute (`--key-policy`, `ops::KeyLimits`; #257).
     pub key_limits: crate::ops::KeyLimits,
     /// The model's other names (`--served-model-name A,B,C`: B and C; #257), which the model list shows beside the one it is served by.
@@ -65,6 +67,10 @@ pub struct Context {
     pub pressure: Mutex<Pressure>,
     /// Whether the server sleeps, its GPU memory given back, and what the operator set of it (#451: `server::sleep`).
     pub rest: crate::server::sleep::Rest,
+    /// The served weights: their version, and whether they are being replaced while the server runs (`--weights-dir`, src/server/weights.rs).
+    pub weights: crate::server::weights::Weights,
+    /// Where its last load's time went (src/start.rs).
+    pub start: crate::start::Clock,
     /// The rate this model's prompts ran at on this GPU in tokens a second, as its plan's kept runs measured it (#150: `plan::recorded_prefill`), set where
     /// its server starts: what a first-token target (`ops::Admission::first_token_target`) is read at until the server's own passes have run enough.
     pub recorded_prefill: OnceLock<f64>,
@@ -87,6 +93,12 @@ pub struct Context {
     pub users: Arc<std::sync::atomic::AtomicUsize>,
     /// Where the replies' tokens are made, for a server whose model runs on a cluster (src/server/afar.rs); unset: the scheduler's.
     pub afar: OnceLock<crate::server::afar::Front>,
+    /// The tool servers whose tools this server offers the model and runs itself (the config file's `[mcp]`, src/mcp.rs); unset: none.
+    pub tools: OnceLock<Arc<crate::mcp::Set>>,
+    /// The engines the replies' tokens come from, for `glyd render` (src/server/render.rs); unset: the scheduler's.
+    pub render: OnceLock<crate::server::render::Front>,
+    /// Whether this server answers `glyd render` (`--engine-api`: src/server/tokens.rs); off unless the operator turns it on.
+    pub engine_api: std::sync::atomic::AtomicBool,
 }
 
 /// A page's route picked by the model's router (`sched::ModelStep::look`), asked from a request's thread: done when it returns.
@@ -307,10 +319,13 @@ impl Context {
             platform_held: Default::default(),
             responses: Default::default(),
             kv_files: Default::default(),
+            apart: OnceLock::new(),
             key_limits: Default::default(),
             served_aliases: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             rest: Default::default(),
+            weights: Default::default(),
+            start: Default::default(),
             recorded_prefill: OnceLock::new(),
             adapters: Default::default(),
             lora_dir: OnceLock::new(),
@@ -319,6 +334,9 @@ impl Context {
             watch: Default::default(),
             users: Default::default(),
             afar: OnceLock::new(),
+            tools: OnceLock::new(),
+            render: OnceLock::new(),
+            engine_api: Default::default(),
         })
     }
 
@@ -339,6 +357,11 @@ impl Context {
             return Some(tokens as f64 * 1e9 / ns as f64);
         }
         self.recorded_prefill.get().copied()
+    }
+
+    /// Whether this is `glyd render` with none of its engines reached: it is not ready.
+    pub fn engineless(&self) -> bool {
+        self.render.get().is_some_and(|f| !f.ready())
     }
 
     /// The bounds of the model's requests (`admission`): the operator's, else the defaults.

@@ -8,7 +8,7 @@ use crate::f8::{F8Experts, F8Places};
 use crate::ffi::{err, Result};
 use crate::moe::{ExpertCache, ExpertStack, Joined};
 use crate::moe_rows::{Down, DownHost};
-use crate::offload::{ExpertStore, HostHalf, PackIn};
+use crate::offload::{pinned_copy, ExpertStore, HostHalf, PackIn, PinnedPack};
 use std::rc::Rc;
 
 /// A layer's experts (`up` and `down`, each every expert's pack end to end, as `Joined` makes them; the second matrices in a block layout or a row layout) in the expert cache `store` as its layer `layer`: `slots` places of
@@ -21,7 +21,7 @@ pub fn cached_stacks(
     store: &Rc<ExpertStore>,
     layer: usize,
     ordinal: i32,
-    cpu: Option<HostHalf>,
+    cpu: Option<impl FnOnce() -> Result<HostHalf> + Send>,
 ) -> Result<(ExpertStack, Down, ExpertCache)> {
     if up.experts != down.experts() {
         return err(format!("{} experts of the first matrix and {} of the second", up.experts, down.experts()));
@@ -41,13 +41,19 @@ pub fn cached_stacks(
             ));
         }
     }
-    store.add_layer(
-        layer,
-        up.experts,
-        slots,
-        &[PackIn { bytes: [&up.data, &up.scales], stride: ud, dev: us }, PackIn { bytes: down.bytes(), stride: dd, dev: ds }],
-        cpu,
-    )?;
+    // (the host's half is laid out by threads of its own while this one waits for the driver's pinned memory, which it makes a page at a time)
+    let (packs, cpu) = std::thread::scope(|sc| -> Result<_> {
+        let half = cpu.map(|f| sc.spawn(f));
+        let pin = |bytes: [&[u8]; 2], stride, dev| -> Result<PinnedPack> {
+            Ok(PinnedPack { data: pinned_copy(bytes[0])?, scales: pinned_copy(bytes[1])?, stride, dev })
+        };
+        let packs = vec![pin([&up.data, &up.scales], ud, us)?, pin(down.bytes(), dd, ds)?];
+        crate::start::lap(crate::start::PIN);
+        let half = half.map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).transpose()?;
+        crate::start::lap(crate::start::HOST_ROWS);
+        Ok((packs, half))
+    })?;
+    store.add_layer_pinned(layer, up.experts, slots, packs, cpu)?;
     Ok((u, d, ExpertCache { store: store.clone(), layer, ordinal, places: slots }))
 }
 

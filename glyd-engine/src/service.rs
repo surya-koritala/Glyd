@@ -147,7 +147,7 @@ pub fn log_dir() -> PathBuf {
     state_dir().join("logs")
 }
 
-fn api_key() -> Option<String> {
+pub(crate) fn api_key() -> Option<String> {
     ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| std::env::var(k).ok()).filter(|k| !k.is_empty())
 }
 
@@ -227,7 +227,7 @@ fn sha_hex(s: &[u8]) -> String {
 }
 
 /// HMAC-SHA256 (RFC 2104).
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut k = [0u8; 64];
     if key.len() > 64 {
@@ -254,7 +254,7 @@ fn old_service_proof(secret: &str, port: u16, challenge: &str) -> String {
 /// the secret for the role (never the secret itself), over the role, the address the connection reached (the accepted socket's own, canonical), the port
 /// and the challenge. A service's proof never passes for a server's nor the other way round, and a proof given on another address or port (to a program
 /// that holds the dialled one and passed the challenge on) is not the one asked for.
-fn proof_of(role: Role, secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+pub(crate) fn proof_of(role: Role, secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
     let name = match role {
         Role::Service => "glyd-service-health",
         Role::Serve => "glyd-serve-health",
@@ -304,6 +304,16 @@ fn mac_ok(secret: &str, port: u16, method: &str, path: &str, body: &[u8], header
     let want = control_auth(secret, port, method, path, &String::from_utf8_lossy(body), t);
     let got = format!("{ts}.{mac}");
     got.len() == want.len() && got.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// The key two `glyd serve` of this account prove themselves to each other by before a prompt is handed over (src/server/apart.rs): made of the account's
+/// secret for that alone, so that no proof of one use is another's.
+pub(crate) fn handover_key() -> Result<[u8; 32], String> {
+    #[cfg(not(test))]
+    let secret = ensure_secret()?;
+    #[cfg(test)]
+    let secret = tests::SECRET.to_string();
+    Ok(hmac_sha256(secret.as_bytes(), b"glyd-handover-key"))
 }
 
 /// The account's secret as `glyd serve` reads it for a request that manages it (a test's server has one of its own).
@@ -1394,6 +1404,9 @@ impl Processes {
             cmd.env(crate::code::LIFELINE, "1").stdin(std::process::Stdio::piped());
         }
         cmd.envs(self.degrade.map(|v| ("GLYD_DEGRADE", v)));
+        // (the tool servers are not flags: the model's server reads them from the file itself)
+        cmd.env_remove(crate::mcp::FROM_FILE);
+        cmd.envs(crate::config::current().filter(|r| r.file.mcp.is_some()).and_then(|r| r.file.path.clone()).map(|p| (crate::mcp::FROM_FILE, p)));
         let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0, grace: self.stop };
         let t0 = Instant::now();
         loop {
@@ -2737,7 +2750,7 @@ pub fn send_as(
 /// One request on `s` (connected to `a`) and its whole answer before `until`, of at most `ANSWER_MOST` bytes (#1295: a listener that sends a byte at a
 /// time, or without end, is cut, not waited on or read into memory).
 #[allow(clippy::too_many_arguments)]
-fn send_on(
+pub(crate) fn send_on(
     s: &mut TcpStream,
     a: SocketAddr,
     method: &str,
@@ -3938,6 +3951,11 @@ impl Server {
                 };
                 // (`/api/show` names its model as `model`, or as `name`, the field Ollama's earlier clients send: `glyd serve` reads both)
                 let name = model_of(&req.body).filter(|m| !m.is_empty()).or_else(|| (p == "/api/show").then(|| name_of(&req.body)).flatten());
+                // (a transcription's form names it in its field `model`)
+                let name = name.or_else(|| {
+                    let of = || crate::server::speech::model_of(req.header("content-type").unwrap_or(""), &req.body);
+                    crate::server::speech::PATHS.contains(&p).then(of).flatten().filter(|m| !m.is_empty())
+                });
                 // (a request that names none is the default model's, where the config file has one)
                 let name = name.or_else(|| self.models.file.default_model.clone()).unwrap_or_default();
                 let local = (self.local)();
@@ -4743,6 +4761,13 @@ pub fn run(a: &Args) -> i32 {
     if let Some(why) = crate::server::bind_refusal(&host, key.is_some(), a.has("insecure-no-auth")) {
         eprintln!("glyd service: {why}");
         return 1;
+    }
+    // (the config file's tool servers, which each model's server connects to: what would stop those at their start stops this one)
+    if let Some(m) = crate::config::current().and_then(|r| r.file.mcp.as_ref()) {
+        if let Some(why) = m.refusal(&host, key.is_some()).or_else(|| m.check(&|k| std::env::var(k).ok()).err()) {
+            eprintln!("glyd service: {why}");
+            return 1;
+        }
     }
     match crate::server::parse_access(a.flag("allowed-origins"), a.flag("allowed-hosts")) {
         Ok(x) => crate::server::set_access(x),
@@ -6335,7 +6360,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
         let mut thinking = term::Show::new(std::io::stderr(), styled);
         let apart = one_shot.is_some();
         let t0 = Instant::now();
-        let sent = chat_stream(conn, port, &body.to_string(), key.as_deref(), &mut |part, t| match part {
+        let sent = chat_stream(conn, port, "", &body.to_string(), key.as_deref(), &mut |part, t| match part {
             Part::Reasoning if apart => thinking.part(part, t),
             Part::Content if apart => {
                 thinking.close();
@@ -6378,8 +6403,8 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
 
 /// How a streamed answer ended: at its length (`finish_reason` "length"), the tokens of the conversation with it, and those of the answer (0 where the server sent no usage).
 #[derive(Debug, Default, PartialEq, Eq)]
-struct StreamEnd {
-    length: bool,
+pub(crate) struct StreamEnd {
+    pub(crate) length: bool,
     used: usize,
     made: usize,
 }
@@ -6427,12 +6452,20 @@ fn read_stream(lines: &mut dyn Iterator<Item = String>, each: &mut dyn FnMut(Par
     }
 }
 
-/// A streamed chat answer from the service, its pieces given to `each` as they come; how it ended.
-fn chat_stream(mut s: TcpStream, port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Part, &str)) -> Result<StreamEnd, String> {
+/// A streamed chat answer from the service, or from a `glyd serve`, on `port`, its pieces given to `each` as they come; how it ended. `query`: what follows
+/// the route (`?autoload=false`), or nothing.
+pub(crate) fn chat_stream(
+    mut s: TcpStream,
+    port: u16,
+    query: &str,
+    body: &str,
+    key: Option<&str>,
+    each: &mut dyn FnMut(Part, &str),
+) -> Result<StreamEnd, String> {
     // (a stream's reads wait for the model's tokens: no deadline for the whole, as the connection was made before)
     s.set_read_timeout(None).ok();
     let mut req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "POST /v1/chat/completions{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     if let Some(k) = key {

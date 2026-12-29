@@ -479,5 +479,6 @@ pub(crate) fn glm_desc(
         correction: None,
         logit_chan: None,
         masked: None,
+        blocks: None,
     }
 }
