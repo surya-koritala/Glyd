@@ -37,6 +37,66 @@ other by. The key is checked there, for each request.
 `previous_response_id` and `GET /v1/responses/ID`; without it none is kept, as with `glyd serve`. They are found on the machine that
 answered, with the key they were asked for with.
 
+## More models on the same machines
+
+A cluster runs the model it was started with and, beside it, others that come and go. They are asked for on the machine that coordinates:
+
+```bash
+glyd cluster run glyd/Qwen3.8-9B-linnet --on 1,2   # as soon as those machines hold it
+glyd cluster ps                                    # every model: its state, its machines, and why one waits
+glyd cluster stop glyd/Qwen3.8-9B-linnet
+```
+
+- A model runs on two machines or more, those that `--on` names or any that hold it. Each needs its files: `run --fetch` downloads them there first
+  ([below](#a-models-files-on-each-machine)), without it nothing is downloaded. `--ctx`, `--sessions`, `--drafts` and a level after the name
+  (`MODEL:penguin`) are as with `up`.
+- It waits while the machines have too little memory, and `ps` says what is missing. No model that runs is moved or ended to make room. One that the
+  free memory of a single machine holds is not cut in parts: `ps` says so, and `glyd serve` runs it there.
+- What was asked for stays asked for, over a restart of `up` and with a standby, until `stop`. A model whose machine is lost is placed again on those
+  left, where they hold it. One whose load fails again and again is `paused`, with the reason; `glyd cluster resume MODEL` tries it once more.
+- Up to four models run on one machine at once and 16 in a cluster, the one it was started with among them.
+- A request that asks for a model that was stopped, or that never was, is refused at once. A reply that runs as its model is stopped ends with an
+  error, never as if it were whole.
+
+The key that `up` writes is for every model of the cluster, now and later, where the cluster was made with this release. To give access to one model
+alone, make a key for it: `glyd cluster key MODEL` prints the file it is in, and `up` keeps it good beside its own. Where a standby goes on in the
+first machine's place such a key ends within the hour: make a new one there. A cluster that an older release made keeps a key for its one model;
+`glyd cluster widen-key` asks before it changes that.
+
+Every further model on a machine has ports of its own there. Where a firewall is between the machines, let through TCP 9741 to 10352 among them, or,
+for the further model with number s on machine k+1 (s from 1 to 3), 9766 + s + 10k and the 16 ports from 9841 + 128s + 16k.
+
+The API at port 9750, on every machine, answers for the model the cluster was started with. Another one is asked on the machine that coordinates, at
+the cluster's own port, by the digest that `ps --json` gives as its `files`; chat completions alone are answered there, with every field below named:
+
+```bash
+curl http://127.0.0.1:9749/v1/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model": "FILES", "messages": [{"role": "user", "content": "Name three rivers."}],
+       "max_tokens": 200, "temperature": 0, "top_p": 1, "seed": 1}'
+```
+
+## A model's files on each machine
+
+```bash
+glyd cluster fetch glyd/Qwen3.8-9B-linnet            # to every machine, or --on 2,3
+glyd cluster ps                                      # how far each machine is, and why one waits
+glyd cluster cancel glyd/Qwen3.8-9B-linnet
+glyd cluster delete glyd/Qwen3.8-9B-linnet --on 3    # asks first; --yes does not
+```
+
+- `join` says, before it asks to serve, that the operator may do both on that machine. Only these words, and `run --fetch`, download anything.
+- Each machine downloads from the Hub for itself, into the Hub's cache of the user who runs `join` there and with that user's own Hub login; a token
+  goes to no other machine. The machine that coordinates has the files first, also where `--on` does not name it, and the others bring the same
+  revision.
+- A machine that has the files downloads nothing. One without the room says how much it lacks and starts once that is there; what other downloads
+  still need of the same disk counts as taken. A failed download is tried again after 15 seconds, then ever more slowly up to 5 minutes. A machine with
+  `HF_HUB_OFFLINE` set says so and tries nothing.
+- `cancel` keeps what has come, and a later `fetch` goes on from there. A download ends with the `join` that runs it, and goes on with the next.
+- `delete` removes the folder of a model that the cluster downloaded to a machine from the Hub's cache there, for every program on it; a model its user had already
+  stays, and `ps` says so. It is refused where the cluster runs the model or was
+  asked to, and each machine looks again whether it serves the model right before it deletes. It leaves a folder that can only be read, and what a
+  link leads to. What Glyd itself made of a model there stays: `glyd rm MODEL`.
+
 ## See the cluster
 
 `glyd cluster status` says it in a terminal, on any machine of the cluster: the model and whether it runs, each machine with the layers it
@@ -44,7 +104,7 @@ holds, its memory and its GPUs, what was measured between the machines, what eac
 
 | What it prints | What it says |
 | --- | --- |
-| the first two lines | the model, its level, whether it runs, loads or stopped, and which machine it waits for; its layers and parts, its context, and how many requests run and wait |
+| the first lines | each model, its level, whether it runs, loads or stopped, and which machine it waits for; its layers and parts, its context, and how many requests run and wait |
 | `MACHINE` | each computer by its own name, with the one that coordinates and the one that stands by |
 | `STATE` | `alive`, `leaving`, or `silent` and for how long |
 | `HOLDS` | the layers it has, how many bytes they are, and whether they still load |
@@ -67,7 +127,7 @@ curl http://127.0.0.1:9750/v1/cluster -H "Authorization: Bearer $OPENAI_API_KEY"
 | `coordinator` | the place in `machines` of the one that coordinates; `null` where that is not known |
 | `machines` | each with the ids of its members (`nodes`: one for each GPU), its `state` (`alive`, `leaving`, or `silent` when nothing was heard of it for a while: `heard_ms`), why it is not heard or that it is back only now (`away`), what it says of itself (`facts`: name, release, system, processor, memory, disk, GPUs with their load, heat and power, networks) and its `downloads` (`done` of `total` bytes, `bytes_per_second`, `state`: `running`, `stalled` or `done`) |
 | `links` | between which two machines (`from`, `to`) the bits a second and the microseconds there and back that were measured |
-| `models` | the model with its `level`, `context`, `layers`, how many requests run at once at most (`sessions`), run now and wait, its `phase` (`loading` with the parts that are ready, `ready`, or `lost` with the machines that do not answer) and its `parts`: which layers, how many bytes, on which machine |
+| `models` | each model that runs, the one the cluster was started with first, with its `level`, `context`, `layers`, how many requests run at once at most (`sessions`), run now and wait, its `phase` (`loading` with the parts that are ready, `ready`, or `lost` with the machines that do not answer) and its `parts`: which layers, how many bytes, on which machine |
 
 A number a machine does not know (the power of a card whose driver does not say it) is left out. The numbers are a few seconds old at most:
 each machine sends its own with the sign of life it gives the one that coordinates. They stay in the cluster: nothing of it is sent anywhere

@@ -193,6 +193,11 @@ pub fn hub_plan(model: &str, ui: &RefCell<Ui>) -> Done<(Hub, Remote, Vec<Entry>)
 
 /// `hub_plan` of a release the dynamic engine runs as it is (`exact`: an FP8 or FP4 checkpoint is not refused; GLY-354).
 pub fn hub_plan_as(model: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
+    hub_plan_at(model, "main", ui, exact)
+}
+
+/// `hub_plan_as` of the model as it is at `revision` (a branch, a tag or a commit).
+pub fn hub_plan_at(model: &str, revision: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
     if !looks_like_repo(model) {
         return Err(Refusal::new(
             format!("{model}: no such directory, and not a Hugging Face name"),
@@ -204,12 +209,20 @@ pub fn hub_plan_as(model: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Rem
         return Err(Refusal::new(what, fix));
     }
     ui.borrow_mut().status("Reading the model's details...");
-    plan_on(Hub::from_env(), model, exact)
+    plan_at(Hub::from_env(), model, revision, exact)
 }
 
 /// `hub_plan_as` on `hub` (the environment's, or a test's): the repo `model` (a Hub id) listed, the files a download takes, its weights counted by dtype.
 pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
-    let remote = match hub.list(model, "main") {
+    plan_at(hub, model, "main", exact)
+}
+
+/// `plan_on` of the model as it is at `revision`.
+fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
+    if !hub::is_revision(revision) {
+        return Err(Refusal::new(format!("--revision {revision:?} is no revision of a model"), format!("Give {}", hub::REVISION)));
+    }
+    let remote = match hub.list(model, revision) {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
         Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
@@ -246,7 +259,7 @@ pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Ent
             "Glyd reads .safetensors checkpoints, which most models on the Hub have",
         ));
     }
-    let packed = remote.files.iter().any(|e| e.path == "glyd.json") && hub.text(model, "main", "glyd.json").ok().is_some_and(|t| glyd_v7_level(&t).is_some());
+    let packed = remote.files.iter().any(|e| e.path == "glyd.json") && hub.text(model, revision, "glyd.json").ok().is_some_and(|t| glyd_v7_level(&t).is_some());
     let config = || hub.text(model, &remote.commit, "config.json").ok().and_then(|t| serde_json::from_str(&t).ok());
     if let Some(r) = dtypes_refused(model, weights, &remote.dtypes, packed || exact, config) {
         return Err(r);
@@ -1157,6 +1170,25 @@ mod tests {
         download(&hub, &remote, &wanted, "org/model", &ui).ok().unwrap();
         assert!(ui.borrow().heard().iter().all(|l| !l.starts_with("License:")), "{:?}", ui.borrow().heard());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `glyd fetch --revision`: what is no commit, branch or tag is refused in words, and nothing is asked of the Hub.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_revision_that_is_none_is_refused_in_words() {
+        let files = vec![("config.json".to_string(), b"{}".to_vec()), ("model.safetensors".to_string(), vec![7u8; 2000])];
+        let (m, hub, dir) = crate::hub::tests::mock_with(files);
+        let endpoint = hub.endpoint().to_string();
+        let at = |revision: &str| plan_at(Hub::new(&endpoint, None, dir.clone(), 1024, 2), "org/model", revision, false);
+        for bad in ["../x", "/x", "a//b", "-x", "a/./b", ""] {
+            let r = at(bad).err().unwrap_or_else(|| panic!("{bad:?} is taken"));
+            assert!(r.what.contains("is no revision") && r.fix.contains("a commit"), "{bad:?}: {r}");
+        }
+        assert!(m.log.lock().unwrap().is_empty(), "{:?}", m.log.lock().unwrap());
+        for good in ["refs/pr/1", "v1.0", "main", &"c".repeat(40)] {
+            let (_, remote, wanted) = at(good).unwrap_or_else(|r| panic!("{good}: {r}"));
+            assert_eq!((&*remote.revision, wanted.len()), (good, 2));
+        }
     }
 
     /// #243: a pack made of a release keeps its LICENSE, use policy and NOTICE files beside its weights (a copy made before they were kept is given them

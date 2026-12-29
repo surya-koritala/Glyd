@@ -23,7 +23,11 @@ pub struct IncomingClient {
     pub(crate) permit: Permit,
     host: String,
     deadline: Instant,
+    /// The whole request, where `model` read it.
+    read: Option<Whole>,
 }
+/// A request's method, path, token and body.
+type Whole = (String, String, ClientToken, Vec<u8>);
 /// Validated syntax is not application routing. The handler must bind its resource to the supplied scope.
 pub struct ClientRequest {
     pub method: String,
@@ -81,6 +85,7 @@ impl ClientListener {
             socket,
             permit,
             deadline: Instant::now() + REQUEST_TIME,
+            read: None,
         }))
     }
 }
@@ -156,6 +161,54 @@ fn refuse(
 /// The most characters of a refusal's reason (`prepare_with_reasons`).
 const MAX_REASON: usize = 400;
 impl IncomingClient {
+    /// Which of `models` this request is for: those its token may use, and among several of them
+    /// the one its body names, or its path's last part where it has no body. The body is read only after the token, as ever, and what it names
+    /// chooses among what the token allows and nothing else. A request whose token is for none of
+    /// them is refused here, and its client told.
+    pub fn model(
+        &mut self,
+        admission: &ClientAdmission,
+        models: &[starlings_protocol::Digest],
+    ) -> Result<starlings_protocol::Digest> {
+        let mut allowed = Vec::new();
+        let read = self.read_with(|token| {
+            allowed = (models.iter())
+                .filter(|model| {
+                    let scope = Scope {
+                        model: (*model).clone(),
+                        action: crate::Action::Infer,
+                    };
+                    admission.with_access(token, &scope, || ()).is_ok()
+                })
+                .collect();
+            (!allowed.is_empty()).then_some(()).ok_or(Error::Denied)
+        });
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                let _ = self.refuse(&error, false, None);
+                return Err(error);
+            }
+        };
+        let named = match allowed.len() {
+            1 => None,
+            _ if read.3.is_empty() => read.1.rsplit('/').next().map(str::to_owned),
+            _ => starlings_protocol::parse_json(&read.3)
+                .ok()
+                .and_then(|body| {
+                    // (a request that a machine of the cluster passes has the client's inside)
+                    let name = |body: &serde_json::Value| body["model"].as_str().map(str::to_owned);
+                    name(&body).or_else(|| name(&body["request"]))
+                }),
+        };
+        let model = (allowed.iter())
+            .find(|model| Some(model.as_str()) == named.as_deref())
+            .or(allowed.first())
+            .map(|model| (*model).clone())
+            .ok_or(Error::Denied)?;
+        self.read = Some(read);
+        Ok(model)
+    }
     /// Production HTTP admission reports bounded redacted failures. It never includes
     /// credentials/body fields, and authorizes before reading/allocating the body.
     pub fn prepare_with_errors(
@@ -300,7 +353,12 @@ impl IncomingClient {
     pub(crate) fn read_with(
         &mut self,
         admit: impl FnOnce(&ClientToken) -> Result<()>,
-    ) -> Result<(String, String, ClientToken, Vec<u8>)> {
+    ) -> Result<Whole> {
+        // (`model` read it already; its token is looked at again, for what is asked of it now)
+        if let Some(read) = self.read.take() {
+            admit(&read.2)?;
+            return Ok(read);
+        }
         let mut admit = Some(admit);
         let mut bytes = [0; MAX_HEADERS];
         let mut len = 0;
@@ -695,6 +753,88 @@ mod tests {
             Err(Error::Denied)
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+    /// A coordinator that serves several models: a request's token says which it may ask, its body
+    /// which of those it asks. A token for none is refused before the body is read, and what is
+    /// asked of the request later is asked of its token again.
+    #[test]
+    fn a_request_is_for_a_model_of_its_token() {
+        let (_temp, _, mut authority, files) = setup();
+        let controller = enrolled(&mut authority, &files, Role::Controller, "several");
+        let names = [&b"one"[..], b"two", b"three"].map(starlings_protocol::byte_digest);
+        let scope = |model: &starlings_protocol::Digest| Scope {
+            model: model.clone(),
+            action: Action::Infer,
+        };
+        let all: Vec<Scope> = names.iter().map(scope).collect();
+        authority.set_permissions(controller.node(), &all).unwrap();
+        let token = |scopes: &[Scope]| {
+            (authority.issue_client_token(controller.node(), scopes, 60))
+                .unwrap()
+                .bearer()
+        };
+        let (one, both, third) = (token(&all[..1]), token(&all[..2]), token(&all[2..]));
+        let admission = authority.client_admission();
+        let served = &names[..2];
+        let sends = |head: &str, token: &str, body: &str| {
+            let listener =
+                ClientListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default())
+                    .unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut socket = TcpStream::connect(address).unwrap();
+            write!(
+                socket,
+                "{head} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n{body}"
+            )
+            .unwrap();
+            let mut incoming = listener.accept().unwrap();
+            let model = incoming.model(&admission, served);
+            (socket, incoming, model)
+        };
+        let ask = |token: &str, body: &str, length: usize| {
+            let body =
+                format!("Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}");
+            sends("POST /v1/chat/completions", token, &body)
+        };
+        let model = |token: &str, body: String| ask(token, &body, body.len()).2;
+        let named = |i: usize| format!("{{\"model\":\"{}\"}}", names[i].as_str());
+        let passed = |i: usize| format!("{{\"request\":{},\"begun\":null}}", named(i));
+        assert_eq!(model(&one, named(0)), Ok(names[0].clone()));
+        for i in [0, 1] {
+            assert_eq!(model(&both, named(i)), Ok(names[i].clone()));
+            assert_eq!(model(&both, passed(i)), Ok(names[i].clone()));
+        }
+        let front = |i: usize| format!("GET /v1/cluster/front/{}", names[i].as_str());
+        for (i, there) in [(0, 0), (1, 1), (2, 0)] {
+            assert_eq!(sends(&front(i), &both, "\r\n").2, Ok(names[there].clone()));
+        }
+        // (what is named never widens what the token allows)
+        assert_eq!(sends(&front(1), &one, "\r\n").2, Ok(names[0].clone()));
+        assert_eq!(model(&one, named(1)), Ok(names[0].clone()));
+        assert_eq!(model(&both, named(2)), Ok(names[0].clone()));
+        assert_eq!(model(&both, "no JSON".into()), Ok(names[0].clone()));
+        // A token for a model that is not served, and one of nobody's: refused, though the body
+        // they announce never comes.
+        for wrong in [third.as_str(), &"0".repeat(64)] {
+            let begun = Instant::now();
+            let (mut socket, _, model) = ask(wrong, "", 4000);
+            assert_eq!(model, Err(Error::Denied));
+            assert!(begun.elapsed() < Duration::from_secs(1));
+            let mut head = [0; 12];
+            socket.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 401");
+        }
+        // It goes on as if it had not been read, and its token is held to the model again.
+        let (_client, incoming, model) = ask(&both, &named(1), named(1).len());
+        let (request, _) = incoming
+            .prepare_with_errors(&admission, &scope(&model.unwrap()), |_| Ok(()))
+            .unwrap();
+        assert_eq!(request.body["model"], names[1].as_str());
+        let (_client, incoming, _) = ask(&one, &named(0), named(0).len());
+        assert!(matches!(
+            incoming.prepare_with_errors(&admission, &scope(&names[1]), |_| Ok(())),
+            Err(Error::Denied)
+        ));
     }
     #[test]
     fn unauthorized_artifact_request_never_waits_for_body_or_dispatches() {

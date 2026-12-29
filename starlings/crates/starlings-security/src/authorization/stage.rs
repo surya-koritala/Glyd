@@ -594,6 +594,10 @@ pub struct StageRuntime {
 impl StageRuntime {
     /// A fresh runtime (no instances or generations), registered with `fence`.
     pub fn new(worker: Worker, fence: RegistryFence, slots: usize) -> Result<Self> {
+        Self::of("", worker, fence, slots)
+    }
+    /// The runtime of `model` on a machine that serves several, one for each.
+    pub fn of(model: &str, worker: Worker, fence: RegistryFence, slots: usize) -> Result<Self> {
         let identity = worker.recovery();
         let snapshot = worker.snapshot();
         fence.check_identity(identity.node_id, identity.cluster_id)?;
@@ -609,7 +613,7 @@ impl StageRuntime {
             worker,
             owners: BTreeMap::new(),
         }));
-        fence.register(&inner, identity.node_id, identity.cluster_id)?;
+        fence.register(model, &inner, identity.node_id, identity.cluster_id)?;
         Ok(Self { inner })
     }
     fn fence(&self) -> Result<RegistryFence> {

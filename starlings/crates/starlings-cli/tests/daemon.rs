@@ -3724,8 +3724,12 @@ fn catalog_service_survives_failure_and_retains_pins_on_drain_and_restart() {
 
 /// The ports `up` and `join` of up to five machines use from their base: every machine's own, and
 /// its data ports, one a session (`up::data_port`).
-#[cfg(feature = "test-backend")]
+#[cfg(all(feature = "test-backend", unix))]
 const UP_PORTS: u32 = 100 + 5 * 16;
+/// ... and those of two machines that run one model more, whose data ports come after eight
+/// machines' of the first.
+#[cfg(feature = "test-backend")]
+const BESIDE_PORTS: u32 = 100 + (8 + 2) * 16;
 /// Loopback ports for daemons to listen on, chosen now and bound many seconds later. Nothing
 /// holds a port in between, so it must come from where no one else allocates: the range sits
 /// below every OS default for ephemeral ports (Linux 32768, macOS and Windows 49152), and each
@@ -3742,7 +3746,7 @@ fn test_ports(count: u32) -> u16 {
     const FIRST: u32 = 12_000;
     const BLOCK: u32 = 2_000;
     const BLOCKS: u32 = 10; // 12000..32000
-    const MOST: u32 = UP_PORTS;
+    const MOST: u32 = BESIDE_PORTS;
     assert!((1..=MOST).contains(&count));
     static CLAIM: OnceLock<(u32, TcpListener)> = OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -3836,7 +3840,10 @@ fn pipeline_stages_with(
             ("tokenizer.json", "{}"),
             ("model.safetensors", "synthetic weights"),
         ] {
-            fs::write(fixture.join(name), bytes).unwrap();
+            // (a test of two models has given the second one weights of its own)
+            if !fixture.join(name).exists() {
+                fs::write(fixture.join(name), bytes).unwrap();
+            }
         }
         fixture
     } else {
@@ -6193,6 +6200,312 @@ fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
     cluster.stop();
 }
 
+/// `cluster COMMAND FILE --approve DIGEST` to a daemon that runs: whether it took the record, and
+/// what it said.
+#[cfg(feature = "test-backend")]
+fn approve_running(
+    state: &Path,
+    what: &str,
+    record: &impl serde::Serialize,
+    more: &[&str],
+) -> (bool, String) {
+    starlings_security::PrivateDir::open(state)
+        .unwrap()
+        .write_atomic_durable("running.json", &serde_json::to_vec(record).unwrap())
+        .unwrap();
+    let digest = starlings_protocol::content_hash(record).unwrap();
+    let file = state.join("running.json");
+    let mut words = vec!["cluster", what, file.to_str().unwrap()];
+    words.extend(["--approve", digest.as_str()]);
+    words.extend(more);
+    let out = command(state, &words);
+    let said = [out.stdout, out.stderr].concat();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&said).into_owned(),
+    )
+}
+
+/// #200: one coordinator serves two models, each asked by its name with one token, and stops one.
+/// A reply that runs then, and a request that waits for its turn, end at once and say so; a
+/// request that comes after is answered as for a model that was never there; the first serves on.
+/// A token's holder hears the same of a model it may not ask and of one that does not exist.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_one_coordinator_serves_two_models_and_stops_one() {
+    use std::io::Write;
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let ranges = [[0, 1], [1, 2]];
+    let (first, second) = (root.join("first"), root.join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(second.join("fixture-model")).unwrap();
+    fs::write(second.join("fixture-model/model.safetensors"), "others").unwrap();
+    let workload = (128, 4, 32, 90);
+    let (stages, manifest, layers) =
+        pipeline_stages(&engine, &first, &Default::default(), &ranges, workload);
+    let (others, other, _) =
+        pipeline_stages(&engine, &second, &Default::default(), &ranges, workload);
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
+    let coordinator = &cluster.authority.state;
+    let files = starlings_security::PrivateDir::open(coordinator).unwrap();
+
+    // The same plan for the other model, whose tokens take 0.1 s each.
+    let launch = fs::read(coordinator.join("launch.json")).unwrap();
+    let mut route: starlings_cli::routes::PipelineRoute = serde_json::from_slice(&launch).unwrap();
+    route.plan.manifest_digest = other.clone();
+    let plan = serde_json::to_value(&route.plan).unwrap();
+    route.plan.plan_digest = starlings_protocol::canonical_digest(&plan, "plan_digest").unwrap();
+    for (stage, there) in route.stages.iter_mut().zip(&others) {
+        stage.endpoint = there.listen;
+        stage.data = delay_proxy(there.data_listen, Duration::from_millis(50));
+    }
+    // (a lost stage would be waited for)
+    route.resume_seconds = 60;
+
+    // Both models for every member; and a token for both, beside the one for the first.
+    let scopes = |action: &str| {
+        let scope = |model| serde_json::json!({"model": model, "action": action});
+        let both = serde_json::json!([scope(&manifest), scope(&other)]);
+        files
+            .write_atomic_durable("scopes.json", &serde_json::to_vec(&both).unwrap())
+            .unwrap();
+        coordinator.join("scopes.json")
+    };
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(coordinator.join("config.json")).unwrap()).unwrap();
+    let members = std::iter::once((saved["node"].as_str().unwrap(), "control"))
+        .chain(cluster.nodes.iter().map(|n| (n.as_str(), "infer")));
+    for (node, action) in members {
+        let file = scopes(action);
+        let words = ["cluster", "permissions", node, file.to_str().unwrap()];
+        mutation_once(coordinator, &words);
+    }
+    let (file, saved) = (scopes("infer"), coordinator.join("both.json"));
+    let client = cluster.nodes.last().unwrap();
+    let words = [file.to_str().unwrap(), "900", saved.to_str().unwrap()];
+    mutation_once(
+        coordinator,
+        &[&["cluster", "token", client][..], &words].concat(),
+    );
+    observe_active(
+        coordinator,
+        serde_json::json!({"command": "token_status", "input": saved}),
+        "TOKEN_STATUS",
+    );
+    let both = starlings_security::ClientToken::load(&files, "both.json").unwrap();
+
+    let ask = |token: &starlings_security::ClientToken, model: &str, tokens: u32, stream: bool| {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": model, "messages": [{"role": "user", "content": "hello pipeline"}],
+            "max_tokens": tokens, "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": stream,
+        }))
+        .unwrap();
+        let address = &cluster.address;
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(90)))
+            .unwrap();
+        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
+        socket.write_all(&body).unwrap();
+        socket
+    };
+    let rest = |mut socket: TcpStream| {
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    // An answer without what is the request's own.
+    let refused = |token: &starlings_security::ClientToken, model: &str| {
+        let reply = rest(ask(token, model, 4, false));
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+        body["error"]["request_id"].take();
+        (head.lines().next().unwrap().to_owned(), body.to_string())
+    };
+    let nowhere = starlings_protocol::byte_digest(b"a model that nobody has");
+    let served = || {
+        let reply = cluster.authority.admin(&["cluster", "pipelines"]);
+        let all: Vec<serde_json::Value> =
+            serde_json::from_str(reply.trim().strip_prefix("PIPELINES: ").unwrap()).unwrap();
+        all
+    };
+    let becomes = |what: &str, is: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !is() {
+            assert!(Instant::now() < until, "{what}\n{}", cluster.logs());
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let (taken, said) = approve_running(coordinator, "pipeline", &route, &[]);
+    assert!(!taken && said.contains("PIPELINE_REFUSED"), "{said}");
+    for streams in [true, false] {
+        for (machine, stage) in others.iter().enumerate() {
+            let state = &cluster.workers[machine].state;
+            becomes("the stage is taken", &|| {
+                approve_running(state, "stage", stage, &[]).0
+            });
+        }
+        let (taken, said) = approve_running(coordinator, "pipeline", &route, &["--beside"]);
+        assert!(taken, "{said}");
+        assert_eq!(served().len(), 2);
+        becomes("the second model answers", &|| {
+            rest(ask(&both, other.as_str(), 2, false)).starts_with("HTTP/1.1 200")
+        });
+        assert!(rest(ask(&both, manifest.as_str(), 4, false)).starts_with("HTTP/1.1 200"));
+
+        // The second is served, and one who may not ask it does not learn that.
+        let hidden = refused(&cluster.token, other.as_str());
+        assert!(hidden.0.starts_with("HTTP/1.1 4"), "{hidden:?}");
+        assert_eq!(hidden, refused(&cluster.token, nowhere.as_str()));
+
+        let mut runs = ask(&both, other.as_str(), 90, streams);
+        let mut begun = vec![0; if streams { 12 } else { 0 }];
+        runs.read_exact(&mut begun).unwrap();
+        let of = |what: &str| {
+            let all = served();
+            let row = all.iter().find(|m| m["model"] == other.as_str()).unwrap();
+            row[what].as_u64().unwrap()
+        };
+        becomes("it runs", &|| of("running") == 1);
+        let waits = ask(&both, other.as_str(), 4, false);
+        becomes("the next one waits", &|| of("waiting") == 1);
+        thread::sleep(Duration::from_millis(500));
+
+        let stopped = Instant::now();
+        cluster
+            .authority
+            .admin(&["cluster", "pipeline-end", other.as_str()]);
+        for worker in &cluster.workers {
+            worker.admin(&["cluster", "stage-end", other.as_str()]);
+        }
+        let (runs, waits) = (rest(runs), rest(waits));
+        let took = stopped.elapsed();
+        const WORDS: &str = "The model was stopped on this cluster";
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        if streams {
+            assert!(
+                runs.contains("event: error") && runs.contains(WORDS) && !runs.contains("[DONE]"),
+                "{runs}"
+            );
+        } else {
+            assert!(
+                runs.starts_with("HTTP/1.1 503") && runs.contains(WORDS),
+                "{runs}"
+            );
+        }
+        assert!(
+            waits.starts_with("HTTP/1.1 503") && waits.contains(WORDS),
+            "{waits}"
+        );
+        // A moment later it is as one that was never there, and the first serves on.
+        assert_eq!(
+            refused(&both, other.as_str()),
+            refused(&both, nowhere.as_str())
+        );
+        assert_eq!(served().len(), 1);
+        assert!(rest(ask(&both, manifest.as_str(), 4, false)).starts_with("HTTP/1.1 200"));
+    }
+    cluster.stop();
+}
+
+/// #200: the machines of a cluster that serves take a second model while an answer of the first
+/// streams: nothing of the first is loaded again, each model has its own place in the machine's
+/// sample, a model or a port that is there already is refused in words, and the second goes
+/// again without a trace.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_machine_takes_a_second_model_beside_the_first() {
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let ranges = [[0, 1], [1, 2]];
+    let (first, second) = (root.join("first"), root.join("second"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(second.join("fixture-model")).unwrap();
+    fs::write(second.join("fixture-model/model.safetensors"), "others").unwrap();
+    let workload = (128, 4, 32, 90);
+    let (stages, manifest, layers) =
+        pipeline_stages(&engine, &first, &Default::default(), &ranges, workload);
+    let (others, other, _) =
+        pipeline_stages(&engine, &second, &Default::default(), &ranges, workload);
+    assert_ne!(manifest, other);
+    let rtt = Duration::from_millis(20);
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], Some(rtt), 0);
+    let held = |machine: usize| -> Vec<serde_json::Value> {
+        let reply = cluster.workers[machine].admin(&["cluster", "stages"]);
+        serde_json::from_str(reply.trim().strip_prefix("STAGES: ").unwrap()).unwrap()
+    };
+    let approve = |machine: usize, route: &starlings_cli::routes::StageRoute| {
+        approve_running(&cluster.workers[machine].state, "stage", route, &[])
+    };
+    let becomes = |machine: usize, what: &str, is: &dyn Fn(&[serde_json::Value]) -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !is(&held(machine)) {
+            assert!(Instant::now() < until, "{what}: {:?}", held(machine));
+            thread::sleep(Duration::from_millis(150));
+        }
+    };
+    let whole = thread::scope(|threads| {
+        let streams = threads.spawn(|| cluster.chat("hello pipeline", 90, (0.0, 1.0, 1), true).0);
+        thread::sleep(Duration::from_millis(400));
+        for (machine, route) in others.iter().enumerate() {
+            let said = approve(machine, route);
+            assert!(said.0, "{}", said.1);
+        }
+        for machine in 0..2 {
+            becomes(machine, "both ready", &|all| {
+                all.len() == 2
+                    && all
+                        .iter()
+                        .all(|s| s["state"] == "ready" || s["state"] == "serving")
+            });
+        }
+        streams.join().unwrap()
+    });
+    assert!(
+        whole.contains("[DONE]"),
+        "the first model's answer was cut: {whole}"
+    );
+    // (what a machine of one stage says is still the first's)
+    let service = cluster.workers[0].admin(&["cluster", "service"]);
+    assert!(service.contains("\"requests\":1"), "{service}");
+    for (machine, node) in cluster.nodes.iter().take(2).enumerate() {
+        let sample = cluster.authority.admin(&["cluster", "resources", node]);
+        assert!(
+            sample.contains("\"glyd-rangeworker\"") && sample.contains("\"glyd-rangeworker-2\""),
+            "machine {machine}: {sample}"
+        );
+    }
+    let (taken, said) = approve(0, &others[0]);
+    assert!(!taken && said.contains("STAGE_HELD"), "{said}");
+    let third = {
+        let mut route = others[0].clone();
+        route.model_files_sha256 = starlings_protocol::byte_digest(b"a third model");
+        route
+    };
+    let (taken, said) = approve(0, &third);
+    assert!(!taken && said.contains("STAGE_PORT"), "{said}");
+    // It goes, and its ports with it; the first one serves on.
+    for (machine, route) in others.iter().enumerate() {
+        cluster.workers[machine].admin(&["cluster", "stage-end", other.as_str()]);
+        becomes(machine, "the second is gone", &|all| all.len() == 1);
+        assert_eq!(held(machine)[0]["model"], manifest.as_str());
+        assert!(TcpListener::bind(route.listen).is_ok());
+    }
+    let said = approve(0, &others[0]);
+    assert!(said.0, "it may come back: {}", said.1);
+    let (reply, _) = cluster.chat("hello pipeline", 4, (0.0, 1.0, 1), false);
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "{reply}\n{}",
+        cluster.logs()
+    );
+    cluster.stop();
+}
+
 /// GLY-188 with a stand-in engine (`starlings rangeworker` in test-backend builds): a request
 /// streams through both stage daemons; a chunk that outlives the lease is cancelled and the
 /// stage keeps serving; a request whose first stage hangs inside run_chunk fails within its
@@ -7732,6 +8045,15 @@ fn pipeline_fake_engine_sixteen_requests_that_begin_together_are_all_answered() 
     onboarding_with(2, Tamper::Together);
 }
 
+/// #200: another model on the machines of a running cluster: each starts its stage of the plan the
+/// first machine made, it answers beside the cluster's own, and it is stopped.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; two interactive processes"]
+fn pipeline_fake_engine_another_model_runs_beside_the_clusters_own() {
+    onboarding_with(2, Tamper::Beside);
+}
+
 /// Three machines (#200): `up --machines 3` and two `join`s, each pasting its own join code (the
 /// plan comes over the cluster's channel, #582); the stand-in engine's plan cuts the model in
 /// three.
@@ -8413,6 +8735,8 @@ enum Tamper {
     Between,
     /// #200: nothing is changed; sixteen sessions, and requests that begin together at both machines.
     Together,
+    /// #200: another model is started beside the cluster's own, answers, and is stopped.
+    Beside,
     /// #200: a saved cluster starts again, and its last machine does so later than the others and
     /// loads for longer.
     Later,
@@ -9027,7 +9351,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
     // ... at offsets (`UP_PORTS`) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
-    let base = test_ports(UP_PORTS).to_string();
+    let ports = match tamper {
+        Tamper::Beside => BESIDE_PORTS,
+        _ => UP_PORTS,
+    };
+    let base = test_ports(ports).to_string();
     // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
     // (the API of each other machine, on one test machine)
     let fronts: Vec<u16> = (1..machines).map(|_| test_ports(2)).collect();
@@ -9239,6 +9567,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 | Tamper::Between
                 | Tamper::Takes
                 | Tamper::Together
+                | Tamper::Beside
                 | Tamper::Later
                 | Tamper::Leaves => None,
                 Tamper::Level => {
@@ -9546,9 +9875,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
         let front = base.parse::<u16>().unwrap() + 9;
-        let ask_at = |front: u16, content: &str, tokens: u32| {
+        let ask_of = |model: &serde_json::Value, front: u16, content: &str, tokens: u32| {
             let chat = format!("127.0.0.1:{front}");
-            let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
+            let body = serde_json::to_vec(&serde_json::json!({"model": model,
                 "messages": [{"role": "user", "content": content}], "max_tokens": tokens,
                 "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true}))
             .unwrap();
@@ -9565,6 +9894,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             // (where the coordinator is killed as it answers, the connection ends as it may)
             let _ = socket.read_to_string(&mut reply);
             reply
+        };
+        let ask_at = |front: u16, content: &str, tokens: u32| {
+            ask_of(&saved["manifest"], front, content, tokens)
         };
         let ask = |content: &str, tokens: u32| ask_at(front, content, tokens);
         let reply = ask("hello", 8);
@@ -9641,6 +9973,68 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         }
         if tamper == Tamper::Together {
             begin_together(&coordinator, [front, fronts[0]], ask_at, logs);
+            return;
+        }
+        if tamper == Tamper::Beside {
+            let second = cache.join("models--fixture--second");
+            let at = second.join("snapshots").join("b".repeat(40));
+            fs::create_dir_all(&at).unwrap();
+            fs::create_dir(second.join("refs")).unwrap();
+            fs::write(second.join("refs/main"), "b".repeat(40)).unwrap();
+            for file in ["config.json", "tokenizer.json", "model.safetensors"] {
+                fs::copy(model.join(file), at.join(file)).unwrap();
+            }
+            // (another model: its last byte)
+            change_blob(&at, "model.safetensors");
+            let word = |words: &[&str]| {
+                let out = Command::new(BIN)
+                    .env("HF_HUB_CACHE", &cache)
+                    .arg("--state-dir")
+                    .arg(&state)
+                    .arg("cluster")
+                    .args(words)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout).into_owned();
+                let err = String::from_utf8_lossy(&out.stderr).into_owned();
+                (out.status.success(), said, err)
+            };
+            let stands = |state: Option<&str>| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let (_, said, err) = word(&["ps", "--json"]);
+                    let all: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
+                    let models = all["models"].as_array().cloned().unwrap_or_default();
+                    let mut here = models.iter().filter(|m| m["model"] == "fixture/second");
+                    let here = here.next().cloned();
+                    if !models.is_empty()
+                        && here.as_ref().and_then(|m| m["state"].as_str()) == state
+                    {
+                        return here;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "not {state:?}: {said}{err}\n{}\n{}",
+                        log_text(&log_path),
+                        logs()
+                    );
+                    thread::sleep(Duration::from_millis(300));
+                }
+            };
+            let args = ["--ctx", "128", "--drafts", "0", "--on", "1,2"];
+            let (ok, said, err) = word(&[&["run", "fixture/second"], &args[..]].concat());
+            assert!(ok, "{said}{err}");
+            let files = stands(Some("ready")).unwrap()["files"].clone();
+            assert_ne!(files, saved["manifest"]);
+            for model in [&files, &saved["manifest"]] {
+                let reply = ask_of(model, front, "hello", 8);
+                assert_eq!(sse_text(&reply), "ffffffff", "{reply}\n{}", logs());
+            }
+            let (ok, said, err) = word(&["stop", "fixture/second"]);
+            assert!(ok, "{said}{err}");
+            stands(None);
+            let reply = ask("hello", 8);
+            assert_eq!(sse_text(&reply), "ffffffff", "{reply}\n{}", logs());
             return;
         }
         if tamper == Tamper::Lost {

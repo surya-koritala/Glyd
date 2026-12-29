@@ -1,1 +1,1 @@
-- A Mac's GPU reads images: a model's vision tower runs there beside its text, at every level, through every API that takes an image. Clips of audio and the images of an MLX checkpoint are refused there, in words.
+- A Mac's GPU reads images: a model's vision tower runs there beside its text, at every level, through every API that takes an image. Clips of audio are refused there, in words.

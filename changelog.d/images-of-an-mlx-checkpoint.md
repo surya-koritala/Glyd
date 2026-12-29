@@ -1,0 +1,1 @@
+- An MLX checkpoint made by mlx-vlm reads images where its vision tower is its release's tensor for tensor: the tower is read under the release's names, its convolutions turned back to the release's order. A tower that is not is left unread, as before, and `run` says so.

@@ -117,9 +117,9 @@ pub struct Part {
     pub ready: bool,
 }
 
-/// What the coordinator runs, beside its registry.
-pub(crate) struct Runs<'a> {
-    pub route: &'a PipelineRoute,
+/// A model that the coordinator runs, beside its registry.
+pub(crate) struct Runs {
+    pub serving: std::sync::Arc<crate::pipeline::Serving>,
     pub running: u32,
     pub waiting: u32,
 }
@@ -183,13 +183,14 @@ fn note<T: serde::de::DeserializeOwned>(state: &PrivateDir, name: &str) -> Optio
     serde_json::from_slice(&text).ok()
 }
 
-/// The cluster now. `own`: this coordinator's addresses; `gives`: the model whose files this coordinator gives to machines that have
+/// The cluster now. `own`: this coordinator's addresses; `runs`: the model the cluster was started
+/// with, and those beside it; `gives`: the model whose files this coordinator gives to machines that have
 /// none, and their bytes.
 pub(crate) fn view(
     authority: &Authority,
     state: &PrivateDir,
     own: &[SocketAddr],
-    runs: Option<&Runs<'_>>,
+    runs: &[Runs],
     gives: Option<(&str, u64)>,
     paces: &mut Paces,
 ) -> Option<View> {
@@ -207,7 +208,10 @@ pub(crate) fn view(
         |machines: &[Machine], node: &NodeId| machines.iter().position(|m| m.nodes.contains(node));
     let mut links = Vec::new();
     let here = machines.iter().position(|m| m.coordinates);
-    let name = runs.and_then(|r| r.route.front.as_ref()).map(|f| &*f.name);
+    let name = runs
+        .first()
+        .and_then(|r| r.serving.route.front.as_ref())
+        .map(|f| &*f.name);
     for (at, machine) in machines.iter_mut().enumerate() {
         for node in &machine.nodes {
             let id = node.to_string();
@@ -241,18 +245,19 @@ pub(crate) fn view(
             });
         }
     }
-    let models = runs.and_then(|runs| {
+    let models = runs.iter().filter_map(|runs| {
         let reader = authority.enrollment_reader().ok()?;
-        let ready = |i| part_ready(&reader, runs.route, i);
+        let ready = |i| part_ready(&reader, &runs.serving.route, i);
         Some(placed(runs, &machines, ready, &place))
     });
+    let models = models.collect();
     Some(View {
         cluster: authority.identity().cluster(),
         release: crate::app::release().into(),
         coordinator: here,
         machines,
         links,
-        models: models.into_iter().collect(),
+        models,
         at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
@@ -335,12 +340,12 @@ fn coordinates(machines: &mut [Machine], own: &[SocketAddr]) {
 }
 
 fn placed(
-    runs: &Runs<'_>,
+    runs: &Runs,
     machines: &[Machine],
     ready: impl Fn(usize) -> bool,
     place: &impl Fn(&[Machine], &NodeId) -> Option<usize>,
 ) -> Placed {
-    let route = runs.route;
+    let route = &runs.serving.route;
     let parts: Vec<Part> = route
         .plan
         .stages

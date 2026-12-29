@@ -228,6 +228,56 @@ fn a_prompt_with_pictures_gives_the_references_logits_and_tokens() {
     assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}: a way of pictures that no small model has");
 }
 
+/// The same of the small models as mlx-vlm converts them (`quantized::mlx_form`): from the 16-bit copy that is made of one, and, where the backend runs the text
+/// from the checkpoint's own codes, from those. The tower's rows are the release's to the bit.
+#[test]
+fn an_mlx_checkpoint_reads_pictures_as_its_release_does() {
+    use crate::quantized::{materialize, mlx_form, stand_in, Native};
+    let gpu = Arc::new(Gpu::open().unwrap());
+    let root = std::env::temp_dir().join(format!("glyd-metal-seen-mlx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut ran, mut own, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for case in crate::logits::SEEING {
+        let Ok(release) = eyed(case) else { continue };
+        let src = root.join(case);
+        if !mlx_form(&release.dir, &src, &|_| true).unwrap() {
+            continue;
+        }
+        let quiet = |_: &str| ();
+        let img = picture(&release, 64, 48, 1);
+        let rows = |m: &MetalModel| m.eyes().unwrap().tower.run(&gpu, &img).unwrap();
+        let want = rows(&loaded(&gpu, &release, CTX));
+        let copy = materialize(&src, case, &root.join("made"), &quiet).unwrap().unwrap();
+        let c = ModelConfig::load(&copy).unwrap();
+        let d = crate::runtime::describe::describe_dir_of(&copy, &c).unwrap().0;
+        let Some(way) = way(&d).unwrap() else {
+            println!("SEEN {case} of an MLX checkpoint: its tower is not read");
+            continue;
+        };
+        let e = Eyed { prep: prep(&copy, &d).unwrap(), dir: copy, made: true, c, way };
+        let mut models = vec![(format!("{case}, the 16-bit copy of an MLX checkpoint"), loaded(&gpu, &e, CTX))];
+        if let Some(on) = stand_in(&src, case, &root.join("made"), &quiet).unwrap() {
+            let n = Native::open(&on).unwrap().unwrap();
+            let c = ModelConfig::load(&on).unwrap();
+            models.push((format!("{case}, an MLX checkpoint's own codes"), MetalModel::load_native(gpu.clone(), &on, &n, &c, CTX).unwrap().0));
+            own.push(case);
+        }
+        for (what, mut m) in models {
+            assert!(rows(&m) == want, "{what}: the tower's rows are not the release's");
+            let mut worst = 0f32;
+            if let Some(why) = stops(|| worst = held(&gpu, &mut m, &e, reference(&e.dir, &e.c), &what).0) {
+                failed.push(format!("FAIL {what}: {why}"));
+            }
+            println!("SEEN {what}: off by at most {worst:.2e}");
+        }
+        ran.push(case);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    println!("{} small models as MLX checkpoints read pictures: {ran:?}; from their own codes: {own:?}", ran.len());
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(ran.contains(&"minicpm-v") && !own.is_empty(), "{ran:?}, {own:?}");
+}
+
 /// The same of a save of each, at kestrel, linnet and wren in turn: its processor's files and its tower are the save's, its text the packs'.
 #[test]
 fn a_save_reads_pictures_as_its_release_does() {
