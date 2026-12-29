@@ -3947,10 +3947,10 @@ mod tests {
         assert_eq!(s(&["limits", "verify_rows"]), "0");
         assert!(s(&["stage", "sampling"]).contains("drawn on the host from the row's f32 logits"), "{}", s(&["stage", "sampling"]));
         assert!(too_long.contains("at most 512"), "{too_long}");
-        let dir = made("qwen35");
+        let dir = made("unlimited-ocr-2");
         let e = setup(&dir, "0..1", "64").err().map(|e| e.msg).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(e.contains("the Metal backend runs"), "{e}");
+        assert!(e.contains("a Mac's GPU does not run"), "{e}");
     }
 
     /// A frame is written as its two lengths, its head and its body, and read back the same; an empty body too; the stream's clean end is None, a cut-off frame an error.

@@ -2127,7 +2127,7 @@ jobs:
         run: cargo test --profile ci -p glyd-engine --lib --no-run
       - name: The Metal backend's tests
         timeout-minutes: 40
-        run: cargo test --profile ci -p glyd-engine --lib runtime::metal -- --test-threads=1 --nocapture
+        run: cargo test --profile ci -p glyd-engine --lib -- runtime::metal a_macs_worker_describes --test-threads=1 --nocapture
       # (the program itself, as a person starts it: `serve` of small random models on the Metal device, and of one it lacks a kind of on the processor)
       - name: The program is built, with its development commands
         timeout-minutes: 30
