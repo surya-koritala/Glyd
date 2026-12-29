@@ -1,0 +1,1 @@
+- GGUF files with Q2_0 or Q1_0 tensors are read.
