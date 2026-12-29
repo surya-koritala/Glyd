@@ -179,6 +179,10 @@ enum Place {
 /// What the cluster's first machine holds the others to as they come.
 pub(super) struct Forming<'a> {
     pub o: &'a Options,
+    /// This machine's GPU.
+    mine: &'a Member,
+    /// Whether a GPU, by its name and its MiB free, holds the model whole, as the engine said.
+    whole: BTreeMap<(String, u64), bool>,
     pub state: &'a Path,
     pub coordinator: &'a Path,
     pub host: IpAddr,
@@ -202,6 +206,7 @@ type Readied = (usize, Guest, Result<String>);
 impl<'a> Forming<'a> {
     pub(super) fn new(
         o: &'a Options,
+        mine: &'a Member,
         (state, coordinator): (&'a Path, &'a Path),
         host: IpAddr,
         release: String,
@@ -211,6 +216,8 @@ impl<'a> Forming<'a> {
         Self {
             places: (1..o.machines).map(|_| Place::Free).collect(),
             o,
+            mine,
+            whole: BTreeMap::new(),
             state,
             coordinator,
             host,
@@ -430,6 +437,25 @@ impl<'a> Forming<'a> {
         while free && let Some(comes) = self.asking.next() {
             let name = named(&comes.guest);
             let machine = comes.guest.machine();
+            // (a Mac's is known with its approval code, and asked about there)
+            let theirs = Member {
+                gpu: machine.gpu.clone(),
+                total: u64::from(machine.total) << 20,
+                free: u64::from(machine.free) << 20,
+                reads: 0,
+                ..self.mine.clone()
+            };
+            if self.mine.vendor == cluster_plan::Vendor::Nvidia
+                && !theirs.gpu.is_empty()
+                && theirs.free > self.mine.free
+                && holds(&mut self.whole, self.o, self.state, &theirs)
+            {
+                let _ = comes.guest.say(&Say::Refused(Refusal::Whole));
+                let why = cluster_plan::fits_one(&cluster_plan::shown(&theirs.gpu, 64));
+                self.asking.skip();
+                self.screen.say(&format!("{name} is not let in: {why}."));
+                continue;
+            }
             let gpu = match machine.gpu.is_empty() {
                 true => "its GPU not known before it has the model".into(),
                 false => format!(
@@ -472,6 +498,9 @@ impl<'a> Forming<'a> {
                 _ => None,
             });
             let names: Vec<&str> = ready.collect();
+            if names.is_empty() {
+                return Ok(());
+            }
             format!("Waiting for {} to get ready... ", names.join(", "))
         };
         self.screen.ask(&question).map(drop)
@@ -532,6 +561,7 @@ impl<'a> Forming<'a> {
                 }
             }
             self.fits(&name, &peer)?;
+            self.needs_us(&peer)?;
             Ok((Box::new(peer), name))
         });
         match fits {
@@ -602,6 +632,13 @@ impl<'a> Forming<'a> {
         )?;
         same_kind(&peer.member, &peer.boundary, name)
     }
+    /// Whether the model needs a cluster with `peer`'s GPU in it: refused where that one holds it.
+    fn needs_us(&mut self, peer: &ApprovalCode) -> Result<()> {
+        match holds(&mut self.whole, self.o, self.state, &peer.member) {
+            true => Err(cluster_plan::fits_one(&peer.member.gpu)),
+            false => Ok(()),
+        }
+    }
     fn approve(&self, peer: &ApprovalCode) -> Result<()> {
         cli(
             self.coordinator,
@@ -663,6 +700,7 @@ impl<'a> Forming<'a> {
     /// to the key its words were shown for; then its key is approved and it gets the invitation.
     fn settle(&mut self, k: usize, mut guest: Guest, ready: Result<String>) {
         let name = named(&guest);
+        let mut refusal = Refusal::Ended;
         let done = ready.and_then(|text| {
             let peer: ApprovalCode = decode(&text)?;
             let machine = guest.machine();
@@ -673,6 +711,8 @@ impl<'a> Forming<'a> {
                 return Err("it answers for another machine than the one that was let in".into());
             }
             self.fits(&name, &peer)?;
+            self.needs_us(&peer)
+                .inspect_err(|_| refusal = Refusal::Whole)?;
             self.approve(&peer)?;
             let dir = self.state.join(format!("stage{k}"));
             let invitation = read_json(&invite(self.coordinator, "worker", &dir)?);
@@ -691,13 +731,25 @@ impl<'a> Forming<'a> {
             }
             Err(why) => {
                 self.places[k - 1] = Place::Free;
-                let _ = guest.say(&Say::Refused(Refusal::Ended));
+                let _ = guest.say(&Say::Refused(refusal));
                 self.screen.say(&format!(
                     "{name} did not join: {why}. Its place is free again."
                 ));
             }
         }
     }
+}
+/// Whether the engine puts the model whole on `member`'s GPU, asked once for each GPU.
+fn holds(
+    known: &mut BTreeMap<(String, u64), bool>,
+    o: &Options,
+    state: &Path,
+    member: &Member,
+) -> bool {
+    let gpu = (member.gpu.clone(), member.free >> 20);
+    *known
+        .entry(gpu)
+        .or_insert_with(|| o.fits_one(member, state))
 }
 /// Sends a machine its welcome and waits for it to be ready: its approval code, or why it is not.
 fn hear_ready(guest: &mut Guest, welcome: String) -> Result<String> {
@@ -1129,6 +1181,9 @@ fn refused(name: &str, why: Refusal) -> String {
         ),
         Refusal::Unanswered => format!("not joined: nobody answered on {name} in time"),
         Refusal::Full => format!("not joined: all machines of {name} are there"),
+        Refusal::Whole => "not joined: this machine's GPU holds the model whole, and needs no \
+                           cluster for it: serve it here with `glyd serve`"
+            .into(),
         Refusal::Release => format!(
             "not joined: {name} runs another release than this machine's Glyd {}: install the \
              same release on both",
@@ -1229,6 +1284,7 @@ mod tests {
         assert!(nothing_seen(Some("No route to host")).contains("No route to host"));
         assert!(refused("den", Refusal::Wait(31)).contains("again in 31 s"));
         assert!(refused("den", Refusal::Release).contains("another release"));
+        assert!(refused("den", Refusal::Whole).contains("glyd serve"));
         let at = "192.168.1.10:9743".parse().unwrap();
         assert!(no_answer(at, starlings_security::Error::Transport).contains("TCP 9743"));
         let public = "8.8.8.8:9743".parse().unwrap();

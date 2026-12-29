@@ -36,6 +36,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub(crate) mod leave;
 mod meet;
 pub(crate) use meet::joining;
 
@@ -413,8 +414,40 @@ impl Options {
                 None => return Ok(options),
             }
         }
+        // (before a download: a machine with files here already is asked about in `coordinate`)
+        if let Some(state) = state
+            && !joins
+            && options.machines > 1
+            && !state.join("up.json").exists()
+            && hub_repo(&options.model).is_some_and(|(_, repo)| !repo.join("refs/main").exists())
+            && let Some(gpu) = nvidia_gpus().ok().and_then(|g| g.into_iter().next())
+            && options.fits_one(&gpu, state)
+        {
+            return Err(cluster_plan::fits_one(&gpu.gpu));
+        }
         options.read_model(state)?;
         Ok(options)
+    }
+    /// Whether the engine puts the model whole on a GPU like `member`'s: no cluster is made for it.
+    fn fits_one(&self, member: &Member, state: &Path) -> bool {
+        let dir = state.join("plan");
+        if state_root(state).is_err()
+            || PrivateDir::ensure(&dir).is_err()
+            || member.validate().is_err()
+        {
+            return false;
+        }
+        cluster_plan::holds_whole(
+            &self.engine,
+            &engine_environment(self),
+            &self.model,
+            self.level.as_deref(),
+            member,
+            self.machines,
+            self.context,
+            self.wanted(),
+            &dir,
+        )
     }
     /// Finds the model and what its files are, with the seal in `state` of those read before.
     fn read_model(&mut self, state: Option<&Path>) -> Result<()> {
@@ -488,24 +521,31 @@ impl Options {
     }
 }
 
+/// `model` as a name on the Hub (`glyd/Qwen3.8-27B-linnet`), where it is one.
+fn hub_id(model: &Path) -> Option<String> {
+    let name = model.to_string_lossy();
+    let parts: Vec<_> = name.split('/').collect();
+    let named = !model.is_absolute()
+        && parts.len() == 2
+        && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.'));
+    named.then(|| name.into_owned())
+}
+/// `hub_id`, and the folder of that model in the Hub's cache.
+fn hub_repo(model: &Path) -> Option<(String, PathBuf)> {
+    let name = hub_id(model)?;
+    let repo = format!("models--{}", name.replace('/', "--"));
+    Some((name, crate::surroundings::hub_cache()?.join(repo)))
+}
 /// A model directory (absolute, or starting with `./` or `../`), or a Hub name
 /// (`glyd/Qwen3.8-27B-linnet`) that the engine fetches into the Hugging Face cache once the operator
 /// agrees. A directory in the current directory never stands in for a Hub name (GLY-366).
 fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
-    let text = model.to_string_lossy();
-    let name = Some(text.as_ref()).filter(|n| {
-        let parts: Vec<_> = n.split('/').collect();
-        !model.is_absolute()
-            && parts.len() == 2
-            && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.'))
-    });
-    let Some(name) = name else {
+    if hub_id(model).is_none() {
         return model
             .canonicalize()
             .map_err(|e| format!("{}: {e}", model.display()));
-    };
-    let hub = crate::surroundings::hub_cache().ok_or("no Hugging Face cache directory")?;
-    let repo = hub.join(format!("models--{}", name.replace('/', "--")));
+    }
+    let (name, repo) = hub_repo(model).ok_or("no Hugging Face cache directory")?;
     if !repo.join("refs/main").exists() {
         let digest = program_sum(engine)?;
         confirm(
@@ -517,7 +557,7 @@ fn model_dir(model: &Path, engine: &Path, yes: bool) -> Result<PathBuf> {
             yes,
         )?;
         let fetched = Command::new(engine)
-            .args(["fetch", name])
+            .args(["fetch", &name])
             .status()
             .map_err(|e| format!("{}: {e}", engine.display()))?;
         if !fetched.success() {
@@ -1197,6 +1237,15 @@ impl Daemons {
                         args.first().is_some_and(|a| a == "--stage") && stage_ready(dir).is_err()
                     })
                     .map(|i| (i, "failed"));
+            }
+            // (its machine leaves the cluster: `leave::ends` stops what runs here)
+            if again.is_some()
+                && self
+                    .running
+                    .iter()
+                    .any(|(d, ..)| d.join("left.json").exists())
+            {
+                return Ok(false);
             }
             if let Some((i, what)) = again {
                 self.restarts
@@ -2643,6 +2692,10 @@ fn reads_at(o: &Options, gpu: usize) -> u32 {
 }
 
 pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
+    leave::begin_anew(state)?;
+    leave::ended(state, run_in(state, args))
+}
+fn run_in(state: &Path, args: &[OsString]) -> Result<()> {
     let o = Options::parse_in(args, Some(state))?;
     state_root(state)?;
     // (#582: another machine went on as the coordinator while this one was away)
@@ -2859,6 +2912,9 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         if !o.standbys.is_empty() {
             println!("  standby  {}", standby_words(&o.standbys));
         }
+        if o.fits_one(&gpus[0], state) {
+            return Err(cluster_plan::fits_one(&gpus[0].gpu));
+        }
         confirm("Start the cluster?", o.yes)?;
         stop = stop_flag()?;
         println!("Making the cluster's keys and starting this machine's part...");
@@ -2894,7 +2950,15 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             ..gpus[0].clone()
         };
         let release = engine_release(&o.engine)?;
-        let forming = meet::Forming::new(&o, (state, coordinator), host, release, &boundary, &stop);
+        let forming = meet::Forming::new(
+            &o,
+            &me,
+            (state, coordinator),
+            host,
+            release,
+            &boundary,
+            &stop,
+        );
         let peers = forming.all()?;
         let members: Vec<Member> = std::iter::once(me)
             .chain(peers.iter().map(|p| p.member.clone()))
@@ -4129,6 +4193,7 @@ impl Cluster {
         // (`announce` wrote it a moment ago)
         let mut key = Key::new(SystemTime::now());
         let mut health = Health::new(self.stages());
+        let mut told = std::collections::BTreeSet::new();
         let (mut holds, mut split) = (false, false);
         // (the plan has a machine where it is no longer; when each last moved; for how many looks
         // this one has not had its address)
@@ -4175,6 +4240,23 @@ impl Cluster {
                     format!("{}, layers {a}..{b}{away}", self.place_of(k))
                 })
                 .collect();
+            let left = |m: usize| {
+                let seen = seen.get(m).and_then(Option::as_ref);
+                seen.is_some_and(|p| p.why == Some(Why::Out))
+            };
+            for m in (0..seen.len()).filter(|&m| left(m)) {
+                let node = &self.saved.roster[m].node;
+                if told.insert(node.clone()) {
+                    println!(
+                        "LEFT: {} left the cluster. To take it out here as well, run on this \
+                         machine:\n  {}{}",
+                        self.words(&[m]),
+                        leave::revoke(node),
+                        leave::place(&self.state)
+                    );
+                }
+            }
+            health.left = serving.iter().map(|&m| left(m)).collect();
             for line in health.heard(&up, &places, now) {
                 println!("{line}");
             }
@@ -4230,7 +4312,9 @@ impl Cluster {
             }
             holds = false;
             for &m in serving.iter().filter(|m| !set.contains(m)) {
-                let why = seen[m].as_ref().map(away_words).unwrap_or_default();
+                let why = seen[m]
+                    .as_ref()
+                    .map_or("it was taken out of the cluster".into(), away_words);
                 println!("LOST: {}: {why}.", self.words(&[m]));
             }
             println!("PLANNING AGAIN with {}.", self.words(&set));
@@ -4241,7 +4325,15 @@ impl Cluster {
             let (planned, records) = match planned {
                 Ok(planned) => planned,
                 Err(e) => {
-                    println!("{}", no_plan(&e));
+                    if serving.iter().any(|&m| left(m) || seen[m].is_none()) {
+                        println!(
+                            "NO PLAN of these machines ({e}): this cluster does not serve again \
+                             without the machine that left. Ctrl-C stops it; `up` with a new \
+                             --state-dir starts another."
+                        );
+                    } else {
+                        println!("{}", no_plan(&e));
+                    }
                     roll.refused = Some(set);
                     continue;
                 }
@@ -4287,6 +4379,9 @@ fn enrolled_at(worker: &Path) -> Result<SocketAddr> {
 /// The identity of the machine that joined with its cluster kept in `state`, and where that
 /// cluster's coordinator takes what its machines ask: the one it joined first.
 pub(crate) fn coordinators_of(state: &Path) -> Option<(PathBuf, Vec<SocketAddr>)> {
+    if leave::has_left(state) {
+        return None;
+    }
     // (`stage`, or `stage0` on a machine that coordinated before it followed)
     let mut kept = ["stage", "stage0"].into_iter().map(|name| state.join(name));
     let worker = kept.find(|worker| worker.join("config.json").exists())?;
@@ -4369,6 +4464,7 @@ pub(crate) fn away_words(p: &Presence) -> String {
     match (p.state, p.why) {
         (PresenceState::Returning, _) => format!("it is back since {} s", p.steady_ms.0 / 1000),
         (_, Some(Why::Left)) => format!("it was stopped there, {s} s ago"),
+        (_, Some(Why::Out)) => format!("it left the cluster, {s} s ago"),
         (_, Some(Why::Restarts)) => format!("it starts again there, since {s} s"),
         (_, Some(Why::Busy)) => format!(
             "its connection is open, and nothing has come over it for {s} s: the machine is there, \
@@ -4627,6 +4723,8 @@ struct Health {
     /// The views in a row each stage was out of, and since when it has been said to be out.
     missed: Vec<u32>,
     out_since: Vec<Option<Instant>>,
+    /// The stages of machines that left the cluster.
+    left: Vec<bool>,
 }
 
 impl Health {
@@ -4634,6 +4732,7 @@ impl Health {
         Self {
             missed: vec![0; stages],
             out_since: vec![None; stages],
+            left: Vec::new(),
         }
     }
 
@@ -4657,6 +4756,13 @@ impl Health {
             self.missed[k] += 1;
             if self.missed[k] == HEALTH_MISSES && self.out_since[k].is_none() {
                 self.out_since[k] = Some(now);
+                if self.left.get(k) == Some(&true) {
+                    lines.push(format!(
+                        "NOT ANSWERING: {place}. Requests are answered 503 with Retry-After until \
+                         the machines left are planned again without it"
+                    ));
+                    continue;
+                }
                 lines.push(format!(
                     "NOT ANSWERING: {place}. Requests are answered 503 with Retry-After until it \
                      is back or the machines left are planned again without it; a stage whose \
@@ -4675,6 +4781,10 @@ impl Health {
 /// the command line (it carries a one-time invitation); the plan comes over the cluster's own
 /// channel once every machine is approved (#582).
 pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
+    leave::begin_anew(state)?;
+    leave::ended(state, join_in(state, args))
+}
+fn join_in(state: &Path, args: &[OsString]) -> Result<()> {
     let mut o = Options::parse_for(args, Some(state), true)?;
     state_root(state)?;
     let worker = state.join("stage");
@@ -4783,6 +4893,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         manifest,
     } = ready;
     let stop = stop_flag()?;
+    leave::ends(&stop, state);
     let mut said = false;
     wait(&stop, Duration::from_secs(300), "approval", || {
         match cli(&worker, &["cluster", "join", &invitation.to_string_lossy()]) {
@@ -5027,6 +5138,11 @@ impl Options {
                  yet: fetch it here, then join with --model"
             ));
         }
+        if crate::model_take::taken(state, &code.manifest).is_some() {
+            println!("This machine has the files of {name} that it took before.");
+            self.from_first = true;
+            return Ok(());
+        }
         confirm(
             &format!(
                 "This machine has no copy of {name}. Take its files ({files}) from the first machine?"
@@ -5124,6 +5240,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         gpus,
     };
     let stop = stop_flag()?;
+    leave::ends(&stop, state);
     turns(
         Turn::Follows {
             joined: Box::new(joined),

@@ -701,7 +701,13 @@ impl Hub {
         }
         let part = blobs.join(format!("{}.incomplete", e.blob));
         let map_path = blobs.join(format!("{}.ranges", e.blob));
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part).map_err(other)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part)
+            .map_err(|e| other(format!("{}: {e}", part.display())))?;
         let n = e.size.div_ceil(self.range).max(1) as usize;
         let mut have = vec![false; n];
         if file.metadata().map_err(other)?.len() == e.size {
@@ -1468,19 +1474,20 @@ fn without_others_write(handle: &std::fs::File) -> std::io::Result<()> {
 fn own_dirs(dir: &Path) -> std::io::Result<()> {
     let mut missing: Vec<&Path> = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).collect();
     missing.reverse();
+    let at = |d: &Path, e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", d.display()));
     for d in missing {
         match std::fs::create_dir(d) {
             // (Unix only: Windows refuses to open a folder as a file, "Access is denied", and its
             // folders have no such bits; there nothing is done to a folder made here)
             #[cfg(unix)]
-            Ok(()) => without_others_write(&std::fs::File::open(d)?)?,
+            Ok(()) => std::fs::File::open(d).and_then(|f| without_others_write(&f)).map_err(|e| at(d, e))?,
             #[cfg(not(unix))]
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at(d, e)),
         }
     }
-    std::fs::create_dir_all(dir)
+    std::fs::create_dir_all(dir).map_err(|e| at(dir, e))
 }
 
 #[cfg(test)]
