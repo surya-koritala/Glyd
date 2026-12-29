@@ -675,7 +675,7 @@ bash: source <(glyd completion bash). zsh: glyd completion zsh > a file named _g
 .B glyd fit MODEL[:LEVEL]
 What a run would do on this computer, before anything is downloaded.
 .br
-The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer.
+The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer. \-\-fleet answers how many replicas a workload needs, and on which of the GPU types of \-\-offer (the names \-\-machine takes): the requests a second, the tokens of a request and the targets in, the replicas, the GPUs and level of each and its users out. Each figure is said to be measured (\-\-measured) or predicted; no fleet is answered from a prediction outside what the planner's own runs cover (exit 3).
 .br
 Flags:
 .br
@@ -713,15 +713,37 @@ Flags:
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
+\-\-fleet: the replicas and the GPUs a workload needs, in place of one computer's plan: with \-\-rate, \-\-prompt\-tokens, \-\-output\-tokens, \-\-offer and a target
+.br
+\-\-headroom X: of \-\-fleet: the share of what a replica carries that is kept free (0.3)
+.br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-itl\-ms X: of \-\-fleet: the target for the mean time between a reply's tokens, in milliseconds
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
+\-\-measured LIST: of \-\-fleet: NAME=WHERE for GPU types of \-\-offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)
+.br
 \-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
+.br
+\-\-offer LIST: of \-\-fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as \-\-machine has them and the price yours, of one GPU an hour
+.br
+\-\-output\-tokens N: of \-\-fleet: the tokens a reply has
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
+\-\-prompt\-tokens N: of \-\-fleet: the tokens a request's prompt has
+.br
+\-\-rate X: of \-\-fleet: the requests that come a second
+.br
+\-\-shared\-prefix X: of \-\-fleet: the share of a prompt's tokens that requests have in common and a replica's cache holds, 0 to 1 (0)
+.br
 \-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+.br
+\-\-ttft\-ms X: of \-\-fleet: the target for the time to a first token, in milliseconds
+.br
+\-\-write\-values FILE: of \-\-fleet: write the answer to FILE as values of the Helm chart, with the bounds and targets of its autoscaling
 .TP
 .B glyd doctor [\-\-short] [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
