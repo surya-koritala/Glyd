@@ -17,7 +17,7 @@ This folder is no copy of their source. It says which version of it is taken, wh
 | `names.ts`, `names.txt` | the build stops where the program would say a name of theirs that has not been read and agreed to |
 | `licences.ts`, `allowed.txt`, `exceptions.tsv`, `LGPL.txt`, `mpl.tsv`, `licences/` | the licence of every part that went in; the build stops at one that is not allowed |
 | `sources.sh` | the sources of the parts under the LGPL, as a file of a release |
-| `released.txt` | whether Glyd's releases have the program: no, until the licences of its parts are decided |
+| `released.txt` | whether Glyd's releases have the program: yes, or no, with the day it was decided |
 | `test.sh`, `offline.ts`, `packets.ts`, `calls.ts` | a whole task with every call out refused and seen: one call, or one file outside its own folders, fails it |
 | `first.ts` | the first use as a person has it, with a Glyd of the same version: asked, downloaded, broken off and gone on with, checked, opened, taken away |
 | `tests.sh`, `tests-differ.txt` | OpenCode's own tests and ours on the patched source, and those of theirs that hold what Glyd Code does otherwise |
@@ -33,7 +33,7 @@ GLYD_CODE_PROGRAM=/path/to/glyd-code glyd code MODEL        # your own build, in
 **A new version of OpenCode.** Change `pin` and run `build.sh`. A patch that no longer applies stops it and names itself. Read each new name, licence and
 failing test before it goes into its list, and what the version calls by itself: `test.sh` sees only the calls that its own task leads to.
 
-**A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`), once `released.txt` says
-yes. While it says no, a release has none of it, and `glyd code` opens the OpenCode that is installed.
+**A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`), while `released.txt` says
+yes. Were it to say no, a release would have none of it, and `glyd code` would open the OpenCode that is installed.
 `gh workflow run release.yml --ref BRANCH -f task=glyd-code` does the builds and the trials alone. The page is kept and is built again only
 where `page.sh key` has changed or the kept file is gone. Two builds of one key are the same file, byte for byte; `page.sum` has the sum that a release's page must have.
