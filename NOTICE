@@ -101,7 +101,7 @@ The mix of four gated residual streams in glyd-engine/kernels/mix_plain.cu follo
 _hc_down_silu_fma.py, _hc_down_silu_mma.py and hc_up_gate_mix_small_m.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to our roundings, to tiles whose sums are the same at any number
 of rows, and to one block a processor for many rows. The head of the file says what was taken and what was changed.
 
-The decode of a GGUF file's Q4_K, Q6_K, Q4_0 and Q8_0 blocks on the GPU, `Gguf` in gpu/glyd_gpu_kernels.h, is after llama.cpp's (ggml/src/ggml-cuda/dequantize.cuh; MIT License, Copyright (c) 2023-2026
+The decode of a GGUF file's quantized blocks on the GPU, `Gguf` in gpu/glyd_gpu_kernels.h, and the grids of its IQ2 and IQ3 types are after llama.cpp's (ggml/src/ggml-cuda/dequantize.cuh, ggml/src/ggml-common.h; MIT License, Copyright (c) 2023-2026
 The ggml authors), laid out in our packs' order. The form of the matrix instruction in glyd-engine/kernels/fp4_blocks.cu and the places of its two scales follow llama.cpp's ggml/src/ggml-cuda/mma.cuh (the same
 license and copyright) and vLLM's kernels for NVFP4 (Apache License 2.0; Copyright contributors to the vLLM project). The threads of a tool server's pipes in glyd-engine/src/mcp.rs are after llama.cpp's
 server-mcp.cpp (the same license and copyright).

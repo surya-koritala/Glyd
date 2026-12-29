@@ -10499,9 +10499,8 @@ pub mod sizing {
         let (gguf, fp4) = (dir.and_then(crate::gguf_held::of), dir.and_then(crate::fp4_held::of));
         let (cached, table) = match (&gguf, &fp4) {
             (Some(h), _) => {
-                let cached = h.table(&table, false);
-                let whole = h.table(&cached, true);
-                (cached, whole)
+                let items = crate::dynamic::packed_mats(low, &table);
+                (h.table(&table, &items, false), h.table(&table, &items, true))
             }
             (None, Some(h)) => {
                 let cached = h.table(&table, false);
