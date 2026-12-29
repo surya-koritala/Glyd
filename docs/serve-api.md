@@ -644,8 +644,9 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
 ## /v1/responses
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
-of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function` only),
+of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function`, alone or in a `namespace`, below),
 `tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`, `background`.
+The functions of a `namespace` tool (Codex sends its own so) are told to the model by the namespace's name and theirs, joined with two underscores (`geo__get_weather`), and a call of one comes back with its own `name` and its `namespace`; the namespace's description is not told to the model.
 `conversation`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
 `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `.done`, `response.reasoning_text.delta`, `.done`, `response.function_call_arguments.delta`, `.done`,

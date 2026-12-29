@@ -50,6 +50,13 @@ fn parts_of(c: &Value) -> std::result::Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// What is said of a tool that is not a function: what the other kinds do, a search or a code run, happens at OpenAI's end, which this server is not.
+fn not_run(kind: Option<&str>) -> String {
+    let kind = kind.unwrap_or("(none)");
+    let hint = if kind.starts_with("web_search") { " (Codex leaves its search out with web_search = \"disabled\" in its config.toml)" } else { "" };
+    format!("a tool of type `{kind}` is not supported: this server takes `function` tools, alone or in a `namespace`{hint}")
+}
+
 /// The text of a function call's output (a string, or a list of text parts).
 fn output_text(o: Option<&Value>) -> String {
     match o {
@@ -58,6 +65,49 @@ fn output_text(o: Option<&Value>) -> String {
         Some(Value::Null) | None => String::new(),
         Some(other) => json::to_compact(other),
     }
+}
+
+/// A function of a namespace (`{"type": "namespace", "name", "tools": [...]}`, as Codex groups its own): the name the model is told, which is the
+/// namespace's and its own joined, so that two namespaces may hold functions of one name; the namespace's; and its own.
+struct Spaced {
+    joined: String,
+    space: String,
+    name: String,
+}
+
+fn joined(space: &str, name: &str) -> String {
+    format!("{space}{}{name}", if space.ends_with("__") { "" } else { "__" })
+}
+
+/// The functions in the namespaces of the request's tools: what a call of the model's is told apart by, and named to the client as it named it.
+fn spaces_of(v: &Value) -> Vec<Spaced> {
+    let mut all = Vec::new();
+    for t in v.get("tools").and_then(Value::as_array).unwrap_or(&[]) {
+        let Some(space) = t.get("name").and_then(Value::as_str).filter(|_| t.get("type").and_then(Value::as_str) == Some("namespace")) else { continue };
+        for f in t.get("tools").and_then(Value::as_array).unwrap_or(&[]) {
+            let name = f.get("name").and_then(Value::as_str).unwrap_or("");
+            all.push(Spaced { joined: joined(space, name), space: space.to_string(), name: name.to_string() });
+        }
+    }
+    all
+}
+
+/// The name of a call or a choice of tool as the model is told it: its namespace's before it, where it names one.
+fn told_name(item: &Value) -> Value {
+    match (item.get("namespace").and_then(Value::as_str).filter(|n| !n.is_empty()), item.get("name").and_then(Value::as_str)) {
+        (Some(space), Some(name)) => Value::String(joined(space, name)),
+        _ => item.get("name").cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// A function of the request's tools as the chat form has it, under `name`.
+fn function_of(t: &Value, name: Value) -> Value {
+    let get = |k: &str| t.get(k).cloned().unwrap_or(Value::Null);
+    let mut f = vec![("name", name), ("description", get("description")), ("parameters", get("parameters"))];
+    if let Some(b @ Value::Bool(_)) = t.get("strict") {
+        f.push(("strict", b.clone()));
+    }
+    obj(vec![("type", Value::from("function")), ("function", obj(f))])
 }
 
 /// The Responses request `v` as the chat request it asks for, or what is wrong with it. Its `previous_response_id` is not read here: `handle` puts the stored
@@ -97,7 +147,7 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
                         let call = obj(vec![
                             ("id", get("call_id")),
                             ("type", Value::from("function")),
-                            ("function", obj(vec![("name", get("name")), ("arguments", args)])),
+                            ("function", obj(vec![("name", told_name(item)), ("arguments", args)])),
                         ]);
                         match msgs.last_mut().filter(|m| m.role == "assistant" && m.call_id.is_none()) {
                             Some(m) => m.calls.push(call),
@@ -141,20 +191,30 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
         })
         .collect();
     let mut o = vec![("messages", Value::Array(messages))];
-    // the tools: functions (what the other kinds do, a search or a code run, happens at OpenAI's end, which this server is not)
+    // the tools: functions, alone or in namespaces
     if let Some(Value::Array(list)) = set("tools") {
         let mut tools = Vec::new();
         for t in list {
             match t.get("type").and_then(Value::as_str) {
-                Some("function") => {
-                    let get = |k: &str| t.get(k).cloned().unwrap_or(Value::Null);
-                    let mut f = vec![("name", get("name")), ("description", get("description")), ("parameters", get("parameters"))];
-                    if let Some(b @ Value::Bool(_)) = t.get("strict") {
-                        f.push(("strict", b.clone()));
+                Some("function") => tools.push(function_of(t, t.get("name").cloned().unwrap_or(Value::Null))),
+                Some("namespace") => {
+                    let space = t.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or("a namespace of tools with no name")?;
+                    for f in t.get("tools").and_then(Value::as_array).ok_or_else(|| format!("the namespace `{space}` has no list of tools"))? {
+                        match (f.get("type").and_then(Value::as_str), f.get("name").and_then(Value::as_str)) {
+                            (Some("function"), Some(name)) => tools.push(function_of(f, Value::String(joined(space, name)))),
+                            (Some("function"), None) => return Err(format!("a function of the namespace `{space}` has no name")),
+                            (ty, _) => return Err(not_run(ty)),
+                        }
                     }
-                    tools.push(obj(vec![("type", Value::from("function")), ("function", obj(f))]));
                 }
-                other => return Err(format!("a tool of type `{}` is not supported: this server runs `function` tools", other.unwrap_or("(none)"))),
+                other => return Err(not_run(other)),
+            }
+        }
+        // (a call is given back by its name: a function in a namespace may not be told by the name of another tool)
+        let name_of = |t: &Value| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).map(str::to_string);
+        for x in spaces_of(v) {
+            if tools.iter().filter(|t| name_of(t).as_deref() == Some(x.joined.as_str())).count() > 1 {
+                return Err(format!("two tools are called `{}`", x.joined));
             }
         }
         if !tools.is_empty() {
@@ -165,7 +225,9 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
         None => {}
         Some(c @ Value::String(_)) => o.push(("tool_choice", c.clone())),
         Some(c) => match (c.get("type").and_then(Value::as_str), c.get("name")) {
-            (Some("function"), Some(n)) => o.push(("tool_choice", obj(vec![("type", Value::from("function")), ("function", obj(vec![("name", n.clone())]))]))),
+            (Some("function"), Some(_)) => {
+                o.push(("tool_choice", obj(vec![("type", Value::from("function")), ("function", obj(vec![("name", told_name(c))]))])))
+            }
             _ => return Err("tool_choice must be none, auto, required or {\"type\": \"function\", \"name\": ...}".to_string()),
         },
     }
@@ -224,6 +286,15 @@ fn tools_echo(v: &Value) -> Value {
         list.iter()
             .map(|t| {
                 let get = |k: &str, or: Value| t.get(k).filter(|x| **x != Value::Null).cloned().unwrap_or(or);
+                if t.get("type").and_then(Value::as_str) == Some("namespace") {
+                    let own = ("tools", tools_echo(t));
+                    return obj(vec![
+                        ("type", Value::from("namespace")),
+                        ("name", get("name", Value::from(""))),
+                        ("description", get("description", Value::Null)),
+                        own,
+                    ]);
+                }
                 obj(vec![
                     ("type", get("type", Value::from("function"))),
                     ("name", get("name", Value::from(""))),
@@ -345,11 +416,14 @@ fn reasoning_item(id: &str, text: &str) -> String {
     format!("{{\"id\":\"{id}\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{{\"type\":\"reasoning_text\",\"text\":{}}}]}}", jstr(text))
 }
 
-fn call_item(id: &str, call_id: &str, name: &str, args: &str, status: &str) -> String {
+/// A call the model made by `name`, named as the request named it: a function of a namespace by its own name, beside its namespace's.
+fn call_item(spaces: &[Spaced], id: &str, call_id: &str, name: &str, args: &str, status: &str) -> String {
+    let of = spaces.iter().find(|x| x.joined == name);
     format!(
-        "{{\"id\":\"{id}\",\"type\":\"function_call\",\"status\":\"{status}\",\"call_id\":{},\"name\":{},\"arguments\":{}}}",
+        "{{\"id\":\"{id}\",\"type\":\"function_call\",\"status\":\"{status}\",\"call_id\":{},\"name\":{}{},\"arguments\":{}}}",
         jstr(call_id),
-        jstr(name),
+        jstr(of.map_or(name, |x| &x.name)),
+        of.map_or(String::new(), |x| format!(",\"namespace\":{}", jstr(&x.space))),
         jstr(args)
     )
 }
@@ -377,6 +451,8 @@ struct Events<'a> {
     /// The items that are done, as JSON (the response's output where it ends).
     done: Vec<String>,
     cur: Option<Cur>,
+    /// The request's functions that are in namespaces.
+    spaces: &'a [Spaced],
 }
 
 impl Events<'_> {
@@ -444,11 +520,11 @@ impl Events<'_> {
                     vec![
                         ("item_id", Value::from(id.as_str())),
                         ("output_index", index.clone()),
-                        ("name", Value::from(name.as_str())),
+                        ("name", Value::from(self.spaces.iter().find(|x| x.joined == name).map_or(name.as_str(), |x| x.name.as_str()))),
                         ("arguments", Value::from(args.as_str())),
                     ],
                 );
-                call_item(&id, &call_id, &name, &args, "completed")
+                call_item(self.spaces, &id, &call_id, &name, &args, "completed")
             }
         };
         ok &= self.raw_item("response.output_item.done", &item);
@@ -529,7 +605,7 @@ impl Events<'_> {
                 ToolEv::Start { id: call_id, name, .. } => {
                     ok &= self.close();
                     let id = item_id("fc");
-                    ok &= self.raw_item("response.output_item.added", &call_item(&id, call_id, name, "", "in_progress"));
+                    ok &= self.raw_item("response.output_item.added", &call_item(self.spaces, &id, call_id, name, "", "in_progress"));
                     self.cur = Some(Cur::Call { id, call_id: call_id.clone(), name: name.clone(), args: String::new() });
                 }
                 ToolEv::Args { args, .. } => {
@@ -799,6 +875,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     let mut ctx = Ctx::new(&v, &super::reply_name(sh, &v), super::fingerprint_json(sh), keep, background);
     let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
     let started = start_chat(sh, tx, &o, false);
+    let spaces = spaces_of(&v);
     // (the request read and its chat request: let go of now that the prompt is made, so a run holds none of them)
     drop((o, v));
     let Started { h, cfg, prompt_tokens, api, truncated, .. } = match started {
@@ -877,7 +954,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 match out_rx.recv_timeout(Duration::from_millis(100)) {
                     Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..) | Out::Progress(..)) => {}
                     Ok(Out::Done { done, thinking, .. }) => {
-                        let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning);
+                        let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning, &spaces);
                         let usage = Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought()));
                         if abort.load(Ordering::Relaxed) {
                             break super::stored::Kept { turns: "".into(), ..kept_of(&cancelled(&ctx.response(status, reason, &output, usage, None)), &[]) };
@@ -915,7 +992,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             }
             let more = super::stream_headers(req, prompt_tokens);
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}{more}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-            let mut ev = Events { s, seq: 0, done: Vec::new(), cur: None };
+            let mut ev = Events { s, seq: 0, done: Vec::new(), cur: None, spaces: &spaces };
             let begun = ev.s.write_all(head.as_bytes()).is_ok()
                 && ev.raw("response.created", "response", &ctx.response("in_progress", None, &[], None, None))
                 && ev.raw("response.in_progress", "response", &ctx.response("in_progress", None, &[], None, None));
@@ -966,7 +1043,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 }
                 Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..) | Out::Progress(..)) => {}
                 Ok(Out::Done { done, thinking, .. }) => {
-                    let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning);
+                    let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning, &spaces);
                     let body =
                         ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
                     put(&ctx.id, &body, &output);
@@ -1014,7 +1091,12 @@ fn concat_arrays(parts: &[&str]) -> String {
 
 /// The output items of a reply that came whole (its thinking, unless it is hidden; its message, where it has text or no call; its calls), its status and why
 /// it is incomplete.
-fn whole_output(done: &crate::choice::Done, thinking: Option<String>, hide_reasoning: bool) -> (Vec<String>, &'static str, Option<&'static str>) {
+fn whole_output(
+    done: &crate::choice::Done,
+    thinking: Option<String>,
+    hide_reasoning: bool,
+    spaces: &[Spaced],
+) -> (Vec<String>, &'static str, Option<&'static str>) {
     let mut output = Vec::new();
     if let Some(t) = thinking.filter(|t| !t.is_empty() && !hide_reasoning) {
         output.push(reasoning_item(&item_id("rs"), &t));
@@ -1024,7 +1106,7 @@ fn whole_output(done: &crate::choice::Done, thinking: Option<String>, hide_reaso
         output.push(message_item(&item_id("msg"), "completed", Some(text.unwrap_or(""))));
     }
     for c in &done.calls {
-        output.push(call_item(&item_id("fc"), &tools::new_id(), &c.name, &c.arguments, "completed"));
+        output.push(call_item(spaces, &item_id("fc"), &tools::new_id(), &c.name, &c.arguments, "completed"));
     }
     let (status, reason) = status_of(if done.calls.is_empty() { done.finish_reason } else { "tool_calls" });
     (output, status, reason)
@@ -1816,6 +1898,45 @@ mod tests {
         let last = at(evs.last().unwrap(), &["response"]);
         let n = at(last, &["output"]).as_array().unwrap().len();
         assert_eq!(at(last, &["output", &(n - 1).to_string(), "type"]).as_str(), Some("function_call"), "{body}");
+    }
+
+    /// Tools in a namespace, as Codex sends its own: each function goes to the model under the namespace's name and its own joined, and a call of one comes back
+    /// by its own name beside the namespace's, whole and streamed; an earlier call is told to the model by the joined name again. Two tools of one name are refused.
+    #[test]
+    fn tools_in_a_namespace() {
+        let ns = format!(r#"{{"type":"namespace","name":"geo","description":"Places.","tools":[{WEATHER}]}}"#);
+        let o = chat_of(&parse(&format!(
+            r#"{{"input":[{{"role":"user","content":"hi"}},{{"type":"function_call","call_id":"c","name":"get_weather","namespace":"geo","arguments":"{{}}"}},
+            {{"type":"function_call_output","call_id":"c","output":"sunny"}}],"tools":[{WEATHER},{ns}],"tool_choice":{{"type":"function","name":"get_weather","namespace":"geo"}}}}"#
+        )))
+        .unwrap();
+        assert_eq!(at(&o, &["tools", "0", "function", "name"]).as_str(), Some("get_weather"));
+        assert_eq!(at(&o, &["tools", "1", "function", "name"]).as_str(), Some("geo__get_weather"));
+        assert_eq!(at(&o, &["messages", "1", "tool_calls", "0", "function", "name"]).as_str(), Some("geo__get_weather"));
+        assert_eq!(at(&o, &["tool_choice", "function", "name"]).as_str(), Some("geo__get_weather"));
+        assert_eq!(joined("mcp__files__", "read"), "mcp__files__read");
+        let e = chat_of(&parse(&format!(r#"{{"input":"x","tools":[{ns},{ns}]}}"#))).unwrap_err();
+        assert!(e.contains("two tools are called `geo__get_weather`"), "{e}");
+        let e = chat_of(&parse(r#"{"input":"x","tools":[{"type":"namespace","name":"n","tools":[{"type":"custom","name":"c"}]}]}"#)).unwrap_err();
+        assert!(e.contains("tool of type `custom` is not supported"), "{e}");
+
+        let addr = serve_script(&CALL.replace("get_weather", "geo__get_weather"));
+        let q = |extra: &str| format!(r#"{{"input":"weather in Paris?","tools":[{ns}],"max_output_tokens":200,"temperature":0{extra}}}"#);
+        let named = |i: &Value| (at(i, &["name"]).as_str().map(str::to_string), at(i, &["namespace"]).as_str().map(str::to_string));
+        let want = (Some("get_weather".to_string()), Some("geo".to_string()));
+        let (st, body) = ask(addr, &q(""));
+        assert_eq!(st, 200, "{body}");
+        let d = parse(&body);
+        let out = at(&d, &["output"]).as_array().unwrap();
+        assert_eq!(named(out.last().unwrap()), want, "{body}");
+        assert_eq!(at(&d, &["tools", "0", "type"]).as_str(), Some("namespace"));
+        assert_eq!(at(&d, &["tools", "0", "tools", "0", "name"]).as_str(), Some("get_weather"));
+        let (_, body) = ask(addr, &q(",\"stream\":true"));
+        let evs = events(&body);
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            let e = evs.iter().find(|e| at(e, &["type"]).as_str() == Some(kind) && at(e, &["item", "type"]).as_str() == Some("function_call")).unwrap();
+            assert_eq!(named(at(e, &["item"])), want, "{body}");
+        }
     }
 
     /// A JSON schema in `text.format` reaches the grammar the chat path holds a reply to (the toy model has no end token, which a grammar needs: the refusal is the grammar's own), and the refusals come in OpenAI's error form with its status.
