@@ -278,13 +278,53 @@ pub fn read_file(path: &std::path::Path, most: u64) -> std::io::Result<Vec<u8>> 
 /// A save's or a restore's work on the engine's thread, between the scheduler's rounds (`Sched::kv_save`, `Sched::kv_restore`).
 pub enum KvJob {
     /// The longest start of `tokens` in the scope `scope` that the engine holds by name, as the host tier holds it: its form and its blocks.
-    Save { tokens: Vec<u32>, scope: u64, out: std::sync::mpsc::Sender<crate::ffi::Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)>> },
+    Save {
+        tokens: Vec<u32>,
+        scope: u64,
+        out: std::sync::mpsc::Sender<crate::ffi::Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)>>,
+    },
     /// A file's blocks put in the host tier: how many it holds.
-    Restore { form: String, blocks: Vec<(u128, crate::kv_host::HostBlock)>, out: std::sync::mpsc::Sender<std::result::Result<usize, (u16, String)>> },
+    Restore {
+        form: String,
+        blocks: Vec<(u128, crate::kv_host::HostBlock)>,
+        out: std::sync::mpsc::Sender<std::result::Result<usize, (u16, String)>>,
+    },
+    /// At most `most` of a prompt's blocks from the block `from` on, for the engine that writes its answer (`super::apart`): as `Save` gives them.
+    Read {
+        tokens: std::sync::Arc<Vec<u32>>,
+        scope: u64,
+        from: usize,
+        most: usize,
+        out: std::sync::mpsc::Sender<crate::ffi::Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)>>,
+    },
+    /// Room for the blocks of a prompt another engine reads (`Sched::kv_reserve`), given back when the answer is dropped.
+    Reserve {
+        tokens: std::sync::Arc<Vec<u32>>,
+        scope: u64,
+        least: usize,
+        /// The request's priority and key.
+        who: (i32, u64),
+        out: std::sync::mpsc::Sender<Result<Option<super::apart::Held>, String>>,
+    },
+    /// Those blocks put in the room kept for them (`Sched::kv_fill`).
+    Fill {
+        room: u64,
+        form: String,
+        blocks: Vec<(u128, crate::kv_host::HostBlock)>,
+        out: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    /// The request the room was kept for, sent with it (`Sched::kv_handed`), or the room given back (`Sched::kv_release`).
+    Handed {
+        room: u64,
+        sub: Box<crate::sched::Submit>,
+    },
+    Release {
+        room: u64,
+    },
 }
 
 /// The model, its revision and its level as /v1/glyd/info says them (the server's name, and nothing, where it has no description).
-fn identity(sh: &super::Shared) -> (String, String, String) {
+pub(super) fn identity(sh: &super::Shared) -> (String, String, String) {
     let about = |k: &str, f: &str| {
         sh.rt.info.get().and_then(|i| i.about.iter().find(|x| x.0 == k)).and_then(|x| x.1.get(f)).and_then(Value::as_str).map(str::to_string)
     };

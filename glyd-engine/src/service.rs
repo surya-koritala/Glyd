@@ -227,7 +227,7 @@ fn sha_hex(s: &[u8]) -> String {
 }
 
 /// HMAC-SHA256 (RFC 2104).
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut k = [0u8; 64];
     if key.len() > 64 {
@@ -304,6 +304,16 @@ fn mac_ok(secret: &str, port: u16, method: &str, path: &str, body: &[u8], header
     let want = control_auth(secret, port, method, path, &String::from_utf8_lossy(body), t);
     let got = format!("{ts}.{mac}");
     got.len() == want.len() && got.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// The key two `glyd serve` of this account prove themselves to each other by before a prompt is handed over (src/server/apart.rs): made of the account's
+/// secret for that alone, so that no proof of one use is another's.
+pub(crate) fn handover_key() -> Result<[u8; 32], String> {
+    #[cfg(not(test))]
+    let secret = ensure_secret()?;
+    #[cfg(test)]
+    let secret = tests::SECRET.to_string();
+    Ok(hmac_sha256(secret.as_bytes(), b"glyd-handover-key"))
 }
 
 /// The account's secret as `glyd serve` reads it for a request that manages it (a test's server has one of its own).

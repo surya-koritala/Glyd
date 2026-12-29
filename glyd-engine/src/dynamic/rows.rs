@@ -5906,6 +5906,9 @@ impl ModelStep for Dyn {
     fn host_block_bytes(&self) -> Option<usize> {
         self.host_bytes()
     }
+    fn host_room(&self, blocks: usize) -> Option<(usize, u64)> {
+        self.host_room_of(blocks)
+    }
     fn host_spill(&mut self, limit: u64) {
         self.host_on(limit);
     }

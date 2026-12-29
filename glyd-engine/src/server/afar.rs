@@ -423,7 +423,7 @@ pub fn work(shared: Arc<Shared>, rx: &Receiver<Job>, tx: &Sender<Job>) {
             Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } => detach(job, &shared, tx),
             Job::Afar(sub, token) => begin(&shared, sub, token, ends.clone(), &running),
             // (a sequence of no client: the deep probe's; there is no token to run it with)
-            Job::Seq(sub) => {
+            Job::Seq(sub) | Job::Direct(sub) => {
                 let _ = sub.out.send(Ev::End(Err(Error::of(Kind::Refused(501), not_here()))));
             }
             Job::Embed(e) => drop(e.out.send(Err(Error::of(Kind::Refused(501), not_here())))),

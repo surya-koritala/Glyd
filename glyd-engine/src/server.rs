@@ -28,6 +28,7 @@ mod adapters;
 /// The front end for a model that runs on a cluster (src/server/afar.rs).
 pub mod afar;
 mod anthropic;
+pub mod apart;
 /// A request's body sent in chunks (src/server/chunked.rs), which the service reads too.
 pub(crate) mod chunked;
 mod embeddings;
@@ -271,6 +272,8 @@ pub enum Job {
     Term { messages: Vec<Message>, request: Request, out: Sender<Piece>, abort: Arc<AtomicBool> },
     /// A sequence for the scheduler (what a request's thread sends: `Remote`).
     Seq(Submit),
+    /// A sequence the scheduler takes as it is, after its prompt was handed over or could not be (`apart::hand_over`).
+    Direct(Submit),
     /// A sequence for the cluster the model runs on, with its request's bearer token (src/server/afar.rs).
     Afar(Submit, Arc<str>),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
@@ -6516,6 +6519,8 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                 match job {
                     Job::Leave => return,
                     Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } => detach(job, &shared, tx),
+                    // (a prompt another engine process reads: asked for beside the scheduler, which has the sequence after it)
+                    Job::Seq(sub) if apart::wanted(&shared, &sub) => apart::hand_over(&shared, tx, sub),
                     Job::Stop => {
                         let _ = wtx.send(Job::Stop);
                         return;
@@ -6535,7 +6540,7 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
         let mut resting: Option<(u8, Option<sleep::Answer>)> = None;
         let mut quiet = sleep::Quiet::new();
         loop {
-            if next.is_none() && sched.idle() && !sched.embeds_waiting() {
+            if next.is_none() && sched.idle() && !sched.embeds_waiting() && !sched.rooms_open() {
                 if resting.is_none() {
                     resting = quiet.due(&rt.rest).map(|level| (level, None));
                 }
@@ -6586,7 +6591,7 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                         sched.fail(&crate::ffi::Error("the server is stopping".to_string()));
                         return sleep::Left::Stopped;
                     }
-                    Job::Seq(sub) => sched.submit(sub),
+                    Job::Seq(sub) | Job::Direct(sub) => sched.submit(sub),
                     // (an embedding request's inputs wait in the scheduler for a pass with others' (`Sched::embed_round`, below))
                     Job::Embed(e) => sched.embed(e),
                     // (a page's tiles through the tower, one round of the watchdog, bounded by the most tiles a page is cut into)
@@ -6605,6 +6610,18 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));
                             }
+                            kvfile::KvJob::Read { tokens, scope, from, most, out } => {
+                                let _ = out.send(sched.kv_read(&tokens, scope, from, most));
+                            }
+                            // (an answer nobody takes gives its room back as it is dropped)
+                            kvfile::KvJob::Reserve { tokens, scope, least, who, out } => {
+                                let _ = out.send(sched.kv_reserve(&tokens, scope, least, who).map(|s| s.map(|s| apart::Held::new(s, tx.clone()))));
+                            }
+                            kvfile::KvJob::Fill { room, form, blocks, out } => {
+                                let _ = out.send(sched.kv_fill(room, &form, blocks));
+                            }
+                            kvfile::KvJob::Handed { room, sub } => sched.kv_handed(room, *sub),
+                            kvfile::KvJob::Release { room } => sched.kv_release(room),
                         }
                     }
                     // (an adapter's packed copy kept, its requests counted, versions let go: each one round of the watchdog, bounded by the adapter's bytes)
