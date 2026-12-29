@@ -31,6 +31,7 @@ every earlier format.
   it, and what the page file has to grow by or what is missing (`windows_memory` in `--json`). The model that `glyd`, `glyd chat` and `glyd code` offer for a download, and the size a family's name
   takes, are ones this memory has room for.
 - `dry_penalty_last_n` and `repeat_last_n` take a number of any size: one past the conversation means all of it.
+- An MLX checkpoint of the Qwen3.5 layout is unpacked to 16 bits throughout, its norms too, and so runs on an NVIDIA GPU where its model reads images. A copy that an earlier release unpacked is made again.
 
 ## v0.44.1 — 2026-12-29
 

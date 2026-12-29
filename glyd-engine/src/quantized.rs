@@ -1073,7 +1073,8 @@ pub enum From {
     Nvfp4Amax,
     Mxfp8Stack,
     Packed,
-    /// A norm an MLX checkpoint stores as `1 + w` where the release keeps `w` (`MlxLayout::plus_one`): the stored values less one, in f32 (exact).
+    /// A norm an MLX checkpoint stores as `1 + w` where the release keeps `w` (`MlxLayout::plus_one`): the stored values less one, in bf16 as the release has
+    /// them (exact for every stored bf16 value from a half up).
     LessOne,
     /// A float convolution an MLX checkpoint stores with its channels last, at this shape (`MlxLayout::turned`): the same values, its channels second.
     Turned(Vec<u64>),
@@ -1510,7 +1511,6 @@ pub fn decoded_with(config: &serde_json::Value, hf_quant: Option<&serde_json::Va
     let made = serde_json::from_str(&config_made(&c)).ok()?;
     let dtype = |o: Out| match o.from {
         From::Copy => t[&o.name].clone(),
-        From::LessOne => ("F32".to_string(), o.shape),
         _ => ("BF16".to_string(), o.shape),
     };
     Some((made, o.into_iter().map(|o| (o.name.clone(), dtype(o))).collect()))
@@ -1946,6 +1946,10 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     h.update(VERSION.as_bytes());
     h.update(r.text.as_bytes());
     h.update(stamp.as_bytes());
+    // (a copy whose offset norms an earlier release wrote in fp32 is made again; every other copy stays)
+    if r.outs.iter().any(|o| o.from == From::LessOne) {
+        h.update(b"offset norms in bf16");
+    }
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let out = root.join(made_name(label, dir, &key));
     let source = json::to_python(
@@ -2126,7 +2130,7 @@ impl Native {
         let bytes = ck.read(&o.name).map_err(|e| Refusal::new(format!("{}: {}: {e}", self.label, o.name), ""))?;
         let stored = ck.get(&o.name).map_or_else(String::new, |(_, t)| t.dtype.clone());
         let v = match o.from {
-            From::LessOne => floats(&stored, &bytes).map(|v| v.into_iter().map(|x| x - 1.0).collect()),
+            From::LessOne => floats(&stored, &bytes).map(|v| v.into_iter().map(|x| f32::from_bits((bf16_nearest(x - 1.0) as u32) << 16)).collect()),
             _ => {
                 let (d, b) = laid(o, &stored, bytes);
                 floats(d, &b)
@@ -2179,10 +2183,8 @@ fn said_native(label: &str, types: &str, held: u64) -> String {
 
 /// The tensors of the 16-bit copy `outs` describe, as `fit` reads them from a directory without weights.
 fn table_of(outs: &[Out]) -> crate::sizes::Table {
-    let row = |o: &Out| {
-        let (dtype, size) = if o.from == From::LessOne { ("F32", 4) } else { ("BF16", 2) };
-        crate::sizes::Row { name: o.name.clone(), dtype: dtype.to_string(), shape: o.shape.clone(), bytes: o.shape.iter().product::<u64>() * size }
-    };
+    let row =
+        |o: &Out| crate::sizes::Row { name: o.name.clone(), dtype: "BF16".to_string(), shape: o.shape.clone(), bytes: o.shape.iter().product::<u64>() * 2 };
     crate::sizes::Table { rows: outs.iter().map(row).collect() }
 }
 
@@ -2253,7 +2255,6 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
                 let (d, b) = copied(&t.dtype, o.shape.len(), get(&o.name)?);
                 (d, b.len() as u64)
             }
-            (From::LessOne, _) => ("F32", n * 4),
             _ => ("BF16", n * 2),
         };
         entries.push((
@@ -2286,7 +2287,7 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
             (From::Copy | From::Turned(_), Some((_, t))) => laid(o, &t.dtype.clone(), get(&o.name)?).1,
             (From::LessOne, Some((_, t))) => {
                 let v = floats(&t.dtype, &get(&o.name)?).ok_or_else(|| refused(label, format!("{}: a norm stored as {}", o.name, t.dtype)))?;
-                v.iter().flat_map(|x| (x - 1.0).to_le_bytes()).collect()
+                v.iter().flat_map(|x| bf16_nearest(x - 1.0).to_le_bytes()).collect()
             }
             _ => decode(&r.ck, &r.scheme, o, label)?.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes()).collect(),
         };
@@ -4109,9 +4110,8 @@ mod tests {
             assert_eq!(halves(&format!("model.language_model.layers.0.mlp.experts.{e}.up_proj.weight")), want, "expert {e}");
         }
         let (_, norm) = ck.get("model.language_model.norm.weight").unwrap();
-        assert_eq!(norm.dtype, "F32");
-        let less: Vec<f32> =
-            ck.read("model.language_model.norm.weight").unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(norm.dtype, "BF16", "as the release has them, which every kernel reads");
+        let less: Vec<f32> = halves("model.language_model.norm.weight").iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
         assert_eq!(less, [0.75, -0.5, 1.0, 0.0078125]);
         assert_eq!(ck.get("model.language_model.layers.0.linear_attn.conv1d.weight").unwrap().1.shape, vec![8, 1, 4]);
         assert_eq!(halves("model.language_model.layers.0.linear_attn.conv1d.weight"), conv.iter().map(|x| bf16_nearest(*x)).collect::<Vec<u16>>());
