@@ -2354,6 +2354,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             server::apart::Side::Answers => format!("Its longer prompts are read by the glyd serve of this model with --role prompts --handover {at}."),
         });
     }
+    crate::start::lap(crate::start::SERVER);
     if let Err(r) = publish_cache(ui, a, &kv_topic) {
         return fail(ui, &r);
     }
@@ -2561,6 +2562,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             match made {
                 Ok(e) => {
                     engine = Some(e);
+                    crate::start::lap(crate::start::SERVER);
                     rest.awake(t.elapsed());
                     ui.borrow_mut().line(&format!("Awake after {:.1} s.", t.elapsed().as_secs_f64()));
                     hold_tables(ui, chatting.is_some());
@@ -2577,6 +2579,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             }
         }
         drop(files);
+        if let Some(d) = rest.dir.get() {
+            crate::load_mode::woken(d);
+        }
     }
 }
 
@@ -3264,8 +3269,27 @@ fn load_lossy(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<
 /// `/v1/glyd/info` says of it where it is served.
 type Loaded = (Box<dyn Gen>, Tok, Option<Chat>, Params, usize, String, Option<server::Info>);
 
+/// The model's tokenizer and chat template, read on a thread of their own while the weights load (a large vocabulary takes a quarter of a second and more to
+/// parse, and no weight waits for it). What fails in them is said where they are asked for (`join`), after what fails in the load.
+struct Words(std::thread::JoinHandle<crate::ffi::Result<(Tok, Option<Chat>)>>);
+
+impl Words {
+    /// `dir`'s, by its config `c`; the template `own` where the release's files give none, the operator's `file` where one is given.
+    fn read(dir: &Path, c: &ModelConfig, own: Option<&'static str>, file: Option<&Path>) -> Words {
+        let (dir, c, file) = (dir.to_path_buf(), c.clone(), file.map(Path::to_path_buf));
+        Words(std::thread::spawn(move || Ok((Tok::load_with(&dir, &c)?, Chat::serving(&dir, own, file.as_deref())?))))
+    }
+
+    fn join(self) -> Done<(Tok, Option<Chat>)> {
+        self.0.join().unwrap_or_else(|p| std::panic::resume_unwind(p)).map_err(cannot)
+    }
+}
+
 /// (`load_lossy`, whose moving line may still be there.)
 fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loaded> {
+    use crate::start::{self, lap};
+    crate::runtime::context::Context::current().start.begin(crate::ops::start());
+    lap(start::PROGRAM);
     let (t0, started) = (Instant::now(), crate::monitor::clock());
     let model = a.need(1, "MODEL")?.to_string();
     // (`--image-pixels N`: the most pixels an image is resized to, where the model reads images; before the model loads its tower)
@@ -3295,6 +3319,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         return Err(not_across(&name));
     }
     let (gpu, gpus) = gpus_pick(a)?;
+    lap(start::GPU);
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
@@ -3309,7 +3334,10 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
+    lap(start::FILES);
+    let words = Words::read(&dir, &c, None, template_file(a));
     let plan = plan_level(a, &model, layout, &c, read("generation_config.json").as_deref(), &gpu, &gpus, packed.as_deref())?;
+    lap(start::PLAN);
     if replaces {
         let cached = packed.is_none() && saves_experts(&c, layout);
         if let Some(why) = plan_fixed(&plan, &dir, &model, layout).or(cached.then_some("its experts' packs are kept in the cache")) {
@@ -3399,6 +3427,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     crate::load_watch::expect_gpu(on_gpu + plan.kv);
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
+    lap(start::EXECUTOR);
     if let Some(l) = crate::stream::read_line(&dir) {
         ui.borrow_mut().line(&l);
     }
@@ -3408,8 +3437,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
-    let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
-    let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    lap(start::TIMED);
+    let (tok, chat) = words.join()?;
+    lap(start::TOKENIZER);
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -4510,13 +4540,16 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    crate::start::lap(crate::start::FILES);
     if let Some(p) = crate::dynamic::span::asked(a)? {
         return load_group(a, &p, model, family, served, &dir, ui);
     }
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
+    crate::start::lap(crate::start::PLAN);
     if let Some(why) = plan_fixed(&plan, &dir, model, layout).filter(|_| crate::runtime::context::Context::current().weights.on()) {
         return Err(no_new_weights(why));
     }
+    let words = Words::read(&dir, &c, own_template(Some(family)), template_file(a));
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
     let (total, coded, across) = (plan.weights_on_gpu(), sp.coded, sp.across);
@@ -4588,6 +4621,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     crate::load_watch::expect_gpu(total + plan.kv);
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
+    crate::start::lap(crate::start::EXECUTOR);
     if let Some(l) = crate::stream::read_line(&dir) {
         ui.borrow_mut().line(&l);
     }
@@ -4620,16 +4654,16 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);
     crate::plan::first_use(&mut e, c.num("vocab_size").unwrap_or(0));
+    crate::start::lap(crate::start::TIMED);
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct == 1 { format!("the {}", gpu_name(devices[0])) } else { format!("{distinct} GPUs") };
     let gpu = gpus.iter().find(|g| g.ordinal == devices[0]).unwrap_or(&first);
-    dynamic_ready(a, e, &Ready { name: &name, family, served, dir: &dir, c: &c, hb, on, gpu, weights: total, t0, started })
+    dynamic_ready(a, e, words, &Ready { name: &name, served, dir: &dir, c: &c, hb, on, gpu, weights: total, t0, started })
 }
 
 /// What the last lines of a dynamic-route load say and give the server: the model, where it is and since when.
 struct Ready<'a> {
     name: &'a str,
-    family: &'a str,
     served: &'a str,
     dir: &'a Path,
     c: &'a ModelConfig,
@@ -4642,10 +4676,10 @@ struct Ready<'a> {
 }
 
 /// A dynamic-route model that is loaded, with its tokenizer, chat template and sampling defaults, as `load_lossy` gives one.
-fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, r: &Ready) -> Done<Loaded> {
-    let Ready { name, family, served, dir, c, .. } = *r;
-    let tok = Tok::load_with(dir, c).map_err(cannot)?;
-    let chat = Chat::serving(dir, own_template(Some(family)), template_file(a)).map_err(cannot)?;
+fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, words: Words, r: &Ready) -> Done<Loaded> {
+    let Ready { name, served, dir, c, .. } = *r;
+    let (tok, chat) = words.join()?;
+    crate::start::lap(crate::start::TOKENIZER);
     let mut defaults = sampler::generation_defaults(dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -4762,7 +4796,8 @@ fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &s
     let opened = crate::dynamic::split::open_group(dir, &c, &plan, machines, &devices, wide);
     crate::load_mode::finish(dir);
     let e = opened.map_err(cannot)?;
-    dynamic_ready(a, e, &Ready { name: &name, family, served, dir, c: &c, hb: false, on, gpu: &first, weights: total, t0, started })
+    let words = Words::read(dir, &c, own_template(Some(family)), template_file(a));
+    dynamic_ready(a, e, words, &Ready { name: &name, served, dir, c: &c, hb: false, on, gpu: &first, weights: total, t0, started })
 }
 
 /// Whether a plan is one a group of machines runs: every layer across all of the GPUs `on`, nothing of it in a computer's memory, and each GPU with room for its share.

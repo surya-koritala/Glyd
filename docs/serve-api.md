@@ -1172,7 +1172,11 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
   `host_weights_bytes` (the weights the plan keeps in the computer's memory: the experts and the layers the graphics card does not hold; 0 where it holds all),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
-  raise the limit).
+  raise the limit), and `parts` (added after the record: where the last load's time went, seconds by the name of each part, in the order the parts first
+  ended; they add up to the time from the program's beginning, or from the wake's, to the end of the last one: `program`, `gpu` (the driver and the GPU found),
+  `files` (found, downloaded or packed), `plan`, `kernels` (loaded by the driver), `read` (the weights, as the load waits for them), `copy` (to the GPU),
+  `pin` and `host_rows` (the experts kept in the computer's memory: copied to pinned memory, and laid out for the processor beside it), `executor`, `first_reply` (a model's first
+  start on a GPU times a reply), `tokenizer` and `server` (the cache's memory, up to where it listens); a part a load does not have is absent).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
   decoder of the layer kinds the engine has, read from its config.json and its safetensors' headers); `model.note` then says so in words: recognised from its
   files, this family has no entry in Glyd and has not been checked against a reference. Its `level.lossless` is false at every level: its weights are the
@@ -1323,6 +1327,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `load.lock_refused_bytes` | 7 |
 | `load.locked_bytes` | 7 |
 | `load.mode` | 7 |
+| `load.parts` | after 21 |
 | `load.pinned_bytes` | 7 |
 | `load.streamed` | after 21 |
 | `load.uncached` | 7 |

@@ -22,7 +22,7 @@ use crate::offload::{ExpertStore, HostHalf, PinnedPack};
 use crate::qwen35::Pack35;
 use crate::runtime::describe::{Described, Source};
 use crate::runtime::kinds::{self, Body, Ffn, NormKind, NormWeight, RouterScore};
-use crate::weights::{as_bytes, item_words_as, ordered, pack_words, read_pack_as, upload_bytes, upload_packed, Item, Layout, PackBuf, Packed};
+use crate::weights::{as_bytes, item_words_as, one_ahead, ordered, pack_words, read_pack_as, upload_bytes, upload_packed, Item, Layout, PackBuf, Packed};
 use glyd_gpu::json::Value;
 use glyd_gpu::pack::Tiered;
 use glyd_gpu::safetensors::Checkpoint;
@@ -492,6 +492,11 @@ impl SavedExperts {
         self.fit < glyd_gpu::save::fit_of(self.layout)
     }
 
+    /// `read`, which must hold it.
+    fn of_block(&self, moe: usize) -> Result<(Joined, DownHost)> {
+        self.read(moe)?.ok_or_else(|| Error(format!("{}: no experts saved of block {moe}", self.dir.display())))
+    }
+
     /// The block of experts `moe` (its number among the model's blocks of experts) as `block_packs` makes it, read from its file; None where it is not saved.
     pub fn read(&self, moe: usize) -> Result<Option<(Joined, DownHost)>> {
         let Some((file, up, down, rows_down)) = self.blocks.get(&moe) else { return Ok(None) };
@@ -588,7 +593,7 @@ pub fn save_experts(
     let mut recs = Vec::new();
     let mut bytes = 0u64;
     for (i, (ix, moe, roles)) in all.iter().enumerate() {
-        let (ju, jd) = level_packs(moe, roles, &ck, level, &PLAIN)?;
+        let (ju, jd) = level_packs(moe, roles, &ck, None, level, &PLAIN)?;
         let file = format!("experts-{:04}.safetensors", ix.moe);
         let [dd, ds] = jd.bytes();
         let tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
@@ -637,7 +642,13 @@ pub fn save_experts(
 
 /// A block of experts' two matrices at the block level `level` as `held` packs them from the release (`block_packs`), the experts every token takes after
 /// the routed ones (`kinds::Moe::sink`) among them.
-fn level_packs(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, level: Layout, st: &Stored) -> Result<(Joined, DownHost)> {
+fn level_packs(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, v7: V7, level: Layout, st: &Stored) -> Result<(Joined, DownHost)> {
+    let (up, down) = stacks(m, roles, st)?;
+    block_packs(&up, &down, ck, v7, m.experts + m.sink, level, m)
+}
+
+/// The tensors of a block of experts' first and second matrices, by its roles.
+fn stacks<'a>(m: &kinds::Moe, roles: &'a [(String, Source)], st: &'a Stored) -> Result<(Stacked<'a>, Stacked<'a>)> {
     let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
     let up_role = if m.expert.gated { "experts_gate_up" } else { "experts_up" };
     let (mut up, mut down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
@@ -645,7 +656,61 @@ fn level_packs(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, leve
         up = up.then(Stacked::stored(find("sink_gate_up"), m.sink, "sink_gate_up", st)?, m.sink, m.experts)?;
         down = down.then(Stacked::stored(find("sink_down"), m.sink, "sink_down", st)?, m.sink, m.experts)?;
     }
-    block_packs(&up, &down, ck, None, m.experts + m.sink, level, m)
+    Ok((up, down))
+}
+
+/// A block's experts at a block level as the host makes them, before any of them is copied to the GPU or pinned: the two matrices' packs (`block_packs`).
+type Made = (Joined, DownHost);
+
+/// The blocks' experts made in order on a thread of their own, a block ahead of the one the loading thread copies (`blocks`): each with its block's number.
+type Ahead = std::sync::mpsc::Receiver<Result<(usize, Made)>>;
+
+/// The blocks of experts `list` (each its place, its kind, its roles) as `block` holds them one after another. Where they are at a block level packed here, the next
+/// block's experts are read and packed while this one's are copied to the GPU or to pinned memory: the same bytes in the same order, one block's more of
+/// the computer's memory at a time, and never beside the last block, when a cache's memory is at its fullest.
+pub fn blocks<'a>(
+    list: impl Iterator<Item = (Ix, &'a kinds::Moe, &'a [(String, Source)])>,
+    hidden: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    h: &Held,
+) -> Result<Vec<Box<dyn MoeBlock>>> {
+    let list: Vec<_> = list.collect();
+    let all = |ahead: Option<&Ahead>| -> Result<Vec<Box<dyn MoeBlock>>> {
+        list.iter()
+            .map(|&(ix, m, roles)| {
+                crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
+                block_of(m, roles, hidden, ck, level, (ix, h), ahead)
+            })
+            .collect()
+    };
+    let packed = matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) && h.hb.is_none() && h.codes.is_none();
+    let v7 = crate::weights::v7_manifest(&ck.dir)?;
+    let (st, saved) = (h.stored.unwrap_or(&PLAIN), h.saved);
+    // (what cannot be asked of a block's tensors is said where the block is loaded, in its own words)
+    let ahead = |m: &kinds::Moe, roles| m.experts_from.is_none() && worth_ahead(m, roles, ck, v7.as_ref(), level, st).unwrap_or(false);
+    if !packed || list.len() < 2 || !list.iter().all(|x| ahead(x.1, x.2)) {
+        return all(None);
+    }
+    let make = |i: usize| -> Result<(usize, Made)> {
+        let (ix, m, roles) = list[i];
+        let made = match saved {
+            Some(s) => s.of_block(ix.moe)?,
+            None => level_packs(m, roles, ck, v7.as_ref(), level, st)?,
+        };
+        Ok((ix.moe, made))
+    };
+    one_ahead(list.len(), make, |rx| all(Some(rx)))
+}
+
+/// Whether a block's experts are to be made ahead of their turn: not where the GPU has both matrices already (src/kept.rs), nor where the computer's free memory
+/// is less than four blocks of them (at a byte a weight, more than any block level takes).
+fn worth_ahead(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, v7: V7, level: Layout, st: &Stored) -> Result<bool> {
+    let ((up, down), e) = (stacks(m, roles, st)?, m.experts + m.sink);
+    let there = |s: &Stacked| crate::kept::has(&crate::kept::name(&ck.dir, || format!("{} experts {}", s.name(), level.name())));
+    let weights = |s: &Stacked| s.dims(ck, v7, e).map(|(r, c)| (e * r * c) as u64);
+    let block = weights(&up)? + weights(&down)?;
+    Ok(!(there(&up) && there(&down)) && crate::offload::host_memory().is_none_or(|free| free / 4 >= block))
 }
 
 /// The experts and the shared expert held in the library's FP8 format as released (src/f8.rs: E4M3 bytes bit for bit, their 128 x 128 block scales), where the
@@ -1402,6 +1467,19 @@ pub fn resident(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &
 /// or at a block level each expert's packs (`block_packs`: relu squared experts' second matrices in a row layout, which the host computes misses from where the
 /// store's mode has it compute). A glyd-v7 directory's packs are read as saved, at its own level (no lossless level of its experts is read).
 pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout, at: Option<(Ix, &Held)>) -> Result<MoeLayer> {
+    held_of(m, roles, hidden, ck, level, at, None)
+}
+
+/// `held`, a block level's experts taken from `ahead` where another thread makes them (`blocks`).
+fn held_of(
+    m: &kinds::Moe,
+    roles: &[(String, Source)],
+    hidden: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    at: Option<(Ix, &Held)>,
+    ahead: Option<&Ahead>,
+) -> Result<MoeLayer> {
     if at.is_some_and(|(_, h)| h.codes.is_some()) {
         return err("a codes pack's experts are the codes block's (`block` at the hummingbird level), not the core's layer");
     }
@@ -1586,9 +1664,19 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     if let Some((_, s)) = saved.filter(|(_, s)| s.layout != level) {
         return err(format!("{}: experts saved at {}, where the stage asks for {}", s.dir.display(), s.layout.name(), level.name()));
     }
-    let blocks = || match saved {
-        Some((ix, s)) => s.read(ix.moe)?.ok_or_else(|| Error(format!("{}: no experts saved of block {}", s.dir.display(), ix.moe))),
-        None => block_packs(&up, &down, ck, v7, e, level, m),
+    let blocks = || -> Result<Made> {
+        let made = match (ahead.zip(at), saved) {
+            (Some((rx, (ix, _))), _) => match rx.recv() {
+                Ok(Ok((moe, made))) if moe == ix.moe => made,
+                Ok(Err(e)) => return Err(e),
+                Ok(Ok((moe, _))) => return err(format!("the experts of block {moe} were made ahead where block {}'s are loaded", ix.moe)),
+                Err(_) => return err(format!("the experts of block {} were not made: the thread that makes them ended", ix.moe)),
+            },
+            (None, Some((ix, s))) => s.of_block(ix.moe)?,
+            (None, None) => block_packs(&up, &down, ck, v7, e, level, m)?,
+        };
+        crate::start::lap(crate::start::READ);
+        Ok(made)
     };
     // (a stage that holds its experts its own way has its layers across the thread's group of GPUs, where it is one's)
     let across = at.and_then(|_| super::tp::slicer());
@@ -1636,7 +1724,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
             if !lossless {
                 let (ju, jd) = blocks()?;
                 let cpu = match &jd {
-                    DownHost::Rows(r) if store.wants_cpu() => Some(rows_half(&ju, r)?),
+                    DownHost::Rows(r) if store.wants_cpu() => Some(|| rows_half(&ju, r)),
                     _ => None,
                 };
                 let (up, down, cache) = crate::tiering::cached_stacks(&ju, &jd, cg.places, store, ix.moe, h.ordinal, cpu)?;
@@ -1812,6 +1900,19 @@ fn own_latent(m: &kinds::Moe) -> Option<&kinds::Latent> {
 /// in the expert cache where the stage has one); at the hummingbird level of a codes pack (`Held::codes`), its experts in the cache's places (src/moe_cb.rs
 /// `CbMoe`: as many places as a layer keeps, every one on the GPU).
 pub fn block(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout, at: (Ix, &Held)) -> Result<Box<dyn MoeBlock>> {
+    block_of(m, roles, hidden, ck, level, at, None)
+}
+
+/// `block`, its experts taken from `ahead` where another thread makes them (`blocks`).
+fn block_of(
+    m: &kinds::Moe,
+    roles: &[(String, Source)],
+    hidden: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    at: (Ix, &Held),
+    ahead: Option<&Ahead>,
+) -> Result<Box<dyn MoeBlock>> {
     let (ix, h) = at;
     // (a bank's reader: its shared expert alone, the bank's router and experts its holder's block's)
     if m.experts_from.is_some() {
@@ -1853,7 +1954,7 @@ pub fn block(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Che
         }
         None => None,
     };
-    let layer = held(m, roles, hidden, ck, level, Some(at))?;
+    let layer = held_of(m, roles, hidden, ck, level, Some(at), ahead)?;
     Ok(match fc {
         Some(fc) => Box::new(Projected { layer, fc }),
         None => Box::new(ResidentMoe(layer)),
@@ -2834,7 +2935,7 @@ mod tests {
             assert_eq!((saved.layout, saved.len()), (level, blocks.len()));
             let mut sum = 0u64;
             for (ix, moe, roles) in &blocks {
-                let (ju, jd) = level_packs(moe, roles, &ck, level, &PLAIN).unwrap();
+                let (ju, jd) = level_packs(moe, roles, &ck, None, level, &PLAIN).unwrap();
                 let (su, sd) = saved.read(ix.moe).unwrap().unwrap();
                 assert_eq!((su.tag, su.tiers, su.experts, su.rows, su.cols), (ju.tag, ju.tiers, ju.experts, ju.rows, ju.cols), "{level:?} block {}", ix.moe);
                 assert!(su.data == ju.data && su.scales == ju.scales && sd.bytes() == jd.bytes(), "{level:?} block {}", ix.moe);

@@ -69,6 +69,8 @@ pub struct Context {
     pub rest: crate::server::sleep::Rest,
     /// The served weights: their version, and whether they are being replaced while the server runs (`--weights-dir`, src/server/weights.rs).
     pub weights: crate::server::weights::Weights,
+    /// Where its last load's time went (src/start.rs).
+    pub start: crate::start::Clock,
     /// The rate this model's prompts ran at on this GPU in tokens a second, as its plan's kept runs measured it (#150: `plan::recorded_prefill`), set where
     /// its server starts: what a first-token target (`ops::Admission::first_token_target`) is read at until the server's own passes have run enough.
     pub recorded_prefill: OnceLock<f64>,
@@ -323,6 +325,7 @@ impl Context {
             pressure: Mutex::new(Pressure::default()),
             rest: Default::default(),
             weights: Default::default(),
+            start: Default::default(),
             recorded_prefill: OnceLock::new(),
             adapters: Default::default(),
             lora_dir: OnceLock::new(),

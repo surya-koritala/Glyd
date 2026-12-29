@@ -2280,6 +2280,7 @@ fn load_part(
     };
     ordered(ks.len(), threads, 2 * threads.max(1), &|i| read(ks[i]), |i, r| {
         crate::status::STATUS.beat();
+        crate::start::lap(crate::start::READ);
         let k = ks[i];
         let mut b = match r {
             Read::Kept => crate::kept::kept_pack(&names[k])?.ok_or_else(|| Error(format!("{}: no longer kept", names[k])))?,
@@ -2306,6 +2307,7 @@ fn load_part(
             b.tp_rows = d.mats[k].rows;
         }
         packed[k] = Some(b);
+        crate::start::lap(crate::start::COPY);
         Ok(())
     })?;
     // ponytail: a matrix another stage holds is an empty dense one here (never multiplied by); a Mat variant of its own if one is ever read by mistake
@@ -2415,7 +2417,9 @@ fn load_part(
             }
         })
         .collect::<Result<_>>()?;
+    crate::start::lap(crate::start::COPY);
     let moe = experts(&ck, layout)?;
+    crate::start::lap(crate::start::COPY);
     let mixes = if crate::mix_parts::plain::own_values(dev) && !rows::exact() { mix_values(&ck, &d, v7.is_some(), want)? } else { Default::default() };
     Part::from_loaded(d, Loaded { mats, small, small_sc, moe, ram, host, mixes, ..Loaded::default() }, rows, out)
 }
@@ -3603,6 +3607,7 @@ impl Dyn {
             ));
         }
         let dev = Dev::new(o.device)?;
+        crate::start::lap(crate::start::KERNELS);
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(16));
         // (the layout by the packed matrices' bytes and what is held beside them: the matrices held as saved, the small tensors as their operations read them)
         let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
