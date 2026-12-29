@@ -346,9 +346,7 @@ fn refused(path: &Path) -> Option<String> {
         Ok(t) => t,
         Err(e) => return Some(unreadable(&e)),
     };
-    let quant = std::fs::read_to_string(path.join("hf_quant_config.json")).ok().and_then(|t| crate::json::parse(&t).ok());
-    let form = crate::json::parse(&text).ok().map(|c| crate::quantized::scheme_of(&c, quant.as_ref(), &name));
-    form.and_then(Result::err).or_else(|| crate::support::family(&text, &name).err()).map(|r| r.what)
+    crate::quantized::refused_dir(path, &name).or_else(|| crate::support::family(&text, &name).err()).map(|r| r.what)
 }
 
 /// A reason in one line, of a length a table's last column has.

@@ -23,7 +23,7 @@ HF_HUB_CACHE=/data/models glyd serve ORG/NAME        # what vLLM had as --downlo
 | vLLM | Glyd |
 | :--- | :--- |
 | `vllm serve MODEL` | `glyd serve MODEL` |
-| `vllm chat` | `glyd run MODEL` |
+| `vllm chat` | the chat page at the server's address, or `glyd run MODEL`, which needs no server |
 | `vllm run-batch -i IN -o OUT --model MODEL` | `glyd batch MODEL IN OUT` |
 | `vllm bench` | `glyd bench` |
 
