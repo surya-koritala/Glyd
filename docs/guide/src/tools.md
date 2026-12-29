@@ -438,6 +438,9 @@ called through each of its connections. `run.sh`'s checks and Open WebUI's ran a
 ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients)). Open WebUI runs a tool and asks for the
 reply in a chat of its own page; to a caller of its API it hands the model's call, which is what the check sees.
 
+A tool that is not here: [how to add its check](https://github.com/surya-koritala/Glyd/blob/main/tests/clients/README.md). A tool that does not work:
+[tell us what it sent and what it got](https://github.com/surya-koritala/Glyd/issues/new?template=tool_bug.yml).
+
 `tiny_check.py` is what the GPU job runs against a small random model made there. Its words are random characters, so it checks what a client can rely on whatever the
 weights write: the OpenAI, Anthropic, Ollama and LangChain clients, and the two agent frameworks above, each through a forced tool call, the tool run with its arguments,
 the result sent back and the model's reply. The tool each is given is the schema its call is checked against, which the check reads off the request the framework sent, so a

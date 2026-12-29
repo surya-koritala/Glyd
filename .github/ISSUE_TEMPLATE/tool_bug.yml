@@ -1,0 +1,56 @@
+name: A tool does not work with Glyd
+description: A chat app, coding agent, editor or library that speaks the OpenAI, Anthropic or Ollama API fails against a Glyd server.
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        How each tool is set up: https://github.com/surya-koritala/Glyd/blob/main/docs/guide/src/tools.md, or `glyd connect` for the list and `glyd connect TOOL` for one tool. Take your API keys, and anything private in a prompt, out of what you paste.
+  - type: input
+    id: tool
+    attributes:
+      label: The tool and its version
+      description: With a link to it if it is not a well-known one.
+    validations:
+      required: true
+  - type: input
+    id: glyd
+    attributes:
+      label: Glyd's version and your system
+      description: The output of `glyd --version`, your operating system and your GPU.
+    validations:
+      required: true
+  - type: textarea
+    id: server
+    attributes:
+      label: How the server was started
+      description: The command and the model, as typed.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: How the tool is set up
+      description: Its settings for Glyd, or the `glyd connect` command you used.
+    validations:
+      required: true
+  - type: textarea
+    id: sent
+    attributes:
+      label: What it sent
+      description: The request, if you have it. Many tools print it with a debug or verbose option. Without it, say what you did in the tool, step by step.
+      render: json
+  - type: textarea
+    id: got
+    attributes:
+      label: What it got
+      description: The server's answer or its error, what the tool showed, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The server's log
+      description: The last lines that `glyd serve` printed.
+      render: shell
