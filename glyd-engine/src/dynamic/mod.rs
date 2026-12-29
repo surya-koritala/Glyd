@@ -4242,7 +4242,7 @@ impl Dyn {
             one,
             share: 1.0,
             planned: None,
-            seqs_most: rows::HEAD_ROWS,
+            seqs_most: rows::HEAD_ROWS.max(crate::sched::most_users()),
             planned_guesses: None,
             ctx,
             split_rows: rows_out,

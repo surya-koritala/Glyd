@@ -1996,6 +1996,11 @@ pub fn draw_row_again(be: &mut dyn Rows, row: usize, s: &mut Sampler) -> Result<
 /// The most sequences a step runs at once (the rows of a pass's head), on slots or on pages.
 pub const MAX_USERS: usize = 64;
 
+/// The most sequences a server takes: `MAX_USERS`, or in a development build what GLYD_ENGINE_MOST_USERS says, up to 256, the rows a step's head has at most (`dynamic::BLOCK_ROWS`): to time a server of more.
+pub fn most_users() -> usize {
+    crate::tune!("GLYD_ENGINE_MOST_USERS").and_then(|n| n.parse().ok()).map_or(MAX_USERS, |n: usize| n.clamp(1, crate::dynamic::BLOCK_ROWS))
+}
+
 /// Times a sequence's step may be taken back for a lost block before it ends with an error (the extra memory is shared: one that is still lost after this many waits does not fit it).
 pub const MAX_TRIES: u32 = 6;
 
@@ -2649,8 +2654,8 @@ impl<B: ModelStep> Sched<B> {
         let slots = be.slots();
         let pager = Pager::new(if slots.is_some() { 0 } else { be.pages() });
         let users = match slots {
-            Some(k) => users.min(k).clamp(1, MAX_USERS),
-            None => users.clamp(1, MAX_USERS),
+            Some(k) => users.min(k).clamp(1, most_users()),
+            None => users.clamp(1, most_users()),
         };
         let eos = be.eos();
         // (the host store: room for the step's images where it swaps, none for blocks by name until the tier is on, `host_tier`)
