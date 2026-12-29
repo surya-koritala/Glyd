@@ -1316,6 +1316,10 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "1 while the server drains (SIGTERM): it takes no new request and lets those in flight end.",
         &one(u8::from(s.life.draining())),
     );
+    if let Some(front) = rt.render.get() {
+        let lines: Vec<_> = front.up().iter().enumerate().map(|(i, up)| (format!("{{engine=\"{}\"}}", i + 1), u8::from(*up).to_string())).collect();
+        family(&mut o, "glyd_render_engine_up", "gauge", "1 while the engine of glyd render (its place in --engine) is reached and in use, else 0.", &lines);
+    }
     if s.engine {
         // (#451: `server::sleep`)
         let (now, (sleeps, wakes)) = (rt.rest.now(), rt.rest.counts());

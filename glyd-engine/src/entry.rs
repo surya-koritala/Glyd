@@ -38,6 +38,7 @@ pub const COMMANDS: &[&str] = &[
     "fit",
     "rangeworker",
     "broker",
+    "render",
     "keeper",
     "weightkeeper",
     "backend",
@@ -245,6 +246,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("serve") => std::process::exit(crate::cli::serve(&a)),
         // which servers hold which pack, for machines that load it from them (src/broker.rs)
         Some("broker") => std::process::exit(crate::broker::cmd(&a)),
+        // the server of `serve` with its engines in other processes (src/server/render.rs)
+        Some("render") => std::process::exit(crate::cli::render(&a)),
         // the weights kept between servers, and the process that keeps them (`serve --keep-weights` starts it)
         Some("keeper") => std::process::exit(crate::kept::cmd(&a)),
         Some("weightkeeper") => std::process::exit(crate::kept::run(&a)),

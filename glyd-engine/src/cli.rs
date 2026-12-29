@@ -33,6 +33,10 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `glyd render` (src/cli/render.rs).
+mod render;
+pub use render::render;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Ctrl-C: it stops the answer being written (and returns to the prompt) where a reply is running, else it leaves.
@@ -656,7 +660,7 @@ fn status_file(a: &Args) {
 // ---- run and serve --------------------------------------------------------------------------------------------------------------------------------
 
 /// The API key: --api-key, else GLYD_API_KEY or VLLM_API_KEY (the variable is the safer: a flag is in the process list).
-fn api_key(a: &Args) -> Option<String> {
+pub(crate) fn api_key(a: &Args) -> Option<String> {
     key_of(a.flag("api-key"), &|k| std::env::var(k).ok())
 }
 
@@ -1855,6 +1859,12 @@ pub fn serve(a: &Args) -> i32 {
     // socket where there is none, or beside what it does not go with)
     if let Err(r) = unix_check(a).and_then(|_| access_check(a)).and_then(|_| tls_check(a)) {
         return fail(&ui, &r);
+    }
+    // (the routes glyd render asks by: refused where the address and the key do not allow them)
+    if a.has("engine-api") {
+        if let Err(r) = server::tokens::begin(a) {
+            return fail(&ui, &r);
+        }
     }
     // (and a chat template file that does not parse, or a default for it that is not one)
     if let Err(r) = template_check(a) {
@@ -4434,13 +4444,7 @@ struct Ready<'a> {
 fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, r: &Ready) -> Done<Loaded> {
     let Ready { name, family, served, dir, c, .. } = *r;
     let tok = Tok::load_with(dir, c).map_err(cannot)?;
-    // (DeepSeek-V4's and Kimi-K3's releases have their chat formats in Python alone: ours as templates)
-    let own = match family {
-        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
-        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
-        _ => None,
-    };
-    let chat = Chat::serving(dir, own, template_file(a)).map_err(cannot)?;
+    let chat = Chat::serving(dir, own_template(Some(family)), template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -4607,6 +4611,15 @@ fn follow(a: &Args, p: &crate::dynamic::span::Place, ui: &RefCell<Ui>) -> Done<(
         let code = if e.sticky() { crate::ui::DEVICE_LOST } else { 1 };
         Refusal { code, ..cannot(e.msg) }
     })
+}
+
+/// Our chat template for a family whose releases have none: DeepSeek-V4's and Kimi-K3's have their chat formats in Python alone.
+fn own_template(family: Option<&str>) -> Option<&'static str> {
+    match family? {
+        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
+        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
+        _ => None,
+    }
 }
 
 /// The engine of a dynamic-route plan from the directory `dir` (src/dynamic/split.rs `open_plan`: it loads what the plan says), the flags' copy-or-compute policy

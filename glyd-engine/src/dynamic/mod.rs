@@ -76,20 +76,21 @@ pub(crate) use rows::exact_way_is;
 pub(crate) use rows::pool_blocks;
 pub(crate) use rows::seq_blocks;
 pub use rows::set_exact;
+pub(crate) use rows::set_media_off;
 pub use rows::size_by_free_memory;
 #[cfg(all(test, feature = "dev"))]
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
 pub(crate) use rows::BLOCK_ROWS;
+#[cfg(target_os = "macos")]
+pub(crate) use rows::MEDIA_OFF_EXACT;
 pub(crate) use rows::{
     by_cost_asked, free_sized, guess_rows, layer_rooms, marks_kept, one_sequence_op, stage_holds, takes_every_guess, twelve_bit_rings, unplanned, HeadRoom,
     SeqRoom, StepRoom,
 };
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{longer_pass, ExpertRow};
-#[cfg(target_os = "macos")]
-pub(crate) use rows::{set_media_off, MEDIA_OFF_EXACT};
 mod held_rows;
 pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]

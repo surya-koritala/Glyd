@@ -133,6 +133,18 @@ curl -s http://127.0.0.1:8000/v1/audio/transcriptions -F file=@talk.mp3 -F langu
 WAV, FLAC, MP3, Ogg, M4A and AAC files are read. `/v1/audio/translations` writes the same in English. A model that reads no audio refuses the request and says
 what to serve. These routes have not been run with a release on a GPU yet; [the API reference](api.md) has their fields and bounds (Speech to text).
 
+## The API on one machine, the model on another
+
+New. `glyd render` answers the same API without a model or a GPU of its own: it turns requests into tokens, sends those to one or more engines, and turns
+the tokens that come back into text, tool calls and reasoning.
+
+```bash
+GLYD_API_KEY=ENGINES-KEY glyd serve MODEL --engine-api --host 10.0.0.5     # on the machine with the GPU
+GLYD_ENGINE_KEY=ENGINES-KEY glyd render --engine http://10.0.0.5:8000      # anywhere
+```
+
+Both must be the same release of Glyd. Images, audio and LoRA adapters do not go through it yet. [The API reference](api.md) has the rest.
+
 ## The full reference
 
 Every field the server reads, refuses or ignores, the states from loading to failed, the exit codes and the status file are in

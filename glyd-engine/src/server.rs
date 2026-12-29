@@ -69,6 +69,8 @@ pub mod kvwire;
 pub mod logs;
 mod overflow;
 pub(crate) mod platforms;
+/// `glyd render`: this server with its engines somewhere else (src/server/render.rs).
+pub mod render;
 mod responses;
 /// Speech to text over OpenAI's routes (src/server/speech.rs), which the service passes to the model that the form names.
 pub(crate) mod speech;
@@ -76,6 +78,8 @@ pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// The token-level routes `glyd render` asks an engine by, and their wire (src/server/tokens.rs).
+pub mod tokens;
 mod toolrun;
 /// Memory freed after requests given back to the system once the server is idle (src/server/trim.rs).
 pub(crate) mod trim;
@@ -804,6 +808,7 @@ fn status_text(code: u16) -> &'static str {
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -5102,6 +5107,7 @@ fn counted(method: &str, path: &str) -> bool {
                 | "/pooling"
                 | "/encode"
                 | GENERATE
+                | tokens::GENERATE
         ) || RANK_PATHS.contains(&path)
             || speech::PATHS.contains(&path)))
         || path.starts_with("/api/")
@@ -5149,8 +5155,10 @@ fn decodes(path: &str) -> bool {
 fn generates(method: &str, path: &str, platform: Option<&platforms::Route>) -> bool {
     platform.is_some_and(platforms::Route::generates)
         || method == "POST"
-            && (matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
-                || speech::PATHS.contains(&path))
+            && (matches!(
+                path,
+                "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE | tokens::GENERATE
+            ) || speech::PATHS.contains(&path))
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
@@ -5573,22 +5581,42 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 afar::ready(front, &mut *s, &cors)
             }
         }
+        ("GET" | "HEAD", "/ready") if ctx.rt.engineless() => {
+            respond_with(&mut *s, 503, "application/json", &retry_headers(&cors, 503, ""), b"{\"status\":\"no_engine\",\"message\":\"no engine is reached\"}")
+        }
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
-        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() => {
+        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() || ctx.rt.engineless() => {
             respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
         }
         ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
         ("GET", "/v2") => respond_with(&mut *s, 200, "application/json", &cors, kserve_metadata().as_bytes()),
         ("GET", "/metrics") => {
-            let ready = !loading.load(Ordering::Relaxed);
+            let ready = !loading.load(Ordering::Relaxed) && !ctx.rt.engineless();
             let text = crate::ops::render_of(&ctx.rt, &crate::ops::State { model: name, ready, life, engine: true });
             respond_with(&mut *s, 200, crate::ops::CONTENT_TYPE, &cors, text.as_bytes())
         }
         ("GET", "/stats") => respond_with(&mut *s, 200, "application/json", &cors, crate::sched::stats_json_of(&ctx.rt).as_bytes()),
         // (the build's version, with no key, as /health is: what a script asks before it knows the key; vLLM's route)
         ("GET" | "HEAD", "/version") => respond_with(&mut *s, 200, "application/json", &cors, version_json().as_bytes()),
+        // (`glyd render`'s two: off unless the operator turned them on, and what an engine that is loading or draining is, is said before a front pairs with it)
+        (m, p) if tokens::is_path(p) => {
+            let (want, on) = (if p == tokens::HELLO { "GET" } else { "POST" }, ctx.rt.engine_api.load(Ordering::Relaxed));
+            let not_now = p == tokens::HELLO && (loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired());
+            let refusal = match () {
+                _ if !on => Some((404, tokens::OFF)),
+                _ if m != want => Some((405, "method not allowed")),
+                _ if not_now => Some((503, "the engine takes no requests now: it is loading or shutting down")),
+                _ => None,
+            };
+            if let Some((code, why)) = refusal {
+                return respond_with(&mut *s, code, "application/json", &retry_headers(&cors, code, why), error_body(why, code).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
         // (a development build's GLYD_PROF=1: the executor's GPU time by operation and its steps' host time (src/dynamic/prof.rs); ?reset=1 starts the figures again)
         ("GET", "/v1/glyd/prof") if crate::dynamic::prof::on() => {
             let reset = req.path.split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv == "reset=1"));
@@ -6509,6 +6537,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 afar::as_client(&sh, &req, || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
+                    Some(p) if tokens::is_path(p) => tokens::handle(&sh, &tx, s, &req, p),
                     Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),

@@ -49,6 +49,8 @@ pub struct Tok {
     plain: std::sync::OnceLock<Option<Tokenizer>>,
     /// The pieces of the chats' prompts read before (`encode_turns`).
     turns: turns::Turns,
+    /// The digest of the tokens' bytes (`digest`), made at the first ask, with the width it was made for.
+    digest: std::sync::OnceLock<(usize, std::result::Result<String, String>)>,
 }
 
 impl Tok {
@@ -111,6 +113,7 @@ impl Tok {
             segmented,
             plain: std::sync::OnceLock::new(),
             turns: Default::default(),
+            digest: std::sync::OnceLock::new(),
         })
     }
 
@@ -171,6 +174,26 @@ impl Tok {
                 crate::constrain::Grammars::with_tokenizer(bytes, &self.ends, vocab, tokenize).map(std::sync::Arc::new)
             })
             .clone()
+    }
+
+    /// What tells whether two processes mean the same tokens by the same ids: the SHA-256 of every token's bytes (`token_bytes`) in the order of the ids, as
+    /// wide as the model's rows (`vocab`), each with its length before it. Of the tokenizer as it was read, so that two copies of a model's files give one.
+    pub fn digest(&self, vocab: usize) -> std::result::Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let make = || {
+            let mut h = Sha256::new();
+            for b in self.token_bytes(vocab)? {
+                h.update((b.len() as u64).to_le_bytes());
+                h.update(&b);
+            }
+            Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        };
+        let (width, kept) = self.digest.get_or_init(|| (vocab, make()));
+        if *width == vocab {
+            kept.clone()
+        } else {
+            make()
+        }
     }
 
     /// Each token's bytes (as the text a model that chose it writes has them), the special tokens (the ones marked so, `<|im_end|>`) with the marker toktrie puts before their names: they are not text, and no grammar

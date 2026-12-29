@@ -150,6 +150,8 @@ Flags:
 .br
 \-\-enable\-log\-requests
 .br
+\-\-engine\-api
+.br
 \-\-exact\-replies
 .br
 \-\-expert\-copies N
@@ -788,6 +790,125 @@ Flags:
 .br
 \-\-port N
 .TP
+.B glyd render [MODEL] \-\-engine URL[,URL...]
+Serve the API of glyd serve with the model running in other processes: the text here, the tokens there.
+.br
+New. A server with the routes of glyd serve (OpenAI's, Anthropic's, the Responses API) that loads no model and needs no GPU: it holds the tokenizer, the chat template and the readers of tool calls and reasoning, and sends each request's token ids to an engine, a glyd serve MODEL \-\-engine\-api of the same release and the same model; another is refused by name. With several engines each request goes to the one that runs the fewest of this server's. MODEL (a folder, or a name on the Hub) is left out where the engine says which it serves; the small files alone are downloaded. The engines' key is given as GLYD_ENGINE_KEY; a client's own key is not passed on. Images, audio and LoRA adapters are refused here. The config file and the flags' variables are not read. docs/serve\-api.md says the rest.
+.br
+Flags:
+.br
+\-\-access\-log
+.br
+\-\-allowed\-hosts LIST
+.br
+\-\-allowed\-origins LIST
+.br
+\-\-api\-key KEY
+.br
+\-\-chat\-template FILE
+.br
+\-\-chat\-template\-kwargs JSON
+.br
+\-\-drain\-delay SECS
+.br
+\-\-drain\-timeout SECS
+.br
+\-\-enable\-force\-include\-usage
+.br
+\-\-enable\-log\-outputs
+.br
+\-\-enable\-log\-requests
+.br
+\-\-fingerprint\-mode MODE
+.br
+\-\-fingerprint\-value TEXT
+.br
+\-\-frequency\-penalty X
+.br
+\-\-host ADDRESS
+.br
+\-\-insecure\-no\-auth
+.br
+\-\-ipv6\-share\-prefix BITS
+.br
+\-\-key\-policy JSON
+.br
+\-\-max\-body\-bytes N
+.br
+\-\-max\-body\-bytes\-per\-address N
+.br
+\-\-max\-concurrent\-requests N
+.br
+\-\-max\-connections\-per\-address N
+.br
+\-\-max\-in\-flight N
+.br
+\-\-max\-log\-len N
+.br
+\-\-max\-logprobs N
+.br
+\-\-metrics\-no\-auth
+.br
+\-\-min\-p X
+.br
+\-\-min\-read\-rate BYTES
+.br
+\-\-no\-think
+.br
+\-\-offline
+.br
+\-\-port N
+.br
+\-\-presence\-penalty X
+.br
+\-\-reasoning\-budget N
+.br
+\-\-reasoning\-budget\-message TEXT
+.br
+\-\-reasoning\-effort\-map JSON
+.br
+\-\-repetition\-penalty X
+.br
+\-\-responses\-store N
+.br
+\-\-responses\-store\-bytes N
+.br
+\-\-responses\-store\-ttl TIME
+.br
+\-\-return\-tokens\-as\-token\-ids
+.br
+\-\-samplers LIST
+.br
+\-\-scheduling\-policy POLICY
+.br
+\-\-served\-model\-name NAME[,NAME...]
+.br
+\-\-sse\-keep\-alive\-interval SECS
+.br
+\-\-stream\-interval N
+.br
+\-\-temperature X
+.br
+\-\-tls\-cert FILE
+.br
+\-\-tls\-client\-auth MODE
+.br
+\-\-tls\-client\-ca FILE
+.br
+\-\-tls\-handshakes\-per\-address N
+.br
+\-\-tls\-key FILE
+.br
+\-\-tool\-strict LEVEL
+.br
+\-\-top\-k N
+.br
+\-\-top\-p X
+.br
+\-\-write\-deadline\-max SECS
+.br
+\-\-engine URL[,URL...]: the engines, each by its scheme, host and port (http://10.0.0.5:8000): glyd serve started with \-\-engine\-api
+.TP
 .B glyd keeper [stop]
 The weights kept on the GPUs between servers (glyd serve \-\-keep\-weights MINUTES); stop lets them go.
 .br
@@ -1345,6 +1466,9 @@ a line on the standard error with each answer's body (the users' text: replies, 
 .B \-\-enable\-log\-requests
 a line on the standard error with each request's body (the users' text: prompts, messages), its first \-\-max\-log\-len characters; never a header (vLLM's flag)
 .TP
+.B \-\-engine\-api
+answer glyd render: the token\-level routes it sends its requests to, GET /v1/glyd/engine and POST /v1/glyd/engine/generate, guarded by the server's key; an address other computers reach needs that key or \-\-tls\-client\-auth required, whatever else is given
+.TP
 .B \-\-exact\-replies
 a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
 .TP
@@ -1700,6 +1824,9 @@ not supported (glyd supports MODEL: the engine does not run it)
 .TP
 .B GLYD_API_KEY
 The API key that guards /v1 of glyd serve and the service.
+.TP
+.B GLYD_ENGINE_KEY
+The key glyd render asks its engines with.
 .TP
 .B GLYD_CACHE
 Where packed models are kept.

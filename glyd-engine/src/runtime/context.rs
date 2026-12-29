@@ -89,6 +89,10 @@ pub struct Context {
     pub afar: OnceLock<crate::server::afar::Front>,
     /// The tool servers whose tools this server offers the model and runs itself (the config file's `[mcp]`, src/mcp.rs); unset: none.
     pub tools: OnceLock<Arc<crate::mcp::Set>>,
+    /// The engines the replies' tokens come from, for `glyd render` (src/server/render.rs); unset: the scheduler's.
+    pub render: OnceLock<crate::server::render::Front>,
+    /// Whether this server answers `glyd render` (`--engine-api`: src/server/tokens.rs); off unless the operator turns it on.
+    pub engine_api: std::sync::atomic::AtomicBool,
 }
 
 /// A page's route picked by the model's router (`sched::ModelStep::look`), asked from a request's thread: done when it returns.
@@ -322,6 +326,8 @@ impl Context {
             users: Default::default(),
             afar: OnceLock::new(),
             tools: OnceLock::new(),
+            render: OnceLock::new(),
+            engine_api: Default::default(),
         })
     }
 
@@ -342,6 +348,11 @@ impl Context {
             return Some(tokens as f64 * 1e9 / ns as f64);
         }
         self.recorded_prefill.get().copied()
+    }
+
+    /// Whether this is `glyd render` with none of its engines reached: it is not ready.
+    pub fn engineless(&self) -> bool {
+        self.render.get().is_some_and(|f| !f.ready())
     }
 
     /// The bounds of the model's requests (`admission`): the operator's, else the defaults.
