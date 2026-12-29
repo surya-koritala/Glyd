@@ -57,8 +57,8 @@ impl AdminListener {
         #[cfg(windows)]
         let listener = windows_listener(&capability, "D:P(A;;GA;;;OW)")?;
         let mut file = directory.create("admin.cap")?;
+        // (not synced: it is this process's alone, and the next one takes away what is left of it)
         file.write_all(&capability)?;
-        file.sync_all()?;
         listener.set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)?;
         Ok(Self {
             listener,

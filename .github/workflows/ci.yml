@@ -1600,10 +1600,12 @@ jobs:
         run: |
           cd fuzz
           # (debug assertions and overflow checks on: the default)
+          # (cargo-fuzz compiles each crate as one unit unless told otherwise, and the engine with the sanitizer as one unit takes more than the 12 GB of
+          # a PC runner: in sixteen it does not)
           if [ "$EVERYTHING" = true ]; then
-            cargo "+$NIGHTLY" fuzz build
+            CARGO_BUILD_JOBS=4 cargo "+$NIGHTLY" fuzz build --codegen-units 16
           else
-            for t in $NAMES; do cargo "+$NIGHTLY" fuzz build "$t"; done
+            for t in $NAMES; do CARGO_BUILD_JOBS=4 cargo "+$NIGHTLY" fuzz build --codegen-units 16 "$t"; done
           fi
       - name: Binaries
         env:

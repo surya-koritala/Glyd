@@ -3,6 +3,7 @@
 what is checked is what a client can rely on whatever the weights write: the shape of every reply and stream, the counts, the usage, and what a grammar holds: a JSON schema's document and a forced tool call's arguments
 are valid (checked against the schema, its required keys too), through the OpenAI SDK (chat, Responses), the Anthropic SDK, the `ollama` library, LangChain's three chat models, and two agent frameworks: the OpenAI Agents SDK
 (on chat completions and on Responses) and LlamaIndex's FunctionAgent (a forced call, its result, and the model's reply).
+A gateway and more frameworks, each in an environment of its own where it needs one: frameworks_check.py (LiteLLM's proxy, LangGraph, PydanticAI), crewai_check.py and ai_sdk_check.mts, run by scripts/ci_serve_frameworks.sh.
 
     pip install openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
     python3 tests/clients/tiny_check.py http://127.0.0.1:8238 [--seed N] [--only NAME] [--key-file FILE] [--cluster]

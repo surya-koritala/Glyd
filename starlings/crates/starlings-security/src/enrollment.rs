@@ -1,5 +1,5 @@
 use crate::{Error, MAX_RECORD, Result, decode, hash, now, receive, send, transport};
-use private_fs::PrivateDir;
+use private_fs::{Durability, PrivateDir};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
@@ -102,25 +102,17 @@ impl Identity {
             .to_vec())
     }
     pub fn save(&self, directory: &PrivateDir, name: &str) -> Result<()> {
-        create_record(
-            directory,
-            name,
-            &SavedIdentity {
-                version: Version,
-                member: self.member.clone(),
-                key: self.key.serialize_der(),
-            },
-        )
+        create_record(directory, name, &self.saved())
+    }
+    fn saved(&self) -> SavedIdentity {
+        SavedIdentity {
+            version: Version,
+            member: self.member.clone(),
+            key: self.key.serialize_der(),
+        }
     }
     pub(crate) fn replace_file(&self, directory: &PrivateDir, name: &str) -> Result<()> {
-        directory.write_atomic_durable(
-            name,
-            &serde_json::to_vec(&SavedIdentity {
-                version: Version,
-                member: self.member.clone(),
-                key: self.key.serialize_der(),
-            })?,
-        )?;
+        directory.write_atomic_durable(name, &serde_json::to_vec(&self.saved())?)?;
         Ok(())
     }
     pub fn load(directory: &PrivateDir, name: &str) -> Result<Self> {
@@ -508,12 +500,40 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE invitations (hash TEXT PRIMARY KEY
             CREATE TABLE clock (id INTEGER PRIMARY KEY CHECK(id=1), observed INTEGER NOT NULL);
             INSERT INTO clock VALUES (1,0);";
 
+/// A node on the coordinator's own machine, a member from the cluster's first moment, and what it
+/// may do: approved by the operator who makes the cluster there.
+pub struct OwnNode {
+    pub role: Role,
+    pub scopes: Vec<crate::Scope>,
+}
+
 impl Authority {
     pub fn create(path: &Path) -> Result<Self> {
         Self::create_observed(path, |_| {})
     }
     /// Reports fixed operation names only. The observer must not block or reenter creation.
-    pub fn create_observed(path: &Path, mut phase: impl FnMut(&'static str)) -> Result<Self> {
+    pub fn create_observed(path: &Path, phase: impl FnMut(&'static str)) -> Result<Self> {
+        Self::create_with(path, &[], phase).map(|(authority, _)| authority)
+    }
+    /// `create`, with the nodes of this machine as members and their permissions, in the one
+    /// transaction that makes the database: all of them are members, or there is no cluster. Their
+    /// identities are in the order of `own`, and are not saved yet (`save_own`).
+    ///
+    /// `ready.json` is written last, once all before it is on disk, and nothing opens a directory
+    /// without it: what is before it is synced once, and in no order of its own.
+    pub fn create_with(
+        path: &Path,
+        own: &[OwnNode],
+        mut phase: impl FnMut(&'static str),
+    ) -> Result<(Self, Vec<Identity>)> {
+        let refused = |node: &OwnNode| {
+            node.role == Role::Coordinator
+                || node.scopes.len() > crate::authorization::MAX_SCOPES
+                || (node.scopes.iter()).any(|s| s.action == crate::Action::Control)
+        };
+        if own.len() > 8 || own.iter().any(refused) {
+            return Err(Error::Denied);
+        }
         phase("directory_open");
         let directory = match PrivateDir::open(path) {
             Ok(directory) => directory,
@@ -526,10 +546,7 @@ impl Authority {
         };
         // Exclusive creation refuses to overwrite any prior authority, including partial init.
         phase("enrollment_create");
-        let enrollment = directory.create("enrollment.sqlite")?;
-        phase("enrollment_sync");
-        enrollment.sync_all()?;
-        drop(enrollment);
+        drop(directory.create("enrollment.sqlite")?);
         phase("root_key");
         let key = KeyPair::generate()?;
         let mut ca_params = CertificateParams::default();
@@ -544,7 +561,8 @@ impl Authority {
         phase("root_certificate");
         let ca = ca_params.self_signed(&key)?.der().to_vec();
         phase("authority_publish");
-        create_record(
+        // (its name in the directory is synced with the coordinator's file)
+        create_record_with(
             &directory,
             "authority.json",
             &SavedAuthority {
@@ -552,6 +570,7 @@ impl Authority {
                 ca: ca.clone(),
                 key: key.serialize_der(),
             },
+            Durability::Data,
         )?;
         let issuer = Issuer::new(ca_params, key);
         let cluster = uuid::Uuid::new_v4()
@@ -568,19 +587,45 @@ impl Authority {
             .to_vec();
         phase("coordinator_publish");
         identity.save(&directory, "coordinator.json")?;
+        let mut nodes = Vec::new();
+        for node in own {
+            let mut own = Identity::generate(cluster)?;
+            own.member.role = node.role;
+            own.member.certificate = certificate_params(&own.member)?
+                .signed_by(&own.key, &issuer)?
+                .der()
+                .to_vec();
+            nodes.push(own);
+        }
         phase("database_open");
         let database = open_database(path, &directory)?;
+        // (a database that nothing opens before `ready.json` has nothing to go back to: no journal,
+        // and the commit still syncs the file. Its later connections keep one, `open_database`)
+        database.execute_batch("PRAGMA journal_mode=OFF;")?;
         phase("database_schema");
         let transaction = database.unchecked_transaction()?;
         transaction.execute_batch(SCHEMA)?;
+        transaction.execute_batch(crate::authorization::SCHEMA)?;
+        transaction.execute_batch(crate::registry::SCHEMA)?;
         phase("member_insert");
-        transaction.execute(
-            "INSERT INTO members VALUES (?1,?2)",
-            (
-                identity.node().to_string(),
-                serde_json::to_vec(&identity.member)?,
-            ),
-        )?;
+        for identity in std::iter::once(&identity).chain(&nodes) {
+            transaction.execute(
+                "INSERT INTO members VALUES (?1,?2)",
+                (
+                    identity.node().to_string(),
+                    serde_json::to_vec(&identity.member)?,
+                ),
+            )?;
+        }
+        for (identity, node) in nodes.iter().zip(own) {
+            transaction.execute(
+                "INSERT INTO grants VALUES (?1,?2)",
+                (
+                    identity.node().to_string(),
+                    serde_json::to_vec(&node.scopes)?,
+                ),
+            )?;
+        }
         transaction.commit()?;
         phase("ready_publish");
         create_record(&directory, "ready.json", &Version)?;
@@ -589,13 +634,52 @@ impl Authority {
         phase("access_open");
         let access = crate::authorization::Access::open(path, identity.cluster())?;
         phase("finished");
-        Ok(Self {
+        let authority = Self {
             directory,
             access,
             ca,
             issuer,
             identity,
-        })
+        };
+        Ok((authority, nodes))
+    }
+    /// What a node of this machine (`create_with`) needs to run, on disk when this returns: its
+    /// identity, and this coordinator with its address and `release`, as a joined node keeps them.
+    /// No invitation was made for it: the one that is kept names a token this authority never had,
+    /// and has ended.
+    pub fn save_own(
+        &self,
+        directory: &PrivateDir,
+        identity: &Identity,
+        endpoint: SocketAddr,
+        release: &str,
+    ) -> Result<()> {
+        let mut token = [0; 32];
+        SystemRandom::new()
+            .fill(&mut token)
+            .map_err(|_| Error::Crypto)?;
+        let release = Some(release.to_owned());
+        if endpoint.port() == 0 || !release_ok(&release) {
+            return Err(Error::Invalid);
+        }
+        let bootstrap = Invitation {
+            version: Version,
+            endpoint,
+            coordinator: self.identity.member.clone(),
+            ca: self.ca.clone(),
+            token,
+            expires: now()?,
+            release,
+        };
+        bootstrap.verify_identity(identity)?;
+        // (its name in the directory is synced with the file after it)
+        create_record_with(
+            directory,
+            "identity.json",
+            &identity.saved(),
+            Durability::Data,
+        )?;
+        create_record(directory, "bootstrap.json", &bootstrap)
     }
     pub fn open(path: &Path) -> Result<Self> {
         let directory = PrivateDir::open(path)?;
@@ -930,12 +1014,22 @@ pub(crate) fn create_record(
     name: &str,
     value: &impl Serialize,
 ) -> Result<()> {
+    create_record_with(directory, name, value, Durability::Full)
+}
+/// `create_record`: with `Durability::Data` the file's contents are on disk when it returns, and
+/// its name is with the next `Full` one of the same directory.
+fn create_record_with(
+    directory: &PrivateDir,
+    name: &str,
+    value: &impl Serialize,
+    durability: Durability,
+) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_RECORD {
         return Err(Error::Invalid);
     }
     directory.create(name)?;
-    directory.write_atomic_durable(name, &bytes)?;
+    directory.write_atomic_with_durability(name, &bytes, durability)?;
     Ok(())
 }
 pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
@@ -1027,6 +1121,64 @@ pub(crate) mod tests {
         }
         drop(authority);
         Authority::open(&path).unwrap();
+    }
+
+    /// The nodes of the coordinator's machine are members from the first moment, with what they may
+    /// do and no more, by the authority as it is opened again; what they keep enrolls nobody.
+    #[test]
+    fn a_cluster_is_made_with_its_machine_s_own_nodes() {
+        use crate::{Action, Scope, every_model};
+        let temp = crate::private_tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("authority");
+        let model = starlings_protocol::byte_digest(b"a model");
+        let infer = Scope {
+            model: model.clone(),
+            action: Action::Infer,
+        };
+        let control = Scope {
+            model,
+            action: Action::Control,
+        };
+        let own = |role, scopes: &[&Scope]| OwnNode {
+            role,
+            scopes: scopes.iter().map(|s| (*s).clone()).collect(),
+        };
+        for refused in [
+            own(Role::Coordinator, &[&infer]),
+            own(Role::Worker, &[&control]),
+        ] {
+            assert!(Authority::create_with(&path, &[refused], |_| {}).is_err());
+            assert!(!path.exists());
+        }
+        let nodes = [
+            own(Role::Worker, &[&infer]),
+            own(Role::Controller, &[&infer, &every_model()]),
+        ];
+        let (authority, identities) = Authority::create_with(&path, &nodes, |_| {}).unwrap();
+        let at = "127.0.0.1:9741".parse().unwrap();
+        let mut files = Vec::new();
+        for (k, identity) in identities.iter().enumerate() {
+            let dir = PrivateDir::ensure(root.join(format!("node{k}"))).unwrap();
+            authority.save_own(&dir, identity, at, "0.1.0").unwrap();
+            files.push(dir);
+        }
+        drop(authority);
+        let authority = Authority::open(&path).unwrap();
+        assert_eq!(authority.trust().unwrap().members.len(), 3);
+        for ((dir, node), identity) in files.iter().zip(&nodes).zip(&identities) {
+            let kept = Identity::load(dir, "identity.json").unwrap();
+            assert_eq!((kept.node(), kept.role()), (identity.node(), node.role));
+            assert_eq!(authority.permissions(kept.node()).unwrap(), node.scopes);
+            let bootstrap = Invitation::load(dir, "bootstrap.json").unwrap();
+            bootstrap.verify_identity(&kept).unwrap();
+            assert_eq!(
+                authority.invitation_active(dir, "bootstrap.json"),
+                Ok(false)
+            );
+            let mut other = Identity::generate(kept.cluster()).unwrap();
+            assert_eq!(bootstrap.enroll(&mut other), Err(Error::Expired));
+        }
     }
 
     pub(crate) fn setup() -> (tempfile::TempDir, std::path::PathBuf, Authority, PrivateDir) {

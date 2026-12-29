@@ -703,7 +703,8 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
     let manifest = Manifest::load();
     // (a level that the first load packed is not a model of its own in the cache, and its name is good as long as the model is here)
     let made = |l: &str| {
-        crate::variant::load_in(&crate::variant::dir(), l, &manifest).is_some()
+        whose == Whose::Chat && crate::others::is_ollama(l) && crate::others::ollama_model(l).is_ok()
+            || crate::variant::load_in(&crate::variant::dir(), l, &manifest).is_some()
             || crate::service::spec_of(l, &manifest, &crate::models::scan(cache, &manifest)).is_ok()
     };
     if let Some(l) = last(std::fs::read_to_string(whose.last_in()).ok(), &here, &made) {

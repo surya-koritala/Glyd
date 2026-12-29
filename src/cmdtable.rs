@@ -384,7 +384,7 @@ pub const CMDS: &[Cmd] = &[
         name: "run",
         args: "[MODEL[:LEVEL]]",
         summary: "chat with a model in the terminal and at one URL",
-        detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
+        detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory, a GGUF file or a model of Ollama's (ollama:NAME). LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
                  said in a line where it is a lossy one. \
                  With no MODEL it opens the one of the last time, or one of those on this computer; where none runs here it offers one, with its size and how long the \
                  download takes, and downloads it only after a yes. At a terminal the same model has a page in the browser too, for this computer alone: http://localhost:8000, \
@@ -467,7 +467,9 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
-                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. --license adds each model's license as its \
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. Models that Ollama, LM Studio \
+                 and llama.cpp keep on this computer come last, read where they are and never changed: each with what to type for it (ollama:NAME, or a path), or the \
+                 reason glyd does not run it. --license adds each model's license as its \
                  downloaded model card states it (- where no card of it is here: glyd pull fetches it); --json gives it always.",
         flags: &[],
         own: &[],
@@ -749,13 +751,15 @@ pub const CMDS: &[Cmd] = &[
         name: "bench",
         args: "MODEL[:LEVEL] [--suite gate|bar|full]",
         summary: "the benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON",
-        detail: "docs/bench.md. --compare BASE CAND is the regression gate; --bar is the speed bar of a GPU.",
+        detail: "docs/bench.md. --compare BASE CAND is the regression gate; --bar is the speed bar of a GPU. --ttft-ms and --itl-ms count the requests a second that met those targets \
+                 (goodput); --rate sends the requests at a rate, waiting for no reply, and of several rates finds the highest at which enough of them met the targets.",
         flags: &[],
         own: &[
             Flag::new("against", "URL", "measure a server that is running, in place of one the bench starts"),
             Flag::new("bandwidth-gbs", "X", "the GPU's memory bandwidth where the bench's table has no figure for it"),
             Flag::new("bar", "", "A B: the speed bar of a GPU, from two results"),
             Flag::new("bits", "B", "the bits a weight of the level, for the record"),
+            Flag::new("burstiness", "X", "with --rate, how the requests come: 1, at random (a Poisson process); less, in bursts; more, evenly; inf, all one gap apart (1)"),
             Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
             Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
             DRAFT,
@@ -765,11 +769,13 @@ pub const CMDS: &[Cmd] = &[
             EXPERT_CACHE,
             Flag::new("family", "NAME", "with --bar, the model's family where the result does not say it"),
             Flag::new("floor", "X", "with --compare, the least share of a change that is not noise (0.003)"),
+            Flag::new("good-share", "X", "with a target, the share of the requests that must meet it for a rate to pass (0.9)"),
             Flag::new("gpu-name", "NAME", "with --bar, the GPU's name where the result does not say it"),
             Flag::new("history", "DIR", "with --compare, earlier results on the same GPU and model, for the spread from one session to another"),
+            Flag::new("itl-ms", "X", "the target for the mean time between a reply's tokens, in milliseconds: the result says how many requests met it (goodput)"),
             Flag::new("kl-max", "X", "with --compare and --quality, the largest mean KL that passes (0.005)"),
             Flag::new("label", "TEXT", "a label kept in the result"),
-            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8"),
+            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8, or KIND+RATErps:REQUESTS, as talk+4rps:200"),
             Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
             Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
             NO_DRAFT,
@@ -779,14 +785,18 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("quality", "", "the next-token distribution after 48 prefixes of one text, kept in the result"),
             Flag::new("quality-ref", "FILE", "a result whose distribution the KL is taken against"),
             Flag::new("quiet", "", "no line for each round"),
+            Flag::new("rate", "LIST", "the requests sent at this many a second, waiting for no reply: 4; 1,2,4, each; or 1..32, a search for the highest that passes"),
             Flag::new("released", "DATE", "with --bar, the model's release date where the result does not say it"),
             Flag::new("report", "DIR", "the results in DIR as one table"),
-            Flag::new("runs", "N", "the rounds of each load (5)"),
+            Flag::new("requests", "N", "with --rate, the requests of each load at each rate (100, or what --loads says)"),
+            Flag::new("runs", "N", "the rounds of each load (5; 1 with --rate)"),
+            Flag::new("seed", "N", "what the prompts, their lengths and the times they come at are made from (1000)"),
             Flag::new("source", "REPO", "the model the weights came from, for the record"),
             Flag::new("stale-ok", "", "with --bar, results of a model released more than 6 months ago are taken"),
             Flag::new("suite", "NAME", "the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)"),
             Flag::new("synthetic", "X", "with --compare, CAND's speeds scaled by X first: the gate's own check"),
             Flag::new("title", "TEXT", "the title of --report's table"),
+            Flag::new("ttft-ms", "X", "the target for the time to a first token, in milliseconds: the result says how many requests met it (goodput)"),
             Flag::new("warmup", "N", "the rounds run first and not counted (1)"),
             Flag::new("weights-gib", "GIB", "the weights' size where the server does not say it"),
             Flag::new("z", "X", "with --compare, the deviations of the spread that are noise (3)"),
@@ -1136,7 +1146,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("scan"),
     DevFlag::switch("score").but(&["dsv4gen"]),
     DevFlag::value("scratch"),
-    DevFlag::value("seed"),
     DevFlag::switch("sequence").but(&["floortrace"]),
     DevFlag::switch("servable"),
     DevFlag::value("serve-mode"),

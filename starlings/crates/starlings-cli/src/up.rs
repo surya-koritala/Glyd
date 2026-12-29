@@ -2,8 +2,9 @@
 //!
 //! `starlings up` runs a coordinator, a client and the model's first stage here, and the other
 //! stages here too (`--machines 1`, the default: two stages on this machine's GPUs) or one on
-//! each of 2 to 8 machines (`--machines N`), each of which runs `starlings join`. Every step is
-//! this binary's own command, as an operator would run it. Two codes cross between the machines
+//! each of 2 to 8 machines (`--machines N`), each of which runs `starlings join`. Every step but
+//! the first, which makes the cluster with this machine's own nodes in it (`found`), is this
+//! binary's own command, as an operator would run it. Two codes cross between the machines
 //! by hand: a join code to each other machine (this cluster's one-time invitation for it, its
 //! place, the model's context) and an approval code back from each (its node, fingerprint,
 //! address, engine, model, GPU and free memory, and its engine's boundary). The plan (every
@@ -20,7 +21,7 @@ use crate::{
 use base64::Engine as _;
 use starlings_adapters::partial::glyd;
 use starlings_protocol::{Digest, Version};
-use starlings_security::{Invitation, Presence, PresenceState, PrivateDir, Why};
+use starlings_security::{Invitation, OwnNode, Presence, PresenceState, PrivateDir, Role, Why};
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
@@ -1062,8 +1063,71 @@ pub(crate) fn in_turn<T>(state: &Path, ask: impl FnOnce() -> T) -> T {
         .push_back(Instant::now());
     answer
 }
-/// This binary's own command, as the operator would type it; its output, or why it failed.
+/// How long a daemon is asked about a command that it did not say the end of.
+const SURE: Duration = Duration::from_secs(60);
+/// This binary's own command, as the operator would type it; its output, or why it failed. One
+/// whose outcome the daemon does not know in time, as on a slow disk, is asked about.
 fn cli(state: &Path, args: &[&str]) -> Result<String> {
+    let until = Instant::now() + SURE;
+    let more = || {
+        thread::sleep(Duration::from_millis(200));
+        Instant::now() < until
+    };
+    settled(args, |args| cli_once(state, args), more)
+}
+/// What `ask` answers to the command `args`, and where that is that its outcome is unknown, or that
+/// it was not begun, the outcome found out for as long as `more` says. It is sent again only where
+/// it was not begun, or where twice does what once does.
+fn settled(
+    args: &[&str],
+    mut ask: impl FnMut(&[&str]) -> Result<String>,
+    mut more: impl FnMut() -> bool,
+) -> Result<String> {
+    // (a node's whole list of permissions and a plan by its revision are the same given twice. A
+    // second invitation or token would be one more: its own file says whether the first is good.
+    // All else is its caller's to ask about)
+    let look = match args {
+        [
+            "cluster",
+            "permissions" | "publish-plan" | "permissions-status",
+            ..,
+        ] => None,
+        ["cluster", "invite", _, file] => Some(["cluster", "invite-status", *file]),
+        ["cluster", "token", _, _, _, file] => Some(["cluster", "token-status", *file]),
+        _ => return ask(args),
+    };
+    let mut answer = ask(args);
+    loop {
+        let why = match &answer {
+            Err(why) => why.clone(),
+            Ok(_) => return answer,
+        };
+        let unknown = why.contains("outcome unknown");
+        let not_begun = why.contains("CONTROL_EXPIRED:") || why.contains("CONTROL_BUSY");
+        if !unknown && !not_begun {
+            return answer;
+        }
+        if !more() {
+            return Err(format!(
+                "{why}. This machine's coordinator did not say within a minute whether that is \
+                 done: its disk may be too slow, or the computer too busy. Start this again; where \
+                 it then says that the setup is unfinished, remove what it names first, or give a \
+                 --state-dir on a faster disk"
+            ));
+        }
+        match look {
+            Some(look) if unknown => {
+                if let Ok(said) = ask(&look)
+                    && said.contains("active=true")
+                {
+                    return Ok(said);
+                }
+            }
+            _ => answer = ask(args),
+        }
+    }
+}
+fn cli_once(state: &Path, args: &[&str]) -> Result<String> {
     let mut command = crate::app::this_program()?;
     command.args(args).arg("--state-dir").arg(state);
     let out = in_turn(state, || command.output()).map_err(|e| e.to_string())?;
@@ -1091,8 +1155,20 @@ fn private(path: &Path) -> Result<PrivateDir> {
 }
 fn write(dir: &Path, name: &str, value: &impl serde::Serialize) -> Result<PathBuf> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    private(dir)?
+    let dir_held = private(dir)?;
+    let began = Instant::now();
+    dir_held
         .write_atomic_durable(name, &bytes)
+        .map_err(|e| format!("{name}: {e:?}"))?;
+    // (the file, and its name in the directory)
+    crate::disk::took(2, began.elapsed());
+    Ok(dir.join(name))
+}
+/// `write` for what the next command alone reads, which a power cut may take with it.
+fn pass(dir: &Path, name: &str, value: &impl serde::Serialize) -> Result<PathBuf> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    private(dir)?
+        .write_atomic(name, &bytes)
         .map_err(|e| format!("{name}: {e:?}"))?;
     Ok(dir.join(name))
 }
@@ -2167,37 +2243,21 @@ fn stage_ready(dir: &Path) -> Result<bool> {
     Ok(state == "ready")
 }
 
-/// Enrolls one of this machine's own nodes (approved by running `up` here).
-fn enroll_local(coordinator: &Path, role: &str, dir: &Path) -> Result<String> {
-    let invite = invite(coordinator, role, dir)?;
-    let prepared = cli(dir, &["cluster", "prepare", &invite.to_string_lossy()])?;
-    let node = field(&prepared, "node=")?;
-    cli(
-        coordinator,
-        &[
-            "cluster",
-            "approve",
-            &node,
-            &field(&prepared, "fingerprint=")?,
-        ],
-    )?;
-    // (#1316: a coordinator that saved the approval past the join's wait takes it back unsent
-    // and keeps the approval: the join is tried again)
-    let mut tries = 0;
-    loop {
-        match cli(dir, &["cluster", "join", &invite.to_string_lossy()]) {
-            Ok(_) => break,
-            Err(e) if e.contains("SECURITY_Transport") && tries < 2 => {
-                tries += 1;
-                println!(
-                    "No answer from this machine's coordinator within a join's wait: its disk may \
-                     be slow to save the approval. Trying again."
-                );
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(node)
+/// Makes the cluster that `coordinator` runs at `listen`, with this machine's own nodes in it (the
+/// stages in `stages`, and `client` for its API), each with its permissions for the model
+/// `manifest`: approved by running `up` here. The nodes, the client's last.
+fn found(
+    coordinator: &Path,
+    listen: SocketAddr,
+    stages: &[PathBuf],
+    client: &Path,
+    manifest: &Digest,
+) -> Result<Vec<String>> {
+    let node = |dir: &Path, role, scopes| (dir.into(), OwnNode { role, scopes });
+    let stage = |dir: &PathBuf| node(dir, Role::Worker, vec![keys::of(manifest.clone())]);
+    let client = node(client, Role::Controller, keys::client_scopes(manifest));
+    let own = stages.iter().map(stage).chain([client]).collect();
+    crate::cluster::found(coordinator, listen, own)
 }
 /// A one-time invitation (five minutes) for `dir`'s node, in the coordinator's directory.
 fn invite(coordinator: &Path, role: &str, dir: &Path) -> Result<PathBuf> {
@@ -2207,18 +2267,11 @@ fn invite(coordinator: &Path, role: &str, dir: &Path) -> Result<PathBuf> {
     );
     let invite = coordinator.join(&name);
     let _ = fs::remove_file(&invite);
-    let invited = cli(
+    // (its file is there before it is good: only the coordinator's word says that it is)
+    cli(
         coordinator,
         &["cluster", "invite", role, &invite.to_string_lossy()],
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !invite.exists() {
-        if Instant::now() > deadline {
-            invited?;
-            return Err("no invitation written".into());
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    )?;
     Ok(invite)
 }
 fn permit(coordinator: &Path, node: &str, manifest: &Digest, action: &str) -> Result<String> {
@@ -2774,6 +2827,24 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         (true, None, Ok(host)) if own(host) => host,
         (true, None, _) => own_address()?,
     };
+    if !state.join("up.json").exists() {
+        let own = [0, 1].map(stage_dir);
+        let own = [&own[..], std::slice::from_ref(client)].concat();
+        match crate::cluster::clear_unfinished(coordinator, &own) {
+            Ok(true) => println!(
+                "The last start was cut short while it made the cluster's keys, before anything \
+                 used them: they are made anew."
+            ),
+            Ok(false) => {}
+            Err(why) => {
+                return Err(format!(
+                    "{} holds an unfinished setup ({why}): remove it to start over, or use a new \
+                     --state-dir",
+                    state.display()
+                ));
+            }
+        }
+    }
     if coordinator.exists() && saved["machines"] != o.machines {
         return Err(format!(
             "{} holds another or an unfinished setup: remove it to start over, or use a new \
@@ -2910,29 +2981,14 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         print_plan(&plan, &members, &places);
         confirm("Start?", o.yes)?;
         stop = stop_flag()?;
-        cli(
+        let nodes = found(
             coordinator,
-            &[
-                "cluster",
-                "init",
-                "--listen",
-                &SocketAddr::new(host, registry_port()).to_string(),
-            ],
+            SocketAddr::new(host, registry_port()),
+            &[0, 1].map(stage_dir),
+            client,
+            &manifest,
         )?;
         daemons.start(coordinator, &[])?;
-        let mut nodes = Vec::new();
-        for (role, dir) in [
-            ("worker", stage_dir(0)),
-            ("worker", stage_dir(1)),
-            ("client", client.clone()),
-        ] {
-            let node = enroll_local(coordinator, role, &dir)?;
-            match role {
-                "client" => keys::permit_client(coordinator, &node, &manifest)?,
-                _ => drop(permit(coordinator, &node, &manifest, "infer")?),
-            }
-            nodes.push(node);
-        }
         let limits = members.iter().map(|m| m.free).collect();
         (
             plan.ranges,
@@ -2972,17 +3028,16 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         confirm("Start the cluster?", o.yes)?;
         stop = stop_flag()?;
         println!("Making the cluster's keys and starting this machine's part...");
-        cli(
+        let mut nodes = found(
             coordinator,
-            &[
-                "cluster",
-                "init",
-                "--listen",
-                &SocketAddr::new(host, registry_port()).to_string(),
-            ],
+            SocketAddr::new(host, registry_port()),
+            &[stage_dir(0)],
+            client,
+            &manifest,
         )?;
-        // (until they have joined, a machine without the model's files takes them from here: #450)
-        let gives = write(
+        // (until they have joined, a machine without the model's files takes them from here: #450.
+        // It is not synced: a setup that a power cut ends before its plan is not gone on with)
+        let gives = pass(
             coordinator,
             "files.json",
             &crate::model_take::Gives {
@@ -2993,15 +3048,6 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             },
         )?;
         daemons.start(coordinator, &["--files", &gives.to_string_lossy()])?;
-        let mut nodes = Vec::new();
-        for (role, dir) in [("worker", stage_dir(0)), ("client", client.clone())] {
-            let node = enroll_local(coordinator, role, &dir)?;
-            match role {
-                "client" => keys::permit_client(coordinator, &node, &manifest)?,
-                _ => drop(permit(coordinator, &node, &manifest, "infer")?),
-            }
-            nodes.push(node);
-        }
         let me = Member {
             reads: reads_at(&o, 0),
             ..gpus[0].clone()
@@ -6264,6 +6310,67 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
+
+    /// A command that a daemon did not say the end of: a list of permissions is given again, an
+    /// invitation is only asked about, and what was not begun is sent again whatever it is.
+    #[test]
+    fn an_unknown_outcome_is_asked_about_and_repeated_only_where_that_is_the_same() {
+        const UNKNOWN: &str = "REFUSED: CONTROL_UNAVAILABLE: outcome unknown; check status";
+        let run = |args: &[&str], answers: &[std::result::Result<&str, &str>]| {
+            let (mut asked, mut answers) = (Vec::new(), answers.iter());
+            let left = std::cell::Cell::new(answers.len());
+            let said = settled(
+                args,
+                |words| {
+                    asked.push(words[1].to_owned());
+                    left.set(left.get() - 1);
+                    let answer = answers.next().unwrap();
+                    answer.map(str::to_owned).map_err(str::to_owned)
+                },
+                || left.get() > 0,
+            );
+            (said, asked)
+        };
+        let permissions = ["cluster", "permissions", "N", "F"];
+        let (said, asked) = run(&permissions, &[Err(UNKNOWN), Err(UNKNOWN), Ok("REPLACED")]);
+        assert_eq!(said.unwrap(), "REPLACED");
+        assert_eq!(asked, ["permissions"; 3]);
+
+        let invite = ["cluster", "invite", "worker", "F"];
+        let (said, asked) = run(
+            &invite,
+            &[
+                Err(UNKNOWN),
+                Err("SECURITY_Storage"),
+                Err(UNKNOWN),
+                Ok("INVITATION_STATUS: active=false"),
+                Ok("INVITATION_STATUS: active=true"),
+            ],
+        );
+        said.unwrap();
+        assert_eq!(asked[0], "invite");
+        assert_eq!(asked[1..], ["invite-status"; 4]);
+        let not_begun = Err("CONTROL_EXPIRED: not executed");
+        let (said, asked) = run(&invite, &[not_begun, Ok("INVITATION_CREATED")]);
+        said.unwrap();
+        assert_eq!(asked, ["invite"; 2]);
+        // (never known: it is not taken for done, and the words say what to do)
+        let (said, asked) = run(&invite, &[Err(UNKNOWN), Ok("active=false")]);
+        let why = said.unwrap_err();
+        assert!(
+            why.contains("outcome unknown") && why.contains("--state-dir"),
+            "{why}"
+        );
+        assert_eq!(asked, ["invite", "invite-status"]);
+        // a refusal is an answer, and any other command is sent once
+        let (said, asked) = run(&permissions, &[Err("SECURITY_Denied")]);
+        assert_eq!(
+            (said.unwrap_err().as_str(), asked.len()),
+            ("SECURITY_Denied", 1)
+        );
+        let (said, asked) = run(&["cluster", "revoke", "N"], &[Err(UNKNOWN)]);
+        assert_eq!((said.unwrap_err().as_str(), asked.len()), (UNKNOWN, 1));
+    }
 
     /// The key is renewed each third of its hour, again soon where the daemon was busy, by the
     /// wall's clock through a sleep, and never against the operator who took it back.

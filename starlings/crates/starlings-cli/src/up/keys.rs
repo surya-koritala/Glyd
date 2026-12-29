@@ -62,8 +62,8 @@ pub(super) fn wide(coordinator: &Path) -> Result<bool> {
     Ok(granted(coordinator, &client(coordinator)?)?.contains(&every_model()))
 }
 /// What a new cluster's client may ask for.
-pub(super) fn permit_client(coordinator: &Path, node: &str, manifest: &Digest) -> Result<()> {
-    permit_all(coordinator, node, [manifest, &every_model().model], "infer").map(drop)
+pub(super) fn client_scopes(manifest: &Digest) -> Vec<Scope> {
+    vec![of(manifest.clone()), every_model()]
 }
 
 /// A new key for `scopes`, in files of the owner's alone: `token` as this program takes it, and
@@ -109,7 +109,7 @@ pub(super) fn own(coordinator: &Path, client: &str, manifest: &Digest) -> Result
     }
     issue(coordinator, client, &scopes, ("token.json", "api-key")).map(drop)
 }
-fn of(model: Digest) -> Scope {
+pub(super) fn of(model: Digest) -> Scope {
     Scope {
         model,
         action: Action::Infer,

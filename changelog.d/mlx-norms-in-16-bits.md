@@ -1,1 +1,0 @@
-- An MLX checkpoint of the Qwen3.5 layout is unpacked to 16 bits throughout, its norms too, and so runs on an NVIDIA GPU where its model reads images. A copy that an earlier release unpacked is made again.
