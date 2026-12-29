@@ -32,6 +32,8 @@ pub struct Config {
     pub max_pos: usize,
     pub tie: bool,
     pub eos: Vec<i64>,
+    /// What of its matrices is held at the release's own size, FP4 (src/fp4_held.rs), which its sizes count.
+    pub(crate) held: Option<crate::fp4_held::Sizes>,
 }
 
 impl Config {
@@ -96,6 +98,7 @@ impl Config {
             max_pos: need(s.max_position_embeddings, "max_position_embeddings")?,
             tie: s.tie_word_embeddings.unwrap_or(false),
             eos: eos_ids(&c.top, generation),
+            held: None,
         })
     }
 }
@@ -399,6 +402,10 @@ pub(crate) fn pack_item_map(ck: &Checkpoint, it: &Item, layout: Layout, transfor
 
 /// `pack_item_map` with no transform, of an item whose members the checkpoint may hold quantized as its description says (`item_words_as`).
 pub(crate) fn pack_item_as(ck: &Checkpoint, it: &Item, layout: Layout, stored: &crate::formats::Stored) -> Result<Packed> {
+    // (NVFP4 and MXFP4 matrices held as released, where the run asks for it: src/fp4_held.rs)
+    if let Some(p) = crate::fp4_held::packed(&ck.dir, &it.members, it.rows, it.cols, layout)? {
+        return Ok(p);
+    }
     pack_words(&item_words_as(ck, it, stored)?, it.rows, it.cols, layout, &it.members.join(" + "))
 }
 
@@ -1076,6 +1083,7 @@ impl PackBuf {
             Words::Tiered { tiers, .. } if tiers[0] >> 24 == TIERED_TAG => {
                 unpack_tiered(&Tiered { rows, cols, data, blocks: b1, block_base: i32s(&b2), tiers }, &mut out)
             }
+            Words::Tiered { tiers, .. } if tiers[0] >> 24 == crate::fold::FP4B_TAG => crate::fp4_held::unpack(tiers[1], (&data, &b1), (rows, cols), &mut out),
             Words::Tiered { tiers, .. } => return err(format!("a pack of layout tag {}: not a lossless layout's", tiers[0] >> 24)),
             Words::Twelve { sym, .. } => unpack_twelve(&Twelve { rows, cols, data, exc: i32s(&b1), exc_base: i32s(&b2), sym }, &mut out),
         };

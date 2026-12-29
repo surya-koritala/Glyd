@@ -2124,6 +2124,9 @@ fn load_part(
     };
     // (every layer across a group of GPUs: this GPU's slice of the rows of a matrix a product multiplies by, packed here; the embedding, read by row, whole)
     let sl = if placing.across && v7.is_none() { tp::slicer() } else { None };
+    if sl.is_some() {
+        crate::fp4_held::whole_only(dir)?;
+    }
     if sl.is_some() && placing.ram.count() > 0 {
         return err(format!("{}: dense layers in the computer's memory: a stage on one GPU, not sliced across GPUs", d.family));
     }
@@ -4927,6 +4930,10 @@ impl Dyn {
     /// The kernel that makes the products of `m` rows by `p` in this pass (src/dynamic/choice.rs: the order the kernels are asked in, and why; a prompt's rows by launches of 16 are asked for as a step's).
     /// `apart`: a matrix that a block of the model holds (`lin_by`'s `room`).
     fn way_of(&self, p: &PackBuf, m: usize, apart: bool) -> Result<Way> {
+        // (a release's FP4 blocks have one product: `fold::linear`'s)
+        if crate::fp4_held::is(&p.pack) {
+            return Ok(Way::Library);
+        }
         let dec = if self.first_slices(p, m) { m } else { self.dec.get() };
         choice::way(m, dec, |ask| {
             Ok(match ask {

@@ -109,6 +109,7 @@ mod families;
 pub mod ffi;
 pub mod fold;
 pub mod formats;
+mod fp4_held;
 pub mod gemma4;
 pub mod gguf;
 pub mod gguf_arch;
