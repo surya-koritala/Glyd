@@ -17,7 +17,7 @@ use crate::runtime::kinds::{Attn, AttnRounding, Dash, GateFrom, IndexForm, Index
 /// With the block-max indexer, where a check asks: `take`, a list a KV head of the picks of the queries to come, each query's in turn, in the place of
 /// that index head's own (another engine's: the entries the head's queries attend to; an empty list, or none left: the head's own); and `picked`, a
 /// list a KV head of each query's record in turn (`mla::Picked`: the entries taken, the head's own, its blocks' scores).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct KvCache {
     pub pos: Vec<u32>,
     pub k: Vec<Vec<f32>>,
@@ -214,6 +214,7 @@ pub fn region_key_norm(n: &Norm, x: &[f32], w: Option<&[f32]>, b: &[f32]) -> Vec
 }
 
 /// How the regions indexer makes a token's key of its product: the norm with its weight and bias, and the rotary of its first channels.
+#[derive(Clone)]
 pub struct RegionKey {
     norm: Norm,
     w: Option<Vec<f32>>,
@@ -247,6 +248,7 @@ impl RegionKey {
 }
 
 /// What the reference made of a token's key and gate for the regions indexer, before any rounding: the two products, and how the key goes on from its.
+#[derive(Clone)]
 #[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
 pub struct RegionMade {
     pub key: Vec<f32>,
@@ -270,7 +272,8 @@ impl RegionMade {
     /// product that lies at the middle of two bf16 and goes the other way moves every channel a little, and those near a middle of their own by a step
     /// or, turned with a larger one, by several. So each value of the product within `near` of a middle is taken both ways, each choice of them all is
     /// normed, and `kept` has to be, whole, what one of them gives: every channel, and every pair that turns, by `testing::rounds_to`. A value so close to 0
-    /// that bf16's own steps are smaller than what the two engines differ by is any value within that. A row with more than ten values at a middle is refused.
+    /// that bf16's own steps are smaller than what the two engines differ by is any value within that. A row with more than sixteen values at a middle
+    /// is refused, untried.
     #[cfg(any(test, feature = "dev"))]
     pub fn makes(&self, kept: &[f32], near: f32) -> bool {
         use super::testing::{f32_sums_apart, rounds_to};
@@ -290,7 +293,7 @@ impl RegionMade {
             x[j] = raw[j].1;
             moved.iter_mut().zip(self.how.normed(&x).iter().zip(&from)).for_each(|(m, (a, b))| *m += (a - b).abs());
         }
-        if kept.len() != dim || open.len() > 10 {
+        if kept.len() != dim || open.len() > 16 {
             return false;
         }
         let half = self.how.rope.freqs;
@@ -299,7 +302,8 @@ impl RegionMade {
             open.iter().enumerate().filter(|(b, _)| way >> b & 1 == 1).for_each(|(_, &i)| x[i] = raw[i].1);
             let y = self.how.normed(&x);
             // (the norm's two sums over the row, the mean's and the variance's)
-            let by = |i: usize| f32_sums_apart(2, dim, most(&y)) + moved[i];
+            let sums = f32_sums_apart(2, dim, most(&y));
+            let by = |i: usize| sums + moved[i];
             // (the first and the second channel of each pair rounded either way: four rows)
             let rows: Vec<Vec<f32>> = (0..4)
                 .map(|w| {
@@ -521,7 +525,7 @@ pub fn dash_route_taking(
 /// each token's normed and turned router key, `cls` the role `index_cls`): the cache entries, in order, each with the bias its score takes (a remote
 /// block's; 0 in the local window); the blocks read as `dash_route` gives them; and how near the choice was to another. `prompt`: the length of the
 /// sequence's prompt where the attention's window keeps it (the keys from it on are no remote keys); None: every key at or before the query may be one.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DashRead {
     pub picks: Vec<usize>,
     pub bias: Vec<f32>,
@@ -2734,7 +2738,8 @@ mod tests {
 
     /// Every key that right roundings make is taken, of 3,000 products each made four times more in f32 values moved by up to half of what two engines' may
     /// differ by, normed with the mean taken away before the squares and not after them; a value close to 0 moves the mean and the variance, and so each of the
-    /// other channels. The same keys with one channel a step off are refused.
+    /// other channels. Every third product has one value some four times the others: what the engines may differ by is by the largest, so more of its values lie
+    /// at a middle, in some rows more than ten. The same keys with one channel a step off are refused.
     #[test]
     fn every_key_that_right_roundings_make_is_taken() {
         let dim = 64usize;
@@ -2743,11 +2748,17 @@ mod tests {
         let (inv, af) = rope::inv_freq(&rope);
         let bfs = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<f32>>();
         let (w, b) = (bfs(fill("regions.right.w", dim, 0.5, 1.5)), bfs(fill("regions.right.b", dim, -0.1, 0.1)));
-        let (mut refused, mut stepped) = (0, 0);
+        let (mut refused, mut stepped, mut many) = (0, 0, 0);
         for n in 0..3000u32 {
             let two = ["x", "y"].map(|k| fill(&format!("regions.right.{k}.{n}"), dim, -1.3, 1.3));
-            let raw: Vec<f32> = two[0].iter().zip(&two[1]).map(|(x, y)| x + y).collect();
+            let mut raw: Vec<f32> = two[0].iter().zip(&two[1]).map(|(x, y)| x + y).collect();
+            if n % 3 == 0 {
+                raw.iter_mut().for_each(|x| *x *= 0.4);
+                raw[n as usize % dim] = 4.5;
+            }
             let near = crate::runtime::reference::testing::f32_sums_apart(16, 256, raw.iter().fold(0f32, |m, x| m.max(x.abs())));
+            let middle = |x: &&f32| bf16(**x - near) != bf16(**x + near) && bf16(**x + near) - bf16(**x - near) > 4.0 * near;
+            many += usize::from(raw.iter().filter(middle).count() > 10);
             let how = RegionKey { norm: key, w: Some(w.clone()), b: b.clone(), rope: rope.clone(), inv: inv.clone(), af };
             let made = RegionMade { key: raw.clone(), gate: Vec::new(), how, pos: n % 40 };
             for k in 0..4 {
@@ -2763,8 +2774,8 @@ mod tests {
                 stepped += usize::from(!made.makes(&kept, near));
             }
         }
-        println!("of 12,000 keys {refused} refused; with a channel a step off {stepped}");
-        assert!(refused == 0 && stepped > 11_000, "{refused}, {stepped}");
+        println!("of 12,000 keys {refused} refused; with a channel a step off {stepped}; {many} products of more than ten values at a middle");
+        assert!(refused == 0 && stepped > 11_000 && many > 10, "{refused}, {stepped}, {many}");
     }
 
     /// A layer with the regions indexer against its parts. Four heads of 8 over two key-value heads, a gate a head, the output product the identity

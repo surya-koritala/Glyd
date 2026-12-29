@@ -1692,17 +1692,10 @@ pub(crate) mod tests {
         words
     }
 
-    /// What `run` gives of the reference `want` on the tokens that `ms` (a model whole, or its stages in order) ran last in their slot `slot`, those from
-    /// position `from` on, where each layer goes on from the keys and values that Metal kept of them. A value that lies as near the middle of two bf16 as
-    /// the two sides' f32 sums differ is rounded to one here and to the other there, and both are right; so the reference takes Metal's, and no such step is
-    /// carried from layer to layer and from token to token: what is left between the two is their f32 arithmetic. Each value taken is held to be a right
-    /// rounding of the one the reference itself made in f32 (`testing::rounds_to`, `near`).
-    ///
-    /// So too the keys and gates a regions indexer chooses by, bf16 whatever the attention's rounding: a closed region's score is made of them, and where two
-    /// regions score within such a step of each other the step is the choice. The reference chooses by Metal's, each held to be one that right roundings
-    /// make of the reference's own product (`RegionMade::makes`; a gate `rounds_to`); on the same keys its choice has to be Metal's.
-    fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, run: impl FnOnce(&mut RefModel) -> T) -> T {
-        let (hidden, held) = (want.desc.hidden, ms[0].seqs[slot].held);
+    /// The reference `want` made ready to go on from what the slot `slot` of `ms` keeps of the tokens from position `from` on: its caches' keys and values, and
+    /// a regions indexer's keys and gates. What it makes of them itself is written down. The regions indexers.
+    fn go_on(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str) -> Vec<(usize, usize, usize)> {
+        let held = ms[0].seqs[slot].held;
         let mut kv = ms.iter().flat_map(|m| &m.seqs[slot].kv);
         for (_, mut c) in caches(want) {
             let (k, v) = kv.next().expect("a layer's keys and values");
@@ -1721,6 +1714,71 @@ pub(crate) mod tests {
             let c = cache_of(want, i);
             (c.ikept, c.imade) = ((from..held).map(|t| (row(rows[0], t), row(rows[1], t))).collect(), Some(Vec::new()));
         }
+        indexers
+    }
+
+    /// How far the reference `want` itself moves where every value of its layers' weights is a part in 2^20 more or less, by the draw: what a product of 256
+    /// terms may differ by between two orders of its sum (`testing::f32_sums_apart`). For each of `rows` (a cache's place among them all, a token from `from`
+    /// on, 0 its key and 1 its value, and what the reference made of it), the most a value of the row moved by, of four draws. Each draw goes on from the same kept
+    /// keys and values, from the states `before` the tokens. A token at which the model multiplies what it is given moves by more than the others, on any
+    /// engine.
+    fn moves<T>(
+        want: &mut RefModel,
+        (ms, slot, from): (&[MetalModel], usize, usize),
+        before: &[Option<crate::runtime::reference::SeqState>],
+        rows: &[(usize, usize, usize, Vec<f32>)],
+        run: &mut impl FnMut(&mut RefModel) -> T,
+    ) -> Vec<f32> {
+        use crate::runtime::reference::Held;
+        let at = want.slot.at;
+        let own: Vec<_> = want.layers.iter().map(|l| l.p.t.clone()).collect();
+        let mut most = vec![0f32; rows.len()];
+        for draw in 1..=4u64 {
+            for (i, (l, own)) in want.layers.iter_mut().zip(&own).enumerate() {
+                match &before[i] {
+                    Some(s) => l.seqs.insert(at, s.clone()),
+                    None => l.seqs.remove(&at),
+                };
+                // (a table of whole numbers is no weight)
+                for (role, w) in own.iter().filter(|(r, _)| !matches!(r.as_str(), "ngram_map" | "hash")) {
+                    let mut r = role.bytes().fold(draw * 1000 + i as u64 + 1, |a, b| a.wrapping_mul(0x100_0000_01b3) ^ b as u64) | 1;
+                    let moved = w.f32s().iter().map(|x| {
+                        (r ^= r << 13, r ^= r >> 7, r ^= r << 17);
+                        x * if r >> 40 & 1 == 1 { 1.0 + 2f32.powi(-20) } else { 1.0 - 2f32.powi(-20) }
+                    });
+                    let moved = moved.collect();
+                    l.p.t.insert(role.clone(), Held::new(w.shape.clone(), moved));
+                }
+            }
+            go_on(want, ms, slot, from, "the reference moved");
+            run(want);
+            let made: Vec<Vec<[Vec<f32>; 2]>> = caches(want).map(|(_, mut c)| c.made().0).collect();
+            for (most, (c, t, k, row)) in most.iter_mut().zip(rows) {
+                *most = made[*c][*t][*k].iter().zip(row).fold(*most, |a, (x, y)| a.max((x - y).abs()));
+            }
+        }
+        want.layers.iter_mut().zip(own).for_each(|(l, own)| l.p.t = own);
+        most
+    }
+
+    /// What `run` gives of the reference `want` on the tokens that `ms` (a model whole, or its stages in order) ran last in their slot `slot`, those from
+    /// position `from` on, where each layer goes on from the keys and values that Metal kept of them. A value that lies as near the middle of two bf16 as
+    /// the two sides' f32 sums differ is rounded to one here and to the other there, and both are right; so the reference takes Metal's, and no such step is
+    /// carried from layer to layer and from token to token: what is left between the two is their f32 arithmetic. Each value taken is held to be a right
+    /// rounding of the one the reference itself made in f32 (`testing::rounds_to`, `near`).
+    ///
+    /// So too the keys and gates a regions indexer chooses by, bf16 whatever the attention's rounding: a closed region's score is made of them, and where two
+    /// regions score within such a step of each other the step is the choice. The reference chooses by Metal's, each held to be one that right roundings
+    /// make of the reference's own product (`RegionMade::makes`; a gate `rounds_to`); on the same keys its choice has to be Metal's.
+    ///
+    /// `near` is of sums alone, and there are tokens at which the model multiplies a small difference many times over, in any arithmetic. So where a row has a
+    /// value past `near` and within eight times of it, the reference says what that token is worth: how far the row moves in it when its weights move by what
+    /// a product's sum may (`moves`). The value has to be a right rounding within that. Every other row is held by `near`.
+    fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, mut run: impl FnMut(&mut RefModel) -> T) -> T {
+        use crate::runtime::reference::testing::rounds_to;
+        let (hidden, held, at) = (want.desc.hidden, ms[0].seqs[slot].held, want.slot.at);
+        let (before, text) = (want.layers.iter().map(|l| l.seqs.get(&at).cloned()).collect::<Vec<_>>(), want.before.clone());
+        let indexers = go_on(want, ms, slot, from, what);
         let out = run(want);
         let mut failed = None;
         // (an indexer's own keys first: a wrong one shows in the values of the layers after it)
@@ -1731,7 +1789,7 @@ pub(crate) mod tests {
             for (t, m) in (from..).zip(&made) {
                 let (key, gate) = (&c.ikey[t], &c.igate[t]);
                 let of = near(at, hidden, &m.gate);
-                let gates = m.gate.iter().zip(gate).filter(|(&m, &k)| !crate::runtime::reference::testing::rounds_to(k, m, of)).count();
+                let gates = m.gate.iter().zip(gate).filter(|(&m, &k)| !rounds_to(k, m, of)).count();
                 let other = if !m.makes(key, near(at, hidden, &m.key)) { "key" } else { "gate" };
                 if (other == "key" || gates > 0) && failed.is_none() {
                     let words = format!("{what}, layer {at}, position {t}: the indexer's {other} is kept as no right rounding of the reference's product");
@@ -1739,7 +1797,8 @@ pub(crate) mod tests {
                 }
             }
         }
-        'layers: for (at, mut c) in caches(want) {
+        let mut asked = Vec::new();
+        'layers: for (nth, (at, mut c)) in caches(want).enumerate() {
             let (made, left) = c.made();
             if failed.is_some() {
                 continue;
@@ -1747,20 +1806,43 @@ pub(crate) mod tests {
             let rows = c.rows();
             assert_eq!((made.len(), left, rows.len()), (held - from, 0, held), "{what}, layer {at}: the tokens run");
             for (i, (made, kept)) in made.iter().zip(&rows[from..]).enumerate() {
-                for (name, made, kept) in [("key", &made[0], kept[0]), ("value", &made[1], kept[1])] {
+                for (k, name) in ["key", "value"].into_iter().enumerate() {
+                    let (made, kept) = (&made[k], kept[k]);
                     let near = near(at, hidden, made);
-                    let wrong = made.iter().zip(kept).position(|(&m, &k)| !crate::runtime::reference::testing::rounds_to(k, m, near));
-                    if let Some(j) = wrong {
-                        let words = format!(
+                    let past = |near: f32| (0..made.len()).filter(move |&j| !rounds_to(kept[j], made[j], near));
+                    let Some(j) = past(near).next() else { continue };
+                    let words = move |near: f32, j: usize| {
+                        format!(
                             "{what}, layer {at}, position {}: the {name}'s entry {j} is kept as {:e}, no rounding of {:e} or of an f32 within {near:.1e} of it",
                             from + i,
                             kept[j],
                             made[j]
-                        );
-                        let many = made.iter().zip(kept).filter(|(&m, &k)| !crate::runtime::reference::testing::rounds_to(k, m, near)).count();
-                        failed = Some((words, many, made.len()));
+                        )
+                    };
+                    if past(8.0 * near).next().is_some() {
+                        failed = Some((words(near, j), past(near).count(), made.len()));
                         break 'layers;
                     }
+                    asked.push(((nth, i, k, made.clone()), kept.to_vec(), near, words(near, j)));
+                }
+            }
+        }
+        if failed.is_none() && !asked.is_empty() {
+            // (the states the tokens left are what the next ones go on from)
+            let after: Vec<_> = want.layers.iter_mut().map(|l| l.seqs.remove(&at)).collect();
+            let text_after = std::mem::replace(&mut want.before, text);
+            let rows: Vec<_> = asked.iter().map(|x| x.0.clone()).collect();
+            let most = moves(want, (ms, slot, from), &before, &rows, &mut run);
+            for (l, s) in want.layers.iter_mut().zip(after) {
+                l.seqs.remove(&at);
+                s.map(|s| l.seqs.insert(at, s));
+            }
+            want.before = text_after;
+            for ((row, kept, near, words), most) in asked.into_iter().zip(most) {
+                println!("{words}: the reference moves the row by {most:.1e}");
+                let past = row.3.iter().zip(&kept).filter(|(&m, &k)| !rounds_to(k, m, near.max(most))).count();
+                if past > 0 && failed.is_none() {
+                    failed = Some((format!("{words}, where the reference itself moves by {most:.1e}"), past, kept.len()));
                 }
             }
         }
