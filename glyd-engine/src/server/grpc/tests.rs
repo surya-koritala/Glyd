@@ -444,11 +444,11 @@ fn control_says_what_is_served_and_changes_nothing() {
         assert_eq!((k.sources.len(), k.sources[0].endpoint.as_str(), k.sources[0].replay_endpoint.as_str()), (1, "tcp://*:5557", "tcp://*:5558"));
         assert!(!get("IsPaused").await.one::<v::Whether>().it_is && !get("IsSleeping").await.one::<v::Whether>().it_is);
         assert!(get("ListLoras").await.one::<v::Loras>().adapters.is_empty());
-        for m in ["LoadLora", "UnloadLora", "Sleep", "WakeUp", "Shutdown"] {
+        for m in ["LoadLora", "UnloadLora", "Sleep", "WakeUp", "Shutdown", "PauseGeneration", "ResumeGeneration"] {
             let got = get(m).await;
             assert!(got.code == code::PERMISSION_DENIED && got.msgs.is_empty(), "{m}: {} {}", got.code, got.why);
         }
-        for m in ["PauseGeneration", "UpdateWeights", "Nothing"] {
+        for m in ["UpdateWeights", "Nothing"] {
             assert_eq!(get(m).await.code, code::UNIMPLEMENTED, "{m}");
         }
         assert_eq!(f.rt.rest.now().level, 0);
@@ -611,7 +611,7 @@ fn smg_is_told_the_model_the_load_and_the_tokenizer() {
         std::fs::write(dir.join(n), text).unwrap();
     }
     let rt = crate::runtime::context::Context::with_kv_events();
-    let _ = rt.rest.dir.set(dir.clone());
+    rt.rest.dir.set(dir.clone());
     let about = vec![("model", tools::obj(vec![("id", Value::from("fake")), ("repo", Value::from("org/toy"))]))];
     let _ = rt.info.set(Info { about, gpu: None, held: None, concurrency: 4, window: 1024, refused: &[], started: crate::monitor::clock() });
     let f = served(Fake::new(64, 32), None, true, rt);

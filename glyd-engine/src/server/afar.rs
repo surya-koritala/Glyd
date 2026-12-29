@@ -429,6 +429,7 @@ pub fn work(shared: Arc<Shared>, rx: &Receiver<Job>, tx: &Sender<Job>) {
             Job::Embed(e) => drop(e.out.send(Err(Error::of(Kind::Refused(501), not_here())))),
             Job::Look { out, .. } => drop(out.send(Err(Error::of(Kind::Refused(501), not_here())))),
             Job::Sleep(sleep::SleepJob::Sleep { out, .. } | sleep::SleepJob::Wake { out }) => sleep::tell(Some(out), Err((501, not_here()))),
+            Job::Weights(j) => j.refuse(501, &not_here()),
             // (their answers' senders are dropped: the request is told that the engine does not do it)
             Job::Kv(_) | Job::Lora(_) => {}
             Job::Leave => {}

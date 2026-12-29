@@ -1561,6 +1561,50 @@ fn weights_stay(a: &Args) -> Option<&'static str> {
     }
 }
 
+/// What `--weights-dir` is refused with where new weights cannot be put in the place of the served ones: `why`.
+fn no_new_weights(why: impl std::fmt::Display) -> Refusal {
+    Refusal::unsupported(
+        format!("--weights-dir: this server's weights are not replaced while it runs: {why}"),
+        "Leave --weights-dir out, and start the server again for other weights (docs/serve-api.md, New weights while the server runs)",
+    )
+}
+
+/// Why a server started so takes no new weights while it runs, by its flags; None: nothing of them stands in the way.
+fn weights_fixed(a: &Args) -> Option<&'static str> {
+    if a.has("lora") || a.has("lora-dir") {
+        Some("LoRA adapters are served with them, trained on the ones it started with")
+    } else if a.has("with") {
+        Some("--with: two models share the GPU's memory")
+    } else if a.has("keep-weights") {
+        Some("--keep-weights: a process of their own holds them")
+    } else if a.has("share-weights") {
+        Some("--share-weights: other computers load them from here")
+    } else if a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
+        Some("--load-mode stream: they are not read from this disk")
+    } else {
+        None
+    }
+}
+
+/// Why the model of `plan`, read from `dir` at `layout`, takes no new weights while it is served; None: it does.
+fn plan_fixed(plan: &LoadPlan, dir: &Path, model: &str, layout: Layout) -> Option<&'static str> {
+    let source = dir.to_string_lossy();
+    let several = |s: &crate::plan::Spread| s.across || s.devices.iter().collect::<std::collections::BTreeSet<_>>().len() > 1;
+    if crate::quantized::lossy_source(&source).or_else(|| crate::quantized::lossy_source(model)).is_some() {
+        Some("they are a GGUF file's or a quantized checkpoint's")
+    } else if layout == Layout::Hummingbird {
+        Some("the hummingbird level's packs are made by a pass over the model")
+    } else if plan.experts.is_some() || plan.spread.as_ref().is_some_and(|s| s.host_bytes > 0) {
+        Some("some of its experts are in the computer's memory")
+    } else if plan.spread.as_ref().is_some_and(|s| s.dense > 0) {
+        Some("some of its layers are in the computer's memory")
+    } else if plan.spread.as_ref().is_some_and(several) {
+        Some("the model is on several GPUs")
+    } else {
+        None
+    }
+}
+
 /// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
 /// `--prefill-schedule-interval N` (1: every round), and TensorRT-LLM's `--batch-wait-timeout-ms N` (0: none). Each off where it is not given; a value that is
 /// not a number of its kind is a refusal, before the model loads.
@@ -2023,6 +2067,22 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             Err(why) => return fail(ui, &Refusal::new(format!("--kv-file-dir {d}: {why}"), "Give a directory that exists, for this account's KV files")),
         }
     }
+    // (and the folder new weights are loaded from while it runs, #262)
+    let weights = &crate::runtime::context::Context::current().weights;
+    if let Some(d) = a.flag("weights-dir") {
+        if let Some(why) = weights_fixed(a).or(pair.map(|_| "--with: two models share the GPU's memory")) {
+            return fail(ui, &no_new_weights(why));
+        }
+        match crate::server::kv_file_dir(d) {
+            Ok(p) => weights.allow(p),
+            Err(why) => {
+                return fail(
+                    ui,
+                    &Refusal::new(format!("--weights-dir {d}: {why}"), "Give a folder that exists, which holds each set of weights in a folder of its own"),
+                )
+            }
+        }
+    }
     // (when it sleeps by itself, and why it keeps its weights on the GPU where it does: a model beside another's keeps them, whichever of the two it is)
     let rest = &crate::runtime::context::Context::current().rest;
     if let Some(why) = weights_stay(a).or(pair.map(|_| "--with: two models share it")) {
@@ -2040,6 +2100,15 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
     };
+    if weights.on() {
+        // (what the server does with them besides is read once, as it starts: the pooling, a head of its own)
+        if crate::runtime::context::Context::current().embedding.get().is_some() {
+            return fail(ui, &no_new_weights("the model gives vectors or scores"));
+        }
+        if let Err(why) = rest.dir.get().map_or(Err("its directory is not known".to_string()), |d| weights.serves(&d)) {
+            return fail(ui, &no_new_weights(why));
+        }
+    }
     let loaded_as = name.clone();
     let name = served_as_given(name, &mut info);
     // (#257: `--served-model-name A,B`: the model is served as A, and B is another name of it in the model list)
@@ -2282,6 +2351,53 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
     // (#451: one turn for each engine: a server that slept with its weights off the GPU loads another in this one's place)
     let mut engine = Some(e);
     let (mut kept, mut first) = (None, Vec::new());
+    // (#262: the command as it loads the weights served now, once they were replaced: MODEL their directory)
+    let mut replaced: Option<Args> = None;
+    // (whether an engine made while the server runs holds a request of the context the server started with, by which requests are let in)
+    let holds = |e: &mut Box<dyn Gen>| -> Done<()> {
+        let whole = e.capacity();
+        match e.as_step(users) {
+            Ok(Some((_, step))) => match step.window().min(whole) {
+                n if n < window => Err(cannot(format!("the GPU's free memory holds {n} tokens of context, where the server has {window}"))),
+                _ => Ok(()),
+            },
+            Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
+            Err(err) => Err(cannot(err)),
+        }
+    };
+    // (the engine of `load`'s weights, the old one gone, or of the first later update's that loads: until then no request is answered. None: the server stops)
+    let replace = |load: server::weights::Load, first: &mut Vec<server::Job>| -> Option<(Box<dyn Gen>, Args)> {
+        if let Some(log) = &shared.rt.kv_events {
+            log.push(vec![crate::kv_events::Event::Cleared]);
+        }
+        let mut l = load;
+        loop {
+            let t = Instant::now();
+            let mut with = Args { pos: a.pos.clone(), flags: a.flags.clone() };
+            with.pos[1] = l.dir.to_string_lossy().into_owned();
+            let made = load_lossy(&with, layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| {
+                holds(&mut e)?;
+                l.whole().map_err(|why| cannot(format!("its files were written to while they were read: {why}")))?;
+                Ok(e)
+            });
+            match made {
+                Ok(e) => {
+                    weights.loaded(&l, matches!(shared.operator.fingerprint, server::Fingerprint::Full | server::Fingerprint::Hash));
+                    ui.borrow_mut().line(&format!("New weights are served, from {}, after {:.1} s.", l.dir.display(), t.elapsed().as_secs_f64()));
+                    hold_tables(ui, chatting.is_some());
+                    l.tell(Ok(()));
+                    return Some((e, with));
+                }
+                Err(r) => {
+                    let why = format!("the new weights did not load: {}", r.what);
+                    ui.borrow_mut().line(&format!("Note: {why}. No request is answered until an update succeeds."));
+                    weights.broke(&why);
+                    l.tell(Err((500, why.clone())));
+                    l = server::weights::until_good(&shared, &rx, &tx, first, &why)?;
+                }
+            }
+        }
+    };
     loop {
         let Some(e) = engine.as_mut() else { return 0 };
         let left = match e.as_step(users) {
@@ -2307,14 +2423,25 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
             Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
             Err(err) => return fail(ui, &cannot(err)),
         };
-        let server::sleep::Left::Asleep { kept: blocks, jobs, out } = left else { return 0 };
+        let (blocks, jobs, out) = match left {
+            server::sleep::Left::Stopped => return 0,
+            server::sleep::Left::Asleep { kept, jobs, out } => (kept, jobs, out),
+            server::sleep::Left::Replaced { load, jobs } => {
+                // (nothing of the old weights is kept: the engine goes with its cache and the host tier's blocks, and what routes by them is told)
+                drop(engine.take());
+                first = jobs;
+                let Some((e, with)) = replace(load, &mut first) else { return 0 };
+                (engine, replaced) = (Some(e), Some(with));
+                continue;
+            }
+        };
         (kept, first) = (blocks, jobs);
         // the weights leave the GPU, and their files are held in the computer's memory
         let on_gpu = || crate::dev::held_by_context().iter().map(|h| h.live).sum::<u64>();
         let before = on_gpu();
         drop(engine.take());
         let given = before.saturating_sub(on_gpu());
-        let (files, held) = rest.dir.get().map(|d| server::sleep::hold(d)).unwrap_or_default();
+        let (files, held) = rest.dir.get().map(|d| server::sleep::hold(&d)).unwrap_or_default();
         rest.asleep(server::sleep::WEIGHTS, given, held);
         let where_ = if held > 0 {
             format!("its {} MiB of files are held in the computer's memory", held >> 20)
@@ -2326,11 +2453,35 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         while engine.is_none() {
             let Some(who) = server::sleep::until_wanted(&shared, &rx, &tx, &mut first) else { return 0 };
             let t = Instant::now();
-            let made = load_lossy(a, layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| match e.as_step(users) {
-                Ok(Some(_)) => Ok(e),
-                Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
-                Err(err) => Err(cannot(err)),
-            });
+            // (#262: the files it reads are those of the weights it served, before the load and after it, or it serves none)
+            let mut changed = weights.again().err();
+            let made = match &changed {
+                Some(why) => Err(cannot(why)),
+                None => load_lossy(replaced.as_ref().unwrap_or(a), layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| {
+                    if weights.on() {
+                        holds(&mut e)?;
+                        changed = weights.again().err();
+                        return changed.as_ref().map_or(Ok(e), |why| Err(cannot(why)));
+                    }
+                    match e.as_step(users) {
+                        Ok(Some(_)) => Ok(e),
+                        Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
+                        Err(err) => Err(cannot(err)),
+                    }
+                }),
+            };
+            if let Some(why) = changed {
+                drop(made);
+                let why = format!("the server slept, and the weights it served are not there to load again: {why}");
+                ui.borrow_mut().line(&format!("Note: {why}. No request is answered until an update succeeds."));
+                weights.broke(&why);
+                server::sleep::tell(who, Err((503, why.clone())));
+                let Some((e, with)) = server::weights::until_good(&shared, &rx, &tx, &mut first, &why).and_then(|l| replace(l, &mut first)) else { return 0 };
+                // (the blocks kept over the sleep are the old weights')
+                (engine, replaced, kept) = (Some(e), Some(with), None);
+                rest.awake(t.elapsed());
+                continue;
+            }
             match made {
                 Ok(e) => {
                     engine = Some(e);
@@ -3050,8 +3201,12 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
             .ok_or_else(|| Refusal::new(format!("--image-pixels {p}: a number of pixels"), "As --image-pixels 1048576"))?;
         let _ = crate::dynamic::images::MAX_PIXELS.set(n);
     }
+    let replaces = crate::runtime::context::Context::current().weights.on();
     // (no GPU here, or --device cpu: the CPU backend)
     if on_cpu(a)? {
+        if replaces {
+            return Err(no_new_weights("the model runs on the processor or a Mac's GPU"));
+        }
         return load_cpu(a, layout, served, ui);
     }
     match dynamic_family(&model) {
@@ -3068,7 +3223,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     let adapters = lora_asked(a, served)?;
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
     let (dir, packed, layout) = level_dir(a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
-    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, which then readies nothing for a reply, neither drafting nor its first reply timed)
     embedding_of(&model, &dir, served)?;
     say_rounded(&name, &dir, ui);
@@ -3076,6 +3231,12 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
     let plan = plan_level(a, &model, layout, &c, read("generation_config.json").as_deref(), &gpu, &gpus, packed.as_deref())?;
+    if replaces {
+        let cached = packed.is_none() && saves_experts(&c, layout);
+        if let Some(why) = plan_fixed(&plan, &dir, &model, layout).or(cached.then_some("its experts' packs are kept in the cache")) {
+            return Err(no_new_weights(why));
+        }
+    }
     // (the GPUs the plan's stages are on, where its layers are cut: `open_lossy` opens them)
     let used: Vec<&Gpu> = match &plan.spread {
         Some(sp) => gpus.iter().filter(|g| sp.devices.contains(&g.ordinal)).collect(),
@@ -3492,7 +3653,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
             }
         },
     };
-    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
     say_rounded(&name, &dir, ui);
@@ -4266,11 +4427,14 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     crate::plan::sizing::name_pack(a);
     let adapters = lora_asked(a, served)?;
     let dir = dynamic_dir(a, model, &name, family, hb, ui)?;
-    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
     say_rounded(&name, &dir, ui);
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
+    if let Some(why) = plan_fixed(&plan, &dir, model, layout).filter(|_| crate::runtime::context::Context::current().weights.on()) {
+        return Err(no_new_weights(why));
+    }
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
     let (total, coded, across) = (plan.weights_on_gpu(), sp.coded, sp.across);

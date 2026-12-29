@@ -368,21 +368,22 @@ pub(super) async fn control(call: &Call, method: &str, body: &[u8]) -> Done {
             });
             call.say(&KvEventSources { sources }).await
         }
-        "IsPaused" => call.say(&Whether { it_is: false }).await,
+        "IsPaused" => call.say(&Whether { it_is: ctx.rt.weights.paused() }).await,
         "IsSleeping" => call.say(&Whether { it_is: ctx.rt.rest.now().level > 0 }).await,
         "LoadLora" => Err(own("loading an adapter", "/v1/load_lora_adapter")),
         "UnloadLora" => Err(own("unloading an adapter", "/v1/unload_lora_adapter")),
         "Sleep" => Err(own("putting the server to sleep", "/sleep")),
         "WakeUp" => Err(own("waking the server", "/wake_up")),
         "Shutdown" => Err(Status::new(code::PERMISSION_DENIED, "the server is stopped by what started it (SIGTERM), not by a gRPC client")),
-        "PauseGeneration" | "ResumeGeneration" => Err(Status::unimplemented("the server is not paused: a request that must not run is not sent to it")),
+        "PauseGeneration" => Err(own("pausing the server", super::super::weights::PAUSE)),
+        "ResumeGeneration" => Err(own("resuming the server", super::super::weights::RESUME)),
         "InitWeightTransferEngine"
         | "StartWeightUpdate"
         | "StartDraftWeightUpdate"
         | "UpdateWeights"
         | "FinishWeightUpdate"
         | "UpdateWeightVersion"
-        | "GetWeightVersion" => Err(Status::unimplemented("a served model's weights are not changed: start a server with the new ones")),
+        | "GetWeightVersion" => Err(Status::unimplemented("a served model's weights are replaced over HTTP, from a directory on the server's disk (POST /v1/glyd/update_weights, glyd serve MODEL --weights-dir DIR)")),
         _ => Err(no_method(CONTROL, method)),
     }
 }

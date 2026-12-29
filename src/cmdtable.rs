@@ -329,6 +329,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
     Flag::new("weights-address", "URL", "this server's address as other computers reach it, told to the broker of --weights-broker: http://HOST:PORT (from --host and --port where they say it)").on(&["serve"]),
     Flag::new("weights-broker", "URL", "the glyd broker at URL (http://HOST:11435): with --share-weights it is told that this server has the model, and with --load-mode stream it is asked who has it, and the weights are read from those servers first").on(&["run", "serve", "batch"]),
+    Flag::new("weights-dir", "DIR", "the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off").model("none").on(&["serve"]),
     Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve"]),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "batch", "prepare"]),
 ];

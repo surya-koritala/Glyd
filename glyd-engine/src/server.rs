@@ -53,6 +53,8 @@ mod ollama;
 mod rerank;
 pub mod share;
 pub mod sleep;
+/// The served weights replaced while the server runs, and its pause (src/server/weights.rs).
+pub mod weights;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
 pub use rerank::set_rerank_answer;
@@ -150,6 +152,8 @@ pub struct Req {
     inflight: Option<crate::ops::Inflight>,
     /// It counts among the users' requests present (`Context::users`) while it is held.
     present: Option<crate::ops::Present>,
+    /// It was let in to be answered with the weights served (`weights::Weights::admit`), which stay until it is let go.
+    admitted: Option<weights::Admitted>,
     /// The body's media type and its coding, as the head said them (`body_of`, `json_type`).
     ctype: String,
     coding: String,
@@ -283,6 +287,8 @@ pub enum Job {
     Lora(adapters::LoraJob),
     /// The server put to sleep, or woken (#451: `sleep`), once nothing runs.
     Sleep(sleep::SleepJob),
+    /// The server paused, or other weights loaded in place of the served ones (#262: `weights`), once nothing runs.
+    Weights(weights::WeightsJob),
     /// The engine's thread is about to let the engine go: the thread that reads the queue ends, what comes after this left in it for the next engine.
     Leave,
     /// The engine's thread returns.
@@ -598,6 +604,7 @@ fn req_held(h: Head, body: Vec<u8>, held: Option<conns::Held>) -> Req {
         cors: String::new(),
         inflight: None,
         present: None,
+        admitted: None,
         ctype: h.ctype,
         coding: h.coding,
         received: std::time::Instant::now(),
@@ -3765,7 +3772,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (a stream's head: the CORS headers, a proxy told not to hold the events back, and the timings known as it begins)
     let stream_cors = format!("{}{}", req.cors, stream_headers(req, prompt_tokens));
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
-    let cut = overflow::Truncated::field(truncated);
+    // (and, where the server takes new weights, the version of those it is made with)
+    let cut = format!("{}{}", weights::field(&sh.rt), overflow::Truncated::field(truncated));
     let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{fp}{cut}", jstr(name));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
@@ -4875,6 +4883,8 @@ fn guarded(path: &str) -> bool {
         || path == sleep::ASLEEP_PATH
         || sleep::SLEEP_PATHS.contains(&path)
         || sleep::WAKE_PATHS.contains(&path)
+        || weights::OTHERS.contains(&path)
+        || path == weights::PAUSED_PATH
         || RANK_PATHS.contains(&path)
         || path == COHERE_EMBED
         || POOLED_PATHS.contains(&path)
@@ -4903,11 +4913,11 @@ const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embe
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads a LoRA adapter while it runs from its own adapter directory by name (POST /v1/load_lora_adapter with lora_name, glyd serve MODEL --lora-dir DIR), not from tensors in a request.";
-const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
+const WEIGHTS: &str = "Glyd replaces a served model's weights from a directory on the server's disk (POST /v1/glyd/update_weights, glyd serve MODEL --weights-dir DIR), not by this route.";
 const MEMORY: &str = "Glyd gives its GPU memory back at POST /v1/glyd/sleep (or /sleep, or /release_memory_occupation) and takes it again at /v1/glyd/wake: it has no route of this name.";
 const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is needed: it has no route that empties it.";
 const SESSIONS: &str = "Glyd has no sessions: a conversation's next turn finds its start in the prefix cache, and cache_pin_seconds holds it there longer.";
-const PAUSE: &str = "Glyd does not pause its engine: a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
+const PAUSE: &str = "Glyd pauses a server that takes new weights (POST /v1/glyd/pause and /v1/glyd/resume, glyd serve MODEL --weights-dir DIR), and this one does not; a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
 const PROFILE: &str = "Glyd's profiling is a development build's (GLYD_PROF=1 and GET /v1/glyd/prof), not a route of a release.";
 const NATIVE: &str = "Glyd has no native generate route: POST /v1/completions takes a prompt or token ids and streams with \"stream\": true.";
 const BATCHES: &str = "Glyd has no batch API: send the requests themselves; it runs several at once.";
@@ -5253,6 +5263,20 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             return respond_with(&mut *s, 429, "application/json", &format!("{cors}Retry-After: {secs}\r\n"), refusal_body(&path, 429, &why).as_bytes());
         }
     }
+    // (#262: what the model answers is let in with the weights served, and not while they are replaced or the server is paused; the version is the answer's)
+    if weights::needs_the_model(&req.method, &path, generating) {
+        match ctx.rt.weights.admit() {
+            None => {}
+            Some(Ok((held, version))) => {
+                req.admitted = Some(held);
+                req.cors.push_str(&format!("{}: {version}\r\n", weights::HEADER));
+            }
+            Some(Err(why)) => {
+                ctx.rt.figures.refused_for(503, "weights");
+                return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, 503, &why).as_bytes());
+            }
+        }
+    }
     // (an embedding model writes no text: a request for a reply is refused in words, in its API's own form, before anything runs)
     if ctx.rt.embedding.get().is_some() && generating {
         let why = embeddings::not_text(name, ctx.rt.embedding.get().is_some_and(|e| e.rank.is_some()));
@@ -5382,6 +5406,34 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
             }
         }
+        // (its weights replaced, and its pause, #262: the account's own, as a sleep is; off unless the operator named the folder they come from)
+        (_, p) if weights::OWN.contains(&p) && !ctx.rt.weights.on() => {
+            respond_with(&mut *s, 404, "application/json", &cors, error_body(weights::OFF, 404).as_bytes())
+        }
+        ("POST", p) if weights::OWN.contains(&p) || weights::OTHERS.contains(&p) && ctx.rt.weights.on() => {
+            if let Err(why) = crate::service::manage_check_of(
+                "a request that pauses the server or replaces its weights",
+                req.peer,
+                ctx.port,
+                "POST",
+                // (the query with the path: vLLM's pause says its mode there)
+                &req.path,
+                &req.body.get(),
+                req.control.as_deref(),
+            ) {
+                ctx.rt.figures.refused_for(403, "secret");
+                return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        ("GET", weights::PAUSED_PATH) => {
+            respond_with(&mut *s, 200, "application/json", &cors, format!("{{\"is_paused\":{}}}", ctx.rt.weights.paused()).as_bytes())
+        }
+        (_, p) if p == weights::PAUSED_PATH || weights::OWN.contains(&p) || weights::OTHERS.contains(&p) && ctx.rt.weights.on() => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         ("GET", sleep::ASLEEP_PATH) => {
             respond_with(&mut *s, 200, "application/json", &cors, format!("{{\"is_sleeping\":{}}}", ctx.rt.rest.now().level > 0).as_bytes())
         }
@@ -5460,6 +5512,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") if life.leaving() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         // (the step watchdog fired: the server is ending, for its supervisor to start it again)
         ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
+        // (it takes no request for a reply: paused, or its weights not whole)
+        ("GET" | "HEAD", "/ready") if ctx.rt.weights.unready().is_some() => {
+            let b = format!("{{\"status\":{}}}", jstr(ctx.rt.weights.unready().unwrap_or("paused")));
+            respond_with(&mut *s, 503, "application/json", &cors, b.as_bytes())
+        }
         ("GET", afar::CLUSTER_PATH) if ctx.rt.afar.get().is_some() => {
             if let Some(front) = ctx.rt.afar.get() {
                 afar::cluster(front, &mut *s, &cors, req.auth.as_deref())
@@ -5473,7 +5530,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
-        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() => {
+        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() || ctx.rt.weights.unready().is_some() => {
             respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
         }
         ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
@@ -5913,7 +5970,7 @@ pub(crate) fn fingerprint(sh: &Shared) -> Option<&str> {
 
 /// A reply's `system_fingerprint` as JSON: the string, or null where the operator said none (`--fingerprint-mode none`).
 pub(crate) fn fingerprint_json(sh: &Shared) -> String {
-    fingerprint(sh).map_or_else(|| "null".to_string(), jstr)
+    fingerprint(sh).map_or_else(|| "null".to_string(), |f| jstr(&sh.rt.weights.marked(f)))
 }
 
 /// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
@@ -6086,7 +6143,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
         ]),
     ));
     // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
-    o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, Value::from)));
+    o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, |f| Value::String(rt.weights.marked(f)))));
     o.extend(i.about.iter().cloned());
     // (the LoRA adapters served with the model, and the one a request that names none runs with: src/lora.rs)
     o.push(("adapters", adapters_info(rt)));
@@ -6204,6 +6261,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     o.push(("kv_host", json::parse(&rt.figures.kv_host.info(rt.tell_cached.load(Ordering::Relaxed)).to_string()).unwrap_or(Value::Null)));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
     o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
+    // (the weights served: their version, and whether they may be replaced while the server runs; src/server/weights.rs)
+    o.push(("weights", rt.weights.json()));
     json::to_compact(&obj(o))
 }
 
@@ -6420,6 +6479,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some(p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => kvfile::handle(&sh, &tx, s, &req, p.ends_with("restore")),
                     Some("/v1/glyd/capacity/benchmark") => capacity::handle(&sh, &tx, s, &req),
                     Some(p) if sleep::SLEEP_PATHS.contains(&p) || sleep::WAKE_PATHS.contains(&p) => sleep::handle(&sh, &tx, s, &req),
+                    Some(p) if weights::OWN.contains(&p) || weights::OTHERS.contains(&p) => weights::handle(&sh, &tx, s, &req),
                     Some(p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
                         adapters::handle(&sh, &tx, s, &req, p.ends_with("/load_lora_adapter"))
                     }
@@ -6534,8 +6594,16 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
         // (#451: a sleep that was asked for and waits for what runs to end, and how long nothing has run)
         let mut resting: Option<(u8, Option<sleep::Answer>)> = None;
         let mut quiet = sleep::Quiet::new();
+        // (#262: the pauses and the update asked for, which wait for the requests let in before them to be answered)
+        let mut asked: Vec<weights::WeightsJob> = Vec::new();
         loop {
-            if next.is_none() && sched.idle() && !sched.embeds_waiting() {
+            if !asked.is_empty() && next.is_none() && sched.idle() && !sched.embeds_waiting() {
+                if let Some(load) = weights::settle(&rt.weights, &mut asked) {
+                    let _ = tx.send(Job::Leave);
+                    return sleep::Left::Replaced { load, jobs: wrx.iter().collect() };
+                }
+            }
+            if asked.is_empty() && next.is_none() && sched.idle() && !sched.embeds_waiting() {
                 if resting.is_none() {
                     resting = quiet.due(&rt.rest).map(|level| (level, None));
                 }
@@ -6565,8 +6633,11 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     // (nothing runs: a job is waited for, a second at most, and what other programs hold of the GPU is read between, `Sched::read_idle`;
                     // embedding inputs that wait for others to fill a pass with them, until their pass is due)
                     let due = sched.embed_due();
-                    match wrx.recv_timeout(due.unwrap_or(crate::sched::MEMORY_READ).min(crate::sched::MEMORY_READ)) {
+                    // (a request whose answer is being written is all a pause or an update may wait for: looked at again soon)
+                    let most = if asked.is_empty() { crate::sched::MEMORY_READ } else { Duration::from_millis(5) };
+                    match wrx.recv_timeout(due.unwrap_or(most).min(most)) {
                         Ok(job) => next = Some(job),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if due.is_none() && !asked.is_empty() => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) if due.is_some() => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             sched.read_idle();
@@ -6581,6 +6652,14 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                 }
             }
             while let Some(job) = next.take() {
+                // (paused, or between two sets of weights, with every request that was let in answered: what comes by another way is not run)
+                if matches!(job, Job::Seq(_) | Job::Embed(_) | Job::Look { .. } | Job::Kv(_)) {
+                    if let Some(why) = rt.weights.quiet() {
+                        sleep::refuse(job, &why);
+                        next = wrx.try_recv().ok();
+                        continue;
+                    }
+                }
                 match job {
                     Job::Stop => {
                         sched.fail(&crate::ffi::Error("the server is stopping".to_string()));
@@ -6622,6 +6701,7 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                             }
                         }
                     }
+                    Job::Weights(j) => asked.push(j),
                     // (once what runs has ended, above; a second word while one waits goes deeper where it asks for more, and the first is told it is so)
                     Job::Sleep(sleep::SleepJob::Sleep { level, out }) => {
                         let (deeper, was) = resting.take().map_or((level, None), |(l, o)| (l.max(level), o));
@@ -6639,7 +6719,7 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
             }
             if !sched.idle() || sched.embeds_waiting() {
                 quiet.stirred();
-            } else if resting.is_some() {
+            } else if resting.is_some() || !asked.is_empty() {
                 continue;
             }
             // (a request that came while a long step runs is in: the next step need not be planned yet, and others may come)
@@ -9984,13 +10064,23 @@ pub(crate) mod tests {
     fn every_route_but_the_open_ones_wants_the_key() {
         let addr = serve_fake_as(Fake::new(64, 32), None, Operator::default(), 2, false, Some("k3y"), &[], crate::runtime::context::Context::new());
         let posts = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", GENERATE, COHERE_EMBED];
-        let groups = [&generate::RENDERS[..], &TOKEN_PATHS, &OTHER_GUARDED, &RANK_PATHS, &POOLED_PATHS, &sleep::SLEEP_PATHS, &sleep::WAKE_PATHS];
+        let groups = [
+            &generate::RENDERS[..],
+            &TOKEN_PATHS,
+            &OTHER_GUARDED,
+            &RANK_PATHS,
+            &POOLED_PATHS,
+            &sleep::SLEEP_PATHS,
+            &sleep::WAKE_PATHS,
+            &weights::OWN,
+            &weights::OTHERS,
+        ];
         for path in posts.into_iter().chain(groups.into_iter().flatten().copied()) {
             for with in [&[][..], &[("Authorization", "Bearer wrong")]] {
                 assert_eq!(ask(addr, "POST", path, with).0, 401, "POST {path} {with:?}");
             }
         }
-        for path in ["/metrics", "/props", "/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/v1/messages/render"] {
+        for path in ["/metrics", "/props", "/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/v1/messages/render", weights::PAUSED_PATH] {
             assert_eq!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
         }
         for path in ["/health", "/ready", "/version"] {

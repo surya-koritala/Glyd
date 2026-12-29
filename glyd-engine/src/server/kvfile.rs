@@ -283,12 +283,17 @@ pub enum KvJob {
     Restore { form: String, blocks: Vec<(u128, crate::kv_host::HostBlock)>, out: std::sync::mpsc::Sender<std::result::Result<usize, (u16, String)>> },
 }
 
-/// The model, its revision and its level as /v1/glyd/info says them (the server's name, and nothing, where it has no description).
+/// The model, its revision and its level as /v1/glyd/info says them (the server's name, and nothing, where it has no description). Weights loaded while the server
+/// ran are a revision of their own: a conversation's blocks are restored only where the weights that made them are served.
 fn identity(sh: &super::Shared) -> (String, String, String) {
     let about = |k: &str, f: &str| {
         sh.rt.info.get().and_then(|i| i.about.iter().find(|x| x.0 == k)).and_then(|x| x.1.get(f)).and_then(Value::as_str).map(str::to_string)
     };
-    (about("model", "id").unwrap_or_else(|| sh.name.clone()), about("model", "revision").unwrap_or_default(), about("level", "effective").unwrap_or_default())
+    let mut revision = about("model", "revision").unwrap_or_default();
+    if let Some(m) = sh.rt.weights.mark() {
+        revision = format!("{revision}+{m}");
+    }
+    (about("model", "id").unwrap_or_else(|| sh.name.clone()), revision, about("level", "effective").unwrap_or_default())
 }
 
 /// The tokens a save names: a chat's `messages` as the chat route would run them (its template, the turn after them opened), or `prompt` as a completion's

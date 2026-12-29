@@ -478,6 +478,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /separate_reasoning` | yes | SGLang's: `text` split into its thinking and its answer by the model's own marks: `reasoning_text` and `text`; with `return_blocks: true` also `reasoning_blocks`, `text_blocks` and `blocks` (`type` `reasoning` or `text`). A text that closes its thinking before it opens one began inside it (a template that opens the thinking in the prompt). A `reasoning_parser` named is not looked up |
 | `POST /v1/glyd/sleep`, `POST /v1/glyd/wake` | the account's secret, from this computer | the GPU memory given back while the server listens on, and taken again: see The server's sleep. vLLM's `/sleep`, `/wake_up` and `/release_kv_cache_memory` and SGLang's `/release_memory_occupation` and `/resume_memory_occupation` are the same |
 | `GET /is_sleeping` | yes | vLLM's: `{"is_sleeping": true}` or `false` |
+| `POST /v1/glyd/update_weights`, `POST /v1/glyd/pause`, `POST /v1/glyd/resume` | the account's secret, from this computer | other weights of the served model loaded in place of the served ones, and the pause: off (404) unless `--weights-dir` is given; see New weights while the server runs |
+| `GET /is_paused` | yes | vLLM's: `{"is_paused": true}` or `false` |
 | `POST /abort_request` | yes | SGLang's: `rid` (a request's id, or a list of them) asks those requests to end, as a cancel does; with no `rid`, or `abort_all: true`, every request. 200 `{"aborted": N}` (an id no request has is 0, as SGLang answers 200); see A request by its id |
 
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
@@ -486,9 +488,9 @@ A route another server has and Glyd will not is 501, behind the key as the API i
 `glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling and generative scoring
 (`/embeddings`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
 given as tensors in a request (SGLang's `/load_lora_adapter_from_tensors`: an adapter is loaded by name from `--lora-dir`, see LoRA adapters), weight
-updates (`/update_weights...`, `/checkpoint/...`; for the memory, see The server's sleep: `/release_memory` and `/resume_memory` are not among its names); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
+updates by other ways than a directory on the server's disk (`/update_weights`, `/update_weights_from_tensor`, `/update_weights_from_distributed`, `/update_weights_from_ipc`, `/checkpoint/...`; `/update_weights_from_disk` is there with `--weights-dir`, see New weights while the server runs; for the memory, see The server's sleep: `/release_memory` and `/resume_memory` are not among its names); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
-`/resume`); profiling (`/start_profile`, `/stop_profile`); native generate routes (`/generate`, `/generate_stream`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
+`/resume`), unless `--weights-dir` is given; profiling (`/start_profile`, `/stop_profile`); native generate routes (`/generate`, `/generate_stream`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
 Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...` unless its
 routes are on, below; `/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
 `/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
@@ -819,8 +821,8 @@ its own deadline (`grpc-timeout`) ends its request at the engine.
   or counts, the thinking the prompt left open: the router says so (`engine_reasoning_gate`), else the prompt's own tokens do.
 - Refused in words, never passed over: media in the prompt, KV and encoder-cache transfer parameters, `bypass_prefix_cache`, a watermark, a data-parallel rank other than 0, a compressed
   message (`UNIMPLEMENTED`).
-- What changes the server stays the account's own, over HTTP with its secret: `LoadLora`, `UnloadLora`, `Sleep`, `WakeUp` and `Shutdown` are answered
-  `PERMISSION_DENIED`, the weight updates and `PauseGeneration` `UNIMPLEMENTED`.
+- What changes the server stays the account's own, over HTTP with its secret: `LoadLora`, `UnloadLora`, `Sleep`, `WakeUp`, `PauseGeneration`, `ResumeGeneration` and `Shutdown` are answered
+  `PERMISSION_DENIED`, the weight updates `UNIMPLEMENTED`.
 - `GetServerInfo` says `glyd-VERSION`, never a version of vLLM's, and the schema it reads (`proto_version` 0.6.0).
 - Routing by the cache: `GetKvEventSources` names the ZeroMQ sockets of `--kv-events-zmq` and `--kv-events-replay` (The cache's events, below), which Dynamo's
   router subscribes to; `SubscribeKvEvents` streams the same events over gRPC to SMG. Both need `GLYD_ENGINE_KV_EVENTS=1`. `SubscribeKvEvents` gives the tokens of the prompts the cache holds
@@ -1311,6 +1313,13 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `tool_calls.result_marks` | 17 |
 | `tool_calls.row` | 5 |
 | `tool_calls.strict` | 5 |
+| `weights.can_update` | after 21 |
+| `weights.failed` | after 21 |
+| `weights.paused` | after 21 |
+| `weights.updated_at` | after 21 |
+| `weights.updates` | after 21 |
+| `weights.updating` | after 21 |
+| `weights.version` | after 21 |
 <!-- end of the table of the fields -->
 
 ### Server properties
@@ -2556,6 +2565,55 @@ whose cache is not made another size (`cache_planned_bytes` 0 in `/v1/glyd/info`
 `last_wake_failed` (why the last wake did not end awake) and `after_idle` (the flags). `/props` says `is_sleeping`, as llama.cpp's does; `/metrics` has `glyd_sleep_level`,
 `glyd_sleeps_total`, `glyd_wakes_total` and `glyd_last_wake_seconds`. `glyd service` puts models to sleep by its own flag ([its page](service.md#models-that-sleep)): it ends
 the model's server, so that nothing of it stays on the GPU.
+
+### New weights while the server runs
+
+New, and off unless it is asked for. For one who trains a model and serves it at the same time: `glyd serve MODEL --weights-dir DIR` lets the server load other weights
+of the model it serves, from a directory under DIR, without being started again.
+
+```
+glyd serve ./checkpoints/step-0 --weights-dir ./checkpoints
+POST /v1/glyd/update_weights {"path": "step-100", "weight_version": "step-100"}
+```
+
+| field | what it says |
+| --- | --- |
+| `path` | the directory of the new weights, by its name under DIR |
+| `mode` | `wait` (the default: the requests that run end first) or `abort` (they are cancelled) |
+| `weight_version` | a name for these weights, up to 128 letters, digits and `. _ - : + / @`; else the server's own count |
+| `keep_paused` | `true`: the server is paused after the update, until a resume |
+| `source` | `disk`, the only one |
+
+What happens, in this order:
+
+1. The directory is checked while the old weights answer. Its config.json, its tokenizer, and every tensor's name, type and shape must be the served model's; a server that holds a
+   level's packs takes a directory packed at the same level (`glyd pack MODEL OUT --level LEVEL`). What does not match is refused (409) with the first difference, and nothing has changed.
+2. New requests are refused, 503 with `Retry-After`, and those that run end or are cancelled.
+3. The model is let go and loaded again from the new directory, as a start loads it. No KV block of the old weights is kept, on the GPU or in the host tier; a KV file saved with other weights
+   is not restored (409).
+4. The server answers again, and the update is answered 200 with what `weights` in `/v1/glyd/info` says.
+
+If the load fails after the old weights were let go, the update is answered 500, and the server refuses every request for the model with the reason (503; `/ready` is 503 too) until an update succeeds. The
+update takes the time of a load, and the server keeps the context it started with: new weights that leave no room for it do not load.
+
+`POST /v1/glyd/pause` pauses the server alone (`mode` as above) and is answered once nothing runs; `POST /v1/glyd/resume` ends the pause. A paused server refuses requests for the model (503) and
+`/ready` is 503 `{"status":"paused"}`; `/health`, `/v1/models` and `/v1/glyd/info` answer. An update of a paused server leaves it paused.
+
+With `--weights-dir`, chat, completion and Responses replies carry `weight_version` beside `system_fingerprint` (each chunk of a stream too), and every answer the model makes, whichever API it came by,
+the header `X-Glyd-Weight-Version`. A reply is made with one set of weights from its first token to its last. The version is `0` until the first update, and the fingerprint is another after each.
+A server that slept at level 2 (The server's sleep, above) loads the weights it served again only where their files are the ones it read: where
+they are not, it refuses requests with the reason until an update succeeds.
+The tokenizer, the chat template and the default sampling stay those the server started with, and `model` in `/v1/glyd/info` describes the directory it started from.
+
+These requests are the account's own, as a sleep is: from this computer's address, with the account's secret in `X-Glyd-Auth` ([how it is made](service.md)). A path is resolved with its links
+followed, and the directory and every file in it must be under DIR. Write each set of weights to a folder of its own, and ask for the update once it is whole.
+
+Where it is on, vLLM's `/pause` and `/resume` and SGLang's `/pause_generation`, `/continue_generation` and `/update_weights_from_disk` (`model_path`, `abort_all_requests`, `weight_version`, `keep_pause`) are the same;
+their pauses cancel what runs unless `mode` is `wait`, and a mode that holds requests over the pause (`keep`, `in_place`, `retract`) is refused (400).
+
+It is for a model whole on one NVIDIA GPU; not run on one yet. A server is refused at its start with `--weights-dir` where it has LoRA adapters, a second model (`--with`), `--keep-weights`, `--share-weights` or `--load-mode stream`; where the
+model runs on the processor or a Mac's GPU, or on several GPUs, or has layers or experts in the computer's memory; and for a GGUF file, a quantized checkpoint, the hummingbird level, a model whose experts' packs
+are kept in the cache, an embedding model and a reranker.
 
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 

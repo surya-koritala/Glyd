@@ -312,7 +312,8 @@ struct Ctx {
     id: String,
     created: u64,
     model: String,
-    /// The server's `system_fingerprint` as JSON (`super::fingerprint_json`: null where the operator said none), which every response object carries.
+    /// The server's `system_fingerprint` as JSON (`super::fingerprint_json`: null where the operator said none), which every response object carries, and the
+    /// version of the weights after it where they may be replaced (`super::weights::field`).
     fingerprint: String,
     echo: Vec<(&'static str, Value)>,
 }
@@ -872,7 +873,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     };
     // (the response's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
     // (the response names the adapter it ran with as its model, as chat's reply does: `reply_name`)
-    let mut ctx = Ctx::new(&v, &super::reply_name(sh, &v), super::fingerprint_json(sh), keep, background);
+    let mut ctx = Ctx::new(&v, &super::reply_name(sh, &v), super::fingerprint_json(sh) + &super::weights::field(&sh.rt), keep, background);
     let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
     let started = start_chat(sh, tx, &o, false);
     let spaces = spaces_of(&v);
