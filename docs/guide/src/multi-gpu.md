@@ -124,6 +124,7 @@ How another machine joins:
 - `join` lists the clusters that wait for machines on its networks, with each one's name, address and release; Enter asks the
   only one, a number one of several. `--cluster NAME` picks one by its name (`up --cluster NAME` gives it, else it is the first
   machine's own name). A cluster of another release is listed with what to do, and not joined: a cluster runs one release.
+  Update Glyd on all its machines together: one that is left on another release is refused, and the first machine's screen says so. A machine whose coordinator gives it no answer says that on its own screen: the coordinator is probably the one that was left on an older release.
 - Both screens then show the same four check words, and both operators are asked. Say yes only where the words are the same:
   other words mean that another machine stands between the two. Without the yes on the first machine nothing joins, and being
   seen on the network gives a machine nothing. The first machine asks about one machine at a time. A machine it said no to is
@@ -135,14 +136,16 @@ How another machine joins:
 - While the first machine waits for others, and only then, it is announced by multicast DNS on its private networks and listens
   on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks, so
   anyone there sees which release waits. Where the machine's own name is not for them, give `--cluster NAME`, or start `up`
-  with `--no-announce`. Once all are there both end. `glyd cluster status` says whether it is open; `glyd cluster ls` has it as `joining` in each entry.
+  with `--no-announce`. Once all are there both end. `glyd cluster status` on the first machine says
+  so while it is open; `glyd cluster ls` has it as `joining` in each entry.
 - Where nothing is found, the likely reasons are a Mac that has not let the program onto the local network (System Settings >
   Privacy & Security > Local Network), a firewall or a network that stops multicast (guest Wi-Fi, most VPNs), and an `up` that does
   not wait for machines. `join --at ADDRESS`, the address the first machine shows, needs no multicast.
 - The codes carried by hand work as before, on any network: press Enter on the first machine for a join code, paste it at `join`'s
   prompt, and paste the approval code back.
 
-- It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
+- It opens a web UI and an API on loopback (port 9750). As `glyd cluster` the API is the whole one that `glyd serve` answers, on every
+  machine: [A cluster's API](cluster.md). The `starlings` program answers `/v1/chat/completions` alone.
 - A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
   layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
   machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
@@ -159,8 +162,20 @@ How another machine joins:
   of its GPU, and while one machine runs some of them the next runs the others. A new prompt is read in chunks between those
   passes, so a long prompt holds the others up by one chunk at a time. Each request gets the answer it gets by itself, to the
   bit at every level. Guessed tokens (`--drafts`) are for a request that is alone.
-- An answer may take longer than the 60 seconds for which a machine's room is given to a request: it then goes on after the
-  tokens it has, in the same stream. Reading a prompt has to end within them.
+- A conversation's next turn goes on from what the machines still hold of it: only the new tokens are read. Each session keeps
+  its last conversation until another takes its place, and a prompt that begins as an earlier one did (the same instructions
+  and files, say) goes on from there too. As with `glyd serve` without `--exact-replies`, such an answer can part from the one
+  a prompt read from its first token gets, where two tokens are nearly as likely. A model with recurrent states goes on at a
+  conversation's end alone, and one with a sliding window near its end, from a place where all its layers still hold their
+  window; where the client changed an earlier turn, or left the reasoning out, they read the prompt again.
+- What one token's requests leave is found by that token's requests alone, and ends when the token is withdrawn or runs out.
+  Callers who share a token and are not to learn of each other's prompts each send a `cache_salt` (any string that is not
+  empty; a gateway before the callers sets it): a request with one finds only what requests with the same one left. The usage
+  says how many tokens were found (`prompt_tokens_details.cached_tokens`) only where the request has a `cache_salt`. By how
+  soon its first token comes, a caller can still tell whether a prompt that begins as its own was run before in the same
+  scope.
+- An answer, or the reading of a prompt, may take longer than the 60 seconds for which a machine's room is given to a request:
+  it then goes on after the tokens it has, in the same stream.
 - A client that closes its connection ends only its own request: the stage finishes the step it is on (a prompt's chunk) and
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.
@@ -168,7 +183,8 @@ How another machine joins:
   between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). They may hold
   fewer sessions than before; the requests past those wait their turn. An answer that
   had begun waits and goes on where it was. The machine is planned with again once it has been back for a minute, at most
-  every ten minutes.
+  every ten minutes. A machine that starts later than the others, or is back before the model serves, keeps its place: it
+  serves as soon as its layers are loaded.
 - When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
   there, whose program ended or that the network does not reach is lost after 30 seconds. One whose
   connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
@@ -177,15 +193,27 @@ How another machine joins:
   `up` says `HOLDING` and moves no layers for three minutes. In a cluster of two machines that is so for the other machine
   alone: one that the network does not reach has the three minutes there. The time for which the first machine itself slept or stood
   still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
+- A machine may come back under another address (a router gives it a new one after a restart, or it moves from Wi-Fi to a
+  cable). It says `MOVED`, tells the first machine, and is planned with where it is now. Nothing is asked and no code is
+  needed: a machine is known by the key it joined with, not by its address.
+- Where the first machine has another address, `up` goes on there by itself. While a machine of the cluster is missing, the
+  first one is announced on its private networks (the cluster's name, its release and its address, as while it waits for new
+  machines), and the machines that lost it look for that. They go only to the one that proves the key they joined with, and say
+  `FOUND`. New machines are not let in by this. With `up --no-announce`, or where the network stops multicast, start `join --at
+  ADDRESS` again on each of the others, with the address the first machine shows.
 - `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
   no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
-  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the
-  cluster's keys, so name a machine you trust as the first ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)).
+  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by.
+  `--standby 2,3` names several, and `--standby any` every machine: one of them goes on, and the next where that one is lost
+  too, as long as more than half of the machines are left. Three machines go on after one loss, five after two in turn.
+  A standby holds a copy of the cluster's keys, so name only machines you trust as the first
+  ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)). More may be named when `up`
+  is started again; none can be left out again.
   Without `--standby` the first machine is the one the cluster cannot lose.
 - Every machine of the cluster answers the API at its own 127.0.0.1:9750 with the cluster's token: one that does not
   coordinate passes the request to the one that does. A client on any of them asks its own machine and changes nothing where
-  the standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
-- The chat listener on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
+  a standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
+- The chat listener of `starlings` on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
   first. The first machine accepts TCP 9743 from the others until they have joined, TCP 9741-9742 (the cluster) from every

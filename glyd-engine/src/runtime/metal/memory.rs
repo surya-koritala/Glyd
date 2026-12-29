@@ -3,11 +3,28 @@
 //! checkpoint's files (`dynamic::tables::HostTable`), of a model made in memory it is held as it is given.
 use crate::dynamic::tables::HostTable;
 use crate::ffi::{err, Error, Result};
-use crate::runtime::describe::Source;
-use crate::runtime::kinds::{Ngram, NgramForm, NgramMean};
+use crate::runtime::describe::{Described, Source};
+use crate::runtime::kinds::{Block, Body, Ngram, NgramForm, NgramMean};
 use crate::runtime::reference::model::{load, Tensors};
 use crate::runtime::reference::{ngram, Held};
 use glyd_gpu::safetensors::Checkpoint;
+
+/// The name a compressed vocabulary that the files of a model make, and no tensor of its checkpoint, is read by (`token_map`).
+pub const TOKEN_MAP: &str = "engram_token_map";
+
+/// The compressed vocabulary of the n-gram memories of `d` that have none in the checkpoint (`NgramForm::Engram`): the one the files in `dir` make
+/// (`tok::engram_map`), which those blocks then read as their role `ngram_map`, a tensor `TOKEN_MAP` for the caller to give.
+pub fn token_map(d: &mut Described, dir: &std::path::Path) -> Result<Option<Vec<f32>>> {
+    let engram = |b: &Block| if let Body::Ngram(n) = &b.body { Some(*n).filter(|n| n.form == NgramForm::Engram) } else { None };
+    let Some(n) = d.desc.blocks.iter().find_map(engram) else { return Ok(None) };
+    let map = crate::tok::engram_map(dir, d.desc.vocab, n.vocab, n.eos)?;
+    let map = map.ok_or_else(|| Error(format!("{}: neither a tokenizer nor a map of tokens for its n-gram memory", dir.display())))?;
+    for (_, roles) in d.desc.blocks.iter().zip(&mut d.blocks).filter(|(b, _)| engram(b).is_some()) {
+        roles.retain(|(r, _)| r != "ngram_map");
+        roles.push(("ngram_map".into(), Source::Tensor(TOKEN_MAP.into())));
+    }
+    Ok(Some(map.into_iter().map(|t| t as f32).collect()))
+}
 
 enum Of {
     Block(Ngram),
@@ -57,7 +74,7 @@ impl Memory {
         };
         let (sizes, offsets) = ngram::tables(n);
         let table = table(role("ngram"), n.dim / tables, sizes.iter().sum(), src, ck)?;
-        Ok(Memory { block: Some(block), of: Of::Block(n.clone()), table, row: n.dim / tables, sizes, offsets, mult, ids })
+        Ok(Memory { block: Some(block), of: Of::Block(*n), table, row: n.dim / tables, sizes, offsets, mult, ids })
     }
 
     /// Of an averaged embedding of `d` values (the model's own roles `extra`).

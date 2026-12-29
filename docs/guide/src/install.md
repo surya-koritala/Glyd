@@ -9,7 +9,7 @@
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
 | macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. The text models of the families named below run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the others on the CPU backend, correct and slow. |
 | Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | The engine: `run`, `serve`, `fit`, `doctor`, from a zip with `glyd.exe` (the engine linked in) and `install.ps1` (below), which fetches the kernels of the machine's GPU (about 6 MB). Run from install to uninstall on an A10G under Windows Server 2022: [the record](https://github.com/surya-koritala/Glyd/blob/main/benchmarks/gates/windows-2026-12-23/README.md) has what passed and what failed. Under Windows' WDDM driver the plans keep 1 GiB more of the GPU free than on Linux. [Ibis](ibis.md) has PowerShell scripts for its own model. |
-| AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
+| AMD (Linux x86_64: Radeon RX 6000, 7000 and 9000, the larger GPUs inside Ryzen AI processors, Instinct MI300 and later) | A preview: the same line as above. It needs no ROCm. It was tried on one small GPU inside a Ryzen, and on no card yet; on Windows (Radeon alone) it is built and not tried. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
 
 The refusals are what `glyd run` prints (exit 3). `glyd doctor` says what the machine has.
@@ -50,7 +50,7 @@ same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--e
 lossless level (penguin) from the release's own weights, and at kestrel, linnet and wren, where the family has those levels, from the model's packs, which take
 a half to a third of the memory (`glyd run MODEL:kestrel`; the first run packs the model, once).
 
-The families whose text models run whole on it: Gemma, Qwen, Llama, Mistral, Nemotron, Kimi, GLM, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, MiniMax, Hunyuan, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, A.X, AliceAI, Ricursive, Nanbeige, dots, MiniCPM, Alpamayo, Ergo, Step, Apertus.
+The families whose text models run whole on it: Gemma, Qwen, Llama, Mistral, Nemotron, Kimi, GLM, DeepSeek, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, MiniMax, ERNIE, Hunyuan, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, A.X, AliceAI, Ricursive, Nanbeige, Dory, LongCat, dots, MiniCPM, Alpamayo, Ergo, Intern, Step, Apertus.
 
 Each kind of layer is held to the engine's reference arithmetic on small models, at each of the four levels. Of the releases themselves, ones of Granite,
 Mellum, Nanbeige and MiniCPM have been run on a Mac's GPU so far.

@@ -545,6 +545,7 @@ fn enrolled_worker_applies_whole_requests_once_and_retains_buffers_until_local_d
                     top_p: Some(session.sampling.top_p),
                     seed: Some(session.sampling.seed),
                     stream: Some(true),
+                    cache_salt: None,
                 }),
             },
         );

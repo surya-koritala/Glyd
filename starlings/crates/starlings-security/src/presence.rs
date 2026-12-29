@@ -74,6 +74,9 @@ pub enum Why {
     Unreachable,
     /// It has not been heard since this coordinator began.
     Unheard,
+    /// It asks, and its program is of another release than the coordinator's: nothing is taken
+    /// from it.
+    Release,
 }
 /// A machine as `Presences` sees it, for the operator and for the program that plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +103,8 @@ pub(crate) enum Word {
     Stops,
     /// It stops, and starts again by itself.
     Restarts,
+    /// What a program of another release says, which counts for nothing.
+    Other,
 }
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +145,7 @@ impl Machine {
         match (self.word, self.connection) {
             (Word::Stops, _) => Why::Left,
             (Word::Restarts, _) => Why::Restarts,
+            (Word::Other, _) => Why::Release,
             (Word::Stays, None) => Why::Unheard,
             (Word::Stays, Some((_, None))) => Why::Busy,
             (Word::Stays, Some((_, Some(End::Closed)))) => Why::Ended,
@@ -172,7 +178,9 @@ impl Machine {
         let most = match self.why() {
             Why::Busy | Why::Restarts => patience.busy,
             Why::Unreachable if split => patience.split,
-            Why::Left | Why::Ended | Why::Unreachable | Why::Unheard => patience.ended,
+            Why::Left | Why::Ended | Why::Unreachable | Why::Unheard | Why::Release => {
+                patience.ended
+            }
         };
         self.worn += more.as_secs_f64() / most.as_secs_f64();
         self.gone |= self.silence >= most || self.worn >= 1.0;

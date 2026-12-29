@@ -161,11 +161,15 @@ silently reapproved. The ports are fixed:
 - registry 9741, on the first machine's LAN address, and 9742 there: the requests asked at the
   other machines, which pass them ([any machine takes a request](standby.md#any-machine-takes-a-request));
 - API 9750 and UI 9751, loopback; the API is on every machine, the UI on the one that coordinates;
+- as `glyd cluster`, the coordinator's own listener is at 9749, loopback: the API at 9750 is the engine's
+  own server there ([in tokens](#a-request-in-tokens));
 - stage k at 9760 + 10k, and its data ports, one a session: from 9841 + 16k, or from 9761 + 10k in a
   setup whose first plan had one or two sessions (a later plan of fewer keeps the ports).
 
 The machines of a saved cluster may be started in any order: a stage waits for the first
 machine's coordinator as long as it runs (it is refused only if the coordinator has revoked it).
+One that starts later than the others keeps its place in the plan, however late: it serves once its
+stage says that it is loaded for that plan.
 Each restarted stage's first heartbeat starts a new registry epoch (the coordinator admits one such
 restart every 6 seconds), which withdraws every other stage's standing until its next heartbeat;
 `up` prints READY only once one view of the registry would schedule every stage.
@@ -187,6 +191,12 @@ with (or the best they hold, where none was named), from the GPUs they reported 
   another machine than before.
 - With none (the machines left do not hold the model, or only the first is left), it says so once.
   The plan before stays and serves again when its machines are back.
+
+A machine that is heard again before the cluster was planned without it stays in the plan. While the
+stages load it is waited for like the others, each for 15 minutes to start and as long to load.
+Once the plan serves, its stage has to say, in the registry's present epoch, that it is loaded for
+this plan; that the machine is heard is not enough. It is chosen for another plan only once it has
+answered for a minute.
 
 A lost machine that answers again (its `join` still ran, or was started again with the same
 `--state-dir`) is told it is not in the plan. It frees its GPU and waits. Once it has answered for
@@ -268,7 +278,8 @@ including configuration, tokenizer and every safetensors shard. Hub blob file sy
 template directory symlinks are refused. The files are checked before starting the engine and
 again during loading. Two machines may use different absolute model paths.
 A load past 10 minutes, or a stop, kills it. The stage stays loaded across requests;
-each request opens and ends one engine session.
+each request has one engine session, which stays open after it for the conversation's next turn
+([below](#a-conversations-next-turn-200)).
 While warm, the heartbeat sample advertises the backend with `layer_sharding`, so the
 coordinator's plan check sees the stage as eligible.
 
@@ -346,10 +357,10 @@ is refused by the engine itself, in its words.
    is on the wire, before that output's receipt returns ([data flow](data-flow.md)), so
    a token costs one round trip between the stages; stage 0 detokenizes after the next
    step has gone out.
-6. Both stages stop at the same token: the output maximum or a stop ID. Each ends
-   its engine session, checks with `status` that no session is open, and reports
-   layers, steps, rows, token counts and digests, engine time and the ended session's
-   positions. The coordinator fails the request unless both reports agree (token count
+6. Both stages stop at the same token: the output maximum or a stop ID. Each checks
+   with `status` that its engine session is at rest, and reports
+   layers, steps, rows, token counts and digests, engine time and the tokens the session
+   holds. The session of a request that failed ends instead. The coordinator fails the request unless both reports agree (token count
    and digest, stop, prompt count, at most `max_tokens`). It logs `PIPELINE_REPORT`
    without token IDs; the prompt and answer digests are logged only by test-backend
    builds.
@@ -357,8 +368,51 @@ is refused by the engine itself, in its words.
    ends (a quarter of the time of a lease under 20 s) pauses there: stage 0 stops at a token and
    closes its data connection, which the stages after it take as an answer's end; the reports say
    `paused`, and the coordinator starts another run at once, with a plan and leases of its own,
-   whose prompt ends in the answer's tokens so far. A run that made no token ends the request
-   instead.
+   whose prompt ends in the answer's tokens so far; it goes on from the sessions the run left. A
+   prompt that takes longer than a lease to read pauses the same way between two of its chunks,
+   early enough that every stage is done with the chunks it was sent (the longest chunk so far,
+   once a stage and once more). A run that made no token and read no more of the prompt than one
+   before it ends the request instead.
+
+## A conversation's next turn (#200)
+
+A run that ends well leaves its engine session in its slot on every stage, and the first stage
+remembers its tokens. At a request's Count the first stage compares the prompt with what the slots
+hold of the same client machine and the same scope, and names the longest beginning in common: a
+slot, its session and a
+number of tokens, at most all but the prompt's last. The request's own slot may always be used up;
+another one only where the prompt has at least as much of that conversation as would be lost with
+it, so two conversations that share no more than a system prompt keep a slot each.
+
+`Go` carries that find to every stage, which goes back to it (the engine's `begin_session` with
+`from`, [range-worker.md](../../docs/range-worker.md)) and answers how many tokens it then holds.
+Where all hold the same number the run begins after them. Where one holds fewer (a model with
+recurrent states goes on at a session's end alone, a sliding window from where all its layers still
+hold it, a stage may have started again meanwhile), the run begins anew on all of them and the kept
+sessions end. The answer is the same either way. The
+report has `kept_tokens`.
+
+A scope is a request's credential (its client token) and its `cache_salt` together. `Claim` gives it
+to every stage as one name, an HMAC under a key that the coordinator draws as it starts and keeps to
+itself: a stage can compare it and tell nothing by it, neither the token's hash nor the salt (the
+Count's request has none). So one machine with several tokens has several scopes, and a gateway with
+one token gives each of its callers a `cache_salt`, as with `glyd serve`. Only a request with a salt
+is told how many of its prompt's tokens were held (`prompt_tokens_details.cached_tokens` of the
+usage, where there were any). By the time to the first token a caller can still tell whether a
+prompt that begins as its own was run before in its scope.
+
+- No memory is set aside for it: a slot's keys and values are the stage's for as long as it serves.
+- A session kept ends when its slot is taken for another conversation, when a request that would go
+  on from it fails before its run begins, and with its stage. It also ends once its credential is
+  withdrawn or has run out, or its machine or that one's permission is gone: the coordinator asks
+  that of every slot's last request once a second, and tells each stage which scopes are over
+  (`Forget`, in place of a request's `Claim`) until all have said that theirs have ended; what a run
+  under way at that moment would leave ends with it. A coordinator that starts again has another key
+  and another epoch, and a stage ends what it kept of any epoch but the present one.
+- An engine that does not confirm the end of a session is stopped and started again, so that no
+  session is left there without an owner.
+- The plan, leases, grants and session records are the new run's own. Its records count the tokens
+  it reads itself: its first step is at 0, and each stage adds what the session held.
 
 ## Several requests at once (#200)
 
@@ -386,6 +440,29 @@ and the rows they had (`passes`, `pass_rows`).
 Every record stays a request's own: a request has its own plan, leases, grants, data connections and
 engine session on every stage, so one that fails, or whose client leaves, ends alone. The number of
 sessions is the plan's, the same on every stage (`up` asks the engine's planner for as many as fit).
+
+## A request in tokens
+
+As `glyd cluster` every machine answers the whole API of `glyd serve` with that program's own server, whose
+model is somewhere else: it reads the request, writes the prompt with the model's chat template, and asks the
+coordinator for the tokens that follow. The request goes over the channel of 9742, the coordinator's own machine's
+too, as `POST /v1/cluster/tokens` with the client's token, which the coordinator checks before it reads the body.
+
+- Both sides say the release of Glyd, the digest of the model's files, and the digest of the tokenizer, the chat
+  templates and the settings (`api::words`); one that differs is refused in words, before anything runs.
+- The prompt, the reply's tokens so far and the ends are checked against the vocabulary and the context here,
+  whatever the machine that asks has checked.
+- No stage tokenizes: the first is given the tokens (`Start`), and the coordinator streams each token's number with
+  its place in the reply. The machine that asks ends a run whose next place is not the one it waits for.
+- A run makes at most 1,024 tokens. The machine that asks goes on after them with a new run, `made` being the tokens
+  it has: the draw of token n is of (seed, n), so it is the one the first run would have made. The new run
+  goes on from the session the last one left, where that is still there, else it reads the prompt and the reply so
+  far again. A run whose machine was lost goes on in the same way.
+- The scope is of the client's own token, which came with the request, and not of the machine that passed it. The
+  request's `cache_salt` comes as a digest of it (`PassedTokens::cache_salt`). Only a run that has one is told how
+  many of its prompt's tokens were held, in its stream's first event, and the machine's server says that in the
+  usage as `glyd serve` does.
+- A machine asks for 8 runs at once, the rest wait in its line for up to 60 seconds.
 
 ## Drafted decode (GLY-360)
 
@@ -426,14 +503,20 @@ no more requests until the daemon restarts; the daemon still stops on request.
 page (plain `daemon --ui ...` serves it without chat). The daemon prints
 `UI_READY: http://127.0.0.1:PORT/#k=SECRET`; open that address.
 
-- Cluster: the stages in plan order, each node's memory pools, state and sample age, the layer
-  split with the embedding and head owners, link RTT and bandwidth when a resource sample carries
-  them, other nodes, and the join commands while fewer than two workers are online.
-- Chat: system prompt, history, temperature and seed. Under each answer: tokens, decode tok/s,
+- Cluster: the cluster as the coordinator sees it (`view` in the state, the record that
+  `cluster status` prints and `GET /v1/cluster` answers, there without the machines' addresses):
+  the model with its phase and which
+  machine holds which layers; each machine by its name, with what it says of itself (memory,
+  GPUs with load, heat and power, disk, networks), its downloads and what needs a hand; what was
+  measured between them. The members of one computer, one for each GPU, are one machine.
+- Chat, where `--ui-client` is given: system prompt, history, temperature and seed. Under each answer: tokens, decode tok/s,
   time to first text, setup, engine time per stage, the rest (pipeline time minus engine time),
   drafts held, and whether both stages reported the same tokens.
 - Requests: the last 50 `PIPELINE_REPORT` records (they now carry `id`, `at` and
-  `first_text_ms`). The page polls every 2 s, not while its tab is hidden.
+  `first_text_ms`). The page polls every 2 s, not while its tab is hidden, and one poll at a time.
+
+A machine that joined serves the same page at the same address of its own, without chat and
+requests: it asks the coordinator for the view over the cluster's channel, as the member it is.
 
 Security. The listener binds loopback only. It takes `Host` only as `127.0.0.1:PORT` (or the
 bound address) or `localhost:PORT`, refuses any other `Origin` or a cross-site `Sec-Fetch-Site`,
@@ -454,7 +537,10 @@ machine reaches neither the listener nor the token, and the client listener stil
 - A stage must connect from the IP of its own data listener; one handshake is tried at a
   time, so a connection from that IP that speaks and then stalls holds the wait for up
   to a second.
-- A prompt must be read within one 60 s lease (an answer goes on in another).
+- One chunk of a prompt must pass every stage within one 60 s lease (a longer prompt, or answer,
+  goes on in another).
+- What a client's earlier requests left is found again on the same machines' slots only: nothing is
+  copied from slot to slot, or kept past a stage's restart.
 - The engine's device bytes in the heartbeat are its report at prepare, not a live sample.
 - Text is detokenized from the whole answer at each token (quadratic in its length).
 - A bare stage daemon needs an operator restart after engine failure. `up` supervises local
@@ -463,7 +549,5 @@ machine reaches neither the listener nor the token, and the client listener stil
   for an optional cuBLAS (a CUDA build loads no GPU library unless `GLYD_GPU_LIB` names
   one). A host that ships cuBLAS beside the engine sets `GLYD_CUBLAS` in the stage
   environment (not checked).
-- Web UI: samples carry no GPU or machine names, so nodes show their ID, address and device
-  ID. Worker heartbeats send no link samples yet, so a link shows "no link sample" and, after a
-  request, its time outside both engines per step. Requests lists answered requests only; a
-  refused or failed one shows only in the chat. No GPU use or temperature.
+- Web UI: a link is there once it was measured. Requests lists answered requests only; a
+  refused or failed one shows only in the chat.

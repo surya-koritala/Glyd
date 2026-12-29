@@ -37,3 +37,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.5", features = ["event", "fs", "process", "stdio"] }
+
+# a Mac's own GPU and its cables, which no program of the system tells in one line
+[target.'cfg(target_os = "macos")'.dependencies]
+sysinfo = { version = "0.40.3", default-features = false, features = ["gpu", "network"] }

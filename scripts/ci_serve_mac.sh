@@ -10,7 +10,7 @@
 set -euo pipefail
 E=$1
 shift
-[ $# -gt 0 ] || set -- dense granite mellum gemma4 cohere2-moe qwen35 qwen35moe qwen4x glm-dsa kimi
+[ $# -gt 0 ] || set -- dense granite mellum gemma4 cohere2-moe qwen35 qwen35moe qwen4x glm-dsa kimi deepseek-v41 dory ernie intern
 # (a model whose sparse attention is drawn by an entmax: no kernel of it yet)
 LACKS=unlimited-ocr-2
 SEEING=${SEEING-lfm3-vl granite-vision docling-vl cosmos-vl minicpm-v minicpm-ocr north nemotron-vl ling-vl muse muse-glimmer hy4-vl mistral-vl glm-vl step5-vl dots-vl kimi-vl minimax-vl unlimited-vl}
@@ -67,7 +67,7 @@ for c in "$@"; do
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     # (each lossy level in turn: three models hold all three; the packer makes no lossy level of these families)
     case $c in
-        qwen4x* | glm-* | kimi*) lossy="" ;;
+        qwen4x* | glm-* | kimi* | deepseek-* | ernie) lossy="" ;;
         *)
             # shellcheck disable=SC2086
             set -- $levels

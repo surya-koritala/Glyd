@@ -4,12 +4,14 @@
 use crate::ffi::{err, Result};
 use crate::runtime::describe::Described;
 use crate::runtime::kinds::{
-    Act, Attn, Between, Body, Clamp, Collapse, Ffn, GateFrom, IndexForm, Indexer, Linear, LinearKind, Looped, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight,
-    PassCache, Residual, Rope, RopeScaling, RouterScore,
+    Act, Attn, Between, Body, Clamp, Collapse, Comp, Ffn, GateFrom, IndexForm, Indexer, Linear, LinearKind, Looped, Mixer, Mla, Mlp, Moe, Norm, NormKind,
+    NormWeight, PassCache, Residual, Rope, RopeScaling, RouterScore,
 };
 
-/// The most experts a layer's router scores, and the most a token takes (`gpu::Pass::moe_route`: a lane holds a row's scores).
-pub const MOE_EXPERTS: usize = 1024;
+/// The most experts a layer's router scores (`Pass::route`: a lane holds a 32nd of a row's scores), those of a plain router (`Pass::moe_route`), and the most a
+/// token takes.
+pub const MOE_EXPERTS: usize = 4096;
+pub const PLAIN_EXPERTS: usize = 1024;
 pub const MOE_TOPK: usize = 32;
 
 /// The kinds the backend runs beside the plain ones (a residual that is added to, RMS norms, attention with a rotary, SwiGLU, experts by the best scores), each
@@ -80,6 +82,28 @@ pub const RUNS: &[&str] = &[
     "an indexer of pools of keys",
     "an indexer of blocks by their best key",
     "an indexer of closed regions",
+    "an L2 norm",
+    "queries and keys normed by another norm than RMS",
+    "the normalized residual",
+    "the normalized attention",
+    "the normalized MLP",
+    "looped depth that starts again from its entry",
+    "experts that are the identity",
+    "experts that read an earlier block's input",
+    "n-gram tables averaged with the embedding",
+    "an MLP times a learned factor",
+    "a router's learned factors",
+    "experts every token takes",
+    "experts several layers read",
+    "more than 1,024 experts",
+    "compressed attention",
+    "compressed attention over another layer's pools",
+    "compressed attention that chooses among its pools",
+    "a router of another score than softmax or sigmoid",
+    "experts chosen by a table",
+    "several routers",
+    "an output gate made of a query latent",
+    "a latent attention's heads mixed with each other",
 ];
 
 /// Those of `RUNS` that were held to the reference in a model that runs from an MLX checkpoint's own codes (`model::tests::an_mlx_checkpoint_on_metal...`). A
@@ -159,7 +183,20 @@ pub fn kinds(d: &Described) -> Kinds {
             Body::Mixer(Mixer::Mamba2(_)) => out.put(at, "Mamba-2"),
             Body::Mixer(Mixer::ShortConv(_)) => out.put(at, "gated short convolutions"),
             Body::Mixer(Mixer::Mla(a)) => latent(a).into_iter().for_each(|w| out.put(at, w)),
-            Body::Mixer(Mixer::Compressed(_)) => out.put(at, "compressed attention"),
+            Body::Mixer(Mixer::Compressed(c)) => {
+                out.put(at, "compressed attention");
+                for (is, what) in [
+                    (c.share.is_some_and(|s| s.entries.is_some()), "compressed attention over another layer's pools"),
+                    (c.ratio > 0 && c.indexer.is_some(), "compressed attention that chooses among its pools"),
+                    (c.gate.is_some(), "an output gate made of a query latent"),
+                    (c.head_mix > 0 || c.mix_whole, "a latent attention's heads mixed with each other"),
+                    (c.head_dim > 1024, "heads of another shape than the kernels' (whole groups, values of at most 1,024)"),
+                ] {
+                    if is {
+                        out.put(at, what);
+                    }
+                }
+            }
             Body::Ffn(Ffn::Mlp(m)) => mlp(m).into_iter().for_each(|w| out.put(at, w)),
             Body::Ffn(Ffn::Moe(m)) => moe(m).into_iter().for_each(|w| out.put(at, w)),
             Body::Ngram(_) => out.put(at, "an n-gram memory"),
@@ -173,7 +210,8 @@ pub fn kinds(d: &Described) -> Kinds {
         match (l.between, l.cache) {
             (_, PassCache::Last) => out.put(None, "looped depth over the last pass's keys"),
             (Between::AsIs | Between::FinalNorm, PassCache::Own) => out.put(None, "looped depth"),
-            (Between::FinalNormPlusEntry | Between::Messages { .. }, _) => out.put(None, "looped depth that starts again from its entry"),
+            (Between::FinalNormPlusEntry, _) => out.put(None, "looped depth that starts again from its entry"),
+            (Between::Messages { .. }, _) => out.put(None, "looped depth whose passes read the pass before"),
         }
     }
     out
@@ -192,14 +230,30 @@ pub fn beside(d: &Described) -> (f64, u64) {
         };
         4.0 * x.head_dim as f64 * whole
     };
+    // (of a compressed attention that makes its own pools: the tokens' products and their gates, the pools' keys, and an indexer's of them)
+    let pooled = |b: usize, c: &Comp| -> f64 {
+        let keyed = d.blocks[b].iter().any(|(r, _)| r == "idx_k");
+        let (r, halves, own) = (c.ratio as f64, 1.0 + c.overlap as u32 as f64, c.share.is_none_or(|s| s.entries.is_none()));
+        let of = |d: usize| 4.0 * d as f64 * if c.ratio == 1 { 1.0 } else { 2.0 * halves + 1.0 / r };
+        match (&c.indexer, &c.share) {
+            _ if c.ratio == 0 || !own => 0.0,
+            (None, _) => of(c.head_dim),
+            (_, Some(_)) if !keyed => of(c.head_dim),
+            (Some(x), None) => of(c.head_dim) + of(x.head_dim),
+            (Some(x), Some(_)) if c.ratio == 1 => 4.0 * (c.head_dim + x.head_dim) as f64,
+            (Some(x), Some(_)) => of(c.head_dim) + 4.0 * c.head_dim as f64 / r + 4.0 * x.head_dim as f64 * (1.0 + 1.0 / r),
+        }
+    };
     let mixer = |b: usize| if let Body::Mixer(m) = &d.desc.blocks[b].body { Some(m) } else { None };
     let kept = d.order().into_iter().filter_map(|(b, _)| match mixer(b)? {
         Mixer::Attention(a) => a.indexer.as_ref().map(index),
         Mixer::Mla(a) => a.indexer.as_ref().map(index),
+        Mixer::Compressed(c) => Some(pooled(b, c)),
         _ => None,
     });
     let dense = (0..d.desc.blocks.len()).filter_map(|b| match mixer(b)? {
         Mixer::Mla(a) => Some((2 * a.heads * (a.nope + a.v_dim) * a.kv_lora) as u64),
+        Mixer::Compressed(c) => Some((2 * c.o_lora * c.heads * c.head_dim) as u64),
         _ => None,
     });
     let averaged = if d.desc.embed.ngram.is_some() { 2 * (d.desc.hidden * d.desc.hidden) as u64 } else { 0 };
@@ -413,7 +467,11 @@ fn moe(m: &Moe) -> Vec<&'static str> {
         (m.conv.is_some(), "a convolution after a feed-forward"),
         (m.out_norm.is_some(), "a norm of each expert's output"),
         (m.out_norm.is_some_and(|n| n.kind != NormKind::Rms || n.weight != NormWeight::Plain), "another norm of each expert's output than RMS times a weight"),
-        (m.experts > MOE_EXPERTS || r.top_k > MOE_TOPK || r.top_k == 0 || r.top_k > m.experts, "more experts than a router's kernel takes (1,024, 32 a token)"),
+        (m.experts > PLAIN_EXPERTS, "more than 1,024 experts"),
+        (
+            m.experts + m.zero_experts > MOE_EXPERTS || m.sink > MOE_TOPK || r.top_k > MOE_TOPK || r.top_k == 0 || r.top_k > m.experts,
+            "more experts than a router's kernel takes (4,096, 32 a token)",
+        ),
     ] {
         if is {
             out.push(what);

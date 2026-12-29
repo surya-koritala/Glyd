@@ -269,18 +269,22 @@ kernel void kind_mamba(device const float* x [[buffer(0)]], device const float* 
 // equal runs of experts, the `keep` with the largest sums of their two best ranks stay; the others' experts rank last, or at 0 (`zero`). The `topk`
 // largest ranks are chosen, the smaller expert first among equals, each weighed by its score, over the chosen ones' sum where `renorm`, times `scale` and
 // `each`, a factor an expert; the weight then a bf16 where `rounded`. ids [T, topk], w [T, topk]; bias, each [E] where `with_bias`, `with_each`; `alone`, list,
-// runs: as `moe_route`'s. Groups (T): a lane has the experts l, l + 32, .. (E at most 1,024, topk at most 32, at most 64 groups).
-struct RouteP { uint E, topk, score, routers, renorm, groups, keep, zero, on_logits, rounded, with_bias, with_each, alone; float factor, scale; };
+// runs: as `moe_route`'s. `sink`: so many experts more that every token takes, whose logits follow the others': each weighed by its logit's sigmoid, over the
+// sum of the chosen ones' and theirs where `renorm`, times `scale`; all [T, sink] their numbers from 0, theirs [T, sink] their weights. Groups (T): a lane has
+// the experts l, l + 32, .. (E at most 4,096, topk and sink at most 32, at most 64 groups).
+// `table` not 0: the experts of a token are those of its row of table [`table`, topk], whatever they rank.
+struct RouteP { uint E, topk, score, routers, renorm, groups, keep, zero, on_logits, rounded, with_bias, with_each, alone, sink, table; float factor, scale; };
 kernel void kind_route(device const float* logits [[buffer(0)]], device uint* ids [[buffer(1)]], device float* w [[buffer(2)]],
                        device const float* bias [[buffer(3)]], device const float* each [[buffer(4)]], constant RouteP& p [[buffer(5)]],
-                       device uint* list [[buffer(6)]], device packed_uint3* runs [[buffer(7)]], uint3 g [[threadgroup_position_in_grid]],
-                       uint l [[thread_index_in_simdgroup]]) {
-    uint E = p.E, own = l < E ? (E - 1 - l) / 32 + 1 : 0, taken = 0;
-    device const float* z = logits + (ulong)g.x * p.routers * E;
-    float s[32], r[32], wt[32];
+                       device uint* list [[buffer(6)]], device packed_uint3* runs [[buffer(7)]], device uint* all [[buffer(8)]],
+                       device float* theirs [[buffer(9)]], device const uint* token [[buffer(10)]],
+                       device const uint* table [[buffer(11)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    uint E = p.E, own = l < E ? (E - 1 - l) / 32 + 1 : 0, taken[4] = {0, 0, 0, 0};
+    device const float* z = logits + (ulong)g.x * (p.routers * E + p.sink);
+    float s[128], r[128], wt[32];
     for (uint i = 0; i < own; i++) s[i] = 0.0f;
     for (uint k = 0; k < p.routers; k++) {
-        float t[32], over = 1.0f, most = 0.0f;
+        float t[128], over = 1.0f, most = 0.0f;
         for (uint i = 0; i < own; i++) t[i] = z[(ulong)k * E + 32 * i + l] * p.factor;
         if (p.score == 0) {
             most = -INFINITY;
@@ -326,7 +330,7 @@ kernel void kind_route(device const float* logits [[buffer(0)]], device uint* id
         uint mine = E;
         float bv = -INFINITY;
         for (uint i = 0; i < own; i++)
-            if (!(taken >> i & 1) && (mine == E || r[i] > bv)) {
+            if (!(taken[i / 32] >> (i % 32) & 1) && (mine == E || r[i] > bv)) {
                 mine = 32 * i + l;
                 bv = r[i];
             }
@@ -334,7 +338,8 @@ kernel void kind_route(device const float* logits [[buffer(0)]], device uint* id
         uint best = simd_min(mine < E && bv == most ? mine : E);
         // (no rank left that is a number: the smallest expert left, as in `moe_route`)
         if (best >= E) best = min(simd_min(mine), E - 1);
-        if (best % 32 == l) taken |= 1u << (best / 32);
+        if (p.table != 0) best = min(table[(ulong)min(token[g.x], p.table - 1) * p.topk + k], E - 1);
+        if (best % 32 == l) taken[best / 1024] |= 1u << (best / 32 % 32);
         wt[k] = simd_max(best % 32 == l ? s[best / 32] : -INFINITY);
         if (l == 0) id[k] = best;
         if (l == 0 && p.alone != 0) {
@@ -348,7 +353,13 @@ kernel void kind_route(device const float* logits [[buffer(0)]], device uint* id
         for (uint k = p.topk; k-- > 0;) wt[k] = exp(wt[k] - wt[0]);
     float sum = 0.0f;
     for (uint k = 0; k < p.topk; k++) sum += wt[k];
+    float every[32];
+    for (uint k = 0; k < p.sink; k++) sum += every[k] = sigmoid_of(z[E + k]);
     bool div = p.renorm != 0 || p.score == 2;
+    for (uint k = 0; k < p.sink; k++) {
+        all[(ulong)g.x * p.sink + k] = k;
+        theirs[(ulong)g.x * p.sink + k] = (div ? every[k] / (sum + 1e-20f) : every[k]) * p.scale;
+    }
     for (uint k = 0; k < p.topk; k++) {
         float v = (div ? wt[k] / (sum + (p.score == 2 ? 0.0f : 1e-20f)) : wt[k]) * p.scale;
         if (p.with_each != 0) v *= each[id[k]];

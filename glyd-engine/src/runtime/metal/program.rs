@@ -5,16 +5,17 @@
 use super::forms::{Asked, AttendShape, Beside, ByPos, HeadsShape};
 use super::gpu::{AttnShape, Buf, Gpu, Pairs, Pass, Plan, Three};
 use super::launch::{ConvShape, DeltaShape, MambaShape, Map, NormShape, RouteShape, Stretch, Through, With};
-use super::pools::{PickShape, PoolForm, PoolShape, ScoreShape};
+use super::pools::{ClosedShape, PickShape, PoolForm, PoolShape, ScoreShape};
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
 use super::streams::{DepthShape, Onto, Rows, WeighShape};
+use super::takes::PLAIN_EXPERTS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::describe::Source;
 use crate::runtime::kinds::{
-    self, Act, Attn, Body, Collapse, ConvRes, Decay, DepthMixP, Ffn, GateFrom, IndexForm, Indexer, Linear, LinearKind, Mamba2, Mixer, Mla, Mlp, Moe, Ngram,
-    NgramForm, Norm, NormKind, NormWeight, OutGate, Residual, Rope, RopeStyle, RouterScore, ShortConv, StreamsP,
+    self, Act, Attn, Body, Collapse, Comp, ConvRes, Decay, DepthMixP, Ffn, GateFrom, IndexForm, Indexer, Linear, LinearKind, Mamba2, Mixer, Mla, Mlp, Moe,
+    Ngram, NgramForm, Norm, NormKind, NormWeight, OutGate, Residual, Rope, RopeStyle, RouterScore, ShortConv, StreamsP,
 };
 use crate::runtime::reference::model::Tensors;
 use crate::weights::member_of;
@@ -86,7 +87,16 @@ const IG: Reg = 49;
 const IW: Reg = 50;
 const IH: Reg = 51;
 const ADDS: Reg = 52;
-pub const REGS: usize = 53;
+/// What the experts that every token takes are numbered by, their weights and their weighed sum; the normed input a block leaves for a later one's; and a looped
+/// run's entry, normed.
+const EVERY: Reg = 53;
+const THEIRS: Reg = 54;
+const SUNK: Reg = 55;
+const LENT: Reg = 56;
+pub const ENTRY: Reg = 57;
+/// Which runs of its pools a sparse attention leaves the ones after it to choose among.
+const RUNS: Reg = 58;
+pub const REGS: usize = 59;
 
 /// A norm on the GPU.
 pub struct NormW {
@@ -287,6 +297,23 @@ pub struct Bank {
     halves: usize,
     /// The experts' width: the model's, or their latent space's.
     width: usize,
+    /// The registers of a token's experts here and of their weights.
+    ids: Reg,
+    w: Reg,
+}
+
+/// A block's router and experts, as the blocks that read them (`Moe::experts_from`) share them.
+pub struct Shared {
+    router: Arc<Lin>,
+    bias: Option<Arc<Buf>>,
+    bank: Arc<Bank>,
+    learned: f32,
+}
+
+impl Shared {
+    fn bytes(&self) -> usize {
+        self.router.bytes() + self.bank.held.bytes()
+    }
 }
 
 /// What a value of `Op::Map` is taken from: a register, or a weight's own values.
@@ -295,12 +322,19 @@ pub enum In {
     Weight(Buf),
 }
 
+/// An index cache: one of the block's own, or of the block it reads (`Block::index_from`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kept {
+    Own(usize),
+    Other(usize),
+}
+
 /// A launch of a pass, or a few beside one another. Its widths are a token's.
 pub enum Op {
     /// Launches that read nothing of one another's.
     Beside(Vec<Op>),
     Product {
-        m: Lin,
+        m: Arc<Lin>,
         from: Reg,
         to: Reg,
     },
@@ -415,10 +449,31 @@ pub enum Op {
     /// The index queries' scores of the pools whose keys an index cache holds, and which of them a token keeps, as addends.
     Score {
         s: ScoreShape,
-        keys: usize,
+        keys: Kept,
         w: Option<Reg>,
     },
-    Pick(PickShape),
+    Pick(Reg, PickShape),
+    /// The key of the pool that each token closes, of the index cache `from`.
+    Closed {
+        from: usize,
+        to: Reg,
+        d: usize,
+        block: usize,
+    },
+    /// The runs of so many pools of so many positions, of so many pools (`Pass::runs`): made of the scores, or told to them.
+    Runs {
+        of: (usize, usize, usize),
+        tell: bool,
+    },
+    /// The attention over a window's keys and the closed pools' an index cache holds, chosen among them by the addends or every one.
+    AttendClosed {
+        q: Reg,
+        to: Reg,
+        shape: ClosedShape,
+        pools: Option<Kept>,
+        chosen: bool,
+        sinks: Buf,
+    },
     Turn {
         x: Reg,
         heads: usize,
@@ -488,9 +543,13 @@ pub enum Op {
     Choose {
         bank: Arc<Bank>,
         r: RouteShape,
-        bias: Option<Buf>,
+        bias: Option<Arc<Buf>>,
         each: Option<Buf>,
+        /// The experts by token and the vocabulary's entries.
+        table: Option<(Buf, usize)>,
     },
+    /// The pairs of the bank's experts by their experts, where its products take them so.
+    Plan(Arc<Bank>),
     /// Each expert's output normed by its own weight.
     Own {
         bank: Arc<Bank>,
@@ -571,8 +630,13 @@ pub struct Block {
     pub states: Vec<usize>,
     /// What its sparse attention's index keeps, f32: the positions a row stands for and a row's values.
     pub index: Vec<(usize, usize)>,
-    /// The values of its n-gram memory's rows of a token.
-    pub memo: Option<usize>,
+    /// The block whose index caches it reads too.
+    pub index_from: Option<usize>,
+    /// Those of its index caches that hold its closed pools' keys, and an indexer's keys of them, for the blocks that read them.
+    pub pools: Option<(usize, Option<usize>)>,
+    /// Its router and experts, for the blocks that read them too; and the bytes of those it reads of another block.
+    pub shared: Option<Shared>,
+    pub elsewhere: usize,
 }
 
 /// The registers of a pass of up to `rows` tokens, the rows whose logits are asked, and the pairs by their experts.
@@ -607,6 +671,8 @@ pub struct Seen<'a> {
     pub index: &'a [Buf],
     /// The three positions each of its sequence's places turns by, [ctx, 3], where it has pictures (`sight::Pictures`).
     pub turns: Option<&'a Buf>,
+    /// Those of the block it reads.
+    pub other: &'a [Buf],
 }
 
 impl Seen<'_> {
@@ -616,6 +682,13 @@ impl Seen<'_> {
 
     fn state(&self, i: usize) -> Result<&Stretch<'_>> {
         self.states.get(i).ok_or_else(|| Error("a slot's states for fewer blocks than the model's".into()))
+    }
+
+    fn kept(&self, k: Kept) -> Result<&Buf> {
+        match k {
+            Kept::Own(i) => self.index(i),
+            Kept::Other(i) => self.other.get(i).ok_or_else(|| Error("a block's index keys that another reads and that are not held".into())),
+        }
     }
 
     fn index(&self, i: usize) -> Result<&Buf> {
@@ -644,7 +717,10 @@ impl Op {
             Op::Recall { d, streams, to, .. } => put(*to, d * streams),
             Op::KeepIndex { .. } | Op::Pool { .. } => {}
             Op::Score { s, .. } => put(ADDS, s.lists * s.pools),
-            Op::Pick(s) => put(ADDS, s.lists * s.pools),
+            Op::Pick(to, s) => put(*to, s.lists * s.pools),
+            Op::Closed { to, d, .. } => put(*to, *d),
+            Op::Runs { of, .. } => put(RUNS, of.0.div_ceil(of.2.max(1))),
+            Op::AttendClosed { to, shape, .. } => put(*to, shape.heads * shape.d),
             Op::Turn { x, heads, hd, .. } => put(*x, heads * hd),
             Op::Keep { .. } => {}
             Op::Attend { to, shape, .. } => put(*to, shape.heads * shape.vd),
@@ -655,7 +731,12 @@ impl Op {
             Op::Route { bank, .. } | Op::Choose { bank, .. } => {
                 put(IDS, bank.topk);
                 put(W, bank.topk);
+                if let Op::Choose { r, .. } = self {
+                    put(EVERY, r.sink);
+                    put(THEIRS, r.sink);
+                }
             }
+            Op::Plan(_) => {}
             Op::First { bank, .. } => put(GU, bank.topk * bank.halves * bank.inter),
             Op::Second { bank } | Op::Own { bank, .. } => put(EY, bank.topk * bank.width),
             Op::Halves { bank } => put(ACT, bank.topk * bank.inter),
@@ -671,7 +752,8 @@ impl Op {
     fn bytes(&self) -> usize {
         match self {
             Op::Beside(v) => v.iter().map(Op::bytes).sum(),
-            Op::Product { m, .. } | Op::Look { m, .. } => m.bytes(),
+            Op::Product { m, .. } => m.bytes(),
+            Op::Look { m, .. } => m.bytes(),
             Op::First { bank, .. } => bank.held.bytes(),
             // (a latent attention's matrix is its two products', the rows of each)
             Op::Heads { h, m, .. } => m.bytes() / h.rows * h.take,
@@ -695,6 +777,13 @@ impl Op {
                 let per = if s.best { 1 } else { s.block };
                 c.attn.push((super::PLAIN * 2.0 * (s.heads * s.d) as f64 / per as f64, 0));
             }
+            Op::AttendClosed { shape: s, chosen, .. } => {
+                let width = super::PLAIN * super::PassCost::attn_width(s.heads, s.d, s.d);
+                c.attn.push((width, s.window));
+                if s.block > 0 && !chosen {
+                    c.attn.push((width / s.block as f64, 0));
+                }
+            }
             Op::Heads { h, m, .. } => c.params += super::PLAIN * (h.heads * h.take * m.cols) as f64,
             Op::Delta { d, .. } => c.params += super::PLAIN * 4.0 * d.state() as f64,
             Op::Scan { m, .. } => c.params += super::PLAIN * 4.0 * m.state() as f64,
@@ -706,7 +795,7 @@ impl Op {
     fn pairs(&self) -> usize {
         match self {
             Op::Beside(v) => v.iter().map(Op::pairs).max().unwrap_or(0),
-            Op::Route { bank, .. } | Op::Choose { bank, .. } => bank.topk,
+            Op::Route { bank, .. } | Op::Choose { bank, .. } | Op::Plan(bank) => bank.topk,
             _ => 0,
         }
     }
@@ -784,11 +873,21 @@ impl Op {
                     p.pool(s, run.index(*keys)?, gates, norm, inv, run.index(*to)?, which, b.ctx)
                 })
             }),
-            Op::Score { s, keys, w } => p.beside(|p| {
-                let runs = b.runs.iter();
-                runs.map(|run| p.score(s, r(IQ), run.index(*keys)?, w.map(r), b.pos, r(ADDS), run.rows.clone(), b.ctx)).collect()
+            Op::Score { s, keys, w } => {
+                p.beside(|p| b.runs.iter().try_for_each(|run| p.score(s, r(IQ), run.kept(*keys)?, w.map(r), b.pos, r(ADDS), run.rows.clone(), b.ctx)))
+            }
+            Op::Pick(to, s) => p.pick(s, r(*to), b.pos, t),
+            Op::Closed { from, to, d, block } => {
+                p.beside(|p| b.runs.iter().try_for_each(|run| p.closed(run.index(*from)?, r(*to), b.pos, *d, *block, run.rows.clone(), b.ctx)))
+            }
+            Op::Runs { of, tell } => p.runs(r(ADDS), r(RUNS), b.pos, *of, *tell, t),
+            Op::AttendClosed { q, to, shape, pools, chosen, sinks } => p.beside(|p| {
+                b.runs.iter().try_for_each(|run| {
+                    let (keys, _) = run.kv()?;
+                    let pools = pools.map(|k| run.kept(k)).transpose()?;
+                    p.attend_closed(shape, r(*q), keys, pools, chosen.then(|| r(ADDS)), sinks, r(*to), b.pos, run.rows.clone(), b.ctx)
+                })
             }),
-            Op::Pick(s) => p.pick(s, r(ADDS), b.pos, t),
             Op::Turn { x, heads, hd, r: w, at } => {
                 let turn = |p: &mut Pass, rows, three| p.rope(r(*x), b.pos, &w.inv, (*heads, *hd, *at), w.dim as usize, w.style, w.af, rows, three);
                 match b.runs.iter().any(|run| w.three(run, b.ctx).is_some()) {
@@ -835,21 +934,40 @@ impl Op {
             Op::Route { bank, score, renorm, scale } => {
                 p.moe_route(r(LOGITS), r(IDS), r(W), bank.experts, bank.topk, *score, *renorm, *scale, t, pairs(bank)?.1)
             }
-            Op::Choose { bank, r: shape, bias, each } => p.route(shape, r(LOGITS), bias.as_ref(), each.as_ref(), r(IDS), r(W), t, bank.experts, pairs(bank)?.1),
-            Op::Own { bank, w, eps } => p.norm_of(r(EY), w, r(IDS), pairs(bank)?.0, bank.width, bank.experts, *eps),
-            Op::Itself { bank, from, to } => p.itself(r(*from), r(W), r(IDS), r(*to), t, bank.width, bank.topk, bank.experts),
+            Op::Choose { bank, r: shape, bias, each, table } => {
+                let sinks = (shape.sink > 0).then(|| (r(EVERY), r(THEIRS)));
+                p.route(
+                    shape,
+                    r(LOGITS),
+                    bias.as_deref(),
+                    each.as_ref(),
+                    r(IDS),
+                    r(W),
+                    sinks,
+                    table.as_ref().map(|(w, n)| (b.token, w, *n)),
+                    t,
+                    bank.experts,
+                    pairs(bank)?.1,
+                )
+            }
+            Op::Plan(bank) => match pairs(bank)? {
+                (n, Some(plan)) => p.moe_plan(r(bank.ids), plan, n, bank.experts),
+                _ => Ok(()),
+            },
+            Op::Own { bank, w, eps } => p.norm_of(r(EY), w, r(bank.ids), pairs(bank)?.0, bank.width, bank.experts, *eps),
+            Op::Itself { bank, from, to } => p.itself(r(*from), r(bank.w), r(bank.ids), r(*to), t, bank.width, bank.topk, bank.experts),
             Op::First { bank, from } => {
                 let (n, plan) = pairs(bank)?;
-                let of = Pairs { ids: r(IDS), plan, n, experts: bank.experts, topk: bank.topk, each: bank.topk };
+                let of = Pairs { ids: r(bank.ids), plan, n, experts: bank.experts, topk: bank.topk, each: bank.topk };
                 bank.held.gate_up(p, r(*from), r(GU), &of, bank.inter)
             }
             Op::Second { bank } => {
                 let (n, plan) = pairs(bank)?;
-                let of = Pairs { ids: r(IDS), plan, n, experts: bank.experts, topk: bank.topk, each: 1 };
+                let of = Pairs { ids: r(bank.ids), plan, n, experts: bank.experts, topk: bank.topk, each: 1 };
                 bank.held.down(p, r(ACT), r(EY), &of, bank.width)
             }
             Op::Halves { bank } => p.silu_halves(r(GU), r(ACT), t * bank.topk, bank.inter),
-            Op::Sum { bank, shared, to } => p.moe_sum(r(EY), r(W), shared.map(r), r(*to), bank.width, bank.topk, t),
+            Op::Sum { bank, shared, to } => p.moe_sum(r(EY), r(bank.w), shared.map(r), r(*to), bank.width, bank.topk, t),
             Op::Conv { c, w, bias, own, from, to, state } => {
                 let own = own.map(|(o, heads)| (r(o), heads));
                 p.beside(|p| b.runs.iter().try_for_each(|run| p.conv(c, r(*from), w, bias.as_ref(), own, r(*to), run.state(*state)?)))
@@ -866,9 +984,9 @@ impl Op {
 }
 
 impl Block {
-    /// The bytes its matrices hold.
+    /// The bytes its matrices hold, those it reads of another block not among them.
     pub fn bytes(&self) -> usize {
-        self.ops.iter().map(Op::bytes).sum()
+        self.ops.iter().map(Op::bytes).sum::<usize>() - self.elsewhere
     }
 
     pub fn cost(&self, c: &mut super::PassCost) {
@@ -898,6 +1016,9 @@ impl Scratch {
         [H, O].iter().for_each(|&r| wide[r] = d);
         // (the residual's rows, as many as the model's streams or its depth's sums are)
         wide[X] = d * around.rows;
+        if around.enters {
+            wide[ENTRY] = d;
+        }
         let ops = || blocks.iter().flat_map(|b| &b.ops).chain(&around.first).chain(&around.last);
         ops().for_each(|o| o.writes(&mut |r, n| wide[r] = wide[r].max(n)));
         let pairs = ops().map(Op::pairs).max().unwrap_or(0);
@@ -1100,6 +1221,8 @@ pub struct Around {
     pub end: Reg,
     /// The rows a token's residual has in X.
     pub rows: usize,
+    /// A looped run keeps its normed entry through a pass (`ENTRY`).
+    pub enters: bool,
 }
 
 impl Around {
@@ -1146,7 +1269,7 @@ impl Around {
         }
         let first = std::mem::take(&mut k.ops);
         let end = if ends { k.collapse(m)? } else { X };
-        Ok(Around { first, last: k.ops, end, rows: Many::of(m, m.blocks.len()).rows() })
+        Ok(Around { first, last: k.ops, end, rows: Many::of(m, m.blocks.len()).rows(), enters: false })
     }
 }
 
@@ -1196,12 +1319,27 @@ pub struct Place {
     pub rows: Many,
     pub ctx: usize,
     pub lent: Option<(usize, usize)>,
+    /// A later block reads this one's normed input (`Moe::input_of`).
+    pub lends: bool,
+    /// Of a compressed attention that reads another's closed pools: where that block keeps them (`Block::pools`).
+    pub pools: Option<(usize, Option<usize>)>,
+    /// Of one that reads another's choice, or chooses in the runs another left: that choice is in its register;
+    /// the runs are, of so many pools of so many positions.
+    pub chosen: bool,
+    pub runs: Option<(usize, usize)>,
 }
 
-/// The block `b` of a model on `d` values, its weights `r`, as a pass runs it.
-pub fn lower(d: usize, b: &kinds::Block, at: Place, r: Roles) -> Result<Block> {
-    let mut m = Make::new(d, r, at);
-    let mut h = m.input(b)?;
+/// The block `b` of a model on `d` values, its weights `r`, as a pass runs it; `bank`: the router and the experts of the block whose it reads
+/// (`Moe::experts_from`).
+pub fn lower(d: usize, b: &kinds::Block, at: Place, r: Roles, bank: Option<&Shared>) -> Result<Block> {
+    let mut m = Make { bank, ..Make::new(d, r, at) };
+    let mut h = match &b.body {
+        Body::Ffn(Ffn::Moe(Moe { input_of: Some(_), .. })) => LENT,
+        _ => m.input(b)?,
+    };
+    if at.lends {
+        m.ops.push(Op::Part { from: (h, d, 0), to: (LENT, d, 0), many: 1, wide: d });
+    }
     if b.residual == Residual::Parallel && h == X {
         // (the next block reads this one's input, which the residual no longer is by then)
         m.ops.push(Op::Part { from: (X, d, 0), to: (H, d, 0), many: 1, wide: d });
@@ -1211,6 +1349,7 @@ pub fn lower(d: usize, b: &kinds::Block, at: Place, r: Roles) -> Result<Block> {
         Body::PerLayer(x) => m.per_layer(x, at.layered)?,
         Body::Mixer(Mixer::Attention(a)) => m.attention(a, h)?,
         Body::Mixer(Mixer::Mla(a)) => m.latent(a, h)?,
+        Body::Mixer(Mixer::Compressed(c)) => m.compressed(c, h)?,
         Body::Mixer(Mixer::Linear(l)) => m.linear(l, h)?,
         Body::Mixer(Mixer::Mamba2(x)) => m.mamba(x, h)?,
         Body::Mixer(Mixer::ShortConv(c)) => m.short_conv(c, h)?,
@@ -1223,13 +1362,22 @@ pub fn lower(d: usize, b: &kinds::Block, at: Place, r: Roles) -> Result<Block> {
             m.out_conv(x.conv, O)?
         }
         Body::Ngram(n) => m.memory(n, h)?,
-        _ => return err("a block the Metal backend does not run"),
     };
     if let Some(n) = &b.norm_out {
         o = m.norm(n, "norm_out", o, o)?;
     }
     m.residual(b, h, o)?;
-    Ok(Block { ops: m.ops, kv: m.kv, kv_from: m.kv_from, states: m.states, index: m.index, memo: m.memo })
+    Ok(Block {
+        ops: m.ops,
+        kv: m.kv,
+        kv_from: m.kv_from,
+        states: m.states,
+        index: m.index,
+        index_from: m.index_from,
+        pools: m.pools,
+        shared: m.shared,
+        elsewhere: m.elsewhere,
+    })
 }
 
 /// A block's launches being made.
@@ -1242,7 +1390,11 @@ struct Make<'a> {
     kv_from: Option<usize>,
     states: Vec<usize>,
     index: Vec<(usize, usize)>,
-    memo: Option<usize>,
+    index_from: Option<usize>,
+    pools: Option<(usize, Option<usize>)>,
+    bank: Option<&'a Shared>,
+    shared: Option<Shared>,
+    elsewhere: usize,
 }
 
 /// A product to make: its role, its outputs and inputs, the register it reads and the one it writes.
@@ -1250,7 +1402,21 @@ type Prod<'s> = (&'s str, usize, usize, Reg, Reg);
 
 impl<'a> Make<'a> {
     fn new(d: usize, r: Roles<'a>, at: Place) -> Make<'a> {
-        Make { d, r, at, ops: Vec::new(), kv: None, kv_from: None, states: Vec::new(), index: Vec::new(), memo: None }
+        Make {
+            d,
+            r,
+            at,
+            ops: Vec::new(),
+            kv: None,
+            kv_from: None,
+            states: Vec::new(),
+            index: Vec::new(),
+            index_from: None,
+            pools: None,
+            bank: None,
+            shared: None,
+            elsewhere: 0,
+        }
     }
 
     fn beside(&mut self, mut v: Vec<Op>) {
@@ -1290,7 +1456,7 @@ impl<'a> Make<'a> {
                 false => {
                     let mid = next()?;
                     match self.r.matrix(&a, rank, cols).map_err(|_| Error(format!("no weight for role {role}")))? {
-                        Held::Whole(m) => first.push(Op::Product { m, from, to: mid }),
+                        Held::Whole(m) => first.push(Op::Product { m: Arc::new(m), from, to: mid }),
                         Held::Parts(_) => return err(format!("{a}: held in several packs")),
                     }
                     (mid, b)
@@ -1299,13 +1465,13 @@ impl<'a> Make<'a> {
             let paired = last != role;
             let cols = if paired { rank } else { cols };
             match self.r.matrix(&last, rows, cols)? {
-                Held::Whole(m) => (if paired { &mut second } else { &mut first }).push(Op::Product { m, from, to }),
+                Held::Whole(m) => (if paired { &mut second } else { &mut first }).push(Op::Product { m: Arc::new(m), from, to }),
                 Held::Parts(_) if paired => return err(format!("{last}: held in several packs")),
                 Held::Parts(v) => {
                     let mut at = 0;
                     for m in v {
                         let (mid, wide) = (next()?, m.rows());
-                        first.push(Op::Product { m, from, to: mid });
+                        first.push(Op::Product { m: Arc::new(m), from, to: mid });
                         second.push(Op::Part { from: (mid, wide, 0), to: (to, rows, at), many: 1, wide });
                         at += wide;
                     }
@@ -1494,7 +1660,6 @@ impl<'a> Make<'a> {
         if tables == 0 || d % tables != 0 {
             return err(format!("an averaged n-gram embedding of {tables} tables for a width of {d}"));
         }
-        self.memo = Some(d);
         self.ops.push(Op::Memo { n: d, to: MEMO });
         let h = HeadsShape { heads: tables, rows: d, at: 0, take: d, turned: false, from: d / tables, to: d };
         let m = self.r.dense("ngram_proj", tables * d, d / tables)?;
@@ -1516,7 +1681,6 @@ impl<'a> Make<'a> {
         let normed = n.form == NgramForm::EngramNormed;
         // (the normed form's rows end in whether the token adds anything: its pad does not, `memory::Memory::rows`)
         let read = n.dim + normed as usize;
-        self.memo = Some(read);
         if normed {
             self.ops.push(Op::Memo { n: read, to: JOINT });
             let part = |at: usize, wide: usize, to: Reg| Op::Part { from: (JOINT, read, at), to: (to, wide, 0), many: 1, wide };
@@ -1588,16 +1752,21 @@ impl<'a> Make<'a> {
                 let n = s.streams;
                 let shape = weigh_shape(s);
                 let s = Onto { d, rows: n, each: shape.each(), post: n, comb: shape.rounds.map(|_| 2 * n) };
-                return Ok(self.ops.push(Op::Onto { s, o }));
+                self.ops.push(Op::Onto { s, o });
+                return Ok(());
             }
-            Residual::GatedStreams(g) => return Ok(self.ops.push(Op::Onto { s: Onto { d, rows: g.streams, each: g.streams, post: 0, comb: None }, o })),
+            Residual::GatedStreams(g) => {
+                self.ops.push(Op::Onto { s: Onto { d, rows: g.streams, each: g.streams, post: 0, comb: None }, o });
+                return Ok(());
+            }
             Residual::DepthMix(p) => {
                 let Many::Sums { room, held } = self.at.rows else { return err("a mix over the depth's sums where the residual is one row") };
                 let to = |row: usize| (X, room * d, row * d);
-                return Ok(self.ops.push(match p.starts {
+                self.ops.push(match p.starts {
                     true => Op::Part { from: (o, d, 0), to: to(held), many: 1, wide: d },
                     false => Op::Plus { from: (o, d, 0), to: to(held - 1), wide: d },
-                }));
+                });
+                return Ok(());
             }
         };
         let (a, b) = (self.r.gpu.upload(&keep)?, self.r.gpu.upload(&add)?);
@@ -1865,8 +2034,8 @@ impl<'a> Make<'a> {
 
     /// The pools' scores by the index queries, and the best of them kept, as addends; how many lists there are and the positions a pool has.
     fn choose(&mut self, s: ScoreShape, keys: usize, w: Option<Reg>, (open, near, keep): (usize, usize, usize)) -> (usize, usize) {
-        self.ops.push(Op::Score { s, keys, w });
-        self.ops.push(Op::Pick(PickShape { lists: s.lists, pools: s.pools, block: s.block, open, near, keep }));
+        self.ops.push(Op::Score { s, keys: Kept::Own(keys), w });
+        self.ops.push(Op::Pick(ADDS, PickShape { lists: s.lists, pools: s.pools, block: s.block, open, near, keep }));
         (s.lists, s.block)
     }
 
@@ -2185,6 +2354,213 @@ impl<'a> Make<'a> {
         Ok(O)
     }
 
+    /// A compressed attention (`kinds::Comp`): one key a token, its own value, over a window; the closed pools of so many tokens, each a key too, made of
+    /// products of their own; an indexer that keeps the best of them; learned sinks. The heads' outputs are mixed with each other where the kind says,
+    /// turned back by their position, and go through a low-rank product a group of heads, gated by the query latent where it is, and one that joins them.
+    fn compressed(&mut self, c: &Comp, h: Reg) -> Result<Reg> {
+        let (nh, hd, d, ctx, r) = (c.heads, c.head_dim, self.d, self.at.ctx, c.ratio);
+        let (gpu, share) = (self.r.gpu, c.share.as_ref());
+        let groups = c.o_groups;
+        if nh == 0 || hd == 0 || groups == 0 || (nh * hd) % groups != 0 || c.window == 0 || c.rope.dim > hd || (c.overlap && r < 2) {
+            return err(format!("a compressed attention of another shape than its kernels take: {c:?}"));
+        }
+        let source = share.and_then(|s| s.entries);
+        let own = r > 0 && source.is_none();
+        let halves = 1 + c.overlap as usize;
+        let picks = match (&c.indexer, r) {
+            (Some(x), r) if r > 0 && share.is_none_or(|s| s.picks.is_none()) => Some(x),
+            _ => None,
+        };
+        if let Some(x) = &c.indexer {
+            if x.head_dim < c.rope.dim || x.rope_style.is_some() || !matches!(x.form, IndexForm::Gated { .. }) {
+                return err(format!("a compressed attention's indexer {x:?}"));
+            }
+        }
+        // (V4.1's indexer keys are made of the pools' own keys, V4's by products of their own)
+        let keyed = own && c.indexer.is_some() && self.r.has("idx_k");
+        let apart = picks.filter(|_| share.is_none());
+        let mut of: Vec<Prod> = vec![("q_a", c.q_lora, d, h, SH), ("kv", hd, d, h, K)];
+        if own {
+            of.push(("comp_kv", halves * hd, d, h, V));
+            if r > 1 {
+                of.push(("comp_gate", halves * hd, d, h, U));
+            }
+        }
+        if let Some(x) = picks {
+            of.push(("idx_weights", x.heads, d, h, IW));
+        }
+        if let Some(x) = apart {
+            of.push(("idx_kv", halves * x.head_dim, d, h, IK));
+            if r > 1 {
+                of.push(("idx_gate", halves * x.head_dim, d, h, IG));
+            }
+        }
+        self.products(&of)?;
+        let rms = Norm::rms(c.norm_eps);
+        let normed = |m: &mut Self, role: &str, n: &Norm, dim: usize| -> Result<NormW> {
+            let w = m.r.opt(role);
+            NormW::new(gpu, n, w, None, dim, 1, dim).map_err(|e| e.context(role))
+        };
+        let (nq, nk) = (normed(self, "q_a_norm", &rms, c.q_lora)?, normed(self, "kv_norm", &rms, hd)?);
+        self.beside(vec![Op::Norm { n: nq, from: SH, to: QL }, Op::Norm { n: nk, from: K, to: K }]);
+        let mut of: Vec<Prod> = vec![("q_b", nh * hd, c.q_lora, QL, Q)];
+        if let Some(g) = &c.gate {
+            if g.from != GateFrom::Latent || g.norm.is_some() {
+                return err(format!("a compressed attention's gate of {g:?}"));
+            }
+            of.push(("g", groups * c.o_lora, c.q_lora, QL, G));
+        }
+        if let Some(x) = picks {
+            of.push(("idx_q_b", x.heads * x.head_dim, c.q_lora, QL, IQ));
+        }
+        self.products(&of)?;
+        if c.q_head_norm {
+            self.ops.push(Op::Norm { n: NormW::new(gpu, &Norm::rms_bare(c.norm_eps), None, None, hd, nh, nh * hd)?, from: Q, to: Q });
+        }
+        let turn = Arc::new(rope_w(gpu, &c.rope)?);
+        let mut turns =
+            vec![Op::Turn { x: Q, heads: nh, hd, r: turn.clone(), at: hd - c.rope.dim }, Op::Turn { x: K, heads: 1, hd, r: turn.clone(), at: hd - c.rope.dim }];
+        if let Some(x) = picks {
+            turns.push(Op::Turn { x: IQ, heads: x.heads, hd: x.head_dim, r: turn.clone(), at: x.head_dim - c.rope.dim });
+        }
+        self.beside(turns);
+        self.kv = Some((1, hd, 0));
+        self.ops.push(Op::Keep { k: K, v: K, kv: 1, hd, vd: 0 });
+        if own {
+            let made = self.closed("comp", c, V, U, hd, &rms, &turn, keyed)?;
+            let mut keys = None;
+            if let (true, Some(x)) = (keyed, &c.indexer) {
+                let IndexForm::Gated { key } = &x.form else { return err("a compressed attention's indexer") };
+                let n = x.head_dim;
+                // (a pool's key before its turn, as the token that closes it has it)
+                if let Some(raw) = made.1 {
+                    self.ops.push(Op::Closed { from: raw, to: IH, d: hd, block: r });
+                }
+                self.products(&[("idx_k", n, hd, IH, IK)])?;
+                let w = normed(self, "idx_k_norm", key, n)?;
+                self.ops.push(Op::Norm { n: w, from: IK, to: IK });
+                keys = Some(self.turned_pools(IK, n, r, &turn));
+            }
+            self.pools = Some((made.0, keys));
+        }
+        let kept = |at: Option<usize>| at.map(|i| if own { Kept::Own(i) } else { Kept::Other(i) });
+        let held = if own { self.pools } else { self.at.pools };
+        if r > 0 && held.is_none() {
+            return err(format!("the closed pools of block {source:?}, which a compressed attention reads and that block has not"));
+        }
+        self.index_from = source.filter(|_| r > 0);
+        let mut chosen = r > 0 && self.at.chosen;
+        if share.is_some_and(|s| s.picks.is_some()) != self.at.chosen {
+            return err("a compressed attention that reads another's choice, and it is not the last made before it");
+        }
+        if let Some(x) = picks {
+            let (n, pools) = (x.head_dim, ctx.div_ceil(r));
+            let keys = match apart {
+                Some(_) => {
+                    let IndexForm::Gated { key } = &x.form else { return err("a compressed attention's indexer") };
+                    Some(Kept::Own(self.closed("idx", c, IK, IG, n, key, &turn, false)?.0))
+                }
+                None => kept(held.and_then(|p| p.1)),
+            };
+            let Some(keys) = keys else { return err("an indexer of closed pools with no keys of them") };
+            let by = (n as f32).powf(-0.5) * (x.heads as f32).powf(-0.5);
+            self.ops.push(Op::Score { s: ScoreShape { heads: x.heads, d: n, lists: 1, pools, block: r, best: false, by }, keys, w: Some(IW) });
+            match share.map(|s| (s.publish, s.candidates)) {
+                // (the runs left to the ones after it: the newest, and the best of the others)
+                Some((Some((each, top)), _)) if each > 0 && top > 0 => {
+                    self.ops.push(Op::Runs { of: (pools, r, each), tell: false });
+                    let s = PickShape { lists: 1, pools: pools.div_ceil(each), block: r * each, open: 1 + r * (each - 1), near: 0, keep: top };
+                    self.ops.push(Op::Pick(RUNS, s));
+                }
+                Some((None, Some(b))) => match self.at.runs {
+                    Some((of, each)) if of == r => self.ops.push(Op::Runs { of: (pools, r, each), tell: true }),
+                    _ => return err(format!("a compressed attention that chooses in the runs of block {b}, which left none of its pools")),
+                },
+                None | Some((None, None)) => {}
+                Some(p) => return err(format!("a compressed attention that leaves the runs {p:?}")),
+            }
+            self.ops.push(Op::Pick(ADDS, PickShape { lists: 1, pools, block: r, open: 1, near: 0, keep: x.top_k }));
+            chosen = true;
+        }
+        let sinks = self.r.upload("sinks", nh)?;
+        let shape = ClosedShape { heads: nh, d: hd, window: c.window, block: r, scale: (hd as f32).powf(-0.5) };
+        self.ops.push(Op::AttendClosed { q: Q, to: A, shape, pools: held.filter(|_| r > 0).and_then(|p| kept(Some(p.0))), chosen, sinks });
+        let mut out = A;
+        if let Some(mix) = self.head_mix(nh, c.head_mix, c.mix_whole)? {
+            self.ops.push(Op::MixHeads { m: mix, heads: nh, d: hd, from: A, to: AFTER });
+            out = AFTER;
+        }
+        let (inv, af) = crate::runtime::reference::rope::inv_freq(&c.rope);
+        let back = RopeW { inv: Arc::new(gpu.upload(&inv.iter().map(|f| -f).collect::<Vec<f32>>())?), dim: turn.dim, style: turn.style, af };
+        self.ops.push(Op::Turn { x: out, heads: nh, hd, r: Arc::new(back), at: hd - c.rope.dim });
+        let (wide, low) = (nh * hd / groups, groups * c.o_lora);
+        let m = self.r.dense("o_a", low, wide)?;
+        self.ops.push(Op::Heads {
+            h: HeadsShape { heads: groups, rows: c.o_lora, at: 0, take: c.o_lora, turned: false, from: wide, to: c.o_lora },
+            m,
+            from: out,
+            to: JOINT,
+        });
+        if let Some(g) = &c.gate {
+            self.map(Map { through: Through::of(g.act, None)?, ..Map::plain(With::Times, 1, 0) }, G, Some(JOINT), JOINT, low);
+        }
+        self.products(&[("o_b", d, low, JOINT, O)])?;
+        Ok(O)
+    }
+
+    /// The keys of a compressed attention's closed pools into an index cache, of the products `kv` and `gate` of its tokens (`pre`: the attention's own or its
+    /// indexer's), `d` values each: weighed by their gates, normed by `norm`, turned to their pool's first position. The cache; and, where `raw`, the one of
+    /// the keys before their turn, which pools of one token have in IH instead.
+    #[allow(clippy::too_many_arguments)]
+    fn closed(&mut self, pre: &str, c: &Comp, kv: Reg, gate: Reg, d: usize, norm: &Norm, turn: &Arc<RopeW>, raw: bool) -> Result<(usize, Option<usize>)> {
+        let (r, role) = (c.ratio, format!("{pre}_norm"));
+        let w = self.r.opt(&role);
+        let made = |k: &Self, w: Option<Vec<f32>>| NormW::new(k.r.gpu, norm, w, None, d, 1, d).map_err(|e| e.context(&role));
+        if r == 1 {
+            let n = made(self, w)?;
+            self.ops.push(Op::Norm { n, from: kv, to: kv });
+            if raw {
+                self.ops.push(Op::Part { from: (kv, d, 0), to: (IH, d, 0), many: 1, wide: d });
+            }
+            return Ok((self.turned_pools(kv, d, 1, turn), None));
+        }
+        let wide = d * (1 + c.overlap as usize);
+        let (keys, gates) = (self.cache(1, wide), self.cache(1, wide));
+        self.beside(vec![Op::KeepIndex { x: kv, to: keys, w: wide }, Op::KeepIndex { x: gate, to: gates, w: wide }]);
+        let form = if c.overlap { PoolForm::Overlapped } else { PoolForm::Gated };
+        let ape = if c.ape { Some(self.r.upload(&format!("{pre}_ape"), r * wide)?) } else { None };
+        let bare = PoolShape { d, block: r, form, dim: 0, at: 0, style: 0, af: 1.0 };
+        let mut before = None;
+        if raw {
+            if ape.is_some() {
+                return err("a compressed attention's indexer keys of pools whose places have terms");
+            }
+            let (norm, to) = (Some(made(self, w.clone())?), self.cache(r, d));
+            self.ops.push(Op::Pool { s: bare, keys, gates: Some((gates, None)), norm, rope: None, to });
+            before = Some(to);
+        }
+        let (norm, to) = (Some(made(self, w)?), self.cache(r, d));
+        let s = PoolShape { dim: turn.dim as usize, at: d - turn.dim as usize, style: turn.style, af: turn.af, ..bare };
+        self.ops.push(Op::Pool { s, keys, gates: Some((gates, ape)), norm, rope: Some(turn.clone()), to });
+        Ok((to, before))
+    }
+
+    /// The keys `x` of `d` values that the tokens closing a pool of `block` positions have, turned to the pool's first position, into an index cache.
+    fn turned_pools(&mut self, x: Reg, d: usize, block: usize, turn: &Arc<RopeW>) -> usize {
+        let at = d - turn.dim as usize;
+        if block == 1 {
+            self.ops.push(Op::Turn { x, heads: 1, hd: d, r: turn.clone(), at });
+            let to = self.cache(1, d);
+            self.ops.push(Op::KeepIndex { x, to, w: d });
+            return to;
+        }
+        let (keys, to) = (self.cache(1, d), self.cache(block, d));
+        self.ops.push(Op::KeepIndex { x, to: keys, w: d });
+        let s = PoolShape { d, block, form: PoolForm::Last, dim: turn.dim as usize, at, style: turn.style, af: turn.af };
+        self.ops.push(Op::Pool { s, keys, gates: None, norm: None, rope: Some(turn.clone()), to });
+        to
+    }
+
     /// The heads' mix I + V U^T of a low rank (or as it is held whole), [heads, heads]; None where there is none.
     fn head_mix(&mut self, nh: usize, rank: usize, whole: bool) -> Result<Option<Buf>> {
         if whole {
@@ -2343,20 +2719,47 @@ impl<'a> Make<'a> {
 
     /// A mixture of experts on `h` into O: the experts' own input where they are in a latent space, the router's choice, the chosen experts, their sum brought back
     /// to the model's width, and the shared expert with its gate.
+    /// The outputs of the experts `bank` that each token has on its row of `z`: their MLP `x`, a row a pair.
+    fn experts(&mut self, x: &Mlp, bank: &Arc<Bank>, z: Reg) -> Result<()> {
+        self.ops.push(Op::First { bank: bank.clone(), from: z });
+        let pairs = bank.topk * bank.inter;
+        match (x.gated, x.act, x.clamp) {
+            (true, Act::Silu, None) => self.ops.push(Op::Halves { bank: bank.clone() }),
+            (true, act, clamp) => self.map(Map { halves: bank.inter, ..Map::gated(act, clamp, 0)? }, GU, None, ACT, pairs),
+            (false, act, _) => self.map(Map::alone(Through::of(act, None)?, 0, 1.0), GU, None, ACT, pairs),
+        }
+        self.ops.push(Op::Second { bank: bank.clone() });
+        Ok(())
+    }
+
     fn moe(&mut self, m: &Moe, h: Reg) -> Result<()> {
         let (d, e) = (self.d, m.experts);
         let width = m.latent.as_ref().map_or(d, |l| l.dim);
         let z = if m.latent.is_some() { Z } else { h };
         let r = &m.router;
         let scored = e + m.zero_experts;
+        if m.experts_from.is_some() != self.bank.is_some() || (m.experts_from.is_some() && (m.latent.is_some() || m.out_norm.is_some())) {
+            return err(format!("experts of block {:?} beside a latent or norms of the block's own, or without that block's", m.experts_from));
+        }
         if r.rounded {
             self.r.round("router");
         }
-        let mut first: Vec<Prod> = vec![("router", r.routers * scored, d, h, LOGITS)];
+        // (a router read by other blocks too is one matrix that they share)
+        let router = match self.bank {
+            Some(b) => b.router.clone(),
+            None => match self.r.matrix("router", r.routers * scored + m.sink, d)? {
+                Held::Whole(m) => Arc::new(m),
+                Held::Parts(_) => return err("router: held in several packs"),
+            },
+        };
+        let mut first = vec![Op::Product { m: router.clone(), from: h, to: LOGITS }];
         if m.latent.is_some() {
-            first.push(("latent_down", width, d, h, Z));
+            match self.r.matrix("latent_down", width, d)? {
+                Held::Whole(m) => first.push(Op::Product { m: Arc::new(m), from: h, to: Z }),
+                Held::Parts(_) => return err("latent_down: held in several packs"),
+            }
         }
-        self.products(&first)?;
+        self.beside(first);
         let latent_norm = |m: &mut Self, n: &Option<Norm>, role: &str, reg: Reg, many: usize| -> Result<()> {
             if let Some(n) = n {
                 let w = m.r.opt(role);
@@ -2369,28 +2772,81 @@ impl<'a> Make<'a> {
             latent_norm(self, &l.norm_in, "latent_norm_in", Z, 1)?;
         }
         let halves = if m.expert.gated { 2 } else { 1 };
-        let mut gate_up = self.r.experts(if m.expert.gated { "experts_gate_up" } else { "experts_up" }, e)?;
-        let mut down = self.r.experts("experts_down", e)?;
-        let held = match (gate_up.pop(), gate_up.pop(), down.pop()) {
-            (Some(gate_up), None, Some(down)) => Experts::Joined { gate_up, down },
-            (Some(Lin::Affine(up)), Some(Lin::Affine(gate)), Some(Lin::Affine(down))) => Experts::Affine { gate, up, down },
-            _ => return err("experts whose gate, up and down are not held in one form"),
+        let of = |k: &mut Self, up: &str, down: &str, n: usize, topk: usize, (ids, w): (Reg, Reg)| -> Result<Arc<Bank>> {
+            let (mut gate_up, mut down) = (k.r.experts(up, n)?, k.r.experts(down, n)?);
+            let held = match (gate_up.pop(), gate_up.pop(), down.pop()) {
+                (Some(gate_up), None, Some(down)) => Experts::Joined { gate_up, down },
+                (Some(Lin::Affine(up)), Some(Lin::Affine(gate)), Some(Lin::Affine(down))) => Experts::Affine { gate, up, down },
+                _ => return err("experts whose gate, up and down are not held in one form"),
+            };
+            let inter = held.inter(n, width, halves)?;
+            Ok(Arc::new(Bank { held, experts: n, topk, inter, halves, width, ids, w }))
         };
-        let inter = held.inter(e, width, halves)?;
-        let bank = Arc::new(Bank { held, experts: e, topk: m.router.top_k, inter, halves, width });
+        let bank = match self.bank {
+            Some(b) if (b.bank.experts, b.bank.topk, b.bank.halves, b.bank.width) == (e, r.top_k, halves, width) => b.bank.clone(),
+            Some(_) => return err("experts of another block of another shape than this one's"),
+            None => of(self, if m.expert.gated { "experts_gate_up" } else { "experts_up" }, "experts_down", e, r.top_k, (IDS, W))?,
+        };
+        let sunk = match m.sink {
+            0 => None,
+            _ if m.latent.is_some() || m.zero_experts > 0 || self.bank.is_some() || m.out_norm.is_some() => {
+                return err("experts every token takes beside a latent, experts that are the identity, another block's or a norm of each one's output")
+            }
+            n => Some(of(self, "sink_gate_up", "sink_down", n, n, (EVERY, THEIRS))?),
+        };
         let score = match m.router.score {
             RouterScore::Softmax => 0,
             RouterScore::Sigmoid => 1,
             RouterScore::SoftmaxChosen => 2,
             RouterScore::SqrtSoftplus => 3,
         };
-        let learned = if r.learned_scale { self.r.vector("router_scale", 1)?[0] } else { 1.0 };
-        let plain = score < 3 && !r.bias && r.groups.is_none() && r.routers == 1 && !r.expert_scale && !r.rounded && r.logit_scale == 1.0 && scored == e;
+        let learned = match self.bank {
+            Some(b) => b.learned,
+            None if r.learned_scale => self.r.vector("router_scale", 1)?[0],
+            None => 1.0,
+        };
+        let plain = score < 3
+            && !r.bias
+            && r.groups.is_none()
+            && r.routers == 1
+            && !r.expert_scale
+            && !r.rounded
+            && r.logit_scale == 1.0
+            && scored == e
+            && !r.hash
+            && e <= PLAIN_EXPERTS
+            && m.sink == 0;
+        // (the bias ranks the routed experts alone, where every token takes others too)
+        let bias = match self.bank {
+            Some(b) => b.bias.clone(),
+            None if r.bias => Some(Arc::new(self.r.upload("choice_bias", scored)?)),
+            None => None,
+        };
+        match self.bank {
+            Some(_) if r.expert_scale || m.zero_experts > 0 => {
+                return err("experts of another block with factors of the router's or experts that are the identity")
+            }
+            Some(b) => self.elsewhere = b.bytes(),
+            None => self.shared = Some(Shared { router, bias: bias.clone(), bank: bank.clone(), learned }),
+        }
         if plain {
             self.ops.push(Op::Route { bank: bank.clone(), score, renorm: r.renorm, scale: r.scale * learned });
         } else {
-            let bias = if r.bias { Some(self.r.upload("choice_bias", scored)?) } else { None };
             let each = if r.expert_scale { Some(self.r.upload("expert_scale", scored)?) } else { None };
+            let table = match r.hash {
+                false => None,
+                true if r.groups.is_some() || m.zero_experts > 0 || m.sink > 0 => {
+                    return err("experts chosen by a table beside groups or experts every token takes")
+                }
+                true => {
+                    let w = self.r.opt("hash").unwrap_or_default();
+                    if w.is_empty() || w.len() % r.top_k.max(1) != 0 || w.iter().any(|&x| x < 0.0 || x >= e as f32 || x.fract() != 0.0) {
+                        return err(format!("a table of {} experts by token, {} a token of {e}", w.len(), r.top_k));
+                    }
+                    let n = w.len() / r.top_k;
+                    Some((self.r.gpu.upload(&w.iter().map(|&x| x as u32).collect::<Vec<u32>>())?, n))
+                }
+            };
             let r = RouteShape {
                 experts: scored,
                 topk: r.top_k,
@@ -2403,17 +2859,17 @@ impl<'a> Make<'a> {
                 rounded: r.rounded,
                 factor: r.logit_scale,
                 scale: r.scale * learned,
+                sink: m.sink,
             };
-            self.ops.push(Op::Choose { bank: bank.clone(), r, bias, each });
+            self.ops.push(Op::Choose { bank: bank.clone(), r, bias, each, table });
         }
-        self.ops.push(Op::First { bank: bank.clone(), from: z });
-        let (x, pairs) = (&m.expert, bank.topk * inter);
-        match (x.gated, x.act, x.clamp) {
-            (true, Act::Silu, None) => self.ops.push(Op::Halves { bank: bank.clone() }),
-            (true, act, clamp) => self.map(Map { halves: inter, ..Map::gated(act, clamp, 0)? }, GU, None, ACT, pairs),
-            (false, act, _) => self.map(Map::alone(Through::of(act, None)?, 0, 1.0), GU, None, ACT, pairs),
+        if let Some(sunk) = sunk {
+            self.ops.push(Op::Plan(sunk.clone()));
+            self.experts(&m.expert, &sunk, z)?;
+            self.ops.push(Op::Sum { bank: sunk, shared: None, to: SUNK });
+            self.ops.push(Op::Plan(bank.clone()));
         }
-        self.ops.push(Op::Second { bank: bank.clone() });
+        self.experts(&m.expert, &bank, z)?;
         if let Some(l) = &m.latent {
             latent_norm(self, &l.expert_norm, "expert_norm", EY, bank.topk)?;
         }
@@ -2437,6 +2893,9 @@ impl<'a> Make<'a> {
         match &m.latent {
             None => {
                 self.ops.push(Op::Sum { bank: bank.clone(), shared, to: O });
+                if m.sink > 0 {
+                    self.map(Map::plain(With::Plus, 1, 0), SUNK, Some(O), O, d);
+                }
                 if scored > e {
                     self.ops.push(Op::Itself { bank, from: h, to: O });
                 }

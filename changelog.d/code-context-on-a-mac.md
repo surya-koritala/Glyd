@@ -1,0 +1,1 @@
+- `glyd code` on a Mac, and on a computer without a graphics card, starts its model with the context that a coding agent needs, 32,768 tokens or more where the memory holds them. It started it with 8,192, and the first task could end in an error.

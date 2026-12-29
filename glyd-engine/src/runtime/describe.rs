@@ -14723,6 +14723,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             gate: None,
             head_mix: 0,
             mix_whole: false,
+            kept: false,
         };
         comp_template = Some(c.clone());
         blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Compressed(c)), norm_out: None, residual: Residual::Streams(streams) });
@@ -14996,7 +14997,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     };
     // (each compressing layer's sources: the most recent at or below it, which compresses by the same ratio. The layouts described are the release's: a
     // source of another ratio is refused (vLLM takes the most recent of any ratio), and so is an index source that keeps no entries of its own whose kv
-    // source is no index source: its indexer keys are its entries' source's, which keeps none (exo takes them from the most recent layer that is both))
+    // source is no index source: its indexer keys are its entries' source's, which keeps none)
     let latest = |ids: &[usize], l: usize| ids.iter().copied().filter(|&s| s <= l).max();
     let source = |ids: &[usize], l: usize| latest(ids, l).filter(|&s| ratios[s] == ratios[l]);
     for l in (0..layers).filter(|&l| ratios[l] > 0) {
@@ -15162,6 +15163,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             gate: None,
             head_mix: 0,
             mix_whole: false,
+            kept: false,
         };
         comp_template = Some(comp.clone());
         blocks.push(Block { norm_in: rn, body: Body::Mixer(Mixer::Compressed(comp)), norm_out: None, residual: Residual::Streams(streams) });
@@ -15597,6 +15599,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         gate,
         head_mix: heads / 4,
         mix_whole: whole,
+        kept: false,
     };
     let main_rope = Rope { style: RopeStyle::Interleaved, ..Rope::plain(theta, mrd) };
     let mla = Mla {

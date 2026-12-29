@@ -12,7 +12,7 @@ pub use files::{
 };
 pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
-pub use streaming::{ClientResponse, ClientStream, ClientWatch};
+pub use streaming::{ClientResponse, ClientStream, ClientWatch, Credential, ScopeKey};
 mod listener;
 mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
@@ -29,12 +29,15 @@ mod registry;
 mod renewal;
 mod runtime;
 mod standby;
+pub mod tokens;
+mod votes;
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
-    RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
-    heartbeat_delay,
+    Refused, RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView,
+    RouteSummary, coordinator_answers, heartbeat_delay,
 };
-pub use standby::{Copy as CoordinatorCopy, Duty, SILENT, Standing};
+pub use standby::{Copy as CoordinatorCopy, Duty, Standing};
+pub use votes::{MOST_HOLDERS, SILENT};
 mod transport;
 pub use presence::{Patience, Presence, State as PresenceState, Why};
 pub use runtime::StateLock;
@@ -182,6 +185,18 @@ fn receive<T: DeserializeOwned>(io: &mut impl Read) -> Result<T> {
     let mut bytes = vec![0; len];
     io.read_exact(&mut bytes)?;
     decode(&bytes)
+}
+/// `receive`; None where the other end closed the connection before a byte of a record.
+fn receive_any<T: DeserializeOwned>(io: &mut impl Read) -> Result<Option<T>> {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let mut first = [0; 1];
+    match io.read_exact(&mut first) {
+        Ok(()) => receive(&mut Read::chain(&first[..], io)).map(Some),
+        Err(e) => match e.kind() {
+            UnexpectedEof | ConnectionReset | ConnectionAborted => Ok(None),
+            _ => Err(e.into()),
+        },
+    }
 }
 fn send(io: &mut impl Write, record: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(record)?;

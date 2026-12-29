@@ -21,7 +21,7 @@ What holds today:
 
 What is planned:
 
-- An AMD package of kernels beside the CUDA ones ([backends.md](backends.md)); today an AMD build is a development build.
+- AMD's packages of kernels ([backends.md](backends.md)) proven on AMD's cards; today they are a preview.
 - Adapting at run time when other programs take GPU memory, instead of refusing at start. Today an out-of-memory load is
   refused with the numbers.
 - Datacenter transports loaded when present. NCCL is, where `--collectives nccl` asks for it (`src/nccl.rs`); RCCL and NIXL are not yet.

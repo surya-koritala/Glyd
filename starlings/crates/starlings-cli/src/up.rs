@@ -14,7 +14,7 @@
 //! confirms.
 use crate::{
     cluster_plan::{self, Member},
-    console,
+    console, nearby,
     routes::{PipelineRoute, PipelineStage, StageRoute},
 };
 use base64::Engine as _;
@@ -33,7 +33,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 mod meet;
@@ -42,10 +42,12 @@ pub(crate) use meet::joining;
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] [--standby 2-8] \
-                     [--cluster NAME] [--no-announce] [--verify-files] [--yes]\n\
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1-16] [--drafts N] \
+                     [--standby 2-8[,2-8...]|any] \
+                     [--cluster NAME] [--no-announce] [--responses-store N] [--verify-files] [--yes]\n\
                      \x20      starlings join [--model DIR|HUB_NAME[:LEVEL] | --from-first] [--cluster NAME] \
-                     [--at IP[:PORT]] [--engine FILE] [--gpu-lib FILE] [--host IP] [--verify-files] [--yes]\n\
+                     [--at IP[:PORT]] [--engine FILE] [--gpu-lib FILE] [--host IP] [--responses-store N] \
+                     [--verify-files] [--yes]\n\
                      LEVEL: penguin, kestrel, linnet or wren (none: the best the machines hold together)";
 /// `--sessions` of none, or of more than a stage takes together.
 const SESSIONS: &str = "glyd cluster holds 1 to 16 sessions at once (--sessions; none named: as \
@@ -86,6 +88,15 @@ fn own_front_port() -> Option<u16> {
 }
 fn chat_address() -> String {
     format!("127.0.0.1:{}", front_port())
+}
+/// Where the coordinator itself listens on its own machine: beside the API where this program
+/// answers that whole (`api::front`), and at it where not.
+fn coordinator_address() -> String {
+    if crate::api::front::whole_api() {
+        format!("127.0.0.1:{}", front_port() - 1)
+    } else {
+        chat_address()
+    }
 }
 fn ui_address() -> String {
     format!("127.0.0.1:{}", front_port() + 1)
@@ -210,9 +221,9 @@ struct Options {
     at: Option<SocketAddr>,
     /// Not with `up --no-announce`.
     announce: bool,
-    /// `--standby`: the place of the machine that goes on as the coordinator where the first is
-    /// lost (#582).
-    standby: Option<u32>,
+    /// `--standby`: the places of the machines of which one goes on as the coordinator where the
+    /// first is lost (#582).
+    standbys: Vec<u32>,
     context: u32,
     /// The sessions every stage holds at once: the plan's, 0 until there is one where
     /// `--sessions` named none (then as many as fit, #200).
@@ -223,6 +234,9 @@ struct Options {
     /// `--sessions` named them: a plan of the machines `up` started with holds that many.
     named: bool,
     drafts: u32,
+    /// `--responses-store`: the replies this machine keeps for the Responses API's
+    /// `previous_response_id`; none unless asked for.
+    responses: u32,
     yes: bool,
     model_files: Digest,
     /// The files `model_files` is the digest of (#1297: a mismatch names the files that differ).
@@ -259,12 +273,13 @@ impl Options {
             cluster: None,
             at: None,
             announce: true,
-            standby: None,
+            standbys: Vec::new(),
             context: 4096,
             sessions: 0,
             most: 0,
             named: false,
             drafts: 7,
+            responses: 0,
             yes: false,
             model_files: starlings_protocol::byte_digest(b"not resolved"),
             assets: Default::default(),
@@ -274,6 +289,7 @@ impl Options {
             files: String::new(),
             form: cluster_plan::Form::default(),
         };
+        let mut standby = None;
         let mut args = args.iter();
         while let Some(flag) = args.next() {
             if flag == "--yes" {
@@ -329,10 +345,7 @@ impl Options {
                         .map_err(|_| USAGE)?;
                     options.at = Some(at);
                 }
-                "--standby" => {
-                    let machine: u32 = number()?;
-                    options.standby = Some(machine.checked_sub(1).ok_or(USAGE)?);
-                }
+                "--standby" => standby = Some(value.to_str().ok_or(USAGE)?.to_owned()),
                 "--ctx" => options.context = number()?,
                 "--sessions" => {
                     (options.sessions, options.named) = (number()?, true);
@@ -341,6 +354,7 @@ impl Options {
                     }
                 }
                 "--drafts" => options.drafts = number()?,
+                "--responses-store" => options.responses = number()?,
                 _ => return Err(USAGE.into()),
             }
         }
@@ -353,15 +367,8 @@ impl Options {
         }
         // (#582: it goes on once most of the machines say that they lost the first: of two, one
         // alone is not most, and could not tell a lost machine from a lost network)
-        if let Some(standby) = options.standby
-            && (options.machines < 3 || !(1..options.machines).contains(&standby))
-        {
-            return Err(format!(
-                "--standby names one of machines 2 to N of a cluster of three or more, not machine \
-                 {} of {}",
-                standby + 1,
-                options.machines
-            ));
+        if let Some(words) = standby {
+            options.standbys = standbys(&words, options.machines)?;
         }
         // (a pipeline of more than two stages drafts nothing: a middle stage predicts its steps
         // from the plan alone)
@@ -623,6 +630,10 @@ struct PlanCode {
     sessions: u32,
     #[serde(default)]
     most: u32,
+    /// The model's name to a client, the same on every machine wherever its files are there
+    /// (`api::words::told`).
+    #[serde(default)]
+    name: String,
 }
 impl PlanCode {
     fn places(&self) -> Vec<u32> {
@@ -1812,6 +1823,46 @@ fn ports(hosts: &[IpAddr], places: &[u32], most: u32) -> Vec<String> {
         .collect()
 }
 
+/// `--standby`'s words: machines of a cluster of `machines`, by their numbers, or `any` of them.
+fn standbys(words: &str, machines: u32) -> Result<Vec<u32>> {
+    let refused = || {
+        format!(
+            "--standby names machines 2 to N of a cluster of three or more, or any: not {words} of \
+             {machines}"
+        )
+    };
+    let mut places: Vec<u32> = match words {
+        "any" => (1..machines).collect(),
+        _ => words
+            .split(',')
+            .map(|w| w.parse::<u32>().ok()?.checked_sub(1))
+            .collect::<Option<_>>()
+            .ok_or_else(refused)?,
+    };
+    places.sort_unstable();
+    places.dedup();
+    let named = places.iter().all(|p| (1..machines).contains(p));
+    (machines > 2 && named)
+        .then_some(places)
+        .ok_or_else(refused)
+}
+/// What giving `places`, machines of the cluster by their numbers, the coordinator's part means.
+fn standby_words(places: &[u32]) -> String {
+    let names: Vec<String> = places.iter().map(|p| (p + 1).to_string()).collect();
+    match places {
+        [_] => format!(
+            "machine {}: it is given a copy of this machine's part in the cluster, its keys \
+             included, and coordinates in its place where most of the machines lose this one",
+            names[0]
+        ),
+        _ => format!(
+            "machines {}: each is given a copy of this machine's part in the cluster, its keys \
+             included, and one of them coordinates in its place where most of the machines lose \
+             this one",
+            names.join(", ")
+        ),
+    }
+}
 /// Prints `ports`, for a cluster of more than one machine; `coordinators`: where its coordinator
 /// can be, where it has a standby (#582).
 fn print_ports(hosts: &[IpAddr], places: &[u32], most: u32, coordinators: &[SocketAddr]) {
@@ -1828,15 +1879,15 @@ fn print_ports(hosts: &[IpAddr], places: &[u32], most: u32, coordinators: &[Sock
              where one is lost)"
         );
     }
-    if let [first, second] = coordinators {
+    if coordinators.len() > 1 {
+        let places: Vec<String> = coordinators
+            .iter()
+            .map(|c| format!("TCP {} on {}", port_words(c.port(), 2), c.ip()))
+            .collect();
         println!(
-            "    (for either of two machines to coordinate: TCP {} on {} and TCP {} on {} from \
-             every other machine, and each machine's requests port, the first's TCP {} too, from \
-             both)",
-            port_words(first.port(), 2),
-            first.ip(),
-            port_words(second.port(), 2),
-            second.ip(),
+            "    (for each of these machines to be able to coordinate: {} from every other \
+             machine, and each machine's requests port, the first's TCP {} too, from each of them)",
+            places.join(", "),
             stage_port(0)
         );
     }
@@ -1851,15 +1902,23 @@ fn places_work(coordinator: &Path) -> bool {
         })
         .is_some_and(|v| v["places"] == true)
 }
-/// The addresses a worker asks its coordinator at (#582), while its daemon does not run.
-fn set_routes(worker: &Path, coordinators: &[SocketAddr]) -> Result<()> {
-    if coordinators.is_empty() {
-        return Ok(());
+/// The addresses a worker asks its coordinator at (#582; none: where it enrolled), and `at`, its
+/// machine's own, which it tells there; while its daemon does not run.
+fn set_routes(worker: &Path, coordinators: &[SocketAddr], at: IpAddr) -> Result<()> {
+    let mut addresses: Vec<String> = coordinators.iter().map(SocketAddr::to_string).collect();
+    if addresses.is_empty() {
+        addresses.push(enrolled_at(worker)?.to_string());
     }
-    let addresses: Vec<String> = coordinators.iter().map(SocketAddr::to_string).collect();
+    addresses.extend(["--at".into(), at.to_string()]);
     let mut args = vec!["cluster", "routes"];
     args.extend(addresses.iter().map(String::as_str));
     cli(worker, &args).map(drop)
+}
+/// Whether this machine has the address `ip` now (or it cannot be known).
+fn own(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || starlings_security::network::interfaces()
+            .map_or(true, |all| all.iter().any(|i| i.address == ip))
 }
 
 /// A stage's sample (`cluster resources NODE`), as the first machine's registry holds it.
@@ -1955,6 +2014,23 @@ fn wait(
     }
     Ok(())
 }
+/// `wait`, ended as well by what `trouble` says meanwhile, which is then the error.
+fn wait_unless(
+    stop: &AtomicBool,
+    limit: Duration,
+    what: &str,
+    trouble: &mut dyn FnMut() -> Option<String>,
+    done: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    let mut said = None;
+    wait(stop, limit, what, || {
+        said = trouble();
+        said.is_some() || done()
+    })?;
+    said.map_or(Ok(()), Err)
+}
+/// How long each stage of a plan has to start, and then to load.
+const LOAD: Duration = Duration::from_secs(900);
 /// Why the stage whose daemon wrote `log` did not load, from its last start: the engine's words
 /// where it refused, the file that is not the approved one, else what the engine last wrote before
 /// it ended.
@@ -2239,10 +2315,13 @@ struct SavedUp {
     #[serde(default)]
     revision: u64,
     /// #582: the place of the machine that coordinates (this one, whose record this is), and of
-    /// the one that stands by to.
+    /// all that hold the coordinator's part, with it, in order: none where there is no standby.
     #[serde(default)]
     me: u32,
     #[serde(default)]
+    holders: Vec<u32>,
+    /// The one standby of a record of 0.43's (`SavedUp::read`).
+    #[serde(default, skip_serializing)]
     standby: Option<u32>,
     /// The level the operator named, which every later plan is at too.
     #[serde(default)]
@@ -2253,8 +2332,63 @@ struct SavedUp {
     most: u32,
     #[serde(default)]
     named: bool,
+    /// The name the cluster is announced under while one of its machines is missing; None: it is
+    /// not (`--no-announce`, or a record of before it).
+    #[serde(default)]
+    announced: Option<String>,
+    /// This machine is no longer where the others enrolled: each plan tells them where it is.
+    #[serde(default)]
+    moved: bool,
+    /// The model's name to a client (`PlanCode::name`).
+    #[serde(default)]
+    name: String,
 }
 impl SavedUp {
+    fn read(saved: serde_json::Value) -> Result<Self> {
+        let mut saved: Self = serde_json::from_value(saved)
+            .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
+        if let Some(standby) = saved.standby.take()
+            && saved.holders.is_empty()
+        {
+            saved.holders = vec![saved.me, standby];
+            saved.holders.sort_unstable();
+        }
+        Ok(saved)
+    }
+    /// The machines `named` hold the coordinator's part too from now on: whether that is new.
+    fn add_holders(&mut self, named: &[u32]) -> Result<bool> {
+        if named.is_empty() {
+            return Ok(false);
+        }
+        // (the first machine is one of them, whichever coordinates now)
+        let mut all = named.to_vec();
+        all.extend([0, self.me]);
+        all.sort_unstable();
+        all.dedup();
+        if let Some(left) = self.holders.iter().find(|h| !all.contains(h)) {
+            return Err(format!(
+                "machine {} holds a copy of the cluster's keys already, and stays a standby: name \
+                 it with the others, or set the cluster up again without it in a new --state-dir",
+                left + 1
+            ));
+        }
+        if self.roster.is_empty() {
+            return Err("the saved setup is too old for a standby; use a new --state-dir".into());
+        }
+        let new = all != self.holders;
+        self.holders = all;
+        Ok(new)
+    }
+    /// This machine is at `host` from now on: its coordinator listens there, and the next plan
+    /// says it to the others.
+    fn rehost(&mut self, state: &Path, host: IpAddr) -> Result<()> {
+        let at = SocketAddr::from((host, coordinator_port(self.me as usize)));
+        let coordinator = state.join("coordinator");
+        cli(&coordinator, &["cluster", "listen", &at.to_string()])?;
+        (self.host, self.moved) = (host, true);
+        self.revision = self.revision.checked_add(1).ok_or("the plan's revision")?;
+        write(state, "up.json", self).map(drop)
+    }
     /// `o` of the setup saved: its workload, and its sessions as its plans go by them.
     fn workload(&self, o: &mut Options) {
         (o.context, o.drafts, o.machines) = (self.context, self.drafts, self.machines);
@@ -2273,7 +2407,7 @@ impl SavedUp {
         let place = *self.places.get(stage)? as usize;
         self.roster.get(place)?.remote.as_ref()
     }
-    fn validate(&self, o: &Options, layers: u32, gpus: usize, host: IpAddr) -> Result<()> {
+    fn validate(&self, o: &Options, layers: u32, gpus: usize) -> Result<()> {
         let all = stages_of(o.machines);
         let stages = if self.places.is_empty() {
             all
@@ -2285,9 +2419,13 @@ impl SavedUp {
                 && self.roster.iter().enumerate().all(|(k, m)| {
                     m.place as usize == k && m.remote.is_none() == (m.place == self.me)
                 }));
-        let holders = self.standby.is_none_or(|s| {
-            self.roster.len() == all && s != self.me && (s as usize) < all && all > 2
-        });
+        let holders = self.holders.is_empty()
+            || (self.roster.len() == all
+                && all > 2
+                && self.holders.len() > 1
+                && self.holders.contains(&self.me)
+                && self.holders.is_sorted_by(|a, b| a < b)
+                && self.holders.iter().all(|&p| (p as usize) < all));
         let nodes: std::collections::BTreeSet<_> = self.nodes.iter().collect();
         if self.machines != o.machines
             || self.manifest != o.model_files
@@ -2297,7 +2435,7 @@ impl SavedUp {
             || (o.sessions != 0 && o.most == 0 && o.sessions != self.most.max(self.sessions))
             || !sessions_hold(self.sessions, self.most)
             || self.gpus != gpus
-            || self.host != host
+            || (self.machines == 1 && !self.host.is_loopback())
             || self.peers.len() != if o.machines == 1 { 0 } else { stages - 1 }
             || self.bytes.len() != stages
             || self.limits.len() != stages
@@ -2357,9 +2495,31 @@ struct SavedJoin {
     /// Where the cluster's coordinator can be (`PlanCode::coordinators`, #582).
     #[serde(default)]
     coordinators: Vec<SocketAddr>,
+    /// `PlanCode::name`.
+    #[serde(default)]
+    name: String,
 }
 
 impl SavedJoin {
+    /// Where the coordinator was last; `first`: where this machine enrolled.
+    fn coordinator(&self, first: IpAddr) -> SocketAddr {
+        let enrolled = SocketAddr::from((first, registry_port()));
+        self.coordinators.first().copied().unwrap_or(enrolled)
+    }
+    /// Everywhere it is asked for: where the plan says, else where this machine enrolled.
+    fn asked(&self, first: IpAddr) -> Vec<SocketAddr> {
+        match self.coordinators.is_empty() {
+            true => vec![self.coordinator(first)],
+            false => self.coordinators.clone(),
+        }
+    }
+    /// The coordinator was found at `at`: it is asked there first, until a plan says more.
+    fn found(&mut self, at: SocketAddr) {
+        self.coordinators.retain(|a| *a != at);
+        self.coordinators.insert(0, at);
+        self.coordinators
+            .truncate(starlings_security::network::MAX_ROUTES);
+    }
     /// `o` with this stage's sessions and form.
     fn held(&self, o: &Options) -> Options {
         Options {
@@ -2502,12 +2662,14 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         _ => state.join(format!("stage{k}")),
     };
     let many = o.machines > 1;
-    let host = match (many, o.host) {
-        (false, _) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        (true, Some(host)) => host,
-        (true, None) => own_address()?,
-    };
     let saved = read_json(&state.join("up.json"));
+    let before = serde_json::from_value::<IpAddr>(saved["host"].clone());
+    let host = match (many, o.host, before) {
+        (false, ..) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (true, Some(host), _) => host,
+        (true, None, Ok(host)) if own(host) => host,
+        (true, None, _) => own_address()?,
+    };
     if coordinator.exists() && saved["machines"] != o.machines {
         return Err(format!(
             "{} holds another or an unfinished setup: remove it to start over, or use a new \
@@ -2540,16 +2702,23 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
     let stop;
     let was_saved = !saved.is_null();
     // The plan, the nodes and the other machines.
-    let (me, standby, level);
+    let (me, holders, level, announced, moved);
+    let mut name = crate::api::words::name(&o.model);
     let (ranges, bytes, limits, nodes, remotes, form, roster, places, revision) = if was_saved {
-        let saved: SavedUp = serde_json::from_value(saved)
-            .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
-        saved.validate(&o, layers, gpus.len().min(2), host)?;
-        if o.standby.is_some() && saved.standby.is_none() {
-            return Err("the saved cluster has no standby; use a new --state-dir".into());
+        let mut saved = SavedUp::read(saved)?;
+        saved.validate(&o, layers, gpus.len().min(2))?;
+        if many && host != saved.host && saved.roster.is_empty() {
+            return Err(format!(
+                "this machine was at {}, and the saved setup is too old to go on at {host}; use a \
+                 new --state-dir",
+                saved.host
+            ));
         }
+        let named = saved.add_holders(&o.standbys)?;
         saved.held(&mut o);
-        (me, standby, level) = (saved.me, saved.standby, saved.level.clone());
+        (me, level) = (saved.me, saved.level.clone());
+        announced = saved.announced.take().filter(|_| o.announce);
+        name = crate::api::words::told(&saved.name, &o.model);
         println!("Starlings, the saved setup:");
         summary(&o, Some(layers))?;
         for (k, range) in saved.ranges.iter().enumerate() {
@@ -2567,8 +2736,27 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         }
         println!("  level {} on every machine", saved.form.words());
         println!("  {} session(s) at once", saved.sessions);
+        if many && host != saved.host {
+            println!(
+                "  this machine was at {}, and is at {host} now: the others are told with the plan",
+                saved.host
+            );
+        }
+        if named {
+            println!("  standby  {}", standby_words(&o.standbys));
+        }
         confirm("Start the saved setup again?", o.yes)?;
         stop = stop_flag()?;
+        saved.announced = announced.clone();
+        if named {
+            // (each machine hears with the plan where it can be coordinated from)
+            saved.revision = saved.revision.checked_add(1).ok_or("the plan's revision")?;
+            write(state, "up.json", &saved)?;
+        }
+        if many && host != saved.host {
+            saved.rehost(state, host)?;
+        }
+        (moved, holders) = (saved.moved, saved.holders);
         (
             saved.ranges,
             saved.bytes,
@@ -2581,7 +2769,8 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             saved.revision,
         )
     } else if !many {
-        (me, standby, level) = (0, None, o.level.clone());
+        (me, holders, level) = (0, Vec::new(), o.level.clone());
+        (announced, moved) = (None, false);
         let mut gpus = gpus.clone();
         for (gpu, member) in gpus.iter_mut().enumerate().take(2) {
             member.reads = reads_at(&o, gpu);
@@ -2658,14 +2847,17 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             "  cluster  on {} (this LAN); a machine joins it by a yes typed here",
             SocketAddr::new(host, registry_port())
         );
-        (me, standby, level) = (0, o.standby, o.level.clone());
-        if let Some(standby) = standby {
-            println!(
-                "  standby  machine {}: it is given a copy of this machine's part in the cluster, \
-                 its keys included, and coordinates in its place where most of the machines lose \
-                 this one",
-                standby + 1
-            );
+        (me, level) = (0, o.level.clone());
+        holders = match o.standbys.is_empty() {
+            true => Vec::new(),
+            false => std::iter::once(0)
+                .chain(o.standbys.iter().copied())
+                .collect(),
+        };
+        let called = || o.cluster.clone().unwrap_or_else(crate::nearby::own_name);
+        (announced, moved) = (o.announce.then(called), false);
+        if !o.standbys.is_empty() {
+            println!("  standby  {}", standby_words(&o.standbys));
         }
         confirm("Start the cluster?", o.yes)?;
         stop = stop_flag()?;
@@ -2734,11 +2926,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             short(&plan_check(&plan.form, &plan.ranges, &hosts, &manifest)?)
         );
         let places: Vec<u32> = (0..stages as u32).collect();
-        let coordinators: Vec<SocketAddr> = o.standby.map_or_else(Vec::new, |s| {
-            [0, s as usize]
-                .map(|p| SocketAddr::from((hosts[p], coordinator_port(p))))
-                .into()
-        });
+        let coordinators: Vec<SocketAddr> = holders
+            .iter()
+            .map(|&p| (hosts[p as usize], coordinator_port(p as usize)).into())
+            .collect();
         print_ports(&hosts, &places, o.most, &coordinators);
         // (#582: over the cluster's own channel, with the answer to each machine's heartbeat; the
         // coordinator keeps it over its restart below)
@@ -2755,6 +2946,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             coordinators,
             sessions: o.sessions,
             most: o.most,
+            name: name.clone(),
         })?;
         publish(coordinator, 1, &plan_text)?;
         // Their permissions take once they have joined.
@@ -2844,8 +3036,12 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             },
             revision,
             me,
-            standby,
+            holders,
+            standby: None,
             level,
+            announced,
+            moved,
+            name,
         },
         gpus: gpus.len().min(2),
         o,
@@ -2893,6 +3089,14 @@ enum Turn {
         saved: Box<SavedJoin>,
     },
 }
+/// Why a machine that coordinates does so no longer.
+enum Led {
+    Stopped,
+    /// Another machine does.
+    Follows,
+    /// This machine is at another address now, and goes on there.
+    Moved(IpAddr),
+}
 fn turns(mut turn: Turn, daemons: &mut Daemons, stop: &AtomicBool) -> Result<()> {
     loop {
         turn = match turn {
@@ -2901,8 +3105,24 @@ fn turns(mut turn: Turn, daemons: &mut Daemons, stop: &AtomicBool) -> Result<()>
                 saved,
                 lost,
             } => {
-                if !cluster.lead(daemons, stop, saved, lost)? {
-                    return Ok(());
+                match cluster.lead(daemons, stop, saved, lost)? {
+                    Led::Stopped => return Ok(()),
+                    Led::Moved(host) => {
+                        println!(
+                            "MOVED: this machine was at {}, and is at {host} now. The cluster \
+                             starts again there, and the others are told with the plan.",
+                            cluster.saved.host
+                        );
+                        daemons.stop();
+                        cluster.saved.rehost(&cluster.state, host)?;
+                        turn = Turn::Leads {
+                            cluster,
+                            saved: true,
+                            lost: None,
+                        };
+                        continue;
+                    }
+                    Led::Follows => (),
                 }
                 println!(
                     "Another machine coordinates the cluster now: this one serves what it plans, \
@@ -2915,7 +3135,7 @@ fn turns(mut turn: Turn, daemons: &mut Daemons, stop: &AtomicBool) -> Result<()>
                     saved: Box::new(saved),
                 }
             }
-            Turn::Follows { joined, saved } => match joined.serve(*saved, daemons, stop)? {
+            Turn::Follows { mut joined, saved } => match joined.serve(*saved, daemons, stop)? {
                 None => return Ok(()),
                 Some((cluster, lost)) => Turn::Leads {
                     cluster: Box::new(cluster),
@@ -2985,14 +3205,15 @@ impl Cluster {
             .collect()
     }
     /// Where the cluster's coordinator can be (#582): this machine's address for it and the
-    /// other's, in the order of their places; none where the cluster has no standby.
+    /// others', in the order of their places; none where the cluster has no standby and this
+    /// machine is where the others enrolled.
     fn coordinators(&self) -> Vec<SocketAddr> {
-        let mut places = vec![self.saved.me];
-        places.extend(self.saved.standby);
-        places.sort_unstable();
-        if places.len() < 2 {
-            return Vec::new();
-        }
+        let own = [self.saved.me];
+        let places = match &self.saved.holders[..] {
+            [] if !self.saved.moved => return Vec::new(),
+            [] => &own[..],
+            holders => holders,
+        };
         places
             .iter()
             .map(|&p| {
@@ -3003,6 +3224,10 @@ impl Cluster {
                 (host, coordinator_port(p as usize)).into()
             })
             .collect()
+    }
+    /// The model's name to a client, on every machine.
+    fn name(&self) -> String {
+        crate::api::words::told(&self.saved.name, &self.o.model)
     }
     /// The plan as the other machines are given it (`PlanCode`).
     fn plan_text(&self) -> Result<String> {
@@ -3024,14 +3249,15 @@ impl Cluster {
             coordinators: self.coordinators(),
             sessions: self.saved.sessions,
             most: self.saved.most,
+            name: self.name(),
         })
     }
-    /// #582: names the standby, and gives it this setup, which it goes on with: each time the
-    /// setup changes.
+    /// #582: names the standbys, and gives them this setup, which one of them goes on with: each
+    /// time the setup changes.
     fn hand_over(&self) -> Result<()> {
-        let Some(standby) = self.saved.standby else {
+        if self.saved.holders.is_empty() {
             return Ok(());
-        };
+        }
         let mut saved = self.saved.clone();
         let me = saved.me as usize;
         // (as another machine sees this one)
@@ -3041,20 +3267,15 @@ impl Cluster {
         });
         let coordinator = &self.coordinator();
         let file = write(coordinator, "standby-words.json", &encode(&saved)?)?;
-        let node = |place: usize| saved.roster[place].node.as_str();
-        let named = cli(
-            coordinator,
-            &[
-                "cluster",
-                "standby",
-                node(me),
-                node(standby as usize),
-                &file.to_string_lossy(),
-            ],
-        );
-        named
+        let (file, node) = (file.to_string_lossy(), |place: usize| {
+            saved.roster[place].node.as_str()
+        });
+        let mut args = vec!["cluster", "standby", node(me), &file];
+        let others = saved.holders.iter().map(|&p| p as usize);
+        args.extend(others.filter(|p| *p != me).map(node));
+        cli(coordinator, &args)
             .map(drop)
-            .map_err(|e| format!("machine {} cannot stand by: {e}", standby + 1))
+            .map_err(|e| format!("no machine can stand by: {e}"))
     }
     /// This machine's stages, and the pipeline's plan template (filled for each request).
     fn records(&self) -> Result<Records> {
@@ -3167,10 +3388,12 @@ impl Cluster {
             "plan_digest",
         )
         .map_err(|e| format!("{e:?}"))?;
+        // (a machine that answers the whole API asks its coordinator as the others do, its own too)
+        let whole = crate::api::front::whole_api();
         let pipeline = PipelineRoute {
             version: Version,
-            listen: chat_address().parse().map_err(|_| "chat address")?,
-            members: (stages > 1 && self.o.machines > 1).then(|| {
+            listen: coordinator_address().parse().map_err(|_| "chat address")?,
+            members: (whole || stages > 1 && self.o.machines > 1).then(|| {
                 let place = self.saved.me as usize;
                 members_at((self.saved.host, coordinator_port(place)).into())
             }),
@@ -3201,6 +3424,11 @@ impl Cluster {
                     .to_vec()
                 })
                 .collect(),
+            front: whole
+                .then(|| {
+                    crate::api::words::held_to(&o.model, self.name(), &o.form.level, o.context)
+                })
+                .transpose()?,
         };
         Ok(Records {
             locals,
@@ -3231,12 +3459,18 @@ impl Cluster {
             crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
         };
         let _ = seal(&self.state);
-        let coordinators = self.coordinators();
+        let mut coordinators = self.coordinators();
+        if coordinators.is_empty() {
+            let own = coordinator_port(self.saved.me as usize);
+            coordinators.push((self.saved.host, own).into());
+        }
         for (dir, stage) in &records.locals {
             seal(dir)?;
             let args = launch_args(dir, "--stage", stage, |d| stage.validate(d), &[])?;
             daemons.end(dir);
-            set_routes(dir, &coordinators)?;
+            if self.o.machines > 1 {
+                set_routes(dir, &coordinators, self.saved.host)?;
+            }
             daemons.replace(dir, &args)?;
         }
         Ok(())
@@ -3268,14 +3502,8 @@ impl Cluster {
         let (stages, nodes, ranges) = (self.stages(), &self.saved.nodes, &self.saved.ranges);
         let endpoints = &records.pipeline.stages;
         let mut until = |limit: Duration, what: &str, done: &mut dyn FnMut() -> bool| {
-            let mut said = None;
-            wait(stop, limit, what, || {
-                said = trouble();
-                said.is_some() || done()
-            })?;
-            said.map_or(Ok(()), Err)
+            wait_unless(stop, limit, what, &mut trouble, done)
         };
-        const LOAD: Duration = Duration::from_secs(900);
         // #1316: this machine's path to each other machine's stage is tried as soon as that
         // stage's daemon has taken its ports, before any engine loads (a closed port was named
         // only after the loads, 128 s on the second run, and minutes for a larger release).
@@ -3286,11 +3514,22 @@ impl Cluster {
             let endpoint = stage.endpoint;
             // (its daemon first: it runs, and takes its ports, once its join has the plan and its
             // operator's yes; then REACH_WAIT for the path)
-            until(
-                LOAD,
-                &format!("{}'s stage to start", self.place_of(k)),
-                &mut || !sample_of(coordinator, &nodes[k]).is_null(),
-            )?;
+            let place = self.place_of(k);
+            let mut awaited = Awaited::default();
+            let mut look = Instant::now() + AWAITED_AFTER;
+            until(LOAD, &format!("{place}'s stage to start"), &mut || {
+                if !sample_of(coordinator, &nodes[k]).is_null() {
+                    return true;
+                }
+                if Instant::now() >= look {
+                    let seen = standing(coordinator).and_then(|v| v.get(&nodes[k])?.presence);
+                    if let Some(words) = awaited.words(&place, seen.as_ref()) {
+                        println!("{words}");
+                    }
+                    look = Instant::now() + AWAITED_AFTER;
+                }
+                false
+            })?;
             // (its ports are taken as its daemon starts: a place that refuses is tried again, one
             // that does not answer at all is named at once)
             reach(stop, REACH_WAIT, || probe(endpoint)).map_err(|_| {
@@ -3417,19 +3656,82 @@ impl Cluster {
             )
             .is_ok()
     }
-    /// Whether a machine of the plan does not answer now.
+    /// Whether stage `k` says that it is loaded, for this plan (#200). That its machine is heard is
+    /// not enough: its program may have begun anew. A new registry epoch withdraws every stage's
+    /// word until its next heartbeat (#1297), so where there is none it is asked for again `until`
+    /// then. That is one time for all the machines of a look: seven that say nothing, each waited
+    /// for by itself, would take longer than a machine that is gone is waited for.
+    fn loaded(&self, k: usize, until: Instant, stop: &AtomicBool) -> bool {
+        let (saved, form) = (&self.saved, &self.o.form);
+        let mut sample = serde_json::Value::Null;
+        let left = until.saturating_duration_since(Instant::now());
+        let said = wait(stop, left, "a stage's sample", || {
+            sample = sample_of(&self.coordinator(), &saved.nodes[k]);
+            !sample.is_null()
+        });
+        if said.is_err() {
+            // (at a stop nothing is planned any more)
+            return stop.load(Ordering::Relaxed);
+        }
+        plan_check(&saved.form, &saved.ranges, &self.hosts(), &saved.manifest)
+            .is_ok_and(|check| says_loaded(&sample, (&check, saved.ranges[k], form, form.kept(k))))
+    }
+    /// Whether a machine of the plan does not answer now, or is no longer where the plan has it.
     fn missing(&self) -> bool {
         !self.saved.roster.is_empty()
-            && standing(&self.coordinator()).is_some_and(|view| {
-                self.saved.nodes[..self.stages()].iter().any(|n| {
-                    let there = view.get(n).and_then(|s| s.presence);
-                    there.is_none_or(|p| p.state != PresenceState::Here)
-                })
-            })
+            && (!own(self.saved.host)
+                || standing(&self.coordinator()).is_some_and(|view| {
+                    let mut plan = self.saved.nodes[..self.stages()].iter();
+                    !self.moved(&view).is_empty()
+                        || plan.any(|n| {
+                            let there = view.get(n).and_then(|s| s.presence);
+                            there.is_none_or(|p| p.state != PresenceState::Here)
+                        })
+                }))
     }
-    /// Said once, when the cluster first serves: where, and a one-hour token for API clients on
-    /// this machine (the UI holds its own).
-    fn announce(&self) -> Result<()> {
+    /// The machines that are here and say that they are at another address than the plans have,
+    /// each by its place in the roster with that address. (One on the loopback interface is there
+    /// for its own computer alone.)
+    fn moved(&self, view: &BTreeMap<String, Standing>) -> Vec<(usize, IpAddr)> {
+        let machines = self.saved.roster.iter().enumerate();
+        machines
+            .filter_map(|(m, machine)| {
+                let (seen, remote) = (view.get(&machine.node)?, machine.remote.as_ref()?);
+                let at = seen.at.filter(|at| {
+                    *at != remote.host && at.is_loopback() == self.saved.host.is_loopback()
+                })?;
+                let here = seen.presence.is_some_and(|p| p.why.is_none());
+                here.then_some((m, at))
+            })
+            .collect()
+    }
+    /// The machines of `moved` where they are now: each plan from the next one on has them there.
+    fn moves(&mut self, moved: &[(usize, IpAddr)]) -> Result<()> {
+        for &(m, at) in moved {
+            if let Some(remote) = &mut self.saved.roster[m].remote {
+                println!(
+                    "MOVED: machine {} was at {}, and is at {at} now.",
+                    m + 1,
+                    remote.host
+                );
+                remote.host = at;
+            }
+        }
+        self.saved.peers = (0..self.stages())
+            .filter_map(|k| self.saved.remote(k).cloned())
+            .collect();
+        write(&self.state, "up.json", &self.saved).map(drop)
+    }
+    /// The plan as it is, under the next revision, with this machine's records of it.
+    fn again(&self) -> Result<(Self, Records)> {
+        let mut next = self.clone();
+        next.saved.revision += 1;
+        let records = next.records()?;
+        Ok((next, records))
+    }
+    /// A new key for API clients on this machine (the UI holds its own), in a file of the owner's
+    /// alone. `keep_key` keeps it good.
+    fn new_key(&self) -> Result<()> {
         let coordinator = &self.coordinator();
         let manifest = &self.saved.manifest;
         let token = coordinator.join("token.json");
@@ -3446,16 +3748,92 @@ impl Cluster {
                 "token",
                 self.saved.nodes.last().ok_or("no client")?,
                 &scopes.to_string_lossy(),
-                "3600",
+                &key_seconds().to_string(),
                 &token.to_string_lossy(),
             ],
         )?;
-        println!("READY: open {}", ui_link(coordinator));
-        println!(
-            "  API: http://{}/v1/chat/completions, model {manifest}",
-            chat_address()
+        if crate::api::front::whole_api() {
+            // (the token as a client's setting takes it, in a file of the owner's alone)
+            let own = private(coordinator)?;
+            let key = starlings_security::ClientToken::load(&own, "token.json")
+                .map_err(|e| format!("token.json: {e:?}"))?
+                .bearer();
+            own.write_atomic_durable("api-key", key.as_bytes())
+                .map_err(|e| format!("api-key: {e:?}"))?;
+        }
+        Ok(())
+    }
+    /// The file the key is in.
+    fn key_file(&self) -> PathBuf {
+        let name = match crate::api::front::whole_api() {
+            true => "api-key",
+            false => "token.json",
+        };
+        self.coordinator().join(name)
+    }
+    /// Makes the key good for another hour, each time a third of it is over.
+    fn keep_key(&self, key: &mut Key) {
+        let now = SystemTime::now();
+        if !key.due(now) {
+            return;
+        }
+        let coordinator = &self.coordinator();
+        let token = coordinator.join("token.json");
+        let renewed = cli(
+            coordinator,
+            &[
+                "cluster",
+                "renew-token",
+                &token.to_string_lossy(),
+                &key_seconds().to_string(),
+            ],
         );
-        println!("  bearer token for the API (one hour): {}", token.display());
+        let file = self.key_file();
+        match key.after(renewed.err().as_deref(), now) {
+            After::Good => {}
+            After::Again => match self.new_key() {
+                Ok(()) => {
+                    *key = Key::new(now);
+                    println!(
+                        "The API's key ended while this computer slept: a new one is in {}",
+                        file.display()
+                    );
+                }
+                Err(e) => println!("The API's key has ended, and there is no new one: {e}"),
+            },
+            After::Taken => println!(
+                "The API's key was taken back, and it is not renewed. `up` writes a new one to {} \
+                 when it starts.",
+                file.display()
+            ),
+        }
+    }
+    /// Said once, when the cluster first serves: where, and the key.
+    fn announce(&self) -> Result<()> {
+        self.new_key()?;
+        let coordinator = &self.coordinator();
+        println!("READY: open {}", ui_link(coordinator));
+        if crate::api::front::whole_api() {
+            println!(
+                "  API: http://{}/v1 (OpenAI's and Anthropic's; Ollama's at /api), model {}",
+                chat_address(),
+                self.name()
+            );
+            println!(
+                "  its key (good while the cluster runs here): {}",
+                self.key_file().display()
+            );
+        } else {
+            println!(
+                "  API: http://{}/v1/chat/completions, model {}",
+                chat_address(),
+                self.saved.manifest
+            );
+            println!(
+                "  bearer token for the API (good while the cluster runs here): {}",
+                self.key_file().display()
+            );
+        }
         println!("Ctrl-C stops everything.");
         Ok(())
     }
@@ -3541,16 +3919,16 @@ impl Cluster {
     /// #582: whether another machine coordinates now: this machine's worker was given a plan that
     /// is not this coordinator's.
     fn replaced(&self) -> bool {
-        self.saved.standby.is_some() && planned_again(&self.local[0].0, self.saved.revision)
+        !self.saved.holders.is_empty() && planned_again(&self.local[0].0, self.saved.revision)
     }
-    /// Coordinates until a stop (false), or until another machine does (true).
+    /// Coordinates until a stop, or until another machine does, or this one has another address.
     fn lead(
         &mut self,
         daemons: &mut Daemons,
         stop: &AtomicBool,
         saved: bool,
         lost: Option<usize>,
-    ) -> Result<bool> {
+    ) -> Result<Led> {
         let coordinator = &self.coordinator();
         // (#582: this machine goes on in the place of the one that is lost: the plan is of the
         // others, before anything is served)
@@ -3580,33 +3958,37 @@ impl Cluster {
         self.hand_over()?;
         self.start_stages(&records, daemons)?;
         let mut roll = Roll::new(Instant::now());
-        let done = if lost.is_some() {
-            self.settled(&records, stop)
-        } else {
-            self.ready(&records, stop, || self.other())
-        };
+        let mut calls = Calls::new(&self.saved);
+        let done = self.settled(&records, stop, &mut calls, lost.is_some());
         match done {
             Ok(()) => self.announce()?,
-            Err(_) if stop.load(Ordering::Relaxed) && lost.is_some() => return Ok(false),
-            Err(_) if self.replaced() => return Ok(true),
+            Err(_) if stop.load(Ordering::Relaxed) && lost.is_some() => return Ok(Led::Stopped),
+            Err(_) if self.replaced() => return Ok(Led::Follows),
             // (#200: started again with a machine missing: the ones that are here are planned with)
             Err(e)
                 if lost.is_some() || (saved && !stop.load(Ordering::Relaxed) && self.missing()) =>
             {
                 println!("NOT READY: {e}");
-                return self.watch(daemons, stop, false, &mut roll);
+                return self.watch(daemons, stop, false, (&mut roll, &mut calls));
             }
             Err(e) => return Err(e),
         }
-        self.watch(daemons, stop, true, &mut roll)
+        self.watch(daemons, stop, true, (&mut roll, &mut calls))
     }
     fn other(&self) -> Option<String> {
         self.replaced()
             .then(|| "another machine coordinates the cluster".into())
     }
-    /// `ready`, given up where a machine of the plan is lost meanwhile (it is planned without in
-    /// its turn), or where another machine coordinates.
-    fn settled(&self, records: &Records, stop: &AtomicBool) -> Result<()> {
+    /// `ready`, given up where a machine of the plan has another address or, where it `replans`,
+    /// is lost meanwhile (it is planned without in its turn), or where another machine
+    /// coordinates. While one is missing, the cluster is announced to it.
+    fn settled(
+        &self,
+        records: &Records,
+        stop: &AtomicBool,
+        calls: &mut Calls,
+        replans: bool,
+    ) -> Result<()> {
         let mut asked = Instant::now();
         self.ready(records, stop, || {
             if asked.elapsed() < HEALTH_EVERY {
@@ -3618,8 +4000,17 @@ impl Cluster {
             }
             let view = standing(&self.coordinator())?;
             let seen = self.seen(&view);
-            let gone = |m: &usize| matches!(seen.get(*m), Some(p) if lost(p));
-            let one = self.serving().into_iter().find(gone)?;
+            calls.keep(&seen);
+            if !own(self.saved.host) {
+                return Some(format!("this machine is no longer at {}", self.saved.host));
+            }
+            if let Some((m, at)) = self.moved(&view).first() {
+                return Some(format!("machine {} is at {at} now", m + 1));
+            }
+            if !replans {
+                return None;
+            }
+            let one = gone_while_it_loads(&self.serving(), &seen)?;
             let why = seen[one].as_ref().map(away_words).unwrap_or_default();
             Some(format!("machine {} stopped answering: {why}", one + 1))
         })
@@ -3696,32 +4087,69 @@ impl Cluster {
             revision: saved.revision,
             member: joined.member.clone(),
             coordinators: self.coordinators(),
+            name: self.saved.name.clone(),
         };
         write(&self.state, "join.json", &stage)?;
         fs::remove_file(self.state.join("up.json")).map_err(|e| e.to_string())?;
         Ok((joined, stage))
     }
+    /// The cluster's whole API on this machine, asked of its own coordinator until what is
+    /// returned is dropped; nothing where the coordinator answers it itself.
+    fn front(&self) -> Option<crate::api::front::Places> {
+        if !crate::api::front::whole_api() {
+            return None;
+        }
+        let here = coordinator_port(self.saved.me as usize);
+        let site = crate::api::front::Site {
+            worker: &self.local.first()?.0,
+            dir: &self.o.model,
+            name: self.name(),
+            model: &self.saved.manifest,
+            context: self.o.context,
+            responses: self.o.responses,
+            listen: chat_address().parse().ok()?,
+        };
+        let places = vec![members_at((self.saved.host, here).into())];
+        crate::api::front::open(&site, places)
+            .inspect_err(|e| println!("The cluster's API is not on this machine: {e}"))
+            .ok()
+    }
     /// (#200) While the cluster serves: its daemons are kept running, each stage's standing is
     /// said as it changes, and where a machine is lost the ones left are planned again.
-    /// False at a stop, true where another machine coordinates (#582).
     fn watch(
         &mut self,
         daemons: &mut Daemons,
         stop: &AtomicBool,
         ready: bool,
-        roll: &mut Roll,
-    ) -> Result<bool> {
+        (roll, calls): (&mut Roll, &mut Calls),
+    ) -> Result<Led> {
         let coordinator = self.coordinator();
+        let _here = self.front();
         let (mut announced, mut serves) = (ready, ready);
+        // (`announce` wrote it a moment ago)
+        let mut key = Key::new(SystemTime::now());
         let mut health = Health::new(self.stages());
         let (mut holds, mut split) = (false, false);
+        // (the plan has a machine where it is no longer; when each last moved; for how many looks
+        // this one has not had its address)
+        let (mut stale, mut moves, mut away) = (false, BTreeMap::new(), 0);
         loop {
             let next = Instant::now() + HEALTH_EVERY;
             if !daemons.supervise(stop, || Instant::now() >= next)? {
-                return Ok(false);
+                return Ok(Led::Stopped);
             }
             if self.replaced() {
-                return Ok(true);
+                return Ok(Led::Follows);
+            }
+            away = match own(self.saved.host) {
+                true => 0,
+                false => away + 1,
+            };
+            if away > 1
+                && !self.saved.roster.is_empty()
+                && let Ok(host) = own_address()
+            {
+                return Ok(Led::Moved(host));
             }
             // (a view that could not be read says nothing of the stages: the next one does)
             let Some(view) = standing(&coordinator) else {
@@ -3733,6 +4161,7 @@ impl Cluster {
                 .map(|n| view.get(n).is_some_and(|s| s.schedulable))
                 .collect();
             let seen = self.seen(&view);
+            calls.keep(&seen);
             let serving = self.serving();
             let places: Vec<String> = (0..self.stages())
                 .map(|k| {
@@ -3755,8 +4184,12 @@ impl Cluster {
                     println!("READY again.");
                 } else {
                     self.announce()?;
+                    key = Key::new(SystemTime::now());
                     announced = true;
                 }
+            }
+            if announced {
+                self.keep_key(&mut key);
             }
             let cut = seen.iter().flatten().any(|p| p.split);
             if cut && !split {
@@ -3767,15 +4200,30 @@ impl Cluster {
                 );
             }
             split = cut;
-            let Some(set) = roll.next(&serving, &seen, now) else {
+            // (one that moves again and again is followed once in a while)
+            let mut moved = self.moved(&view);
+            moved.retain(|(m, _)| {
+                let last = moves.get(m).copied();
+                last.is_none_or(|t| now.saturating_duration_since(t) >= paced(BACK_AFTER))
+            });
+            if !moved.is_empty() {
+                self.moves(&moved)?;
+                stale |= moved.iter().any(|(m, _)| serving.contains(m));
+                moves.extend(moved.iter().map(|(m, _)| (*m, now)));
+            }
+            // (after `moves`: a plan that is made again anyway is made with those that stayed)
+            let until = Instant::now() + HEALTH_EVERY;
+            let loaded = |k: usize| self.loaded(k, until, stop);
+            let next = roll.next(&serving, &seen, loaded, now);
+            let Some(set) = next.or_else(|| stale.then(|| serving.clone())) else {
                 continue;
             };
-            // (#582: the others may be with the standby by now, which plans then)
-            if self.saved.standby.is_some() && !places_work(&coordinator) {
+            // (#582: the others may be with a standby by now, which plans then)
+            if !self.saved.holders.is_empty() && !places_work(&coordinator) {
                 if !std::mem::replace(&mut holds, true) {
                     println!(
                         "HOLDING: most of the machines do not answer this one, so it takes no \
-                         work and plans nothing: the standby goes on where it hears them."
+                         work and plans nothing: a standby goes on where it hears them."
                     );
                 }
                 continue;
@@ -3786,7 +4234,11 @@ impl Cluster {
                 println!("LOST: {}: {why}.", self.words(&[m]));
             }
             println!("PLANNING AGAIN with {}.", self.words(&set));
-            let (planned, records) = match self.planned_for(&set) {
+            let planned = match set == serving {
+                true => Ok(self.again()?),
+                false => self.planned_for(&set),
+            };
+            let (planned, records) = match planned {
                 Ok(planned) => planned,
                 Err(e) => {
                     println!("{}", no_plan(&e));
@@ -3797,17 +4249,19 @@ impl Cluster {
             *self = planned;
             self.adopt(&records, daemons, stop)?;
             roll.planned(Instant::now());
+            stale = false;
             health = Health::new(self.stages());
-            let done = self.settled(&records, stop);
+            let done = self.settled(&records, stop, calls, true);
             if stop.load(Ordering::Relaxed) {
                 println!("Stopping.");
-                return Ok(false);
+                return Ok(Led::Stopped);
             }
             serves = done.is_ok();
             match done {
                 Ok(()) if announced => println!("READY again."),
                 Ok(()) => {
                     self.announce()?;
+                    key = Key::new(SystemTime::now());
                     announced = true;
                 }
                 Err(e) => println!("NOT READY: {e}"),
@@ -3823,10 +4277,25 @@ fn no_plan(why: &str) -> String {
 }
 /// The first machine's address, where this one's worker enrolled.
 fn first_of(worker: &Path) -> Result<IpAddr> {
+    enrolled_at(worker).map(|at| at.ip())
+}
+fn enrolled_at(worker: &Path) -> Result<SocketAddr> {
     Ok(Invitation::load(&private(worker)?, "bootstrap.json")
         .map_err(|e| format!("the saved stage's cluster: {e:?}"))?
-        .endpoint()
-        .ip())
+        .endpoint())
+}
+/// The identity of the machine that joined with its cluster kept in `state`, and where that
+/// cluster's coordinator takes what its machines ask: the one it joined first.
+pub(crate) fn coordinators_of(state: &Path) -> Option<(PathBuf, Vec<SocketAddr>)> {
+    // (`stage`, or `stage0` on a machine that coordinated before it followed)
+    let mut kept = ["stage", "stage0"].into_iter().map(|name| state.join(name));
+    let worker = kept.find(|worker| worker.join("config.json").exists())?;
+    let saved: SavedJoin = serde_json::from_value(read_json(&state.join("join.json"))).ok()?;
+    let mut at = saved.coordinators;
+    if at.is_empty() {
+        at.push((first_of(&worker).ok()?, registry_port()).into());
+    }
+    Some((worker, at.into_iter().map(members_at).collect()))
 }
 /// Another machine, as it is named to the operator.
 fn machine_words(place: u32, host: IpAddr) -> String {
@@ -3837,8 +4306,9 @@ fn machine_words(place: u32, host: IpAddr) -> String {
 #[derive(Clone, Copy, Debug)]
 struct Standing {
     schedulable: bool,
-    /// Whether its machine is there (None: it is no member any more).
+    /// Whether its machine is there (None: it is no member any more), and where it says it is.
     presence: Option<Presence>,
+    at: Option<IpAddr>,
 }
 fn standing(coordinator: &Path) -> Option<BTreeMap<String, Standing>> {
     standing_in(&cli(coordinator, &["cluster", "nodes"]).ok()?)
@@ -3856,17 +4326,45 @@ fn standing_in(said: &str) -> Option<BTreeMap<String, Standing>> {
                 Standing {
                     schedulable: n["schedulable"] == true,
                     presence: serde_json::from_value(n["presence"].clone()).ok(),
+                    at: serde_json::from_value(n["at"].clone()).ok(),
                 },
             ))
         })
         .collect()
 }
-/// Whether a machine is lost to the plan it is in: it is gone, or was and is not back for long.
+/// Whether a machine is not to be planned with: it is gone, or was and is not back for long.
 fn lost(seen: &Option<Presence>) -> bool {
     seen.is_none_or(|p| matches!(p.state, PresenceState::Gone | PresenceState::Returning))
 }
+/// The machine that a plan whose stages still load has lost, if there is one: it is gone (or no
+/// member any more). One that was gone and is back is waited for: that its stage is not loaded
+/// says nothing yet, no other's may be, and it has as long for that as they have (`LOAD`).
+fn gone_while_it_loads(serving: &[usize], seen: &[Option<Presence>]) -> Option<usize> {
+    let gone = |p: &Option<Presence>| p.is_none_or(|p| p.state == PresenceState::Gone);
+    let mut serving = serving.iter().copied();
+    serving.find(|&m| seen.get(m).is_some_and(gone))
+}
+/// Whether a machine is lost to the plan that serves: it is gone, or was, and its stage is not
+/// `loaded` for that plan. One that started later than the others, or came back while they still
+/// loaded, serves like them: a plan without it would load every stage again for nothing.
+fn lost_to_plan(seen: &Option<Presence>, loaded: impl FnOnce() -> bool) -> bool {
+    let returning = seen.is_some_and(|p| p.state == PresenceState::Returning);
+    lost(seen) && !(returning && loaded())
+}
+/// Whether a stage's sample says that it is loaded, and with what `planned` gave it.
+fn says_loaded(
+    sample: &serde_json::Value,
+    planned: (
+        &Digest,
+        [u32; 2],
+        &cluster_plan::Form,
+        Option<cluster_plan::Kept>,
+    ),
+) -> bool {
+    sample["state"] == "ready" && same_plan(sample, planned, "").is_ok()
+}
 /// Why a machine is not heard, for the operator.
-fn away_words(p: &Presence) -> String {
+pub(crate) fn away_words(p: &Presence) -> String {
     let s = p.away_ms.0 / 1000;
     match (p.state, p.why) {
         (PresenceState::Returning, _) => format!("it is back since {} s", p.steady_ms.0 / 1000),
@@ -3879,7 +4377,29 @@ fn away_words(p: &Presence) -> String {
         (_, Some(Why::Ended)) => format!("its program ended, {s} s ago"),
         (_, Some(Why::Unreachable)) => format!("the network does not reach it, for {s} s"),
         (_, Some(Why::Unheard)) => format!("it has not been heard yet, for {s} s"),
+        (_, Some(Why::Release)) => format!(
+            "it runs another release of Glyd than this machine's {}, and a cluster runs one: \
+             install the same on both",
+            crate::app::release()
+        ),
         (_, None) => "it is there".into(),
+    }
+}
+/// Which machine a start waits for: said once, and again where another reason is known.
+#[derive(Default)]
+struct Awaited(Option<String>);
+const AWAITED_AFTER: Duration = Duration::from_secs(3);
+impl Awaited {
+    fn words(&mut self, place: &str, seen: Option<&Presence>) -> Option<String> {
+        let why = match seen.filter(|p| p.why == Some(Why::Release)) {
+            Some(p) => away_words(p),
+            None => "its `glyd cluster join` has not started its stage yet".into(),
+        };
+        let words = format!("Waiting for {place}: {why}.");
+        (self.0.as_ref() != Some(&words)).then(|| {
+            self.0 = Some(words.clone());
+            words
+        })
     }
 }
 
@@ -3902,6 +4422,61 @@ fn paced(time: Duration) -> Duration {
     time
 }
 
+/// The cluster announced to its own machines while one of them is missing: it may look for the
+/// coordinator at an address that this one had before (`nearby::Waits::Own`).
+struct Calls {
+    /// Whom, where it is announced at all.
+    cluster: Option<nearby::Cluster>,
+    on: Option<nearby::Announced>,
+    /// Those that miss it cannot know where it is.
+    moved: bool,
+}
+impl Calls {
+    fn new(saved: &SavedUp) -> Self {
+        let at = (saved.host, coordinator_port(saved.me as usize)).into();
+        let name = saved.announced.clone().filter(|_| saved.roster.len() > 1);
+        Self {
+            cluster: name.map(|name| nearby::Cluster {
+                name,
+                release: crate::app::release().into(),
+                at,
+            }),
+            on: None,
+            moved: saved.moved,
+        }
+    }
+    /// Announced from now on, or no longer, as `seen` has the machines.
+    fn keep(&mut self, seen: &[Option<Presence>]) {
+        if !calls(seen, self.moved) {
+            self.on = None;
+        } else if self.on.is_none()
+            && let Some(cluster) = self.cluster.take()
+        {
+            // (where it cannot be, it is not tried again)
+            if let Ok(on) = nearby::Announced::start(&cluster, nearby::Waits::Own) {
+                println!(
+                    "A machine of the cluster is missing: until it is back, this one is announced \
+                     as \"{}\" to the private networks it is on, so that the other finds it where \
+                     an address has changed.",
+                    cluster.name
+                );
+                (self.on, self.cluster) = (Some(on), Some(cluster));
+            }
+        }
+    }
+}
+/// A machine is called once it has been away for this many milliseconds, and looks for its
+/// coordinator once it has not heard it for as long.
+const CALLED_AFTER: u64 = 10_000;
+/// Whether the cluster is announced to its own machines: only while one of them is missing, and
+/// at once where this machine has `moved`, since they ask at its old address.
+fn calls(seen: &[Option<Presence>], moved: bool) -> bool {
+    let after = if moved { 0 } else { CALLED_AFTER };
+    seen.iter()
+        .flatten()
+        .any(|p| p.why.is_some() && p.away_ms.0 >= after)
+}
+
 /// When the cluster is planned again, by what the registry says of its machines (#200).
 struct Roll {
     planned: Instant,
@@ -3922,11 +4497,14 @@ impl Roll {
     /// The machines to plan with now, where they are not those of `serving`: without the lost
     /// ones (and with any other that is here, since every stage loads again anyway), or with one
     /// that has been here a while. Where one is lost and another of the plan is still waited for,
-    /// that one's wait is over first: a plan with it could not load.
+    /// that one's wait is over first: a plan with it could not load. One that was gone and is back
+    /// with its stage `loaded` (by its place in the plan) keeps the plan as it is, and is chosen
+    /// for no other before it has stayed.
     fn next(
         &mut self,
         serving: &[usize],
         seen: &[Option<Presence>],
+        loaded: impl Fn(usize) -> bool,
         now: Instant,
     ) -> Option<Vec<usize>> {
         // (one machine, or a setup saved before its machines were kept)
@@ -3935,6 +4513,11 @@ impl Roll {
         }
         let state = |m: usize| seen.get(m).copied().flatten().map(|p| p.state);
         let without = serving.iter().any(|&m| seen.get(m).is_none_or(lost));
+        let gone =
+            |(k, &m): (usize, &usize)| seen.get(m).is_none_or(|p| lost_to_plan(p, || loaded(k)));
+        if without && !serving.iter().enumerate().any(gone) {
+            return None;
+        }
         if without
             && serving
                 .iter()
@@ -3968,6 +4551,76 @@ const HEALTH_EVERY: Duration = Duration::from_secs(5);
 /// alone can miss a stage between two heartbeats (a new registry epoch withdraws every stage's
 /// standing until its next heartbeat, #1297).
 const HEALTH_MISSES: u32 = 3;
+
+/// How long the API's key is good from each renewal: the longest a token may be. One that is
+/// found after the cluster has ended opens nothing for longer than that.
+const KEY_SECONDS: u32 = 3600;
+fn key_seconds() -> u32 {
+    #[cfg(feature = "test-backend")]
+    if let Some(seconds) = std::env::var("STARLINGS_TEST_KEY_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return seconds;
+    }
+    KEY_SECONDS
+}
+
+/// When the API's key was last made good for `key_seconds`, by the clock of the wall: the other
+/// one stands still while a computer sleeps, and the key's end does not.
+struct Key {
+    renewed: SystemTime,
+    tried: SystemTime,
+    taken: bool,
+}
+#[derive(Debug, PartialEq)]
+enum After {
+    /// Renewed, or to be tried again while it is still good.
+    Good,
+    /// It has ended: a new one is written.
+    Again,
+    /// The operator took it back: that holds, and is said once.
+    Taken,
+}
+impl Key {
+    fn new(now: SystemTime) -> Self {
+        Self {
+            renewed: now,
+            tried: now,
+            taken: false,
+        }
+    }
+    /// Whether it is renewed now: a third of its time has gone since the last renewal, or the
+    /// clock was set back; one that failed is tried again after a tenth.
+    fn due(&self, now: SystemTime) -> bool {
+        let whole = Duration::from_secs(key_seconds().into());
+        let past =
+            |since: SystemTime, least| now.duration_since(since).map_or(true, |d| d >= least);
+        #[cfg(feature = "test-backend")]
+        if std::env::var_os("STARLINGS_TEST_KEY_ENDS").is_some() {
+            return false;
+        }
+        !self.taken && past(self.renewed, whole / 3) && past(self.tried, whole / 10)
+    }
+    /// What follows a renewal, or its error.
+    fn after(&mut self, error: Option<&str>, now: SystemTime) -> After {
+        self.tried = now;
+        let whole = Duration::from_secs(key_seconds().into());
+        match error {
+            None => {
+                self.renewed = now;
+                After::Good
+            }
+            Some(_) if now.duration_since(self.renewed).is_ok_and(|d| d >= whole) => After::Again,
+            Some(e) if e.contains("SECURITY_Denied") => {
+                self.taken = true;
+                After::Taken
+            }
+            // (the daemon is busy or starts again: the key is good meanwhile)
+            Some(_) => After::Good,
+        }
+    }
+}
 
 /// Each stage's standing as the views of the registry gave it, and what to say when it changes.
 struct Health {
@@ -4031,7 +4684,6 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
             .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
         saved.workload(&mut o);
         o.validate_workload()?;
-        o.host = o.host.or(Some(saved.host));
         o.level = o.level.or(saved.level);
         return coordinate(state, o, "stage");
     }
@@ -4200,8 +4852,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     let range = saved.range;
     if joined.standby_at(&saved).is_some() {
         println!(
-            "  This machine is the cluster's standby: the first machine gives it a copy of its \
-             part in the cluster, its keys included, and it coordinates in its place where most \
+            "  This machine is a standby of the cluster: the first machine gives it a copy of its \
+             part in the cluster, its keys included, for it to coordinate in its place where most \
              of the machines lose the first."
         );
     }
@@ -4388,11 +5040,34 @@ impl Options {
 /// The saved stage of a machine that another coordinates, served again: a `join`'s, or that of an
 /// `up` whose standby went on in its place (#582).
 fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
-    let saved: SavedJoin = serde_json::from_value(read_json(&state.join("join.json")))
+    let mut saved: SavedJoin = serde_json::from_value(read_json(&state.join("join.json")))
         .map_err(|e| format!("invalid or older join.json; use a new --state-dir: {e}"))?;
-    if saved.manifest != o.model_files || o.host.is_some_and(|h| h != saved.host) {
-        return Err("saved stage does not match this model or host; use a new --state-dir".into());
+    if saved.manifest != o.model_files {
+        return Err("saved stage does not match this model; use a new --state-dir".into());
     }
+    let first = first_of(worker)?;
+    if let Some(at) = o.at {
+        let answers = |port| {
+            let at = SocketAddr::new(at.ip(), port);
+            let answers = starlings_security::coordinator_answers(&private(worker).ok()?, at);
+            answers.then_some(at)
+        };
+        let found = (0..saved.machines as usize)
+            .map(coordinator_port)
+            .find_map(answers)
+            .ok_or_else(|| {
+                format!(
+                    "this cluster's first machine (or a standby) does not answer at {}",
+                    at.ip()
+                )
+            })?;
+        saved.found(found);
+    }
+    let host = match o.host {
+        Some(host) => host,
+        None if own(saved.host) => saved.host,
+        None => address_toward(saved.coordinator(first))?,
+    };
     if let Some(level) = o.level.as_ref().filter(|l| **l != saved.form.level) {
         return Err(format!(
             "the saved stage is {}, not {level}; use a new --state-dir",
@@ -4413,13 +5088,22 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
     println!("Starlings, the saved stage:");
     summary(&o, Some(layers))?;
     println!(
-        "  layers   {}..{} on GPU 0, at {}, level {}",
+        "  layers   {}..{} on GPU 0, at {host}, level {}",
         saved.range[0],
         saved.range[1],
-        saved.host,
         saved.form.words()
     );
+    if host != saved.host {
+        println!(
+            "  this machine was at {}: the one that coordinates is told, and plans with it here",
+            saved.host
+        );
+    }
     confirm("Serve the saved stage again?", o.yes)?;
+    if host != saved.host || o.at.is_some() {
+        saved.host = host;
+        write(state, "join.json", &saved)?;
+    }
     let gpus = gpus_ready(&o, Some(&device))?.len().min(2);
     let config: serde_json::Value = crate::cluster::read(&private(worker)?, "config.json")?;
     let joined = Joined {
@@ -4427,8 +5111,8 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
             .as_str()
             .ok_or("the saved stage has no node")?
             .into(),
-        host: saved.host,
-        first: first_of(worker)?,
+        host,
+        first,
         index: saved.index,
         member: saved.member.clone(),
         environment: engine_environment(&o),
@@ -4488,9 +5172,13 @@ struct Joined {
 /// What ends a stretch of serving one plan.
 enum Went {
     Stopped,
+    /// This machine has another address now.
+    Moved(IpAddr),
+    /// The coordinator has.
+    Found(SocketAddr),
     /// A later plan is here.
     Planned,
-    /// This machine, the standby, coordinates from now on (#582).
+    /// This machine, a standby, coordinates from now on (#582).
     Leads,
 }
 impl Joined {
@@ -4619,10 +5307,11 @@ impl Joined {
         print_ports(&plan.hosts, &places, most, &plan.coordinators);
         // (#1310: where this stage's requests connect: the next stage's data listeners, at the
         // ports its machine's place gives. The last stage's next is the first machine's, whose
-        // address is the one this machine enrolled with; any other is refused before anything is
-        // tried.)
+        // address is the one this machine enrolled with, or one the plan has it coordinate at; any
+        // other is refused before anything is tried.)
         let next = (at + 1) % stages;
-        if places[next] == 0 && plan.hosts[next] != self.first {
+        let told = |ip| plan.coordinators.iter().any(|c| c.ip() == ip);
+        if places[next] == 0 && plan.hosts[next] != self.first && !told(plan.hosts[next]) {
             return Err(format!(
                 "the plan names {} as the first machine, which this machine joined at {}: it is \
                  not this cluster's plan",
@@ -4651,22 +5340,54 @@ impl Joined {
             revision,
             member: self.member.clone(),
             coordinators: plan.coordinators.clone(),
+            name: plan.name.clone(),
         }))
     }
     fn coordinator(&self) -> PathBuf {
         self.state.join("coordinator")
     }
     /// The cluster's API on this machine, while it does not coordinate.
-    fn door(&self, saved: &SavedJoin) -> Option<Door> {
-        let mut coordinators = saved.coordinators.clone();
-        if coordinators.is_empty() {
-            coordinators.push((self.first, registry_port()).into());
-        }
+    fn door(&self, saved: &SavedJoin) -> Option<Box<dyn std::any::Any>> {
+        let coordinators = saved.asked(self.first);
         let mine = SocketAddr::from((self.host, coordinator_port(self.index as usize)));
         // (another machine of the cluster on this same host has the API's port)
         let shares = |a: &SocketAddr| a.ip() == self.host && *a != mine;
         if own_front_port().is_none() && coordinators.iter().any(shares) {
             return None;
+        }
+        if crate::api::front::whole_api() {
+            let places = coordinators.into_iter().map(members_at).collect();
+            let site = crate::api::front::Site {
+                worker: &self.worker,
+                dir: &self.o.model,
+                name: crate::api::words::told(&saved.name, &self.o.model),
+                model: &saved.manifest,
+                context: saved.context,
+                responses: self.o.responses,
+                listen: chat_address().parse().ok()?,
+            };
+            return match crate::api::front::open(&site, places) {
+                Ok(places) => {
+                    println!(
+                        "The cluster's API is on this machine too, at http://{}/v1: the machine \
+                         that coordinates runs each request.",
+                        chat_address()
+                    );
+                    let page = ui_address().parse().map_err(|_| "no address".to_owned());
+                    let page = page
+                        .and_then(crate::ui::Member::open)
+                        .inspect_err(|e| println!("The cluster's page is not on this machine: {e}"))
+                        .ok();
+                    if let Some((_, url)) = &page {
+                        println!("  the cluster's page: {url}");
+                    }
+                    Some(Box::new((places, page)))
+                }
+                Err(e) => {
+                    println!("The cluster's API is not on this machine: {e}");
+                    None
+                }
+            };
         }
         match Door::open(&self.worker, &coordinators) {
             Ok(door) => {
@@ -4675,7 +5396,7 @@ impl Joined {
                      each request is passed to the machine that coordinates.",
                     chat_address()
                 );
-                Some(door)
+                Some(Box::new(door))
             }
             Err(e) => {
                 println!("The cluster's API is not on this machine: {e}");
@@ -4683,7 +5404,7 @@ impl Joined {
             }
         }
     }
-    /// Where this machine's coordinator listens, where it is the cluster's standby (#582).
+    /// Where this machine's coordinator listens, where it is a standby of the cluster (#582).
     fn standby_at(&self, saved: &SavedJoin) -> Option<SocketAddr> {
         let mine = SocketAddr::from((self.host, coordinator_port(self.index as usize)));
         saved.coordinators.iter().copied().find(|a| *a == mine)
@@ -4724,6 +5445,7 @@ impl Joined {
         stop: &AtomicBool,
     ) -> Result<Went> {
         let mut stands = self.standby_at(saved).is_some();
+        let mut seeks = Seeks::default();
         loop {
             if stands && let Err(e) = self.stand_by(saved, daemons) {
                 println!("This machine cannot stand by: {e}");
@@ -4731,7 +5453,9 @@ impl Joined {
             }
             let waits = stands && !daemons.runs(&self.coordinator());
             let copied = || waits && self.copy().exists();
-            if !daemons.supervise(stop, || self.turned(revision) || copied())? {
+            let next = Instant::now() + HEALTH_EVERY;
+            let due = || Instant::now() >= next;
+            if !daemons.supervise(stop, || self.turned(revision) || copied() || due())? {
                 return Ok(Went::Stopped);
             }
             if self.taken() {
@@ -4739,6 +5463,9 @@ impl Joined {
             }
             if planned_again(&self.worker, revision) {
                 return Ok(Went::Planned);
+            }
+            if let Some(went) = seeks.look(self, saved) {
+                return Ok(went);
             }
         }
     }
@@ -4758,23 +5485,26 @@ impl Joined {
             .ok_or("the coordinator gave no setup to go on with")?;
         let mut saved: SavedUp = decode(text)?;
         let (lost, me) = (saved.me as usize, self.index as usize);
-        if saved.standby != Some(self.index)
+        if lost == me
+            || !saved.holders.contains(&self.index)
             || saved.roster.get(me).is_none_or(|m| m.node != self.node)
         {
             return Err("the copy is not of this cluster's coordinator".into());
         }
-        (saved.me, saved.standby) = (self.index, Some(lost as u32));
+        saved.me = self.index;
         saved.roster[me].remote = None;
         (saved.host, saved.gpus) = (self.host, self.gpus);
         saved.peers = (0..saved.places.len())
             .filter_map(|k| saved.remote(k).cloned())
             .collect();
-        // (above every plan the coordinator before this one can have given)
+        // (above every plan that a coordinator before this one can have given, one that this
+        // machine heard nothing of included: no two of them have the same epoch, and a later one
+        // stands above by more than there are plans)
+        let taken = fs::read_to_string(self.coordinator().join(crate::cluster::TAKEN_FILE));
+        let taken = taken.ok().and_then(|n| n.trim().parse::<u64>().ok());
         let held = kept_plan(&self.worker).map_or(0, |(revision, _)| revision);
-        saved.revision = saved
-            .revision
-            .max(held)
-            .checked_add(1 << 32)
+        saved.revision = taken
+            .filter(|epoch| *epoch > saved.revision.max(held))
             .ok_or("the plan's revision")?;
         let mut o = Options {
             form: saved.form.clone(),
@@ -4797,16 +5527,16 @@ impl Joined {
         Ok((cluster, lost))
     }
     /// Serves the stage `saved` until a stop (None), and each later plan's as the coordinator
-    /// gives one (#200); or until this machine, the standby, coordinates (#582).
+    /// gives one (#200); or until this machine, a standby, coordinates (#582).
     fn serve(
-        &self,
+        &mut self,
         mut saved: SavedJoin,
         daemons: &mut Daemons,
         stop: &AtomicBool,
     ) -> Result<Option<(Cluster, usize)>> {
         let mut revision = saved.revision;
         let mut placed = true;
-        let _door = self.door(&saved);
+        let mut door = (self.door(&saved), saved.coordinators.clone());
         loop {
             if planned_again(&self.worker, revision) {
                 println!("The cluster is planned again.");
@@ -4815,8 +5545,22 @@ impl Joined {
                 (revision, plan) = kept_plan(&self.worker)?;
                 // (its worker goes on answering while the plan is worked out here: a machine that
                 // is not heard for so long is counted as lost)
-                set_routes(&self.worker, &plan.coordinators)?;
+                set_routes(&self.worker, &plan.coordinators, self.host)?;
                 daemons.start(&self.worker, &[])?;
+                // (made before the one that coordinates knew of this machine's address)
+                let me = plan.nodes.iter().position(|n| *n == self.node);
+                let old = me
+                    .and_then(|k| plan.hosts.get(k))
+                    .filter(|h| **h != self.host);
+                if let Some(old) = old {
+                    println!(
+                        "The plan has this machine at {old}: it waits for the next, with it at {}.",
+                        self.host
+                    );
+                    saved.coordinators = plan.coordinators;
+                    placed = false;
+                    continue;
+                }
                 match self.placed(revision, &plan)? {
                     Some(next) => {
                         saved = next;
@@ -4834,12 +5578,16 @@ impl Joined {
                     }
                 }
             }
+            if door.1 != saved.coordinators {
+                door.0 = None;
+                door = (self.door(&saved), saved.coordinators.clone());
+            }
             let went = if placed {
                 self.serve_one(&saved, daemons, stop)?
             } else {
                 // (its worker goes on answering, and takes the next plan)
                 if !daemons.runs(&self.worker) {
-                    set_routes(&self.worker, &saved.coordinators)?;
+                    set_routes(&self.worker, &saved.coordinators, self.host)?;
                     daemons.start(&self.worker, &[])?;
                 }
                 self.wait(&saved, revision, daemons, stop)?
@@ -4847,6 +5595,22 @@ impl Joined {
             match went {
                 Went::Stopped => return Ok(None),
                 Went::Planned => (),
+                Went::Moved(host) => {
+                    println!(
+                        "MOVED: this machine was at {}, and is at {host} now: the one that \
+                         coordinates is told, and plans with it there.",
+                        self.host
+                    );
+                    (self.host, saved.host) = (host, host);
+                    write(&self.state, "join.json", &saved)?;
+                    daemons.end(&self.worker);
+                }
+                Went::Found(at) => {
+                    println!("FOUND: the machine that coordinates the cluster is at {at} now.");
+                    saved.found(at);
+                    write(&self.state, "join.json", &saved)?;
+                    daemons.end(&self.worker);
+                }
                 Went::Leads => {
                     println!(
                         "TAKING OVER: most of the machines lost the coordinator. This machine \
@@ -4886,12 +5650,17 @@ impl Joined {
         seal(worker)?;
         let args = launch_args(worker, "--stage", &stage, |d| stage.validate(d), &[])?;
         daemons.end(worker);
-        set_routes(worker, &saved.coordinators)?;
+        set_routes(worker, &saved.coordinators, self.host)?;
         daemons.replace(worker, &args)?;
         println!("Loading layers {start}..{end}...");
         let turned = || self.turned(saved.revision);
         let mut failed = None;
+        let (mut unanswered, mut look) = (Unanswered::default(), Instant::now() + HEALTH_EVERY);
         wait(stop, Duration::from_secs(900), "loading", || {
+            if Instant::now() >= look {
+                unanswered.look(&cli(worker, &["cluster", "status"]), self.at(saved));
+                look = Instant::now() + HEALTH_EVERY;
+            }
             turned()
                 || stage_ready(worker).unwrap_or_else(|e| {
                     failed = Some(e);
@@ -4910,10 +5679,246 @@ impl Joined {
         }
         self.wait(saved, saved.revision, daemons, stop)
     }
+    /// Where the coordinator is asked.
+    fn at(&self, saved: &SavedJoin) -> IpAddr {
+        saved.coordinator(self.first).ip()
+    }
+}
+
+/// Says once that the coordinator is there and closes every connection without a word. The one
+/// that does so in earnest runs another release, and an older one cannot say it.
+#[derive(Default)]
+struct Unanswered(bool);
+impl Unanswered {
+    fn look(&mut self, status: &Result<String>, at: IpAddr) {
+        if let Some(words) = self.words(status, at) {
+            println!("{words}");
+        }
+    }
+    fn words(&mut self, status: &Result<String>, at: IpAddr) -> Option<String> {
+        let status = status.as_ref().ok()?;
+        let before = std::mem::replace(&mut self.0, status.contains(" unanswered=yes"));
+        (self.0 && !before).then(|| {
+            format!(
+                "NOT ANSWERED: the machine that coordinates the cluster, at {at}, gives this one no \
+                 answer. It probably runs another release of Glyd than this machine's {}: install \
+                 the same on both.",
+                crate::app::release()
+            )
+        })
+    }
+}
+
+/// How a machine goes on whose address has changed, or its coordinator's: looked at between the
+/// other things it waits for.
+#[derive(Default)]
+struct Seeks {
+    /// For how many looks this machine has not had its address.
+    away: u32,
+    /// Since when the coordinator is not heard.
+    silent: Option<Instant>,
+    unanswered: Unanswered,
+    networks: Option<nearby::Look>,
+    tries: Tries,
+}
+/// Where the coordinator was asked for in vain, and since when these are kept.
+#[derive(Default)]
+struct Tries {
+    tried: std::collections::BTreeSet<SocketAddr>,
+    cleared: Option<Instant>,
+}
+impl Tries {
+    /// The next of the `announced` addresses to ask at: none it is `asked` for at already, and
+    /// each once in `TRIED_AGAIN`.
+    fn next(
+        &mut self,
+        announced: impl IntoIterator<Item = SocketAddr>,
+        asked: &[SocketAddr],
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        if self.due(now) {
+            self.tried.clear();
+            self.cleared = Some(now);
+        }
+        let known = |at: &SocketAddr| asked.contains(at) || self.tried.contains(at);
+        let at = announced.into_iter().find(|at| !known(at))?;
+        self.tried.insert(at);
+        Some(at)
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.cleared
+            .is_none_or(|t| now.saturating_duration_since(t) >= TRIED_AGAIN)
+    }
+}
+impl Seeks {
+    fn look(&mut self, joined: &Joined, saved: &SavedJoin) -> Option<Went> {
+        self.away = match own(joined.host) {
+            true => 0,
+            false => self.away + 1,
+        };
+        if self.away > 1
+            && let Ok(host) = address_toward(saved.coordinator(joined.first))
+        {
+            return Some(Went::Moved(host));
+        }
+        let status = cli(&joined.worker, &["cluster", "status"]);
+        self.unanswered.look(&status, joined.at(saved));
+        if hears(&status) {
+            (self.silent, self.networks) = (None, None);
+            return None;
+        }
+        let silent = *self.silent.get_or_insert_with(Instant::now);
+        if silent.elapsed() < Duration::from_millis(CALLED_AFTER) {
+            return None;
+        }
+        if self.networks.is_none() {
+            self.networks = nearby::Look::start(nearby::Waits::Own).ok();
+        }
+        let networks = self.networks.as_mut()?;
+        networks.news();
+        // (anyone can announce anything: one address is tried in a look, and is taken only where
+        // the cluster's coordinator proves its key. Where more was announced than is kept, what is
+        // there is asked for anew each time the tries begin again)
+        let now = Instant::now();
+        let anew = self.tries.due(now) && networks.flooded();
+        let announced: Vec<SocketAddr> = networks.seen().all().map(|(_, c)| c.at).collect();
+        if anew {
+            self.networks = None;
+        }
+        let at = self
+            .tries
+            .next(announced, &saved.asked(joined.first), now)?;
+        let state = private(&joined.worker).ok()?;
+        starlings_security::coordinator_answers(&state, at).then_some(Went::Found(at))
+    }
+}
+const TRIED_AGAIN: Duration = Duration::from_secs(60);
+/// Whether a worker whose `status` this is hears its coordinator. One that does not answer (it is
+/// busy, or was stopped for a while) says nothing of the coordinator: the machine is not looking
+/// for another then.
+fn hears(status: &Result<String>) -> bool {
+    !status
+        .as_ref()
+        .is_ok_and(|s| s.contains("registry=offline"))
 }
 
 #[cfg(test)]
 mod tests {
+    /// A worker that does not answer says nothing of the coordinator, and one that asks it where
+    /// it is already has not found it: a machine that was frozen for a while was taken for one
+    /// that lost its coordinator, and its stage started again.
+    #[test]
+    fn a_machine_looks_for_its_coordinator_only_where_it_is_silent_and_elsewhere() {
+        let status = |registry: &str| Ok(format!("STATUS: role=worker registry={registry} x=y"));
+        assert!(super::hears(&status("online")) && super::hears(&status("draining")));
+        assert!(!super::hears(&status("offline")));
+        assert!(super::hears(&Err("no answer".into())));
+        let first: std::net::IpAddr = "10.0.0.4".parse().unwrap();
+        let enrolled = std::net::SocketAddr::from((first, super::registry_port()));
+        let mut saved: super::SavedJoin = serde_json::from_value(serde_json::json!({
+            "range": [1, 2], "index": 1, "machines": 2, "bytes": 1, "limit": 1, "host": "10.0.0.5",
+            "context": 128, "sessions": 1, "drafts": 0,
+            "manifest": starlings_protocol::byte_digest(b"model"),
+        }))
+        .unwrap();
+        assert_eq!(saved.asked(first), [enrolled]);
+        let elsewhere = "10.0.0.9:9741".parse().unwrap();
+        saved.found(elsewhere);
+        assert_eq!(saved.asked(first), [elsewhere]);
+    }
+    /// A start over several machines does not wait in silence: it names the one it waits for, and
+    /// its release where that is the reason, each once.
+    #[test]
+    fn a_start_names_the_machine_it_waits_for() {
+        let seen = |why| super::Presence {
+            state: super::PresenceState::Quiet,
+            why: Some(why),
+            away_ms: starlings_protocol::Decimal(4_000),
+            steady_ms: starlings_protocol::Decimal(0),
+            split: false,
+        };
+        let mut awaited = super::Awaited::default();
+        let mut says = |seen: Option<super::Presence>| {
+            awaited
+                .words("machine 2 (10.0.0.5)", seen.as_ref())
+                .unwrap_or_default()
+        };
+        let first = says(None);
+        assert!(first.starts_with("Waiting for machine 2 (10.0.0.5): its `glyd cluster join`"));
+        assert_eq!(says(Some(seen(super::Why::Unheard))), "");
+        let release = says(Some(seen(super::Why::Release)));
+        for part in [
+            "machine 2 (10.0.0.5)",
+            "another release",
+            crate::app::release(),
+        ] {
+            assert!(release.contains(part), "{release}");
+        }
+        assert_eq!(says(Some(seen(super::Why::Release))), "");
+    }
+    /// The screen names the coordinator that gives no answer once, and again after it gave one.
+    #[test]
+    fn a_coordinator_that_gives_no_word_is_named_once() {
+        let mut unanswered = super::Unanswered::default();
+        let at = "10.0.0.4".parse().unwrap();
+        let mut says = |end: &str| {
+            let status =
+                format!("STATUS: role=worker registry=offline epoch=3{end} admission=open");
+            unanswered.words(&Ok(status), at)
+        };
+        assert_eq!(says(""), None);
+        let said = says(" unanswered=yes").unwrap();
+        for part in [
+            "10.0.0.4",
+            crate::app::release(),
+            "install the same on both",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(says(" unanswered=yes"), None);
+        assert_eq!(says(""), None);
+        assert!(says(" unanswered=yes").is_some());
+        assert_eq!(unanswered.words(&Err("no answer".into()), at), None);
+    }
+    /// Whoever announces what they like has one address asked in a look, and each once a minute;
+    /// where the coordinator is asked for anyway is not one of them.
+    #[test]
+    fn announced_addresses_are_tried_one_at_a_time_and_each_once_a_minute() {
+        let at = |n: u8| std::net::SocketAddr::from(([10, 0, 0, n], 9741));
+        let mut tries = super::Tries::default();
+        let begun = std::time::Instant::now();
+        let after = |s: u64| begun + std::time::Duration::from_secs(s);
+        let announced = [at(1), at(2), at(3)];
+        assert_eq!(tries.next(announced, &[at(1)], after(0)), Some(at(2)));
+        assert_eq!(tries.next(announced, &[at(1)], after(2)), Some(at(3)));
+        assert_eq!(tries.next(announced, &[at(1)], after(4)), None);
+        assert_eq!(tries.next(announced, &[at(1)], after(59)), None);
+        assert_eq!(tries.next([at(4)], &[at(1)], after(59)), Some(at(4)));
+        assert_eq!(tries.next(announced, &[at(1)], after(60)), Some(at(2)));
+    }
+    /// The cluster is announced to its own machines only while one of them is missing.
+    #[test]
+    fn a_whole_cluster_is_not_announced() {
+        let there = super::Presence {
+            state: super::PresenceState::Here,
+            why: None,
+            away_ms: starlings_protocol::Decimal(0),
+            steady_ms: starlings_protocol::Decimal(60_000),
+            split: false,
+        };
+        let away = |ms| super::Presence {
+            state: super::PresenceState::Quiet,
+            why: Some(super::Why::Ended),
+            away_ms: starlings_protocol::Decimal(ms),
+            steady_ms: starlings_protocol::Decimal(0),
+            split: false,
+        };
+        assert!(!super::calls(&[Some(there), Some(there), None], false));
+        assert!(!super::calls(&[Some(there), Some(there)], true));
+        assert!(!super::calls(&[Some(there), Some(away(9_999))], false));
+        assert!(super::calls(&[Some(there), Some(away(10_000))], false));
+        assert!(super::calls(&[Some(there), Some(away(1))], true));
+    }
     /// `up` waits for READY, and finds a machine lost, by the list of `cluster nodes`: a line that
     /// comes beside it is no part of that list.
     #[test]
@@ -5006,6 +6011,35 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
+
+    /// The key is renewed each third of its hour, again soon where the daemon was busy, by the
+    /// wall's clock through a sleep, and never against the operator who took it back.
+    #[test]
+    fn the_key_is_kept_good_and_a_revoked_one_is_left_alone() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        let mut key = Key::new(at(0));
+        assert!(!key.due(at(0)) && !key.due(at(19)) && key.due(at(20)));
+        assert_eq!(key.after(None, at(20)), After::Good);
+        assert!(!key.due(at(39)) && key.due(at(40)));
+        // busy: it is good for 40 minutes more, and asked for again after six
+        let busy = Some("glyd cluster renew-token: SECURITY_Busy: operation refused");
+        assert_eq!(key.after(busy, at(40)), After::Good);
+        assert!(!key.due(at(45)) && key.due(at(46)));
+        assert_eq!(key.after(None, at(46)), After::Good);
+        assert!(!key.due(at(65)) && key.due(at(66)));
+        // the computer slept: whatever the daemon says of a key that has ended, a new one is made
+        let denied = Some("glyd cluster renew-token: SECURITY_Denied: operation refused");
+        assert!(key.due(at(300)));
+        assert_eq!(key.after(denied, at(300)), After::Again);
+        // the clock was set back
+        assert!(Key::new(at(100)).due(at(0)));
+        // taken back while it was good: said once, and never asked for again
+        let mut key = Key::new(at(0));
+        assert_eq!(key.after(denied, at(20)), After::Taken);
+        assert!(!key.due(at(40)) && !key.due(at(4000)));
+    }
+
     /// #200: when the machines are planned again, and with which: without one that is gone, once
     /// no other of the plan is still waited for, and with any other that is here; with one that is
     /// back, once it has stayed a while and the last plan is old enough; never the same refused
@@ -5028,42 +6062,174 @@ mod tests {
             states.iter().map(one).collect()
         };
         let (here, quiet, gone) = ((Here, 90), (Quiet, 0), (Gone, 0));
+        let not_loaded = |_| false;
         let mut r = Roll::new(t0);
         let all = [0, 1, 2, 3];
-        assert_eq!(r.next(&all, &see(&[here; 4]), at(900)), None);
-        assert_eq!(r.next(&all, &see(&[here, quiet, here, here]), at(39)), None);
+        assert_eq!(r.next(&all, &see(&[here; 4]), not_loaded, at(900)), None);
+        assert_eq!(
+            r.next(&all, &see(&[here, quiet, here, here]), not_loaded, at(39)),
+            None
+        );
         let without_one = see(&[here, gone, here, here]);
-        assert_eq!(r.next(&all, &without_one, at(75)), Some(vec![0, 2, 3]));
+        assert_eq!(
+            r.next(&all, &without_one, not_loaded, at(75)),
+            Some(vec![0, 2, 3])
+        );
         // (the planner gave none: asked again only with another set)
         r.refused = Some(vec![0, 2, 3]);
-        assert_eq!(r.next(&all, &without_one, at(80)), None);
+        assert_eq!(r.next(&all, &without_one, not_loaded, at(80)), None);
         // (a second one is quiet: what becomes of it is waited for)
-        assert_eq!(r.next(&all, &see(&[here, gone, here, quiet]), at(85)), None);
+        assert_eq!(
+            r.next(&all, &see(&[here, gone, here, quiet]), not_loaded, at(85)),
+            None
+        );
         let two_gone = see(&[here, gone, here, gone]);
-        assert_eq!(r.next(&all, &two_gone, at(111)), Some(vec![0, 2]));
+        assert_eq!(
+            r.next(&all, &two_gone, not_loaded, at(111)),
+            Some(vec![0, 2])
+        );
         // (one that was gone and is back is not counted on before it has stayed)
         let comes_and_goes = see(&[here, (Returning, 5), here, here]);
-        let without = Roll::new(t0).next(&all, &comes_and_goes, at(111));
+        let without = Roll::new(t0).next(&all, &comes_and_goes, not_loaded, at(111));
         assert_eq!(without, Some(vec![0, 2, 3]));
         // (nor asked about again where there is no plan without it: the old plan may yet serve)
-        assert_eq!(r.next(&all, &comes_and_goes, at(111)), None);
+        assert_eq!(r.next(&all, &comes_and_goes, not_loaded, at(111)), None);
         r.planned(at(111));
         let left = [0, 2];
-        assert_eq!(r.next(&left, &two_gone, at(115)), None);
+        assert_eq!(r.next(&left, &two_gone, not_loaded, at(115)), None);
         // (machine 2 is back: with it once it has been here for a minute, and ten since the plan)
         let back = |s: u64| see(&[here, (Here, s), here, gone]);
-        assert_eq!(r.next(&left, &back(80), at(200)), None);
-        assert_eq!(r.next(&left, &back(59), at(711)), None);
-        assert_eq!(r.next(&left, &back(60), at(711)), Some(vec![0, 1, 2]));
+        assert_eq!(r.next(&left, &back(80), not_loaded, at(200)), None);
+        assert_eq!(r.next(&left, &back(59), not_loaded, at(711)), None);
+        assert_eq!(
+            r.next(&left, &back(60), not_loaded, at(711)),
+            Some(vec![0, 1, 2])
+        );
         // (one more lost before then: every stage loads again anyway, so with it at once)
         let one_more = see(&[here, (Here, 5), gone, gone]);
-        assert_eq!(r.next(&left, &one_more, at(160)), Some(vec![0, 1]));
+        assert_eq!(
+            r.next(&left, &one_more, not_loaded, at(160)),
+            Some(vec![0, 1])
+        );
         // (a machine that is no member any more is lost as well)
         let mut revoked = see(&[here, here]);
         revoked[1] = None;
-        assert_eq!(r.next(&[0, 1], &revoked, at(161)), Some(vec![0]));
+        assert_eq!(
+            r.next(&[0, 1], &revoked, not_loaded, at(161)),
+            Some(vec![0])
+        );
         // (one machine alone, or an older setup, has no roster)
-        assert_eq!(Roll::new(t0).next(&[0, 1], &[], at(900)), None);
+        assert_eq!(Roll::new(t0).next(&[0, 1], &[], not_loaded, at(900)), None);
+    }
+    /// #200: a machine that was gone and is back with its stage loaded for the plan it is in keeps
+    /// that plan as it is. It is still chosen for no other before it has stayed, no other machine
+    /// is taken in meanwhile, and one that is gone is lost whatever its stage said last.
+    #[test]
+    fn a_machine_that_is_back_with_its_stage_loaded_keeps_the_plan() {
+        use PresenceState::{Gone, Here, Quiet, Returning};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let see = |states: &[PresenceState]| -> Vec<Option<Presence>> {
+            let one = |&state: &PresenceState| {
+                Some(Presence {
+                    state,
+                    why: None,
+                    away_ms: starlings_protocol::Decimal(45_000),
+                    steady_ms: starlings_protocol::Decimal(90_000),
+                    split: false,
+                })
+            };
+            states.iter().map(one).collect()
+        };
+        // (machine 1 is not in the plan, whose second place is machine 2)
+        let serving = [0, 2, 3];
+        let loaded = |k: usize| k == 1;
+        let mut r = Roll::new(t0);
+        let late = see(&[Here, Gone, Returning, Here]);
+        assert_eq!(r.next(&serving, &late, loaded, at(20)), None);
+        // (its stage is not loaded, or is of another plan)
+        assert_eq!(r.next(&serving, &late, |_| false, at(20)), Some(vec![0, 3]));
+        // (one that is not in the plan would be taken in by now: not beside one that may go again)
+        let other = see(&[Here, Here, Returning, Here]);
+        assert_eq!(r.next(&serving, &other, loaded, at(700)), None);
+        let steady = see(&[Here, Here, Here, Here]);
+        assert_eq!(
+            r.next(&serving, &steady, loaded, at(700)),
+            Some(vec![0, 1, 2, 3])
+        );
+        // (and never one that is itself only just back)
+        let back = see(&[Here, Returning, Here, Here]);
+        assert_eq!(r.next(&serving, &back, |_| true, at(700)), None);
+        // (another is lost: every stage loads again, and only with those that stayed)
+        let two = see(&[Here, Gone, Returning, Gone]);
+        assert_eq!(r.next(&serving, &two, loaded, at(20)), Some(vec![0]));
+        let waits = see(&[Here, Gone, Returning, Quiet]);
+        assert_eq!(r.next(&serving, &waits, loaded, at(20)), None);
+        // (gone while the plan serves: lost, though its stage was loaded)
+        let gone = see(&[Here, Gone, Gone, Here]);
+        assert_eq!(r.next(&serving, &gone, |_| true, at(20)), Some(vec![0, 3]));
+    }
+    /// #200: while a plan loads, a machine that was gone and is back is waited for like the others,
+    /// though its stage is not loaded: until that is, or until the time for it is over, where its
+    /// stage never starts. One that is gone ends the wait at once.
+    #[test]
+    fn a_machine_that_is_back_while_a_plan_loads_has_as_long_as_the_others() {
+        use PresenceState::{Gone, Here, Quiet, Returning};
+        let see = |states: &[PresenceState]| -> Vec<Option<Presence>> {
+            let one = |&state: &PresenceState| {
+                Some(Presence {
+                    state,
+                    why: None,
+                    away_ms: starlings_protocol::Decimal(45_000),
+                    steady_ms: starlings_protocol::Decimal(8_000),
+                    split: false,
+                })
+            };
+            states.iter().map(one).collect()
+        };
+        // (machine 1 is not in the plan)
+        let lost = |seen: &[Option<Presence>]| gone_while_it_loads(&[0, 2, 3], seen);
+        let back = see(&[Here, Gone, Returning, Quiet]);
+        assert_eq!(lost(&back), None);
+        assert_eq!(lost(&see(&[Here, Here, Returning, Gone])), Some(3));
+        let mut removed = back.clone();
+        removed[2] = None;
+        assert_eq!(lost(&removed), Some(2));
+        let (stop, begun) = (AtomicBool::new(false), Instant::now());
+        let until = |limit, seen: &[Option<Presence>], done: &mut dyn FnMut() -> bool| {
+            let mut trouble = || lost(seen).map(|m| format!("machine {m} is gone"));
+            wait_unless(&stop, limit, "its stage", &mut trouble, done)
+        };
+        let mut looks = 0;
+        let mut loads = || {
+            looks += 1;
+            looks == 3
+        };
+        assert_eq!(until(LOAD, &back, &mut loads), Ok(()));
+        let never = until(Duration::from_secs(1), &back, &mut || false);
+        assert_eq!(never, Err("its stage timed out".into()));
+        let gone = until(LOAD, &see(&[Here, Here, Here, Gone]), &mut || false);
+        assert_eq!(gone, Err("machine 3 is gone".into()));
+        assert!(begun.elapsed() < Duration::from_secs(30));
+    }
+    /// #200: only a stage that is ready, with the layers of this plan, says that it is loaded.
+    #[test]
+    fn a_stage_is_loaded_only_for_the_plan_it_names() {
+        let form = cluster_plan::Form::default();
+        let [this, other] = [b"this", b"that"].map(|b| starlings_protocol::byte_digest(b));
+        let sample = |state: &str, plan: &Digest, range| {
+            let said = crate::stage::plan_profiles(plan, range, &form.layout, form.fp8_coded, None);
+            serde_json::json!({"state": state, "backends": [{"execution_profiles": said}]})
+        };
+        let loaded = |s: serde_json::Value| says_loaded(&s, (&this, [4, 8], &form, None));
+        assert!(loaded(sample("ready", &this, [4, 8])));
+        assert!(!loaded(sample("unavailable", &this, [4, 8])));
+        assert!(!loaded(sample("ready", &other, [4, 8])));
+        assert!(!loaded(sample("ready", &this, [4, 7])));
+        assert!(!loaded(
+            serde_json::json!({"state": "ready", "backends": []})
+        ));
+        assert!(!loaded(serde_json::Value::Null));
     }
     /// #200: a stage out of one view is not said to be out (a heartbeat between epochs); out of
     /// three in a row it is, once; back, it is said to be back with the time it was out.
@@ -5239,12 +6405,13 @@ mod tests {
             cluster: None,
             at: None,
             announce: true,
-            standby: None,
+            standbys: Vec::new(),
             context: 4096,
             sessions: 1,
             most: 1,
             named: true,
             drafts: 7,
+            responses: 0,
             yes: true,
             model_files: starlings_protocol::byte_digest(b"checkpoint"),
             assets: Default::default(),
@@ -5254,6 +6421,68 @@ mod tests {
             files: "a release of 1 weight file (0.0 GB)".into(),
             form: cluster_plan::Form::default(),
         }
+    }
+
+    /// #582: which machines may coordinate is named by number or `any`, and only of a cluster in
+    /// which most machines can be told from the rest.
+    #[test]
+    fn standbys_are_machines_two_to_n_or_any_of_them() {
+        assert_eq!(standbys("2", 3), Ok(vec![1]));
+        assert_eq!(standbys("4,2,2", 4), Ok(vec![1, 3]));
+        assert_eq!(standbys("any", 4), Ok(vec![1, 2, 3]));
+        for (words, machines) in [
+            ("1", 3),
+            ("4", 3),
+            ("0", 3),
+            ("", 3),
+            ("2,", 3),
+            ("all", 3),
+            ("-1", 3),
+            ("2", 2),
+            ("any", 2),
+        ] {
+            let refused = standbys(words, machines).unwrap_err();
+            assert!(refused.contains("machines 2 to N"), "{words}: {refused}");
+        }
+    }
+
+    /// Which machines hold the coordinator's part is kept for good: more may be named at a later
+    /// start, none is left out, and 0.43's one standby is one of them.
+    #[test]
+    fn more_standbys_may_be_named_later_and_none_is_left_out() {
+        let roster: Vec<serde_json::Value> = (0..4)
+            .map(|k| {
+                let remote = (k > 0)
+                    .then(|| serde_json::json!({"host": "10.0.0.2", "engine": "0".repeat(64)}));
+                serde_json::json!({"place": k, "node": "n", "member": Member::default(),
+                    "remote": remote})
+            })
+            .collect();
+        let record = serde_json::json!({"machines": 4, "ranges": [], "bytes": [], "limits": [],
+            "nodes": [], "manifest": starlings_protocol::byte_digest(b"model"), "peers": [],
+            "context": 4096, "sessions": 1, "drafts": 0, "gpus": 1, "host": "10.0.0.1",
+            "roster": roster, "standby": 2});
+        let mut saved = SavedUp::read(record.clone()).unwrap();
+        assert_eq!((&saved.holders[..], saved.standby), (&[0, 2][..], None));
+        let kept = serde_json::to_value(&saved).unwrap();
+        assert!(kept.get("standby").is_none(), "{kept}");
+        assert_eq!(SavedUp::read(kept).unwrap().holders, [0, 2]);
+
+        assert_eq!(saved.add_holders(&[]), Ok(false), "as it was");
+        assert_eq!(saved.add_holders(&[2]), Ok(false));
+        assert_eq!(saved.add_holders(&[2, 3]), Ok(true));
+        assert_eq!(saved.holders, [0, 2, 3]);
+        let refused = saved.add_holders(&[3]).unwrap_err();
+        assert!(refused.contains("machine 3 holds a copy"), "{refused}");
+        assert_eq!(saved.holders, [0, 2, 3]);
+        // (from another machine that coordinates now, itself one of them)
+        saved.me = 3;
+        assert_eq!(saved.add_holders(&[1, 2]), Ok(true));
+        assert_eq!(saved.holders, [0, 1, 2, 3]);
+
+        let mut before = SavedUp::read(record).unwrap();
+        before.roster.clear();
+        assert!(before.add_holders(&[1, 2]).unwrap_err().contains("too old"));
     }
 
     #[test]
@@ -5278,26 +6507,30 @@ mod tests {
             places: vec![0, 1],
             revision: 0,
             me: 0,
+            holders: Vec::new(),
             standby: None,
             level: None,
             most: 1,
             named: true,
+            announced: None,
+            moved: false,
+            name: "org/model".into(),
         };
-        saved.validate(&o, 2, 2, host).unwrap();
+        saved.validate(&o, 2, 2).unwrap();
         // (the saved level is the one named, or none is named)
         o.level = Some("linnet".into());
-        saved.validate(&o, 2, 2, host).unwrap();
+        saved.validate(&o, 2, 2).unwrap();
         o.level = Some("kestrel".into());
-        assert!(saved.validate(&o, 2, 2, host).is_err());
+        assert!(saved.validate(&o, 2, 2).is_err());
         o.level = None;
         // (a record of before levels: penguin as the engine chose, as it ran then)
         let mut before = serde_json::to_value(&saved).unwrap();
         before.as_object_mut().unwrap().remove("form");
         let before: SavedUp = serde_json::from_value(before).unwrap();
         assert_eq!(before.form, cluster_plan::Form::default());
-        assert!(saved.validate(&o, 1, 2, host).is_err());
-        assert!(saved.validate(&o, 3, 2, host).is_err());
-        assert!(saved.validate(&o, 2, 1, host).is_err());
+        assert!(saved.validate(&o, 1, 2).is_err());
+        assert!(saved.validate(&o, 3, 2).is_err());
+        assert!(saved.validate(&o, 2, 1).is_err());
         for (key, value) in [
             (
                 "manifest",
@@ -5332,7 +6565,7 @@ mod tests {
             record[key] = value;
             assert!(
                 !serde_json::from_value::<SavedUp>(record)
-                    .is_ok_and(|s| s.validate(&o, 2, 2, host).is_ok()),
+                    .is_ok_and(|s| s.validate(&o, 2, 2).is_ok()),
                 "{key}"
             );
         }
@@ -5360,16 +6593,16 @@ mod tests {
             places: vec![0, 1, 2],
             ..saved
         };
-        three.validate(&o, 4, 2, host).unwrap();
+        three.validate(&o, 4, 2).unwrap();
         // (#200: planned again without the second: two stages, the third machine's place kept)
         let mut left = three.clone();
         left.ranges = vec![[0, 2], [2, 4]];
         (left.bytes, left.limits) = (vec![1, 1], vec![2, 2]);
         left.nodes.remove(1);
         left.peers.remove(0);
-        assert!(left.validate(&o, 4, 2, host).is_err(), "three places");
+        assert!(left.validate(&o, 4, 2).is_err(), "three places");
         left.places = vec![0, 2];
-        left.validate(&o, 4, 2, host).unwrap();
+        left.validate(&o, 4, 2).unwrap();
         // (a roster is of every machine, in order, the first the only one without an address)
         let machine = |place: u32, remote: Option<&Remote>| Machine {
             place,
@@ -5383,18 +6616,18 @@ mod tests {
             machine(1, Some(far)),
             machine(2, Some(far)),
         ];
-        left.validate(&o, 4, 2, host).unwrap();
+        left.validate(&o, 4, 2).unwrap();
         left.roster[1].remote = None;
-        assert!(left.validate(&o, 4, 2, host).is_err());
+        assert!(left.validate(&o, 4, 2).is_err());
         left.roster.truncate(1);
-        assert!(left.validate(&o, 4, 2, host).is_err());
-        assert!(three.validate(&o, 5, 2, host).is_err());
+        assert!(left.validate(&o, 4, 2).is_err());
+        assert!(three.validate(&o, 5, 2).is_err());
         let mut short = serde_json::to_value(&three).unwrap();
         short["peers"] = serde_json::json!([]);
         assert!(
             serde_json::from_value::<SavedUp>(short)
                 .unwrap()
-                .validate(&o, 4, 2, host)
+                .validate(&o, 4, 2)
                 .is_err()
         );
     }

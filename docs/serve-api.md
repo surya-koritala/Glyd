@@ -540,6 +540,10 @@ tokens written a second, the GPU's load, memory, temperature and power
 (through nvidia-smi), the CPU, the RAM and the disk's reads (through /proc, on Linux), each with its last two minutes, and the requests running
 and waiting.
 
+`glyd run` at a terminal has the same page and the same API beside its chat, from the one model that is loaded, until the chat is left: at this
+computer's own address alone, on port 8000 (`--port N`) or the next free one, as its first line says. With `--prompt`, in a pipe or into a log it
+has neither.
+
 `GET /v1/glyd/status` (every server; the key guards it as it guards `/v1`) is what the page reads: `engine.state` (`loading`, `writing` while a
 request runs, `idle`) with `engine.seconds` in it and `engine.made` (the tokens written since it began writing), `running`, `waiting`,
 `live_tok_s`, `machine` (`gpu_load` in %, `vram_used` and `vram_total` in MiB, `gpu_temp`, `power` and `power_limit`, `cpu` in %, `ram_used`
@@ -1081,6 +1085,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
   `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
   driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
+  `host_weights_bytes` (the weights the plan keeps in the computer's memory: the experts and the layers the graphics card does not hold; 0 where it holds all),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
@@ -1226,6 +1231,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `limits.stored_responses` | 12 |
 | `limits.wait_cap_seconds` | 20 |
 | `limits.waiting_timeout_seconds` | 10 |
+| `load.host_weights_bytes` | after 21 |
 | `load.lock` | 7 |
 | `load.lock_limit` | 7 |
 | `load.lock_limit_bytes` | 7 |

@@ -5,8 +5,8 @@ use starlings_protocol::{
     ChatRequest, ControlRequest, FixtureMode, GenerationId, InvocationId, Operation, RequestId,
 };
 use starlings_security::{
-    Action, Begun, ClientAdmission, ClientResponse, EnrolledWorker, Error, GenerationBinding,
-    GenerationStream, IncomingClient, PassedChat, Scope,
+    Action, Begun, ClientAdmission, ClientRequest, ClientResponse, EnrolledWorker, Error,
+    GenerationBinding, GenerationStream, IncomingClient, PassedChat, Scope,
 };
 use std::{
     sync::mpsc,
@@ -56,69 +56,57 @@ pub fn admit(
     admission: &ClientAdmission,
     binding: &GenerationBinding,
 ) -> Result<(ChatRequest, ClientResponse)> {
-    let (chat, _, response) = admit_from(incoming, admission, binding, false)?;
-    Ok((chat, response))
+    let mut chat = None;
+    let scope = Scope {
+        model: binding.model.clone(),
+        action: Action::Infer,
+    };
+    let (_, response) = incoming.prepare_with_reasons(admission, &scope, |request| {
+        chat = Some(chat_of(request, binding, false)?.0);
+        Ok(())
+    })?;
+    Ok((chat.ok_or(Error::Invalid)?, response))
 }
 /// How a request came: from its client (None), or passed by a machine of the cluster, with what
 /// its client has of the answer where another coordinator began it (#582).
 pub type Passed = Option<Option<Begun>>;
-/// `admit`, of a cluster's API, where the cluster's machines pass requests too (`passes`).
-pub fn admit_from(
-    incoming: IncomingClient,
-    admission: &ClientAdmission,
+/// The chat request `request` is, by its path and its body; of a cluster's API where the cluster's
+/// machines pass requests too (`passes`). Else why not, in words for a client that authenticated.
+pub(crate) fn chat_of(
+    request: &ClientRequest,
     binding: &GenerationBinding,
     passes: bool,
-) -> Result<(ChatRequest, Passed, ClientResponse)> {
-    let mut chat = None;
+) -> std::result::Result<(ChatRequest, Passed), (Error, Option<String>)> {
+    let given;
     let mut passed = None;
-    let (_, response) = incoming.prepare_with_reasons(
-        admission,
-        &Scope {
-            model: binding.model.clone(),
-            action: Action::Infer,
-        },
-        |request| {
-            let given;
-            let body = match request.path.as_str() {
-                "/v1/chat/completions" if request.method == "POST" => &request.body,
-                path if request.method == "POST"
-                    && passes
-                    && starlings_security::is_passed(path) =>
-                {
-                    let PassedChat { request, begun } =
-                        serde_json::from_value(request.body.clone())
-                            .map_err(|e| (Error::from(e), None))?;
-                    (given, passed) = (request, Some(begun));
-                    &given
-                }
-                _ => return Err((Error::Invalid, None)),
-            };
-            // #1316: a field missing or not taken is named (a bare 403 before)
-            if let Some((error, why)) = refused_field(body, binding.model.as_str()) {
-                return Err((error, Some(why)));
-            }
-            let validated: ChatRequest = starlings_protocol::decode(
-                &serde_json::to_vec(body).map_err(|e| (Error::from(e), None))?,
-                FixtureMode::Reject,
-            )
-            .map_err(|e| {
-                (
-                    Error::from(e),
-                    Some(format!(
-                        "a field's value is not one this cluster takes ({FIELDS})"
-                    )),
-                )
-            })?;
-            if let Some(Some(begun)) = &passed
-                && !goes_on(begun, &validated)
-            {
-                return Err((Error::Invalid, None));
-            }
-            chat = Some(validated);
-            Ok(())
-        },
-    )?;
-    Ok((chat.ok_or(Error::Invalid)?, passed, response))
+    let body = match request.path.as_str() {
+        "/v1/chat/completions" if request.method == "POST" => &request.body,
+        path if request.method == "POST" && passes && starlings_security::is_passed(path) => {
+            let PassedChat { request, begun } =
+                serde_json::from_value(request.body.clone()).map_err(|e| (Error::from(e), None))?;
+            (given, passed) = (request, Some(begun));
+            &given
+        }
+        _ => return Err((Error::Invalid, None)),
+    };
+    // #1316: a field missing or not taken is named (a bare 403 before)
+    if let Some((error, why)) = refused_field(body, binding.model.as_str()) {
+        return Err((error, Some(why)));
+    }
+    let chat: ChatRequest = starlings_protocol::decode(
+        &serde_json::to_vec(body).map_err(|e| (Error::from(e), None))?,
+        FixtureMode::Reject,
+    )
+    .map_err(|e| {
+        let why = format!("a field's value is not one this cluster takes ({FIELDS})");
+        (Error::from(e), Some(why))
+    })?;
+    if let Some(Some(begun)) = &passed
+        && !goes_on(begun, &chat)
+    {
+        return Err((Error::Invalid, None));
+    }
+    Ok((chat, passed))
 }
 
 /// Whether `begun` can be the start of a streamed answer to `chat` (its tokens are the first
@@ -132,7 +120,7 @@ fn goes_on(begun: &Begun, chat: &ChatRequest) -> bool {
 
 /// The fields a cluster's chat request takes, in words.
 const FIELDS: &str = "it takes model, messages (each a role and its content), max_tokens, temperature, top_p, \
-seed and stream";
+seed, stream and cache_salt";
 /// Why a chat request's body is refused, naming the field (#1316), where its fields are not the
 /// ones a cluster takes: a field it does not take, one it needs that is missing, or another
 /// model. Only field names the server knows, or one of the request's own if it is a plain short
@@ -154,7 +142,7 @@ pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(E
     let Some(fields) = body.as_object() else {
         return Some((Error::Invalid, "the body is not a JSON object".into()));
     };
-    const TAKEN: [&str; 7] = [
+    const TAKEN: [&str; 8] = [
         "model",
         "messages",
         "max_tokens",
@@ -162,6 +150,7 @@ pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(E
         "top_p",
         "seed",
         "stream",
+        "cache_salt",
     ];
     if let Some(key) = fields.keys().find(|k| !TAKEN.contains(&k.as_str())) {
         return Some((
@@ -185,6 +174,16 @@ pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(E
         return Some((
             Error::Denied,
             format!("`model` must be {served}, the model this cluster serves"),
+        ));
+    }
+    // (null is none, as `glyd serve` has it, and so are its words)
+    if fields
+        .get("cache_salt")
+        .is_some_and(|salt| !salt.is_null() && salt.as_str().is_none_or(str::is_empty))
+    {
+        return Some((
+            Error::Invalid,
+            "`cache_salt` must be a string that is not empty".into(),
         ));
     }
     for (i, message) in fields["messages"].as_array()?.iter().enumerate() {
@@ -243,11 +242,13 @@ pub fn count_prompt(
 /// The caller builds these controls from qualified placement and count_prompt on
 /// this same connection. The worker checks the count and exact request again.
 /// This relay cannot invent token counts, qualification, lease times or sequence IDs.
+/// `told`: whether the client named the scope of its request, and hears what was found in it.
 pub fn relay(
     response: ClientResponse,
     chat: &ChatRequest,
     controls: [ControlRequest; 3],
     mut worker: GenerationStream,
+    told: bool,
 ) -> Result<()> {
     check_response_scope(&response, chat)?;
     let [prepare, commit, start] = &controls;
@@ -330,7 +331,10 @@ pub fn relay(
                 }
                 event.extend_from_slice(bytes);
                 if end {
-                    starlings_protocol::parse_json(&event)?;
+                    let mut value = starlings_protocol::parse_json(&event)?;
+                    if !told && untold(&mut value) {
+                        event = serde_json::to_vec(&value)?;
+                    }
                     events += 1;
                     if let Some(stream) = &mut stream {
                         stream.event(&event)?;
@@ -367,6 +371,39 @@ pub fn relay(
         }
     }
     result
+}
+
+/// What an answer, or an event of a streamed one, says to a request without a `cache_salt`: the
+/// fields below and no other. How many of its prompt's tokens the machine had kept tells of an
+/// earlier prompt, so only a request with a `cache_salt` hears it. Whether something was left out.
+fn untold(answer: &mut serde_json::Value) -> bool {
+    const ANSWER: [&str; 8] = [
+        "id",
+        "object",
+        "created",
+        "model",
+        "system_fingerprint",
+        "choices",
+        "usage",
+        "error",
+    ];
+    const USAGE: [&str; 4] = [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "completion_tokens_details",
+    ];
+    let keep = |fields: &mut serde_json::Map<String, serde_json::Value>, said: &[&str]| {
+        let all = fields.len();
+        fields.retain(|name, _| said.contains(&name.as_str()));
+        fields.len() < all
+    };
+    let Some(answer) = answer.as_object_mut() else {
+        return false;
+    };
+    let less = keep(answer, &ANSWER);
+    let usage = answer.get_mut("usage").and_then(|u| u.as_object_mut());
+    usage.is_some_and(|usage| keep(usage, &USAGE)) || less
 }
 
 pub fn failure(error: Error, request_id: RequestId) -> starlings_protocol::WireError {

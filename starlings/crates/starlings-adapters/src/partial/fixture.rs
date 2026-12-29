@@ -6,9 +6,11 @@
 //! A prompt containing "HANG" makes the first stage hang inside that run_chunk; "SLOW" makes
 //! it take 6.5 s, and "LONG" 10 s (a long prompt's chunk), after which it reads a pending cancel
 //! like the real engine. A model directory's `fixture-prepare-ms` makes prepare (the load) take
-//! that long. "REPEAT" switches
+//! that long, `fixture/prepare-ms-N` that of the stage whose first layer is N. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
-//! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows.
+//! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows. A model
+//! directory's `fixture-letters` (`FIRST COUNT`, token ids) switches it to `letter` of them, for a
+//! check that reads a reply's text through the model's own tokenizer.
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 
@@ -26,6 +28,29 @@ fn repeat(held: &[u32]) -> u32 {
         held[n - 3]
     } else {
         (n as u32 * 5) % 50 + 2
+    }
+}
+
+/// The next token after `held` among the `count` ids from `first`: a digest (FNV-1a, 32 bits) of
+/// every token before it, so that one dropped or doubled anywhere changes all that follow.
+fn letter(held: &[u32], (first, count): (u32, u32)) -> u32 {
+    let digest = held
+        .iter()
+        .flat_map(|t| t.to_le_bytes())
+        .fold(0x811c_9dc5_u32, |d, b| {
+            (d ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+    first + digest % count
+}
+
+/// A token's text. A token made from text has the character that gives it again (`bytes` of
+/// "tokenize"), so an answer sent back as a conversation's turn is the tokens it was; 5, the
+/// answer to a prompt that is no "REPEAT", is an `f`.
+fn shown(id: u64) -> char {
+    match id {
+        5 => 'f',
+        2..=61 => char::from(58 + id as u8),
+        _ => char::from(b'a' + (id % 26) as u8),
     }
 }
 
@@ -89,12 +114,15 @@ fn device() -> Value {
 /// A model directory's layer count, as its config.json says (`num_hidden_layers`, at its top or
 /// in its `text_config`).
 pub fn config_layers(model: &std::path::Path) -> Option<u64> {
+    config_size(model, "num_hidden_layers")
+}
+fn config_size(model: &std::path::Path, key: &str) -> Option<u64> {
     let config: Value =
         serde_json::from_slice(&std::fs::read(model.join("config.json")).ok()?).ok()?;
     config
         .get("text_config")
         .unwrap_or(&config)
-        .get("num_hidden_layers")?
+        .get(key)?
         .as_u64()
 }
 
@@ -293,8 +321,9 @@ fn gate(phase: Option<&str>, position: Option<u64>) {
 /// COMPUTE_FIXTURE_PASS: a file with how many milliseconds a pass of the answers' next tokens
 /// takes now, of however many rows (as a GPU's does, nearly); none where it is not there. Of
 /// several numbers the next pass takes the first, and the file keeps the others for those after it.
-fn pass() {
-    let Ok(file) = std::env::var("COMPUTE_FIXTURE_PASS") else {
+/// COMPUTE_FIXTURE_CHUNK: the same of a pass of a prompt's chunk.
+fn pass(of: &str) {
+    let Ok(file) = std::env::var(of) else {
         return;
     };
     let times = std::fs::read_to_string(&file).unwrap_or_default();
@@ -309,9 +338,10 @@ fn pass() {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 /// The token the last stage makes after the tokens `held`.
-fn made(held: &[u32]) -> u32 {
-    match held.get(1) {
-        Some(&REPEAT) => repeat(held),
+fn made(held: &[u32], letters: Option<(u32, u32)>) -> u32 {
+    match (letters, held.get(1)) {
+        (Some(ids), _) => letter(held, ids),
+        (None, Some(&REPEAT)) => repeat(held),
         _ => 5,
     }
 }
@@ -350,6 +380,18 @@ pub fn run() {
         .filter(|&n| n >= 2)
         .unwrap_or(2);
     let (first, last) = (layers.first() == Some(&0), layers.last() == Some(&total));
+    // (a model's own, where its config.json says one: its tokenizer's tokens then pass through)
+    let vocabulary =
+        config_size(std::path::Path::new(&value("--model")), "vocab_size").unwrap_or(VOCAB.into());
+    let hidden =
+        config_size(std::path::Path::new(&value("--model")), "hidden_size").unwrap_or(HIDDEN);
+    let letters =
+        std::fs::read_to_string(std::path::Path::new(&value("--model")).join("fixture-letters"))
+            .ok()
+            .and_then(|t| {
+                let mut n = t.split_whitespace().map(|n| n.parse::<u32>().ok());
+                Some((n.next()??, n.next()??.max(1)))
+            });
     // (the boundary's tensors' widths; the residual's holds a row's token in its first bytes)
     let widths: Vec<u64> = std::env::var("COMPUTE_FIXTURE_BOUNDARY")
         .ok()
@@ -359,7 +401,7 @@ pub fn run() {
                 .collect::<Vec<u64>>()
         })
         .filter(|w| !w.is_empty() && w[0] >= 2 && w.iter().all(|&n| n > 0))
-        .unwrap_or(vec![HIDDEN, HIDDEN]);
+        .unwrap_or(vec![hidden, hidden]);
     let words: u64 = widths.iter().sum();
     // (the form the stage holds its weights in, as the engine describes it: the level of its
     // `--layout`, penguin where none; a saved pack's own, its glyd.json's)
@@ -432,15 +474,17 @@ pub fn run() {
             std::process::exit(9);
         }
         // A model directory with a file `fixture-prepare-ms` (a number) takes that long to
-        // prepare, as the engine takes to load a release's layers.
-        if request["op"] == "prepare"
-            && let Some(ms) = std::fs::read_to_string(
-                std::path::Path::new(&value("--model")).join("fixture-prepare-ms"),
-            )
-            .ok()
-            .and_then(|t| t.trim().parse::<u64>().ok())
-        {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+        // prepare, as the engine takes to load a release's layers; with `fixture/prepare-ms-N`,
+        // the stage whose first layer is N does. (In a directory of its own, which is none of the
+        // files a cluster approves: a test can add it to a saved one.)
+        if request["op"] == "prepare" {
+            let model = std::path::PathBuf::from(value("--model"));
+            let own = format!("fixture/prepare-ms-{}", layers.first().unwrap_or(&0));
+            let ms = ["fixture-prepare-ms", own.as_str()]
+                .iter()
+                .filter_map(|name| std::fs::read_to_string(model.join(name)).ok())
+                .find_map(|t| t.trim().parse::<u64>().ok());
+            std::thread::sleep(std::time::Duration::from_millis(ms.unwrap_or(0)));
         }
         // A model directory with a file `fixture-hang-up-N` (a number of milliseconds), where N
         // is this stage's first layer, ends this engine at its next session call as an engine
@@ -490,7 +534,7 @@ pub fn run() {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
                 "model": {"dir": value("--model"), "family": "Fixture", "layers": total,
-                    "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture",
+                    "hidden": hidden, "vocab": vocabulary, "level": "fixture",
                     "weights": weights},
                 "stage": {"layers": layers, "first": first, "last": last},
                 "boundary": {"dtype": "bf16", "bytes_per_row": 2 * words, "tensors": tensors,
@@ -528,13 +572,13 @@ pub fn run() {
                 "device": {"name": "fixture", "free_bytes": 1u64 << 30, "total_bytes": 2u64 << 30}}),
             "commit" => json!({"committed": true, "ready": true}),
             "tokenize" => {
-                // A chat's turns read as their contents, one per line.
+                // A chat's turns read as their contents, one after the other: an answer and
+                // what follows it go on from the prompt it was to.
                 let joined = request["messages"].as_array().map(|turns| {
                     turns
                         .iter()
                         .filter_map(|t| t["content"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                        .collect::<String>()
                 });
                 let text = joined
                     .as_deref()
@@ -560,12 +604,44 @@ pub fn run() {
             }
             "detokenize" => {
                 let ids = request["ids"].as_array().cloned().unwrap_or_default();
-                let text: String = ids
-                    .iter()
-                    .filter_map(|id| id.as_u64())
-                    .map(|id| char::from(b'a' + (id % 26) as u8))
-                    .collect();
+                let text: String = ids.iter().filter_map(|id| id.as_u64()).map(shown).collect();
                 json!({"text": text})
+            }
+            // An open session goes on under a new handle after its first `keep` tokens. A model
+            // directory with a file `fixture-forgets-N`, where N is this stage's first layer, is
+            // one of a model that goes on at a session's end alone; with `fixture-mistakes-N`
+            // the last token it keeps is another than it was.
+            "begin_session" if !request["from"].is_null() => {
+                let from = &request["from"];
+                let named = from["session"].as_str();
+                let keep = from["keep"].as_u64().unwrap_or(0);
+                let Some(seq) = open.iter_mut().find(|s| Some(s.handle.as_str()) == named) else {
+                    return;
+                };
+                if keep == 0 || keep > seq.position || seq.cancelled {
+                    return;
+                }
+                let says = |what: &str| {
+                    let layer = layers.first().copied().unwrap_or(0);
+                    std::path::Path::new(&value("--model"))
+                        .join(format!("fixture-{what}-{layer}"))
+                        .exists()
+                };
+                let keep = match keep < seq.position && says("forgets") {
+                    true => 0,
+                    false => keep,
+                };
+                begun += 1;
+                seq.handle = format!("s-{begun}");
+                seq.held.truncate(keep as usize);
+                if says("mistakes")
+                    && let Some(token) = seq.held.last_mut()
+                {
+                    *token = *token % 50 + 3;
+                }
+                (seq.position, seq.rewind) = (keep, None);
+                json!({"session": seq.handle, "context_tokens": ctx, "tokens": keep,
+                    "kv_bytes": 1, "state_bytes": 1})
             }
             "begin_session" => {
                 if open.len() >= most {
@@ -588,9 +664,10 @@ pub fn run() {
                     request["phase"].as_str(),
                     request["position_start"].as_u64(),
                 );
-                if request["phase"] == "decode" {
-                    pass();
-                }
+                pass(match request["phase"] == "decode" {
+                    true => "COMPUTE_FIXTURE_PASS",
+                    false => "COMPUTE_FIXTURE_CHUNK",
+                });
                 // A chunk continues the session, or keeps `keep_previous` rows of a multi-row
                 // decode chunk and starts after them.
                 let start = request["position_start"].as_u64().unwrap_or(0);
@@ -605,16 +682,15 @@ pub fn run() {
                 let rows = if first {
                     let tokens = request["tokens"].as_array().cloned().unwrap_or_default();
                     held.extend(tokens.iter().filter_map(|t| t.as_u64()).map(|t| t as u32));
-                    if tokens.iter().any(|t| t.as_u64() == Some(u64::from(HANG))) {
+                    // (none of these words where the tokens are a real tokenizer's)
+                    let word =
+                        |t: &&Value, w: u32| letters.is_none() && t.as_u64() == Some(u64::from(w));
+                    if tokens.iter().any(|t| word(&t, HANG)) {
                         loop {
                             std::thread::sleep(std::time::Duration::from_secs(60));
                         }
                     }
-                    match tokens
-                        .iter()
-                        .filter(|t| t.as_u64() == Some(u64::from(SLOW)))
-                        .count()
-                    {
+                    match tokens.iter().filter(|t| word(t, SLOW)).count() {
                         0 => {}
                         1 => std::thread::sleep(std::time::Duration::from_millis(6500)),
                         _ => std::thread::sleep(std::time::Duration::from_secs(10)),
@@ -658,7 +734,7 @@ pub fn run() {
                     continue;
                 }
                 if request["head"] == true {
-                    let next = |end: u64| made(&held[..end as usize]);
+                    let next = |end: u64| made(&held[..end as usize], letters);
                     let mut reply = json!({"rows": rows, "position_end": position, "token": next(position), "logit": 0.5});
                     if let Some(k) = request["head_rows"].as_u64() {
                         let tokens: Vec<u32> = (position - k + 1..=position).map(next).collect();
@@ -682,7 +758,7 @@ pub fn run() {
                 for entry in &entries {
                     gate(Some("decode"), entry["position_start"].as_u64());
                 }
-                pass();
+                pass("COMPUTE_FIXTURE_PASS");
                 let (mut heads, mut handed) = (Vec::new(), Vec::new());
                 for (i, entry) in entries.iter().enumerate() {
                     let named = entry["session"].as_str();
@@ -702,7 +778,7 @@ pub fn run() {
                     (seq.position, seq.rewind) = (seq.position + 1, None);
                     let mut head = json!({"ok": true, "position_end": seq.position});
                     if last {
-                        head["token"] = json!(made(&seq.held));
+                        head["token"] = json!(made(&seq.held, letters));
                         head["logit"] = json!(0.5);
                     } else {
                         let at = handed.len();

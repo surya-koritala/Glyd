@@ -13,8 +13,11 @@
 //
 // GLYD_HIP: the packages for AMD's GPUs, in place of NVIDIA's (`1`: no nvcc is needed) or beside them (`also`: one program for both). kernels/engine.cu by hipcc (HIPCC: hipcc, or a
 // script that runs a clang with HIP as hipcc would), a package a generation (`AMD_GENERATIONS`) with the code objects of its targets among GLYD_HIP_ARCHS: the default is every
-// RDNA 3 GPU (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones), every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X,
-// MI325X) and CDNA 4 (gfx950: MI350X, MI355X). Which vendor's GPUs the program runs on it finds as it starts (src/vendor).
+// RDNA 2 GPU (gfx10-3-generic: the RX 6000 cards and the small GPU inside a desktop Ryzen), every RDNA 3 one (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones),
+// every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X, MI325X) and CDNA 4 (gfx950: MI350X, MI355X). Which vendor's GPUs the program runs on it finds as it starts (src/vendor).
+//
+// GLYD_HIP_RUNTIME=FILE: AMD's HIP runtime as the release has it (scripts/hip_runtime.sh makes hip-runtime-VERSION.tar.gz), whose sha256 and size the program knows: src/amd.rs brings
+// it where an AMD GPU waits for it. A build without it brings none.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,11 +25,11 @@ use std::process::Command;
 /// The packages for AMD's GPUs (GLYD_HIP), those the cache has taken from it, the others compiled side by side.
 fn amd_packages(out_dir: &Path, cache: Option<&Path>) -> Vec<Built> {
     let hipcc = PathBuf::from(env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into()));
-    let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx11-generic gfx12-generic gfx942 gfx950".to_string());
+    let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx10-3-generic gfx11-generic gfx12-generic gfx942 gfx950".to_string());
     let mut v: Vec<Built> = Vec::new();
     for a in archs.split_whitespace() {
         let Some((generation, _)) = AMD_GENERATIONS.iter().find(|(_, of)| a.starts_with(of)) else {
-            panic!("GLYD_HIP_ARCHS: {a} is of no generation the kernels are written for (gfx11, gfx12, gfx94, gfx95)");
+            panic!("GLYD_HIP_ARCHS: {a} is of no generation the kernels are written for (gfx10.3, gfx11, gfx12, gfx94, gfx95)");
         };
         let name = format!("rocm-{generation}");
         if !v.iter().any(|b| b.name == name) {
@@ -35,15 +38,17 @@ fn amd_packages(out_dir: &Path, cache: Option<&Path>) -> Vec<Built> {
         }
         v.iter_mut().find(|b| b.name == name).unwrap().archs.push(a.to_string());
     }
+    let (sources, toolkit) = (sources_digest(), kernel_cache::toolkit(&says(&hipcc)));
     std::thread::scope(|s| {
         for b in &mut v {
-            let hipcc = &hipcc;
+            let (hipcc, sources, toolkit) = (&hipcc, sources.clone(), toolkit.clone());
             s.spawn(move || {
                 let file = format!("{}.fatbin", b.name);
                 b.file = out_dir.join(&file);
-                if !cached(cache, &file, &b.file) {
-                    hip(hipcc, &b.archs, &b.file);
-                    keep(cache, &file, &b.file);
+                let of = kernel_cache::Of { sources, options: hip_options(&b.archs), toolkit };
+                if !cached(cache, &file, &of, &b.file) {
+                    hip(hipcc, &of.options, &b.file);
+                    keep(cache, &file, &of, &b.file);
                 }
             });
         }
@@ -51,36 +56,69 @@ fn amd_packages(out_dir: &Path, cache: Option<&Path>) -> Vec<Built> {
     v
 }
 
-/// One of AMD's packages: kernels/engine.cu for `archs`, one bundle of code objects at `out`, which the HIP runtime takes its GPU's from.
-fn hip(hipcc: &Path, archs: &[String], out: &Path) {
-    let mut cmd = Command::new(hipcc);
+/// hipcc's options for `archs`.
+fn hip_options(archs: &[String]) -> Vec<String> {
     // (the device code alone; the loops clang does not unroll are warned of by the hundred)
-    cmd.args(["-x", "hip", "--cuda-device-only", "-O3", "-std=c++17", "-Wno-pass-failed", "-o"]).arg(out);
+    let mut options: Vec<String> = ["-x", "hip", "--cuda-device-only", "-O3", "-std=c++17", "-Wno-pass-failed"].map(String::from).to_vec();
     for a in archs {
-        cmd.arg(format!("--offload-arch={a}"));
+        options.push(format!("--offload-arch={a}"));
         if !a.starts_with("gfx9") {
             // (RDNA in waves of 32, the kernels' warps; CDNA has waves of 64 alone, two warps each: gpu/hip.h)
-            cmd.arg(format!("-Xarch_{a}")).arg("-mno-wavefrontsize64");
+            options.extend([format!("-Xarch_{a}"), "-mno-wavefrontsize64".to_string()]);
         }
     }
-    let ok =
-        cmd.arg("kernels/engine.cu").status().unwrap_or_else(|e| panic!("{}: {e} (GLYD_HIP builds the AMD kernels with hipcc: set HIPCC)", hipcc.display()));
-    assert!(ok.success(), "{} failed on kernels/engine.cu for {}", hipcc.display(), archs.join(" "));
+    options
 }
 
-/// Whether the kernels `file` are in GLYD_ENGINE_FATBIN_CACHE's folder, copied to `out` then.
-fn cached(cache: Option<&Path>, file: &str, out: &Path) -> bool {
-    let Some(hit) = cache.map(|c| c.join(file)).filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) else { return false };
-    std::fs::copy(&hit, out).unwrap_or_else(|e| panic!("{}: {e}", hit.display()));
-    println!("cargo:warning=glyd-engine: {} from GLYD_ENGINE_FATBIN_CACHE ({})", file.trim_end_matches(".fatbin"), hit.display());
-    true
+/// One of AMD's packages: kernels/engine.cu with these options (`hip_options`), one bundle of code objects at `out`, which the HIP runtime takes its GPU's from.
+fn hip(hipcc: &Path, options: &[String], out: &Path) {
+    let mut cmd = Command::new(hipcc);
+    let ok = cmd
+        .args(options)
+        .arg("-o")
+        .arg(out)
+        .arg("kernels/engine.cu")
+        .status()
+        .unwrap_or_else(|e| panic!("{}: {e} (GLYD_HIP builds the AMD kernels with hipcc: set HIPCC)", hipcc.display()));
+    assert!(ok.success(), "{} failed on kernels/engine.cu ({})", hipcc.display(), options.join(" "));
+}
+
+/// Whether GLYD_ENGINE_FATBIN_CACHE's folder has the kernels `file` made of the same (`kernel_cache::Of`), copied to `out` then. One made of something else is said, and compiled anew.
+fn cached(cache: Option<&Path>, file: &str, of: &kernel_cache::Of, out: &Path) -> bool {
+    let Some(hit) = cache.map(|c| c.join(file)) else { return false };
+    let name = file.trim_end_matches(".fatbin");
+    match kernel_cache::take(&hit, of) {
+        None => false,
+        Some(Err(why)) => {
+            println!("cargo:warning=glyd-engine: {name} in GLYD_ENGINE_FATBIN_CACHE {why}: compiled anew ({})", hit.display());
+            false
+        }
+        Some(Ok(kernels)) => {
+            std::fs::write(out, kernels).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+            println!("cargo:warning=glyd-engine: {name} from GLYD_ENGINE_FATBIN_CACHE ({})", hit.display());
+            true
+        }
+    }
 }
 
 /// The kernels at `out`, just compiled, left in that folder for the next build.
-fn keep(cache: Option<&Path>, file: &str, out: &Path) {
+fn keep(cache: Option<&Path>, file: &str, of: &kernel_cache::Of, out: &Path) {
     if let Some(c) = cache {
-        std::fs::create_dir_all(c).and_then(|_| std::fs::copy(out, c.join(file))).unwrap_or_else(|e| panic!("{}: {e}", c.display()));
+        std::fs::create_dir_all(c)
+            .and_then(|_| std::fs::read(out))
+            .and_then(|kernels| kernel_cache::keep(&c.join(file), &kernels, of))
+            .unwrap_or_else(|e| panic!("{}: {e}", c.display()));
     }
+}
+
+/// What a compiler's `--version` says; nothing where it does not run.
+fn says(compiler: &Path) -> String {
+    Command::new(compiler).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
+/// The digest of the kernels' sources (`kernel_cache::sources_digest`).
+fn sources_digest() -> String {
+    kernel_cache::sources_digest(Path::new("kernels"), Path::new("../gpu"))
 }
 
 fn find_nvcc() -> Option<PathBuf> {
@@ -102,9 +140,13 @@ fn find_nvcc() -> Option<PathBuf> {
 #[path = "build/kernel_types.rs"]
 mod kernel_types;
 
+#[path = "build/kernel_cache.rs"]
+mod kernel_cache;
+
 /// `crate::kt` (src/lib.rs): a type for each kernel of kernels/*.cu, written to OUT_DIR on every build, with or without a CUDA compiler.
 fn write_kernel_types() {
     println!("cargo:rerun-if-changed=build/kernel_types.rs");
+    println!("cargo:rerun-if-changed=build/kernel_cache.rs");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("kernels")
         .expect("kernels/")
         .map(|e| e.expect("an entry of kernels/").path())
@@ -149,6 +191,10 @@ fn main() {
     }
     write_kernel_types();
     write_family_options();
+    // (the whole folder, and the headers beside it: three files that the list below had forgotten could be changed and were not compiled where a target folder is kept)
+    for watched in kernel_cache::watched(Path::new("kernels"), Path::new("../gpu")) {
+        println!("cargo:rerun-if-changed={}", watched.display());
+    }
     println!("cargo:rerun-if-changed=kernels/engine.cu");
     println!("cargo:rerun-if-changed=kernels/qwen35.cu");
     println!("cargo:rerun-if-changed=kernels/moe.cu");
@@ -209,6 +255,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLYD_HIP");
     println!("cargo:rerun-if-env-changed=GLYD_HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIPCC");
+    println!("cargo:rerun-if-env-changed=GLYD_HIP_RUNTIME");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_ARCHS");
@@ -226,7 +273,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_CORE");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_PACKAGES");
     // GLYD_ENGINE_FATBIN_CACHE=DIR: a package's kernels found there (cuda13-ada.fatbin ...: `PACKAGES`) are taken in place of compiling them, and those compiled are left there.
-    // The workflows key DIR's cache by the kernels' sources, this file and the toolkits, so a build whose kernels did not change skips nvcc; nothing else sets it.
+    // Each file says what it was made of (build/kernel_cache.rs), and one of other sources, options or another toolkit's release is compiled anew.
+    // The workflows key DIR's cache by the kernels' sources, this file and the toolkits, so a build whose kernels did not change skips nvcc.
     let cache = env::var_os("GLYD_ENGINE_FATBIN_CACHE").filter(|d| !d.is_empty()).map(PathBuf::from);
     // GLYD_ENGINE_NVCC_THREADS=N: nvcc compiles N architectures at once (each takes its own memory)
     let threads = env::var("GLYD_ENGINE_NVCC_THREADS").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
@@ -237,7 +285,8 @@ fn main() {
     // GLYD_ENGINE_CORE=1: the program without the kernels, which knows each package made with it by its sha256 and fetches the one its GPU takes (src/backend.rs)
     let core = env::var_os("GLYD_ENGINE_CORE").is_some_and(|v| v == "1");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    println!("cargo:rustc-env=GLYD_KERNEL_SOURCES={}", sources_digest());
+    let sources = sources_digest();
+    println!("cargo:rustc-env=GLYD_KERNEL_SOURCES={sources}");
     let release = env::var_os("GLYD_ENGINE_RELEASE").is_some_and(|v| v == "1");
     if release && env::var_os("GLYD_ENGINE_LINEINFO").is_some() {
         panic!("GLYD_ENGINE_RELEASE=1 with GLYD_ENGINE_LINEINFO: a release build has no line information in its machine code");
@@ -291,7 +340,7 @@ fn main() {
     }
     // an nvcc's CUDA major version (`nvcc --version`: "release 13.0, V13.0.88"): each fatbin's flags and the tensor maps' alignment follow it, so a build stops where nvcc does not say it
     let major = |nvcc: &Path| {
-        let v = Command::new(nvcc).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let v = says(nvcc);
         v.split("release ")
             .nth(1)
             .and_then(|s| s.split('.').next())
@@ -307,29 +356,30 @@ fn main() {
     let compile = |nvcc: &Path, name: &str, codes: &[String], cuda12: bool| -> PathBuf {
         let file = format!("{name}.fatbin");
         let out = out_dir.join(&file);
-        if cached(cache.as_deref(), &file, &out) {
+        let mut options: Vec<String> = ["-fatbin", "-O3", "-std=c++17", "--expt-relaxed-constexpr"].map(String::from).to_vec();
+        options.push(format!("-DGLYD_TENSOR_MAP_ALIGN={}", map_align(nvcc)));
+        if env::var_os("GLYD_ENGINE_LINEINFO").is_some() {
+            options.push("-lineinfo".to_string()); // (for a profiler: it makes the fatbin several times larger)
+        }
+        options.push(if cuda12 { "--compress-mode=none" } else { "--compress-mode=size" }.to_string());
+        options.extend(codes.iter().flat_map(|c| ["-gencode".to_string(), c.clone()]));
+        let of = kernel_cache::Of { sources: sources.clone(), options, toolkit: kernel_cache::toolkit(&says(nvcc)) };
+        if cached(cache.as_deref(), &file, &of, &out) {
             return out;
         }
         let mut cmd = Command::new(nvcc);
-        cmd.args(["-fatbin", "-O3", "-std=c++17", "--expt-relaxed-constexpr", "-o"]).arg(&out);
-        cmd.arg(format!("-DGLYD_TENSOR_MAP_ALIGN={}", map_align(nvcc)));
+        cmd.args(&of.options).arg("-o").arg(&out);
         if cfg!(windows) {
+            // (the host compiler's own, so not among the options a package is known by: the Windows build takes the packages compiled on Linux)
             // (MSVC says C++98 in `__cplusplus` whatever /std is, and cuda.h gives CUtensorMap its alignas only from C++11 on: without this a Windows compile
             // aligns the map to 8 and kernels/fold.cu's assertion of the alignment said above fails)
             cmd.args(["-Xcompiler", "/Zc:__cplusplus"]);
-        }
-        if env::var_os("GLYD_ENGINE_LINEINFO").is_some() {
-            cmd.arg("-lineinfo"); // (for a profiler: it makes the fatbin several times larger)
-        }
-        cmd.arg(if cuda12 { "--compress-mode=none" } else { "--compress-mode=size" });
-        for c in codes {
-            cmd.arg("-gencode").arg(c);
         }
         cmd.arg("kernels/engine.cu");
         if !cmd.status().unwrap_or_else(|e| panic!("{}: {e}", nvcc.display())).success() {
             panic!("nvcc ({}) failed on kernels/engine.cu for {name}", nvcc.display());
         }
-        keep(cache.as_deref(), &file, &out);
+        keep(cache.as_deref(), &file, &of, &out);
         out
     };
     // the packages of one toolkit: a generation's machine code each (`GENERATIONS`), and the PTX of a GPU newer than all of them, which the driver compiles at load
@@ -446,12 +496,14 @@ const GENERATIONS: &[(&str, &[u32])] =
     &[("turing", &[75]), ("ampere", &[80, 86, 87]), ("ada", &[89]), ("hopper", &[90]), ("blackwell", &[100, 103, 110, 120, 121])];
 
 /// AMD's generations a package is made for: its name, and what the names of its targets start with.
-const AMD_GENERATIONS: &[(&str, &str)] = &[("rdna3", "gfx11"), ("rdna4", "gfx12"), ("cdna3", "gfx94"), ("cdna4", "gfx95")];
+const AMD_GENERATIONS: &[(&str, &str)] =
+    &[("rdna2", "gfx103"), ("rdna2", "gfx10-3"), ("rdna3", "gfx11"), ("rdna4", "gfx12"), ("cdna3", "gfx94"), ("cdna4", "gfx95")];
 
 /// The GPUs an AMD target's code runs on, by the two numbers the HIP runtime says of one (gfx1150: 11 and 5: 115): a generic RDNA 3 target's are 11.0 and 11.5 (its GPUs are
 /// gfx1100 to gfx1103 and gfx1150 to gfx1153), every other target's its own.
 fn amd_gpus(target: &str) -> Vec<u32> {
     match target {
+        "gfx10-3-generic" => vec![103],
         "gfx11-generic" => vec![110, 115],
         "gfx12-generic" => vec![120],
         t => {
@@ -505,26 +557,34 @@ fn write_packages(out_dir: &Path, packages: &[Built], core: bool) {
     }
     t.push_str("];\n");
     t.push_str(&format!("/// Whether this program was built without its kernels (GLYD_ENGINE_CORE=1).\npub const CORE: bool = {core};\n"));
+    t.push_str(&hip_runtime());
     std::fs::write(out_dir.join("packages.rs"), t).unwrap();
 }
 
-/// The sha256 of the kernels' sources (the files' names and bytes, in order of name), which a package's manifest names.
-fn sources_digest() -> String {
+/// `HIP`, AMD's runtime as the release has it (GLYD_HIP_RUNTIME, a file of scripts/hip_runtime.sh's): its version, by the file's name, its sha256 and size, the bytes its tar has, and
+/// the sha256 of each file in it.
+fn hip_runtime() -> String {
     use sha2::Digest as _;
-    let mut files: Vec<PathBuf> = ["kernels", "../gpu"]
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "cu" || x == "h"))
-        .collect();
-    files.sort_by_key(|p| p.file_name().map(|n| n.to_owned()));
-    let mut h = sha2::Sha256::new();
-    for f in &files {
-        let bytes = std::fs::read(f).unwrap_or_default();
-        h.update(f.file_name().unwrap_or_default().to_string_lossy().as_bytes());
-        h.update((bytes.len() as u64).to_le_bytes());
-        h.update(&bytes);
+    let Some(file) = env::var_os("GLYD_HIP_RUNTIME").filter(|f| !f.is_empty()).map(PathBuf::from) else {
+        return "pub static HIP: Option<Hip> = None;\n".to_string();
+    };
+    println!("cargo:rerun-if-changed={}", file.display());
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let version = name.strip_prefix("hip-runtime-").and_then(|n| n.strip_suffix(".tar.gz"));
+    let version = version.unwrap_or_else(|| panic!("GLYD_HIP_RUNTIME={}: scripts/hip_runtime.sh makes hip-runtime-VERSION.tar.gz", file.display()));
+    let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("GLYD_HIP_RUNTIME={}: {e}", file.display()));
+    let sum = |b: &[u8]| sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut tar = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut tar).unwrap_or_else(|e| panic!("GLYD_HIP_RUNTIME={}: {e}", file.display()));
+    // (a ustar of plain files, as the script writes it: a header of 512 bytes, the file, and what fills its last 512)
+    let (mut files, mut at) = (Vec::new(), 0);
+    while tar.get(at).is_some_and(|b| *b != 0) {
+        let text = |a: usize, n: usize| String::from_utf8_lossy(&tar[at + a..at + a + n]).trim_matches(|c| c == '\0' || c == ' ').to_string();
+        let (name, size) = (text(0, 100), usize::from_str_radix(&text(124, 12), 8).expect("a size in the runtime's tar"));
+        assert!(tar[at + 156] == b'0' && !name.contains('/'), "GLYD_HIP_RUNTIME={}: {name} is not a plain file", file.display());
+        files.push((name, sum(&tar[at + 512..at + 512 + size])));
+        at += 512 + size.div_ceil(512) * 512;
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    let (sha, size, unpacked) = (sum(&bytes), bytes.len(), tar.len());
+    format!("pub static HIP: Option<Hip> = Some(Hip {{ version: {version:?}, sha256: {sha:?}, size: {size}, unpacked: {unpacked}, files: &{files:?} }});\n")
 }

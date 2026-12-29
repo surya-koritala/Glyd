@@ -162,6 +162,9 @@ pub const KERNELS: &[&str] = &[
     "kind_norm_of",
     "kind_itself",
     "kind_attend",
+    "kind_attend_closed",
+    "kind_closed",
+    "kind_runs",
     "kind_heads",
     "kind_mix_heads",
     "kind_by_pos",
@@ -672,7 +675,7 @@ fn affine_reach(kernel: &'static str, p: &AfRef) -> Result<()> {
     need(kernel, &[(codes, 0, sz(&[4, rows, cols / 32, bits as usize]), "codes"), (scales, 0, runs, "scales"), (biases, 0, runs, "biases")])
 }
 
-pub use super::takes::{MOE_EXPERTS, MOE_TOPK};
+pub use super::takes::{MOE_EXPERTS, MOE_TOPK, PLAIN_EXPERTS};
 
 /// A pack's steps, each of its buffers held to what its format's kernels reach over them: the steps' bytes in `data`; a block layout's scales (128 bytes
 /// a pair of steps) in `aux`; a tiered, compact or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
@@ -1412,7 +1415,7 @@ impl Pass<'_> {
     }
 
     /// A mixture of experts' choice of each of `tokens` tokens: logits [tokens, experts] to ids and weights [tokens, topk] (`score` as moe.metal's). The
-    /// choice is topk rounds over the scores a lane holds: experts at most `MOE_EXPERTS`, topk at most `MOE_TOPK`. `plan`: made for these pairs too, by the
+    /// choice is topk rounds over the scores a lane holds: experts at most `PLAIN_EXPERTS`, topk at most `MOE_TOPK`. `plan`: made for these pairs too, by the
     /// same launch where the pass is one token.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_route(
@@ -1428,8 +1431,8 @@ impl Pass<'_> {
         tokens: usize,
         plan: Option<&Plan>,
     ) -> Result<()> {
-        if experts == 0 || experts > MOE_EXPERTS || topk == 0 || topk > experts.min(MOE_TOPK) || score > 2 {
-            return err(format!("Metal moe_route: {topk} of {experts} experts (at most {MOE_TOPK} of {MOE_EXPERTS})"));
+        if experts == 0 || experts > PLAIN_EXPERTS || topk == 0 || topk > experts.min(MOE_TOPK) || score > 2 {
+            return err(format!("Metal moe_route: {topk} of {experts} experts (at most {MOE_TOPK} of {PLAIN_EXPERTS})"));
         }
         need(
             "moe_route",

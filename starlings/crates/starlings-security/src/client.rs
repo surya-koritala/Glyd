@@ -61,6 +61,8 @@ impl ClientListener {
             Err(error) => return Err(error.into()),
         };
         socket.set_nonblocking(false)?;
+        // A token's event goes out as it is written, not when the client has acknowledged the last.
+        socket.set_nodelay(true)?;
         // Bound queued output before admission; OS accounting may include extra overhead.
         socket2::SockRef::from(&socket).set_send_buffer_size(CLIENT_SEND_BUFFER)?;
         let permit = match self.budget.acquire(peer.ip(), false) {
@@ -272,8 +274,17 @@ impl IncomingClient {
         scope: &Scope,
     ) -> Result<(Self, ClientRequest, ClientToken)> {
         // Authenticate before accepting body size, allocation or application parsing.
-        let (method, path, token, body) =
-            self.read_with(|token| admission.with_access(token, scope, || ()))?;
+        let (method, path, token, body) = self.read_with(|token| {
+            // (a token that has ended is told as one that is none: 401, not a time that ran
+            // out)
+            admission.with_access(token, scope, || ()).map_err(|e| {
+                if e == Error::Expired {
+                    Error::Denied
+                } else {
+                    e
+                }
+            })
+        })?;
         // (the client has shown a good token)
         self.permit.uncounted();
         let body = if body.is_empty() {

@@ -14,6 +14,7 @@ use crate::ffi::{err, Result};
 use crate::runtime::kinds::{ConvRes, ShortConv};
 
 /// A sequence's state in one layer: each channel's last `taps` - 1 values of u (oldest first), zeros before the sequence's first token.
+#[derive(Clone)]
 pub struct ConvState {
     pub u: Vec<f32>,
 }

@@ -39,8 +39,39 @@ fn narrow(c: &mut Value) {
 /// An indexer that keeps more tokens than a check's sequences have chooses nothing: at most twelve kept.
 fn choosy(c: &mut Value) {
     let t: &mut Value = if c.get("text_config").is_some_and(Value::is_object) { &mut c["text_config"] } else { &mut *c };
-    if t["index_topk"].as_u64().is_some_and(|k| k > 12) {
-        t["index_topk"] = 12.into();
+    if let Some(k) = t["index_topk"].as_u64().filter(|&k| k > 12) {
+        // (ERNIE's latent layers read a window beside their indexer's choice, which has to be the larger)
+        let window = if t["model_type"] == "ernie5_5_moe" { t["sliding_window"].as_u64().unwrap_or(0) } else { 0 };
+        t["index_topk"] = k.min(12.max(window + 1)).into();
+    }
+    // (Step's keeps regions of positions, 255 of them in its fixture: three)
+    if let Some(s) = t.get_mut("sparse_config").filter(|s| s["topk"].as_u64().is_some_and(|k| k > 3)) {
+        s["topk"] = 3.into();
+    }
+}
+
+/// The limit of the small GLM's gated MLPs: its fixture's own, 10, is past every number the random model makes, so that a model without it gave the same.
+const LIMIT: f64 = 2.0;
+
+/// What a fixture's config says that a small random model of it cannot be, or that leaves one of its kinds with nothing to show.
+fn drawable(name: &str, c: &mut Value) {
+    match name {
+        // (the config its own generator writes, `written`: matrices of bf16, not the release's FP8)
+        // (matrices of bf16, not the release's FP8: its description gives no shapes to the block scales)
+        "deepseek_v41" => {
+            c.as_object_mut().expect("a config").remove("quantization_config");
+        }
+        "glm5_next" => {
+            *c = serde_json::from_str(include_str!("../../../tests/fixtures/glm5_next_toy_config.json")).expect("a fixture");
+            c.as_object_mut().expect("a config").remove("quantization_config");
+            c["text_config"]["swiglu_limit"] = LIMIT.into();
+        }
+        // (the last layer reads layer 6's latents, before which there are others of the same shape: `families::without` has it read those)
+        "mistral" => {
+            c["no_rope_layers"][7] = 1.into();
+            c["kv_source_layers"][7] = 6.into();
+        }
+        _ => {}
     }
 }
 
@@ -73,12 +104,22 @@ pub fn configs() -> Vec<(String, Value)> {
     }
     out.extend([("nemotron".to_string(), nemotron(0)), ("nemotron_latent".to_string(), nemotron(64))]);
     out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
+    // (DeepSeek-V4's: pools that overlap, an indexer with products of its own, experts by a table; written by its own reference's generator in the release's
+    // formats, `written`)
+    let mut v4 = parse(crate::dsv4_ref::SMALL_CONFIG);
+    v4["swiglu_limit"] = LIMIT.into();
+    out.push(("deepseek_v4".to_string(), v4));
     out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
-    // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws)
-    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| {
+    // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws, and so is DeepSeek-V4's)
+    out.iter_mut().filter(|(n, _)| n != "muse" && n != "deepseek_v4").for_each(|(n, c)| {
         narrow(c);
         choosy(c);
+        drawable(n, c);
     });
+    // (Intern's once more with more experts than a plain router's kernel takes, each a small one)
+    let mut many = out.iter().find(|(n, _)| n == "intern").expect("a fixture").1.clone();
+    (many["text_config"]["num_experts"], many["text_config"]["moe_intermediate_size"]) = (1088.into(), 64.into());
+    out.push(("intern_many".to_string(), many));
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -100,7 +141,10 @@ fn parsed(config: &Value) -> crate::runtime::config::ModelConfig {
 
 /// A new folder for the small model `name`.
 fn folder(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}", std::process::id()));
+    // (a number of its own: the tests of one program run side by side, and each removes its folder)
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("glyd-metal-small-{name}-{}-{nth}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -116,11 +160,35 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
         crate::muse_ref::random(&dir)?;
         return Ok(dir);
     }
+    if name == "glm5_next" {
+        let dir = folder(name);
+        crate::glm::random(&dir, false, None)?;
+        let (at, io) = (dir.join("config.json"), |e: std::io::Error| crate::ffi::Error(e.to_string()));
+        let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&at).map_err(io)?).map_err(|e| crate::ffi::Error(e.to_string()))?;
+        c["text_config"]["swiglu_limit"] = LIMIT.into();
+        std::fs::write(&at, c.to_string()).map_err(io)?;
+        return Ok(dir);
+    }
+    if name == "deepseek_v4" {
+        let dir = folder(name);
+        crate::dsv4_ref::random(&dir, None)?;
+        std::fs::write(dir.join("config.json"), config.to_string()).map_err(|e| crate::ffi::Error(e.to_string()))?;
+        return Ok(dir);
+    }
     let d = crate::runtime::describe::describe(config)?;
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
     let dir = folder(name);
     match crate::logits::small::drawn(&config.to_string(), &dir, 0x2026_1227_0000_0001, 1.0, scales, name) {
-        Ok(()) => Ok(dir),
+        Ok(()) => {
+            // (a compressed vocabulary that no tensor holds: each token's id)
+            let t = config.get("text_config").unwrap_or(config);
+            if let (Some(size), Some(vocab)) = (t["engram_compressed_vocab_size"].as_u64(), t["vocab_size"].as_u64()) {
+                let ids: Vec<u64> = (0..vocab).map(|t| (t.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % size).collect();
+                std::fs::write(dir.join("engram_token_map.json"), serde_json::to_string(&ids).expect("numbers"))
+                    .map_err(|e| crate::ffi::Error(e.to_string()))?;
+            }
+            Ok(dir)
+        }
         Err(e) => {
             // (half a model left behind takes the room of those after it)
             let _ = std::fs::remove_dir_all(&dir);
@@ -156,9 +224,28 @@ pub const PLANTS: &[(&str, &str, &str, &str)] = &[
     ("qwen4x", "an n-gram's gate without its root", "sqrt(max(fabs(x), 1e-6f)) * (x < 0.0f ? -1.0f : 1.0f)", "x"),
     ("qwen4x", "a pool without its first key", "for (uint t = 0; t < p.block; t++) a += keys[", "for (uint t = 1; t < p.block; t++) a += keys["),
     ("axk2", "a head's score under nothing counted", "a += max(z, 0.0f) *", "a += z *"),
+    ("step5", "a region by its first token's key", "a = fma(e, keys[from + (ulong)t * p.D + i], a);", "a = fma(e, keys[from + i], a);"),
+    ("step5", "an index key's LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
     ("minimax", "a block by its last key and not its best", "a = max(a, z);", "a = z;"),
     ("dots3", "the last of the best left out", "&& before < level)", "&& before + 1 < level)"),
     ("dots3", "one token's index key for a whole pass", "x[(ulong)g.x * W + i];", "x[i];"),
+    ("inkling", "the experts every token takes left out of the weights' sum", "sum += every[k] = sigmoid_of(z[E + k]);", "every[k] = sigmoid_of(z[E + k]);"),
+    ("intern_many", "an expert past the first thousand taken twice", "taken[best / 1024] |=", "taken[0] |="),
+    (
+        "deepseek_v4",
+        "a pool without the one before it",
+        "for (uint part = j == 0 ? 1 : 0; part < 2; part++) {\n                ulong",
+        "for (uint part = 1; part < 2; part++) {\n                ulong",
+    ),
+    ("deepseek_v4", "every token's experts the table's first", "table[(ulong)min(token[g.x], p.table - 1) * p.topk + k]", "table[k]"),
+    (
+        "deepseek_v4",
+        "a closed pool read by its window's first key",
+        "z = fma(query[d], key[d], z);\n        }\n        z *= p.scale;",
+        "z = fma(query[d], float(keys[d]), z);\n        }\n        z *= p.scale;",
+    ),
+    ("deepseek_v41", "the pools another layer left to choose in not told", "if (b[j / p.each] <= LOWEST) s[j] = LOWEST;", ""),
+    ("deepseek_v41", "a pool's key by its first token's", "keys[from + (ulong)(p.block - 1) * p.D + i]", "keys[from + i]"),
 ];
 
 /// Each fault's words are in the kernels once, so that what is planted is that fault alone, and its small model is one the backend runs.

@@ -146,6 +146,49 @@ const BANDWIDTH: &[(&str, f64)] = &[
     ("8060S", 256.0),
 ];
 
+/// Unified memory bandwidth (GB/s) of Apple's chips, a generation a row, the newest last: the plain chip's, the Pro's, the Max's and the Ultra's, the smaller one
+/// where Apple sells a chip with two (the Max with fewer GPU cores, the M6 with 16 GB), 0 where there is no such chip. Apple's own figures, read on 2026-12-27:
+/// apple.com/newsroom 2021/10 (M1 Pro and Max), 2022/03 (M1 Ultra), 2022/06 (M2; M1 by "50 percent more"), 2023/01 (M2 Pro and Max), 2023/06 (M2 Ultra), 2024/10
+/// (M4, Pro and Max), 2025/10 (M5), 2026/03 (M5 Pro and Max) and 2026/08 (M5 Ultra, M6); support.apple.com, the technical specifications of the MacBook Air and
+/// Pro with M3 (118551, 117736) and M4 (121553), the Mac Studio with M3 Ultra (122211), the MacBook Pro with M5 Max (126319), the Mac mini with M6 (128108).
+const APPLE: [(&str, [f64; 4]); 6] = [
+    ("M1", [68.0, 200.0, 400.0, 800.0]),
+    ("M2", [100.0, 200.0, 400.0, 800.0]),
+    ("M3", [100.0, 150.0, 300.0, 819.0]),
+    ("M4", [120.0, 273.0, 410.0, 0.0]),
+    ("M5", [153.0, 307.0, 460.0, 1200.0]),
+    ("M6", [153.0, 0.0, 0.0, 0.0]),
+];
+
+/// The memory bandwidth (GB/s) of the Apple chip `name` ("Apple M4 Pro"). A name that is not in the table counts as the plain chip of its generation, or of the
+/// newest one.
+fn apple_bandwidth(name: &str) -> f64 {
+    let is = |w: &str| name.split_whitespace().any(|n| n == w);
+    // (the MacBook Neo's: support.apple.com/126322)
+    if is("A18") {
+        return 60.0;
+    }
+    let (_, row) = APPLE.iter().find(|(m, _)| is(m)).unwrap_or(&APPLE[APPLE.len() - 1]);
+    let kind = ["Pro", "Max", "Ultra"].iter().position(|k| is(k)).map_or(0, |i| i + 1);
+    if row[kind] > 0.0 {
+        row[kind]
+    } else {
+        row[0]
+    }
+}
+
+/// Whether an Apple chip is slow with the model `sh` held in `weights` bytes: twenty times what is read for a token (its weights, of the experts the active ones
+/// alone) is more than 60% of what the chip's memory brings in a second. A rule until Macs are measured; no speed is told from it.
+pub(crate) fn slow_on_apple(chip: &str, sh: &Shape, weights: u64) -> bool {
+    let read = sh.read() / (sh.embed + sh.head + sh.dense + sh.routed).max(1.0) * weights as f64;
+    read * 20.0 > 0.6 * apple_bandwidth(chip) * GB
+}
+
+/// What is said of a model that is slow by that rule, where a person names it: it is taken as it is.
+pub(crate) fn slow_words(name: &str) -> String {
+    format!("{name} is slow on this Mac: for each token it reads more than the Mac's memory brings quickly. A smaller model, or a lower level where this one has it, answers sooner.")
+}
+
 /// GPUs that share the computer's memory, by the words their names hold.
 const UNIFIED: &[&str] = &["GB10", "Thor", "Orin", "Jetson", "Radeon 8060S", "Radeon 8050S", "Radeon 890M", "Radeon 880M"];
 
@@ -622,6 +665,11 @@ impl Shape {
     /// The release's bytes: the routed experts at their bits, the rest at theirs.
     pub fn release_bytes(&self) -> f64 {
         (self.embed + self.head + self.dense) * self.release_bits / 8.0 + self.routed * self.expert_bits_released() / 8.0
+    }
+
+    /// The parameters whose bytes a token reads: `active` without the embedding, of which it reads a row, where the head has a matrix of its own.
+    fn read(&self) -> f64 {
+        self.active() - if self.head > 0.0 { self.embed } else { 0.0 }
     }
 
     /// The parameters a token reads: every one but the routed experts a token does not choose and the tables read by rows (the embedding counted whole, as
@@ -1107,8 +1155,8 @@ pub enum Placement {
     DenseInRam { gpu: usize, layers: usize, bytes: u64 },
     /// Every weight in the computer's memory, the model run whole by the CPU backend (src/runtime/cpu.rs: no GPU, or `--device cpu`).
     Cpu,
-    /// Every weight in the memory a Mac's CPU and GPU share, the model run whole by the Metal backend (src/runtime/metal).
-    Metal,
+    /// Every weight in the memory a Mac's CPU and GPU share, the model run whole by the Metal backend (src/runtime/metal). `slow`: by `slow_on_apple`'s rule.
+    Metal { slow: bool },
 }
 
 impl Placement {
@@ -1117,7 +1165,7 @@ impl Placement {
         match self {
             Placement::Gpu(g) | Placement::ExpertsInRam { gpu: g, .. } | Placement::DenseInRam { gpu: g, .. } => *g,
             Placement::Split(v) => v.first().copied().unwrap_or(0),
-            Placement::Cpu | Placement::Metal => 0,
+            Placement::Cpu | Placement::Metal { .. } => 0,
         }
     }
 }
@@ -1224,7 +1272,7 @@ impl Candidate {
                 serde_json::json!({"kind": "dense_in_ram", "gpus": [gpu], "layers": layers, "ram_bytes": bytes})
             }
             Some(Placement::Cpu) => serde_json::json!({"kind": "cpu", "gpus": [], "ram_bytes": self.weights + self.kv}),
-            Some(Placement::Metal) => serde_json::json!({"kind": "metal", "gpus": [], "ram_bytes": self.weights + self.kv}),
+            Some(Placement::Metal { slow }) => serde_json::json!({"kind": "metal", "gpus": [], "ram_bytes": self.weights + self.kv, "slow": slow}),
             None => serde_json::Value::Null,
         };
         let gpu = m.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>();
@@ -2133,9 +2181,9 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
         .filter(|l| fam.is_none_or(|f| f.allows(l.name)))
         .collect();
     let most = ask.context.map_or(sh.max_ctx, |c| c.min(sh.max_ctx)).min(fam.and_then(|f| f.max_ctx).unwrap_or(usize::MAX));
-    let (placement, unmodelled, basis) = match metal {
-        Some(_) => (Placement::Metal, METAL_UNMODELLED, "the Metal backend: no record"),
-        None => (Placement::Cpu, CPU_UNMODELLED, "the CPU backend: no record"),
+    let (unmodelled, basis) = match metal {
+        Some(_) => (METAL_UNMODELLED, "the Metal backend: no record"),
+        None => (CPU_UNMODELLED, "the CPU backend: no record"),
     };
     let option = |level: &levels::Level| {
         let held = HostWeights::of(level.layout.unwrap_or(crate::weights::Layout::Tiered), false, metal.is_some());
@@ -2144,12 +2192,13 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
             "hummingbird" => Err(if metal.is_some() { METAL_NO_HUMMINGBIRD } else { CPU_NO_HUMMINGBIRD }.to_string()),
             _ => cpu_fit_at(sh, m.ram_free, ask.context, most, held, ask.users),
         };
+        let placement = metal.map_or(Placement::Cpu, |g| Placement::Metal { slow: slow_on_apple(&g.name, sh, weights) });
         Candidate {
             level: level.name,
             // (what a weight comes to as it is held: 16, a level's own, or an MLX checkpoint's as stored, its scales and biases counted)
             bits: 8.0 * weights as f64 / (sh.embed + sh.head + sh.dense + sh.routed).max(1.0),
             weights,
-            placement: fit.is_ok().then(|| placement.clone()),
+            placement: fit.is_ok().then_some(placement),
             context: fit.as_ref().map_or(0, |f| f.context),
             kv: fit.as_ref().map_or(0, |f| f.kv),
             tok_s: 0.0,
@@ -3285,6 +3334,29 @@ pub enum StepKind {
     LowerLevel,
 }
 
+impl StepKind {
+    /// Its name in `fit --json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            StepKind::ShorterContext => "shorter_context",
+            StepKind::ExpertsInRam => "experts_in_ram",
+            StepKind::DenseInRam => "dense_in_ram",
+            StepKind::LowerLevel => "lower_level",
+        }
+    }
+}
+
+/// The slowest that `glyd code` offers a model at, or loads one at with no question, tokens a second as the planner says them. An edit with a word on it is about a
+/// thousand tokens, which is a minute at this speed, and a task has several of them.
+pub const AGENT_PACE: f64 = 15.0;
+
+/// Whether `glyd code` takes a step of the ladder (`kind`: `StepKind::name`) without the user's yes: one that nobody is asked about (`asked`), or part of the experts in
+/// the computer's memory at a cost that the planner knows (`priced`), where the plan keeps `AGENT_PACE` all the same (`pace`: its tokens a second). Whole layers there,
+/// and a lower level, are the user's to take. It is read of the plan that `glyd code` makes, and again of the one that its server then loads (`Ladder::for_an_agent`).
+pub fn taken_for_an_agent(kind: &str, asked: bool, priced: bool, pace: Option<f64>) -> bool {
+    !asked || kind == StepKind::ExpertsInRam.name() && priced && pace.is_some_and(|p| p >= AGENT_PACE)
+}
+
 /// One step of the ladder: what it does, what it costs of the speed (percent, negative where it is faster), and whether it is asked about first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -3331,6 +3403,11 @@ impl Ladder {
         self.steps.iter().any(|s| s.confirm)
     }
 
+    /// Whether `glyd code` takes every step of it with no question (`taken_for_an_agent`), its plan at `pace` tokens a second (`pace_of`).
+    pub fn for_an_agent(&self, pace: Option<f64>) -> bool {
+        self.steps.iter().all(|s| taken_for_an_agent(s.kind.name(), s.confirm, !s.unpriced, pace))
+    }
+
     /// The ladder as `fit --json` has it: every step with its cost, and the plan it loads (`degrade` of `glyd-plan/1`).
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -3343,12 +3420,7 @@ impl Ladder {
             "named": self.named,
             "lower": self.lower.map(|l| l.0),
             "steps": self.steps.iter().map(|s| serde_json::json!({
-                "kind": match s.kind {
-                    StepKind::ShorterContext => "shorter_context",
-                    StepKind::ExpertsInRam => "experts_in_ram",
-                    StepKind::DenseInRam => "dense_in_ram",
-                    StepKind::LowerLevel => "lower_level",
-                },
+                "kind": s.kind.name(),
                 "what": s.what, "cost_percent": if s.unpriced { serde_json::Value::Null } else { serde_json::json!((s.cost_pct * 10.0).round() / 10.0) }, "confirm": s.confirm,
             })).collect::<Vec<_>>(),
             "refusal": self.refusal.as_ref().map(|r| r.what.clone()),
@@ -3974,7 +4046,7 @@ pub(crate) fn gb(b: u64) -> String {
 fn where_(p: &Placement, m: &Machine) -> String {
     match p {
         Placement::Cpu => format!("the CPU ({} cores), every weight in RAM", m.cores),
-        Placement::Metal => "the Mac's GPU (Metal), every weight in the memory it shares with the CPU".to_string(),
+        Placement::Metal { .. } => "the Mac's GPU (Metal), every weight in the memory it shares with the CPU".to_string(),
         Placement::Gpu(i) => format!("GPU {i} ({})", m.devices[*i].name),
         Placement::Split(g) => format!("split over GPUs {}", g.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
         Placement::DenseInRam { gpu, layers, bytes } => {
@@ -4071,8 +4143,11 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
         s += &format!("note: {n}\n");
     }
     if m.devices.is_empty() {
-        if p.chosen.as_ref().is_none_or(|c| c.placement != Some(Placement::Metal)) {
+        if p.chosen.as_ref().is_none_or(|c| !matches!(c.placement, Some(Placement::Metal { .. }))) {
             s += &format!("({CPU_SPEED_WORDS})\n");
+        }
+        if p.chosen.as_ref().is_some_and(|c| matches!(c.placement, Some(Placement::Metal { slow: true }))) {
+            s += &format!("{}\n", slow_words(&crate::cli::short_name(model)));
         }
         return s;
     }
@@ -4547,10 +4622,9 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let goal = Goal::of(a)?;
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions, goal };
     // (this computer's Apple GPU where it runs the model: planned in the computer's memory, within the GPU's working-set limit)
-    let metal = match a.flag("machine") {
-        None => metal_choice(a, &config, held)?,
-        Some(_) => None,
-    };
+    // (a machine or a cluster that is described is planned for as it is said, whatever this computer has)
+    let here = a.flag("machine").is_none() && a.flag("cluster").is_none();
+    let metal = if here { metal_choice(a, &config, held)? } else { None };
     let machine = match &metal {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
@@ -4568,13 +4642,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         None => plan(&sh, &machine, ask),
     };
     // (this computer's Apple GPU where the Metal backend does not run this model: said, and the plan is the CPU backend's)
-    if let Some(g) = a
-        .flag("machine")
-        .is_none()
-        .then(crate::runtime::metal::probe)
-        .flatten()
-        .filter(|_| metal.is_none() && device_asked(a).ok().flatten() != Some(RunsOn::Gpu))
-    {
+    if let Some(g) = here.then(crate::runtime::metal::probe).flatten().filter(|_| metal.is_none() && device_asked(a).ok().flatten() != Some(RunsOn::Gpu)) {
         if p.backend.starts_with("CPU") {
             let why = match (device_asked(a).ok().flatten(), metal_runs(&config, held)) {
                 (Some(RunsOn::Cpu), _) | (_, Ok(())) => "--device cpu".to_string(),
@@ -4713,14 +4781,29 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
 fn measured_here(root: &std::path::Path, model: &str, gpu: &str, p: &mut Plan) -> Vec<&'static str> {
     let mut ran = Vec::new();
     for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
-        let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
-        if let Some((b, n)) = observed_for(root, model, o.level, gpu, copied) {
-            (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
-            o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+        if measured_on(root, model, gpu, o) {
             ran.push(o.level);
         }
     }
     ran
+}
+
+/// `measured_here` of one plan: whether the model ran at its level on the GPU `gpu` before.
+fn measured_on(root: &std::path::Path, model: &str, gpu: &str, o: &mut Candidate) -> bool {
+    let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+    let Some((b, n)) = observed_for(root, model, o.level, gpu, copied) else { return false };
+    (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
+    o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+    true
+}
+
+/// The tokens a second of the plan `lp` of `model`, on the GPU `main` first, as `fit --json` says them of it: by the model's own runs at the level where it ran here
+/// (`here`: the machine is this computer), else the planner's. None where the planner has no figure.
+pub(crate) fn pace_of(lp: &LoadPlan, sh: &Shape, m: &Machine, main: usize, model: &str, here: bool) -> Option<f64> {
+    let mut c = candidate_of(lp.clone(), sh, m, main, POSITIONS);
+    let ran = here && m.devices.get(main).is_some_and(|d| measured_on(&crate::store::cache_root(), model, &d.name, &mut c));
+    let copied = matches!(c.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+    (ran || sh.unmodelled.is_none() && !copied).then_some(c.tok_s)
 }
 
 /// What a level that loads with weights in the computer's memory takes of it and leaves: the bytes it keeps there (experts, and dense layers where
@@ -5446,7 +5529,8 @@ pub mod sizing {
         if crate::weights::smallest_is_fastest(cc) {
             return (Layout::Tiered, "Ada: mma, the smallest layout, is as fast as mma12 (measured)".to_string());
         }
-        if cc.0 < 8 {
+        // (measured on NVIDIA's compute capabilities 8.0, 8.6 and 9.0; AMD's generations have numbers of their own, some of them the same)
+        if crate::vendor::amd() || !(8..=9).contains(&cc.0) {
             return (Layout::Twelve, "mma12, as on every GPU but Ada (not measured on this one)".to_string());
         }
         (Layout::Twelve, "mma12, the faster layout, on this GPU (measured)".to_string())
@@ -10705,6 +10789,10 @@ pub mod sizing {
             assert!(why.contains("only the mma layout fits"), "{why}");
             // neither fits (a 32B model on that A10): the GPU's own layout, and the fit check refuses the model
             assert_eq!(best_layout((8, 6), 24 * gib, 64_000_000_000, 1_000_000).0, Layout::Twelve);
+            // (and says "measured" only of a GPU whose kind was)
+            for (cc, measured) in [((8, 0), true), ((8, 6), true), ((9, 0), true), ((7, 5), false), ((10, 0), false), ((12, 0), false)] {
+                assert_eq!(best_layout(cc, 80 * gib, m, 1_000_000).1.ends_with("on this GPU (measured)"), measured, "{cc:?}");
+            }
             // the knob: only Ada has the smallest layout as the fastest
             assert!(smallest_is_fastest((8, 9)) && !smallest_is_fastest((8, 0)) && !smallest_is_fastest((9, 0)) && !smallest_is_fastest((8, 6)));
         }

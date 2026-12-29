@@ -152,6 +152,8 @@ fn main() {
                         temperature,
                         top_p,
                         seed: BoundedU32::new(seed).unwrap(),
+                        top_k: None,
+                        min_p: None,
                     }),
                 )
                 .unwrap();
