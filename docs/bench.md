@@ -20,8 +20,10 @@ Each request is a streamed chat completion at temperature 0 with `--max-tokens` 
 | `bar` | short, 2k and 4k prompts, each at 1, 4 and 8 at once: the speed bar's matrix (docs/adding-a-gpu.md) |
 | `full` | short at 1, 8, 64 and 256 at once; 1k, 4k and 32k at 1: everything R8 lists (64 and 256 at once need the server to take them: R11) |
 | `arrive` | 8 requests one after another: short prompts 100 ms apart, 1k 250 ms apart, 4k 500 ms apart. The later prompts come in while the earlier replies are being written |
-| `chat` | conversations of 4 turns that begin with a 1k and a 4k prompt, 1 and 8 of them at once: each later turn resends the conversation and adds a question |
-| `shared` | 8 requests 250 ms apart whose 1k or 4k of notes are the same and whose questions differ (`same1k`, `same4k`), and 8 conversations of 4 turns that begin with the same 4k (`same4k*4`): what a server shares of a start it has run |
+| `chat` | conversations of 4 turns that begin with a 1k and a 4k prompt, 1 and 8 of them at once: each later turn resends the conversation and adds a question; and `talk`, single requests of people's lengths, 1 and 8 at once |
+| `shared` | 8 requests 250 ms apart whose 1k or 4k of notes are the same and whose questions differ (`same1k`, `same4k`), and 8 conversations of 4 turns that begin with the same 4k (`same4k*4`), and 8 agents of 8 turns with the same 4k of tools (`agent*8`): what a server shares of a start it has run |
+| `long` | 16k and 32k prompts, 1 and 4 at once |
+| `batch` | `talk` at 64 and 256 at once: a batch handed over whole, whose figure is the tokens a second in all |
 | `occupancy` | short at 1, 8, 32 and 64 at once: one-token and batched decode as shares of the ceiling, the datacenter occupancy check of P20 (benchmarks/consumer/README.md) |
 
 `--loads short:1,4k:8` names loads by hand. `4k+250ms:8` is 8 requests of 4k prompts, each begun 250 ms after the one before, not all at once: what a server does when a prompt comes in
@@ -34,12 +36,47 @@ in its cache (its `/stats`; the server the bench starts is told its callers are 
 `--against` that does not). A server that keeps nothing of a prompt it has seen runs every turn from its first token: its later turns' first token grows with the
 conversation and its hit rate is 0. `1k*4+250ms:8` begins the conversations 250 ms apart. The server `bench` starts is asked for as many users as the heaviest load sends (up to the scheduler's 64; `--users N` says otherwise): `serve` alone takes 4, and 8 requests at once would be 4 and 4 waiting. Where the server's plan holds fewer (its `/v1/glyd/info` `limits.concurrency`), the bench says so before it measures and the result keeps it as `server.concurrency` beside `server.users`. A load that fails is counted (`errors`), not hidden.
 
+Two kinds have requests of different lengths, log-normal and made from the seed, with nothing downloaded. `talk` is single questions with about the mean lengths published for
+ShareGPT's conversations (161 tokens in, 338 out; a prompt is cut at 1,024 tokens and a reply at 1,024). `agent*8` is an agent's conversation: about 4k tokens of tools that every request
+begins with, a task of its own, short replies (120 tokens in the mean), and in each later turn what a tool gave back (300 in the mean); its lengths are this bench's own choice. Their replies are
+asked for at the length drawn (`max_tokens` with `ignore_eos`, which a server that does not know it may not follow), up to `--max-tokens` where it is given. The text is random words, so prompt
+lookup finds little in it.
+
 Per load and run: time to first token, decode tokens/s a user (tokens after the first over the time from first to last), the inter-token latency (its mean and the 99th percentile of every gap), decode tokens/s
 in all (every user's tokens after the first over the span from the earliest first token to the last token), and prefill tokens/s (the prompts' tokens over the slowest first token). A user's figure
 is the median over the requests of the round; each file keeps, for each figure, the runs' **mean, standard deviation, median, smallest, largest and the runs themselves**.
 
 The peak GPU memory is sampled every 100 ms from `nvidia-smi` while everything runs. Before the server starts the harness looks at the GPU five times 0.3 s apart: if its median utilization is past 10% or
 more than 2,500 MiB are in use, the result says `contention.busy_before: true` and the gate will not decide on it.
+
+## Goodput: requests at a rate, held to targets
+
+```bash
+glyd-engine bench MODEL --loads talk:200 --rate 1,2,4,8 --ttft-ms 500 --itl-ms 50 --out result.json   # each rate, and the highest that passes
+glyd-engine bench MODEL --suite shared --rate 1..32 --ttft-ms 500 --itl-ms 50                         # the highest rate, searched for
+glyd-engine bench --against http://127.0.0.1:8001 --loads talk+4rps~0.5:200 --ttft-ms 500             # one load at one rate, in bursts
+```
+
+**Targets.** `--ttft-ms` is the target for the time to a request's first token and `--itl-ms` for the mean time between its tokens (first to last, over the tokens after
+the first). A request is good where it met every target given; the **goodput** of a load is its good requests a second, and their output tokens a second, over the round from its start to the
+end of its last request. A request that failed, was refused or broke off is never good and counts among those asked, as do the turns of a conversation that were not asked because an earlier one
+failed. A reply of one token has no time between tokens and is held to its first token alone. Targets work with every load, at a rate or not.
+
+**Rates.** With `--rate` the requests of a load come at that many a second by a schedule, whatever the server has answered by then: a server that falls behind gets a longer queue, not fewer requests.
+The gaps between them are random (a Poisson process); `--burstiness` under 1 makes them come in bursts, over 1 more evenly (a gamma distribution of that shape), `inf` all one gap apart. A round
+of N requests is scheduled over exactly N divided by the rate. Each request is timed **from its moment in the schedule**, not from when it was sent, so a delay of the client's own is in the figure and
+not hidden (`sent_late_ms` is the longest). For conversations the rate is of conversations begun; a later turn follows the reply before it and is timed from when it is sent.
+`--seed` (1000) is what the schedule, the prompts and their lengths are made from.
+
+`--rate` sends `--requests` (100) of each kind of the suite, each kind once, or as many as `--loads` says; with it `--runs` is 1 and the warm-up a few requests at once before the first rate. A load
+can name its own rate instead: `talk+4rps:200`, `talk+4rps~0.5:200`. The server the bench starts is asked for as many users as requests may be there together, up to 64: `--users` says otherwise.
+
+**The highest rate.** A rate passes where at least `--good-share` (0.9) of the requests asked were good. Of a list (`--rate 1,2,4,8`) every rate is measured; `--rate 1..32` doubles the rate from
+the first until one does not pass, then halves the gap until its ends are within a tenth of each other. The answer is the highest rate that passed with every lower rate measured passing too. Where no higher
+rate was measured and missed (`past_it: false`), the server may take more. One round of 100 requests is a small sample: ask for more requests, or more runs, before a close comparison.
+
+In the result every cell has `requests` (the percentiles of all its answered requests), a load with a target `goodput`, one at a rate `arrivals`, and a sweep adds `rate_sweep`. The gate compares the
+metrics it always has, and a result without these fields is read as before.
 
 ## Engines side by side: `--report`
 
@@ -116,14 +153,19 @@ model        id, argument, level, weights_bytes, weights_source, source, bits, p
 bandwidth    gbs, source
 versions     glyd_engine, git, server
 server       against (the URL, or null), engine, started_by_bench, users (asked of a server the bench starts), concurrency (what the server says it runs at once)
-config       suite, loads, runs, warmup, max_tokens
+config       suite, loads, runs, warmup, max_tokens, seed, open_loop (rate, burstiness, ttft_ms, itl_ms, good_share: as asked)
 contention   busy_before, utilization_median_pct, before, after (memory, utilization, clocks, the computer's load)
 idle_mib, peak_mib
 cells[]      prompt, conc, prompt_tokens, errors, ceiling_tps_per_user, pct_of_ceiling,
              ttft_s, decode_tps_per_user, itl_ms, itl_p99_ms, agg_tps, prefill_tps: each {mean, sd, median, min, max, runs[]}
+             requests: asked, answered, per_s and output_tps {mean, sd, median, min, max, runs[]}, ttft_ms, itl_ms, prompt_tokens and output_tokens {mean, p50, p90, p95, p99, max}, sent_late_ms
+             goodput (with a target): ttft_ms, itl_ms (the targets), good, share, per_s and output_tps {mean, sd, median, min, max, runs[]}
+             arrivals (at a rate): rate, burstiness
+             (prompt_tokens of a cell is null where each request has a length of its own: `requests` has their spread)
              gpu_profile (GLYD_PROF=1 only): passes[] {kind, rows, prompt_tokens, passes, graphs, gpu_ms, queued_ms, launches, launches_in_graphs, launches_between_passes,
                                                        ops[] {op, ms, share, launches}, layers[] {kind, layers, ms, launches, ops[] {op, ms, launches}}},
                                              steps[] {kind, calls, wall_ms, gpu_ms, host_ms, between_ms}
+rate_sweep[] (--rate with a target)  prompt, requests, burstiness, good_share, ttft_ms, itl_ms, highest_rate, past_it, points[] {rate, share}
 ```
 
 ## The gate
