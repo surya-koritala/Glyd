@@ -997,7 +997,7 @@ fn cors_allowed(local_only: bool, port: u16, origin: &str, tls: bool, allowed: &
 }
 
 /// The CORS header lines for an answer to a request from `origin`: none where it sends none, and none where the origin is not its own page's or one the user listed (CORS is off until `--allowed-origins` says otherwise).
-fn cors_headers(local_only: bool, port: u16, origin: &str, tls: bool) -> String {
+pub(crate) fn cors_headers(local_only: bool, port: u16, origin: &str, tls: bool) -> String {
     cors_headers_with(local_only, port, origin, tls, access())
 }
 
@@ -1010,7 +1010,7 @@ fn cors_headers_with(local_only: bool, port: u16, origin: &str, tls: bool, allow
 }
 
 /// A CORS preflight's answer as Starlette's CORSMiddleware gives it (vLLM's): 200 `OK` with what is allowed where the origin is, 400 `Disallowed CORS origin` where it is not (a method outside the list too).
-fn preflight(s: &mut dyn Conn, local_only: bool, port: u16, origin: &str, tls: bool, method: &str, headers: Option<&str>) {
+pub(crate) fn preflight(s: &mut dyn Conn, local_only: bool, port: u16, origin: &str, tls: bool, method: &str, headers: Option<&str>) {
     const METHODS: [&str; 7] = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"];
     let allowed = cors_allowed(local_only, port, origin, tls, access());
     let mut failures = Vec::new();
