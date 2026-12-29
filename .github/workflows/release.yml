@@ -1,8 +1,15 @@
 name: Release
+# (a candidate says its commit: .github/scripts/candidate.sh finds it by this title. The others keep the default)
+run-name: ${{ inputs.task == 'candidate' && format('Candidate {0}', github.sha) || '' }}
 
-# The release, one pipeline, one run: from a pushed v* tag to the install check. In order:
+# The release, one pipeline: a candidate, then the tag. The candidate is a run by hand on the release's commit (-f task=candidate; scripts/release.sh candidate starts
+# it and CI's full run of the commit side by side): every build, check and signature below with the release's real version, on GitHub's machines, and each publishing job
+# in a dry run. The tag's run then publishes the very files the candidate built and tried, and builds none (job `promote`). In order:
 #   plan            the tag, its commit (on main or a release-* branch), its version files (cargo xtask bump-version --check TAG), and CI's full run passed on
 #                   that commit (.github/scripts/ci-passed.sh, as this workflow's commit has it; -f untested_ok=true in an emergency only)
+#                   and the candidate of that commit, if one has passed: where there is none, or with -f rebuild=true, the jobs down to glyd-code build the files here
+#   promote         the candidate's files, taken where every check of .github/scripts/candidate.sh holds: the run (this workflow, on this commit, passed), the build
+#                   provenance GitHub signed for that run, and the name and sha256 of each file in it. The jobs from `sign` on sign, check and publish them as files built here
 #   cli             the compression program and its libraries for Linux x86_64 and aarch64 (manylinux_2_28: glibc 2.28) and macOS arm64 (with the engine
 #                   linked: the CPU backend), and the PyPI wheels of the glyd program (cargo xtask wheel: no Python code), each wheel checked (cargo xtask
 #                   wheel-check: no Python either) and its program run
@@ -36,6 +43,8 @@ name: Release
 #                                  inputs and prints what it would do. Nothing public changes: no tag, no release, no PyPI, no image, no tap, no pull request,
 #                                  no site. (The signatures are real, of a branch: they are in Sigstore's public log, named by the branch, and no installer
 #                                  takes them for a release's.)
+#   -f task=candidate              on main or a release-* branch: the rehearsal whose files the tag publishes, with the version its files say (above). Everything is compiled
+#                                  anew, on GitHub's machines. It publishes nothing itself
 #   -f task=install-check [-f tag=vX.Y.Z]   a published release installed as users install it, Homebrew too (run it after the tap is updated)
 #   -f task=rocm                   glyd for AMD GPUs (Linux x86_64) and its image alone, built and checked with no AMD GPU, kept as the run's artifact. No release has it:
 #                                  it is published once it has passed on AMD's cards (job rocm).
@@ -44,7 +53,7 @@ name: Release
 #                                  runs CI's graphics card checks on a Windows computer. It is in no release; nothing is signed or published
 #   -f task=consumer-bench         the consumer benchmarks of the ref against llama.cpp and Ollama on the GPU machine (by hand only)
 #
-# Where the jobs run: a release on GitHub's fresh machines, every job: its files are signed and published, and the project's own machines keep state between
+# Where the jobs run: a release and its candidate on GitHub's fresh machines, every job: its files are signed and published, and the project's own machines keep state between
 # jobs and run pull requests' code (the PC, Dependabot's too; the Mac), and the AWS pools have no Docker (Linux) and no administrator to install CUDA (Windows),
 # which these builds need. A rehearsal builds Linux x86_64 on the PC (CI_RUNNER) and macOS on the owner's Mac where MACOS_RUNNER names it and it is online.
 #
@@ -57,9 +66,9 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. install-check: a published release installed as users install it. glyd-code: Glyd Code alone, built and tried. consumer-bench: the consumer benchmarks on the GPU machine"
+        description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. candidate: on main or a release-* branch, build and try the files its tag will publish. install-check: a published release installed as users install it. glyd-code: Glyd Code alone, built and tried. consumer-bench: the consumer benchmarks on the GPU machine"
         type: choice
-        options: [release, install-check, rocm, glyd-code, consumer-bench, windows-checks]
+        options: [release, candidate, install-check, rocm, glyd-code, consumer-bench, windows-checks]
         default: release
       tag:
         description: "install-check: the release to check, vX.Y.Z (default: the latest release)"
@@ -73,6 +82,10 @@ on:
         description: "A rehearsal with AMD's kernels in the engines for Linux x86_64 and Windows and its runtime for Linux, even where the variable AMD_IN_RELEASE is off"
         type: boolean
         default: false
+      rebuild:
+        description: "On a tag: build the files in this run although a candidate of its commit has passed"
+        type: boolean
+        default: false
       untested_ok:
         description: "Emergencies only, on a tag: publish it although CI's full run has not passed on its commit"
         type: boolean
@@ -81,9 +94,9 @@ on:
 permissions:
   contents: read
 
-# (a release's run is never cancelled; one run at a time for each ref and task)
+# (a release's run is never cancelled; one run at a time for each ref and task, and for a candidate each commit)
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.task || 'release' }}
+  group: release-${{ github.ref }}-${{ inputs.task || 'release' }}${{ inputs.task == 'candidate' && github.sha || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -97,10 +110,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: read # CI's runs on the tag's commit
+      actions: read # CI's runs on the tag's commit, and its candidate
     outputs:
       task: ${{ steps.plan.outputs.task }}
-      build: ${{ steps.plan.outputs.build }}
+      # (build: the files are built in this run. from: the run of the candidate they are taken from instead. real: they are a release's, with its version: a release's own
+      # run or a candidate's)
+      build: ${{ steps.plan.outputs.build == 'true' && steps.candidate.outputs.from == '' }}
+      from: ${{ steps.candidate.outputs.from }}
+      real: ${{ steps.plan.outputs.real }}
       publish: ${{ steps.plan.outputs.publish }}
       sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -138,10 +155,11 @@ jobs:
           cargo_version() { grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2; }
           # (a version as Cargo spells it, which glyd --version prints: 0.39.0rc2 is 0.39.0-rc.2)
           semver() { sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)rc([0-9]+)$/\1-rc.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)$/\1-alpha.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+)$/\1-beta.\2/' <<< "$1"; }
-          task=${TASK:-release}; build=true; publish=false; tag=""
+          task=${TASK:-release}; build=true; publish=false; real=false; tag=""
           case "$EVENT/$task" in
-            push/*) tag=$REF_NAME; publish=true ;;
-            workflow_dispatch/release) if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; publish=true; fi ;;
+            push/*) tag=$REF_NAME; publish=true; real=true ;;
+            workflow_dispatch/release) if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; publish=true; real=true; fi ;;
+            workflow_dispatch/candidate) real=true ;;
             workflow_dispatch/install-check | workflow_dispatch/rocm | workflow_dispatch/glyd-code | workflow_dispatch/consumer-bench | workflow_dispatch/windows-checks) build=false ;;
             *) fail "release.yml does not run on $EVENT ($task)" ;;
           esac
@@ -160,6 +178,15 @@ jobs:
             # (the installers name the files by the version in Python's spelling: the tag is spelled so, v0.39.0rc1, never v0.39.0-rc.1)
             [ "$tag" = "v$version" ] || fail "$tag: a release's tag is v$version (the version as the installers spell it)"
             label=$tag
+          elif [ "$task" = candidate ]; then
+            # the release to come: this commit's files as they are, under the version they say (the later jobs do as in any run that publishes nothing: task=release)
+            [ "$REF_TYPE" = branch ] && [[ "$REF_NAME" =~ ^(main|release-[0-9][0-9A-Za-z._-]*)$ ]] || fail "a candidate is of main or a release-* branch, not of $(printf '%q' "$REF_NAME")"
+            [ -z "$INPUT_VERSION" ] || fail "a candidate's version is the one its files say: -f version= is a rehearsal's"
+            version=$(cargo xtask bump-version --py "$(cargo_version)")
+            cargo xtask bump-version --check "v$version"
+            ! git rev-parse -q --verify "refs/tags/v$version" > /dev/null || fail "v$version is a tag already: a candidate comes before it"
+            label=v$version; task=release
+            echo "the candidate of $label: $GITHUB_REF ($sha). Nothing is published"
           elif [ "$build" = true ] || [ "$task" = rocm ] || [ "$task" = glyd-code ]; then
             # a rehearsal (the AMD build and Glyd Code alone are always one): this ref's files, under a throwaway pre-release version that exists only in this run
             cargo xtask bump-version --check
@@ -191,6 +218,7 @@ jobs:
             echo "task=$task"
             echo "build=$build"
             echo "publish=$publish"
+            echo "real=$real"
             echo "sha=$sha"
             echo "tag=$tag"
             echo "label=$label"
@@ -221,12 +249,29 @@ jobs:
             fail "CI's full run (ci.yml) has not passed on $SHA, $TAG's commit ($last). Run it by hand, which no push stops: gh workflow run ci.yml --ref main -f commit=$SHA; once it has passed, re-run this run: gh run rerun $GITHUB_RUN_ID. In an emergency only: gh workflow run release.yml --ref $TAG -f untested_ok=true"
           fi
           echo "CI's full run (ci.yml) passed on $SHA"
+      - name: The commit's candidate
+        # (none: this run builds the files itself, about an hour more. One that does not hold up in `promote` stops the release there: nothing is built in its place)
+        id: candidate
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          SHA: ${{ steps.plan.outputs.sha }}
+          REBUILD: ${{ inputs.rebuild }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$REBUILD" = true ]; then echo "::warning::rebuild: the files are built in this run"; exit 0; fi
+          rc=0; from=$(bash .github/scripts/candidate.sh find "$SHA") || rc=$?
+          case "$rc" in
+            0) echo "from=$from" >> "$GITHUB_OUTPUT"; echo "the files are those of the candidate: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$from" ;;
+            1) echo "::warning::$from: the files are built in this run" ;;
+            *) echo "::error::cannot read release.yml's runs on $SHA"; exit 1 ;;
+          esac
       - name: Where the builds run
-        # (a release: GitHub's fresh machines. A rehearsal: Linux x86_64 on the PC where CI_RUNNER names it, macOS on the owner's Mac where MACOS_RUNNER names it
+        # (a release and its candidate: GitHub's fresh machines. A rehearsal: Linux x86_64 on the PC where CI_RUNNER names it, macOS on the owner's Mac where MACOS_RUNNER names it
         # and a runner with those labels is online, listed with GH_RUNNER_TOKEN, which may read the runners; GitHub's otherwise)
         id: route
         env:
-          PUBLISH: ${{ steps.plan.outputs.publish }}
+          REAL: ${{ steps.plan.outputs.real }}
           BUILD: ${{ steps.plan.outputs.build }}
           PC: ${{ vars.CI_RUNNER }}
           LABELS: ${{ vars.MACOS_RUNNER }}
@@ -234,7 +279,7 @@ jobs:
         run: |
           set -uo pipefail
           x64='"ubuntu-latest"'; pc=false; mac='"macos-latest"'
-          if [ "$PUBLISH" = true ] || [ "$BUILD" != true ]; then
+          if [ "$REAL" = true ] || [ "$BUILD" != true ]; then
             echo "every job on GitHub's machines"
           else
             if [ -n "$PC" ] && jq -e 'type == "array" and length > 0' <<< "$PC" > /dev/null 2>&1; then x64=$(jq -c . <<< "$PC"); pc=true; fi
@@ -250,6 +295,87 @@ jobs:
             echo "Linux x86_64 on $x64; macOS on $mac ($why)"
           fi
           { echo "x64=$x64"; echo "x64-pc=$pc"; echo "mac=$mac"; } >> "$GITHUB_OUTPUT"
+
+  promote:
+    # The files of the commit's candidate in place of this run's own builds (see the top). They become this run's artifacts, under the names the jobs from `sign` on read, once
+    # .github/scripts/candidate.sh has held them to the candidate's run, its commit and the sha256 of each file in its signed build provenance; `release` compares the lists again.
+    # What the installers and `glyd update` check is made after it, by this run's `sign` and `sign-engine`, at the tag.
+    name: The candidate's files
+    needs: plan
+    if: needs.plan.outputs.from != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # the candidate's run and its artifacts
+      attestations: read # (gh attestation verify)
+    outputs:
+      sums: ${{ steps.check.outputs.sums }}
+      sums-engine: ${{ steps.check.outputs.sums-engine }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ needs.plan.outputs.from }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: The run
+        id: run
+        run: |
+          set -euo pipefail
+          branch=$(bash .github/scripts/candidate.sh run "$RUN" "$SHA")
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "run $RUN: a candidate of $SHA on $branch, passed"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{tarballs,wheels,engine-bundle,glyd-code}-*"
+          path: take
+          merge-multiple: true
+          run-id: ${{ needs.plan.outputs.from }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{signatures,engine-signatures}"
+          path: said
+          merge-multiple: true
+          run-id: ${{ needs.plan.outputs.from }}
+          github-token: ${{ github.token }}
+      - name: The files, by their sha256 and the run's build provenance
+        id: check
+        env:
+          BRANCH: ${{ steps.run.outputs.branch }}
+        run: |
+          set -euo pipefail
+          cp said/SHA256SUMS said/SHA256SUMS-engine take/
+          bash .github/scripts/candidate.sh files take "$RUN" "$SHA" "$BRANCH" "$VERSION" | tee checked.txt
+          { echo "sums=$(awk '$1 == "SHA256SUMS" { print $2 }' checked.txt)"; echo "sums-engine=$(awk '$1 == "SHA256SUMS-engine" { print $2 }' checked.txt)"; } >> "$GITHUB_OUTPUT"
+          mkdir -p of/tarballs of/wheels of/engine-bundle of/glyd-code
+          rm take/SHA256SUMS take/SHA256SUMS-engine
+          for f in take/*; do
+            case "${f#take/}" in
+              *.whl) d=wheels ;;
+              glyd-code-*) d=glyd-code ;;
+              glyd-engine-* | glyd-core-* | glyd-backend-* | glyd-hip-runtime-*) d=engine-bundle ;;
+              "glyd-v$VERSION-"*) d=tarballs ;;
+              *) echo "::error::${f#take/} is not a file this run knows"; exit 1 ;;
+            esac
+            mv "$f" "of/$d/"
+          done
+          du -sh of/*
+      # (compressed files: stored as they are)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: tarballs-candidate, path: of/tarballs/*, if-no-files-found: error, compression-level: 0}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: wheels-candidate, path: of/wheels/*, if-no-files-found: error, compression-level: 0}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: engine-bundle-candidate, path: of/engine-bundle/*, if-no-files-found: error, compression-level: 0}
+      # (none where the commit's code/released.txt says no: `release` holds the files to it)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: glyd-code-candidate, path: of/glyd-code/*, if-no-files-found: ignore, compression-level: 0}
 
   cli:
     # The compression program, its libraries and the PyPI wheel of each platform. Linux in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28, its gcc-toolset),
@@ -280,7 +406,6 @@ jobs:
     container: ${{ matrix.container }}
     env:
       RUSTFLAGS: ${{ matrix.name == 'linux-x86_64' && '-C target-cpu=x86-64-v3' || '' }}
-      PUBLISH: ${{ needs.plan.outputs.publish }}
       VERSION: ${{ needs.plan.outputs.version }}
       LABEL: ${{ needs.plan.outputs.label }}
     steps:
@@ -297,7 +422,7 @@ jobs:
         with:
           toolchain: stable
       - name: The rehearsal's version (in this run only)
-        if: needs.plan.outputs.publish != 'true'
+        if: needs.plan.outputs.real != 'true'
         run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
       - name: Build
         # (what "Package binaries" takes and no more: the engine alone is 20 minutes of GitHub's Mac, and it is built below where a package has it)
@@ -386,7 +511,7 @@ jobs:
     # package and CUDA 12.9's (the kernels a driver of CUDA 12 loads) at once. A package is a GPU's machine code, which is the same whichever computer compiles it:
     # x86-64's and Arm's packages of one source differ in how a shift is written (10 bytes of Ada's 25 MB), and Windows' compiler read the same sources. One
     # program's compile of all twelve took longer than its job may. Arm's Blackwell package for CUDA 13 has Jetson Thor's code besides (sm_110): its own job.
-    # A rehearsal takes them from the Actions cache where their sources did not change; a release compiles everything.
+    # A rehearsal takes them from the Actions cache where their sources did not change; a release and its candidate compile everything.
     name: Kernels ${{ matrix.name }}
     needs: plan
     if: needs.plan.outputs.build == 'true'
@@ -417,7 +542,7 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - id: memo
-        if: needs.plan.outputs.publish != 'true'
+        if: needs.plan.outputs.real != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
           path: .fatbin
@@ -437,7 +562,7 @@ jobs:
           time GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin" cargo check --release --locked -p glyd-engine --no-default-features
           for p in $GLYD_ENGINE_PACKAGES; do [ -s ".fatbin/$p.fatbin" ] || { echo "no $p"; exit 1; }; done
           sha256sum .fatbin/*.fatbin
-      - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
+      - if: needs.plan.outputs.real != 'true' && steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
           path: .fatbin
@@ -478,7 +603,7 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - id: memo
-        if: env.AMD == 'true' && needs.plan.outputs.publish != 'true'
+        if: env.AMD == 'true' && needs.plan.outputs.real != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
           path: .fatbin
@@ -492,7 +617,7 @@ jobs:
           bash scripts/check_hip_runtime.sh
           time GLYD_HIP=1 GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin" cargo check --release --locked -p glyd-engine --no-default-features
           sha256sum ".fatbin/${{ matrix.name }}.fatbin"
-      - if: env.AMD == 'true' && needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
+      - if: env.AMD == 'true' && needs.plan.outputs.real != 'true' && steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
           path: .fatbin
@@ -533,7 +658,7 @@ jobs:
       GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
       CARGO_PROFILE_RELEASE_STRIP: symbols
       RUST_VERSION: "1.98.1"
-      PUBLISH: ${{ needs.plan.outputs.publish }}
+      REAL: ${{ needs.plan.outputs.real }}
       VERSION: ${{ needs.plan.outputs.version }}
       AMD: ${{ needs.plan.outputs.amd == 'true' && matrix.name == 'linux-x86_64' }}
     steps:
@@ -569,7 +694,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
           source "$HOME/.cargo/env"
           # (a rehearsal's throwaway version, in this run only)
-          if [ "$PUBLISH" != true ]; then cargo xtask bump-version "$VERSION"; fi
+          if [ "$REAL" != true ]; then cargo xtask bump-version "$VERSION"; fi
           # CUDA 12.9's nvcc beside CUDA 13's (the cuda repository of the image): the engine's kernels are built a second time, not compressed, for drivers that report CUDA 12
           # (NVCC12: build.rs; the binary loads the one the driver's version asks for)
           dnf install -y -q --setopt=install_weak_deps=False cuda-nvcc-12-9 cuda-cudart-devel-12-9
@@ -794,7 +919,7 @@ jobs:
     env:
       GLYD_ENGINE_RELEASE: "1"
       RUST_VERSION: "1.98.1"
-      PUBLISH: ${{ needs.plan.outputs.publish }}
+      REAL: ${{ needs.plan.outputs.real }}
       VERSION: ${{ needs.plan.outputs.version }}
       GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
       AMD: ${{ needs.plan.outputs.amd }}
@@ -832,7 +957,7 @@ jobs:
           rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
           rustup default $env:RUST_VERSION
           # (a rehearsal's throwaway version, in this run only)
-          if ($env:PUBLISH -ne 'true') { cargo xtask bump-version $env:VERSION; if ($LASTEXITCODE) { throw 'bump-version failed' } }
+          if ($env:REAL -ne 'true') { cargo xtask bump-version $env:VERSION; if ($LASTEXITCODE) { throw 'bump-version failed' } }
           $env:NVCC = $nvcc13; $env:NVCC12 = $nvcc12
           # (the kernels the jobs `kernels` compiled; one that is missing would be compiled here, in an hour)
           $many = 12
@@ -1201,7 +1326,9 @@ jobs:
     # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
     # nothing, takes the build's files as they are, and runs pinned actions only. docs/verify-releases.md says how to check them.
     name: Sign the CLI's files
-    needs: [plan, cli, glyd-code]
+    needs: [plan, promote, cli, glyd-code]
+    # (the files: the candidate's, or this run's. The jobs of the other way are skipped, so each job from here on names the results it needs)
+    if: ${{ !cancelled() && (needs.promote.result == 'success' || needs.cli.result == 'success' && needs.glyd-code.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1245,7 +1372,8 @@ jobs:
 
   sign-engine:
     # The engine's files, signed in release-gpu.yml: the identity every released verifier of them names (that file's comment says why)
-    needs: [plan, engine-bundle, engine-windows]
+    needs: [plan, promote, engine-bundle, engine-windows]
+    if: ${{ !cancelled() && (needs.promote.result == 'success' || needs.engine-bundle.result == 'success' && needs.engine-windows.result == 'success') }}
     permissions:
       contents: read
       id-token: write
@@ -1261,7 +1389,8 @@ jobs:
     # a draft made by hand with its notes file is kept), and published once every file is there: a pre-release for an rc, "latest" for the newest version.
     # A rehearsal checks the same and prints what it would do.
     name: The GitHub release
-    needs: [plan, cli, glyd-code, sign, sign-engine]
+    needs: [plan, promote, sign, sign-engine]
+    if: ${{ !cancelled() && needs.sign.result == 'success' && needs.sign-engine.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1275,6 +1404,9 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       PUBLISH: ${{ needs.plan.outputs.publish }}
       AMD: ${{ needs.plan.outputs.amd }}
+      FROM: ${{ needs.plan.outputs.from }}
+      SUMS: ${{ needs.promote.outputs.sums }}
+      SUMS_ENGINE: ${{ needs.promote.outputs.sums-engine }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1347,6 +1479,11 @@ jobs:
           for s in *.sha256; do sha256sum -c --strict "$s"; done
           sha256sum -c --strict SHA256SUMS
           sha256sum -c --strict SHA256SUMS-engine
+          # (a candidate's files: the lists signed here are, byte for byte, the ones its run signed)
+          if [ -n "$FROM" ]; then
+            [ "$(sha256sum < SHA256SUMS)" = "$SUMS  -" ] && [ "$(sha256sum < SHA256SUMS-engine)" = "$SUMS_ENGINE  -" ] || fail "the lists of sha256 are not those of the candidate, run $FROM"
+            echo "the files are the candidate's: run $FROM"
+          fi
           # (as install.sh, glyd update, docker/fetch.sh and winget_manifest.sh check them: the workflow file that signed, at this run's ref; a release's is its tag)
           who() { echo "$GITHUB_SERVER_URL/$REPO/.github/workflows/$1@$GITHUB_REF"; }
           verify() { cosign verify-blob --bundle "$2.sigstore.json" --certificate-identity "$(who "$1")" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$2" > /dev/null 2>&1 \
@@ -1406,7 +1543,7 @@ jobs:
     # GitHub release, so a version on PyPI is a whole release's (an upload can never be made again under the same version).
     name: PyPI
     needs: [plan, release]
-    if: needs.plan.outputs.publish == 'true'
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: pypi
@@ -1431,7 +1568,7 @@ jobs:
     # is uploaded (TestPyPI is public too). Trusted publishing itself (the token PyPI gives this workflow in the `pypi` environment) runs only on a tag.
     name: PyPI (dry run)
     needs: [plan, release]
-    if: needs.plan.outputs.publish != 'true'
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.plan.outputs.publish != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1468,6 +1605,7 @@ jobs:
     # release pushes VERSION[-cpu]-ARCH, which docker-tags joins; a rehearsal builds them from this run's files and pushes nothing.
     name: Image ${{ matrix.target }} ${{ matrix.arch }}
     needs: [plan, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1521,6 +1659,7 @@ jobs:
     # is the newest release. Then each tag pulled and run as a user runs it.
     name: Image tags
     needs: [plan, docker]
+    if: ${{ !cancelled() && needs.docker.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1565,6 +1704,7 @@ jobs:
     # this run's files (the Intel Mac's source tarball from git archive: GitHub's own archive of a tag has its own sha256).
     name: Formula and winget manifests
     needs: [plan, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1905,6 +2045,7 @@ jobs:
     # deploy to the github-pages environment. A rehearsal checks that ci.yml on main takes the task, and starts nothing.
     name: The site (this release's guide)
     needs: [plan, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -38,7 +38,11 @@ gh attestation verify glyd-vX.Y.Z-linux-x86_64.tar.gz --repo surya-koritala/Glyd
   --signer-workflow surya-koritala/Glyd/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z --predicate-type https://spdx.dev/Document/v2.3
 ```
 
-The first checks where and how the file was built (the workflow, the tag, the commit); the second, its SBOM. For the engine's files (`glyd-engine-...`) the signing workflow is `release-gpu.yml`.
+The first checks that the release's run at the tag signed for the file (the workflow, the tag, the commit); the second, its SBOM. For the engine's files (`glyd-engine-...`) the signing workflow is `release-gpu.yml`.
+
+From the first release made in two runs on (after v0.44.1), the files are built and tried before the tag, by a run of the same workflow on the same commit (the
+candidate), and the tag's run publishes them once it has checked that run's own provenance for each of them. That provenance stays, and says which run built a file: the same
+command with the branch in place of the tag, `--source-ref refs/heads/release-X.Y.Z` (or `refs/heads/main`), and the tag's commit, `--source-digest COMMIT`.
 
 With `cosign` alone, no GitHub account needed:
 
@@ -74,7 +78,7 @@ or signed by anything else is not installed. A release before 0.34.0 has no sign
 ## The provenance level, and builds that repeat
 
 The build provenance of a release's files meets **SLSA Build Level 2**: the files are built and attested on GitHub's hosted runners by this
-repository's `release.yml` at the release's tag, and the attestation is signed by GitHub's service, not by anything the build's own steps hold. It is
+repository's `release.yml` on the release's commit (in the tag's run, or in its candidate's, whose attestations the tag's run verifies before it signs at the tag), and the attestation is signed by GitHub's service, not by anything the build's own steps hold. It is
 not Level 3: the jobs that build are jobs of the same workflow as the ones that sign, not an isolated builder. The level is checked, not only
 stated: every release's run verifies each file's attestation against the workflow and the tag before it attaches the file (the `gh attestation
 verify` lines above are the same check), and CI does so for a test file on every change to the signing steps.

@@ -20,17 +20,26 @@ A very large model may still be packed ahead for users, case by case, when the o
 
 ## The pipeline
 
-`.github/workflows/release.yml` is the release: one run, started by the pushed tag, does all of it in this order. A failed job is re-run
-in the same run (`gh run rerun RUN --failed`); nothing before it is done again.
+`.github/workflows/release.yml` is the release, in two runs of the same file on the same commit. A failed job is re-run in the same run
+(`gh run rerun RUN --failed`); nothing before it is done again.
+
+**The candidate** (`-f task=candidate`, by hand on the release's branch before the tag, beside CI's full run) builds the release's files
+with its real version, everything compiled anew on GitHub's machines, signs them, checks them and installs them as users do; its publishing jobs
+are dry runs. **The tag's run** publishes those files and builds none: it goes from **plan** to **promote** to **sign**.
 
 1. **plan**: the tag is on main or a `release-*` branch, spelled `vX.Y.Z` (an rc `vX.Y.ZrcN`), its version files say it, and CI's full
-   run passed on its commit (`.github/scripts/ci-passed.sh`).
-2. **build**: the GPU kernels, one job for each generation of GPU, compiled once for every system; then the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
+   run passed on its commit (`.github/scripts/ci-passed.sh`). It looks for the commit's candidate that passed; with none the tag's run builds
+   the files itself, which takes over an hour more (`-f rebuild=true` by hand on the tag does so whatever there is).
+   - **promote**: the candidate's files become this run's, where `.github/scripts/candidate.sh` finds that the run is this workflow's on this
+     very commit and passed, that every job of it but the GPU machine's install check ran on GitHub's machines, and that the build
+     provenance GitHub signed for that run names exactly these files with these sha256. Otherwise the release stops there.
+2. **build** (the candidate; not in the tag's run after it): the GPU kernels, one job for each generation of GPU, compiled once for every system; then the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
    engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the zip
    installed, and the wheels by `cargo xtask wheel-check` (what PyPI takes, RECORD's digests, the program against the wheel's tag), with
    no Python.
-3. **sign**: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
-   (a piece of the same run, kept under the name every released verifier checks; docs/verify-releases.md).
+3. **sign**, in both runs: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
+   (a piece of the same run, kept under the name every released verifier checks; docs/verify-releases.md). The tag's run signs at the tag,
+   which is what the installers and `glyd update` ask for.
 4. **release**: the 76 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
    is published once every file is there.
 5. **pypi**, **docker**: `glyd` to PyPI by trusted publishing; the images built from the release's own files, run, pushed and tagged.
@@ -41,7 +50,7 @@ in the same run (`gh run rerun RUN --failed`); nothing before it is done again.
 8. **site**: `gh workflow run ci.yml --ref main -f task=site`, which publishes the tag's guide at `/guide/vX.Y.Z/`.
 
 It runs on GitHub's machines only: its files are signed and published, and the project's own machines keep state between jobs and run
-pull requests' code. About 75 minutes; the engine's builds are the long part.
+pull requests' code. The candidate takes about as long as CI's full run beside it; the engine's builds are the long part of it.
 
 **Rehearsal**: `gh workflow run release.yml --ref BRANCH` runs every build, check and signature of BRANCH under a throwaway pre-release
 version that exists only in that run (`-f version=X.Y.ZrcN`; default the next patch's rcN, N the run's number), and each publishing job
@@ -87,9 +96,11 @@ same completion, chat and streamed requests answered 200 by both with the older'
 
 1. The version: `cargo xtask bump-version X.Y.Z` (the four Cargo.toml and their Cargo.lock entries, both installers' pins, the Helm chart's `appVersion`, CHANGELOG's
    heading with the `changelog.d/` entries under it). Pull request to main, CI green, merged.
-2. CI's full run on the merge commit, which no later push stops: `gh workflow run ci.yml --ref main -f commit=<the merge commit>`.
-3. When it has passed: `scripts/release.sh tag X.Y.Z notes.md` (`scripts/release_ready.sh X.Y.Z <the merge commit>` must say READY;
-   it tags `vX.Y.Z` there, pushes the tag, and makes the release page a draft with `notes.md` as its notes). The tag starts the pipeline;
+   (A release from its own branch, `release-X.Y.Z`: the same commit there.)
+2. `scripts/release.sh candidate X.Y.Z main` (or no branch for `release-X.Y.Z`): the candidate and CI's full run on the branch's head, side by
+   side. No later push stops either; a new commit needs both again.
+3. When both have passed: `scripts/release.sh tag X.Y.Z notes.md <the commit>` (`scripts/release_ready.sh X.Y.Z <the commit>` must say READY and
+   the commit must have its candidate; it tags `vX.Y.Z` there, pushes the tag, and makes the release page a draft with `notes.md` as its notes). The tag starts the pipeline;
    `gh run watch` follows it. A draft made by hand keeps its notes; without one, the pipeline makes it with the CHANGELOG's section.
 4. When the run's `release-files` job has passed: `scripts/release.sh files X.Y.Z` opens the pull request of `Formula/glyd.rb` and
    `winget/manifests/g/Glyd/Glyd/X.Y.Z/` (from the run's artifact, signed off by you, auto-merge on), and `scripts/release.sh tap X.Y.Z`
