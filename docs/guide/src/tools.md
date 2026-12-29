@@ -2,22 +2,47 @@
 
 `glyd connect [TOOL]` finds the server that runs here (ports 8000 to 8020, then Ollama's 11434, or `--port N`) and prints
 what each tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
-(`glyd serve MODEL`).
+(`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)).
 
 | Tool | What it is given | `glyd connect` |
 | :--- | :--- | :--- |
-| OpenAI SDKs, LangChain `ChatOpenAI`, aider | `OPENAI_BASE_URL=http://127.0.0.1:8000/v1`, `OPENAI_API_KEY` (any, or the server's key) | `openai` |
+| OpenAI SDKs, LangChain `ChatOpenAI` | `OPENAI_BASE_URL=http://127.0.0.1:8000/v1`, `OPENAI_API_KEY` (any, or the server's key) | `openai` |
 | Claude Code, Anthropic SDKs | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_API_KEY` | `anthropic` |
 | `ollama` libraries, LangChain `ChatOllama` | `OLLAMA_HOST=http://127.0.0.1:8000` (`--ollama-port 11434` for programs that look at Ollama's port) | `ollama` |
 | Open WebUI (container) | its Ollama and OpenAI connections set to the server | `open-webui` |
 | Continue | `~/.continue/config.yaml`: a chat model through the OpenAI API | `continue` |
 | OpenCode | a provider of its own through the OpenAI API (`glyd code` opens a build of it with nothing to set up, [below](#a-coding-agent-glyd-code)) | `opencode` |
+| Codex CLI | a profile of its own, through the Responses API | `codex` |
+| Qwen Code, Kilo Code, Pi | a provider in the tool's settings, through the OpenAI API | `qwen-code`, `kilo`, `pi` |
+| Goose | a provider file of its own | `goose` |
+| Cline (command line) | the `cline auth` line that sets it up | `cline` |
+| Hermes Agent | `~/.hermes/config.yaml` | `hermes` |
+| aider | `OPENAI_API_BASE`, `OPENAI_API_KEY`, and the model as `openai/NAME` | `aider` |
 
 The model name can be anything: the server answers with the one it runs. `GET /v1/models` shows it. Without a key set, any
 key works; with `GLYD_API_KEY` set on the server, use that key.
 
 An agent that sends many tool definitions needs more context than the default (the [Models](models.md) page has each
 family's): start the server with `--context N`.
+
+## Written into the tool's file
+
+```sh
+glyd connect codex --write
+```
+
+shows what changes, writes it, and says how to start the tool. It does so for `codex`, `opencode`, `kilo`, `pi`, `qwen-code`, `goose`, `continue` and `hermes`.
+
+- **Your settings stay.** Codex and Goose read a file of its own for Glyd, and yours is not opened. In the JSON files Glyd's entry is added, or renewed where it is
+  there, and every other line stays as you wrote it, comments too. A default model you chose stays the default; the line that is printed starts the tool on
+  Glyd's.
+- **YAML files are not edited.** `continue` and `hermes` are written where there is no file yet. Where there is one, `glyd connect TOOL` prints the lines to add.
+- **The file as it was** is kept beside it as `NAME.before-glyd`.
+- **No key is written,** only the name of the variable that has it, `GLYD_API_KEY`, which has to be set where the tool is started. With a
+  key, the files of Continue and Hermes Agent are yours to write: the key would have to stand in them.
+- **After another model** is served, run it again: the file has the model's name and its context.
+
+Where the server's context is short for an agent, `glyd connect` says so, with the command that starts it with more.
 
 ## Containers
 
@@ -171,7 +196,7 @@ for it, `opencode -s ID`, opens it with your own settings.) Another server that 
 
 An agent sends its instructions and every tool's schema with each request: Claude Code's are about 11,800 tokens before the task's first word, so start
 the server with room for them and the work (`glyd serve MODEL --context 65536`). Each agent below was run against a server through a task that takes
-tool calls (read a file, write another, say what was in it); the model's words decide how well it works, so give it a model that calls tools.
+tool calls; the model's words decide how well it works, so give it a model that calls tools.
 
 **Claude Code.** `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=none claude`. Add `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` so that it
 does not call its maker's other services. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
@@ -188,22 +213,23 @@ prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --a
 **OpenCode** (`curl -fsSL https://opencode.ai/v2/install | bash`). `glyd code` opens it with nothing to set up (above); `glyd connect opencode` prints the
 settings for `~/.config/opencode/opencode.json`, for a session you start yourself. `opencode run --standalone --auto "TASK"` runs one task with its tools allowed.
 
-**Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). Give it the server as a custom
-provider in `~/.hermes/config.yaml`:
+**Codex CLI** (`npm i -g @openai/codex`). `glyd connect codex --write` makes a profile of its own, `~/.codex/glyd.config.toml`, and `codex --profile glyd` starts on it;
+your own `config.toml` is left as it is. It talks to the Responses API. Its search of the web is OpenAI's and runs on their servers, so the profile turns it off.
+`codex exec --profile glyd "TASK"` runs one task.
 
-```yaml
-model:
-  provider: custom
-  default: glyd
-  base_url: http://127.0.0.1:8000/v1
-  api_key: none
-  context_length: 65536
-  max_tokens: 8192
-```
+**Qwen Code** (`npm i -g @qwen-code/qwen-code`), **Kilo Code** (`npm i -g @kilocode/cli`), **Pi** (`npm i -g @earendil-works/pi-coding-agent`) and **Goose**: `glyd connect TOOL --write`,
+then the line it prints. For one task without questions: `qwen -y "TASK"`, `kilo run --auto "TASK"`, `pi -p "TASK"`, and `goose run --with-builtin developer -t "TASK"` with
+`GOOSE_MODE=auto`.
 
-`context_length` is the server's `--context`. Set `max_tokens` too: without it Hermes asks for the whole context as its reply, and the server refuses a
-request whose prompt and reply cannot both fit ("Context length exceeded" in Hermes's words). `hermes chat -q "TASK" -Q -t file` runs one task with its file
-tools. At its first run it downloads a command scanner of its own into `~/.hermes/bin`.
+**Cline** (`npm i -g cline`). `glyd connect cline` prints the `cline auth` line that puts the server into its settings. `cline "TASK"` runs one task; in a folder it has not been
+told to trust it needs `CLINE_TRUST_WORKSPACE=1`.
+
+**aider** (`aider-chat`). It takes the server from two variables and edits the files you name; `--test-cmd "CMD" --auto-test` has it run your tests after each edit.
+
+**Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). `glyd connect hermes` prints its
+`~/.hermes/config.yaml`, with the server as a custom provider. `context_length` there is the server's `--context`. `max_tokens` is set too: without it Hermes asks for the whole
+context as its reply, and the server refuses a request whose prompt and reply cannot both fit ("Context length exceeded" in Hermes's words). `hermes chat -q "TASK" -Q -t file`
+runs one task with its file tools. At its first run it downloads a command scanner of its own into `~/.hermes/bin`.
 
 **Reasoning efforts.** A client may send any of OpenAI's efforts (`reasoning_effort`, or the Responses API's `reasoning.effort`) to a model whose template
 takes others: the server gives each the nearest the template takes (Qwen4's takes `low`, `high` and `xhigh`: `none` and `minimal` are thinking off, `medium`

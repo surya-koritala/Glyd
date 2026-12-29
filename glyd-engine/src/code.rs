@@ -96,7 +96,7 @@ impl Thinks {
 }
 
 /// The most tokens of one reply OpenCode plans for. It keeps this much of the window free, and shortens its history where a request would reach it.
-fn reply_room(window: usize) -> usize {
+pub(crate) fn reply_room(window: usize) -> usize {
     match window {
         0..32_768 => window / 8,
         32_768..131_072 => 8_192,
