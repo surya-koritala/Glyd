@@ -1,0 +1,62 @@
+# Coming from Ollama
+
+`glyd run MODEL` is a chat, and `glyd service` is the program in the background that loads a model when a request names it and unloads it when it is idle.
+It answers Ollama's API and OpenAI's on Ollama's port, 11434, so only one of the two programs can have that port at a time.
+
+## The models you have
+
+`glyd ls` lists the models in Ollama's folder with what to type for each, and says why for one it does not run:
+
+```bash
+glyd ls                          # Ollama's models are listed under the ones Glyd downloaded
+glyd fit ollama:MODEL            # the plan for this computer, with nothing loaded
+glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollama:NAME:TAG
+```
+
+- Ollama's file is read where it is. Glyd never changes, moves or deletes it, and nothing is downloaded.
+- The first run decodes it into a 16-bit copy in Glyd's own cache, 2 bytes a weight, so it takes more disk and GPU memory than the file
+  ([Quantized GGUF files](first-run.md#quantized-gguf-files) has the details). `glyd rm ollama:MODEL` takes that copy out again and leaves Ollama's file.
+- The chat template and the sampling defaults are the ones in the model's file. Ollama's own template, system prompt and parameters for it are not read.
+- Not run: a cloud model, a model Ollama keeps as one file a tensor or in several files, and one with an adapter in Ollama's form. Images
+  are not read by a model from Ollama's folder; the model's own release on the Hub reads them where its family does.
+- The folders looked in are `$OLLAMA_MODELS`, `~/.ollama/models`, and on Linux that of the service Ollama's installer sets up
+  (`/usr/share/ollama/.ollama/models`), where your account may read it.
+- The background service takes a model by its name in Glyd's catalog or on the Hub, not `ollama:MODEL`; `glyd serve ollama:MODEL` serves one of Ollama's.
+
+## Commands
+
+| Ollama | Glyd | |
+| :--- | :--- | :--- |
+| `ollama run MODEL` | `glyd run MODEL` | |
+| `ollama run MODEL "a question"` | `glyd run MODEL --prompt "a question"` | |
+| `ollama pull MODEL` | `glyd pull MODEL` | A name of Glyd's catalog (`glyd names`) or a Hub id |
+| `ollama list` | `glyd ls` | |
+| `ollama ps` | `glyd ps` | |
+| `ollama stop MODEL` | `glyd stop MODEL` | |
+| `ollama rm MODEL` | `glyd rm MODEL` | |
+| `ollama cp A B` | `glyd cp A B` | |
+| `ollama show MODEL` | `glyd show MODEL` | |
+| `ollama create NAME -f Modelfile` | `glyd create NAME -f Modelfile` | `FROM` is a model's name, not a file; `TEMPLATE` is Jinja, not Go |
+| `ollama serve` | `glyd service` | `glyd service install` starts it at every login |
+| `ollama push`, `signin`, `signout` | none | |
+
+## Settings
+
+| Ollama | Glyd |
+| :--- | :--- |
+| `OLLAMA_HOST` | `glyd service --host ADDRESS --port N`; an address that other computers reach needs `GLYD_API_KEY` |
+| `OLLAMA_KEEP_ALIVE`, `--keepalive` | `glyd service --keep-alive 10m`; a request's `keep_alive` is read too |
+| `OLLAMA_CONTEXT_LENGTH`, `num_ctx` | `glyd service --context N`; not given, what fits the GPU's memory |
+| `OLLAMA_NUM_PARALLEL` | `glyd service --users N` |
+| `OLLAMA_MAX_LOADED_MODELS` | `glyd service --max-loaded N` |
+| `OLLAMA_MAX_QUEUE` | `glyd service --max-queue N` |
+| `OLLAMA_ORIGINS` | `glyd service --allowed-origins LIST` |
+| `--think=false` | `glyd run MODEL --no-think` |
+| `OLLAMA_MODELS` | Read to find Ollama's models. Glyd's downloads go to the Hugging Face cache (`HF_HOME`) |
+| `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `num_gpu` | none: `glyd fit MODEL` shows what Glyd plans |
+
+The service's settings can be kept in [the config file](config.md) (`glyd config set keep_alive 10m`, then `glyd service restart`).
+
+A program that talks to Ollama goes on with the same address and the names `glyd ls` gives. An Ollama client that pulls or deletes models needs
+`glyd service --allow-pull --allow-unsigned-local`; [the service's page](service.md) says what each allows. For editors and agents see
+[Connecting tools](tools.md).
