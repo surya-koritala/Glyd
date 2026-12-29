@@ -148,6 +148,8 @@ pub enum Refusal {
     Full,
     /// Another release.
     Release,
+    /// Its GPU holds the model whole.
+    Whole,
     /// It is ended, or something failed there: its screen says what.
     Ended,
 }
