@@ -211,7 +211,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("chat-template-kwargs", "JSON", "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key").also(&["default-chat-template-kwargs"]).model("none").on(&["serve", "batch", "service"]),
     Flag::new("cluster", "SPEC", "plan for the machines of a glyd cluster before they are joined: each machine's free GPU memory in GiB, with its free computer memory after a colon where known (16,16,24 or 16:32,24:64); each machine's layers and bytes are printed").on(&["fit"]),
     Flag::new("collectives", "WHICH", "for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own").global("own").on(&["run", "serve", "batch", "fit"]),
-    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
+    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config", "mcp"]),
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
     Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
@@ -288,7 +288,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
     Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080").model("none").on(&["serve"]),
-    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service, 11435 for glyd broker").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect", "broker"]),
+    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service, 11435 for glyd broker").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect", "broker", "mcp"]),
     Flag::new("prefill-schedule-interval", "N", "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token").model("1 (every round)").on(&["serve", "service"]),
     Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
     Flag::new("priority-scheduling-preemption-threshold", "N", "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)").model("none (only for room)").on(&["serve", "service"]),
@@ -845,6 +845,20 @@ pub const CMDS: &[Cmd] = &[
         own: &[
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
             Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
+        ],
+    },
+    Cmd {
+        name: "mcp",
+        args: "",
+        summary: "the models of this computer as tools for a coding agent or a desktop app",
+        detail: "A tool server of the Model Context Protocol, which the agent starts itself and speaks with on its standard input and output; no port is opened. In Claude Code: \
+                 claude mcp add glyd -- glyd mcp. Its tools list the models that are here and that run, ask one, embed texts and plan a model. They reach this account's glyd \
+                 serve and background service (--port), download nothing, and unless a flag allows it read no file and neither start nor stop a model. A server with an API \
+                 key needs GLYD_API_KEY in the environment the agent gives glyd mcp.",
+        flags: &[],
+        own: &[
+            Flag::new("allow-start", "", "the tools may load a model through the background service, and unload one"),
+            Flag::new("images", "FOLDER", "the tools may send a PNG or JPEG of this folder, and of those in it, to a model that reads images"),
         ],
     },
     Cmd {
@@ -1923,7 +1937,7 @@ mod tests {
         }
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
-            ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect"),
+            ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect, mcp"),
             ("run", "users", "serve, service, fit, bench, batch"),
             ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
             ("ls", "lora", "serve, batch"),

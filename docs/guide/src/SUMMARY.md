@@ -12,6 +12,7 @@
 - [Sharing the GPU with another program](sharing-a-gpu.md)
 - [Connecting tools](tools.md)
 - [Tools the server runs](server-tools.md)
+- [Glyd as a tool server](mcp.md)
 - [Several GPUs and Starlings](multi-gpu.md)
 - [A cluster's API](cluster.md)
 - [Kubernetes: the Helm chart](kubernetes.md)

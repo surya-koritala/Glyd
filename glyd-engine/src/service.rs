@@ -147,7 +147,7 @@ pub fn log_dir() -> PathBuf {
     state_dir().join("logs")
 }
 
-fn api_key() -> Option<String> {
+pub(crate) fn api_key() -> Option<String> {
     ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| std::env::var(k).ok()).filter(|k| !k.is_empty())
 }
 
@@ -254,7 +254,7 @@ fn old_service_proof(secret: &str, port: u16, challenge: &str) -> String {
 /// the secret for the role (never the secret itself), over the role, the address the connection reached (the accepted socket's own, canonical), the port
 /// and the challenge. A service's proof never passes for a server's nor the other way round, and a proof given on another address or port (to a program
 /// that holds the dialled one and passed the challenge on) is not the one asked for.
-fn proof_of(role: Role, secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+pub(crate) fn proof_of(role: Role, secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
     let name = match role {
         Role::Service => "glyd-service-health",
         Role::Serve => "glyd-serve-health",
@@ -2740,7 +2740,7 @@ pub fn send_as(
 /// One request on `s` (connected to `a`) and its whole answer before `until`, of at most `ANSWER_MOST` bytes (#1295: a listener that sends a byte at a
 /// time, or without end, is cut, not waited on or read into memory).
 #[allow(clippy::too_many_arguments)]
-fn send_on(
+pub(crate) fn send_on(
     s: &mut TcpStream,
     a: SocketAddr,
     method: &str,
@@ -6345,7 +6345,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
         let mut thinking = term::Show::new(std::io::stderr(), styled);
         let apart = one_shot.is_some();
         let t0 = Instant::now();
-        let sent = chat_stream(conn, port, &body.to_string(), key.as_deref(), &mut |part, t| match part {
+        let sent = chat_stream(conn, port, "", &body.to_string(), key.as_deref(), &mut |part, t| match part {
             Part::Reasoning if apart => thinking.part(part, t),
             Part::Content if apart => {
                 thinking.close();
@@ -6388,8 +6388,8 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
 
 /// How a streamed answer ended: at its length (`finish_reason` "length"), the tokens of the conversation with it, and those of the answer (0 where the server sent no usage).
 #[derive(Debug, Default, PartialEq, Eq)]
-struct StreamEnd {
-    length: bool,
+pub(crate) struct StreamEnd {
+    pub(crate) length: bool,
     used: usize,
     made: usize,
 }
@@ -6437,12 +6437,20 @@ fn read_stream(lines: &mut dyn Iterator<Item = String>, each: &mut dyn FnMut(Par
     }
 }
 
-/// A streamed chat answer from the service, its pieces given to `each` as they come; how it ended.
-fn chat_stream(mut s: TcpStream, port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Part, &str)) -> Result<StreamEnd, String> {
+/// A streamed chat answer from the service, or from a `glyd serve`, on `port`, its pieces given to `each` as they come; how it ended. `query`: what follows
+/// the route (`?autoload=false`), or nothing.
+pub(crate) fn chat_stream(
+    mut s: TcpStream,
+    port: u16,
+    query: &str,
+    body: &str,
+    key: Option<&str>,
+    each: &mut dyn FnMut(Part, &str),
+) -> Result<StreamEnd, String> {
     // (a stream's reads wait for the model's tokens: no deadline for the whole, as the connection was made before)
     s.set_read_timeout(None).ok();
     let mut req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "POST /v1/chat/completions{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     if let Some(k) = key {

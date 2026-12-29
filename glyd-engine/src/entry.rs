@@ -11,6 +11,7 @@ pub const COMMANDS: &[&str] = &[
     "run",
     "serve",
     "connect",
+    "mcp",
     "code",
     "doctor",
     "login",
@@ -253,6 +254,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),
+        // the models of this computer as tools of a coding agent or a desktop app, on the standard input and output (src/mcp/serve.rs)
+        Some("mcp") => std::process::exit(crate::mcp::serve::cmd(&a)),
         // OpenCode, a coding agent of its own project, opened on the model that runs here (src/code.rs)
         Some("code") => std::process::exit(crate::code::code(&a)),
         Some("login") => std::process::exit(crate::cli::login(&a)),

@@ -336,8 +336,8 @@ pub fn resolve(arg: &str, m: &Manifest) -> Result<Option<Resolved>, String> {
     resolve_with(arg, m, &|p| Path::new(p).exists())
 }
 
-/// `resolve`, with what is a file or directory here given (a test's).
-fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Result<Option<Resolved>, String> {
+/// `resolve`, with what is a file or directory here given (a test's; nothing is, for a word that is a name or nothing: `glyd mcp`).
+pub(crate) fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Result<Option<Resolved>, String> {
     if is_location(arg, exists) {
         return Ok(None);
     }
@@ -683,7 +683,7 @@ fn repo_of_dir(name: &str) -> Option<String> {
     (!org.is_empty() && !model.is_empty()).then(|| format!("{org}/{model}"))
 }
 
-fn dir_of_repo(repo: &str) -> String {
+pub(crate) fn dir_of_repo(repo: &str) -> String {
     format!("models--{}", repo.replace('/', "--"))
 }
 
@@ -695,7 +695,7 @@ pub fn repo_of_path(p: &Path) -> Option<String> {
 
 /// The base model of a PEFT LoRA adapter's repo in the Hub's cache (`dir`: its snapshots hold `adapter_config.json` and no `config.json`), as its config
 /// names it (empty where it names none); None for a model's repo.
-fn adapter_base(dir: &Path) -> Option<String> {
+pub(crate) fn adapter_base(dir: &Path) -> Option<String> {
     let snaps: Vec<PathBuf> = std::fs::read_dir(dir.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
     if snaps.iter().any(|s| s.join("config.json").exists()) {
         return None;
