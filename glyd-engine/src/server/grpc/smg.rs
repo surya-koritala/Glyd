@@ -218,7 +218,7 @@ fn config_of(dir: Option<&Path>, file: &str) -> Value {
 /// `GetModelInfo`: what the gateway keeps of the model. The sampling its operator or its release sets as the defaults is told as such, for the gateway to give each request.
 async fn model_info(call: &Call) -> Done {
     let ctx = &call.ctx;
-    let dir = ctx.rt.rest.dir.get().cloned();
+    let dir = ctx.rt.rest.dir.get();
     let (config, generation) =
         tokio::task::spawn_blocking(move || (config_of(dir.as_deref(), "config.json"), config_of(dir.as_deref(), "generation_config.json")))
             .await
@@ -358,8 +358,7 @@ fn archive(dir: &Path) -> std::result::Result<Arc<(Vec<u8>, String)>, String> {
 
 /// `GetTokenizer`: the archive in pieces, its SHA-256 with the last.
 async fn tokenizer(call: &Call) -> Done {
-    let dir =
-        call.ctx.rt.rest.dir.get().cloned().ok_or_else(|| Status::new(code::NOT_FOUND, "this server has no model's directory to give the tokenizer of"))?;
+    let dir = call.ctx.rt.rest.dir.get().ok_or_else(|| Status::new(code::NOT_FOUND, "this server has no model's directory to give the tokenizer of"))?;
     let made = tokio::task::spawn_blocking(move || archive(&dir)).await.map_err(|e| Status::new(code::INTERNAL, e.to_string()))?;
     let a = made.map_err(|why| Status::new(code::NOT_FOUND, why))?;
     let n = a.0.chunks(PIECE).len();

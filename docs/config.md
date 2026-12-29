@@ -187,6 +187,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | `--wait-cap SECS` | `GLYD_WAIT_CAP` | an integer | none | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | `--waiting-timeout SECS` | `GLYD_WAITING_TIMEOUT` | an integer | 0 (none) | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | `--watchdog-timeout SECS` | `GLYD_WATCHDOG_TIMEOUT` | an integer | 300, or 20 times the plan's predicted step where that is longer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+| `weights_dir` | `--weights-dir DIR` | `GLYD_WEIGHTS_DIR` | a string | none | The folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off |
 | `wide_experts` | `--wide-experts` | `GLYD_WIDE_EXPERTS` | true or false | off | Experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level |
 | `write_deadline_max` | `--write-deadline-max SECS` | `GLYD_WRITE_DEADLINE_MAX` | an integer | 0 | The most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
@@ -279,6 +280,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | an integer | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | an integer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+| `weights_dir` | a string | The folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off |
 | `wide_experts` | true or false | Experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level |
 
 ## Tool servers: `[mcp]`

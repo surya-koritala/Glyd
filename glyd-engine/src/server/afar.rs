@@ -441,6 +441,7 @@ pub(super) fn refuse(job: Job, words: &str) {
         Job::Embed(e) => drop(e.out.send(Err(no()))),
         Job::Look { out, .. } => drop(out.send(Err(no()))),
         Job::Sleep(sleep::SleepJob::Sleep { out, .. } | sleep::SleepJob::Wake { out }) => sleep::tell(Some(out), Err((501, words.to_string()))),
+        Job::Weights(j) => j.refuse(501, words),
         // (their answers' senders are dropped: the request is told that the engine does not do it)
         _ => {}
     }
