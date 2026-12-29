@@ -149,12 +149,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// A load's start (`run`, `serve`, a worker of the service), after its plan and before it reads a weight: the mode `a` asks for, chosen for the plan's host tier
 /// (`LoadPlan::host_tier`); its reads made past the page cache where it is so chosen; and, where it locks, the system's limit checked against what the plan
-/// would lock. The lines the start says of it (none for the default with nothing to say).
-pub fn begin(a: &Args, plan: &crate::plan::LoadPlan) -> Done<Vec<String>> {
+/// would lock. The lines the start says of it (none for the default with nothing to say). Before any of it, on Windows, the room the plan takes on the GPUs
+/// `devices` and in the computer's memory is made, or the load refused (src/room.rs; `say`: its line while it waits).
+pub fn begin(a: &Args, plan: &crate::plan::LoadPlan, devices: &[i32], say: &dyn Fn(&str)) -> Done<Vec<String>> {
     let mode = of(a)?;
     if let Some(r) = crate::stream::refusal(plan) {
         return Err(r);
     }
+    crate::room::before_a_load(plan, devices, say)?;
     let choice = choose(mode, plan.host_tier());
     let load = plan.host_load(choice);
     let mut st = State { choice, host: load.pinned, ..State::default() };

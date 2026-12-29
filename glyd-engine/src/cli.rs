@@ -3141,8 +3141,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
     // (how the weights are read and held: --load-mode, chosen for where the plan puts them)
-    crate::kept::open(a, &dir, &used.iter().map(|g| g.ordinal).collect::<Vec<_>>())?;
-    for l in crate::load_mode::begin(a, &plan)? {
+    let devices: Vec<i32> = used.iter().map(|g| g.ordinal).collect();
+    crate::kept::open(a, &dir, &devices)?;
+    for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().moving(&loading_status(&name, packed.is_some()));
@@ -3329,6 +3330,17 @@ fn on_the_cpu_line(name: &str, lacks: Option<&str>, why: &str) -> String {
     }
 }
 
+/// The directory of a pre-packed repo's files (`levels::repo_level`), which are packs at `layout` already; refused in words where they are not.
+fn pack_of_repo(name: &str, dir: PathBuf, layout: Layout) -> Done<PathBuf> {
+    match v7_layout(&dir.to_string_lossy())? {
+        Some(have) => v7_level(name, Some(have), Some(layout)).map(|_| dir),
+        None => Err(Refusal::unsupported(
+            format!("{name}: its files are not packs that this Glyd reads"),
+            "Name the model and its level instead, as glyd ls lists them",
+        )),
+    }
+}
+
 /// MODEL in the computer's memory: on a Mac's GPU where the Metal backend runs it (src/runtime/metal), else on the CPU backend (src/runtime/cpu.rs),
 /// where no GPU was found or `--device` asks for it. At penguin the release's own files as stored; at a lossy level its packs, multiplied as they are on
 /// the Mac's GPU, decoded to bf16 on the CPU (hummingbird is an NVIDIA GPU's: refused, naming the run that loads it). Planned in the computer's memory
@@ -3461,6 +3473,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
         (None, true) => match if crate::stream::is(Path::new(&base)) { crate::stream::packed(a, &base, layout, ui)? } else { pre_packed(&base, layout, ui)? } {
             Some(d) => d,
             None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
+            // (a pre-packed repo by its own name, as the service and /v1/models name it: its files are the packs)
+            None if levels::repo_level(&base).is_some() => pack_of_repo(&name, release(ui)?, layout)?,
             None => {
                 let src = release(ui)?;
                 // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
@@ -4313,7 +4327,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         ui.borrow_mut().line("Its FP8 matrices are held coded (the same values in about 7 bits of 8) for it to fit; as they are, they do not.");
     }
     crate::kept::open(a, &dir, &devices)?;
-    for l in crate::load_mode::begin(a, &plan)? {
+    for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().moving(&format!("Reading {name} and loading it onto the GPU{}", if devices.len() == 1 { "" } else { "s" }));
@@ -6202,6 +6216,20 @@ mod tests {
         for plain in ["glyd/Qwen3.5-9B", "glyd/Qwen3.5-9B-penguin", "Qwen/Qwen3.5-9B-linnet", "glyd/a/b-linnet"] {
             assert_eq!(level(plain, false).unwrap().1, None, "{plain}");
         }
+    }
+
+    /// A pre-packed repo by its own name (the service's name for it): its files are the packs, taken as they are and never packed again; another level's, and
+    /// files that are no packs, are refused in words.
+    #[test]
+    fn a_pre_packed_repos_files_are_taken_as_they_are() {
+        let dir = std::env::temp_dir().join(format!("glyd-repo-packs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let of = |layout| pack_of_repo("glyd/m-kestrel", dir.clone(), layout);
+        assert!(of(Layout::Int6).unwrap_err().what.contains("are not packs"));
+        std::fs::write(dir.join("glyd.json"), r#"{"format": "glyd-v7", "layout": "i6"}"#).unwrap();
+        assert_eq!(of(Layout::Int6).unwrap(), dir);
+        assert!(of(Layout::Int4).unwrap_err().what.contains("kestrel"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
