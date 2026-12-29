@@ -98,6 +98,16 @@ The mix of four gated residual streams in glyd-engine/kernels/mix_plain.cu follo
 _hc_down_silu_fma.py, _hc_down_silu_mma.py and hc_up_gate_mix_small_m.py; Apache License 2.0; Copyright contributors to the vLLM project), changed to our roundings, to tiles whose sums are the same at any number
 of rows, and to one block a processor for many rows. The head of the file says what was taken and what was changed.
 
+The decode of a GGUF file's Q4_K, Q6_K, Q4_0 and Q8_0 blocks on the GPU, `Gguf` in gpu/glyd_gpu_kernels.h, is after llama.cpp's (ggml/src/ggml-cuda/dequantize.cuh; MIT License, Copyright (c) 2023-2026
+The ggml authors), laid out in our packs' order. The form of the matrix instruction in glyd-engine/kernels/fp4_blocks.cu and the places of its two scales follow llama.cpp's ggml/src/ggml-cuda/mma.cuh (the same
+license and copyright) and vLLM's kernels for NVFP4 (Apache License 2.0; Copyright contributors to the vLLM project). The threads of a tool server's pipes in glyd-engine/src/mcp.rs are after llama.cpp's
+server-mcp.cpp (the same license and copyright).
+
+The rules by which a text diffusion model fills a block of tokens, glyd-engine/src/denoise.rs, are ported from SGLang (python/sglang/srt/dllm/algorithm; Apache License 2.0; Copyright the SGLang team); how a token is
+drawn at a temperature and what counts as confidence there follow vLLM (Apache License 2.0; Copyright contributors to the vLLM project). The placing of a layer's experts and their copies on several GPUs,
+glyd-engine/src/dynamic/wide.rs, follows vLLM (vllm/distributed/eplb/policy/default.py; Apache License 2.0; Copyright contributors to the vLLM project) and SGLang
+(python/sglang/srt/eplb/eplb_algorithms/deepseek.py; Apache License 2.0; Copyright the SGLang team), whose rule is EPLB's (https://github.com/deepseek-ai/EPLB; MIT License, Copyright (c) 2025 DeepSeek).
+
 The file glyd-hip-runtime-*.tar.gz of a release that has kernels for AMD GPUs holds AMD's HIP runtime, unchanged, from AMD's own packages, and the libraries it needs (scripts/hip_runtime.sh makes it). LICENSES.txt inside
 it has each one's licence in full: libamdhip64 and librocprofiler-register (MIT License, Copyright (c) Advanced Micro Devices, Inc.), libhsa-runtime64 (University of Illinois/NCSA Open Source License,
 Copyright (c) Advanced Micro Devices, Inc.), libamd_comgr (Apache License 2.0 with LLVM Exceptions, its older parts under the University of Illinois/NCSA licence), libdrm (MIT License), libnuma (GNU Lesser General Public License 2.1), libelf of elfutils (GNU Lesser General Public License 3 or later, or GNU General Public License 2 or
