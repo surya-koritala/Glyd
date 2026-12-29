@@ -258,7 +258,7 @@ jobs:
     name: CLI ${{ matrix.name }}
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -300,7 +300,8 @@ jobs:
         if: needs.plan.outputs.publish != 'true'
         run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
       - name: Build
-        run: cargo build --release --workspace --exclude 'starlings-*'  # (Starlings' own binary is not in these packages)
+        # (what "Package binaries" takes and no more: the engine alone is 20 minutes of GitHub's Mac, and it is built below where a package has it)
+        run: cargo build --release -p glyd -p glyd-store -p glyd-tray
       # The Mac's tarball: glyd with the engine linked, which runs models on the CPU backend there (glyd run, serve, fit and doctor; no GPU code is
       # used on a Mac). The wheel stays the compression program alone, as on Linux: it is made from the codec's glyd, kept aside first.
       - name: The Mac's glyd with the engine linked (the CPU backend)

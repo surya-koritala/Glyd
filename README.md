@@ -77,7 +77,7 @@ expert nor a feed-forward at more bits than its level's (Nemotron at wren: six);
 | :--- | :--- | :--- | :--- |
 | NVIDIA | Linux&nbsp;x86_64 | Turing to Blackwell: RTX 20, 30, 40 and 50 series, RTX A-series and Ada, T4, A100, L4, L40S, H100, H200, B200 | Supported |
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
-| NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview |
+| NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview: [run from install to uninstall](benchmarks/gates/alpha-2026-12-28/README.md) on Windows Server 2025, not&nbsp;yet on Windows 10 and 11 |
 | AMD | Linux&nbsp;x86_64 | Radeon RX 6000, 7000 and 9000, the larger GPUs inside Ryzen AI processors, Instinct MI300 and later | Preview: tried on one small GPU inside a Ryzen so far |
 | AMD | Windows&nbsp;x86_64 | Radeon RX 6000, 7000 and 9000 | Preview: built, not&nbsp;tried |
 | Apple | macOS | M-series Macs | Preview: dense models and plain mixtures of experts on the Mac's GPU, at penguin, kestrel, linnet and wren; the others on the CPU&nbsp;backend (slow) |
