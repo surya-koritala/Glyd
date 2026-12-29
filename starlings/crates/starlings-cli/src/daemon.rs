@@ -2088,40 +2088,45 @@ fn control_reply(tx: &SyncSender<Event>, command: Command) -> Reply {
     {
         return Reply::error("CONTROL_BUSY".into());
     }
-    received
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap_or_else(|_| {
-            if stage
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                eprintln!("CONTROL_WAIT_EXPIRED phase=queued");
-                Reply::error("CONTROL_EXPIRED: not executed".into())
-            } else {
-                let observed = stage.load(Ordering::Acquire);
-                let phase = match observed {
-                    1 | 11..=18 => "executing",
-                    3 => "finished",
-                    _ => "unavailable",
-                };
-                let step = match observed {
-                    11 => "private_parent",
-                    12 => "clock",
-                    13 => "policy_lock",
-                    14 => "expired_rows",
-                    15 => "transaction",
-                    16 => "publish_private_file",
-                    17 => "commit",
-                    18 => "finished",
-                    _ => "none",
-                };
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "CONTROL_WAIT_EXPIRED phase={phase} invitation_step={step}"
-                );
-                Reply::error("CONTROL_UNAVAILABLE: outcome unknown; check status".into())
-            }
-        })
+    let wait = Duration::from_secs(3);
+    // (a test's slow disk is quicker than a real one, and so is this)
+    #[cfg(feature = "test-backend")]
+    let wait = std::env::var("STARLINGS_TEST_CONTROL_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(wait, Duration::from_millis);
+    received.recv_timeout(wait).unwrap_or_else(|_| {
+        if stage
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            eprintln!("CONTROL_WAIT_EXPIRED phase=queued");
+            Reply::error("CONTROL_EXPIRED: not executed".into())
+        } else {
+            let observed = stage.load(Ordering::Acquire);
+            let phase = match observed {
+                1 | 11..=18 => "executing",
+                3 => "finished",
+                _ => "unavailable",
+            };
+            let step = match observed {
+                11 => "private_parent",
+                12 => "clock",
+                13 => "policy_lock",
+                14 => "expired_rows",
+                15 => "transaction",
+                16 => "publish_private_file",
+                17 => "commit",
+                18 => "finished",
+                _ => "none",
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "CONTROL_WAIT_EXPIRED phase={phase} invitation_step={step}"
+            );
+            Reply::error("CONTROL_UNAVAILABLE: outcome unknown; check status".into())
+        }
+    })
 }
 
 fn next_heartbeat(began: Instant, finished: Instant, delay: Duration, failed: bool) -> Instant {

@@ -371,6 +371,14 @@ jobs:
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
           /tmp/clients/bin/pip install -q openai ollama
           bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
+      # (Node for the AI SDK's check, which is TypeScript: the image has none)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.part == 2 && inputs.scope == 'all'
+        with:
+          node-version: 24
+      - name: A gateway and the agent frameworks on small random models made here (LiteLLM's proxy, LangGraph, PydanticAI, CrewAI, the Vercel AI SDK from TypeScript, each at its newest release; tools, streams, usage, typed output, and the server's errors as each tells them; scripts/ci_serve_frameworks.sh)
+        if: matrix.part == 2 && inputs.scope == 'all'
+        run: bash scripts/ci_serve_frameworks.sh "$E"
       - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; and one with its draft head at wren, its replies held to a start without the head, conversations of several turns that go to the computer's memory and come back among them; scripts/ci_serve_small.sh)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: bash scripts/ci_serve_small.sh "$E"
