@@ -340,9 +340,12 @@ pub(crate) fn cluster(front: &Front, s: &mut dyn Conn, cors: &str, auth: Option<
 }
 
 /// The first thing a streamed reply's thread says, waited for a moment where the model runs on a cluster: a refusal that comes at once is then answered with its own
-/// status, which the clients' libraries try again after, and not as the error event of a stream that began with 200.
+/// status, which the clients' libraries try again after, and not as the error event of a stream that began with 200. The same where the engines are other
+/// processes (`glyd render`).
 pub(super) fn at_first(rt: &crate::runtime::context::Context, out: &Receiver<Out>) -> Option<Out> {
-    rt.afar.get()?;
+    if rt.afar.get().is_none() && rt.render.get().is_none() {
+        return None;
+    }
     out.recv_timeout(WAIT_TICK).ok()
 }
 
@@ -417,23 +420,29 @@ pub fn work(shared: Arc<Shared>, rx: &Receiver<Job>, tx: &Sender<Job>) {
     shared.tok.set_most(max_tokenize(&shared));
     let ends: Arc<[u32]> = shared.tok.ends(shared.chat.as_ref()).into();
     let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let not_here = || "Glyd does not do this on a cluster yet: it is of a server that holds its whole model".to_string();
     while let Ok(job) = rx.recv() {
         match job {
             Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } => detach(job, &shared, tx),
             Job::Afar(sub, token) => begin(&shared, sub, token, ends.clone(), &running),
-            // (a sequence of no client: the deep probe's; there is no token to run it with)
-            Job::Seq(sub) => {
-                let _ = sub.out.send(Ev::End(Err(Error::of(Kind::Refused(501), not_here()))));
-            }
-            Job::Embed(e) => drop(e.out.send(Err(Error::of(Kind::Refused(501), not_here())))),
-            Job::Look { out, .. } => drop(out.send(Err(Error::of(Kind::Refused(501), not_here())))),
-            Job::Sleep(sleep::SleepJob::Sleep { out, .. } | sleep::SleepJob::Wake { out }) => sleep::tell(Some(out), Err((501, not_here()))),
-            // (their answers' senders are dropped: the request is told that the engine does not do it)
-            Job::Kv(_) | Job::Lora(_) => {}
-            Job::Leave => {}
             Job::Stop => return,
+            // (a sequence of no client among them: the deep probe's; there is no token to run it with)
+            job => refuse(job, NOT_HERE),
         }
+    }
+}
+
+const NOT_HERE: &str = "Glyd does not do this on a cluster yet: it is of a server that holds its whole model";
+
+/// A job that only a server with its engine in this process does, refused in `words`.
+pub(super) fn refuse(job: Job, words: &str) {
+    let no = || Error::of(Kind::Refused(501), words);
+    match job {
+        Job::Seq(sub) | Job::Afar(sub, _) => drop(sub.out.send(Ev::End(Err(no())))),
+        Job::Embed(e) => drop(e.out.send(Err(no()))),
+        Job::Look { out, .. } => drop(out.send(Err(no()))),
+        Job::Sleep(sleep::SleepJob::Sleep { out, .. } | sleep::SleepJob::Wake { out }) => sleep::tell(Some(out), Err((501, words.to_string()))),
+        // (their answers' senders are dropped: the request is told that the engine does not do it)
+        _ => {}
     }
 }
 

@@ -463,6 +463,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/glyd/kv/save`, `/v1/glyd/kv/restore` | yes | a conversation's KV blocks saved to a file and restored from one; the account's own (this computer's address and its secret in X-Glyd-Auth; see A conversation's KV blocks in a file) |
 | `POST /v1/glyd/capacity/benchmark` | yes | a self-benchmark that fills the capacity profile (`capacity.profile` in `/v1/glyd/status`); the account's own (see Capacity) |
 | `GET /v1/glyd/weights`, `/v1/glyd/weights/FILE` | the weights' own (`GLYD_WEIGHTS_KEY`) | the model's files for another computer that loads it, by ranges (`--share-weights`; 404 without it) |
+| `GET /v1/glyd/engine`, `POST /v1/glyd/engine/generate` | yes | what `glyd render` asks an engine by, token ids both ways (`--engine-api`; 404 without it; see The API and the model in two processes) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
@@ -790,6 +791,42 @@ conversation. This is what llm-d's router asks a server for before it chooses on
 A few things a request asks of its reply are not in token ids or sampling. A render names them in `not_carried`, and `/inference/v1/generate` refuses a
 request that has any, so that nothing asked is lost without a word: `tool_choice` where it forces a call, `tools` whose calls are held to a strict schema,
 a form of the reply or a bound on its thinking where the model thinks first, and images or clips (`messages.content`). Send such a request itself.
+
+## The API and the model in two processes
+
+New. `glyd render` serves this API with the model running in another process: the text on one side, the tokens on the other. It loads no model and needs no GPU,
+so the work of a request that is no model's (the chat template, the tokenizer, the readers of tool calls and reasoning, the clients' connections) can have
+machines of its own, and one address can stand before several GPUs.
+
+```bash
+GLYD_API_KEY=ENGINES-KEY glyd serve MODEL --engine-api --host 10.0.0.5
+GLYD_ENGINE_KEY=ENGINES-KEY GLYD_API_KEY=CLIENTS-KEY glyd render --engine http://10.0.0.5:8000 --host 0.0.0.0 --port 8080
+```
+
+It is the server of `glyd serve`, with the same routes, fields and refusals; each request's sequences go to an engine as token ids with every setting of their
+reply (sampling, a form it is held to, log-probabilities, a bound on its thinking), and come back a token at a time.
+
+- **The engines**: `--engine URL[,URL...]`, each a `glyd serve MODEL --engine-api`. A sequence goes to the engine that runs the fewest of this server's; where that
+  one is not reached, or takes no more, to the next. One whose engine is lost after its first token ends with an error that says to try again. It does not
+  choose an engine by the prompts its cache holds.
+- **One release, one model**: an engine says its version and a digest of its tokens (`GET /v1/glyd/engine`). One of another version or another model is refused by
+  name: at the start the program ends, later the engine is left out until it is right. Upgrade a front and its engines together.
+- **MODEL** is left out where the engine serves a model of the Hub by its name; else give the folder or the name. The tokenizer, the template and the settings
+  are read from this computer or downloaded; the weights are not.
+- **Keys**: the engines are asked with the key in `GLYD_ENGINE_KEY`, and a client's own key is not passed on. An engine's `--key-policy` therefore sees one key, the
+  front's: give `glyd render` the clients' rules. A request's `cache_salt` goes with it, so what each client's requests leave in the cache stays its own; an
+  engine keeps a front's scopes apart from those of its own clients. `--scheduling-policy priority` is given to both.
+- **Limits**: a key's `requests_per_minute`, `tokens_per_minute` and `priority`, `--max-in-flight`, `--max-concurrent-requests` and `--max-body-bytes` hold at the front.
+  Prompt tokens the engine says it found in its cache are not charged; it says so for a request with a `cache_salt`, or where it is started with
+  `GLYD_ENGINE_CACHED_USAGE=1`, and otherwise the whole prompt is charged. A key's `weight` is refused here, and the bounds of the queue and of a reply's time (`--max-queued-requests`,
+  `--waiting-timeout`, `--running-timeout`) are given to the engines.
+- **The engine's side** is off without `--engine-api`, guarded by the server's key, and refused at the start on an address other computers reach with neither a key nor
+  `--tls-client-auth required` (`--insecure-no-auth` does not change that). The engine checks every token id and every number it is sent as it does its own
+  requests'. `glyd render` shows no certificate of its own yet, so use a key with it. Over `http://` to another computer the token ids and the key are not
+  encrypted, which is said at the start: use `https://` or a private network.
+- **Not yet**: images, audio, LoRA adapters and the managed platforms' routes, each refused in words.
+- **Health**: `/ready` is 503 while no engine is reached, `/health` says that this program is up, and `/metrics` has `glyd_render_engine_up{engine="N"}`, 1 where the
+  Nth address of `--engine` is reached and in use. A client that goes away ends its sequence in the engine.
 
 ## gRPC for routers
 

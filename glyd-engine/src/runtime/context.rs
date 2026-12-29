@@ -87,6 +87,10 @@ pub struct Context {
     pub users: Arc<std::sync::atomic::AtomicUsize>,
     /// Where the replies' tokens are made, for a server whose model runs on a cluster (src/server/afar.rs); unset: the scheduler's.
     pub afar: OnceLock<crate::server::afar::Front>,
+    /// The engines the replies' tokens come from, for `glyd render` (src/server/render.rs); unset: the scheduler's.
+    pub render: OnceLock<crate::server::render::Front>,
+    /// Whether this server answers `glyd render` (`--engine-api`: src/server/tokens.rs); off unless the operator turns it on.
+    pub engine_api: std::sync::atomic::AtomicBool,
 }
 
 /// A page's route picked by the model's router (`sched::ModelStep::look`), asked from a request's thread: done when it returns.
@@ -319,6 +323,8 @@ impl Context {
             watch: Default::default(),
             users: Default::default(),
             afar: OnceLock::new(),
+            render: OnceLock::new(),
+            engine_api: Default::default(),
         })
     }
 
@@ -339,6 +345,11 @@ impl Context {
             return Some(tokens as f64 * 1e9 / ns as f64);
         }
         self.recorded_prefill.get().copied()
+    }
+
+    /// Whether this is `glyd render` with none of its engines reached: it is not ready.
+    pub fn engineless(&self) -> bool {
+        self.render.get().is_some_and(|f| !f.ready())
     }
 
     /// The bounds of the model's requests (`admission`): the operator's, else the defaults.
