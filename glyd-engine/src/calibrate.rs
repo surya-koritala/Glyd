@@ -533,6 +533,8 @@ const LAYERS: usize = 4;
 pub struct Opts {
     pub device: i32,
     pub texts: Option<PathBuf>,
+    /// The levels of the model's parts, where they are asked for (`glyd pack --parts`); else the family's.
+    pub parts: Option<crate::parts::Parts>,
 }
 
 /// A matrix to round: where it is in the plan, its name there, and what its inputs are.
@@ -670,6 +672,9 @@ pub fn pack(model: &str, out: &Path, threads: usize, level: Layout, how: &Opts, 
     if !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
         return err(format!("a calibration is for the block levels, kestrel, linnet and wren: {} is asked", level.name()));
     }
+    if let Some(table) = how.parts {
+        crate::pack::same_parts(out, &m, level, table)?;
+    }
     if let Some(have) = calibration_of(out)? {
         if !have {
             return err(format!("{}: a pack made without a calibration; name another directory", out.display()));
@@ -677,7 +682,7 @@ pub fn pack(model: &str, out: &Path, threads: usize, level: Layout, how: &Opts, 
         say(&format!("{}: already packed with a calibration, keeping its files", out.display()));
         return Ok(());
     }
-    let plan = crate::pack::level_plan(&source.dir, level, Some(&m), None)?
+    let plan = crate::pack::level_plan_by(&source.dir, level, Some(&m), None, how.parts)?
         .ok_or_else(|| Error(format!("{model}: a family the packer makes no save of at {}", level.name())))?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(&source.dir).map_err(|e| Error(e.to_string()))?;
     let packs = glyd_gpu::save::Packs::of(&plan, &ck).map_err(|e| Error(e.to_string()))?;
@@ -705,7 +710,7 @@ pub fn pack(model: &str, out: &Path, threads: usize, level: Layout, how: &Opts, 
     std::thread::scope(|s| {
         let saver = s.spawn(|| {
             // (its own parse of the config: a save reads nothing of this thread's)
-            let r = ModelConfig::load(&source.dir).and_then(|c| crate::pack::run_with_codes(&source, &c, out, threads, level, &ready));
+            let r = ModelConfig::load(&source.dir).and_then(|c| crate::pack::run_with_codes(&source, &c, out, threads, level, &ready, how.parts));
             if let Err(e) = &r {
                 ready.end(&e.msg);
             }

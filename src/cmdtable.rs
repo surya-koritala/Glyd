@@ -954,6 +954,11 @@ pub const CMDS: &[Cmd] = &[
         own: &[
             Flag::new("calibrate", "", "choose the codes by what the model's matrices are given as it reads some texts (on the GPU; off unless asked for)"),
             Flag::new("level", "LEVEL", "the level of the save: kestrel (six bits a weight), linnet (five) or wren (four)"),
+            Flag::new(
+                "parts",
+                "TABLE",
+                "the level of each kind of part, KIND=LEVEL by commas: mlp=wren,rest=kestrel (the kinds: shared, mlp, attention, recurrent, embedding, head and rest, which is needed; the routed experts are at --level)",
+            ),
             Flag::new("texts", "FILE", "the texts of --calibrate: a JSON list of lists of the model's token ids, in place of the ones glyd has"),
             Flag::new("threads", "N", "the processor's threads that pack (16)"),
         ],
