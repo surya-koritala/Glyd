@@ -56,6 +56,8 @@ credited in the advisory unless they ask not to be.
   time. The chat page, `/health`, `/ready` and `/stats` do not need the key; `/metrics` does.
 - The server runs programs or asks other addresses for a model's tool calls only where the operator lists them in the config file (`[mcp]`), and only the
   tools named there. A way for a request to start another program, reach another address or call a tool that is not named is in scope.
+- `glyd mcp` opens no port, and its tools download nothing. They read an image only from the folder of `--images`, and load or unload a model only with
+  `--allow-start`. A way for a caller of its tools to do more than that is in scope.
 - In scope: reading or using the model without the key where one is set; getting past the loopback checks on an
   address the server chose itself; a request that crashes, hangs or exhausts memory beyond the limits it sets
   (request body 16 MiB, header block 64 KiB, 256 headers, 50,000 open connections, 8,192 requests in flight, 30 s for the request line and headers, 120 s for the body, 60 s for a write to a client that reads nothing: a request that is too slow is answered 408); an out-of-bounds read or

@@ -1201,6 +1201,21 @@ Flags:
 .br
 \-\-write: put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen\-code, goose, continue, hermes)
 .TP
+.B glyd mcp
+The models of this computer as tools for a coding agent or a desktop app.
+.br
+A tool server of the Model Context Protocol, which the agent starts itself and speaks with on its standard input and output; no port is opened. In Claude Code: claude mcp add glyd \-\- glyd mcp. Its tools list the models that are here and that run, ask one, embed texts and plan a model. They reach this account's glyd serve and background service (\-\-port), download nothing, and unless a flag allows it read no file and neither start nor stop a model. A server with an API key needs GLYD_API_KEY in the environment the agent gives glyd mcp.
+.br
+Flags:
+.br
+\-\-config FILE
+.br
+\-\-port N
+.br
+\-\-allow\-start: the tools may load a model through the background service, and unload one
+.br
+\-\-images FOLDER: the tools may send a PNG or JPEG of this folder, and of those in it, to a model that reads images
+.TP
 .B glyd code [MODEL] [\-\- WORDS] | \-\-remove
 A coding agent in this folder, on a model that runs on this computer.
 .br

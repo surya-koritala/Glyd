@@ -55,6 +55,8 @@ This works at `/v1/chat/completions` and `/v1/responses`. The other APIs (`/v1/m
 - **Whoever can send the server a request can have the model call the tools you allow**, with arguments the model writes. Allow the tools you would let any of
   your users use, and prefer servers that only read.
 - **The client sees each call and its result.**
+- **Everyone who uses the server shares one connection to each tool server.** A tool server that remembers something between calls (an open page, a chosen
+  folder) remembers it for all of them. Where several people use the server, allow only tools that keep nothing between calls.
 - A request cannot name a program, an address or a server that is not in the file.
 - A program is started with exactly the arguments in the file, through no shell. It gets a short list of variables (`PATH`, `HOME`, the language, the folder
   for temporary files) and those you name in `env` and `pass_env`, never Glyd's own keys. It runs as the account that runs Glyd, with that account's rights.

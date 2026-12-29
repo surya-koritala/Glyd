@@ -19,6 +19,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+/// The other side: Glyd as a tool server (`glyd mcp`).
+pub mod serve;
+
 /// The protocol's version this client asks for, and those it speaks.
 const VERSION: &str = "2025-06-18";
 const VERSIONS: [&str; 3] = [VERSION, "2025-03-26", "2024-11-05"];
@@ -305,6 +308,21 @@ fn message(id: Option<u64>, method: &str, params: Value) -> String {
     json::to_compact(&obj(m))
 }
 
+/// The answer to the request `id` (None: one whose id could not be read): its result, or the code and the words of an error, and what goes with them.
+fn reply(id: Option<&Value>, r: Result<Value, (i32, String, Option<Value>)>) -> String {
+    let mut m = vec![("jsonrpc", Value::from("2.0"))];
+    m.extend(id.map(|i| ("id", i.clone())));
+    m.push(match r {
+        Ok(v) => ("result", v),
+        Err((code, words, data)) => {
+            let mut e = vec![("code", Value::Number(code.to_string())), ("message", Value::from(words.as_str()))];
+            e.extend(data.map(|d| ("data", d)));
+            ("error", obj(e))
+        }
+    });
+    json::to_compact(&obj(m))
+}
+
 /// What a message of a server says of the request it answers: its result, or its error.
 fn answer_of(v: &Value) -> Answer {
     match (v.get("result"), v.get("error")) {
@@ -339,6 +357,8 @@ type Waiting = Arc<Mutex<Option<HashMap<u64, Sender<Answer>>>>>;
 struct Program {
     child: Mutex<std::process::Child>,
     to: SyncSender<String>,
+    /// Since when the message being written waits for the program to read it; none between two messages.
+    writes: Arc<Mutex<Option<Instant>>>,
     waiting: Waiting,
     /// The end of what it wrote on its standard error, for the log where it ends.
     said: Arc<Mutex<Vec<u8>>>,
@@ -401,11 +421,15 @@ impl Program {
         let (to, lines_out) = std::sync::mpsc::sync_channel::<String>(64);
         let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
         let said = Arc::new(Mutex::new(Vec::new()));
+        let writes: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let since = writes.clone();
         std::thread::spawn(move || {
             for l in lines_out {
+                *held(&since) = Some(Instant::now());
                 if input.write_all(l.as_bytes()).and_then(|_| input.write_all(b"\n")).and_then(|_| input.flush()).is_err() {
                     return;
                 }
+                *held(&since) = None;
             }
         });
         let (w, back) = (waiting.clone(), to.clone());
@@ -424,7 +448,7 @@ impl Program {
                 t.drain(..over);
             })
         });
-        Ok(Program { child: Mutex::new(child), to, waiting, said })
+        Ok(Program { child: Mutex::new(child), to, writes, waiting, said })
     }
 
     /// A line of the program's output: an answer goes to who waits for it; a request of the program's is answered (`ping`, and nothing else is done here); a
@@ -442,12 +466,11 @@ impl Program {
         let id = v.get("id").filter(|i| **i != Value::Null);
         match (v.get("method").and_then(Value::as_str), id) {
             (Some(m), Some(id)) => {
-                let mut o = vec![("jsonrpc", Value::from("2.0")), ("id", id.clone())];
-                o.push(match m {
-                    "ping" => ("result", Value::Object(Vec::new())),
-                    _ => ("error", obj(vec![("code", Value::Number("-32601".to_string())), ("message", Value::from("this client does not do that"))])),
-                });
-                let _ = back.try_send(json::to_compact(&obj(o)));
+                let r = match m {
+                    "ping" => Ok(Value::Object(Vec::new())),
+                    _ => Err((-32601, "this client does not do that".to_string(), None)),
+                };
+                let _ = back.try_send(reply(Some(id), r));
             }
             (None, Some(id)) => {
                 let who = id.as_u64().and_then(|i| held(waiting).as_mut()?.remove(&i));
@@ -466,8 +489,15 @@ impl Program {
             None => return Err(Fault::Down("it ended".to_string())),
         };
         if self.to.try_send(message(Some(id), method, params)).is_err() {
-            held(&self.waiting).as_mut().map(|w| w.remove(&id));
-            return Err(Fault::Down("it does not read its input".to_string()));
+            // (a full input fails this call alone; a program that has not read one message for READY_MOST counts as ended, so that `keep` starts it anew)
+            let stuck = held(&self.writes).is_some_and(|t| t.elapsed() > READY_MOST);
+            let mut w = held(&self.waiting);
+            if stuck {
+                *w = None;
+                return Err(Fault::Down("it does not read its input".to_string()));
+            }
+            w.as_mut().map(|w| w.remove(&id));
+            return Err(Fault::Said("it has too many calls waiting: try again".to_string()));
         }
         let r = wait(&rx, until, tick);
         if matches!(r, Err(Fault::Late | Fault::Stopped)) {
