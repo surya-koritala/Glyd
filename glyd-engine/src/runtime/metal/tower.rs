@@ -814,10 +814,6 @@ struct Cut {
 }
 
 impl Cut {
-    fn patches(&self) -> usize {
-        self.parts.iter().map(|p| p.0 * p.1).sum()
-    }
-
     fn places(&self, (gh, gw): (usize, usize)) -> Vec<(usize, usize)> {
         match self.cell {
             Some(c) => crate::vision::slice_places(gh, gw, c),

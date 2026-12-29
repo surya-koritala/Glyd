@@ -2491,7 +2491,8 @@ impl<'a> Make<'a> {
             out = AFTER;
         }
         let (inv, af) = crate::runtime::reference::rope::inv_freq(&c.rope);
-        let back = RopeW { inv: Arc::new(gpu.upload(&inv.iter().map(|f| -f).collect::<Vec<f32>>())?), dim: turn.dim, style: turn.style, af };
+        let back =
+            RopeW { inv: Arc::new(gpu.upload(&inv.iter().map(|f| -f).collect::<Vec<f32>>())?), dim: turn.dim, style: turn.style, af, axis: turn.axis.clone() };
         self.ops.push(Op::Turn { x: out, heads: nh, hd, r: Arc::new(back), at: hd - c.rope.dim });
         let (wide, low) = (nh * hd / groups, groups * c.o_lora);
         let m = self.r.dense("o_a", low, wide)?;
