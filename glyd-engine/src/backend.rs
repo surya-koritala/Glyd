@@ -394,11 +394,11 @@ pub fn install(from: &Path, made: &'static [Made], dir: &Path) -> std::result::R
     Ok(done)
 }
 
-/// Where the release's files are: GLYD_RELEASE_URL (a mirror, or `file:///DIR`), else the release of this version.
+/// Where the release's files are: GLYD_RELEASE_URL (a mirror, or a folder: `net::folder`), else the release of this version.
 fn release_url() -> String {
     std::env::var("GLYD_RELEASE_URL")
         .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| format!("https://github.com/surya-koritala/Glyd/releases/download/v{}", label()))
 }
@@ -414,10 +414,10 @@ pub(crate) struct Source {
 impl Source {
     /// The release's file `asset`; refused where nothing is downloaded (offline) and it is in no folder.
     pub fn of(asset: &str) -> std::result::Result<Source, String> {
-        let url = format!("{}/{asset}", release_url());
+        let base = release_url();
+        let url = format!("{}/{asset}", base.trim_end_matches('/'));
         // (GLYD_RELEASE_URL may name a folder, as file:///DIR or, for install.ps1, as the folder itself)
-        let local =
-            url.strip_prefix("file://").map(PathBuf::from).or_else(|| Path::new(&release_url()).is_dir().then(|| Path::new(&release_url()).join(asset)));
+        let local = crate::net::folder(&base).or_else(|| Path::new(&base).is_dir().then(|| PathBuf::from(&base))).map(|d| d.join(asset));
         if let (None, Some(by)) = (&local, crate::net::offline()) {
             return Err(format!("nothing is downloaded offline ({by})"));
         }

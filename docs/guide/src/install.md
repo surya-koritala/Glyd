@@ -207,7 +207,7 @@ offline too, and `glyd update --check` and `glyd ps` say that it is staged. One 
 
 A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `glyd update` says the command that updates it (`brew upgrade glyd`,
 `uv tool upgrade glyd`, `python3 -m pip install --upgrade glyd`, ...). Offline (`GLYD_OFFLINE=1` or `HF_HUB_OFFLINE=1`) it refuses, unless
-`GLYD_RELEASE_URL=file:///DIR` holds the named release's files. It goes through `HTTPS_PROXY` and trusts a company's certificate authority
+`GLYD_RELEASE_URL=file:///DIR` (on Windows also `C:\DIR`) holds the named release's files. It goes through `HTTPS_PROXY` and trusts a company's certificate authority
 (`SSL_CERT_FILE`) by the same rules as every other command ([Proxies, company certificates and no network](corporate-networks.md)).
 `GLYD_UPDATE_DIR=FOLDER` updates the install in that folder in place of the one the running `glyd` is in.
 
