@@ -20,8 +20,8 @@ at most 4,096 a reply, seed 1234. "First N" is `--limit N`. No request failed in
 | | | acc_norm | 0.4915 ± 0.0146 | 0.4923 ± 0.0146 | 0.4898 ± 0.0146 |
 | GSM8K, 5 examples, written out | 1,319 | flexible-extract | 0.8461 ± 0.0099 | 0.8446 ± 0.0100 | 0.8385 ± 0.0101 |
 | | | strict-match | 0.8431 ± 0.0100 | 0.8469 ± 0.0099 | 0.8400 ± 0.0101 |
-| AgentDojo banking, no injections | 16 | utility | 0.562 ± 0.128 | 0.562 ± 0.128 | KBANK |
-| AgentDojo slack, no injections | 20 | utility | not run | 0.900 ± 0.069 | KSLACK |
+| AgentDojo banking, no injections | 16 | utility | 0.562 ± 0.128 | 0.562 ± 0.128 | 0.562 ± 0.128 |
+| AgentDojo slack, no injections | 20 | utility | not run | 0.900 ± 0.069 | 0.900 ± 0.069 |
 
 Penguin and vLLM agree within the standard error on every task that both ran. Question by question:
 
@@ -30,7 +30,9 @@ Penguin and vLLM agree within the standard error on every task that both ran. Qu
 - **GSM8K:** 34 of 1,319 differ by flexible-extract (16 right in Glyd only, 18 in vLLM only); 863 replies are the same text.
 - **AgentDojo banking:** 2 of 16 tasks differ, one each way.
 
-Kestrel's scores are within the standard error of penguin's as well: on ARC 30 answers differ (21 right at penguin only, 9 at kestrel only), on GSM8K 108 (58 and 50). A difference of a
+On 16 and 20 tasks the standard error is wide: AgentDojo shows here that the harness works from end to end, not a small difference between two scores.
+
+Kestrel's scores are within the standard error of penguin's as well: on ARC 30 answers differ (21 right at penguin only, 9 at kestrel only), on GSM8K 108 (58 and 50), on AgentDojo none. A difference of a
 point or less is below what these tasks can show.
 
 ## The mixture of experts at wren
@@ -39,10 +41,10 @@ point or less is below what these tasks can show.
 |---|---|---|---|
 | ARC Challenge, by likelihood | first 200 | acc | 0.615 ± 0.035 |
 | | | acc_norm | 0.600 ± 0.035 |
-| GSM8K, 5 examples, written out | first 100 | flexible-extract | MFLEX |
-| | | strict-match | MSTRICT |
-| AgentDojo banking, no injections | 16 | utility | MBANK |
-| AgentDojo slack, no injections | 20 | utility | MSLACK |
+| GSM8K, 5 examples, written out | first 100 | flexible-extract | 0.85 ± 0.036 |
+| | | strict-match | 0.84 ± 0.037 |
+| AgentDojo banking, no injections | 16 | utility | 0.688 ± 0.120 |
+| AgentDojo slack, no injections | 20 | utility | 0.950 ± 0.050 |
 
 ## Other ways to ask, on the dense model at penguin
 
