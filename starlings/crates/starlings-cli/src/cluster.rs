@@ -230,11 +230,12 @@ pub enum Command {
     PublishPlan {
         notice: Box<starlings_security::Notice>,
     },
-    /// #582: the worker `node`'s machine holds a copy of this coordinator from now on, to go on
-    /// in its place, with `text` for the program that runs there; `here` is this machine's worker.
+    /// #582: the machines of the workers `nodes` hold a copy of this coordinator from now on, one
+    /// to go on in its place, with `text` for the program that runs there; `here` is this
+    /// machine's worker.
     Standby {
         here: NodeId,
-        node: NodeId,
+        nodes: Vec<NodeId>,
         text: String,
     },
     Standing,
@@ -607,11 +608,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 notice: Box::new(read(&files, &name)?),
             }
         }
-        [cmd, here, standby, file] if cmd == "standby" => {
+        [cmd, here, file, standbys @ ..] if cmd == "standby" && !standbys.is_empty() => {
             let (files, name) = private_parent(Path::new(file))?;
             Command::Standby {
                 here: node(here)?,
-                node: node(standby)?,
+                nodes: standbys.iter().map(node).collect::<Result<_>>()?,
                 text: read(&files, &name)?,
             }
         }
@@ -1031,6 +1032,7 @@ fn await_plan(paths: Paths, held: u64) -> Result<()> {
     let bootstrap = Invitation::load(lock.directory(), "bootstrap.json").map_err(security)?;
     let mut client = starlings_security::RegistryClient::open(&paths.state, identity, bootstrap)
         .map_err(security)?;
+    client.runs(crate::app::release());
     if !config.routes.is_empty() {
         client
             .configure_routes(config.routes, config.source)

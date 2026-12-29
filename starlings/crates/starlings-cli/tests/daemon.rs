@@ -3721,10 +3721,10 @@ fn catalog_service_survives_failure_and_retains_pins_on_drain_and_restart() {
     authority.wait();
 }
 
-/// The ports `up` and `join` of up to four machines use from their base: every machine's own, and
+/// The ports `up` and `join` of up to five machines use from their base: every machine's own, and
 /// its data ports, one a session (`up::data_port`).
 #[cfg(feature = "test-backend")]
-const UP_PORTS: u32 = 100 + 4 * 16;
+const UP_PORTS: u32 = 100 + 5 * 16;
 /// Loopback ports for daemons to listen on, chosen now and bound many seconds later. Nothing
 /// holds a port in between, so it must come from where no one else allocates: the range sits
 /// below every OS default for ephemeral ports (Linux 32768, macOS and Windows 49152), and each
@@ -7821,6 +7821,14 @@ fn pipeline_fake_engine_a_standby_coordinates_where_the_first_machine_is_lost() 
     onboarding_with(3, Tamper::Standby);
 }
 
+/// #582: any of five machines may coordinate: the first is killed, then the one that went on.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; five interactive processes"]
+fn pipeline_fake_engine_any_machine_coordinates_where_two_are_lost_in_turn() {
+    onboarding_with(5, Tamper::Any);
+}
+
 /// Kills, at once, every process whose command line names `dir` as its state directory.
 #[cfg(all(feature = "test-backend", unix))]
 fn kill_all_of(dir: &Path) {
@@ -8052,6 +8060,178 @@ fn move_machines<P>(
     drop(up);
 }
 
+/// The machines of a test whose coordinator is lost: each one's state directory and what it said,
+/// and `ask(front, words, tokens)`, which asks a machine's API at its port.
+#[cfg(all(feature = "test-backend", unix))]
+struct Machines<'a, A> {
+    states: &'a [PathBuf],
+    logs: &'a [PathBuf],
+    ask: &'a A,
+}
+#[cfg(all(feature = "test-backend", unix))]
+impl<A: Fn(u16, &str, u32) -> String> Machines<'_, A> {
+    /// The end of everything any of them logged.
+    fn told(&self) -> String {
+        let each = self.states.iter().zip(self.logs).flat_map(|(dir, log)| {
+            ["coordinator", "stage0", "stage"]
+                .map(|d| dir.join(d).join("daemon.log"))
+                .into_iter()
+                .chain([log.clone()])
+        });
+        each.map(|l| {
+            let text = log_text(&l);
+            let tail: Vec<&str> = text.lines().rev().take(25).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            format!("== {}\n{}", l.display(), tail.join("\n"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+    /// Waits until one of `machines` has said `words` as often as `times`: which.
+    fn one(&self, machines: &[usize], words: &str, times: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let said = |k: &usize| log_text(&self.logs[*k]).matches(words).count() >= times;
+            if let Some(k) = machines.iter().copied().find(|k| said(k)) {
+                return k;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "none of the machines {machines:?} (from 0) said {words:?} {times} times\n{}",
+                self.told()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    fn said(&self, machine: usize, words: &str, times: usize) {
+        self.one(&[machine], words, times);
+    }
+    /// All machines run one release here: none may name another one as the reason of a wait.
+    fn of_one_release(&self) {
+        let named = |log: &&PathBuf| log_text(log).contains("another release");
+        assert_eq!(self.logs.iter().find(named), None, "{}", self.told());
+    }
+    fn served(&self, front: u16) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = (self.ask)(front, "hello", 8);
+            if sse_text(&reply) == "ffffffff" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not served: {reply}\n{}",
+                self.told()
+            );
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+    /// What each machine does beside its stage, as the coordinator of `machine` lists it.
+    fn duties(&self, machine: usize) -> Vec<serde_json::Value> {
+        let nodes = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(self.states[machine].join("coordinator"))
+            .args(["cluster", "nodes"])
+            .output()
+            .unwrap();
+        let nodes = String::from_utf8_lossy(&nodes.stdout).into_owned();
+        let nodes: serde_json::Value =
+            serde_json::from_str(nodes.strip_prefix("NODES: ").unwrap_or_default().trim())
+                .unwrap_or_default();
+        let duty = |(k, state): (usize, &PathBuf)| {
+            let stage = if k == 0 { "stage0" } else { "stage" };
+            let config = fs::read(state.join(stage).join("config.json")).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+            let mut own = nodes.as_array().unwrap().iter();
+            let own = own.find(|n| n["node"] == config["node"]).unwrap();
+            own["duty"].clone()
+        };
+        self.states.iter().enumerate().map(duty).collect()
+    }
+    /// Waits until the standby of `machine` holds what the coordinator of `of` is now, the token
+    /// `up` made last included.
+    fn copied(&self, machine: usize, of: usize) {
+        let written = |file: PathBuf| fs::metadata(file).and_then(|m| m.modified()).ok();
+        let token = written(self.states[of].join("coordinator/token.json"));
+        let stage = if machine == 0 { "stage0" } else { "stage" };
+        let copy = self.states[machine]
+            .join(stage)
+            .join("coordinator-copy.json");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while written(copy.clone()) <= token {
+            assert!(
+                Instant::now() < deadline,
+                "machine {machine} (from 0) was given no copy with the token\n{}",
+                self.told()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// `Tamper::Any`'s part once five machines serve, each of which may coordinate: the first is
+/// lost, then the one that went on; each time one of the others goes on, above the one before it.
+/// The first, started again, follows, and stands by.
+#[cfg(all(feature = "test-backend", unix))]
+fn stand_in_turns<P>(
+    states: &[PathBuf],
+    logs: &[PathBuf],
+    fronts: &[u16],
+    ask: impl Fn(u16, &str, u32) -> String,
+    start: impl Fn() -> P,
+) {
+    let all = Machines {
+        states,
+        logs,
+        ask: &ask,
+    };
+    let count = |machine: usize, duty: &str| {
+        let duties = all.duties(machine);
+        duties.iter().filter(|d| **d == duty).count()
+    };
+    let mut left: Vec<usize> = (0..states.len()).collect();
+    let (mut leads, mut epoch) = (0, 0);
+    for lost in 1..=2 {
+        for &k in left.iter().filter(|k| **k != leads) {
+            all.said(k, "STANDING BY to coordinate the cluster", 1);
+            all.copied(k, 0);
+        }
+        // (what each holds is told with its next heartbeat, and to the others with theirs)
+        thread::sleep(Duration::from_secs(8));
+        assert_eq!(
+            (count(leads, "coordinator"), count(leads, "standby")),
+            (1, 4)
+        );
+        kill_all_of(&states[leads]);
+        let since = Instant::now();
+        left.retain(|k| *k != leads);
+        leads = all.one(&left, "TAKING OVER: ", 1);
+        eprintln!(
+            "machine {} took over after {:?}",
+            leads + 1,
+            since.elapsed()
+        );
+        all.said(leads, "READY: open ", 1);
+        left.iter().for_each(|&k| all.served(fronts[k]));
+        eprintln!("served again after {:?}", since.elapsed());
+        let took = |k: &&usize| log_text(&logs[**k]).contains("TAKING OVER: ");
+        assert_eq!(left.iter().filter(took).count(), 1, "{}", all.told());
+        let log = log_text(states[leads].join("coordinator/daemon.log"));
+        let next = log.split("TOOK_OVER epoch=").nth(1).unwrap_or_default();
+        let next: u64 = next.lines().next().unwrap_or_default().parse().unwrap();
+        assert!(next > epoch, "loss {lost}: {next} after {epoch}");
+        epoch = next;
+    }
+    let first = start();
+    all.said(0, "Another machine coordinates the cluster now", 1);
+    all.said(0, "STANDING BY to coordinate the cluster", 1);
+    all.said(leads, "READY again.", 1);
+    all.served(fronts[0]);
+    all.served(fronts[leads]);
+    all.of_one_release();
+    drop(first);
+}
+
 /// `Tamper::Standby`'s part once three machines serve. `states` and `logs`: each machine's;
 /// `start` starts one again; `ask(front, words, tokens)` asks a machine's API, each at a port of its
 /// own, with the token `up` gave.
@@ -8063,68 +8243,13 @@ fn stand_in<P>(
     ask: impl Fn(u16, &str, u32) -> String + Sync,
     start: impl Fn(usize, &Path) -> P,
 ) {
-    let said = |machine: usize, words: &str, times: usize| {
-        let deadline = Instant::now() + Duration::from_secs(90);
-        while log_text(&logs[machine]).matches(words).count() < times {
-            let all: Vec<String> = (0..3)
-                .flat_map(|k| {
-                    let dir = &states[k];
-                    ["coordinator", "stage0", "stage"]
-                        .map(|d| dir.join(d).join("daemon.log"))
-                        .into_iter()
-                        .chain([logs[k].clone()])
-                })
-                .map(|l| {
-                    let text = log_text(&l);
-                    let tail: Vec<&str> = text.lines().rev().take(25).collect();
-                    let tail: Vec<&str> = tail.into_iter().rev().collect();
-                    format!("== {}\n{}", l.display(), tail.join("\n"))
-                })
-                .collect();
-            assert!(
-                Instant::now() < deadline,
-                "machine {} never said {words:?} {times} times\n{}",
-                machine + 1,
-                all.join("\n")
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
+    let all = Machines {
+        states,
+        logs,
+        ask: &ask,
     };
-    let served = |front: u16| {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let reply = ask(front, "hello", 8);
-            if sse_text(&reply) == "ffffffff" {
-                break;
-            }
-            assert!(Instant::now() < deadline, "not served: {reply}");
-            thread::sleep(Duration::from_millis(300));
-        }
-    };
-    let duties = |machine: usize| {
-        let nodes = Command::new(BIN)
-            .arg("--state-dir")
-            .arg(states[machine].join("coordinator"))
-            .args(["cluster", "nodes"])
-            .output()
-            .unwrap();
-        let nodes = String::from_utf8_lossy(&nodes.stdout).into_owned();
-        let nodes: serde_json::Value =
-            serde_json::from_str(nodes.strip_prefix("NODES: ").unwrap_or_default().trim())
-                .unwrap_or_default();
-        let duty = |state: &Path, stage: &str| {
-            let config = fs::read(state.join(stage).join("config.json")).unwrap();
-            let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
-            let mut own = nodes.as_array().unwrap().iter();
-            let own = own.find(|n| n["node"] == config["node"]).unwrap();
-            own["duty"].clone()
-        };
-        [
-            duty(&states[0], "stage0"),
-            duty(&states[1], "stage"),
-            duty(&states[2], "stage"),
-        ]
-    };
+    let said = |machine, words: &str, times| all.said(machine, words, times);
+    let (served, duties) = (|front| all.served(front), |machine| all.duties(machine));
     said(1, "STANDING BY to coordinate the cluster", 1);
     assert_eq!(
         duties(0),
@@ -8136,13 +8261,7 @@ fn stand_in<P>(
     );
     // (what the coordinator holds is copied with the standby's next heartbeat, the token `up` made
     // last too)
-    let written = |file: PathBuf| fs::metadata(file).and_then(|m| m.modified()).unwrap();
-    let token = written(states[0].join("coordinator/token.json"));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while written(states[1].join("stage/coordinator-copy.json")) <= token {
-        assert!(Instant::now() < deadline, "the token was not copied");
-        thread::sleep(Duration::from_millis(100));
-    }
+    all.copied(1, 0);
     thread::sleep(Duration::from_millis(500));
     // (machine 3 answers the cluster's API too, whichever machine coordinates)
     said(2, "The cluster's API is on this machine too", 1);
@@ -8238,6 +8357,7 @@ fn stand_in<P>(
     let second = start(1, &logs[1]);
     said(1, "Another machine coordinates the cluster now", 1);
     said(1, "STANDING BY to coordinate the cluster", 1);
+    all.of_one_release();
     drop((first, second));
 }
 
@@ -8247,6 +8367,8 @@ enum Tamper {
     None,
     /// #582: the coordinator's machine is killed, which has a standby.
     Standby,
+    /// #582: two coordinators' machines are killed in turn, of five that may all coordinate.
+    Any,
     /// #200: a machine is killed, and started again.
     Lost,
     /// #200: a machine comes back under another address, then the first one does.
@@ -8733,8 +8855,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     // jobs running side by side on one machine do not meet on 9741
     let base = test_ports(UP_PORTS).to_string();
     // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
-    // (the API of machines 2 and 3, on one test machine)
-    let (second, third) = (test_ports(2), test_ports(2));
+    // (the API of each other machine, on one test machine)
+    let fronts: Vec<u16> = (1..machines).map(|_| test_ports(2)).collect();
     // Nested state paths must still fit the Unix socket path bound on macOS.
     // A new cluster makes about a hundred synced writes before it asks for others, and a disk that
     // others keep busy takes most of a second for each: no wait below is for the disk, so the
@@ -8838,11 +8960,16 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             .args(["--machines", &machines.to_string(), "--host", host.get()])
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
             .args(["--cluster", &cluster]);
-        if matches!(tamper, Tamper::Lost | Tamper::Moves | Tamper::Standby) {
+        let standby = match tamper {
+            Tamper::Standby => Some("2"),
+            Tamper::Any => Some("any"),
+            _ => None,
+        };
+        if standby.is_some() || matches!(tamper, Tamper::Lost | Tamper::Moves) {
             cmd.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
         }
-        if tamper == Tamper::Standby {
-            cmd.args(["--standby", "2"]);
+        if let Some(standby) = standby {
+            cmd.args(["--standby", standby]);
         }
         if tamper == Tamper::Together {
             cmd.args(["--sessions", "16"]);
@@ -8933,6 +9060,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 | Tamper::Lost
                 | Tamper::Moves
                 | Tamper::Standby
+                | Tamper::Any
                 | Tamper::Finds
                 | Tamper::Between
                 | Tamper::Takes
@@ -8948,13 +9076,12 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 fs::create_dir_all(gate_of(&state)).unwrap();
                 joining.env("STARLINGS_TEST_PHASE_GATE", gate_of(&state));
             }
-            if tamper == Tamper::Standby {
+            if matches!(tamper, Tamper::Standby | Tamper::Any) {
                 joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
-                let own = if k == 1 { second } else { third };
-                joining.env("STARLINGS_TEST_FRONT_PORT", own.to_string());
             }
-            if tamper == Tamper::Together {
-                joining.env("STARLINGS_TEST_FRONT_PORT", second.to_string());
+            if matches!(tamper, Tamper::Standby | Tamper::Any | Tamper::Together) {
+                let own = fronts[k as usize - 1];
+                joining.env("STARLINGS_TEST_FRONT_PORT", own.to_string());
             }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
@@ -9159,9 +9286,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 return;
             }
         }
-        let loads = if tamper == Tamper::Later { 120 } else { 45 };
+        // (one machine's part starts again at a time, six seconds apart)
+        let long = 45 + 10 * (machines as u64).saturating_sub(2);
+        let loads = if tamper == Tamper::Later { 75 } else { 0 };
         let begun = Instant::now();
-        let deadline = begun + Duration::from_secs(loads);
+        let deadline = begun + Duration::from_secs(long + loads);
         loop {
             let text = log_text(&log_path);
             if text.contains("READY: open ") {
@@ -9336,7 +9465,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             return;
         }
         if tamper == Tamper::Together {
-            begin_together(&coordinator, [front, second], ask_at, logs);
+            begin_together(&coordinator, [front, fronts[0]], ask_at, logs);
             return;
         }
         if tamper == Tamper::Lost {
@@ -9400,13 +9529,33 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             );
             return;
         }
+        if tamper == Tamper::Any {
+            let states: Vec<PathBuf> = std::iter::once(state.clone())
+                .chain((1..machines).map(peer_state))
+                .collect();
+            let logs: Vec<PathBuf> = std::iter::once(log_path.clone())
+                .chain(peers.iter().map(|p| p.1.clone()))
+                .collect();
+            let fronts: Vec<u16> = std::iter::once(front).chain(fronts).collect();
+            stand_in_turns(&states, &logs, &fronts, ask_at, || {
+                let out = fs::File::create(&log_path).unwrap();
+                Up(command()
+                    .env("STARLINGS_TEST_FRONT_PORT", front.to_string())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(out.try_clone().unwrap())
+                    .stderr(out)
+                    .spawn()
+                    .unwrap())
+            });
+            return;
+        }
         if tamper == Tamper::Standby {
             let states = [state.clone(), peer_state(1), peer_state(2)];
             let logs = [log_path.clone(), peers[0].1.clone(), peers[1].1.clone()];
             stand_in(
                 &states,
                 &logs,
-                [front, second, third],
+                [front, fronts[0], fronts[1]],
                 ask_at,
                 |machine, log| {
                     let out = fs::File::create(log).unwrap();
@@ -9417,7 +9566,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     } else {
                         let mut again = Command::new(BIN);
                         again
-                            .env("STARLINGS_TEST_FRONT_PORT", second.to_string())
+                            .env("STARLINGS_TEST_FRONT_PORT", fronts[0].to_string())
                             .env("PATH", &path)
                             .env("STARLINGS_TEST_PORT_BASE", &base)
                             .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
