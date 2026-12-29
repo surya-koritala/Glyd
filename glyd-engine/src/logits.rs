@@ -12891,10 +12891,13 @@ impl Beside {
     }
 }
 
-/// Each mixture-of-experts layer's router as the description reads it (its matrix, hash table, choice bias and scale an expert, f32, from the checkpoint), by the executor's layer
+/// Each mixture-of-experts layer's router as the description reads it (its matrix, hash table, choice bias and scales, f32, from the checkpoint), by the executor's layer
 /// number: what a check measures a choice of experts by on an engine's own router input (`ffn::route_of`). Loaded only where the engine computes experts on the
 /// host, for the batch checks' choices apart (`Judge`).
 pub(crate) struct Routers(BTreeMap<usize, (crate::runtime::kinds::Moe, crate::runtime::reference::Params)>);
+
+/// The weights `ffn::route_of` reads, of the block that owns the experts.
+const ROUTER_ROLES: [&str; 8] = ["router", "router_bias", "router_a", "router_b", "hash", "choice_bias", "expert_scale", "router_scale"];
 
 impl Routers {
     /// The routers of the model in `dir`, keyed by the layers of `e`'s description whose operations hold a block of experts (in order, the description's
@@ -12921,9 +12924,7 @@ impl Routers {
             let owner = crate::runtime::kinds::experts_owner(&order, &desc.desc.blocks, at).map(|o| order[o].0);
             let roles = owner.and_then(|o| desc.blocks.get(o)).ok_or_else(|| Error(format!("{label}: block {b}: no block owns its experts")))?;
             let mut p = Params::new();
-            for (role, src_of) in
-                roles.iter().filter(|(r, _)| matches!(r.as_str(), "router" | "router_bias" | "router_a" | "router_b" | "hash" | "choice_bias" | "expert_scale"))
-            {
+            for (role, src_of) in roles.iter().filter(|(r, _)| ROUTER_ROLES.contains(&r.as_str())) {
                 let (shape, v) = model::load(&src, role, src_of).map_err(|e| e.context(&label))?;
                 p.put(role, &shape, v);
             }

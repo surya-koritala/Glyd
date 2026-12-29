@@ -487,6 +487,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A router has every weight it reads among the roles that a check loads for it: one with a scalar of its own on every weight, one with a scale an expert, one with neither.
+    #[test]
+    fn a_router_runs_on_the_roles_that_are_loaded_for_it() {
+        for case in ["inkling", "ernie", "qwen35moe"] {
+            let dir = std::env::temp_dir().join(format!("glyd-roles-{case}-{}", std::process::id()));
+            random_model(case, &dir).unwrap();
+            let m = ref_model(&dir).unwrap();
+            let blocks = ref_moe_blocks(&m);
+            assert!(!blocks.is_empty(), "{case}");
+            for b in blocks {
+                let Body::Ffn(Ffn::Moe(x)) = &m.layers[b].block.body else { unreachable!() };
+                let mut p = m.layers[b].p.clone();
+                p.t.retain(|role, _| super::super::ROUTER_ROLES.contains(&role.as_str()));
+                let row = vec![0x3f80u16; m.desc.hidden];
+                let routers = Routers([(0, (x.clone(), p))].into());
+                let (own, _) = routers.off(0, &row, 3, &[]).unwrap_or_else(|e| panic!("{case}, block {b}: {}", e.msg));
+                assert!(own.len() >= x.router.top_k, "{case}, block {b}");
+                assert_eq!(routers.off(0, &row, 3, &own).unwrap().1, 0.0, "{case}, block {b}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// The rows of a case together: rounding's own spread holds, and either a median past its limit or too many rows far off does not, whatever each row's own limit says.
     #[test]
     fn the_rows_together_are_held_by_their_median_and_their_far_ones() {
