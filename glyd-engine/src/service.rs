@@ -6250,6 +6250,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
         }
     };
     let mut think = !a.has("no-think");
+    let mut speed = false;
     let stdin = std::io::stdin();
     let read = |prompt: &str| -> Option<String> {
         eprint!("{prompt}");
@@ -6278,6 +6279,11 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
                     Line::Think => {
                         think = !think;
                         eprintln!("Thinking {}.", if think { "on" } else { "off" });
+                        continue;
+                    }
+                    Line::Speed => {
+                        speed = !speed;
+                        eprintln!("The speed under each answer: {}.", if speed { "shown" } else { "hidden" });
                         continue;
                     }
                     Line::Help => {
@@ -6328,6 +6334,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
         let mut answer = term::Show::new(std::io::stdout(), styled);
         let mut thinking = term::Show::new(std::io::stderr(), styled);
         let apart = one_shot.is_some();
+        let t0 = Instant::now();
         let sent = chat_stream(conn, port, &body.to_string(), key.as_deref(), &mut |part, t| match part {
             Part::Reasoning if apart => thinking.part(part, t),
             Part::Content if apart => {
@@ -6342,6 +6349,9 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
         match sent {
             Ok(end) if !said.trim().is_empty() => {
                 messages.push(serde_json::json!({"role": "assistant", "content": said.trim()}));
+                if let Some(line) = term::speed(end.made, t0.elapsed().as_secs_f64(), false).filter(|_| speed) {
+                    eprintln!("{line}");
+                }
                 // (the service does not say the model's window: a cut-off answer is said, a window nearly used is not)
                 if let Some(note) = term::after(end.used, 0, end.length) {
                     eprintln!("{note}");
@@ -6366,11 +6376,12 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
     }
 }
 
-/// How a streamed answer ended: at its length (`finish_reason` "length"), and the tokens of the conversation with it (0 where the server sent no usage).
+/// How a streamed answer ended: at its length (`finish_reason` "length"), the tokens of the conversation with it, and those of the answer (0 where the server sent no usage).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct StreamEnd {
     length: bool,
     used: usize,
+    made: usize,
 }
 
 /// The `data:` lines of a streamed chat answer (`lines`: the body, a chunked one's size lines among them), each delta's thinking (`reasoning_content`, or
@@ -6391,6 +6402,9 @@ fn read_stream(lines: &mut dyn Iterator<Item = String>, each: &mut dyn FnMut(Par
         }
         if let Some(n) = v["usage"]["total_tokens"].as_u64() {
             end.used = n as usize;
+        }
+        if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
+            end.made = n as usize;
         }
         for c in v["choices"].as_array().into_iter().flatten() {
             let d = &c["delta"];
@@ -6553,7 +6567,7 @@ pub(crate) mod tests {
         let delta = |d: &str| format!("data: {{\"choices\":[{{\"delta\":{d},\"finish_reason\":null}}],\"usage\":null}}\n");
         // (a chunked body's size lines and blank lines are among the data lines)
         let body = format!(
-            "5a\r\n{}\r\n{}{}{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\ndata: {{\"choices\":[],\"usage\":{{\"total_tokens\":41}}}}\ndata: [DONE]\n",
+            "5a\r\n{}\r\n{}{}{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\ndata: {{\"choices\":[],\"usage\":{{\"completion_tokens\":9,\"total_tokens\":41}}}}\ndata: [DONE]\n",
             delta("{\"role\":\"assistant\",\"content\":\"\"}"),
             delta("{\"reasoning_content\":\"two and two\"}"),
             delta("{\"content\":\"Four\"}"),
@@ -6561,7 +6575,7 @@ pub(crate) mod tests {
         );
         let (got, end) = read(&body);
         assert_eq!(got, [(Part::Reasoning, "two and two".to_string()), (Part::Content, "Four".to_string()), (Part::Content, ".".to_string())]);
-        assert_eq!(end, Ok(StreamEnd { length: true, used: 41 }));
+        assert_eq!(end, Ok(StreamEnd { length: true, used: 41, made: 9 }));
         // an error said in the stream is the answer's; a stream that ends with no finish did not finish
         let (got, end) = read(&format!("{}data: {{\"error\":{{\"message\":\"the GPU is gone\",\"type\":\"server_error\"}}}}\n", delta("{\"content\":\"Fo\"}")));
         assert_eq!((got.len(), end), (1, Err("the GPU is gone".to_string())));
