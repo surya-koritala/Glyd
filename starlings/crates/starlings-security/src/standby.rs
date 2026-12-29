@@ -22,6 +22,8 @@ use uuid::Uuid;
 /// The largest copy: 64 members' certificates, twice each while they are renewed, are under it.
 pub(crate) const MOST: usize = 1 << 20;
 const TEXT: &str = "standby-text.json";
+/// The largest text of `Authority::keep_models`.
+const MOST_MODELS: usize = 64 << 10;
 
 /// The coordinator as a standby holds it: its keys, its members and what each may do, its epoch
 /// and its notice. Secret, as the coordinator's own files are: no `Debug`.
@@ -46,6 +48,9 @@ pub struct Copy {
     notice: Option<Notice>,
     /// What the operator's program keeps for the machine that goes on (`Authority::keep_text`).
     text: Option<String>,
+    /// The models the operator asked for (`Authority::keep_models`).
+    #[serde(default)]
+    models: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +87,7 @@ impl Copy {
             || !copy.boots.iter().all(|(node, _, _)| known(node))
             || copy.epoch.number.0 == 0
             || copy.epoch.incarnation.is_nil()
+            || copy.models.as_ref().is_some_and(|m| m.len() > MOST_MODELS)
         {
             return Err(Error::Invalid);
         }
@@ -159,9 +165,14 @@ impl Copy {
             ("edition", serde_json::to_string(&(self.edition, ""))?),
             ("registry_epoch", serde_json::to_string(&self.epoch)?),
         ] {
-            database.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", (name, value))?;
+            set(database, name, &value)?;
         }
-        Ok(())
+        match &self.models {
+            Some(models) => set(database, "models", models),
+            None => Ok(database
+                .execute("DELETE FROM settings WHERE name='models'", [])
+                .map(drop)?),
+        }
     }
 }
 
@@ -393,6 +404,7 @@ impl State {
                 Err(private_fs::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             },
+            models: setting(database, "models")?,
         };
         let (mut last, digest) = edition(database)?;
         let now = crate::hash(&serde_json::to_vec(&copy)?);
@@ -469,6 +481,17 @@ impl Authority {
             registry.holders = holders;
         }
         state.count_machines()
+    }
+    /// The models that this cluster's operator asked for, as the program keeps them: written with
+    /// what the coordinator is, and given with its copy.
+    pub fn keep_models(&self, models: &str) -> Result<()> {
+        if models.len() > MOST_MODELS {
+            return Err(Error::Capacity);
+        }
+        set(&self.access.lock()?.database, "models", models)
+    }
+    pub fn models(&self) -> Result<Option<String>> {
+        setting(&self.access.lock()?.database, "models")
     }
     /// Words for the machine that goes on, given with the copy.
     pub fn keep_text(&self, text: &str) -> Result<()> {
@@ -785,6 +808,10 @@ mod tests {
         };
         c.authority.publish_notice(notice.clone()).unwrap();
         c.authority.keep_text("the machines' addresses").unwrap();
+        assert_eq!(c.authority.models(), Ok(None));
+        c.authority.keep_models("two of them").unwrap();
+        let long = "m".repeat(MOST_MODELS + 1);
+        assert_eq!(c.authority.keep_models(&long), Err(Error::Capacity));
         assert_eq!(
             c.authority.name_standbys(c.nodes[0], &[c.client]),
             Err(Error::Denied)
@@ -807,9 +834,13 @@ mod tests {
         );
         assert_eq!(standby.identity().node(), c.authority.identity().node());
         assert_eq!(standby.with_client_access(&token, &infer, || 7), Ok(7));
+        assert_eq!(standby.models().unwrap().as_deref(), Some("two of them"));
         assert_eq!(standby.registry_epoch().unwrap(), c.epoch);
         assert!(!places(&standby));
 
+        // a model that was stopped, and a client's key that is for every model since
+        c.authority.keep_models("one of them").unwrap();
+        c.authority.widen_client_token(&token).unwrap();
         // a machine revoked, and the coordinator's own certificate renewed
         let certificate = |a: &Authority| a.identity().member.certificate.clone();
         c.authority.revoke(c.nodes[2]).unwrap();
@@ -829,6 +860,12 @@ mod tests {
         let bytes = copy_of(&mut c, &crate::hash(&bytes)).unwrap();
         standby.hold(&Copy::read(&bytes).unwrap()).unwrap();
         assert_eq!(certificate(&standby), certificate(&c.authority));
+        assert_eq!(standby.models().unwrap().as_deref(), Some("one of them"));
+        let later = Scope {
+            model: starlings_protocol::byte_digest(b"a later model"),
+            action: Action::Infer,
+        };
+        assert_eq!(standby.with_client_access(&token, &later, || 7), Ok(7));
         let state = standby.access.lock().unwrap();
         assert_eq!(state.registry.as_ref().unwrap().machines, 2);
         assert_eq!(state.registry.as_ref().unwrap().notice, Some(notice));

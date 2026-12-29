@@ -1205,7 +1205,7 @@ pub(super) fn hub_name(model: &Path) -> Option<[String; 2]> {
     (snapshots.file_name()? == "snapshots" && hub_ok(&hub)).then_some(hub)
 }
 /// Whether another machine's word is a model's name and revision: it becomes a path here.
-fn hub_ok([name, revision]: &[String; 2]) -> bool {
+pub(super) fn hub_ok([name, revision]: &[String; 2]) -> bool {
     let part = |p: &str| {
         (1..=96).contains(&p.len())
             && !p.starts_with(['.', '-'])

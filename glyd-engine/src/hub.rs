@@ -75,6 +75,25 @@ fn other(e: impl std::fmt::Display) -> HubError {
     HubError::Other(e.to_string())
 }
 
+/// What a revision may be, in words.
+pub const REVISION: &str = "a commit of 40 hex digits, or the name of a branch or a tag (letters, digits, '.', '_', '-', with '/' between its parts)";
+
+/// Whether `revision` is one: it becomes a part of the Hub's address, and a path below `refs/` in the cache. No part of a name is empty, `.` or `..`, or
+/// begins with `-`; a commit is such a name too.
+pub fn is_revision(revision: &str) -> bool {
+    let part = |p: &str| !["", ".", ".."].contains(&p) && !p.starts_with('-') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    revision.split('/').all(part)
+}
+
+fn revision_checked(revision: &str) -> Res<&str> {
+    is_revision(revision).then_some(revision).ok_or_else(|| other(format!("{revision:?} is no revision: {REVISION}")))
+}
+
+/// `revision` as the one part of the Hub's address that it is there: a name's `/` as %2F.
+fn revision_in_address(revision: &str) -> Res<String> {
+    Ok(revision_checked(revision)?.replace('/', "%2F"))
+}
+
 /// A file of a repo as the Hub lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -479,7 +498,7 @@ impl Hub {
 
     /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for.
     pub fn list(&self, repo: &str, revision: &str) -> Res<Remote> {
-        let v = self.json(&format!("{}/api/models/{repo}/revision/{revision}?blobs=true", self.endpoint))?;
+        let v = self.json(&format!("{}/api/models/{repo}/revision/{}?blobs=true", self.endpoint, revision_in_address(revision)?))?;
         let commit = v.get("sha").and_then(Value::as_str).ok_or_else(|| other(format!("{repo}: the Hub named no commit")))?.to_string();
         let mut files = Vec::new();
         for f in v.get("siblings").and_then(Value::as_array).unwrap_or(&[]) {
@@ -522,7 +541,7 @@ impl Hub {
 
     /// A small file of a repo as text (config.json of the model's main branch, to see what it is before anything is downloaded).
     pub fn text(&self, repo: &str, revision: &str, path: &str) -> Res<String> {
-        let mut r = self.get(&format!("{}/{repo}/resolve/{revision}/{path}", self.endpoint), None)?;
+        let mut r = self.get(&format!("{}/{repo}/resolve/{}/{path}", self.endpoint, revision_in_address(revision)?), None)?;
         let s = r.status().as_u16();
         if matches!(s, 401 | 403 | 404) {
             return Err(HubError::Denied(s));
@@ -621,10 +640,11 @@ impl Hub {
 
     /// Records the commit under the name it was asked by (`refs/main`), which is what makes the snapshot the one a lookup by name finds: after the whole set of files is in, not before.
     pub fn pin(&self, remote: &Remote) -> Res<()> {
-        if remote.revision != remote.commit {
-            let refs = self.repo_dir(&remote.repo).join("refs");
-            own_dirs(&refs).map_err(other)?;
-            std::fs::write(refs.join(&remote.revision), &remote.commit).map_err(other)?;
+        let name = revision_checked(&remote.revision)?;
+        if name != remote.commit {
+            let at = self.repo_dir(&remote.repo).join("refs").join(name);
+            own_dirs(at.parent().unwrap()).map_err(other)?;
+            std::fs::write(at, &remote.commit).map_err(other)?;
         }
         Ok(())
     }
@@ -1585,7 +1605,11 @@ pub(crate) mod tests {
             // (the Hub's answer to a gated repo's file the token cannot reach: X-Error-Code GatedRepo, 401 without a token and 403 with one)
             let code = if auth { "403 Forbidden" } else { "401 Unauthorized" };
             reply(&mut s, code, "X-Error-Code: GatedRepo\r\n", b"Access to model org/model is restricted.");
-        } else if path.starts_with("/api/models/org/model/revision/main") {
+        } else if path.strip_prefix("/api/models/org/model/revision/").is_some_and(|r| {
+            // (a revision is one part of the address, so a name's `/` comes as %2F)
+            let r = r.split('?').next().unwrap();
+            ["main", "v1.0", "refs%2Fpr%2F1"].contains(&r) || r == "c".repeat(40)
+        }) {
             // (a file named `.parameters` is not the repo's: its text is what the listing says of the safetensors' dtypes, BF16 where there is none)
             let params = find(".parameters").map_or_else(|| "{\"BF16\":1000}".to_string(), |b| String::from_utf8_lossy(&b).into_owned());
             let sibs: Vec<String> = mock
@@ -1655,6 +1679,43 @@ pub(crate) mod tests {
         } else {
             reply(&mut s, "404 Not Found", "", b"");
         }
+    }
+
+    /// A revision is a commit, a branch or a tag: nothing else is asked for or becomes a path, and a name with a `/` is asked for and kept whole.
+    #[test]
+    fn a_revision_is_a_commit_a_branch_or_a_tag() {
+        let (m, hub, dir) = mock();
+        let at = dir.join("models--org--model");
+        let commit = "c".repeat(40);
+        let main = hub.list("org/model", "main").unwrap();
+        m.log.lock().unwrap().clear();
+        let mut wrong = Vec::new();
+        for bad in ["../x", "/x", "a//b", "-x", "a/./b", "a/-b", "a/", "", "..", "a b", "a?b", "a%2Fb", "a\\b", "é", "main\n"] {
+            if hub.list("org/model", bad).is_ok() || hub.text("org/model", bad, "config.json").is_ok() || !m.log.lock().unwrap().is_empty() {
+                wrong.push(format!("{bad:?} is asked for: {:?}", m.log.lock().unwrap().iter().map(|l| &l.0).collect::<Vec<_>>()));
+                m.log.lock().unwrap().clear();
+            }
+            if hub.pin(&Remote { revision: bad.into(), ..main.clone() }).is_ok() {
+                wrong.push(format!("{bad:?} is pinned"));
+            }
+            for made in [at.join("x"), at.join("refs/a"), at.join("refs/-x")] {
+                if made.exists() {
+                    wrong.push(format!("{bad:?} made {}", made.display()));
+                    let _ = if made.is_dir() { std::fs::remove_dir_all(&made) } else { std::fs::remove_file(&made) };
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for good in ["main", "v1.0", "refs/pr/1"] {
+            let remote = hub.list("org/model", good).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!((&*remote.revision, &*remote.commit), (good, &*commit));
+            hub.pin(&remote).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(std::fs::read_to_string(at.join("refs").join(good)).unwrap(), commit);
+        }
+        // (a commit is no name: it has no file under refs/)
+        hub.pin(&hub.list("org/model", &commit).unwrap()).unwrap();
+        assert!(!at.join("refs").join(&commit).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn mock() -> (Mock, Hub, PathBuf) {
