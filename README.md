@@ -28,7 +28,7 @@
 
 Glyd is an open-source inference engine for large language models, written in Rust with its own CUDA kernels. It
 compresses a model's weights, losslessly or at a lossy level you choose, plans the model to the GPUs, RAM
-and disk you have, and serves it with OpenAI-, Anthropic- and Ollama-compatible APIs. One program, no Python.
+and disk you have, and serves it with OpenAI-, Anthropic- and Ollama-compatible APIs.
 
 ## Get started
 

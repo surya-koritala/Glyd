@@ -27,18 +27,18 @@ index 5e3819a..9182660 100644
 -  "grey-1000": "#242424ff",
 -  "grey-1100": "#161616ff",
 -  "grey-1200": "#080808ff",
-+  "grey-100": "#fafaf8ff",
-+  "grey-200": "#f3f3f5ff",
-+  "grey-300": "#e9e9ecff",
-+  "grey-400": "#d9d9deff",
-+  "grey-500": "#a9a9b2ff",
-+  "grey-600": "#7d7d87ff",
-+  "grey-700": "#5c5c66ff",
-+  "grey-800": "#36363eff",
-+  "grey-900": "#29292fff",
-+  "grey-1000": "#1d1d21ff",
-+  "grey-1100": "#16161aff",
-+  "grey-1200": "#0e0e11ff",
++  "grey-100": "#f4f6f5ff",
++  "grey-200": "#eef0efff",
++  "grey-300": "#e3e6e5ff",
++  "grey-400": "#cdd2d1ff",
++  "grey-500": "#a3aeabff",
++  "grey-600": "#737b79ff",
++  "grey-700": "#545c5aff",
++  "grey-800": "#2c3533ff",
++  "grey-900": "#1f2726ff",
++  "grey-1000": "#161d1cff",
++  "grey-1100": "#0b0f0fff",
++  "grey-1200": "#070909ff",
    "alpha-dark-100": "#000000ff",
    "alpha-dark-90": "#000000e5",
    "alpha-dark-80": "#000000cc",
@@ -48,16 +48,16 @@ index 5e3819a..9182660 100644
    "cyan-1200": "#00353fff",
 -  "blue-100": "#f5f8ffff",
 -  "blue-200": "#ecf1feff",
-+  "blue-100": "#f6f8ffff",
-+  "blue-200": "#edf0fdff",
++  "blue-100": "#f6faf9ff",
++  "blue-200": "#e3f4efff",
    "blue-300": "#c3d4fdff",
    "blue-400": "#a2bcffff",
 -  "blue-500": "#7698fdff",
 -  "blue-600": "#3b5cf6ff",
 -  "blue-700": "#0b34f4ff",
-+  "blue-500": "#7499ffff",
-+  "blue-600": "#2445e6ff",
-+  "blue-700": "#1c38c0ff",
++  "blue-500": "#7ccdb9ff",
++  "blue-600": "#0a7463ff",
++  "blue-700": "#085c4fff",
    "blue-800": "#3250dfff",
    "blue-900": "#2c47c8ff",
    "blue-1000": "#263fa9ff",
@@ -68,9 +68,9 @@ index 5e3819a..9182660 100644
 -  "overlay-simple-tab-active-scrim": "#fafafa00",
 -  "overlay-simple-tab-hover-scrim": "#eeeeee00",
 -  "overlay-simple-tab-scrim": "#fafafa00",
-+  "overlay-simple-tab-active-scrim": "#fafaf800",
-+  "overlay-simple-tab-hover-scrim": "#e9e9ec00",
-+  "overlay-simple-tab-scrim": "#fafaf800",
++  "overlay-simple-tab-active-scrim": "#f4f6f500",
++  "overlay-simple-tab-hover-scrim": "#e3e6e500",
++  "overlay-simple-tab-scrim": "#f4f6f500",
    "state-bg-danger": "red-100",
    "state-bg-info": "blue-200",
    "state-bg-success": "green-100",
@@ -95,9 +95,9 @@ index 5e3819a..9182660 100644
 -  "overlay-simple-tab-active-scrim": "#24242400",
 -  "overlay-simple-tab-hover-scrim": "#3a3a3a00",
 -  "overlay-simple-tab-scrim": "#08080800",
-+  "overlay-simple-tab-active-scrim": "#1d1d2100",
-+  "overlay-simple-tab-hover-scrim": "#36363e00",
-+  "overlay-simple-tab-scrim": "#0e0e1100",
++  "overlay-simple-tab-active-scrim": "#161d1c00",
++  "overlay-simple-tab-hover-scrim": "#2c353300",
++  "overlay-simple-tab-scrim": "#07090900",
    "state-bg-danger": "red-1200",
    "state-bg-info": "blue-1200",
    "state-bg-success": "green-1200",
@@ -130,21 +130,21 @@ index 2b893a0..cac527c 100644
 -   "text-base": "#6f6f6fff",
 -   "text-weak": "#8f8f8fff",
 -   "background-stronger": "#fcfcfcff",
-+   "text-stronger": "#16161aff",
-+   "text-strong": "#16161aff",
-+   "text-base": "#5c5c66ff",
-+   "text-weak": "#7d7d87ff",
-+   "background-stronger": "#fafaf8ff",
++   "text-stronger": "#0b0f0fff",
++   "text-strong": "#0b0f0fff",
++   "text-base": "#545c5aff",
++   "text-weak": "#737b79ff",
++   "background-stronger": "#f4f6f5ff",
     "surface-raised-stronger-non-alpha": "#ffffffff",
 -   "surface-raised-base-hover": "#edededff",
 -   "icon-base": "#8f8f8fff",
 -   "icon-weak-base": "#c7c7c7ff",
-+   "surface-raised-base-hover": "#e9e9ecff",
-+   "icon-base": "#7d7d87ff",
-+   "icon-weak-base": "#d9d9deff",
++   "surface-raised-base-hover": "#e3e6e5ff",
++   "icon-base": "#737b79ff",
++   "icon-weak-base": "#cdd2d1ff",
     "icon-warning-base": "#f9b13fff",
 -   "icon-interactive-base": "#054dfdff",
-+   "icon-interactive-base": "#2445e6ff",
++   "icon-interactive-base": "#0a7463ff",
     "syntax-comment": "#5c5c5cff",
     "syntax-string": "#198b43ff",
     "syntax-keyword": "#c83d8bff",
@@ -155,12 +155,12 @@ index 2b893a0..cac527c 100644
 -   "syntax-punctuation": "#6f6f6fff",
 -   "syntax-operator": "#6f6f6fff",
 -   "syntax-regexp": "#6f6f6fff",
-+   "syntax-punctuation": "#5c5c66ff",
-+   "syntax-operator": "#5c5c66ff",
-+   "syntax-regexp": "#5c5c66ff",
++   "syntax-punctuation": "#545c5aff",
++   "syntax-operator": "#545c5aff",
++   "syntax-regexp": "#545c5aff",
     "syntax-info": "#8c1896ff",
 -   "syntax-variable": "#171717ff",
-+   "syntax-variable": "#16161aff",
++   "syntax-variable": "#0b0f0fff",
     "syntax-diff-add": "#198b43ff",
     "syntax-diff-delete": "#b82d35ff"
    },
@@ -174,18 +174,18 @@ index 2b893a0..cac527c 100644
 -   "surface-raised-base-hover": "#282828ff",
 -   "icon-base": "#7e7e7eff",
 -   "icon-weak-base": "#343434ff",
-+   "text-stronger": "#fafaf8ff",
-+   "text-strong": "#fafaf8ff",
-+   "text-base": "#a9a9b2ff",
-+   "text-weak": "#7d7d87ff",
-+   "background-stronger": "#16161aff",
-+   "surface-raised-stronger-non-alpha": "#1d1d21ff",
-+   "surface-raised-base-hover": "#29292fff",
-+   "icon-base": "#7d7d87ff",
-+   "icon-weak-base": "#36363eff",
++   "text-stronger": "#f4f6f5ff",
++   "text-strong": "#f4f6f5ff",
++   "text-base": "#a3aeabff",
++   "text-weak": "#737b79ff",
++   "background-stronger": "#0b0f0fff",
++   "surface-raised-stronger-non-alpha": "#161d1cff",
++   "surface-raised-base-hover": "#1f2726ff",
++   "icon-base": "#737b79ff",
++   "icon-weak-base": "#2c3533ff",
     "icon-warning-base": "#c78b05ff",
 -   "icon-interactive-base": "#1456f7ff",
-+   "icon-interactive-base": "#7499ffff",
++   "icon-interactive-base": "#7ccdb9ff",
     "syntax-comment": "#aeaeaeff",
     "syntax-string": "#96e3a6ff",
     "syntax-keyword": "#f799c6ff",
@@ -196,12 +196,12 @@ index 2b893a0..cac527c 100644
 -   "syntax-punctuation": "#707070ff",
 -   "syntax-operator": "#707070ff",
 -   "syntax-regexp": "#a0a0a0ff",
-+   "syntax-punctuation": "#7d7d87ff",
-+   "syntax-operator": "#7d7d87ff",
-+   "syntax-regexp": "#a9a9b2ff",
++   "syntax-punctuation": "#737b79ff",
++   "syntax-operator": "#737b79ff",
++   "syntax-regexp": "#a3aeabff",
     "syntax-info": "#facffeff",
 -   "syntax-variable": "#edededff",
-+   "syntax-variable": "#fafaf8ff",
++   "syntax-variable": "#f4f6f5ff",
     "syntax-diff-add": "#6bd586ff",
     "syntax-diff-delete": "#f17471ff"
    }
@@ -232,7 +232,7 @@ index 724830f..09b2919 100644
  const REDEEM_MAX_BYTES = 65536;
  const VALID_PAIR_CODE = /^[A-Za-z0-9_-]+$/;
 -const THEME_COLORS = { light: '#fafafa', dark: '#080808' };
-+const THEME_COLORS = { light: '#fafaf8', dark: '#0e0e11' };
++const THEME_COLORS = { light: '#f4f6f5', dark: '#070909' };
  const THEME_KEYS = new Set([
    'opencode.global.dat:rune.settings',
    'opencode.global.dat:theme',
@@ -246,8 +246,8 @@ index ddbbd44..bc7abeb 100644
  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
 -<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa">
 -<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#080808">
-+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafaf8">
-+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0e0e11">
++<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6f5">
++<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#070909">
  <meta name="mobile-web-app-capable" content="yes">
  <meta name="apple-mobile-web-app-capable" content="yes">
  <meta name="apple-mobile-web-app-title" content="OpenCode">
@@ -258,19 +258,19 @@ index ddbbd44..bc7abeb 100644
 -    --bg-deep: #fafafa;
 -    --bg-surface: #fcfcfc;
 -    --border: #e5e5e5;
-+    --bg-deep: #fafaf8;
++    --bg-deep: #f4f6f5;
 +    --bg-surface: #ffffff;
-+    --border: #e9e9ec;
++    --border: #e3e6e5;
      --sk-ink: rgba(23, 23, 23, 0.065);
      --sk-ink-soft: rgba(23, 23, 23, 0.035);
 -    --fg: #171717;
 -    --fg-muted: #6f6f6f;
 -    --contrast-bg: #171717;
 -    --contrast-fg: #fafafa;
-+    --fg: #16161a;
-+    --fg-muted: #5c5c66;
-+    --contrast-bg: #16161a;
-+    --contrast-fg: #fafaf8;
++    --fg: #0b0f0f;
++    --fg-muted: #545c5a;
++    --contrast-bg: #0b0f0f;
++    --contrast-fg: #f4f6f5;
      --shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
    }
    @media (prefers-color-scheme: dark) {
@@ -279,19 +279,19 @@ index ddbbd44..bc7abeb 100644
 -      --bg-deep: #080808;
 -      --bg-surface: #151515;
 -      --border: #262626;
-+      --bg-deep: #0e0e11;
-+      --bg-surface: #16161a;
-+      --border: #29292f;
++      --bg-deep: #070909;
++      --bg-surface: #0b0f0f;
++      --border: #1f2726;
        --sk-ink: rgba(237, 237, 237, 0.075);
        --sk-ink-soft: rgba(237, 237, 237, 0.04);
 -      --fg: #ededed;
 -      --fg-muted: #a0a0a0;
 -      --contrast-bg: #ededed;
 -      --contrast-fg: #080808;
-+      --fg: #fafaf8;
-+      --fg-muted: #a9a9b2;
-+      --contrast-bg: #fafaf8;
-+      --contrast-fg: #0e0e11;
++      --fg: #f4f6f5;
++      --fg-muted: #a3aeab;
++      --contrast-bg: #f4f6f5;
++      --contrast-fg: #070909;
        --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
      }
    }
@@ -300,19 +300,19 @@ index ddbbd44..bc7abeb 100644
 -    --bg-deep: #080808;
 -    --bg-surface: #151515;
 -    --border: #262626;
-+    --bg-deep: #0e0e11;
-+    --bg-surface: #16161a;
-+    --border: #29292f;
++    --bg-deep: #070909;
++    --bg-surface: #0b0f0f;
++    --border: #1f2726;
      --sk-ink: rgba(237, 237, 237, 0.075);
      --sk-ink-soft: rgba(237, 237, 237, 0.04);
 -    --fg: #ededed;
 -    --fg-muted: #a0a0a0;
 -    --contrast-bg: #ededed;
 -    --contrast-fg: #080808;
-+    --fg: #fafaf8;
-+    --fg-muted: #a9a9b2;
-+    --contrast-bg: #fafaf8;
-+    --contrast-fg: #0e0e11;
++    --fg: #f4f6f5;
++    --fg-muted: #a3aeab;
++    --contrast-bg: #f4f6f5;
++    --contrast-fg: #070909;
      --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
    }
    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; }
@@ -322,7 +322,7 @@ index 14f60a9..72bac9d 100644
 +++ b/packages/desktop/apps/web/pwa/manifest.webmanifest
 @@ -1 +1 @@
 -{"id":"./","name":"OpenCode","short_name":"OpenCode","start_url":"./","scope":"./","display":"standalone","display_override":["standalone","minimal-ui"],"orientation":"any","background_color":"#fafafa","theme_color":"#fafafa","user_preferences":{"color_scheme_dark":{"background_color":"#080808","theme_color":"#080808"}},"shortcuts":[{"name":"New session","short_name":"New","url":"./"}],"icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"icons/maskable-192.png","sizes":"192x192","type":"image/png","purpose":"maskable"},{"src":"icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"icons/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
-+{"id":"./","name":"OpenCode","short_name":"OpenCode","start_url":"./","scope":"./","display":"standalone","display_override":["standalone","minimal-ui"],"orientation":"any","background_color":"#fafaf8","theme_color":"#fafaf8","user_preferences":{"color_scheme_dark":{"background_color":"#0e0e11","theme_color":"#0e0e11"}},"shortcuts":[{"name":"New session","short_name":"New","url":"./"}],"icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"icons/maskable-192.png","sizes":"192x192","type":"image/png","purpose":"maskable"},{"src":"icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"icons/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
++{"id":"./","name":"OpenCode","short_name":"OpenCode","start_url":"./","scope":"./","display":"standalone","display_override":["standalone","minimal-ui"],"orientation":"any","background_color":"#f4f6f5","theme_color":"#f4f6f5","user_preferences":{"color_scheme_dark":{"background_color":"#070909","theme_color":"#070909"}},"shortcuts":[{"name":"New session","short_name":"New","url":"./"}],"icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"icons/maskable-192.png","sizes":"192x192","type":"image/png","purpose":"maskable"},{"src":"icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"icons/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
 diff --git a/packages/desktop/crates/opencode-ui/build_themes.rs b/packages/desktop/crates/opencode-ui/build_themes.rs
 index 2129140..c044605 100644
 --- a/packages/desktop/crates/opencode-ui/build_themes.rs
@@ -345,7 +345,7 @@ index 30539d4..665ba9b 100644
      swatch(206, 8, band(0x011627, 0x0c2436, 0x183042, 0x82aaff, 0xf78c6c), band(0xe0dfe7, 0xefeff5, 0xd8d8df, 0x4876d6, 0xaa0982)), // nightowl
      swatch(214, 4, band(0x2e3440, 0x363c48, 0x3d434f, 0x88c0d0, 0xd57780), band(0xdcdfe5, 0xeceff4, 0xd4d7de, 0x5e81ac, 0xbf616a)), // nord
 -    swatch(218, 4, band(0x161616, 0x242424, 0x2e2e2e, 0xe4e5e9, 0x3b5cf6), band(0xf2f2f2, 0xffffff, 0xeeeeee, 0x034cff, 0x171717)), // oc-2
-+    swatch(218, 4, band(0x16161a, 0x29292f, 0x36363e, 0xfafaf8, 0x7499ff), band(0xf3f3f5, 0xffffff, 0xe9e9ec, 0x2445e6, 0x16161a)), // oc-2
++    swatch(218, 4, band(0x0b0f0f, 0x1f2726, 0x2c3533, 0xf4f6f5, 0x7ccdb9), band(0xeef0ef, 0xffffff, 0xe3e6e5, 0x0a7463, 0x0b0f0f)), // oc-2
      swatch(222, 8, band(0x282c34, 0x32363e, 0x393e46, 0x61afef, 0x56b6c2), band(0xe9eaed, 0xf9fafd, 0xe1e2e5, 0x4078f2, 0x0184bc)), // one-dark
      swatch(230, 10, band(0x1e222a, 0x292d36, 0x333740, 0x61afef, 0xe06c75), band(0xe4e6eb, 0xf4f6fa, 0xdcdee3, 0x4d85f9, 0xd85462)), // onedarkpro
      swatch(240, 4, band(0x0a0a0a, 0x171717, 0x212121, 0xec5b2b, 0xfff7f1), band(0xefefef, 0xffffff, 0xe7e7e7, 0xec5b2b, 0xc94d24)), // orng

@@ -4,15 +4,15 @@ import glyd from "./assets/v2/glyd.json" with { type: "json" }
 
 type BothModes = ThemeDocument & { readonly light: ModeDefinition; readonly dark: ModeDefinition }
 
-/** The blues of a terminal of 256 colours: ones it has. (The nearest it would find itself for the dark ground's blue is a violet.) */
-const blues = {
-  dark: { "200": "#afafd7", "300": "#8787af", "400": "#5f87ff", "500": "#5f5fd7", "600": "#00005f" },
-  light: { "200": "#5f5f87", "300": "#8787af", "400": "#005fd7", "500": "#87afff", "600": "#d7d7ff" },
+/** The greens of a terminal of 256 colours: ones it has. They stand under the theme's name "blue", its form's name for the accent. */
+const greens = {
+  dark: { "200": "#afd7d7", "300": "#5f8787", "400": "#5fd7af", "500": "#00875f", "600": "#005f5f" },
+  light: { "200": "#5f8787", "300": "#87afaf", "400": "#00875f", "500": "#5fd7af", "600": "#d7ffd7" },
 }
 const withFew = {
   ...glyd,
-  dark: { ...glyd.dark, hue: { ...glyd.dark.hue, blue: { ...glyd.dark.hue.blue, ...blues.dark } } },
-  light: { ...glyd.light, hue: { ...glyd.light.hue, blue: { ...glyd.light.hue.blue, ...blues.light } } },
+  dark: { ...glyd.dark, hue: { ...glyd.dark.hue, blue: { ...glyd.dark.hue.blue, ...greens.dark } } },
+  light: { ...glyd.light, hue: { ...glyd.light.hue, blue: { ...glyd.light.hue.blue, ...greens.light } } },
 }
 
 let fewColours = false
