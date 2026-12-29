@@ -258,7 +258,7 @@ jobs:
     name: CLI ${{ matrix.name }}
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    timeout-minutes: 60
+    timeout-minutes: 120  # (GitHub's Mac takes about an hour)
     permissions:
       contents: read
     strategy:

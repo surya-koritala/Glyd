@@ -35,6 +35,7 @@ Windows 10 and 11 were not run, nor a GeForce card on Windows.
   that change has unit tests and has not run on a Mac.
 - **The first try on Windows** ended while the 18.5 GB model loaded: `memory allocation of 319291392 bytes failed`. Windows counts what a program takes of the graphics
   card against RAM and the page file together, and this machine's page file could not grow, because its disk had been made larger since Windows started. After a restart the
-  same steps passed. A PC with a small page file of a fixed size can end the same way: leave the page file on automatic.
+  same steps passed. With the page file fixed at 4 GB it
+  ended the same way again: leave the page file on automatic.
 - **The background service on Windows** did not start: it starts when somebody logs on at the desktop, and this machine was reached over SSH alone. Such a logon has not been run.
 - **Scores beside Linux's**: not compared. One model's scoring needs more RAM than the Windows machine has, and the others had no scores from Linux to stand beside.
