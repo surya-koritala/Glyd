@@ -1300,6 +1300,45 @@ fn write_safetensors(f: &File, outs: &[Out], out: &Path, lossy: bool) -> Done<()
     w.flush().map_err(io)
 }
 
+/// What a run reads of a GGUF file before its weights are decoded (`taken`).
+struct Taken {
+    row: &'static gguf_arch::Row,
+    config: String,
+    outs: Vec<Out>,
+    tokenizer: String,
+    tokenizer_config: String,
+}
+
+/// The file `f`, named `file` in a refusal, as the engine takes it, or the refusal a run gives for it: its architecture, its tensors' types, a family the
+/// engine runs, its tokenizer. (A model the engine does not run is refused here, not once its weights are decoded, which is minutes and tens of gigabytes.)
+fn taken(f: &File, file: &str) -> Done<Taken> {
+    let g = &f.gguf;
+    let row = gguf_arch::row_for(g)?;
+    let q = unsupported_types(g);
+    if !q.is_empty() {
+        return Err(quantized_refusal(file, &q));
+    }
+    let (_, cfg, outs) = read(g, &|t| floats(t.ty, f.data(t).ok()?))?;
+    let config = pretty(&cfg);
+    crate::support::family(&config, file)?;
+    let (tokenizer, tokenizer_config) = crate::gguf_tok::files(g)?;
+    Ok(Taken { row, config, outs, tokenizer, tokenizer_config })
+}
+
+/// Why a run refuses the GGUF file at `path`, in its own words (`taken`); None for a file it takes. Nothing is written.
+pub fn refused(path: &Path) -> Option<String> {
+    let name = path.file_name().map(|n| shown_name(&n.to_string_lossy())).unwrap_or_default();
+    File::open(path).map_err(Refusal::from).and_then(|f| taken(&f, &name)).err().map(|r| r.what)
+}
+
+/// A file's name as lines and folders say it: a blob of Ollama's store (`sha256-` and 64 digits) by its first twelve, another file's as it is.
+fn shown_name(name: &str) -> String {
+    match name.strip_prefix("sha256-") {
+        Some(hex) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => name[..19].to_string(),
+        _ => name.to_string(),
+    }
+}
+
 /// The Hugging Face directory of the GGUF file at `path`, made under `root` where it is not there (named by the file's name and a key of its header, so that a changed file is a new
 /// directory): config.json, generation_config.json, tokenizer.json, tokenizer_config.json and model.safetensors. A model of another architecture, or a quantized one, is refused before
 /// anything is written.
@@ -1308,19 +1347,12 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let g = &f.gguf;
     let first = f.path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     // (a split's name is its parts' without their numbers)
+    let recorded_file = split_of(&first).map_or(first.clone(), |(prefix, _, m)| format!("{prefix}.gguf ({m} parts)"));
+    let first = shown_name(&first);
     let file = split_of(&first).map_or(first.clone(), |(prefix, _, m)| format!("{prefix}.gguf ({m} parts)"));
-    let row = gguf_arch::row_for(g)?;
-    let q = unsupported_types(g);
-    if !q.is_empty() {
-        return Err(quantized_refusal(&file, &q));
-    }
+    let Taken { row, config, outs, tokenizer, tokenizer_config } = taken(&f, &file)?;
     let lossy = quantized(g);
-    let (_, cfg, outs) = read(g, &|t| floats(t.ty, f.data(t).ok()?))?;
-    let config = pretty(&cfg);
-    // (a model the engine does not run is refused here, not once its weights are decoded, which is minutes and tens of gigabytes)
-    crate::support::family(&config, &file)?;
     sampling_said(g).iter().for_each(|l| log(l));
-    let (tokenizer, tokenizer_config) = crate::gguf_tok::files(g)?;
     let mut h = Sha256::new();
     // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
     h.update(gguf_arch::VERSION.as_bytes());
@@ -1331,7 +1363,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let dir = root.join(format!("{stem}-{key}"));
     // (the directory is the file's own while its length and modification time are the ones it was made from: the key is the header's, which a rewrite of the weights in place leaves as it was)
     let (size, stamp) = f.stamp();
-    let mut source = vec![("file".into(), J::String(file.clone())), ("size".into(), J::Number(size.to_string())), ("files".into(), J::String(stamp))];
+    let mut source = vec![("file".into(), J::String(recorded_file)), ("size".into(), J::Number(size.to_string())), ("files".into(), J::String(stamp))];
     if let Some(types) = &lossy {
         source.push(("quantized".into(), J::String(types.clone())));
         log(&quantized_said(&file, types));
@@ -1665,12 +1697,17 @@ fn pinned(cache: &Path, repo: &str) -> Option<PathBuf> {
 /// `resolve` with the engine's cache `cache`, the Hub's cache `hub_cache` and the Hub `hub` (the environment's, or a test's: made only where it is asked);
 /// `offline`: nothing is asked of the network.
 fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cache: &Path, hub: &dyn Fn() -> Hub, offline: bool) -> Done<Option<String>> {
-    let (path, level) = split_level(model);
+    // (a model of Ollama's store, by its name there: the file its manifest names, read where it is)
+    let blob = if crate::others::is_ollama(model) { Some(crate::others::ollama_model(model)?) } else { None };
+    let (path, level) = blob.as_ref().map_or_else(|| split_level(model), |(p, level)| (p.as_str(), *level));
+    if blob.is_some() {
+        log(&format!("glyd: {model} is read from Ollama's folder ({}), which stays as it is", crate::os::tilde(Path::new(path))));
+    }
     let (path, want) = if Path::new(path).exists() { (path, None) } else { split_quant(path) };
     let made = |p: &Path, repo: Option<&str>| -> Done<Option<String>> {
         let dir = if plan {
             let f = File::open(p)?;
-            let label = f.path.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
+            let label = f.path.file_name().map_or_else(|| "model".into(), |n| shown_name(&n.to_string_lossy()));
             let dir = plan_dir_of(&f.gguf, &label, repo, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?;
             if let Some(types) = quantized(&f.gguf) {
                 log(&quantized_said(&label, &types));
@@ -1683,7 +1720,7 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
         Ok(Some(format!("{}{level}", dir.display())))
     };
     let p = Path::new(path);
-    if p.is_file() && path.to_ascii_lowercase().ends_with(".gguf") {
+    if p.is_file() && (blob.is_some() || path.to_ascii_lowercase().ends_with(".gguf")) {
         return made(p, None);
     }
     if p.is_dir() {
@@ -1831,7 +1868,7 @@ pub fn resolve_args(a: &mut Args) -> Option<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A GGUF file's bytes: `meta` the key-value pairs (already encoded), `tensors` (name, ne, type, data) with their data after the header.
@@ -1923,7 +1960,7 @@ mod tests {
     }
 
     /// A one-layer Qwen3 of hidden 4 (2 heads of 2, one kv head), a vocabulary of the 256 bytes (as the GPT-2 byte-to-unicode map spells them), `<|im_start|>`, `<|im_end|>` and `<think>`.
-    fn tiny_qwen3(weights: u32, norm: u32) -> Vec<u8> {
+    pub(crate) fn tiny_qwen3(weights: u32, norm: u32) -> Vec<u8> {
         tiny_parts(weights, norm, 1).remove(0)
     }
 
@@ -3396,5 +3433,20 @@ mod tests {
         assert!(!m.log.lock().unwrap().iter().any(|(p, ..)| p.starts_with("/store/")));
         let _ = std::fs::remove_dir_all(&hub_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A blob of Ollama's store has no `.gguf` in its name: a folder and a line say its first digits, and the copy's record its whole name (glyd rm finds it by that).
+    #[test]
+    fn a_blob_is_decoded_under_a_short_name() {
+        let d = std::env::temp_dir().join(format!("glyd-gguf-blob-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let name = format!("sha256-{}", "0123456789abcdef".repeat(4));
+        std::fs::write(d.join(&name), tiny_qwen3(BF16, F32)).unwrap();
+        let made = materialize(&d.join(&name), &d.join("gguf"), &|_| {}).unwrap();
+        let folder = made.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(folder.starts_with("sha256-0123456789ab-") && folder.len() < 40, "{folder}");
+        assert!(std::fs::read_to_string(made.join("gguf-source.json")).unwrap().contains(&name));
+        assert_eq!(refused(&d.join(&name)), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

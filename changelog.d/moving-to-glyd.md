@@ -1,0 +1,2 @@
+- `glyd ls` lists the models that Ollama, LM Studio and llama.cpp keep on this computer, each with what to type for it or the reason Glyd does not run it, and `glyd run ollama:MODEL` (`serve`, `fit`) runs one of Ollama's from its own file, with nothing downloaded. Those programs' files are only read. `glyd ls --json` has them under `others`.
+- The guide has a page each for people who come from Ollama, llama.cpp, LM Studio and vLLM: commands and flags side by side, where the models are, and what has no equivalent.
