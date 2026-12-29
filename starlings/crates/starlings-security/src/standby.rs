@@ -434,8 +434,8 @@ pub enum Duty {
 impl Authority {
     /// The workers `nodes` are to hold a copy of this coordinator from now on: each of their
     /// heartbeats that asks for one is given it where it changed. They can do then all that this
-    /// machine can, so naming them is the operator's to do, and one that was named stays one: it
-    /// has the keys. `here` is the worker on this machine.
+    /// machine can, so naming them is the operator's to do, and one that was named stays one.
+    /// `here` is the worker on this machine.
     pub fn name_standbys(&self, here: NodeId, nodes: &[NodeId]) -> Result<()> {
         let mut state = self.access.lock()?;
         if nodes.is_empty() || nodes.contains(&here) {
