@@ -122,56 +122,80 @@ fn take_away(at: &Path, id: Id) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Before a download into `at`: a folder that is made for it has the word in it that the cluster did,
-/// and which `revision` it brings. One that its user has, or has brought anything into since, is
-/// theirs from here on, whatever the cluster brings beside it.
-fn bring_into(at: &Path, revision: Option<&str>) -> std::io::Result<()> {
-    let mark = at.join(BROUGHT);
-    fs::create_dir_all(at.parent().unwrap_or(at))?;
-    match fs::create_dir(at) {
-        Ok(()) => fs::write(&mark, "")?,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => match mark.is_file() {
-            true if all_brought(at) => (),
-            true => return fs::remove_file(&mark),
-            false => return Ok(()),
-        },
-        Err(e) => return Err(e),
-    }
-    revision.map_or(Ok(()), |rev| marks(&mark, rev, true))
+/// A download into the folder `at`, from before it starts until it is over, however it ends: what is
+/// there of it then is the cluster's. Where this program ends without a word, nothing more is.
+struct Brings {
+    at: PathBuf,
+    /// The one that was asked for, or whichever the Hub has last.
+    revision: Option<String>,
 }
-/// The mark names `revision`, or does not.
-fn marks(mark: &Path, revision: &str, named: bool) -> std::io::Result<()> {
-    let all = fs::read_to_string(mark)?;
-    let others = all.lines().filter(|l| *l != revision);
-    let lines = others.chain(named.then_some(revision));
-    fs::write(mark, lines.map(|l| format!("{l}\n")).collect::<String>())
+impl Brings {
+    /// A folder that is made for it has the word in it that the cluster did. One that its user has,
+    /// or has brought anything into since, is theirs from here on, whatever comes beside it.
+    fn into(at: PathBuf, revision: Option<String>) -> std::io::Result<Self> {
+        let mark = at.join(BROUGHT);
+        fs::create_dir_all(at.parent().unwrap_or(&at))?;
+        match fs::create_dir(&at) {
+            Ok(()) => fs::write(&mark, "")?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => match mark.is_file() {
+                true if all_brought(&at) => marks(&at, |_| false)?,
+                true => fs::remove_file(&mark)?,
+                false => (),
+            },
+            Err(e) => return Err(e),
+        }
+        Ok(Self { at, revision })
+    }
+    fn over(&self) -> std::io::Result<()> {
+        let mark = self.at.join(BROUGHT);
+        if !mark.is_file() {
+            return Ok(());
+        }
+        // (a folder with nothing in it is no model's)
+        if fs::read_dir(&self.at)?.count() == 1 {
+            fs::remove_file(&mark)?;
+            return fs::remove_dir(&self.at);
+        }
+        // (of several that came while none was named, nobody can say whose they are)
+        let named = fs::read_to_string(&mark)?;
+        let new = |name: &str| !named.lines().any(|l| l == name);
+        let came = snapshots(&self.at)?.iter().filter(|n| new(n)).count();
+        marks(&self.at, |name| match &self.revision {
+            Some(rev) => rev == name,
+            None => came == 1,
+        })
+    }
 }
-/// A download into `at` is over. What it did not bring is not the cluster's if it comes later, and a
-/// folder that it left with nothing in it is no model's.
-fn brought(at: &Path, revision: Option<&str>) -> std::io::Result<()> {
+/// The revisions that are in a model's folder, by their names.
+fn snapshots(at: &Path) -> std::io::Result<Vec<String>> {
+    let held = match fs::read_dir(at.join("snapshots")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        held => held?,
+    };
+    held.map(|one| Ok(one?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+/// The mark in the folder `at` names those of its revisions that it named, and those that are `new`
+/// by their names; none that is not there.
+fn marks(at: &Path, new: impl Fn(&str) -> bool) -> std::io::Result<()> {
     let mark = at.join(BROUGHT);
-    if !mark.is_file() {
-        return Ok(());
+    let named = fs::read_to_string(&mark)?;
+    let mut held = snapshots(at)?;
+    held.retain(|name| named.lines().any(|l| l == name) || new(name));
+    fs::write(&mark, held.join("\n"))
+}
+impl Drop for Brings {
+    fn drop(&mut self) {
+        // (where it cannot be written the model stays, whatever is asked)
+        let _ = self.over();
     }
-    if fs::read_dir(at)?.count() == 1 {
-        fs::remove_file(&mark)?;
-        return fs::remove_dir(at);
-    }
-    let here = |rev: &str| at.join("snapshots").join(rev).exists();
-    revision.map_or(Ok(()), |rev| marks(&mark, rev, here(rev)))
 }
 /// Whether all that is in the folder `at` came by the cluster's downloads.
 fn all_brought(at: &Path) -> bool {
     let Ok(all) = fs::read_to_string(at.join(BROUGHT)) else {
         return false;
     };
-    let held = match fs::read_dir(at.join("snapshots")) {
-        Ok(held) => held,
-        Err(e) => return e.kind() == ErrorKind::NotFound,
-    };
-    let is_ours = |name: &std::ffi::OsStr| all.lines().any(|l| name == l);
-    held.into_iter()
-        .all(|one| one.is_ok_and(|one| is_ours(&one.file_name())))
+    snapshots(at).is_ok_and(|held| held.iter().all(|name| all.lines().any(|l| l == name)))
 }
 
 /// A download that runs. It ends with this program, and with this value.
@@ -179,6 +203,8 @@ struct Program {
     child: Child,
     /// The last line that it wrote to its error output, once it closed that.
     last: Receiver<String>,
+    /// (dropped after the program was waited for)
+    _brings: Brings,
 }
 impl Drop for Program {
     fn drop(&mut self) {
@@ -187,11 +213,14 @@ impl Drop for Program {
     }
 }
 impl Program {
-    fn start(engine: &Path, task: &Task) -> Result<Self> {
+    fn start(engine: &Path, task: &Task, at: Option<PathBuf>) -> Result<Self> {
         // (its name and revision are words of the engine's command line: looked at here too)
         if !named(&task.hub) {
             return Err(NO_MODEL.into());
         }
+        let at = at.ok_or("this user has no Hub cache")?;
+        let brings = Brings::into(at.clone(), task.hub.1.clone());
+        let brings = brings.map_err(|e| format!("{}: {e}", at.display()))?;
         let mut command = Command::new(engine);
         command.args(["fetch", &task.hub.0]);
         if let Some(rev) = &task.hub.1 {
@@ -213,7 +242,11 @@ impl Program {
             }
             let _ = say.send(last);
         });
-        Ok(Self { child, last })
+        Ok(Self {
+            child,
+            last,
+            _brings: brings,
+        })
     }
     /// None while it runs; then why it failed, or that it did not.
     fn over(&mut self) -> Option<Option<String>> {
@@ -310,15 +343,6 @@ impl Files {
                 .iter_mut()
                 .find(|(t, _)| self.fetches.runs(t) && t.id == id);
             let held = of.map_or(0, |(task, seen)| {
-                if let Some(at) = folder(cache, &task.hub) {
-                    let last = snapshot(cache, &task.hub);
-                    let last = last.as_deref().and_then(Path::file_name);
-                    let last = last.and_then(|rev| rev.to_str());
-                    // (which one the Hub has last is this download's word where it brought it)
-                    let rev = task.hub.1.as_deref().or(last.filter(|_| why.is_none()));
-                    // (where it cannot be written the model stays, whatever is asked)
-                    let _ = brought(&at, rev);
-                }
                 *seen = measure(cache, task, used);
                 seen.held
             });
@@ -374,13 +398,8 @@ impl Files {
         match step {
             Step::Start(id) => {
                 let Some(task) = task(id) else { return };
-                if let Some(at) = folder(self.cache.as_deref(), &task.hub)
-                    && let Err(e) = bring_into(&at, task.hub.1.as_deref())
-                {
-                    let why = beside::line(&format!("{}: {e}", at.display()));
-                    return self.fetches.ended(id, Some(&why), 0);
-                }
-                match Program::start(engine, task) {
+                let at = folder(self.cache.as_deref(), &task.hub);
+                match Program::start(engine, task, at) {
                     Ok(program) => {
                         println!("DOWNLOADS: {}, as the cluster was asked.", task.hub.0);
                         self.programs.insert(id, program);
@@ -595,41 +614,76 @@ mod tests {
         };
         let kept = |state: State| state.why().contains("not all of it is the cluster's");
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        let (a, b) = (Some(a.as_str()), Some(b.as_str()));
+        let brings = |at: &Path, rev: &str| Brings::into(at.into(), Some(rev.into())).unwrap();
         let [own, _] = model(cache.path(), "org/own", 1000);
-        bring_into(&own, a).unwrap();
-        brought(&own, a).unwrap();
+        drop(brings(&own, &a));
         assert!(kept(delete("org/own")) && own.join("refs/main").is_file());
-        let ours = |name: &str| {
+        let ours = |name: &str, rev: Option<String>| {
             let at = cache.path().join(format!("models--org--{name}"));
-            bring_into(&at, a).unwrap();
+            let brings = Brings::into(at.clone(), rev).unwrap();
             model(cache.path(), &format!("org/{name}"), 1000);
-            brought(&at, a).unwrap();
+            drop(brings);
             at
         };
-        let one = ours("one");
-        assert_eq!((delete("org/one"), one.exists()), (State::Done, false));
+        for rev in [Some(a.clone()), None] {
+            let one = ours("one", rev);
+            assert_eq!((delete("org/one"), one.exists()), (State::Done, false));
+        }
         // (its user brings another revision, and the cluster is asked for that one too)
-        let two = ours("two");
-        fs::create_dir(two.join("snapshots").join(b.unwrap())).unwrap();
+        let two = ours("two", Some(a.clone()));
+        fs::create_dir(two.join("snapshots").join(&b)).unwrap();
         assert!(kept(delete("org/two")));
         for _ in 0..2 {
-            bring_into(&two, b).unwrap();
-            brought(&two, b).unwrap();
+            drop(brings(&two, &b));
             assert!(kept(delete("org/two")) && two.join("refs/main").is_file());
         }
-        // A download that brought nothing, or no model yet, leaves no word for what comes after it.
-        for part in [None, Some("blobs")] {
-            let none = cache.path().join("models--org--none");
-            bring_into(&none, a).unwrap();
-            if let Some(part) = part {
-                fs::create_dir(none.join(part)).unwrap();
+        // (two came while none was named; and one that is gone when its user brings it again)
+        let both = cache.path().join("models--org--both");
+        let unnamed = Brings::into(both.clone(), None).unwrap();
+        model(cache.path(), "org/both", 1000);
+        fs::create_dir(both.join("snapshots").join(&b)).unwrap();
+        drop(unnamed);
+        assert!(kept(delete("org/both")) && both.join("refs/main").is_file());
+        let again = ours("again", Some(a.clone()));
+        fs::remove_dir_all(again.join("snapshots")).unwrap();
+        drop(brings(&again, &a));
+        model(cache.path(), "org/again", 1000);
+        assert!(kept(delete("org/again")) && again.join("refs/main").is_file());
+        // (a download of which nothing was heard again)
+        let lost = cache.path().join("models--org--lost");
+        std::mem::forget(brings(&lost, &a));
+        model(cache.path(), "org/lost", 1000);
+        assert!(kept(delete("org/lost")) && lost.join("refs/main").is_file());
+    }
+    /// A download that was cancelled or never began, or that brought no model yet, leaves no word
+    /// for what its machine's user brings afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_that_brought_nothing_leaves_no_word() {
+        for (engine, part) in [(ENGINE, false), (ENGINE, true), ("/no/such/program", false)] {
+            let cache = tempfile::tempdir().unwrap();
+            let at = cache.path().join("models--org--none");
+            let mut files = Files::new(Some(cache.path().into()), false);
+            let rev = "a".repeat(40);
+            let fetch = Task {
+                files: Some(starlings_protocol::byte_digest(b"others")),
+                hub: ("org/none".into(), Some(rev.clone())),
+                ..task(id(), What::Fetch, "")
+            };
+            let mut turn = |asked: &[Task]| {
+                files.turn(Path::new(engine), asked, |_| Some(false), &[]);
+                files.programs.len()
+            };
+            let runs = turn(&[fetch]);
+            assert_eq!((runs, at.exists()), ((engine == ENGINE).into(), runs == 1));
+            if part {
+                fs::create_dir(at.join("blobs")).unwrap();
             }
-            brought(&none, a).unwrap();
-            assert_eq!(none.exists(), part.is_some());
+            assert_eq!((turn(&[]), at.exists()), (0, part));
             model(cache.path(), "org/none", 1000);
-            assert!(kept(delete("org/none")) && none.join("refs/main").is_file());
-            fs::remove_dir_all(&none).unwrap();
+            let (state, _) = files.follow(&[task(id(), What::Delete, "org/none")], &[]);
+            assert!(state.why().contains("not all of it"), "{state:?}");
+            assert!(at.join("refs/main").is_file());
         }
     }
 
@@ -671,7 +725,10 @@ mod tests {
             assert!(matches!(state, State::Failed { .. }), "{hub:?}: {state:?}");
             assert!(state.why().contains("no model of the Hub"), "{state:?}");
             assert_eq!((held, files.programs.len()), (0, 0), "{hub:?}");
-            assert!(Program::start(Path::new(ENGINE), &bad).is_err(), "{hub:?}");
+            assert!(
+                Program::start(Path::new(ENGINE), &bad, None).is_err(),
+                "{hub:?}"
+            );
         }
         assert!(!cache.path().join("hub").exists());
     }
