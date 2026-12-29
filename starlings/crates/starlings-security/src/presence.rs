@@ -64,6 +64,8 @@ pub enum State {
 pub enum Why {
     /// It said that it stops.
     Left,
+    /// It said that it leaves the cluster: it does not start again here.
+    Out,
     /// It said that it starts again by itself: it does for each new plan.
     Restarts,
     /// Its connection is open: the machine is there, and does not get to it.
@@ -74,6 +76,9 @@ pub enum Why {
     Unreachable,
     /// It has not been heard since this coordinator began.
     Unheard,
+    /// It asks, and its program is of another release than the coordinator's: nothing is taken
+    /// from it.
+    Release,
 }
 /// A machine as `Presences` sees it, for the operator and for the program that plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,8 +103,12 @@ pub(crate) enum Word {
     #[default]
     Stays,
     Stops,
+    /// It stops, and leaves the cluster.
+    Leaves,
     /// It stops, and starts again by itself.
     Restarts,
+    /// What a program of another release says, which counts for nothing.
+    Other,
 }
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +148,9 @@ impl Machine {
     fn why(&self) -> Why {
         match (self.word, self.connection) {
             (Word::Stops, _) => Why::Left,
+            (Word::Leaves, _) => Why::Out,
             (Word::Restarts, _) => Why::Restarts,
+            (Word::Other, _) => Why::Release,
             (Word::Stays, None) => Why::Unheard,
             (Word::Stays, Some((_, None))) => Why::Busy,
             (Word::Stays, Some((_, Some(End::Closed)))) => Why::Ended,
@@ -172,7 +183,9 @@ impl Machine {
         let most = match self.why() {
             Why::Busy | Why::Restarts => patience.busy,
             Why::Unreachable if split => patience.split,
-            Why::Left | Why::Ended | Why::Unreachable | Why::Unheard => patience.ended,
+            Why::Left | Why::Out | Why::Ended | Why::Unreachable | Why::Unheard | Why::Release => {
+                patience.ended
+            }
         };
         self.worn += more.as_secs_f64() / most.as_secs_f64();
         self.gone |= self.silence >= most || self.worn >= 1.0;
@@ -362,6 +375,18 @@ mod tests {
         r.talks(2);
         assert_eq!(r.is(), (State::Here, None));
         assert_eq!(r.all.of(node(1)).unwrap().away_ms.0, 0);
+    }
+
+    #[test]
+    fn a_machine_that_says_it_leaves_is_told_from_one_that_stops() {
+        let mut r = Rig::new();
+        r.talks(20);
+        r.all.heard(node(1), 1, Word::Leaves);
+        r.end(End::Closed);
+        r.pass(1);
+        assert_eq!(r.is(), (State::Quiet, Some(Why::Out)));
+        r.pass(29);
+        assert_eq!(r.is(), (State::Gone, Some(Why::Out)));
     }
 
     /// Each new plan starts a machine's daemon again, on a slow one for longer than one that was

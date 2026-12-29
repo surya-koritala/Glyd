@@ -148,19 +148,20 @@ pub struct Paths {
     pub state: PathBuf,
     pub cache: PathBuf,
 }
+/// The state directory where the command names none.
+pub(crate) fn usual_state() -> Result<PathBuf> {
+    Ok(dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .ok_or("HOME_UNAVAILABLE: use --state-dir")?
+        .join("starlings"))
+}
 impl Paths {
     pub fn parse(args: &[OsString]) -> Result<(Self, &[OsString])> {
         let (state, rest) = if args.first().is_some_and(|a| a == "--state-dir") {
             let path = PathBuf::from(args.get(1).ok_or(USAGE)?);
             (path, &args[2..])
         } else {
-            (
-                dirs::state_dir()
-                    .or_else(dirs::data_local_dir)
-                    .ok_or("HOME_UNAVAILABLE: use --state-dir")?
-                    .join("starlings"),
-                args,
-            )
+            (usual_state()?, args)
         };
         absolute(&state)?;
         let cache = if args.first().is_some_and(|a| a == "--state-dir") {
@@ -230,11 +231,12 @@ pub enum Command {
     PublishPlan {
         notice: Box<starlings_security::Notice>,
     },
-    /// #582: the worker `node`'s machine holds a copy of this coordinator from now on, to go on
-    /// in its place, with `text` for the program that runs there; `here` is this machine's worker.
+    /// #582: the machines of the workers `nodes` hold a copy of this coordinator from now on, one
+    /// to go on in its place, with `text` for the program that runs there; `here` is this
+    /// machine's worker.
     Standby {
         here: NodeId,
-        node: NodeId,
+        nodes: Vec<NodeId>,
         text: String,
     },
     Standing,
@@ -511,6 +513,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Err(USAGE.into());
     }
     let command = match rest {
+        // (a daemon's own directory, or one that a daemon answers in, is marked below)
+        [cmd]
+            if cmd == "leave"
+                && !["config.json", "admin.cap"]
+                    .iter()
+                    .any(|own| paths.state.join(own).exists()) =>
+        {
+            return crate::up::leave::run(&paths.state);
+        }
         [cmd] if cmd == "diagnostics" => {
             let bundle = crate::diagnostics::collect(&paths.state);
             return crate::diagnostics::write(&bundle, std::io::stdout().lock())
@@ -607,11 +618,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 notice: Box::new(read(&files, &name)?),
             }
         }
-        [cmd, here, standby, file] if cmd == "standby" => {
+        [cmd, here, file, standbys @ ..] if cmd == "standby" && !standbys.is_empty() => {
             let (files, name) = private_parent(Path::new(file))?;
             Command::Standby {
                 here: node(here)?,
-                node: node(standby)?,
+                nodes: standbys.iter().map(node).collect::<Result<_>>()?,
                 text: read(&files, &name)?,
             }
         }
@@ -717,7 +728,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         _ => return Err(USAGE.into()),
     };
     let asked = match command {
-        Command::Status | Command::Nodes => answers(&paths.state),
+        Command::Status | Command::Nodes | Command::Revoke { .. } => answers(&paths.state),
         _ => paths.state.clone(),
     };
     let reply: Reply = match admin_call(&asked, &command) {
@@ -1031,6 +1042,7 @@ fn await_plan(paths: Paths, held: u64) -> Result<()> {
     let bootstrap = Invitation::load(lock.directory(), "bootstrap.json").map_err(security)?;
     let mut client = starlings_security::RegistryClient::open(&paths.state, identity, bootstrap)
         .map_err(security)?;
+    client.runs(crate::app::release());
     if !config.routes.is_empty() {
         client
             .configure_routes(config.routes, config.source)

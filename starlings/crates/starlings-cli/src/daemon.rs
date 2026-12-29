@@ -51,11 +51,16 @@ struct StandingBy {
     file: PathBuf,
     /// When the file read last was written.
     held: Option<std::time::SystemTime>,
+    /// Most of the machines gave it their word, and it is not known yet whether they follow.
+    went_on: bool,
 }
 impl StandingBy {
     /// Holds a later copy, and goes on as the coordinator where most of the machines have lost
-    /// it: true once it does.
+    /// it: true once they follow this one.
     fn turn(&mut self, authority: &mut Authority, state: &PrivateDir) -> Result<bool> {
+        if self.went_on {
+            return self.followed(authority, state);
+        }
         let written = std::fs::metadata(&self.file)
             .and_then(|m| m.modified())
             .ok();
@@ -71,14 +76,28 @@ impl StandingBy {
         }
         match authority.take_over() {
             Ok(Some(epoch)) => {
+                println!("GOES_ON epoch={}", epoch.number.0);
+                self.went_on = true;
+                Ok(false)
+            }
+            Ok(None) | Err(starlings_security::Error::Busy) => Ok(false),
+            Err(error) => Err(security(error)),
+        }
+    }
+    fn followed(&mut self, authority: &Authority, state: &PrivateDir) -> Result<bool> {
+        match authority.followed() {
+            Ok(Some(true)) => {
+                let epoch = authority.registry_epoch().map_err(security)?.number.0;
                 state
-                    .write_atomic_durable(
-                        cluster::TAKEN_FILE,
-                        epoch.number.0.to_string().as_bytes(),
-                    )
+                    .write_atomic_durable(cluster::TAKEN_FILE, epoch.to_string().as_bytes())
                     .map_err(|_| "PRIVATE_STATE_REQUIRED")?;
-                println!("TOOK_OVER epoch={}", epoch.number.0);
+                println!("TOOK_OVER epoch={epoch}");
                 Ok(true)
+            }
+            Ok(Some(false)) => {
+                println!("STANDS_BY_AGAIN: most of the machines follow another");
+                self.went_on = false;
+                Ok(false)
             }
             Ok(None) | Err(starlings_security::Error::Busy) => Ok(false),
             Err(error) => Err(security(error)),
@@ -419,17 +438,21 @@ impl Runtime {
                     .map_err(security)?;
                 Reply::ok("PLAN_PUBLISHED", format!("revision={revision}"))
             }
-            Command::Standby { here, node, text } => {
+            Command::Standby { here, nodes, text } => {
                 let authority = self.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
                 authority.keep_text(&text).map_err(security)?;
-                authority.name_standby(here, node).map_err(security)?;
+                authority.name_standbys(here, &nodes).map_err(security)?;
+                let nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
                 Reply::ok(
                     "STANDBY_NAMED",
-                    format!("{node} is given a copy of this coordinator, its keys included"),
+                    format!(
+                        "{}: each is given a copy of this coordinator, its keys included",
+                        nodes.join(" ")
+                    ),
                 )
             }
             Command::Standing => {
-                let (standing, standby, places) = self
+                let (standing, standbys, places) = self
                     .authority
                     .as_ref()
                     .ok_or("COORDINATOR_REQUIRED")?
@@ -438,7 +461,8 @@ impl Runtime {
                 Reply::ok(
                     "STANDING",
                     serde_json::json!({
-                        "standing": standing, "standby": standby, "places": places,
+                        "standing": standing, "standby": standbys.first(), "places": places,
+                        "standbys": standbys,
                     })
                     .to_string(),
                 )
@@ -473,8 +497,15 @@ impl Runtime {
                     )
                 } else if let Some(fence) = &self.fence {
                     let (epoch, status) = fence.status().map_err(security)?;
+                    let turned_away = fence.turned_away().map_err(security)?;
                     (
-                        format!("{:?} epoch={}", status, epoch.number.0).to_lowercase(),
+                        format!(
+                            "{:?} epoch={}{}",
+                            status,
+                            epoch.number.0,
+                            if turned_away { " unanswered=yes" } else { "" }
+                        )
+                        .to_lowercase(),
                         match status {
                             starlings_security::NodeStatus::Online => "open",
                             starlings_security::NodeStatus::Draining
@@ -572,7 +603,7 @@ impl Runtime {
                 self.stopping = true;
                 self.draining = true;
                 if let Some(fence) = &self.fence {
-                    fence.drain().map_err(security)?;
+                    fence.leave().map_err(security)?;
                 }
                 self.approvals.clear();
                 Reply::ok("LEFT_LOCAL", "Local membership disabled; identity and cache retained. Revoke this node on the coordinator.".into())
@@ -803,6 +834,7 @@ pub fn run(
         let mut client =
             RegistryClient::open(&paths.state, identity, bootstrap).map_err(security)?;
         client.enable_persistent();
+        client.runs(crate::app::release());
         client
             .configure_routes(
                 if config.routes.is_empty() {
@@ -818,7 +850,7 @@ pub fn run(
         if config.role == Role::Worker {
             let held = Notice::load(lock.directory()).map_err(security)?;
             client.ask_notice(held.map_or(0, |n| n.revision.0));
-            // (its coordinator gives a copy of itself to the standby the operator named, and to no
+            // (its coordinator gives a copy of itself to the standbys the operator named, and to no
             // other machine: every worker asks)
             let copy = cluster::copy_bytes(&paths.state.join(cluster::COPY_FILE));
             client.ask_copy(copy.map_or_else(
@@ -921,6 +953,7 @@ fn serve(
         Some(Launch::Standby(file)) => Some(StandingBy {
             file: file.clone(),
             held: None,
+            went_on: false,
         }),
         _ => None,
     };
@@ -931,6 +964,7 @@ fn serve(
         } else {
             authority.start_registry().map_err(security)?;
         }
+        authority.runs(crate::app::release()).map_err(security)?;
         #[cfg(any(debug_assertions, feature = "test-backend"))]
         if let Some(all) = crate::up::test_pace() {
             authority
@@ -1105,6 +1139,7 @@ fn serve(
                 .name("registry-heartbeat".into())
                 .spawn(move || {
                     let mut sample_sequence = 0u64;
+                    let mut refused = None;
                     // (#1316: whether the last sample advertised the stage; a change is sent at once)
                     let advertised = || stage_report.as_deref().map(crate::stage::advertised);
                     while !stopped.load(Ordering::Relaxed) {
@@ -1150,6 +1185,12 @@ fn serve(
                             #[cfg(feature = "test-backend")]
                             let _ = writeln!(std::io::stderr(), "REGISTRY_HEARTBEAT_FAILED reason={_error:?}");
                         });
+                        // (once for each reason, not with every heartbeat)
+                        let why = registry.refused();
+                        if let Some(why) = why.filter(|_| why != refused) {
+                            eprintln!("NOT_TAKEN_IN: {why}");
+                        }
+                        refused = why.or(refused.filter(|_| heartbeat.is_err()));
                         // (#582: kept for the `join` that runs this daemon, which acts on it)
                         if let Some(notice) = registry.take_notice() {
                             match notice.save(&kept) {
@@ -1160,7 +1201,7 @@ fn serve(
                                 }
                             }
                         }
-                        // (#582: this machine is the cluster's standby: its coordinator reads it)
+                        // (#582: this machine is a standby of the cluster: its coordinator reads it)
                         if let Some(copy) = registry.take_copy()
                             && let Err(error) = kept.write_atomic_durable(cluster::COPY_FILE, &copy)
                         {

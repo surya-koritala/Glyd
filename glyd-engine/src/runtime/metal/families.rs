@@ -65,8 +65,12 @@ impl Held {
     }
 
     /// The model in `dir` was held, `off` its largest distance.
-    fn put(&mut self, dir: &Path, c: &ModelConfig, off: f32) {
-        let of = kinds(&crate::runtime::describe::describe_dir_of(dir, c).unwrap().0).names();
+    fn put(&mut self, dir: &Path, c: &ModelConfig, m: &MetalModel, off: f32) {
+        let d = crate::runtime::describe::describe_dir_of(dir, c).unwrap().0;
+        // (what a plan counts of its index caches is what they hold, a pool begun counted whole)
+        let (held, planned) = (m.index_bytes() as f64, super::takes::beside(&d).0 * super::gpu::cache_rows(128) as f64);
+        assert!(held >= planned - 1.0 && held <= planned * 1.05, "{}: {held} bytes of index caches, {planned} planned", dir.display());
+        let of = kinds(&d).names();
         for (h, _) in self.0.iter_mut().zip(RUNS).filter(|(_, k)| of.contains(k)) {
             *h = (h.0 + 1, h.1.max(off));
         }
@@ -90,7 +94,8 @@ fn every_small_model_as_released_gives_the_references_logits_and_tokens() {
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let mut m = MetalModel::load(gpu.clone(), dir, &c, 128).unwrap();
-        held.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), name));
+        let off = held_to(&mut m, &mut reference(dir, &c), name);
+        held.put(dir, &c, &m, off);
     });
     held.told("as released");
 }
@@ -122,7 +127,8 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
     each(None, |name, dir| {
         let c = ModelConfig::load(dir).unwrap();
         let (mut m, layouts) = MetalModel::load_penguin(gpu.clone(), dir, &c, 128).unwrap();
-        penguin.put(dir, &c, held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})")));
+        let off = held_to(&mut m, &mut reference(dir, &c), &format!("{name} at penguin ({layouts:?})"));
+        penguin.put(dir, &c, &m, off);
         let has_them = small::lossy(&c);
         for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
             if level != Layout::Tiered && !has_them {
@@ -138,7 +144,7 @@ fn every_small_model_at_its_levels_gives_the_references_logits_and_tokens() {
             let c = ModelConfig::load(&save).unwrap();
             let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 128).unwrap();
             let off = held_to(&mut m, &mut f32_reference(&save, &c), &format!("{name} at {} ({layouts:?})", level.name()));
-            lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.put(&save, &c, off));
+            lossy.iter_mut().filter(|(l, _)| *l == level).for_each(|(_, h)| h.put(&save, &c, &m, off));
             std::fs::remove_dir_all(&save).unwrap();
         }
     });
@@ -158,8 +164,9 @@ fn users_and_talks_on_one_model_are_each_their_own() {
     let gpu = Arc::new(Gpu::open().unwrap());
     let mut judged = [0usize; 2];
     // (each state a sequence has of its own: keys and values, a convolution's rows, Mamba-2's, the two delta rules', latents, a cache a pass of looped depth, the
-    // prompt's end that a window reads)
-    each(Some(&["dense", "lfm3", "ling", "ling_looped", "nemotron", "qwen35", "qwen35moe", "unlimited_ocr"]), |name, dir| {
+    // prompt's end that a window reads, the last tokens an n-gram memory reads, an indexer's keys and its pools)
+    let of = ["dense", "hunyuan", "inkling2", "lfm3", "ling", "ling_looped", "minimax", "nemotron", "qwen35", "qwen35moe", "qwen4x", "step5", "unlimited_ocr"];
+    each(Some(&of), |name, dir| {
         for exact in [true, false] {
             judged[exact as usize] += users_and_talks(&gpu, name, dir, exact);
         }
@@ -350,10 +357,16 @@ fn another(a: &mut Act) {
 fn without(kind: &str, d: &mut Described) -> Vec<String> {
     let at = kinds(d).0.iter().find(|x| x.1 == kind).and_then(|x| x.0);
     let turned = |d: &Described, roles: &[&str]| -> Vec<String> {
-        let of = d.blocks[at.expect("a block with the kind")].iter().filter(|(r, _)| roles.contains(&r.as_str()));
+        // (a kind the model's head has too is no one block's: the first block with one of the roles)
+        let first = at.or_else(|| d.blocks.iter().position(|b| b.iter().any(|(r, _)| roles.contains(&r.as_str()))));
+        let of = d.blocks[first.expect("a block with the kind")].iter().filter(|(r, _)| roles.contains(&r.as_str()));
         let names: Vec<String> = of.flat_map(|(_, s)| s.names()).collect();
         assert!(!names.is_empty(), "{kind}: none of the roles {roles:?}");
         names
+    };
+    let own = |d: &Described, role: &str| -> Vec<String> {
+        let of = d.blocks.iter().flatten().chain(&d.extra).filter(|(r, _)| r == role);
+        of.flat_map(|(_, s)| s.names()).collect()
     };
     let plain = |b: &mut Block| b.residual = Residual::Add;
     match kind {
@@ -477,6 +490,21 @@ fn without(kind: &str, d: &mut Described) -> Vec<String> {
         "queries and keys clipped to a length" => attentions(d, |a| a.clip = None),
         "a sink of each token's own" => attentions(d, |a| a.token_sinks = false),
         "a window that keeps the prompt" => attentions(d, |a| a.prompt_kept = false),
+        "residual streams" => return turned(d, &["hc_fn", "mix_down"]),
+        // (every block's query: the first ones have one sum to read and no choice)
+        "a mix over the depth's sums" => return [own(d, "mix_proj"), own(d, "mix_query")].concat(),
+        "keys and values of inputs of their own" => return own(d, "k_in_norm"),
+        "an n-gram memory" | "n-gram tables averaged with the embedding" => return own(d, "ngram"),
+        // (every pool and every key kept)
+        "an indexer of a latent attention's tokens" | "an indexer of pools of latent tokens" | "an indexer of closed groups of latent tokens" => {
+            latents(d, |a| a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128))
+        }
+        "an indexer's choice that later layers share" => latents(d, |a| a.indexer = a.indexer.clone().filter(|x| !x.shared)),
+        "an indexer's queries of the layer's input" => return turned(d, &["indexer_wq_b"]),
+        "an indexer's rotary on the last channels" => latents(d, |a| a.indexer.iter_mut().for_each(|x| x.rope_tail = false)),
+        "an indexer of pools of keys" | "an indexer of blocks by their best key" | "an indexer of closed regions" => {
+            attentions(d, |a| a.indexer.iter_mut().for_each(|x| x.top_k = x.block.max(1) * 128))
+        }
         _ => panic!("{kind}: no fault is planted for it"),
     }
     Vec::new()

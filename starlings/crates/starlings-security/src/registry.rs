@@ -6,6 +6,7 @@ use crate::{
     presence::{End, Presences, Word},
     receive, send,
     transport::{self, Turn},
+    votes::{As, Choice, Edition, Key, Offer, Offered, Proof, Vote},
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,11 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS registry_boots (node
 /// Spread up to 64 devices across the shared 32-admissions/second listener budget.
 pub fn heartbeat_delay() -> Duration {
     HEARTBEAT_INTERVAL + Duration::from_millis(u64::from(Uuid::new_v4().as_bytes()[0]) * 1000 / 255)
+}
+
+/// Another number on each machine, and each time (`Choice::new`).
+fn lot() -> u8 {
+    Uuid::new_v4().as_bytes()[0]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +79,7 @@ impl AuthorityEpoch {
     fn valid(self) -> bool {
         (self.number.0 == 0) == self.incarnation.is_nil()
     }
-    fn initial() -> Self {
+    pub(crate) fn initial() -> Self {
         Self {
             number: Decimal(0),
             incarnation: Uuid::nil(),
@@ -112,10 +118,16 @@ struct Heartbeat {
     boot_id: Uuid,
     sequence: Decimal,
     epoch: AuthorityEpoch,
+    /// Where several can coordinate: what `epoch`'s coordinator proved it with (`votes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Proof>,
     draining: bool,
     /// With `draining`: it starts again by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     again: bool,
+    /// With `draining`: it leaves the cluster.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    leaves: bool,
     sample: Option<ResourceSample>,
     #[serde(default)]
     keep_alive: bool,
@@ -131,14 +143,75 @@ struct Heartbeat {
     /// absent where it asks for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
+    /// With `silent_ms`, where several can coordinate: which of them has this machine's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vote: Option<Vote>,
     /// This machine's address for the others, which may be another one than when it joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<IpAddr>,
+    /// The release of the program that says this (none: one from before they said it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
     /// What this machine says of itself for the people who run the cluster (`MachineFacts`), now
     /// and then. Read apart from the rest: facts that cannot be read are no reason to take the
     /// machine for gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     facts: Option<serde_json::Value>,
+}
+/// All that is read of a removed machine's heartbeat: which one its answer is for. Its numbers, its
+/// word, its sample and where it says it is are not looked at.
+#[derive(Deserialize)]
+struct FromRemoved {
+    boot_id: Uuid,
+    sequence: Decimal,
+}
+impl From<FromRemoved> for Heartbeat {
+    /// (at boot 0, which no registry takes)
+    fn from(said: FromRemoved) -> Self {
+        Self {
+            version: Version,
+            boot: Decimal(0),
+            boot_id: said.boot_id,
+            sequence: said.sequence,
+            epoch: AuthorityEpoch {
+                number: Decimal(0),
+                incarnation: Uuid::nil(),
+            },
+            proof: None,
+            draining: false,
+            again: false,
+            leaves: false,
+            sample: None,
+            keep_alive: false,
+            notice: None,
+            silent_ms: None,
+            copy: None,
+            vote: None,
+            at: None,
+            release: None,
+            facts: None,
+        }
+    }
+}
+fn removed(database: &Connection, node: NodeId) -> Result<bool> {
+    Ok(database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM revoked WHERE node=?1)",
+        [node.to_string()],
+        |r| r.get(0),
+    )?)
+}
+/// The next heartbeat of `node` on `stream`. Whether it was removed is known before a byte of it
+/// is read.
+fn heard_of(
+    access: &crate::authorization::Access,
+    node: NodeId,
+    stream: &mut transport::Wire,
+) -> Result<Heartbeat> {
+    let removed = removed(&access.lock()?.database, node)?;
+    match removed {
+        true => receive::<FromRemoved>(stream).map(Heartbeat::from),
+        false => receive(stream),
+    }
 }
 /// A copy of the coordinator that follows its answer, as `bytes` bytes (#582).
 #[derive(Serialize, Deserialize)]
@@ -206,6 +279,58 @@ struct HeartbeatReply {
     notice: Option<Notice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<CopyHead>,
+    /// The newest edition of the coordinator that a standby has confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<Edition>,
+    /// The proof of `epoch`, for a machine to show it where it asks next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Proof>,
+    /// A standby's answer, which is no coordinator's: nothing else in it counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer: Option<Offer>,
+    /// The heartbeat does not count, and nothing else in the answer does either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<Refused>,
+}
+/// Why a coordinator that heard a machine does not take it in now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refused {
+    /// Another machine started again less than `REGISTRY_TTL` ago: this one is next, or after it.
+    Turn,
+    /// Most machines of the cluster do not follow this coordinator, or none does any more.
+    Unfollowed,
+    Other,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Turn => "another machine started again just now, this one waits its turn",
+            Self::Unfollowed => "most machines do not follow that coordinator",
+            Self::Other => "that coordinator does not take what this machine says",
+        })
+    }
+}
+impl HeartbeatReply {
+    fn new(request: &Heartbeat, epoch: AuthorityEpoch, status: NodeStatus) -> Self {
+        Self {
+            version: Version,
+            boot_id: request.boot_id,
+            sequence: request.sequence,
+            epoch,
+            status,
+            reconciled: false,
+            certificate: None,
+            reenrollment_required: false,
+            sample_sequence_floor: None,
+            notice: None,
+            copy: None,
+            newest: None,
+            proof: None,
+            offer: None,
+            refused: None,
+        }
+    }
 }
 // Instant may pause across OS suspend. The wall clock can only shorten freshness:
 // forward jumps expire it; backward jumps refuse it until a new authenticated exchange.
@@ -244,19 +369,31 @@ pub(crate) struct Registry {
     pub epoch: AuthorityEpoch,
     nodes: BTreeMap<NodeId, Observation>,
     last_worker_restart: Option<Instant>,
+    /// Why the latest heartbeat was refused, where it was.
+    refuses: Refused,
     pub notice: Option<Notice>,
-    /// #582: the machine that holds a copy of this coordinator, the machines enrolled, their
-    /// words while this one waits, and whether one of them named a later epoch than this one's.
-    pub standby: Option<NodeId>,
+    /// #582: the machines that hold what this coordinator is, with its own among them; the
+    /// machines enrolled, their words while this one waits, and whether one of them named a later
+    /// epoch than this one's.
+    pub holders: Vec<NodeId>,
     pub machines: usize,
-    pub waiting: Option<crate::standby::Waiting>,
+    pub waiting: Option<crate::votes::Waiting>,
+    pub key: Key,
+    /// Which edition of the coordinator this is, and the newest that a standby has confirmed.
+    pub edition: Edition,
+    pub confirmed: Edition,
     pub superseded: bool,
+    /// Since when a standby goes on that most of the machines do not follow yet, and at which
+    /// epoch it was.
+    pub alone: Option<(Instant, AuthorityEpoch)>,
     pub asked: crate::standby::Asked,
     /// Where each says that it is.
     pub places: BTreeMap<NodeId, IpAddr>,
     /// Which machines are there, and when the time was last counted for them.
     pub presences: Presences,
     pub passed: Instant,
+    /// The one release of the programs in this cluster (None: it is not looked at).
+    pub release: Option<String>,
 }
 fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     let previous: Option<String> = database
@@ -281,7 +418,7 @@ fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     Ok(epoch)
 }
 impl Registry {
-    fn start(database: &Connection) -> Result<Self> {
+    fn start(database: &Connection, key: Key) -> Result<Self> {
         database.execute_batch(SCHEMA)?;
         let transaction = database.unchecked_transaction()?;
         let epoch = advance_epoch(&transaction)?;
@@ -290,19 +427,25 @@ impl Registry {
             epoch,
             nodes: BTreeMap::new(),
             last_worker_restart: None,
+            refuses: Refused::Other,
             notice: None,
-            standby: crate::standby::standby_of(database)?,
+            holders: crate::standby::holders(database)?,
             machines: 0,
             waiting: None,
+            key,
+            edition: crate::standby::edition(database)?.0,
+            confirmed: Edition::default(),
             superseded: false,
+            alone: None,
             asked: Default::default(),
             places: BTreeMap::new(),
             presences: Presences::default(),
             passed: Instant::now(),
+            release: None,
         })
     }
     /// The registry of a standby (#582): the epoch it was given, and no authority yet.
-    pub(crate) fn waiting(database: &Connection, directory: &PrivateDir) -> Result<Self> {
+    pub(crate) fn waiting(database: &Connection, directory: &PrivateDir, key: Key) -> Result<Self> {
         database.execute_batch(SCHEMA)?;
         let epoch: String = database.query_row(
             "SELECT value FROM settings WHERE name='registry_epoch'",
@@ -317,16 +460,26 @@ impl Registry {
             epoch,
             nodes: BTreeMap::new(),
             last_worker_restart: None,
+            refuses: Refused::Other,
             notice: Notice::load(directory)?,
-            standby: crate::standby::standby_of(database)?,
+            holders: crate::standby::holders(database)?,
             machines: 0,
-            waiting: Some(Default::default()),
+            waiting: Some(crate::standby::waiting(database, &key)?),
+            key,
+            edition: crate::standby::edition(database)?.0,
+            confirmed: Edition::default(),
             superseded: false,
+            alone: None,
             asked: Default::default(),
             places: BTreeMap::new(),
             presences: Presences::default(),
             passed: Instant::now(),
+            release: None,
         })
+    }
+    /// Whether another machine can go on as the coordinator.
+    pub(crate) fn shared(&self) -> bool {
+        self.holders.len() > 1
     }
     /// Whether this coordinator may place work now: always where it has no standby; where it has
     /// one, while most of the machines answer it at its epoch and none has named a later one, so
@@ -334,8 +487,8 @@ impl Registry {
     pub(crate) fn places(&self, now: Instant) -> bool {
         self.waiting.is_none()
             && !self.superseded
-            && (self.standby.is_none()
-                || crate::standby::most(
+            && (!self.shared()
+                || crate::votes::most(
                     self.nodes
                         .values()
                         .filter(|o| o.worker && o.epoch == self.epoch && fresh(now, o.received, 0))
@@ -350,31 +503,53 @@ impl Registry {
         request: &Heartbeat,
         now: Instant,
     ) -> Result<HeartbeatReply> {
+        self.refuses = Refused::Other;
         if request.boot.0 == 0 || request.boot_id.is_nil() || request.sequence.0 == 0 {
             return Err(Error::Invalid);
         }
         if let Some(sample) = &request.sample {
             validate_sample(sample, member)?;
         }
-        // (#582: a standby hears a machine's word and gives nothing: the machine asks the
-        // coordinator's own address next)
-        if let Some(waiting) = &mut self.waiting {
-            if member.role == Role::Worker {
-                let silent = Duration::from_millis(request.silent_ms.unwrap_or(0).into());
-                waiting.heard(member.node, request.epoch, silent, now);
-            }
+        if member.role != Role::Worker && (self.waiting.is_some() || request.vote.is_some()) {
             return Err(Error::Denied);
         }
-        if self.standby.is_some() && request.epoch.number.0 > self.epoch.number.0 {
+        // (#582: a standby hears a machine's word and gives nothing but its own: the machine asks
+        // the next address)
+        if let Some(waiting) = &mut self.waiting {
+            let silent = Duration::from_millis(request.silent_ms.unwrap_or(0).into());
+            let said = (
+                (request.epoch.number.0, request.proof),
+                silent,
+                request.vote.unwrap_or_default(),
+            );
+            let own = (self.epoch.number.0, self.edition);
+            let offer = waiting.heard(member.node, said, own, now)?;
+            return Ok(HeartbeatReply {
+                offer: Some(offer),
+                ..HeartbeatReply::new(request, self.epoch, NodeStatus::Offline)
+            });
+        }
+        // (one machine's word is enough here: it may be the only one yet that heard the later
+        // coordinator, and it takes work from no other from then on. What it promised is not
+        // enough: many give their word and are back before anybody goes on. Nor is a number that
+        // no coordinator ran at)
+        let named = request.epoch.number.0;
+        if self.shared() && named > self.epoch.number.0 {
+            if member.role != Role::Worker || !self.key.proves(As::Epoch, named, request.proof) {
+                return Err(Error::Denied);
+            }
             self.superseded = true;
         }
         // (where most machines have not asked this coordinator for a while, the ones that do are
-        // sent to its standby, which may have gone on without it)
+        // sent to its standbys, one of which may have gone on without it)
         if self.superseded
-            || (self.standby.is_some()
+            || (self.shared()
                 && member.role == Role::Worker
-                && !self.asked.by(member.node, self.machines, now))
+                && !self
+                    .asked
+                    .by(member.node, (self.machines, self.holders.len()), now))
         {
+            self.refuses = Refused::Unfollowed;
             return Err(Error::Denied);
         }
         let saved: Option<(String, String)> = database
@@ -396,17 +571,8 @@ impl Registry {
             && (request.boot.0 < counter || (request.boot.0 == counter && request.boot_id != id))
         {
             return Ok(HeartbeatReply {
-                version: Version,
-                boot_id: request.boot_id,
-                sequence: request.sequence,
-                epoch: self.epoch,
-                status: NodeStatus::Offline,
-                reconciled: false,
-                certificate: None,
                 reenrollment_required: true,
-                sample_sequence_floor: None,
-                notice: None,
-                copy: None,
+                ..HeartbeatReply::new(request, self.epoch, NodeStatus::Offline)
             });
         }
         if previous.is_some_and(|(counter, _)| request.boot.0 > counter)
@@ -415,6 +581,7 @@ impl Registry {
                 .last_worker_restart
                 .is_some_and(|at| now.saturating_duration_since(at) < REGISTRY_TTL)
         {
+            self.refuses = Refused::Turn;
             return Err(Error::Capacity);
         }
         if previous.is_none_or(|(counter, _)| request.boot.0 > counter) {
@@ -522,19 +689,12 @@ impl Registry {
                 },
             );
         }
+        let status = match request.draining {
+            true => NodeStatus::Draining,
+            false => NodeStatus::Online,
+        };
         Ok(HeartbeatReply {
-            version: Version,
-            boot_id: request.boot_id,
-            sequence: request.sequence,
-            epoch: self.epoch,
-            status: if request.draining {
-                NodeStatus::Draining
-            } else {
-                NodeStatus::Online
-            },
             reconciled,
-            certificate: None,
-            reenrollment_required: false,
             sample_sequence_floor,
             notice: self
                 .notice
@@ -544,7 +704,7 @@ impl Registry {
                         && request.notice.is_some_and(|held| n.revision.0 > held.0)
                 })
                 .cloned(),
-            copy: None,
+            ..HeartbeatReply::new(request, self.epoch, status)
         })
     }
     pub(crate) fn online(&self, node: NodeId, epoch: AuthorityEpoch) -> bool {
@@ -631,7 +791,8 @@ impl Authority {
         if state.registry.is_some() {
             return Err(Error::Denied);
         }
-        let mut registry = Registry::start(&state.database)?;
+        let key = crate::standby::key(&state.directory)?;
+        let mut registry = Registry::start(&state.database, key)?;
         registry.notice = Notice::load(&state.directory)?;
         let epoch = registry.epoch;
         state.registry = Some(registry);
@@ -644,6 +805,13 @@ impl Authority {
         let mut state = self.access.lock()?;
         let registry = state.registry.as_mut().ok_or(Error::Denied)?;
         registry.presences = Presences::new(patience);
+        Ok(())
+    }
+    /// From now on this coordinator, or standby, whose program is of `release`, takes nothing from
+    /// a worker of another: what they say to each other differs from one release to the next.
+    pub fn runs(&self, release: &str) -> Result<()> {
+        let mut state = self.access.lock()?;
+        state.registry.as_mut().ok_or(Error::Denied)?.release = Some(release.to_owned());
         Ok(())
     }
     /// Gives every worker that asks `notice` with its next heartbeat's answer, from now on and
@@ -726,13 +894,10 @@ impl Authority {
                 } else {
                     0
                 },
-                duty: registry.standby.and_then(|standby| {
-                    if member.node == standby {
-                        Some(crate::standby::Duty::Standby)
-                    } else if Some(member.node) == here {
-                        Some(crate::standby::Duty::Coordinator)
-                    } else {
-                        None
+                duty: (registry.shared() && registry.holders.contains(&member.node)).then(|| {
+                    match Some(member.node) == here {
+                        true => crate::standby::Duty::Coordinator,
+                        false => crate::standby::Duty::Standby,
                     }
                 }),
                 presence: registry.presences.of(member.node).filter(|_| !revoked),
@@ -810,6 +975,8 @@ pub struct PendingHeartbeat {
     /// This connection among all of this process, and how it ended if it ends now.
     connection: u64,
     end: End,
+    /// Why this heartbeat is refused, for the machine to be told.
+    refused: Option<Refused>,
 }
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 /// The system asks a machine that says nothing whether it is still there, and gives the connection
@@ -891,8 +1058,8 @@ impl EnrollmentReader {
             return Err(Error::Denied);
         }
         // A revoked current certificate may receive only its own revocation tombstone.
-        let request =
-            receive(&mut stream).inspect_err(|e| crate::registry_failure("server_frame", e))?;
+        let request = heard_of(&self.access, member.node, &mut stream)
+            .inspect_err(|e| crate::registry_failure("server_frame", e))?;
         asked_by_the_system(&stream.socket()?)?;
         Ok(RegistryRequest::Heartbeat(Box::new(PendingHeartbeat {
             permit: None,
@@ -904,6 +1071,7 @@ impl EnrollmentReader {
             certificate: None,
             connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
             end: End::Closed,
+            refused: None,
         })))
     }
 }
@@ -949,9 +1117,8 @@ impl PendingHeartbeat {
     /// A machine whose connection stays open is there, however long it says nothing (its disk or
     /// its load holds it up): it is waited for, and the system asks it meanwhile. A client is not.
     pub fn respond_next(mut self) -> Result<Option<Self>> {
-        let keep = self.request.keep_alive;
-        self.reply()?;
-        if !keep {
+        // (a standby keeps none: the machine asks the next address)
+        if self.reply()? || !self.request.keep_alive {
             return Ok(None);
         }
         let began = Instant::now();
@@ -975,7 +1142,7 @@ impl PendingHeartbeat {
             }
         }
         self.stream.set_deadline(Instant::now() + EXCHANGE_TIME);
-        self.request = receive(&mut self.stream)?;
+        self.request = heard_of(&self.access, self.member.node, &mut self.stream)?;
         self.received = Instant::now();
         Ok(Some(self))
     }
@@ -995,9 +1162,10 @@ impl PendingHeartbeat {
         Ok(self)
     }
     pub fn respond(mut self) -> Result<()> {
-        self.reply()
+        self.reply().map(drop)
     }
-    fn reply(&mut self) -> Result<()> {
+    /// Whether it was answered as a standby answers.
+    fn reply(&mut self) -> Result<bool> {
         let mut trace = None;
         #[cfg(debug_assertions)]
         if std::env::var_os("STARLINGS_TEST_REGISTRY_TRACE").is_some() {
@@ -1006,6 +1174,14 @@ impl PendingHeartbeat {
             trace = Some(phases);
         }
         let result = self.reply_measured(&mut trace);
+        // (one of another release gets no answer: it could not read this one either)
+        if let Some(refused) = self.refused.take() {
+            let reply = HeartbeatReply {
+                refused: Some(refused),
+                ..HeartbeatReply::new(&self.request, self.request.epoch, NodeStatus::Offline)
+            };
+            let _ = send(&mut self.stream, &reply);
+        }
         #[cfg(debug_assertions)]
         if let Some(trace) = &mut trace {
             trace.push((
@@ -1019,50 +1195,50 @@ impl PendingHeartbeat {
         write_reply_trace(&trace, result.is_err(), std::io::stderr());
         result
     }
-    fn reply_measured(&mut self, trace: &mut ReplyTrace) -> Result<()> {
+    fn reply_measured(&mut self, trace: &mut ReplyTrace) -> Result<bool> {
         let mut copy = None;
         let reply = {
             let mut state = reply_step(trace, "policy_lock", || self.access.lock())?;
             let (revoked, epoch) = reply_step(trace, "policy_read", || {
-                let revoked: bool = state.database.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM revoked WHERE node=?1)",
-                    [self.member.node.to_string()],
-                    |r| r.get(0),
-                )?;
+                let revoked = removed(&state.database, self.member.node)?;
                 let epoch = state.registry.as_ref().ok_or(Error::Denied)?.epoch;
                 Ok((revoked, epoch))
             })?;
             if revoked || state.draining {
-                HeartbeatReply {
-                    version: Version,
-                    boot_id: self.request.boot_id,
-                    sequence: self.request.sequence,
-                    epoch,
-                    status: if revoked {
-                        NodeStatus::Revoked
-                    } else {
-                        NodeStatus::Draining
-                    },
-                    reconciled: false,
-                    certificate: None,
-                    reenrollment_required: false,
-                    sample_sequence_floor: None,
-                    notice: None,
-                    copy: None,
-                }
+                let status = match revoked {
+                    true => NodeStatus::Revoked,
+                    false => NodeStatus::Draining,
+                };
+                HeartbeatReply::new(&self.request, epoch, status)
             } else {
                 reply_step(trace, "credential_check", || state.credential(&self.member))?;
                 let crate::authorization::State {
                     database, registry, ..
                 } = &mut *state;
-                let reply = reply_step(trace, "registry_update", || {
+                let mut reply = reply_step(trace, "registry_update", || {
                     let registry = registry.as_mut().ok_or(Error::Denied)?;
+                    if self.member.role == Role::Worker
+                        && registry.release.is_some()
+                        && self.request.release != registry.release
+                    {
+                        let node = self.member.node;
+                        registry.presences.heard(node, self.connection, Word::Other);
+                        return Err(Error::Denied);
+                    }
                     let reply =
-                        registry.heartbeat(database, &self.member, &self.request, self.received)?;
-                    let word = match (self.request.draining, self.request.again) {
-                        (false, _) => Word::Stays,
-                        (true, false) => Word::Stops,
-                        (true, true) => Word::Restarts,
+                        registry.heartbeat(database, &self.member, &self.request, self.received);
+                    if reply.is_err() && self.member.role == Role::Worker {
+                        self.refused = Some(registry.refuses);
+                    }
+                    let reply = reply?;
+                    if reply.offer.is_some() {
+                        return Ok(reply);
+                    }
+                    let word = match &self.request {
+                        said if !said.draining => Word::Stays,
+                        said if said.leaves => Word::Leaves,
+                        said if said.again => Word::Restarts,
+                        _ => Word::Stops,
                     };
                     let node = self.member.node;
                     registry.presences.heard(node, self.connection, word);
@@ -1080,26 +1256,35 @@ impl PendingHeartbeat {
                 })?;
                 reply_step(trace, "policy_reconcile", || state.reconcile())?;
                 state.count_machines()?;
-                // (#582: its standby alone is given what this coordinator is)
+                // (#582: its standbys alone are given what this coordinator is; what one of them
+                // says it holds, it has on its disk)
                 if let Some(held) = &self.request.copy
-                    && state
-                        .registry
-                        .as_ref()
-                        .is_some_and(|r| r.standby == Some(self.member.node))
+                    && state.gives(self.member.node)?
                 {
-                    let bytes = state.copy()?;
+                    let bytes = state.copy(self.member.node)?;
                     let sha256 = crate::hash(&bytes);
-                    copy = (sha256 != *held).then_some((sha256, bytes));
+                    let registry = state.registry.as_mut().ok_or(Error::Denied)?;
+                    if sha256 == *held {
+                        registry.confirmed = registry.confirmed.max(registry.edition);
+                    } else {
+                        copy = Some((sha256, bytes));
+                    }
+                }
+                let acting = state.registry.as_ref();
+                if let Some(r) = acting.filter(|r| r.shared() && r.waiting.is_none()) {
+                    reply.newest = Some(r.confirmed);
+                    reply.proof = Some(r.key.proof(As::Epoch, r.epoch.number.0));
                 }
                 reply
             }
         };
         let mut reply = reply;
+        let offered = reply.offer.is_some();
         reply.copy = copy.as_ref().map(|(sha256, bytes)| CopyHead {
             sha256: sha256.clone(),
             bytes: bytes.len() as u32,
         });
-        if reply.status != NodeStatus::Revoked {
+        if reply.status != NodeStatus::Revoked && !offered {
             reply.certificate = self.certificate.take();
         }
         reply_step(trace, "frame_send", || send(&mut self.stream, &reply))?;
@@ -1113,11 +1298,11 @@ impl PendingHeartbeat {
         if let Some(member) = reply.certificate {
             self.member = member;
         }
-        Ok(())
+        Ok(offered)
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedFence {
     version: Version,
@@ -1126,6 +1311,20 @@ struct SavedFence {
     coordinator: NodeId,
     boot: Decimal,
     epoch: AuthorityEpoch,
+    /// Where several can coordinate: the highest number this machine gave its word to, and the
+    /// newest edition of the coordinator that a standby is known to hold (`votes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promised: Option<Offered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<Edition>,
+    /// The proof of `epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Proof>,
+}
+impl SavedFence {
+    fn save(&self, directory: &PrivateDir) -> Result<()> {
+        Ok(directory.write_atomic_durable("registry-fence.json", &serde_json::to_vec(self)?)?)
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct RouteSummary {
@@ -1147,8 +1346,14 @@ pub(crate) struct FenceState {
     status: NodeStatus,
     draining: bool,
     again: bool,
+    leaves: bool,
     routes: Vec<(RouteSummary, Option<Observed>)>,
+    /// So many heartbeats in a row a coordinator that proved its key closed the connection on
+    /// without an answer.
+    unanswered: u32,
 }
+/// So many are no accident (a coordinator that starts again ends one).
+const TURNED_AWAY: u32 = 3;
 impl FenceState {
     pub(crate) fn status(&self) -> (AuthorityEpoch, NodeStatus) {
         (
@@ -1221,6 +1426,12 @@ impl RegistryFence {
         let state = self.lock()?;
         Ok(state.routes.iter().map(|r| r.0.destination.ip()).collect())
     }
+    /// Whether the coordinator is there and gives this machine no answer, however often it is
+    /// asked. One of another release does so: it cannot read what this one says. One of this
+    /// release says so where it refuses a machine (`Refused`).
+    pub fn turned_away(&self) -> Result<bool> {
+        Ok(self.lock()?.unanswered >= TURNED_AWAY)
+    }
     pub fn topology(&self) -> Result<Vec<RouteSummary>> {
         self.topology_using(crate::network::selected_interface)
     }
@@ -1259,6 +1470,12 @@ impl RegistryFence {
         (state.draining, state.again) = (true, true);
         Ok(())
     }
+    /// `drain`, for a machine that leaves the cluster: its coordinator is told so.
+    pub fn leave(&self) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Denied)?;
+        (state.draining, state.leaves) = (true, true);
+        Ok(())
+    }
 }
 /// Whether the coordinator that the machine of `state` enrolled with is at `address` now, where it
 /// takes heartbeats: it proves its key there, before this machine shows its own. Nothing is asked.
@@ -1291,6 +1508,7 @@ pub struct RegistryClient {
     holds: Option<String>,
     copy: Option<Vec<u8>>,
     at: Option<IpAddr>,
+    release: Option<String>,
     /// What to say of this machine with the next heartbeat (`say`), whether the last ones that
     /// said it got no answer, and how often one that said nothing then got one.
     facts: Option<serde_json::Value>,
@@ -1298,6 +1516,9 @@ pub struct RegistryClient {
     facts_refused: u8,
     silence: Duration,
     asked: Instant,
+    /// Which of those that can coordinate has this machine's word, where none does.
+    choice: Choice,
+    refused: Option<Refused>,
     stream: Option<transport::Wire>,
     _lock: crate::authorization::FileLock,
 }
@@ -1324,6 +1545,9 @@ impl RegistryClient {
                     coordinator: invitation.coordinator.node,
                     boot: Decimal(0),
                     epoch: AuthorityEpoch::initial(),
+                    promised: None,
+                    newest: None,
+                    proof: None,
                 }
             }
             Err(error) => return Err(error.into()),
@@ -1336,7 +1560,7 @@ impl RegistryClient {
             return Err(Error::Denied);
         }
         saved.boot.0 = saved.boot.0.checked_add(1).ok_or(Error::Capacity)?;
-        directory.write_atomic_durable("registry-fence.json", &serde_json::to_vec(&saved)?)?;
+        saved.save(&directory)?;
         let fence = RegistryFence(Arc::new(Mutex::new(FenceState {
             node: identity.node(),
             cluster: identity.cluster(),
@@ -1346,7 +1570,9 @@ impl RegistryClient {
             status: NodeStatus::Offline,
             draining: false,
             again: false,
+            leaves: false,
             routes: Vec::new(),
+            unanswered: 0,
         })));
         Ok(Self {
             directory,
@@ -1361,11 +1587,14 @@ impl RegistryClient {
             holds: None,
             copy: None,
             at: None,
+            release: None,
             facts: None,
             unanswered: false,
             facts_refused: 0,
             silence: Duration::ZERO,
             asked: Instant::now(),
+            choice: Choice::new(lot(), None),
+            refused: None,
             stream: None,
             invitation,
             saved,
@@ -1376,8 +1605,16 @@ impl RegistryClient {
             fence,
         })
     }
+    /// Says with each heartbeat that this program is of `release` (`Authority::runs`).
+    pub fn runs(&mut self, release: &str) {
+        self.release = Some(release.to_owned());
+    }
     pub fn enable_persistent(&mut self) {
         self.persistent = true;
+    }
+    /// Why the coordinator that was asked last does not take this machine in, where it said so.
+    pub fn refused(&self) -> Option<Refused> {
+        self.refused
     }
     /// Says `facts` of this machine with the next heartbeat. A coordinator of a release that knows
     /// no such thing drops the whole heartbeat: after one that got no answer the next goes without
@@ -1440,6 +1677,8 @@ impl RegistryClient {
         self.routes = routes;
         self.source = source;
         self.next_route = 0;
+        let promised = self.saved.promised.map(|p| (p.number, Instant::now()));
+        self.choice = Choice::new(lot(), promised);
         Ok(())
     }
     /// Tells the coordinator with each heartbeat where this machine is for the others.
@@ -1470,7 +1709,7 @@ impl RegistryClient {
         self.fence.lock()?.routes[index] = (summary, Some(started));
         if result.is_err() {
             self.stream = None;
-            self.next_route = (index + 1) % self.routes.len();
+            self.next_route = (self.choice).next(index, self.routes.len(), Instant::now());
         }
         result
     }
@@ -1488,18 +1727,22 @@ impl RegistryClient {
             .monotonic
             .saturating_duration_since(since)
             .min(REGISTRY_TTL);
-        let (draining, again) = {
+        let (draining, again, leaves) = {
             let fence = self.fence.0.lock().map_err(|_| Error::Denied)?;
-            (fence.draining, fence.again)
+            (fence.draining, fence.again, fence.leaves)
         };
+        self.refused = None;
+        let vote = self.vote(started.monotonic)?;
         let mut request = Heartbeat {
             version: Version,
             boot: self.saved.boot,
             boot_id: self.boot_id,
             sequence: Decimal(self.sequence),
             epoch: self.saved.epoch,
+            proof: self.saved.proof,
             draining,
             again,
+            leaves,
             sample,
             keep_alive: self.persistent,
             notice: self.held,
@@ -1507,7 +1750,9 @@ impl RegistryClient {
                 .filter(|silent| *silent >= REGISTRY_TTL)
                 .map(|silent| silent.as_millis().try_into().unwrap_or(u32::MAX)),
             copy: self.holds.clone(),
+            vote,
             at: self.at,
+            release: self.release.clone(),
             facts: self.facts.take(),
         };
         // (a sample is worth more than facts: where a record cannot hold both, the facts wait)
@@ -1520,6 +1765,9 @@ impl RegistryClient {
             request.facts = None;
         }
         self.unanswered |= request.facts.is_some();
+        let route = self.next_route;
+        let given = vote.is_some_and(|v| v.given);
+        self.choice.asks(route);
         self.sent_sample = request
             .sample
             .as_ref()
@@ -1549,8 +1797,35 @@ impl RegistryClient {
         *local = Some(stream.local_addr()?);
         send(&mut stream, &request)
             .inspect_err(|e| crate::registry_failure("client_frame_send", e))?;
-        let reply: HeartbeatReply = receive(&mut stream)
+        let reply: Option<HeartbeatReply> = crate::receive_any(&mut stream)
             .inspect_err(|e| crate::registry_failure("client_frame_receive", e))?;
+        {
+            let mut fence = self.fence.lock()?;
+            fence.unanswered = match reply {
+                Some(_) => 0,
+                None => fence.unanswered.saturating_add(1),
+            };
+        }
+        let reply = reply
+            .ok_or(Error::Transport)
+            .inspect_err(|e| crate::registry_failure("client_frame_receive", e))?;
+        if let Some(offer) = reply.offer {
+            if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
+                return Err(Error::Replay);
+            }
+            // (one that answers so knows of facts)
+            self.unanswered = false;
+            self.choice.offered(route, offer, given);
+            return Err(Error::Denied);
+        }
+        if let Some(refused) = reply.refused {
+            if reply.boot_id != self.boot_id || reply.sequence.0 != self.sequence {
+                return Err(Error::Replay);
+            }
+            self.unanswered = false;
+            self.refused = Some(refused);
+            return Err(Error::Denied);
+        }
         let mut copy = None;
         if let Some(head) = &reply.copy {
             if self.holds.is_none() || head.bytes as usize > crate::standby::MOST {
@@ -1568,6 +1843,7 @@ impl RegistryClient {
         }
         self.accept(reply, started)?;
         self.silence = Duration::ZERO;
+        self.choice.heard();
         if std::mem::take(&mut self.unanswered) {
             self.facts_refused = match request.facts {
                 Some(_) => 0,
@@ -1578,6 +1854,27 @@ impl RegistryClient {
             (self.holds, self.copy) = (Some(sha256), Some(bytes));
         }
         Ok(())
+    }
+    /// What this machine says beside its silence, where several can coordinate. A number it gives
+    /// its word to is on its disk before it is said.
+    fn vote(&mut self, now: Instant) -> Result<Option<Vote>> {
+        if self.routes.len() < 2 || self.silence < REGISTRY_TTL {
+            return Ok(None);
+        }
+        let promised = self.saved.promised.map(|p| p.number);
+        let route = (self.next_route, self.routes.len());
+        let given = self.choice.word(route, self.silence, promised, now);
+        if given.is_some() && given != self.saved.promised {
+            let mut saved = self.saved.clone();
+            saved.promised = given;
+            saved.save(&self.directory)?;
+            self.saved = saved;
+        }
+        Ok(Some(Vote {
+            promised: (self.saved.promised).filter(|_| self.choice.is_for(self.next_route)),
+            given: given.is_some(),
+            newest: self.saved.newest.unwrap_or_default(),
+        }))
     }
     fn accept(&mut self, reply: HeartbeatReply, started: Observed) -> Result<()> {
         if reply.boot_id != self.boot_id
@@ -1626,18 +1923,21 @@ impl RegistryClient {
         if fence.status == NodeStatus::Revoked {
             return Err(Error::Denied);
         }
-        if reply.epoch != self.saved.epoch {
-            fence.observed = None;
-            drop(fence);
-            let previous = self.saved.epoch;
-            self.saved.epoch = reply.epoch;
-            if let Err(error) = self
-                .directory
-                .write_atomic_durable("registry-fence.json", &serde_json::to_vec(&self.saved)?)
-            {
-                self.saved.epoch = previous;
-                return Err(error.into());
+        let newest = reply.newest.filter(|n| Some(*n) > self.saved.newest);
+        let proof = match reply.epoch == self.saved.epoch {
+            true => reply.proof.or(self.saved.proof),
+            false => reply.proof,
+        };
+        if reply.epoch != self.saved.epoch || newest.is_some() || proof != self.saved.proof {
+            if reply.epoch != self.saved.epoch {
+                fence.observed = None;
             }
+            drop(fence);
+            let mut saved = self.saved.clone();
+            (saved.epoch, saved.proof) = (reply.epoch, proof);
+            saved.newest = newest.or(saved.newest);
+            saved.save(&self.directory)?;
+            self.saved = saved;
             fence = self.fence.lock()?;
         }
         fence.epoch = reply.epoch;
@@ -1677,6 +1977,24 @@ impl RegistryClient {
     pub(crate) fn test_silent(&mut self, silent: Duration) {
         self.silence = silent;
     }
+    /// The next heartbeat goes to the address at `route`.
+    pub(crate) fn test_next(&mut self, route: usize) {
+        self.next_route = route;
+    }
+    /// Its program ends and starts again: only what is on disk is left.
+    pub(crate) fn test_again(self, path: &Path) -> Self {
+        let Self {
+            identity,
+            invitation,
+            _lock: lock,
+            ..
+        } = self;
+        drop(lock);
+        Self::open(path, identity, invitation).unwrap()
+    }
+    pub(crate) fn test_saved(&self) -> (Option<Decimal>, Option<Edition>) {
+        (self.saved.promised.map(|p| p.number), self.saved.newest)
+    }
 }
 #[cfg(test)]
 impl RegistryFence {
@@ -1704,7 +2022,9 @@ impl RegistryFence {
             status: NodeStatus::Online,
             draining: false,
             again: false,
+            leaves: false,
             routes: Vec::new(),
+            unanswered: 0,
         })))
     }
     pub(crate) fn test_transition(&self, reason: &str) {
@@ -1742,11 +2062,15 @@ mod tests {
             epoch,
             draining: false,
             again: false,
+            leaves: false,
             sample: None,
             keep_alive: false,
             notice: None,
             silent_ms: None,
             copy: None,
+            vote: None,
+            proof: None,
+            release: None,
             at: None,
             facts: None,
         }
@@ -1842,6 +2166,270 @@ mod tests {
             .heartbeat(database, &as_client, &asked, Instant::now())
             .unwrap();
         assert!(answered.notice.is_none());
+    }
+    fn test_key() -> Key {
+        Key::of(b"a test's").unwrap()
+    }
+    /// Only a machine that takes work is heard about another coordinator, and only of one that
+    /// there can be: a client, or a number out of all reach, stops nobody.
+    #[test]
+    fn what_no_machine_can_have_heard_stops_no_coordinator() {
+        let (_temp, _path, mut authority, files) = setup();
+        let mut one = |role, name: &str| {
+            let identity = enrolled(&mut authority, &files, role, name);
+            identity.member.clone()
+        };
+        let here = one(Role::Worker, "here");
+        let worker = one(Role::Worker, "worker");
+        let client = one(Role::Controller, "client");
+        authority.start_registry().unwrap();
+        authority.name_standbys(here.node, &[worker.node]).unwrap();
+        let own = authority.registry_epoch().unwrap();
+        let key = crate::standby::key(&authority.directory).unwrap();
+        let says = |member: &Member, number: u64, proof: Option<Proof>, vote: bool| {
+            let mut state = authority.access.lock().unwrap();
+            let crate::authorization::State {
+                database, registry, ..
+            } = &mut *state;
+            let mut said = request(AuthorityEpoch {
+                number: Decimal(number),
+                incarnation: Uuid::new_v4(),
+            });
+            said.boot = Decimal(9);
+            said.proof = proof;
+            said.vote = vote.then(Default::default);
+            let registry = registry.as_mut().unwrap();
+            registry
+                .heartbeat(database, member, &said, Instant::now())
+                .map(drop)
+        };
+        let later = own.number.0 + (1 << 32);
+        let ran = Some(key.proof(As::Epoch, later));
+        let offered = Some(key.proof(As::Offer, later));
+        for (member, number, proof, vote) in [
+            (&client, later, ran, false),
+            (&client, own.number.0, None, true),
+            (&worker, later, None, false),
+            (&worker, later, offered, false),
+            (&worker, later + 1, ran, false),
+        ] {
+            let said = says(member, number, proof, vote);
+            assert_eq!(said, Err(Error::Denied), "{number:x} {proof:?} {vote}");
+            assert_eq!(authority.standing().unwrap().0, crate::Standing::Acting);
+            assert_eq!(authority.registry_epoch().unwrap(), own);
+        }
+        assert_eq!(says(&worker, later, ran, false), Err(Error::Denied));
+        assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
+        let state = authority.access.lock().unwrap();
+        let refuses = state.registry.as_ref().unwrap().refuses;
+        assert_eq!(refuses, Refused::Unfollowed);
+    }
+    /// A machine that was taken out hears so at the coordinator and at a standby, the two that are
+    /// told a number, and nothing that it says is looked at: no number, with its proof or not, nor
+    /// whether it is one at all.
+    #[test]
+    fn nothing_that_a_removed_machine_says_is_read() {
+        let (_temp, path, mut authority, files) = setup();
+        let [here, second, gone, later] = ["here", "second", "gone", "later"]
+            .map(|name| enrolled(&mut authority, &files, Role::Worker, name));
+        authority.start_registry().unwrap();
+        // (it was a standby: it holds a copy and the key in it)
+        authority
+            .name_standbys(here.node(), &[second.node(), gone.node()])
+            .unwrap();
+        let own = authority.registry_epoch().unwrap();
+        let key = crate::standby::key(&authority.directory).unwrap();
+        authority.revoke(gone.node()).unwrap();
+        let copy = authority.access.lock().unwrap().copy(second.node());
+        let copy = crate::standby::Copy::read(&copy.unwrap()).unwrap();
+        let root = path.parent().unwrap().join("standby");
+        let standby = Authority::create_from(&root, &copy).unwrap();
+        standby.stand_by().unwrap();
+
+        // (above what the standby offers by itself)
+        let number = own.number.0 + (5 << 32);
+        let proved = {
+            let mut said = request(AuthorityEpoch {
+                number: Decimal(number),
+                incarnation: Uuid::new_v4(),
+            });
+            (said.boot, said.proof) = (Decimal(9), Some(key.proof(As::Epoch, number)));
+            serde_json::to_value(said).unwrap()
+        };
+        let none = {
+            let mut said = proved.clone();
+            said["epoch"]["number"] = "no number".into();
+            said
+        };
+        let mut plain = request(own);
+        plain.boot = Decimal(9);
+        let plain = serde_json::to_value(plain).unwrap();
+        let connect = |to: &Authority, from: &Identity, listener: &PeerListener| {
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (trust, member) = (to.trust().unwrap(), &to.identity.member);
+            transport::client(socket, &trust, member, Some(from), ALPN).unwrap()
+        };
+        let bind = || {
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap()
+        };
+        let heard = |listener: &PeerListener, reader| match asks_at(listener).registry(reader)? {
+            RegistryRequest::Heartbeat(pending) => Ok(pending),
+            _ => panic!("wrong ALPN"),
+        };
+        let says = |to: &Authority, from: &Identity, said: &serde_json::Value| {
+            let (listener, reader) = (bind(), to.enrollment_reader().unwrap());
+            thread::scope(|s| {
+                let server = s.spawn(|| heard(&listener, reader).and_then(|p| p.respond()));
+                let mut wire = connect(to, from, &listener);
+                send(&mut wire, said).unwrap();
+                let reply = receive::<HeartbeatReply>(&mut wire).ok();
+                let taken = reply.as_ref().is_some_and(|r| r.refused.is_none());
+                assert_eq!(server.join().unwrap().is_ok(), taken);
+                reply
+            })
+        };
+        let offered = |said| says(&standby, &here, said)?.offer.map(|o| o.next.number.0);
+        let before = offered(&plain).unwrap();
+        assert!(before < number);
+        for to in [&authority, &standby] {
+            for said in [&proved, &none] {
+                let reply = says(to, &gone, said).expect("it is told");
+                assert_eq!(reply.status, NodeStatus::Revoked, "{said}");
+                assert!(reply.offer.is_none() && reply.proof.is_none(), "{said}");
+            }
+            assert!(says(to, &here, &none).is_none(), "a member's is read whole");
+        }
+        assert_eq!(offered(&plain), Some(before));
+        assert_eq!(authority.registry_epoch().unwrap(), own);
+        assert_eq!(authority.standing().unwrap().0, crate::Standing::Acting);
+
+        // The same on a connection that was open when the machine was taken out.
+        let (listener, reader) = (bind(), authority.enrollment_reader().unwrap());
+        thread::scope(|s| {
+            let server = s.spawn(|| {
+                let next = heard(&listener, reader)?.respond_next()?;
+                next.expect("it stays connected").respond_next()
+            });
+            let mut wire = connect(&authority, &later, &listener);
+            let mut said = plain.clone();
+            said["keep_alive"] = true.into();
+            send(&mut wire, &said).unwrap();
+            let reply: HeartbeatReply = receive(&mut wire).unwrap();
+            assert_ne!(reply.status, NodeStatus::Revoked);
+            authority.revoke(later.node()).unwrap();
+            send(&mut wire, &none).unwrap();
+            let reply: HeartbeatReply = receive(&mut wire).unwrap();
+            assert_eq!(reply.status, NodeStatus::Revoked);
+            assert!(server.join().unwrap().unwrap().is_none());
+        });
+
+        // (what the others say with the same words does count)
+        assert!(offered(&proved).unwrap() > number);
+        let reply = says(&authority, &here, &proved).expect("it is told");
+        assert_eq!(reply.refused, Some(Refused::Unfollowed));
+        assert!(reply.offer.is_none() && reply.proof.is_none());
+        assert_eq!(authority.standing().unwrap().0, crate::Standing::Superseded);
+    }
+    /// A coordinator that is there and gives no answer is told from one that is not there; one
+    /// answer is enough to forget it.
+    #[test]
+    fn a_coordinator_that_never_answers_is_known_to_be_there() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "member");
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let at = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "pin.json", at, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "pin.json").unwrap();
+        let device = path.parent().unwrap().join("device");
+        let mut client = RegistryClient::open(&device, worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        authority.runs("0.44.0").unwrap();
+        let asks = |client: &mut RegistryClient| {
+            let reader = authority.enrollment_reader().unwrap();
+            thread::scope(|s| {
+                let server = s.spawn(|| match asks_at(&listener).registry(reader) {
+                    Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
+                    _ => panic!("no heartbeat"),
+                });
+                let said = client.heartbeat(None);
+                assert_eq!(server.join().unwrap().is_ok(), said.is_ok());
+            });
+            client.fence().turned_away().unwrap()
+        };
+        assert_eq!([(); 3].map(|()| asks(&mut client)), [false, false, true]);
+        client.runs("0.44.0");
+        assert!(!asks(&mut client), "one answer");
+        client.runs("0.43.0");
+        assert_eq!([(); 2].map(|()| asks(&mut client)), [false; 2]);
+        // (nobody there says nothing of it, however often it is asked)
+        let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+        let nowhere = nobody.local_addr().unwrap();
+        drop(nobody);
+        client.configure_routes(vec![nowhere], None).unwrap();
+        for _ in 0..4 {
+            assert!(client.heartbeat(None).is_err());
+            assert!(!client.fence().turned_away().unwrap());
+        }
+        client.configure_routes(vec![at], None).unwrap();
+        assert!(asks(&mut client));
+    }
+    /// A machine that starts again right after another one did is not taken in for a while. It is
+    /// told that it waits, however often it asks, and is taken in when its turn comes.
+    #[test]
+    fn a_machine_that_waits_its_turn_is_told_so() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "member");
+        worker.save(&files, "worker.json").unwrap();
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        authority
+            .invite(
+                &files,
+                "pin.json",
+                listener.local_addr().unwrap(),
+                Role::Worker,
+            )
+            .unwrap();
+        authority.start_registry().unwrap();
+        let device = path.parent().unwrap().join("device");
+        let started = || {
+            let identity = Identity::load(&files, "worker.json").unwrap();
+            let invite = Invitation::load(&files, "pin.json").unwrap();
+            RegistryClient::open(&device, identity, invite).unwrap()
+        };
+        let asks = |client: &mut RegistryClient| {
+            let reader = authority.enrollment_reader().unwrap();
+            thread::scope(|s| {
+                let server = s.spawn(|| match asks_at(&listener).registry(reader) {
+                    Ok(RegistryRequest::Heartbeat(pending)) => pending.respond(),
+                    _ => panic!("no heartbeat"),
+                });
+                let said = client.heartbeat(None);
+                (server.join().unwrap(), said, client.refused())
+            })
+        };
+        for start in 1..=2 {
+            assert_eq!(asks(&mut started()), (Ok(()), Ok(()), None), "{start}");
+        }
+        let mut third = started();
+        third.say(MachineFacts::default());
+        for asked in 1..=4 {
+            let waits = (
+                Err(Error::Capacity),
+                Err(Error::Denied),
+                Some(Refused::Turn),
+            );
+            assert_eq!(asks(&mut third), waits, "asked {asked} times");
+            assert!(!third.fence().turned_away().unwrap(), "asked {asked} times");
+            assert!(!third.unanswered, "it was told");
+        }
+        let mut state = authority.access.lock().unwrap();
+        state.registry.as_mut().unwrap().last_worker_restart = None;
+        drop(state);
+        assert_eq!(asks(&mut third), (Ok(()), Ok(()), None), "its turn");
     }
     /// What a machine says of itself reaches the coordinator with a heartbeat, stays when later
     /// ones say nothing, and is never a reason to refuse one: not when it cannot be read, and not
@@ -2015,7 +2603,7 @@ mod tests {
         database
             .execute("INSERT INTO members VALUES (?1)", [member.node.to_string()])
             .unwrap();
-        let registry = Registry::start(&database).unwrap();
+        let registry = Registry::start(&database, test_key()).unwrap();
         (database, registry, member)
     }
     #[test]
@@ -2077,7 +2665,7 @@ mod tests {
                 .is_err_and(|e| e == Error::Replay)
         );
         // Simulated coordinator restart: persisted range survives, volatile observations do not.
-        let mut restarted = Registry::start(&database).unwrap();
+        let mut restarted = Registry::start(&database, test_key()).unwrap();
         for _ in 0..3 {
             beat.sequence.0 += 1;
             let before = database.total_changes();
@@ -2177,7 +2765,7 @@ mod tests {
         wire["sample_sequence_floor"] = serde_json::json!("257");
         wire["unknown"] = serde_json::json!(true);
         assert!(decode::<HeartbeatReply>(&serde_json::to_vec(&wire).unwrap()).is_err());
-        let mut restarted = Registry::start(&database).unwrap();
+        let mut restarted = Registry::start(&database, test_key()).unwrap();
         beat.epoch = restarted.epoch;
         beat.sequence.0 += 1;
         assert!(
@@ -2972,6 +3560,59 @@ mod tests {
         drop(theirs);
         assert_eq!(ours.turn(EXCHANGE_TIME), Turn::Over(End::Closed));
     }
+    /// A worker whose program is of another release than the coordinator's, or of one from before
+    /// they said it, is refused and shown as that, as a machine that is away; with the same
+    /// release it is there.
+    #[test]
+    fn a_worker_of_another_release_is_refused_and_shown_as_that() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "member");
+        let node = worker.node();
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let at = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "pin.json", at, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "pin.json").unwrap();
+        let worker_path = path.parent().unwrap().join("device");
+        let mut client = RegistryClient::open(&worker_path, worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        authority.runs("0.44.0").unwrap();
+        authority.maintain(0).unwrap();
+        let exchange = |client: &mut RegistryClient| {
+            thread::scope(|s| {
+                let reader = authority.enrollment_reader().unwrap();
+                let server = s.spawn(|| {
+                    let RegistryRequest::Heartbeat(pending) =
+                        asks_at(&listener).registry(reader).unwrap()
+                    else {
+                        panic!("wrong ALPN")
+                    };
+                    pending.respond()
+                });
+                let said = client.heartbeat(None);
+                assert_eq!(server.join().unwrap().is_ok(), said.is_ok());
+                said.is_ok()
+            })
+        };
+        let seen = |after: u64| {
+            let mut state = authority.access.lock().unwrap();
+            let presences = &mut state.registry.as_mut().unwrap().presences;
+            (0..after * 4).for_each(|_| presences.pass(Duration::from_millis(250)));
+            presences.of(node).unwrap()
+        };
+        for other in [None, Some("0.43.0")] {
+            client.release = other.map(str::to_owned);
+            assert!(!exchange(&mut client), "{other:?}");
+            assert_eq!(seen(1).why, Some(crate::Why::Release), "{other:?}");
+        }
+        assert!(!exchange(&mut client));
+        assert_eq!(seen(31).state, crate::PresenceState::Gone);
+        client.runs("0.44.0");
+        assert!(exchange(&mut client));
+        assert_eq!(seen(1).why, None);
+    }
     #[test]
     fn registry_tls_requires_exact_membership_and_revocation_reaches_client() {
         let (_temp, path, mut authority, files) = setup();
@@ -3275,6 +3916,10 @@ mod tests {
             sample_sequence_floor: None,
             notice: None,
             copy: None,
+            newest: None,
+            proof: None,
+            offer: None,
+            refused: None,
         };
         let boot_id = client.boot_id;
         let first = reply(epoch, false, 1);
@@ -3291,6 +3936,10 @@ mod tests {
             sample_sequence_floor: None,
             notice: None,
             copy: None,
+            newest: None,
+            proof: None,
+            offer: None,
+            refused: None,
         };
         assert!(
             client

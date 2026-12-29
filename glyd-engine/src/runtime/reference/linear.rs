@@ -9,6 +9,7 @@ use crate::ffi::{err, Result};
 use crate::runtime::kinds::{Decay, Linear, LinearKind, LinearRounding};
 
 /// A sequence's state in one layer: each channel's last `conv - 1` inputs (oldest first) and the state [v_heads, k_dim, v_dim].
+#[derive(Clone)]
 pub struct LinearState {
     pub conv: Vec<f32>,
     pub s: Vec<f32>,
@@ -169,7 +170,7 @@ pub mod chunked {
 
     /// A value head's open chunk: each token's running log decay, key, operands, row of A below the diagonal (fp32, as the solve reads it) and
     /// new value.
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     pub struct Open {
         g: Vec<f32>,
         k: Vec<Vec<f32>>,

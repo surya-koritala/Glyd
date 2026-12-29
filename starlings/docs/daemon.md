@@ -169,6 +169,7 @@ starlings --state-dir /absolute/coordinator cluster drain
 starlings --state-dir /absolute/coordinator cluster stop
 # On a joined device, leave disables this local profile and stops its daemon:
 starlings --state-dir /absolute/worker cluster leave
+# (`cluster leave` without --state-dir does that for the machine's own `join`, and names the next command)
 # On the coordinator, revoke that device's credential:
 starlings --state-dir /absolute/coordinator cluster revoke NODE_UUID
 ```
@@ -199,7 +200,9 @@ Admin/handshake I/O has a five-second deadline; approved certificate delivery ha
 a ten-second deadline. Forced process termination can interrupt cleanup; the next
 exclusive startup validates and removes stale endpoints. The process lock persists.
 
-Leave retains identity/cache and writes a durable local disable marker. It also
+Leave retains identity/cache and writes a durable local disable marker; the coordinator
+is told with the last heartbeat. The next `join` or `up` in that state directory removes
+the old identity and enrolls anew; model files stay. It also
 works with the daemon stopped. It does **not** revoke the credential remotely;
 run coordinator revoke. The next authenticated heartbeat delivers revocation;
 disconnected registry authority expires within six seconds. Re-enrollment uses a fresh profile.
