@@ -26,7 +26,7 @@ use link::{Conn, NoConn, Secret, Side};
 use msg::{Card, Hello, Load, Role};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -412,7 +412,8 @@ fn gather_on(l: TcpListener, secret: &Secret, me: &Hello, (within, silent): (Dur
     let t0 = Instant::now();
     let session = crate::service::random_hex(16);
     let (tx, rx) = mpsc::channel();
-    let looking = Arc::new(AtomicUsize::new(0));
+    // (the connections that have not said who they are yet: since when, to close one that takes too long, and whether it has)
+    let mut looked: Vec<(Instant, TcpStream, Arc<AtomicBool>)> = Vec::new();
     // (each machine's connection for the steps and its GPUs, and whether its other one is there)
     let mut here: Vec<Option<(Conn, Vec<Card>, bool)>> = (0..me.machines).map(|_| None).collect();
     l.set_nonblocking(true).map_err(|e| Error(format!("the group's address: {e}")))?;
@@ -427,30 +428,39 @@ fn gather_on(l: TcpListener, secret: &Secret, me: &Hello, (within, silent): (Dur
             ties.lose(&why);
             return err(why);
         }
+        looked.retain(|(since, sock, said)| {
+            let late = since.elapsed() > 2 * silent;
+            if late && !said.load(Ordering::Acquire) {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+            !late && !said.load(Ordering::Acquire)
+        });
+        let mut wait = Duration::from_millis(50);
         match l.accept() {
             Ok((sock, from)) => {
-                if looking.fetch_add(1, Ordering::AcqRel) >= LOOKED_AT {
-                    looking.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let (tx, looking, secret) = (tx.clone(), looking.clone(), secret.clone());
-                std::thread::spawn(move || {
-                    let r = link::over(sock, &secret, Side::Leads, silent).map(|mut c| {
-                        let h = c.recv().and_then(|m| match m {
-                            (msg::HELLO, b) => Hello::read(&b),
-                            (k, _) => err(format!("a message of kind {k} where a machine says who it is")),
+                // (the ones that did say it are heard between two that come)
+                wait = Duration::ZERO;
+                if let Some(held) = sock.try_clone().ok().filter(|_| looked.len() < LOOKED_AT) {
+                    let said = Arc::new(AtomicBool::new(false));
+                    looked.push((Instant::now(), held, said.clone()));
+                    let (tx, secret) = (tx.clone(), secret.clone());
+                    std::thread::spawn(move || {
+                        let r = link::over(sock, &secret, Side::Leads, silent).map(|mut c| {
+                            let h = c.recv().and_then(|m| match m {
+                                (msg::HELLO, b) => Hello::read(&b),
+                                (k, _) => err(format!("a message of kind {k} where a machine says who it is")),
+                            });
+                            (c, h)
                         });
-                        (c, h)
+                        said.store(true, Ordering::Release);
+                        let _ = tx.send((from, r));
                     });
-                    looking.fetch_sub(1, Ordering::AcqRel);
-                    let _ = tx.send((from, r));
-                });
-                continue;
+                }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted) => {}
             Err(e) => return err(format!("the group's address: {e}")),
         }
-        let Ok((from, r)) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
+        let Ok((from, r)) = rx.recv_timeout(wait) else { continue };
         let (mut c, h) = match r {
             Ok((c, Ok(h))) => (c, h),
             Ok((mut c, Err(e))) => {

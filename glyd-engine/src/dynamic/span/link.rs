@@ -118,7 +118,7 @@ impl Secret {
     /// The secret in the file at `path`; Err: why it is not taken, in words.
     pub fn read(path: &Path) -> std::result::Result<Secret, String> {
         let shown = path.display();
-        let mut f = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+        let f = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
         let meta = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
         if !meta.is_file() || meta.len() > FILE {
             return Err(format!("{shown} is not a file of at most {FILE} bytes"));
@@ -131,7 +131,7 @@ impl Secret {
             }
         }
         let mut b = Vec::new();
-        f.by_ref().take(FILE).read_to_end(&mut b).map_err(|e| format!("{shown}: {e}"))?;
+        f.take(FILE).read_to_end(&mut b).map_err(|e| format!("{shown}: {e}"))?;
         Secret::of(&b).ok_or_else(|| format!("{shown} holds fewer than {SECRET} characters"))
     }
 

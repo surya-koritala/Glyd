@@ -286,6 +286,11 @@ These are a command line's or the environment's alone.
 | `--api-key KEY` | `GLYD_API_KEY` | The API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps) |
 | `--config FILE` | `GLYD_CONFIG` | The config file to read in place of the default one (docs/config.md); none reads no file |
 | `--device WHERE` | `GLYD_DEVICE` | Where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU |
+| `--group-interface NAME` | `GLYD_GROUP_INTERFACE` | With --group-leader, the network interface NCCL sends the GPUs' slices over, not encrypted: one on a private network |
+| `--group-leader HOST:PORT` | `GLYD_GROUP_LEADER` | Experimental: every layer across the GPUs of several machines (Linux, NCCL), each running this command; the address of the one that leads and has the server |
+| `--group-rank N` | `GLYD_GROUP_RANK` | With --group-leader, which of the machines this one is: 0 leads |
+| `--group-secret FILE` | `GLYD_GROUP_SECRET` | With --group-leader, the file every machine of the group holds the same copy of (32 characters or more, this account's alone to read): the keys of the machines' encrypted channel are made of it |
+| `--group-size N` | `GLYD_GROUP_SIZE` | With --group-leader, how many machines the group has: 2 to 16 |
 | `--keep-weights MINUTES` | `GLYD_KEEP_WEIGHTS` | Keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA) |
 | `--lora NAME=PATH` | `GLYD_LORA` | A LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id (for glyd service and glyd code a path is written as one, as in ./NAME); a request whose model is NAME runs with it (once for each adapter) |
 | `--lora-dir DIR` | `GLYD_LORA_DIR` | The directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start |

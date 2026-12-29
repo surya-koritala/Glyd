@@ -176,7 +176,9 @@ impl Hello {
         w.u16(self.cards.len())?;
         for c in &self.cards {
             w.text(&c.name);
-            [c.cc.0, c.cc.1, c.sms, c.driver].iter().for_each(|v| drop(w.bytes(&v.to_le_bytes())));
+            for v in [c.cc.0, c.cc.1, c.sms, c.driver] {
+                w.bytes(&v.to_le_bytes());
+            }
             w.u64(c.total).u64(c.free);
         }
         Ok(w.0)
@@ -238,13 +240,17 @@ pub(in crate::dynamic) struct Load {
 impl Load {
     pub fn bytes(&self) -> Result<Vec<u8>> {
         let mut w = W::default();
-        self.ids.iter().for_each(|i| drop(w.bytes(&i.0)));
+        for i in &self.ids {
+            w.bytes(&i.0);
+        }
         w.u16(self.counts.len())?;
         for &n in &self.counts {
             w.u16(n)?;
         }
         w.u32(self.ctx)?.u32(self.chunk)?.u32(self.part)?;
-        [self.graph, self.twelve, self.coded, self.exact].iter().for_each(|&f| drop(w.u8(f as u8)));
+        for f in [self.graph, self.twelve, self.coded, self.exact] {
+            w.u8(f as u8);
+        }
         Ok(w.0)
     }
 

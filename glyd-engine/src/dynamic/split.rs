@@ -1476,6 +1476,7 @@ pub fn open_group(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, mac
 /// The same on another machine (`machine`) of the group: the leader's load of the model of `dir` on this one's `devices`, then its steps, until it ends the group.
 /// `begun`: told once the leader's load is here.
 pub fn follow_group(dir: &Path, m: &ModelConfig, mut joined: super::span::Joined, machine: usize, devices: &[i32], begun: &dyn Fn()) -> Result<()> {
+    use crate::gpu_ops::GpuOps;
     use crate::weights::Layout;
     let load = joined.load()?;
     begun();
