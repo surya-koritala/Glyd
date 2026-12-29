@@ -492,10 +492,8 @@ impl MetalModel {
         let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
         let src = |name: &str| n.tensor(name);
         let mut m = Self::from_parts_cut(gpu, &d, (&src, None), packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
-        // (its tower's convolution is stored with its axes in another order than a release's, which nothing here turns back)
-        if d.tower.is_some() || d.desc.vision.is_some() {
-            images_off("the vision tower of an MLX checkpoint is not read on a Mac's GPU; the model's release or a level of it reads images there");
-        }
+        // (its tower in 16 bits, as every tensor its files store as floats)
+        m.open_sight(dir, &d, &src);
         m.eos_of(dir, c);
         Ok((m, widths))
     }
