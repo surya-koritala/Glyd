@@ -141,7 +141,7 @@ Total for one pass of M5a: **$1.61**.
 
 ### M5b (v0.39.0 — AMD ROCm and older NVIDIA)
 
-Gate (runs in parallel as hardware/contributors become available; does not block M4, M5a or NVIDIA 1.0): Per device, the subset of the M3 set that fits passes KL thresholds against CUDA: T4 (`sm_75`), L4, RTX 4080 SUPER, A100, H100, DGX Spark; RX 7900 XTX, RX 9070 XT, Strix Halo, MI300X; `P7b` downloads signed backend bundles cleanly.
+Gate (runs in parallel as hardware/contributors become available; does not block M4 or M5a): Per device, the subset of the M3 set that fits passes KL thresholds against CUDA: T4 (`sm_75`), L4, RTX 4080 SUPER, A100, H100, DGX Spark; RX 7900 XTX, RX 9070 XT, Strix Halo, MI300X; `P7b` downloads signed backend bundles cleanly.
 
 | Run | Devices | Covered by | Started by | Hours | Rate | Cost |
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: |
@@ -156,7 +156,7 @@ Gate (runs in parallel as hardware/contributors become available; does not block
 
 Total for one pass of M5b: **$16.42**.
 
-### M6 (v1.0.0)
+### M6
 
 Gate: Stable surface with CI compatibility checks; llm-d routes to Glyd pods by prefix-cache hits; a Helm install passes readiness on a GPU cluster; SBOM and provenance; a published comparison with vLLM and SGLang per quality tier on H100 (and B200 once `V8a` covers `sm_100` standard dense/FP8/NVFP4 GEMMs — never benchmark `mma.sync` against `tcgen05`).
 
@@ -182,7 +182,7 @@ The two-machine rows of M4 and M6 use AWS L4 instances as a proxy for two consum
 | M4, v0.37.0 | $278.11 | $417.17 | One 8x H100 session, $257.04 |
 | M5a, v0.38.0 | $1.61 | $2.42 | L4 Vision/LoRA/SpecDecode gate, $1.61 |
 | M5b, v0.39.0 | $16.42 | $24.63 | One H100 parity baseline, $9.78 |
-| M6, v1.0.0 | $109.48 | $164.22 | B200 comparison, $63.92 |
+| M6 | $109.48 | $164.22 | B200 comparison, $63.92 |
 | All eight | $940.37 | $1,410.56 | |
 
 The budget is one and a half passes, for a retry. Past runs lost whole attempts to causes unrelated to the code: a PyPI index
@@ -197,7 +197,7 @@ less than the re-download; its price is not in this plan. Compressed streaming a
 ## Devices no rental covers
 
 These need a machine the owner buys or borrows. The issue ([#219](https://github.com/surya-koritala/Glyd/issues/219)) lists them as
-"own". This hardware gap is why AMD ROCm was split into M5b so it never blocks M4 (NVIDIA multi-GPU), M5a (Apple/CPU) or M6 (1.0).
+"own". This hardware gap is why AMD ROCm was split into M5b so it never blocks M4 (NVIDIA multi-GPU), M5a (Apple/CPU) or M6.
 
 | Device | Gate | Why no rental |
 | :--- | :--- | :--- |
