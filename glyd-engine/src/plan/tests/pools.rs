@@ -16,7 +16,7 @@ fn the_draws_rows_are_a_part_of_the_work() {
 /// MiniCPM-V-4.7-1B at penguin held 451,931,420 bytes of it for 4 users of 32,768 tokens, 496,246,044 for 4 of 262,144 and 774,772,204 for 16 of
 /// 262,144, the same after its users' prompts at once (an image took the tower's room, which the plan holds apart); the most of any model,
 /// 1,423,060,216 for 4 users. Each is within the rule's figure for its users and context. Its plan on the L4's preset for 4 users holds the rule's figure
-/// beside its tower's room (1,082,232,320 bytes), where it held 3 GiB less the reserve and a twentieth of the free memory (4,679,267,430 bytes with the room).
+/// beside its tower's room (1,082,232,320 bytes) and that of a round of guesses (`dynamic::guess_room`), where it held 3 GiB less the reserve and a twentieth of the free memory (4,679,267,430 bytes with the room).
 #[test]
 fn the_dynamic_routes_work_is_the_executors_measured_peak() {
     assert!([0u64, 16 << 30, 80 << 30].iter().all(|&f| dynamic_work_of(f) == dynamic_work_for(1, 0)));
@@ -31,9 +31,15 @@ fn the_dynamic_routes_work_is_the_executors_measured_peak() {
     table.write(&dir.join(crate::sizes::GGUF_TENSORS));
     let f = fit_report(&args(&["fit", &format!("{}:penguin", dir.display()), "--machine", "l4", "--users", "4"])).unwrap_or_else(|r| panic!("{}", r.what));
     let ctx = f.json["context"].as_u64().unwrap() as usize;
-    assert_eq!((f.json["level"].as_str(), f.json["work_bytes"].as_u64()), (Some("penguin"), Some(dynamic_work_for(4, ctx) + room)), "{}", f.text);
+    let held = dynamic_work_for(4, ctx) + room + a_round_of("MiniCPM-V-4.7-1B", &c);
+    assert_eq!((f.json["level"].as_str(), f.json["work_bytes"].as_u64()), (Some("penguin"), Some(held)), "{}", f.text);
     assert!(f.json["work_bytes"].as_u64().unwrap() < 4_679_267_430, "{}", f.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The room of a round of guesses of the model `c` at the lossless level, which its plan has with the work.
+fn a_round_of(name: &str, c: &ModelConfig) -> u64 {
+    crate::dynamic::guess_room(&sizing::lowered(name, c, 32_768).unwrap_or_else(|r| panic!("{name}: {}", r.what)))
 }
 
 /// What an engine holds beside its weights and what the plan gave its cache, measured (`/v1/glyd/info`'s `scratch_bytes`, less the copies of the states the plan counts with the cache) after as many replies at
@@ -656,8 +662,8 @@ fn the_releases_attention_kinds_reserve_less_in_twelve_bit_pages_for_many_users(
 }
 
 /// #174's fourth box, both of its claims in one place. The planner counts a vision tower's room: MiniCPM-V-4.7-1B's plan on an L4 for 4 users holds the
-/// dynamic route's work and the room its tower takes for an image of the most pixels (`sizing::tower_room`: 1,082,232,320 bytes), and the same release
-/// with no vision_config holds the work alone. And an image is part of a prompt's keys in the cache: a request with the same tokens and the same image
+/// dynamic route's work with a round of guesses and the room its tower takes for an image of the most pixels (`sizing::tower_room`: 1,082,232,320 bytes), and the
+/// same release with no vision_config holds the work alone. And an image is part of a prompt's keys in the cache: a request with the same tokens and the same image
 /// finds the first one's blocks, one with another image in their place finds none, and one of the same tokens with no image finds none.
 #[test]
 fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
@@ -673,11 +679,12 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
         (f.json["work_bytes"].as_u64().unwrap(), f.json["context"].as_u64().unwrap() as usize)
     };
     let (seeing, ctx) = work(&config, "tower-planned");
-    assert_eq!(seeing, dynamic_work_for(4, ctx) + room);
+    let round = a_round_of("MiniCPM-V-4.7-1B", &c);
+    assert_eq!(seeing, dynamic_work_for(4, ctx) + round + room);
     let mut blind: serde_json::Value = serde_json::from_str(&config).unwrap();
     blind.as_object_mut().unwrap().remove("vision_config");
     let (alone, ctx) = work(&blind.to_string(), "tower-not-planned");
-    assert_eq!(alone, dynamic_work_for(4, ctx));
+    assert_eq!(alone, dynamic_work_for(4, ctx) + round);
     // (the cache: a model that takes images, its tokens its prompt's alone, so that only the cache's keys tell two images apart)
     use crate::sched::tests::{ask_seeing, Fake};
     let image = |key: u64| std::sync::Arc::new(crate::vision::Image::made_up(key, 4, 4));
@@ -1004,7 +1011,9 @@ fn a_lossless_servers_plan_on_hopper_has_room_for_several_prompts_in_a_pass() {
     assert_eq!((p.kind, p.pass, p.chunk), (Kind::Dynamic, PASS_ROWS, sizing::DYN_CHUNK), "{p:?}");
     assert!(p.gpu_total() <= p.free && p.work > exact.work, "{p:?} against {exact:?}");
     assert_eq!((p.users, p.context, p.weights), (exact.users, exact.context, exact.weights));
-    assert!(exact.kv - p.kv <= exact.kv / crate::dynamic::GUESS_SHARE as u64, "{} and {} bytes for the conversations", p.kv, exact.kv);
+    // (less the notes of the states, of which a server that guesses ahead has more)
+    let kv = |p: &LoadPlan| p.kv - p.notes;
+    assert!(kv(&exact).abs_diff(kv(&p)) <= kv(&exact) / crate::dynamic::GUESS_SHARE as u64, "{} and {} bytes for the conversations", kv(&p), kv(&exact));
     for (other, what) in [(exact, "exact replies"), (served("a100-80g", "16", &[]), "another class"), (served("h100", "1", &[]), "one user")] {
         assert_eq!((other.pass, other.chunk), (0, sizing::DYN_CHUNK), "{what}: {other:?}");
     }

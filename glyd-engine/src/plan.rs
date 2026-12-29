@@ -11897,6 +11897,7 @@ mod tests {
     /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
     /// Written anew 2026-12-29 for the plans cut over GPUs: the mixes' plain matrices are with the GPU of their layer, the tower's room is the first GPU's, and each end's
     /// matrices are with the stage that holds them (`sizing::Ends`).
+    /// And for the lossless plans of a model whole on one GPU whose states a wrong guess is taken back in: they have the room of a round of guesses (`sizing::with_guesses`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
