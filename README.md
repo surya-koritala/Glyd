@@ -57,6 +57,10 @@ any other model is packed on your machine once. `glyd update` moves an install m
 (`glyd update --check` says what is newest and changes nothing). The [guide](https://surya-koritala.github.io/Glyd/guide/) covers installs, levels,
 serving, tools and troubleshooting.
 
+**Several models behind one address.** `glyd service` runs in the background and loads the model a request names. Models stay loaded side by side while they
+fit in the GPU's memory; when a new one needs the room, the one used longest ago is unloaded. A model you use all the time can be pinned
+([the service](docs/service.md)).
+
 ## Compression levels
 
 | Level | Bits per weight | Lossless | What it is |
