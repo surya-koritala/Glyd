@@ -152,6 +152,10 @@ Flags:
 .br
 \-\-exact\-replies
 .br
+\-\-expert\-copies N
+.br
+\-\-expert\-counts FILE
+.br
 \-\-fingerprint\-mode MODE
 .br
 \-\-fingerprint\-value TEXT
@@ -347,6 +351,8 @@ Flags:
 \-\-weights\-address URL
 .br
 \-\-weights\-broker URL
+.br
+\-\-wide\-experts
 .br
 \-\-write\-deadline\-max SECS
 .br
@@ -701,6 +707,8 @@ Flags:
 .br
 \-\-exact\-replies
 .br
+\-\-expert\-copies N
+.br
 \-\-goal WORD
 .br
 \-\-host\-margin GIB
@@ -718,6 +726,8 @@ Flags:
 \-\-offline
 .br
 \-\-users N
+.br
+\-\-wide\-experts
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
@@ -1323,6 +1333,12 @@ a line on the standard error with each request's body (the users' text: prompts,
 .B \-\-exact\-replies
 a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
 .TP
+.B \-\-expert\-copies N
+experimental, with \-\-wide\-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU
+.TP
+.B \-\-expert\-counts FILE
+experimental, with \-\-wide\-experts: the file of how often each expert is chosen: the experts and their copies are placed by it at the start, and the leader adds this run's counts to it at its end (it is made where it is not there; not given, every expert counts alike)
+.TP
 .B \-\-fingerprint\-mode MODE
 what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (\-\-fingerprint\-value), none (null)
 .TP
@@ -1646,6 +1662,9 @@ this server's address as other computers reach it, told to the broker of \-\-wei
 .TP
 .B \-\-weights\-broker URL
 the glyd broker at URL (http://HOST:11435): with \-\-share\-weights it is told that this server has the model, and with \-\-load\-mode stream it is asked who has it, and the weights are read from those servers first
+.TP
+.B \-\-wide\-experts
+experimental, with a group of machines (\-\-group\-leader; fit: with \-\-collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level
 .TP
 .B \-\-write\-deadline\-max SECS
 the most seconds the whole of an answer of a stated length may take to write, whatever its length (see \-\-min\-read\-rate); 0: no ceiling

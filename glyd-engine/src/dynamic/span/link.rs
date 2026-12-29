@@ -28,8 +28,9 @@ pub(super) const MAKE_SECRET: &str = "Make one with: (umask 077; openssl rand -h
 fn most(kind: u8) -> Option<usize> {
     match kind {
         msg::STEP => Some(msg::MOST_STEP),
+        msg::LOAD => Some(msg::MOST_LOAD),
         msg::BEAT => Some(0),
-        msg::HELLO | msg::WELCOME | msg::REFUSED | msg::LOAD | msg::ANSWER | msg::END => Some(msg::MOST),
+        msg::HELLO | msg::WELCOME | msg::REFUSED | msg::ANSWER | msg::END => Some(msg::MOST),
         _ => None,
     }
 }
