@@ -6,6 +6,33 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.45.0 — 2026-12-29
+
+- `glyd fit`, `glyd run` and `glyd serve` plan a model cut over several GPUs with what each GPU holds: the room an image takes is kept on the first GPU alone, and matrices that go with a layer on the GPU
+  of that layer. The embedding is counted with the first GPU and the head with the last, an embedding that is the head too with both. A model that reads images, or one with gated mixes, has more room on the GPUs after the first.
+- The chat in the terminal shows no speed line under an answer until `/speed` asks for it. A chat that a script drives through a pipe prints the line as before.
+- `install.sh --uninstall` also takes out the folders that it leaves empty, and says where Glyd Code's conversations stay.
+- `glyd cluster up --standby` takes several machines, `--standby 2,4`, or `any`. Each named machine is given a copy of the first machine's part in the cluster, its keys included, and where the machine that coordinates is lost one of them goes on in its place, then the next, as long as more than half of the machines are left: a cluster of three goes on after one loss, one of five after two in turn. More may be named when `up` is started again. A machine that was taken out of the cluster does not come back where another goes on, and a standby that most machines do not follow stands by again without moving a layer. Only machines the operator names hold the keys, as before, and only a worker's word counts for which coordinator a cluster follows. The cluster is still experimental.
+- Update Glyd on all machines of a cluster together. One left on another release is refused, and the first machine's screen says which release it runs itself.
+- `glyd cluster fetch MODEL` downloads a model to the cluster's machines, each from the Hub for itself; `cancel` ends that, `delete` removes the files that the cluster downloaded, after a question, and leaves a model that a machine's user had, and `run --fetch` downloads what a model still lacks before it runs. `glyd cluster ps` says how far each machine is. Nothing is downloaded without one of these words, and a machine looks again whether a model is served right before it deletes its files.
+- `glyd-engine fetch MODEL --revision R` downloads a model as it is at a commit, a branch or a tag.
+- `glyd cluster leave` works with no option on a machine that joined a cluster: its `join` ends, the machine that coordinates says that it left, and both print the command that takes it off the cluster's list. The model's files stay, with their size and folder named, and the next `join` starts anew with a new key that is let in like any other. `glyd cluster up --machines N` refuses a model that one GPU holds before it downloads it, and a machine whose GPU holds the model is told so before it is let in. The cluster is still experimental.
+- `glyd cluster run MODEL` starts another model on the machines of a cluster beside the one it was started with, `glyd cluster ps` says how each stands, and `glyd cluster stop MODEL` ends one. A model that finds too little memory waits and says what is missing; what was asked for runs again after a restart. The machines need its files already.
+- The key that `glyd cluster up` writes is for every model of a cluster made with this release. `glyd cluster key MODEL` makes one for a single model, to give to others. A cluster made with an older release keeps its key for one model until `glyd cluster widen-key` is confirmed.
+- Machines of a `glyd cluster` that start again at one moment, with a new plan or after another machine took over, come in side by side, and each starts its part once. The cluster is still experimental.
+- A Mac's GPU runs compressed attention, experts chosen by a table or read by several layers, up to 4,096 experts, normalized blocks, and the other kinds that the DeepSeek, ERNIE, Dory, LongCat and Intern models and the larger Inkling ones are made of. Models that need them ran on the processor before.
+- `glyd connect` has the lines for Codex CLI, Qwen Code, Kilo Code, Cline, Goose, Pi, Hermes Agent and aider. `glyd connect TOOL --write` puts them into the
+  tool's own file: it shows what changes, leaves your other settings and your default model as they are, keeps the file as it was beside it, and writes no key.
+- `/v1/responses` takes functions in a `namespace`, as Codex CLI sends its own: a call of one comes back with its name and its namespace.
+- An MLX checkpoint made by mlx-vlm reads images where its vision tower is its release's tensor for tensor: the tower is read under the release's names, its convolutions turned back to the release's order. A tower that is not is left unread, as before, and `run` says so.
+- A Mac's GPU reads images: a model's vision tower runs there beside its text, at every level, through every API that takes an image. Clips of audio are refused there, in words.
+- A Mac's GPU runs attention over the keys an indexer picks, residual streams, n-gram memories, relative-position attention with convolutions of its keys and values, and the other kinds that the newest Qwen, Mistral, GLM, Kimi, MiniMax and Hunyuan models are made of. Models that need them ran on the processor before.
+- On Windows `glyd fit` says in one line what a model takes of Windows' memory for programs (RAM and page file together, which what it puts on the graphics card counts in too), what is free of
+  it, and what the page file has to grow by or what is missing (`windows_memory` in `--json`). The model that `glyd`, `glyd chat` and `glyd code` offer for a download, and the size a family's name
+  takes, are ones this memory has room for.
+- `dry_penalty_last_n` and `repeat_last_n` take a number of any size: one past the conversation means all of it.
+- An MLX checkpoint of the Qwen3.5 layout is unpacked to 16 bits throughout, its norms too, and so runs on an NVIDIA GPU where its model reads images. A copy that an earlier release unpacked is made again.
+
 ## v0.44.1 — 2026-12-29
 
 - On a Mac, and on a computer without a GPU, a model that comes already compressed (Nemotron 3.5 Lightning, for one) also loads through the background service and in `glyd code`. In 0.44.0 it stopped there with "packing … stopped"; `glyd run` with the model's name worked.
