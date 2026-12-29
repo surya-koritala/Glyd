@@ -2021,10 +2021,14 @@ fn as_stored(o: &Out, t: &Tensors) -> Option<(u32, usize, String)> {
 }
 
 /// The bytes the matrices of `outs` that a run of the described model `d` holds take on the GPU as their files store them (`as_stored`; another matrix as
-/// the 16-bit copy has it): the embedding, the head where it is its own and every block's.
+/// the 16-bit copy has it): the embedding, the head where it is its own and every block's, and of a vision tower that is read the
+/// part a plan counts beside the text's weights (`sizes::classify`: a projector under a name of its own; the rest is a picture's, `plan::metal_shape`).
 fn held_as_stored(outs: &[Out], t: &Tensors, d: &crate::runtime::describe::Described) -> u64 {
+    let layers = d.desc.blocks.len();
+    let eyes = d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names());
+    let beside = eyes.filter(|n| crate::sizes::classify(n, layers) != crate::sizes::Part::Vision);
     let read: std::collections::BTreeSet<String> =
-        d.blocks.iter().flatten().flat_map(|(_, s)| s.names()).chain([d.embed.clone()]).chain(d.head.clone()).collect();
+        d.blocks.iter().flatten().flat_map(|(_, s)| s.names()).chain([d.embed.clone()]).chain(d.head.clone()).chain(beside).collect();
     outs.iter()
         .filter(|o| o.shape.len() >= 2 && read.contains(&o.name))
         .map(|o| match as_stored(o, t) {
@@ -3391,10 +3395,9 @@ mod tests {
             let s = scheme_of(&c, None, name).unwrap().unwrap();
             let (_, tensors, own, layout) = viewed(&s, &c, &t, name).unwrap();
             let outs = outs_viewed(&s, &tensors, name, &own, layout.as_ref()).unwrap().unwrap();
-            // (its vision tower is planned beside its weights, with a picture's room: `metal_shape`)
-            let tower: std::collections::BTreeSet<String> =
-                d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
-            let read: std::collections::BTreeSet<String> = d.names().difference(&tower).cloned().collect();
+            // (its vision tower is planned beside its weights, with a picture's room: `metal_shape`; its projector, of a name of its own, among them)
+            let of_eyes = |n: &String| crate::sizes::classify(n, d.desc.blocks.len()) == crate::sizes::Part::Vision;
+            let (tower, read): (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) = d.names().into_iter().partition(of_eyes);
             let table = table_of(&outs);
             let eyes: u64 = table.rows.iter().filter(|r| tower.contains(&r.name)).map(|r| r.bytes).sum();
             assert_eq!(eyes > 0, name.starts_with("MiniCPM-V"), "{name}: {eyes} bytes of a tower");
