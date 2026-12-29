@@ -509,6 +509,13 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
+    // (matrices held at the size of the GGUF file or the FP4 release they come from: read from it as it loads, where a packed copy would hold them decoded)
+    if (crate::gguf_held::of(&dir).is_some() && crate::gguf_held::lossless(layout))
+        || (crate::fp4_held::of(&dir).is_some() && crate::fp4_held::lossless(layout))
+    {
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        return Ok((dir, None, layout));
+    }
     // (a lossy level of a row the packer saves only where it is asked to and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
     // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
     let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
