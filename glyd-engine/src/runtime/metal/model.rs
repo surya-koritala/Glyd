@@ -7,7 +7,8 @@
 //! keys and values for the whole context, made the first time the slot is used, and where the model has recurrent layers their states (`States`).
 use super::gpu::{cache_rows, Buf, Gpu, HeadRule};
 use super::launch::Stretch;
-use super::program::{every_expert, lower, Around, Batch, Block, NormW, Place, Roles, Scratch, Seen, X};
+use super::memory::Memory;
+use super::program::{every_expert, lower, Around, Batch, Block, Many, NormW, Place, Roles, Scratch, Seen, X};
 use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
@@ -15,7 +16,8 @@ use super::STATE_SETS;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Body, Mixer, ModelDesc, Rounding};
+use crate::runtime::describe::Source;
+use crate::runtime::kinds::{Body, Collapse, Mixer, ModelDesc, Norm, Rounding};
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
 use crate::sched::{Finish, Launched, ModelStep, PrefillJob, Reply, Row, Sample, Samples};
@@ -88,6 +90,8 @@ struct Flight {
     token: Buf,
     pos: Buf,
     after: Buf,
+    /// The tokens' rows of each of the model's n-gram memories (`Memory::rows`).
+    memo: Vec<Buf>,
     /// The head's products of the rows asked, and the largest logit of each as the GPU found it (`Pass::largest`): the token, the logit.
     logits: Buf,
     chosen: Buf,
@@ -108,13 +112,14 @@ const FLIGHTS: usize = 2;
 const NOT_AFTER: u32 = u32::MAX;
 
 impl Flight {
-    /// Of passes of up to `rows` tokens, `heads` of them asked for logits of `width` entries.
-    fn new(gpu: &Gpu, rows: usize, heads: usize, width: usize) -> Result<Flight> {
+    /// Of passes of up to `rows` tokens, `heads` of them asked for logits of `width` entries; `memo`: the values a token's rows of each n-gram memory take.
+    fn new(gpu: &Gpu, rows: usize, heads: usize, width: usize, memo: &[usize]) -> Result<Flight> {
         let f = |n: usize| gpu.buffer(4 * n.max(1));
         Ok(Flight {
             token: f(rows)?,
             pos: f(rows)?,
             after: f(rows)?,
+            memo: memo.iter().map(|n| f(rows * n)).collect::<Result<_>>()?,
             logits: f(heads * width)?,
             chosen: f(heads)?,
             largest: f(heads)?,
@@ -125,13 +130,16 @@ impl Flight {
     }
 }
 
-/// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), its recurrent layers' states, its
+/// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), what its sparse attentions choose
+/// by (`Block::index`), its recurrent layers' states, its tokens where the model has an n-gram memory (those past `held` of a text it no longer has), its
 /// next position, and the tokens of its prompt, which a window that keeps the prompt reads (`ModelStep::prompt_len`; None: not told, every token the prompt's).
 #[derive(Default)]
 struct Seq {
     held: usize,
     prompt: Option<usize>,
     kv: Vec<(Buf, Buf)>,
+    index: Vec<Buf>,
+    text: Vec<u32>,
     states: States,
 }
 
@@ -254,6 +262,8 @@ pub struct MetalModel {
     /// What a pass runs before the first block and after the last.
     around: Around,
     blocks: Vec<Block>,
+    /// The n-gram memories, each block's and the embedding's.
+    memories: Vec<Memory>,
     /// The blocks in the order a pass runs them: `blocks` in order, a looped run's as often as it runs (each time with keys and values of its own).
     run: Vec<Step>,
     /// The model's layer of each block held (a whole model's: the block's own number).
@@ -282,19 +292,21 @@ pub struct MetalModel {
 }
 
 /// A block a pass of the GPU runs, in order: which of the blocks held, whether the residual goes through the final norm before it (the first block of a
-/// looped run's later pass, `Between::FinalNorm`), which of a sequence's keys and values it reads (`Seq::kv`), and where its states begin among the sequence's.
+/// looped run's later pass, `Between::FinalNorm`), which of a sequence's keys and values it reads (`Seq::kv`), and where its states and its index caches begin
+/// among the sequence's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Step {
     block: usize,
     renorm: bool,
     kv: usize,
     states: usize,
+    index: usize,
 }
 
 /// The steps of `order` (each a block and whether the residual is normed before it): each pass of a block has keys and values, and states, of its own; an attention
 /// that shares an earlier block's reads those of the block's last pass before it.
 fn steps(order: impl Iterator<Item = (usize, bool)>, blocks: &[Block]) -> Result<Vec<Step>> {
-    let (mut kv, mut states, mut last) = (0, 0, std::collections::HashMap::new());
+    let (mut kv, mut states, mut index, mut last) = (0, 0, 0, std::collections::HashMap::new());
     order
         .map(|(block, renorm)| {
             let b = &blocks[block];
@@ -302,10 +314,11 @@ fn steps(order: impl Iterator<Item = (usize, bool)>, blocks: &[Block]) -> Result
                 Some(j) => *last.get(&j).ok_or_else(|| Error(format!("block {block}: no keys and values in block {j}, which it shares")))?,
                 None => kv,
             };
-            let step = Step { block, renorm, kv: at, states };
+            let step = Step { block, renorm, kv: at, states, index };
             last.insert(block, at);
             kv += b.kv.is_some() as usize;
             states += b.states.len();
+            index += b.index.len();
             Ok(step)
         })
         .collect()
@@ -342,7 +355,7 @@ impl MetalModel {
             Weights::Saved => super::saved::packs_of(&gpu, dir, &ck, &places(&d), &|n| keep(n)).map_err(what)?,
             Weights::Penguin => Self::penguin_packs(&gpu, &d, &src, &|n| keep(n)).map_err(|e| e.context(&label))?,
         };
-        let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, cut).map_err(what)?;
+        let mut m = Self::from_parts_cut(gpu, &d, (&src, Some(&ck)), packed, ctx, cut).map_err(what)?;
         m.eos_of(dir, c);
         Ok((m, layouts))
     }
@@ -407,7 +420,7 @@ impl MetalModel {
         d.check(&names, false).map_err(what)?;
         let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
         let src = |name: &str| n.tensor(name);
-        let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
+        let mut m = Self::from_parts_cut(gpu, &d, (&src, None), packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
         m.eos_of(dir, c);
         Ok((m, widths))
     }
@@ -467,21 +480,25 @@ impl MetalModel {
 
     /// `from_described`, the matrices `packed` names (by tensor) taken as they are on the GPU and not read from `src`.
     fn from_parts(gpu: Arc<Gpu>, d: &Described, src: Tensors, packed: std::collections::HashMap<String, Lin>, ctx: usize) -> Result<MetalModel> {
-        Self::from_parts_cut(gpu, d, src, packed, ctx, Cut::WHOLE)
+        Self::from_parts_cut(gpu, d, (src, None), packed, ctx, Cut::WHOLE)
     }
 
     /// `from_parts` of the layers `cut` holds: their blocks' tensors read, the embedding where the stage embeds or its head is tied to it, the final
-    /// norm and the head where it is the last.
+    /// norm and the head where it is the last. An n-gram memory's tables stay in the files of the checkpoint where there is one.
     pub fn from_parts_cut(
         gpu: Arc<Gpu>,
         d: &Described,
-        src: Tensors,
+        (src, ck): (Tensors, Option<&glyd_gpu::safetensors::Checkpoint>),
         mut packed: std::collections::HashMap<String, Lin>,
         ctx: usize,
         cut: Cut,
     ) -> Result<MetalModel> {
         let desc = d.desc.clone();
         super::takes::runs_all(d)?;
+        // (an indexer whose key norm's epsilon the family's readers differ on is one model as far as it keeps every key)
+        if let Some(most) = crate::dynamic::lower::whole_within(d).filter(|&most| ctx > most) {
+            return err(crate::dynamic::lower::past_whole(ctx, most, crate::dynamic::lower::whole_why(d)));
+        }
         if d.looped.is_some() && !cut.whole() {
             return err(crate::runtime::kinds::Looped::SPLIT_NOT_RUN);
         }
@@ -549,7 +566,10 @@ impl MetalModel {
             }
             false => None,
         };
+        // (the gated mix norms each stream before it, by the final norm's weight, and nothing after it)
+        let mixed = desc.head.collapse == Collapse::GatedMix;
         let final_norm = match cut.last {
+            true if mixed => Some(NormW::new(&gpu, &Norm::identity(), None, None, dm, 1, dm)?),
             true => {
                 let w = if d.final_norm.is_empty() { None } else { Some(get(&d.final_norm)?.1) };
                 Some(NormW::new(&gpu, &desc.final_norm, w, None, dm, 1, dm).map_err(|e| e.context("the final norm"))?)
@@ -559,19 +579,39 @@ impl MetalModel {
         if !cut.whole() && Around::beside(&desc) {
             return err("a model whose layers read what is made at its embedding, in stages");
         }
-        let own: Vec<_> = d.extra.iter().filter(|(role, _)| !role.starts_with("logit_")).cloned().collect();
+        let mut own: Vec<_> = d.extra.iter().filter(|(role, _)| !role.starts_with("logit_") && role != "ngram").cloned().collect();
+        if mixed && cut.last {
+            own.push(("final_norm".into(), Source::Tensor(d.final_norm.clone())));
+        }
+        let mut memories = Vec::new();
+        if let (Some(g), true) = (&desc.embed.ngram, cut.first) {
+            memories.push(Memory::of_embedding(g, dm, &d.extra, src, ck)?);
+        }
         let around = Around::of(&desc, Roles::new(&gpu, &own, &mut packed, src)?, cut.first, cut.last)?;
         // (each block's launches, its tensors read as they are made; a block of another block's keys names it by its place among those held)
         let first = (0..d.blocks.len()).position(held).unwrap_or(0);
         let mut blocks = Vec::with_capacity(desc.blocks.len());
         let layer_of: Vec<usize> = (0..d.blocks.len()).filter(|&i| held(i)).map(|i| of_layer[i]).collect();
+        // (the choice a latent attention leaves for one after it that shares it: a list for every head, by blocks of so many positions)
+        let mut lent = None;
         for (i, (b, roles)) in desc.blocks.iter().zip(&d.blocks).enumerate().filter(|(i, _)| held(*i)) {
             let what = |e: Error| e.context(&format!("block {i}"));
             let at = Place {
                 after_parallel: i > 0 && desc.blocks[i - 1].residual == crate::runtime::kinds::Residual::Parallel,
                 layered: desc.embed.per_layer.map_or((0, 0), |l| (l.layers, l.dim)),
+                rows: Many::of(&desc, i),
+                ctx,
+                lent,
             };
-            let mut made = lower(dm, b, at, Roles::new(&gpu, roles, &mut packed, src).map_err(what)?).map_err(what)?;
+            // (what an n-gram memory's tables hold is the host's)
+            let on_gpu: Vec<_> = roles.iter().filter(|(r, _)| r != "ngram" && r != "ngram_map").cloned().collect();
+            if let Body::Ngram(n) = &b.body {
+                memories.push(Memory::of_block(blocks.len(), n, roles, src, ck).map_err(what)?);
+            }
+            if let Body::Mixer(Mixer::Mla(a)) = &b.body {
+                lent = a.indexer.as_ref().and_then(|x| if x.shared { lent } else { Some((1, x.block.max(1))) });
+            }
+            let mut made = lower(dm, b, at, Roles::new(&gpu, &on_gpu, &mut packed, src).map_err(what)?).map_err(what)?;
             made.kv_from = match made.kv_from {
                 Some(j) if !held(j) => return err(format!("block {i}: it reads the keys of block {j}, which another stage holds")),
                 j => j.map(|j| j - first),
@@ -604,6 +644,7 @@ impl MetalModel {
             cut,
             around,
             blocks,
+            memories,
             run,
             layer_of,
             embed,
@@ -636,7 +677,8 @@ impl MetalModel {
     }
 
     fn flights_of(&self, rows: usize, heads: usize) -> Result<Vec<Flight>> {
-        (0..FLIGHTS).map(|_| Flight::new(&self.gpu, rows, heads, self.head_width())).collect()
+        let memo: Vec<usize> = self.memories.iter().map(Memory::width).collect();
+        (0..FLIGHTS).map(|_| Flight::new(&self.gpu, rows, heads, self.head_width(), &memo)).collect()
     }
 
     /// Exact replies held on this GPU before anything is served with them: a sequence's logits after a prompt, and after a token of its reply, are to the bit
@@ -708,7 +750,7 @@ impl MetalModel {
         for (i, (b, &at)) in self.blocks.iter().zip(&self.layer_of).enumerate() {
             let passes = self.run.iter().filter(|s| s.block == i).count();
             out[at].0 += b.bytes();
-            out[at].1 += 4 * b.kv_values() * passes;
+            out[at].1 += (4 * b.kv_values() + b.index.iter().map(|&(per, w)| (4 * w).div_ceil(per.max(1))).sum::<usize>()) * passes;
             out[at].2 += b.state_bytes() * passes;
         }
         (out, self.embed.as_ref().map_or(0, Lin::bytes), self.head.as_ref().map_or(0, Lin::bytes))
@@ -717,8 +759,15 @@ impl MetalModel {
     /// The bytes every slot's keys and values hold, and those of their recurrent states.
     pub fn cache_bytes(&self) -> (u64, u64) {
         let bytes = |b: &Buf| b.bytes() as u64;
-        let kv = self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| bytes(k) + bytes(v)).sum();
-        (kv, self.seqs.iter().flat_map(|s| &s.states.sets).flat_map(|s| &s.1).map(bytes).sum())
+        let kv: u64 = self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| bytes(k) + bytes(v)).sum();
+        let index: u64 = self.seqs.iter().flat_map(|s| &s.index).map(bytes).sum();
+        (kv + index, self.seqs.iter().flat_map(|s| &s.states.sets).flat_map(|s| &s.1).map(bytes).sum())
+    }
+
+    /// The bytes a sequence's index caches take (`Block::index`).
+    #[cfg(test)]
+    pub fn index_bytes(&self) -> usize {
+        self.in_order().map(|b| b.index_bytes(cache_rows(self.ctx)).sum::<usize>()).sum()
     }
 
     pub fn vocab(&self) -> usize {
@@ -843,6 +892,7 @@ impl MetalModel {
             // (an attention that keeps its latents alone has no values: a buffer cannot be empty)
             let two = |(n, hd, vd): (usize, usize, usize)| Ok((self.gpu.buffer(2 * rows * n * hd)?, self.gpu.buffer((2 * rows * n * vd).max(2))?));
             self.seqs[slot].kv = self.in_order().filter_map(|b| b.kv).map(two).collect::<Result<_>>()?;
+            self.seqs[slot].index = self.in_order().flat_map(|b| b.index_bytes(rows)).map(|n| self.gpu.buffer(n)).collect::<Result<_>>()?;
         }
         if self.recurs() && self.seqs[slot].states.sets.is_empty() {
             let set = || self.in_order().flat_map(|b| &b.states).map(|&n| self.gpu.buffer(4 * n)).collect::<Result<Vec<Buf>>>();
@@ -869,7 +919,8 @@ impl MetalModel {
 
     /// The bytes one slot's keys and values take (made at its first pass: every attention the stage runs, the whole context, bf16), and its recurrent states'.
     pub fn slot_bytes(&self) -> (u64, u64) {
-        let kv = self.in_order().map(|b| (2 * cache_rows(self.ctx) * b.kv_values()) as u64).sum();
+        let rows = cache_rows(self.ctx);
+        let kv = self.in_order().map(|b| (2 * rows * b.kv_values() + b.index_bytes(rows).sum::<usize>()) as u64).sum();
         (kv, (STATE_SETS * self.in_order().map(Block::state_bytes).sum::<usize>()) as u64)
     }
 
@@ -1016,6 +1067,32 @@ impl MetalModel {
                 .collect::<Result<Vec<_>>>()?,
             false => vec![(0, 0); runs.len()],
         };
+        // (the tokens of an n-gram memory: those the sequences hold, and the pass's, which the host has to know)
+        let mut memo = vec![Vec::new(); self.memories.len()];
+        if !self.memories.is_empty() {
+            let StageIn::Tokens(tokens) = &input else { return err("a model with an n-gram memory runs whole: it reads the tokens") };
+            if tokens.len() != t || !after.is_empty() {
+                return err("a pass of a model with an n-gram memory whose tokens the pass before it still chooses");
+            }
+            let mut at = 0;
+            for r in runs {
+                let held = self.seqs[r.slot].text.get(..r.start);
+                let held = held.ok_or_else(|| Error(format!("a pass from position {} on, where the tokens before it are not held", r.start)))?;
+                let text = [held, &tokens[at..at + r.len]].concat();
+                self.memories.iter().zip(&mut memo).try_for_each(|(m, out)| m.rows(&text, r.start, out))?;
+                at += r.len;
+            }
+        }
+        let texts: Vec<Vec<u32>> = match (&input, self.memories.is_empty()) {
+            (StageIn::Tokens(tokens), false) => runs
+                .iter()
+                .scan(0, |at, r| {
+                    *at += r.len;
+                    Some(tokens[*at - r.len..*at].to_vec())
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let s = &mut self.scratch;
         // (what the first launch embeds: None on a later stage, whose residual is the boundary it is given)
         let embed = match (input, self.cut.first, &self.embed) {
@@ -1042,6 +1119,7 @@ impl MetalModel {
             (StageIn::Rows(_), _, _) => return err("the first stage takes tokens, not a boundary"),
         };
         self.flights[now].pos.write(0, &pos);
+        self.flights[now].memo.iter_mut().zip(&memo).for_each(|(b, rows)| b.write(0, rows));
         if !after.is_empty() {
             let mut from = vec![NOT_AFTER; t];
             after.iter().for_each(|&(i, row)| from[i] = row as u32);
@@ -1067,9 +1145,11 @@ impl MetalModel {
                 Some(*at - r.len..*at)
             })
             .collect();
-        let batch = |runs| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs };
+        // (block `at`'s rows of its n-gram memory, or the embedding's)
+        let memo = |at: Option<usize>| self.memories.iter().position(|m| m.block == at).and_then(|i| f.memo.get(i));
+        let batch = |runs, memo| Batch { tokens: t, token: &f.token, pos: &f.pos, ctx, runs, memo };
         if embed.is_some() {
-            self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new())))?;
+            self.around.first.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new(), memo(None))))?;
         }
         for step in &self.run {
             // (a looped run's next pass: the residual through the final norm, in place)
@@ -1085,13 +1165,15 @@ impl MetalModel {
                     let two = at(from).zip(at(to)).ok_or_else(|| Error("a slot's states for fewer blocks than the model's".into()))?;
                     Ok(Stretch { at: rows.start, tokens: r.len, from: two.0, to: two.1, fresh: r.start == 0 })
                 });
-                seen.push(Seen { rows: rows.clone(), prompt: q.prompt.unwrap_or(ctx), kv: q.kv.get(step.kv), states: states.collect::<Result<_>>()? });
+                let index = q.index.get(step.index..step.index + block.index.len()).unwrap_or(&[]);
+                let (prompt, states) = (q.prompt.unwrap_or(ctx), states.collect::<Result<_>>()?);
+                seen.push(Seen { rows: rows.clone(), start: r.start, prompt, kv: q.kv.get(step.kv), states, index });
             }
-            let batch = batch(seen);
+            let batch = batch(seen, memo(Some(step.block)));
             block.ops.iter().try_for_each(|o| o.launch(&mut p, s, &batch))?;
         }
         if self.cut.last {
-            self.around.last.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new())))?;
+            self.around.last.iter().try_for_each(|o| o.launch(&mut p, s, &batch(Vec::new(), None)))?;
         }
         // (the last stage: the rows asked, the final norm, the head's product, and each row's largest where the GPU applies the head's rule)
         if let (true, false, Some(fw)) = (self.cut.last, heads.is_empty(), &self.final_norm) {
@@ -1109,6 +1191,11 @@ impl MetalModel {
         let f = &mut self.flights[now];
         (f.pass, f.heads) = (Some(pass), heads.len());
         self.next = (now + 1) % FLIGHTS;
+        for (r, text) in runs.iter().zip(texts) {
+            let q = &mut self.seqs[r.slot];
+            q.text.truncate(r.start);
+            q.text.extend(text);
+        }
         for (r, (_, to)) in runs.iter().zip(sets) {
             let q = &mut self.seqs[r.slot];
             q.held = r.start + r.len;
@@ -1168,9 +1255,10 @@ impl ModelStep for MetalModel {
         let step = self.launch(rows, jobs)?;
         self.finish(step)
     }
-    /// The next pass is launched while one runs, where the GPU itself finds each row's largest logit (`head_rule`) for the next pass to read.
+    /// The next pass is launched while one runs, where the GPU itself finds each row's largest logit (`head_rule`) for the next pass to read; not where the
+    /// host reads the tokens too (an n-gram memory's rows).
     fn overlaps(&self) -> bool {
-        self.cut.whole() && self.head_rule().is_some()
+        self.cut.whole() && self.head_rule().is_some() && self.memories.is_empty()
     }
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Launched> {
         let (mut tokens, mut runs, mut heads, mut after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1268,6 +1356,12 @@ impl ModelStep for MetalModel {
                 d.write(0, &src.read::<u16>()[..n * width]);
             }
         }
+        // (what a sparse attention chooses by: a row a position, or a pool's whose positions are all shared)
+        let kept: Vec<(usize, usize)> = self.in_order().flat_map(|b| b.index.clone()).collect();
+        for ((src, d), (per, w)) in self.seqs[f].index.iter().zip(dst.index.iter_mut()).zip(kept) {
+            d.write(0, &src.read::<f32>()[..n / per.max(1) * w]);
+        }
+        dst.text = self.seqs[f].text.get(..n).map(<[u32]>::to_vec).unwrap_or_default();
         if let Some(i) = set {
             for (src, d) in self.seqs[f].states.sets[i].1.iter().zip(dst.states.sets[0].1.iter_mut()) {
                 d.write(0, src.read::<f32>());
@@ -1541,40 +1635,220 @@ pub(crate) mod tests {
         })
     }
 
-    /// What `run` gives of the reference `want` on the tokens that `ms` (a model whole, or its stages in order) ran last in their slot `slot`, those from
-    /// position `from` on, where each layer goes on from the keys and values that Metal kept of them. A value that lies as near the middle of two bf16 as
-    /// the two sides' f32 sums differ is rounded to one here and to the other there, and both are right; so the reference takes Metal's, and no such step is
-    /// carried from layer to layer and from token to token: what is left between the two is their f32 arithmetic. Each value taken is held to be a right
-    /// rounding of the one the reference itself made in f32 (`testing::rounds_to`, `near`).
-    fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, run: impl FnOnce(&mut RefModel) -> T) -> T {
-        let (hidden, held) = (want.desc.hidden, ms[0].seqs[slot].held);
+    /// The regions indexers of the reference (`IndexForm::Regions`), in order: each's block, its layer's place among all layers and its keys' width.
+    fn region_indexers(want: &RefModel) -> Vec<(usize, usize, usize)> {
+        use crate::runtime::kinds::IndexForm;
+        let mixers = want.layers.iter().enumerate().filter(|(_, l)| matches!(l.block.body, Body::Mixer(_)));
+        mixers
+            .enumerate()
+            .filter_map(|(at, (i, l))| match &l.block.body {
+                Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().filter(|x| matches!(x.form, IndexForm::Regions { .. })).map(|x| (i, at, x.head_dim)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What Metal holds of the sequence in slot `slot` for each indexer of three caches, in order: its keys and its gates, a row a token, and its pools' keys. In
+    /// a model with an indexer of regions these are its (`region_indexers`).
+    fn region_rows(ms: &[MetalModel], slot: usize) -> impl Iterator<Item = [&[f32]; 3]> {
+        ms.iter().flat_map(move |m| {
+            let of = m.run.iter().filter(|s| m.blocks[s.block].index.len() == 3);
+            of.map(move |step| [0, 1, 2].map(|j| m.seqs[slot].index[step.index + j].read::<f32>()))
+        })
+    }
+
+    /// The reference's cache of the sequence it runs, in block `i`, an attention.
+    fn cache_of(want: &mut RefModel, i: usize) -> &mut crate::runtime::reference::attention::KvCache {
+        use crate::runtime::reference::SeqState;
+        let slot = want.slot.at;
+        match want.layers[i].seqs.entry(slot).or_insert_with(|| SeqState::Attention(Default::default())) {
+            SeqState::Attention(c) => c,
+            _ => panic!("block {i}: no attention's cache"),
+        }
+    }
+
+    /// Of each regions indexer, in words: which of the regions' keys that Metal holds are not what the reference makes of Metal's own keys and gates, and the
+    /// reference's scores and choice of the last token, on those keys and gates.
+    fn regions_held(want: &mut RefModel, ms: &[MetalModel], slot: usize) -> String {
+        use crate::runtime::reference::attention::region_summary;
+        let mut words = String::new();
+        for ((i, _, d), rows) in region_indexers(want).into_iter().zip(region_rows(ms, slot)) {
+            let block = match &want.layers[i].block.body {
+                Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().map_or(1, |x| x.block),
+                _ => 1,
+            };
+            let c = cache_of(want, i);
+            let of = |x: &[f32], j: usize| (j * block..(j + 1) * block).map(|t| x[t * d..(t + 1) * d].to_vec()).collect::<Vec<_>>();
+            let other = (0..c.pos.len() / block).filter(|&j| {
+                let (k, g) = (of(rows[0], j), of(rows[1], j));
+                let made = region_summary(&k.iter().map(|r| &r[..]).collect::<Vec<_>>(), &g.iter().map(|r| &r[..]).collect::<Vec<_>>());
+                made[..] != rows[2][j * d..(j + 1) * d]
+            });
+            words += &format!("\n  block {i}: regions whose key is not their tokens' {:?}", other.collect::<Vec<_>>());
+            for (h, p) in c.picked.iter().flatten().enumerate() {
+                words += &format!("\n  block {i}, head {h}: {:?}", p.last().map(|p| (&p.score, &p.own, p.gap)));
+            }
+        }
+        words
+    }
+
+    /// The reference `want` made ready to go on from what the slot `slot` of `ms` keeps of the tokens from position `from` on: its caches' keys and values, and
+    /// a regions indexer's keys and gates. What it makes of them itself is written down. The regions indexers.
+    fn go_on(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str) -> Vec<(usize, usize, usize)> {
+        let held = ms[0].seqs[slot].held;
         let mut kv = ms.iter().flat_map(|m| &m.seqs[slot].kv);
         for (_, mut c) in caches(want) {
             let (k, v) = kv.next().expect("a layer's keys and values");
             let (k, v, [wk, wv]) = (k.read::<u16>(), v.read::<u16>(), c.widths());
             let row = |x: &[u16], w: usize, i: usize| x[i * w..(i + 1) * w].iter().map(|&b| crate::hb_codec::f32_of(b)).collect::<Vec<f32>>();
             c.go_on_from((from..held).map(|i| [row(k, wk, i), row(v, wv, i)]));
+            if let Kept::Keys(c, _) = &mut c {
+                c.picked = Some(Vec::new());
+            }
         }
         assert!(kv.next().is_none(), "{what}: a layer of Metal's the reference has not");
+        let indexers = region_indexers(want);
+        assert!(indexers.is_empty() || region_rows(ms, slot).count() == indexers.len(), "{what}: the indexers of regions");
+        for (&(i, _, d), rows) in indexers.iter().zip(region_rows(ms, slot)) {
+            let row = |x: &[f32], t: usize| x[t * d..(t + 1) * d].to_vec();
+            let c = cache_of(want, i);
+            (c.ikept, c.imade) = ((from..held).map(|t| (row(rows[0], t), row(rows[1], t))).collect(), Some(Vec::new()));
+        }
+        indexers
+    }
+
+    /// How far the reference `want` itself moves where every value of its layers' weights is a part in 2^20 more or less, by the draw: what a product of 256
+    /// terms may differ by between two orders of its sum (`testing::f32_sums_apart`). For each of `rows` (a cache's place among them all, a token from `from`
+    /// on, 0 its key and 1 its value, and what the reference made of it), the most a value of the row moved by, of four draws. Each draw goes on from the same kept
+    /// keys and values, from the states `before` the tokens. A token at which the model multiplies what it is given moves by more than the others, on any
+    /// engine.
+    fn moves<T>(
+        want: &mut RefModel,
+        (ms, slot, from): (&[MetalModel], usize, usize),
+        before: &[Option<crate::runtime::reference::SeqState>],
+        rows: &[(usize, usize, usize, Vec<f32>)],
+        run: &mut impl FnMut(&mut RefModel) -> T,
+    ) -> Vec<f32> {
+        use crate::runtime::reference::Held;
+        let at = want.slot.at;
+        let own: Vec<_> = want.layers.iter().map(|l| l.p.t.clone()).collect();
+        let mut most = vec![0f32; rows.len()];
+        for draw in 1..=4u64 {
+            for (i, (l, own)) in want.layers.iter_mut().zip(&own).enumerate() {
+                match &before[i] {
+                    Some(s) => l.seqs.insert(at, s.clone()),
+                    None => l.seqs.remove(&at),
+                };
+                // (a table of whole numbers is no weight)
+                for (role, w) in own.iter().filter(|(r, _)| !matches!(r.as_str(), "ngram_map" | "hash")) {
+                    let mut r = role.bytes().fold(draw * 1000 + i as u64 + 1, |a, b| a.wrapping_mul(0x100_0000_01b3) ^ b as u64) | 1;
+                    let moved = w.f32s().iter().map(|x| {
+                        (r ^= r << 13, r ^= r >> 7, r ^= r << 17);
+                        x * if r >> 40 & 1 == 1 { 1.0 + 2f32.powi(-20) } else { 1.0 - 2f32.powi(-20) }
+                    });
+                    let moved = moved.collect();
+                    l.p.t.insert(role.clone(), Held::new(w.shape.clone(), moved));
+                }
+            }
+            go_on(want, ms, slot, from, "the reference moved");
+            run(want);
+            let made: Vec<Vec<[Vec<f32>; 2]>> = caches(want).map(|(_, mut c)| c.made().0).collect();
+            for (most, (c, t, k, row)) in most.iter_mut().zip(rows) {
+                *most = made[*c][*t][*k].iter().zip(row).fold(*most, |a, (x, y)| a.max((x - y).abs()));
+            }
+        }
+        want.layers.iter_mut().zip(own).for_each(|(l, own)| l.p.t = own);
+        most
+    }
+
+    /// What `run` gives of the reference `want` on the tokens that `ms` (a model whole, or its stages in order) ran last in their slot `slot`, those from
+    /// position `from` on, where each layer goes on from the keys and values that Metal kept of them. A value that lies as near the middle of two bf16 as
+    /// the two sides' f32 sums differ is rounded to one here and to the other there, and both are right; so the reference takes Metal's, and no such step is
+    /// carried from layer to layer and from token to token: what is left between the two is their f32 arithmetic. Each value taken is held to be a right
+    /// rounding of the one the reference itself made in f32 (`testing::rounds_to`, `near`).
+    ///
+    /// So too the keys and gates a regions indexer chooses by, bf16 whatever the attention's rounding: a closed region's score is made of them, and where two
+    /// regions score within such a step of each other the step is the choice. The reference chooses by Metal's, each held to be one that right roundings
+    /// make of the reference's own product (`RegionMade::makes`; a gate `rounds_to`); on the same keys its choice has to be Metal's.
+    ///
+    /// `near` is of sums alone, and there are tokens at which the model multiplies a small difference many times over, in any arithmetic. So where a row has a
+    /// value past `near` and within eight times of it, the reference says what that token is worth: how far the row moves in it when its weights move by what
+    /// a product's sum may (`moves`). The value has to be a right rounding within that. Every other row is held by `near`.
+    fn on_the_kept<T>(want: &mut RefModel, ms: &[MetalModel], slot: usize, from: usize, what: &str, mut run: impl FnMut(&mut RefModel) -> T) -> T {
+        use crate::runtime::reference::testing::rounds_to;
+        let (hidden, held, at) = (want.desc.hidden, ms[0].seqs[slot].held, want.slot.at);
+        let (before, text) = (want.layers.iter().map(|l| l.seqs.get(&at).cloned()).collect::<Vec<_>>(), want.before.clone());
+        let indexers = go_on(want, ms, slot, from, what);
         let out = run(want);
-        for (at, mut c) in caches(want) {
+        let mut failed = None;
+        // (an indexer's own keys first: a wrong one shows in the values of the layers after it)
+        for &(i, at, _) in &indexers {
+            let c = cache_of(want, i);
+            let made = c.imade.take().unwrap();
+            assert_eq!((made.len(), c.ikept.len(), c.ikey.len()), (held - from, 0, held), "{what}, layer {at}: the tokens the indexer read");
+            for (t, m) in (from..).zip(&made) {
+                let (key, gate) = (&c.ikey[t], &c.igate[t]);
+                let of = near(at, hidden, &m.gate);
+                let gates = m.gate.iter().zip(gate).filter(|(&m, &k)| !rounds_to(k, m, of)).count();
+                let other = if !m.makes(key, near(at, hidden, &m.key)) { "key" } else { "gate" };
+                if (other == "key" || gates > 0) && failed.is_none() {
+                    let words = format!("{what}, layer {at}, position {t}: the indexer's {other} is kept as no right rounding of the reference's product");
+                    failed = Some((words, if other == "key" { key.len() } else { gates }, key.len()));
+                }
+            }
+        }
+        let mut asked = Vec::new();
+        'layers: for (nth, (at, mut c)) in caches(want).enumerate() {
             let (made, left) = c.made();
+            if failed.is_some() {
+                continue;
+            }
             let rows = c.rows();
             assert_eq!((made.len(), left, rows.len()), (held - from, 0, held), "{what}, layer {at}: the tokens run");
             for (i, (made, kept)) in made.iter().zip(&rows[from..]).enumerate() {
-                for (name, made, kept) in [("key", &made[0], kept[0]), ("value", &made[1], kept[1])] {
+                for (k, name) in ["key", "value"].into_iter().enumerate() {
+                    let (made, kept) = (&made[k], kept[k]);
                     let near = near(at, hidden, made);
-                    let wrong = made.iter().zip(kept).position(|(&m, &k)| !crate::runtime::reference::testing::rounds_to(k, m, near));
-                    if let Some(j) = wrong {
-                        panic!(
+                    let past = |near: f32| (0..made.len()).filter(move |&j| !rounds_to(kept[j], made[j], near));
+                    let Some(j) = past(near).next() else { continue };
+                    let words = move |near: f32, j: usize| {
+                        format!(
                             "{what}, layer {at}, position {}: the {name}'s entry {j} is kept as {:e}, no rounding of {:e} or of an f32 within {near:.1e} of it",
                             from + i,
                             kept[j],
                             made[j]
-                        );
+                        )
+                    };
+                    if past(8.0 * near).next().is_some() {
+                        failed = Some((words(near, j), past(near).count(), made.len()));
+                        break 'layers;
                     }
+                    asked.push(((nth, i, k, made.clone()), kept.to_vec(), near, words(near, j)));
                 }
             }
+        }
+        if failed.is_none() && !asked.is_empty() {
+            // (the states the tokens left are what the next ones go on from)
+            let after: Vec<_> = want.layers.iter_mut().map(|l| l.seqs.remove(&at)).collect();
+            let text_after = std::mem::replace(&mut want.before, text);
+            let rows: Vec<_> = asked.iter().map(|x| x.0.clone()).collect();
+            let most = moves(want, (ms, slot, from), &before, &rows, &mut run);
+            for (l, s) in want.layers.iter_mut().zip(after) {
+                l.seqs.remove(&at);
+                s.map(|s| l.seqs.insert(at, s));
+            }
+            want.before = text_after;
+            for ((row, kept, near, words), most) in asked.into_iter().zip(most) {
+                println!("{words}: the reference moves the row by {most:.1e}");
+                let past = row.3.iter().zip(&kept).filter(|(&m, &k)| !rounds_to(k, m, near.max(most))).count();
+                if past > 0 && failed.is_none() {
+                    failed = Some((format!("{words}, where the reference itself moves by {most:.1e}"), past, kept.len()));
+                }
+            }
+        }
+        if let Some((words, many, of)) = failed {
+            println!("up to {many} of the row's {of} are none{}", regions_held(want, ms, slot));
+            panic!("{words}");
         }
         out
     }
@@ -2677,7 +2951,7 @@ pub(crate) mod tests {
         bounds
             .iter()
             .map(|&(a, b)| {
-                let mut m = MetalModel::from_parts_cut(gpu.clone(), d, src, HashMap::new(), 256, Cut::of(a, b, nl).unwrap()).unwrap();
+                let mut m = MetalModel::from_parts_cut(gpu.clone(), d, (src, None), HashMap::new(), 256, Cut::of(a, b, nl).unwrap()).unwrap();
                 m.chunk = 16;
                 m
             })
@@ -2835,7 +3109,7 @@ pub(crate) mod tests {
         assert!(msg(st[1].stage(0, StageIn::Rows(&[0; 256 * 16]), 0, HEAD_ROWS + 1)).contains("1 to 8"));
         assert!(st[0].forward_last(0, &[1], 0).unwrap_err().msg.contains("through `stage`"));
         assert!(Cut::of(2, 2, 3).is_err() && Cut::of(1, 4, 3).is_err());
-        assert!(MetalModel::from_parts_cut(gpu.clone(), &d, &src, HashMap::new(), 64, Cut { layers: (2, 5), first: false, last: true }).is_err());
+        assert!(MetalModel::from_parts_cut(gpu.clone(), &d, (&src, None), HashMap::new(), 64, Cut { layers: (2, 5), first: false, last: true }).is_err());
         // (the sequence goes on from where a refused pass left it; a reset starts it again)
         assert!(matches!(st[0].stage(0, StageIn::Tokens(&[1, 2]), 0, 1).unwrap(), StageOut::Rows(r) if r.len() == 512));
         assert_eq!(st[0].held_at(0), 2);

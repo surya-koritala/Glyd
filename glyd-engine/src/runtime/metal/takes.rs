@@ -4,7 +4,7 @@
 use crate::ffi::{err, Result};
 use crate::runtime::describe::Described;
 use crate::runtime::kinds::{
-    Act, Attn, Between, Body, Clamp, Collapse, Ffn, GateFrom, IndexForm, Linear, LinearKind, Looped, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight,
+    Act, Attn, Between, Body, Clamp, Collapse, Ffn, GateFrom, IndexForm, Indexer, Linear, LinearKind, Looped, Mixer, Mla, Mlp, Moe, Norm, NormKind, NormWeight,
     PassCache, Residual, Rope, RopeScaling, RouterScore,
 };
 
@@ -17,6 +17,7 @@ pub const MOE_TOPK: usize = 32;
 pub const RUNS: &[&str] = &[
     "a norm after a block",
     "a LayerNorm",
+    "an RMS norm with a gate",
     "a block with no norm before it",
     "a gated residual",
     "a residual scaled after its add",
@@ -34,6 +35,7 @@ pub const RUNS: &[&str] = &[
     "gated short convolutions",
     "an MLP of another activation than SwiGLU",
     "an MLP with limits",
+    "a convolution after a feed-forward",
     "a router's bias an expert",
     "experts chosen by groups",
     "a router's logits times a factor",
@@ -45,12 +47,39 @@ pub const RUNS: &[&str] = &[
     "a norm of the embedding",
     "attention and feed-forward side by side",
     "latent attention",
+    "a latent attention's output gate",
     "a latent attention's output gate, a value a head",
+    "a latent attention's output gate among its queries",
     "a latent attention's queries as one product",
+    "a query latent read beside its norm",
+    "latents times a factor",
+    "a norm of a latent attention's rotary keys",
+    "rotary frequencies that were learned",
+    "a latent attention's queries scaled by their position",
+    "a latent attention's sinks",
+    "a latent attention within a window",
+    "latents of another layer",
     "values wider than 256",
     "queries scaled by their position",
     "values that read the embedding",
+    "relative-position logits",
+    "convolutions of the keys and values",
+    "queries and keys clipped to a length",
+    "a sink of each token's own",
     "a window that keeps the prompt",
+    "residual streams",
+    "a mix over the depth's sums",
+    "keys and values of inputs of their own",
+    "an n-gram memory",
+    "an indexer of a latent attention's tokens",
+    "an indexer of pools of latent tokens",
+    "an indexer of closed groups of latent tokens",
+    "an indexer's choice that later layers share",
+    "an indexer's queries of the layer's input",
+    "an indexer's rotary on the last channels",
+    "an indexer of pools of keys",
+    "an indexer of blocks by their best key",
+    "an indexer of closed regions",
 ];
 
 /// Those of `RUNS` that were held to the reference in a model that runs from an MLX checkpoint's own codes (`model::tests::an_mlx_checkpoint_on_metal...`). A
@@ -138,6 +167,9 @@ pub fn kinds(d: &Described) -> Kinds {
         }
     }
     if let Some(l) = &d.looped {
+        if m.blocks.iter().any(|b| matches!(b.residual, Residual::Streams(_) | Residual::GatedStreams(_) | Residual::DepthMix(_))) {
+            out.put(None, "looped depth of several residual rows");
+        }
         match (l.between, l.cache) {
             (_, PassCache::Last) => out.put(None, "looped depth over the last pass's keys"),
             (Between::AsIs | Between::FinalNorm, PassCache::Own) => out.put(None, "looped depth"),
@@ -145,6 +177,33 @@ pub fn kinds(d: &Described) -> Kinds {
         }
     }
     out
+}
+
+/// What the backend holds of a model beside its weights at their level and its keys and values: the bytes a position of a sequence takes in what its sparse
+/// attentions choose by (`program::Block::index`), and those of the matrices it holds in 16 bits at every level (`program::Roles::dense`).
+pub fn beside(d: &Described) -> (f64, u64) {
+    let index = |x: &Indexer| -> f64 {
+        let whole = match x.form {
+            _ if x.shared => 0.0,
+            IndexForm::Mean { .. } => 1.0 + 1.0 / x.block.max(1) as f64,
+            IndexForm::Gated { .. } if x.block <= 1 => 1.0,
+            IndexForm::Gated { .. } | IndexForm::Grouped { .. } | IndexForm::Regions { .. } => 2.0 + 1.0 / x.block.max(1) as f64,
+            IndexForm::Max { .. } | IndexForm::Dash(_) => 1.0,
+        };
+        4.0 * x.head_dim as f64 * whole
+    };
+    let mixer = |b: usize| if let Body::Mixer(m) = &d.desc.blocks[b].body { Some(m) } else { None };
+    let kept = d.order().into_iter().filter_map(|(b, _)| match mixer(b)? {
+        Mixer::Attention(a) => a.indexer.as_ref().map(index),
+        Mixer::Mla(a) => a.indexer.as_ref().map(index),
+        _ => None,
+    });
+    let dense = (0..d.desc.blocks.len()).filter_map(|b| match mixer(b)? {
+        Mixer::Mla(a) => Some((2 * a.heads * (a.nope + a.v_dim) * a.kv_lora) as u64),
+        _ => None,
+    });
+    let averaged = if d.desc.embed.ngram.is_some() { 2 * (d.desc.hidden * d.desc.hidden) as u64 } else { 0 };
+    (kept.sum(), dense.sum::<u64>() + averaged)
 }
 
 /// The kinds `names` that a Mac's GPU does not run, in one line a person reads: the first three by name, and how many more there are.
@@ -234,6 +293,7 @@ fn attention(a: &Attn) -> Vec<&'static str> {
                 IndexForm::Gated { .. } | IndexForm::Grouped { .. } => "an indexer of an attention's keys",
             },
         );
+        put(a.window.is_some() || a.kv_from.is_some() || x.shared, "an indexer within a window, over another layer's keys or of another layer's choice");
     }
     for n in [&a.q_norm, &a.k_norm].into_iter().flatten() {
         put(n.kind != NormKind::Rms || n.weight == NormWeight::InputPlusOne, "queries and keys normed by another norm than RMS");
@@ -282,8 +342,27 @@ fn latent(a: &Mla) -> Vec<&'static str> {
             out.push(what);
         }
     }
-    if a.indexer.is_some() {
-        out.push("an indexer of a latent attention's tokens");
+    if let Some(x) = &a.indexer {
+        let grouped = matches!(x.form, IndexForm::Grouped { .. });
+        out.push(match (grouped, x.block > 1) {
+            (true, _) => "an indexer of closed groups of latent tokens",
+            (false, true) => "an indexer of pools of latent tokens",
+            (false, false) => "an indexer of a latent attention's tokens",
+        });
+        for (is, what) in [
+            (x.shared, "an indexer's choice that later layers share"),
+            (x.q_in.is_some(), "an indexer's queries of the layer's input"),
+            (x.rope_tail, "an indexer's rotary on the last channels"),
+        ] {
+            if is {
+                out.push(what);
+            }
+        }
+        let form = grouped || matches!(x.form, IndexForm::Gated { .. });
+        let more = x.q_in.is_some() || x.pos_scale || a.rope_learned || a.window.is_some();
+        if !form || (grouped && more) || (a.window.is_some() && x.block > 1) || (x.q_in.is_none() && a.q_lora.is_none()) {
+            out.push("an indexer of another form than the latent attention's kernels take");
+        }
     }
     out.extend(a.rope.as_ref().and_then(|r| rotary(r, a.rope_dim)));
     if a.heads == 0 || a.kv_lora == 0 || a.kv_lora > 1024 || a.nope == 0 || a.v_dim == 0 {

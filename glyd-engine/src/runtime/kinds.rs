@@ -370,6 +370,18 @@ pub struct Indexer {
 }
 
 impl Indexer {
+    /// The norms of its queries and keys, whichever its form has.
+    fn norms_mut(&mut self) -> Vec<&mut Norm> {
+        let of = match &mut self.form {
+            IndexForm::Gated { key } => vec![key],
+            IndexForm::Mean { norm } | IndexForm::Max { norm, .. } => vec![norm],
+            IndexForm::Grouped { key, pool } => vec![key, pool],
+            IndexForm::Regions { query, key } => vec![query, key],
+            IndexForm::Dash(d) => vec![&mut d.norm],
+        };
+        of.into_iter().chain(self.q_in.as_mut()).collect()
+    }
+
     /// The positions of a sequence within which an indexer of the regions form (`IndexForm::Regions`) keeps every key, so that its attention is the
     /// attention over every key: `top_k + block`, from the kind's own rule. The query at position p is in region p / block, the regions closed before
     /// it number p / block, and it keeps every one of them while they number no more than the `top_k / block` it keeps, with its own region whatever
@@ -3873,9 +3885,13 @@ impl ModelDesc {
                     let gate = a.gate.as_mut().and_then(|g| g.norm.as_mut());
                     let own = [&mut a.q_norm, &mut a.k_norm, &mut a.v_norm, &mut a.o_norm];
                     own.into_iter().flatten().chain(gate).for_each(|n| n.rounding = Rounding::F32);
+                    a.indexer.iter_mut().flat_map(Indexer::norms_mut).for_each(|n| n.rounding = Rounding::F32);
                 }
                 Body::Mixer(Mixer::Linear(l)) => l.rounding = LinearRounding::F32,
-                Body::Mixer(Mixer::Mla(m)) => (m.q_norm.rounding, m.kv_norm.rounding) = (Rounding::F32, Rounding::F32),
+                Body::Mixer(Mixer::Mla(m)) => {
+                    let own = [&mut m.q_norm, &mut m.kv_norm].into_iter().chain(m.k_rope_norm.as_mut());
+                    own.chain(m.indexer.iter_mut().flat_map(Indexer::norms_mut)).for_each(|n| n.rounding = Rounding::F32);
+                }
                 // (a latent block's norms: Kimi-K3's on the weighed sum, Muse Spark's on the projected input and each expert's output)
                 Body::Ffn(Ffn::Moe(Moe { latent: Some(l), .. })) => {
                     l.norm_in.iter_mut().chain(&mut l.expert_norm).chain(&mut l.norm_out).for_each(|n| n.rounding = Rounding::F32)

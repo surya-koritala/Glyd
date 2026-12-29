@@ -36,6 +36,41 @@ fn narrow(c: &mut Value) {
     }
 }
 
+/// An indexer that keeps more tokens than a check's sequences have chooses nothing: at most twelve kept.
+fn choosy(c: &mut Value) {
+    let t: &mut Value = if c.get("text_config").is_some_and(Value::is_object) { &mut c["text_config"] } else { &mut *c };
+    if let Some(k) = t["index_topk"].as_u64().filter(|&k| k > 12) {
+        // (ERNIE's latent layers read a window beside their indexer's choice, which has to be the larger)
+        let window = if t["model_type"] == "ernie5_5_moe" { t["sliding_window"].as_u64().unwrap_or(0) } else { 0 };
+        t["index_topk"] = k.min(12.max(window + 1)).into();
+    }
+    // (Step's keeps regions of positions, 255 of them in its fixture: three)
+    if let Some(s) = t.get_mut("sparse_config").filter(|s| s["topk"].as_u64().is_some_and(|k| k > 3)) {
+        s["topk"] = 3.into();
+    }
+}
+
+/// The limit of the small GLM's gated MLPs: its fixture's own, 10, is past every number the random model makes, so that a model without it gave the same.
+const LIMIT: f64 = 2.0;
+
+/// What a fixture's config says that a small random model of it cannot be, or that leaves one of its kinds with nothing to show.
+fn drawable(name: &str, c: &mut Value) {
+    match name {
+        // (the config its own generator writes, `written`: matrices of bf16, not the release's FP8)
+        "glm5_next" => {
+            *c = serde_json::from_str(include_str!("../../../tests/fixtures/glm5_next_toy_config.json")).expect("a fixture");
+            c.as_object_mut().expect("a config").remove("quantization_config");
+            c["text_config"]["swiglu_limit"] = LIMIT.into();
+        }
+        // (the last layer reads layer 6's latents, before which there are others of the same shape: `families::without` has it read those)
+        "mistral" => {
+            c["no_rope_layers"][7] = 1.into();
+            c["kv_source_layers"][7] = 6.into();
+        }
+        _ => {}
+    }
+}
+
 /// Every small model by its name, its config.
 pub fn configs() -> Vec<(String, Value)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -67,7 +102,11 @@ pub fn configs() -> Vec<(String, Value)> {
     out.push(("gemma4".to_string(), parse(crate::logits::GEMMA4_RANDOM_CONFIG)));
     out.push(("muse".to_string(), parse(crate::muse_ref::RANDOM_CONFIG)));
     // (Muse Spark's is written by its own reference's generator, `release`, at the widths it draws)
-    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(_, c)| narrow(c));
+    out.iter_mut().filter(|(n, _)| n != "muse").for_each(|(n, c)| {
+        narrow(c);
+        choosy(c);
+        drawable(n, c);
+    });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -108,6 +147,15 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
         crate::muse_ref::random(&dir)?;
         return Ok(dir);
     }
+    if name == "glm5_next" {
+        let dir = folder(name);
+        crate::glm::random(&dir, false, None)?;
+        let (at, io) = (dir.join("config.json"), |e: std::io::Error| crate::ffi::Error(e.to_string()));
+        let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&at).map_err(io)?).map_err(|e| crate::ffi::Error(e.to_string()))?;
+        c["text_config"]["swiglu_limit"] = LIMIT.into();
+        std::fs::write(&at, c.to_string()).map_err(io)?;
+        return Ok(dir);
+    }
     let d = crate::runtime::describe::describe(config)?;
     let scales = d.desc.final_norm.weight == crate::runtime::kinds::NormWeight::Plain;
     let dir = folder(name);
@@ -125,7 +173,7 @@ fn written(name: &str, config: &Value) -> crate::ffi::Result<std::path::PathBuf>
 pub const PLANTS: &[(&str, &str, &str, &str)] = &[
     ("qwen35", "the delta rule adds what the state gives", "* (v - a), o = 0.0f;", "* (v + a), o = 0.0f;"),
     ("qwen35", "the state's decay", "-a * softplus_of(x));", "-a * softplus_of(-x));"),
-    ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + t + j]);", "0.0f : 0.0f);"),
+    ("qwen35", "a convolution's state between two passes", "0.0f : from[(ulong)c * h + h + t - back]);", "0.0f : 0.0f);"),
     ("qwen35", "an L2 norm over the mean", ": 1.0f / sqrt((p.kind == 1 ? s : s / float(p.D))", ": 1.0f / sqrt((s / float(p.D))"),
     ("qwen35", "a gate added", "v = p.with == 1 ? v * u : v + u;", "v += u;"),
     ("nemotron", "the scan's state not decayed", "float e = s[n] * da + fed * B[n];", "float e = s[n] + fed * B[n];"),
@@ -139,6 +187,20 @@ pub const PLANTS: &[(&str, &str, &str, &str)] = &[
     ("unlimited_ocr", "a window that forgets the prompt", "|| at - j < p.W || j < p.prompt);", "|| at - j < p.W);"),
     ("beam", "a query's factor by its position upside down", "f = exp(p.b * log1p_of(", "f = exp(-p.b * log1p_of("),
     ("north", "a LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
+    ("hy4", "what a stream takes of a block's output without its factor", "p.most * sigmoid_of(", "sigmoid_of("),
+    ("hy4", "every stream read at the first one's weight", "weights[s], rows[", "weights[0], rows["),
+    ("glm5_next", "the streams mixed the other way round", "weights[p.comb + j * p.S + k]", "weights[p.comb + k * p.S + j]"),
+    ("inkling2", "a sum of the depth scored without its norm", "dots * r[s / 32] * p.by", "dots * p.by"),
+    ("inkling2", "every key at no distance", "table[(ulong)i * p.extent + far]", "table[(ulong)i * p.extent]"),
+    ("inkling2", "every token at the first one's sink", "sinks[p.sink == 1 ? (ulong)h : (ulong)t * p.H + h]", "sinks[h]"),
+    ("qwen4x", "an n-gram's gate without its root", "sqrt(max(fabs(x), 1e-6f)) * (x < 0.0f ? -1.0f : 1.0f)", "x"),
+    ("qwen4x", "a pool without its first key", "for (uint t = 0; t < p.block; t++) a += keys[", "for (uint t = 1; t < p.block; t++) a += keys["),
+    ("axk2", "a head's score under nothing counted", "a += max(z, 0.0f) *", "a += z *"),
+    ("step5", "a region by its first token's key", "a = fma(e, keys[from + (ulong)t * p.D + i], a);", "a = fma(e, keys[from + i], a);"),
+    ("step5", "an index key's LayerNorm that leaves the mean in", "mean += p.mode == 3 ? from[i] * (1.0f + own[i]) : from[i];", "mean += 0.0f;"),
+    ("minimax", "a block by its last key and not its best", "a = max(a, z);", "a = z;"),
+    ("dots3", "the last of the best left out", "&& before < level)", "&& before + 1 < level)"),
+    ("dots3", "one token's index key for a whole pass", "x[(ulong)g.x * W + i];", "x[i];"),
 ];
 
 /// Each fault's words are in the kernels once, so that what is planted is that fault alone, and its small model is one the backend runs.

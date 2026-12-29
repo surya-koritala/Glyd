@@ -16,7 +16,11 @@ pub mod gpu;
 #[cfg(target_os = "macos")]
 mod launch;
 #[cfg(target_os = "macos")]
+mod memory;
+#[cfg(target_os = "macos")]
 pub mod model;
+#[cfg(target_os = "macos")]
+mod pools;
 #[cfg(target_os = "macos")]
 mod program;
 #[cfg(target_os = "macos")]
@@ -27,6 +31,8 @@ pub mod saved;
 pub mod seam;
 #[cfg(target_os = "macos")]
 pub mod stage;
+#[cfg(target_os = "macos")]
+mod streams;
 
 #[cfg(all(test, feature = "dev", target_os = "macos"))]
 mod families;
@@ -76,6 +82,11 @@ pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
         let _ = d;
         crate::ffi::err("the Metal backend is a Mac's")
     }
+}
+
+/// What the backend holds of the model of config `c` beside its weights and its keys and values (`takes::beside`): bytes a position, and bytes.
+pub fn beside(c: &crate::runtime::config::ModelConfig) -> (f64, u64) {
+    crate::runtime::describe::describe_config(c).map_or((0.0, 0), |d| takes::beside(&d))
 }
 
 /// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone: a release's own
