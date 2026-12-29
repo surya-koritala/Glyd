@@ -2754,8 +2754,12 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         match ended {
             Some(Ok(o)) => {
                 let secs = t0.elapsed().as_secs_f64();
-                if let Some(line) = term::speed(o.completion_tokens, secs, abort.load(Ordering::Relaxed)).filter(|_| speed) {
-                    eprintln!("{line}");
+                let stopped = abort.load(Ordering::Relaxed);
+                match term::speed(o.completion_tokens, secs, stopped).filter(|_| speed) {
+                    Some(line) => eprintln!("{line}"),
+                    // (an answer that Ctrl-C ended says so all the same)
+                    None if stopped => eprintln!("(stopped)"),
+                    None => {}
                 }
                 let (used, length) = (o.prompt_tokens + o.completion_tokens, o.finish == crate::sched::Finish::Length);
                 if said.trim().is_empty() {
