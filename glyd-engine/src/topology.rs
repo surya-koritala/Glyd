@@ -379,6 +379,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn put(root: &Path, file: &str, text: &str) {
         let p = root.join(file);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
