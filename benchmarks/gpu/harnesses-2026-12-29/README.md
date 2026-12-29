@@ -12,7 +12,7 @@ its experts in the host's memory.
 **Settings.** The harnesses' own seeds and prompts, temperature 0. Dense: 16 requests at once, 8,192 tokens each. Mixture of experts: 4 at once. AgentDojo: 4 at once, 32,768 tokens each,
 at most 4,096 a reply, seed 1234. "First N" is `--limit N`. No request failed in any run.
 
-## The dense model, all questions of a task
+## The dense model, each task in full
 
 | Task | Questions | Score | vLLM, released weights | Glyd penguin (a) | Glyd kestrel (a) |
 |---|---|---|---|---|---|

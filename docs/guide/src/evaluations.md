@@ -55,8 +55,8 @@ evals/bin/lm-eval run --model local-completions --tasks gsm8k \
 
 To ask through the model's chat template, use `--model local-chat-completions --apply_chat_template` and the address of
 `/v1/chat/completions`. Tasks scored by likelihood, as ARC is, do not run that way: the harness has no such form for a chat.
-A model that thinks may write one of the task's stop words (`Question:` for GSM8K) while it thinks, and the reply ends there, in other engines
-too. Score such a task without the chat template, as above.
+A model that thinks may write one of the task's stop words (`Question:` for GSM8K) while it thinks, and the reply ends there, in
+vLLM too. Score such a task without the chat template, as above.
 
 ## An agent's task with Inspect
 
