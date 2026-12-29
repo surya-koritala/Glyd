@@ -93,6 +93,26 @@ every check to a part). That covers one GPU architecture and one released model:
 - **Changelog.** A user-facing change adds its entry as a new file, `changelog.d/<slug>.md`, not an edit of CHANGELOG.md
   ([changelog.d/README.md](changelog.d/README.md)); the release puts the entries together.
 
+## What a release may change
+
+[docs/stability.md](docs/stability.md) lists every command, flag, config key, variable, exit code, HTTP route, C and Rust name and format a user can build on,
+each marked stable, new, experimental or deprecated. `cargo xtask surface` writes it from the program's own definitions; a name is stable unless `MARKS` in
+`xtask/src/surface.rs` says otherwise, so mark a new one there where it may still change.
+
+- **A patch release** (0.45.1) fixes. It takes nothing away, and changes nothing stable or new.
+- **A minor release** (0.46.0) may add, may change what is new or experimental, and may take away what has been deprecated for long enough.
+- **Deprecating something stable**: mark it `Deprecated("X.Y.0")` in `MARKS`, with the minor release that will say it first, begin a flag's text with
+  `deprecated since X.Y.0` and what to use instead, and name it in the changelog. It works as before in that minor release and the next one, and may go in the
+  one after: deprecated in 0.46.0, gone in 0.48.0 at the earliest.
+- **Experimental**: may change or go in any release.
+- **Formats**: a file or a pack that a release wrote is read by every later one. A format is never deprecated; a change to one is a new version of it. Where
+  the engine no longer runs a pack's format, the model is packed again from its release ([which ones](docs/stability.md#formats)).
+- **Fixes** go into the latest release only, security fixes too ([SECURITY.md](SECURITY.md)). No older release is patched: upgrading is the fix.
+
+CI holds a change to this (`cargo xtask surface --check`, in `scripts/check_tree.sh`): a stable name of the last release, `docs/surface-released.txt`, that is
+gone or takes something else fails, unless it was deprecated as above. What a route answers is held by `scripts/release_skew_check.sh`
+([RELEASING.md](RELEASING.md#two-releases-side-by-side)).
+
 ## Adding a model
 
 A model is added by its kind and its family, not one by one: a model of a family that is there runs with no code of its own.

@@ -29,6 +29,7 @@
 - [The icon in the menu bar](tray.md)
 - [Packages of GPU kernels](backends.md)
 - [The config file](config.md)
+- [What you can rely on](stability.md)
 - [Models](models.md)
 - [The model catalog](catalog.md)
 - [Adding a model family](adding-a-family.md)

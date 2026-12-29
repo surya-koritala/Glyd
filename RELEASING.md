@@ -63,7 +63,8 @@ while. The rule of what may serve side by side:
 - **The cache's events** (`/v1/glyd/kv/events`): the same tokens name the same blocks in both (`kv::block_hash`); a change of the naming is a
   change of `api`, so a router reading both never takes one block for another.
 - **Packs and the cache volume**: a release reads every pack format the releases before it wrote (`packcheck`, and the codec's formats in
-  `tests/format_compat.rs`); the release before need not read a format the new one writes. Replicas of two releases that share one cache volume
+  `tests/format_compat.rs`), and runs those that [docs/stability.md](docs/stability.md#formats) names; the release before need not
+  read a format the new one writes. Replicas of two releases that share one cache volume
   (ReadWriteMany) are safe where the new release's notes name no new pack format; otherwise give the new release its own volume for the roll.
 - **One `glyd cluster` or Starlings group, and range workers**: one release across the group. `glyd cluster up` and `join` carry each machine's
   release in the join code and the approval code, and refuse two releases at the start, naming both (a machine on a release before this check
@@ -81,6 +82,7 @@ same completion, chat and streamed requests answered 200 by both with the older'
 - [ ] Every family or level the notes name as new runs from its publisher's own release as downloaded, on a GPU: `glyd fit`, `glyd prepare`
       and `glyd serve` of the release itself, no edited file.
 - [ ] Plain style everywhere (first person, raw numbers, no adjectives, no comparisons with other projects).
+- [ ] The number fits what changed (CONTRIBUTING.md, "What a release may change"): a patch release takes nothing away. What is deprecated is in the notes.
 - [ ] The release notes, `notes.md` (the template below).
 
 ## Release day
@@ -91,8 +93,9 @@ same completion, chat and streamed requests answered 200 by both with the older'
 3. When it has passed: `scripts/release.sh tag X.Y.Z notes.md` (`scripts/release_ready.sh X.Y.Z <the merge commit>` must say READY;
    it tags `vX.Y.Z` there, pushes the tag, and makes the release page a draft with `notes.md` as its notes). The tag starts the pipeline;
    `gh run watch` follows it. A draft made by hand keeps its notes; without one, the pipeline makes it with the CHANGELOG's section.
-4. When the run's `release-files` job has passed: `scripts/release.sh files X.Y.Z` opens the pull request of `Formula/glyd.rb` and
-   `winget/manifests/g/Glyd/Glyd/X.Y.Z/` (from the run's artifact, signed off by you, auto-merge on), and `scripts/release.sh tap X.Y.Z`
+4. When the run's `release-files` job has passed: `scripts/release.sh files X.Y.Z` opens the pull request of `Formula/glyd.rb`,
+   `winget/manifests/g/Glyd/Glyd/X.Y.Z/` (from the run's artifact) and `docs/surface-released.txt` (the tag's `docs/surface.txt`, which every later change is
+   checked against), signed off by you, auto-merge on, and `scripts/release.sh tap X.Y.Z`
    puts the formula in the tap (the tap's clone is given this clone's `user.name` and `user.email`). Then
    `scripts/release.sh check X.Y.Z`: the install check by hand, Homebrew included (`gh workflow run release.yml --ref main -f task=install-check
    -f tag=vX.Y.Z`), its run asked after every 3 minutes until it ends.

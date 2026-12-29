@@ -300,8 +300,8 @@ These are a command line's or the environment's alone.
 
 ## The schema
 
-[docs/config.schema.json](config.schema.json) is the file's JSON schema (`glyd config schema` prints it), made from the same table as this page. It is marked
-unstable: keys may still change before 1.0, which freezes it.
+[docs/config.schema.json](config.schema.json) is the file's JSON schema (`glyd config schema` prints it), made from the same table as this page. A key
+is stable as its flag is: [what you can rely on](stability.md) marks each, and says how one changes.
 
 ## Shell completion
 

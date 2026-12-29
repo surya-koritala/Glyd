@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "The config file of glyd serve and glyd service",
-  "description": "UNSTABLE: keys may still change before 1.0, which freezes this schema (issue 209). Generated from the table of flags (src/cmdtable.rs) by glyd config schema: do not edit.",
-  "x-glyd-stability": "unstable",
+  "description": "A key is stable as its flag is: docs/stability.md says which are, and how one changes. Generated from the table of flags (src/cmdtable.rs) by glyd config schema: do not edit.",
+  "x-glyd-stability": "stable",
   "type": "object",
   "additionalProperties": false,
   "properties": {
