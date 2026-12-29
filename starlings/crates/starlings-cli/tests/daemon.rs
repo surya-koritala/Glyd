@@ -6165,12 +6165,16 @@ fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
             let report = &reports_for(&cluster, std::slice::from_ref(&reply))[0];
             assert_eq!(report["stages"][0]["tokens"], tokens);
         }
+        // (a letter a token; tokens that are ready together come in one event)
         let events = reply.split("\ndata: ").skip(1).zip(&came);
-        let came: Vec<Duration> = (events.filter(|(e, _)| e.contains(r#""content":"f"#)))
-            .map(|(_, at)| *at)
+        let came: Vec<Duration> = events
+            .flat_map(|(e, at)| vec![*at; sse_text(&format!("data: {e}")).len()])
             .collect();
         assert_eq!(came.len(), tokens, "{reply}");
-        let stretch = came.windows(11).map(|w| (w[10] - w[0]) / 10).min().unwrap();
+        // (no stretch begins with a token that waited for the next)
+        let stretches = came.windows(11).filter(|w| w[0] != w[1]);
+        let stretch = stretches.map(|w| (w[10] - w[0]) / 10).min();
+        let stretch = stretch.unwrap_or(Duration::MAX);
         quickest = quickest.min(stretch);
         eprintln!("LINK answer={answer} between_tokens={stretch:.1?} rtt={rtt:?}");
         if quickest < limit {
@@ -8718,33 +8722,36 @@ fn between_the_two(
     other.args(["--at", &at, "--cluster", "lab"]);
     let said = refused(other);
     assert!(said.contains("another cluster than lab"), "{said}");
-    // (one whose GPU holds the model whole needs no cluster)
-    let programs = tempfile::tempdir_in("/tmp").unwrap();
-    let wrote = Command::new("/bin/sh")
+    // (one whose GPU holds the model whole needs no cluster. Where the first machine is a Mac, that
+    // is asked with the approval code)
+    if cfg!(not(target_os = "macos")) {
+        let programs = tempfile::tempdir_in("/tmp").unwrap();
+        let wrote = Command::new("/bin/sh")
         .arg("-c")
         .arg(r#"printf '#!/bin/sh\necho "Big GPU, 8.9, 1048576, 1048000, 580.0"\n' > "$1" && chmod 755 "$1""#)
         .arg("sh")
         .arg(programs.path().join("nvidia-smi"))
         .status()
         .unwrap();
-    assert!(wrote.success());
-    let path = std::env::join_paths(
-        std::iter::once(programs.path().to_path_buf())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let mut other = join();
-    other.env("PATH", path).args(["--at", &at]);
-    let said = refused(other);
-    assert!(
-        said.contains("this machine's GPU holds the model whole"),
-        "{said}"
-    );
-    let words = log_text(up_log);
-    assert!(
-        words.contains("is not let in: the model fits one of these GPUs whole (Big GPU)"),
-        "{words}"
-    );
+        assert!(wrote.success());
+        let path = std::env::join_paths(
+            std::iter::once(programs.path().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut other = join();
+        other.env("PATH", path).args(["--at", &at]);
+        let said = refused(other);
+        assert!(
+            said.contains("this machine's GPU holds the model whole"),
+            "{said}"
+        );
+        let words = log_text(up_log);
+        assert!(
+            words.contains("is not let in: the model fits one of these GPUs whole (Big GPU)"),
+            "{words}"
+        );
+    }
     // (none was a question here)
     assert_eq!(check_words(up_log).1, 0);
 
