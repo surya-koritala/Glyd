@@ -422,6 +422,12 @@ impl Shape {
         }
         match (&self.pack, &new.pack) {
             (None, None) => {}
+            (Some(a), None) if !["kestrel", "linnet", "wren"].contains(&a.level.as_str()) => {
+                return Err(format!(
+                    "it is a checkpoint as stored, and the server was started from a directory packed at the {} level: start it from the release itself",
+                    a.level
+                ))
+            }
             (Some(a), None) => {
                 return Err(format!(
                     "it is not packed, and the server holds the packs of the {} level: glyd pack MODEL OUT --level {} makes them",

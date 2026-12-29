@@ -2758,8 +2758,9 @@ POST /v1/glyd/update_weights {"path": "step-100", "weight_version": "step-100"}
 
 What happens, in this order:
 
-1. The directory is checked while the old weights answer. Its config.json, its tokenizer, and every tensor's name, type and shape must be the served model's; a server that holds a
-   level's packs takes a directory packed at the same level (`glyd pack MODEL OUT --level LEVEL`). What does not match is refused (409) with the first difference, and nothing has changed.
+1. The directory is checked while the old weights answer. Its config.json, its tokenizer, and every tensor's name, type and shape must be the served model's. At the lossless level
+   that is a checkpoint as it was trained (with `--weights-dir` the server reads the release itself at every start, and no packed copy is written); at kestrel, linnet and wren it is a directory
+   packed at the same level (`glyd pack MODEL OUT --level LEVEL`). What does not match is refused (409) with the first difference, and nothing has changed.
 2. New requests are refused, 503 with `Retry-After`, and those that run end or are cancelled.
 3. The model is let go and loaded again from the new directory, as a start loads it. No KV block of the old weights is kept, on the GPU or in the host tier; a KV file saved with other weights
    is not restored (409).
