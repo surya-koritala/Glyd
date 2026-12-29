@@ -1303,6 +1303,8 @@ pub(crate) struct StepRoom {
     scan: (u64, bool),
     /// The gated mixes' matrices in plain bf16 beside their packs (`mix_parts::plain`), and whether the GPU's engine makes them.
     mixes: (u64, bool),
+    /// Of them each layer's, which a part of a model cut over GPUs makes of its own layers alone.
+    layer_mixes: Vec<u64>,
     guesses: Guesses,
 }
 
@@ -1354,6 +1356,7 @@ impl StepRoom {
             tier: 0,
             scan: (scans.map_or(0, |heads| super::ScanParts::room(heads, chunk).iter().sum::<usize>()) as u64, false),
             mixes: (StepRoom::mixes(d), false),
+            layer_mixes: StepRoom::layer_mixes(d),
             guesses: Guesses::of(d, if may_hold_more(d) { crate::skinny::MOST_ROWS } else { EXACT_ROWS }),
         }
     }
@@ -1371,6 +1374,7 @@ impl StepRoom {
             tier: 0,
             scan: (0, false),
             mixes: (0, false),
+            layer_mixes: Vec::new(),
             guesses: Guesses::InSteps { most: crate::skinny::MOST_ROWS, beside: usize::MAX },
         }
     }
@@ -1393,12 +1397,28 @@ impl StepRoom {
 
     /// The bytes of the mixes of `d` in plain bf16, and of as many as a block of its own draft head has: one before each half of the block and the last (a model without such a head has them counted too).
     pub(crate) fn mixes(d: &super::ModelDesc) -> u64 {
-        let one = |(down, _, inject): (usize, usize, Option<usize>)| {
-            let rank = d.mats[down].rows;
-            crate::mix_parts::plain::takes(d.hidden, d.streams(), rank).then(|| crate::mix_parts::plain::bytes(d.hidden, rank, inject.is_some()) as u64)
-        };
-        let each = || d.layers.iter().flatten().filter_map(super::Op::gated_mix).filter_map(one);
+        let each = || d.layers.iter().flatten().filter_map(|op| StepRoom::mix_bytes(d, op));
         each().sum::<u64>() + 3 * each().max().unwrap_or(0)
+    }
+
+    /// The bytes of the mixes of each layer of `d` in plain bf16.
+    fn layer_mixes(d: &super::ModelDesc) -> Vec<u64> {
+        d.layers.iter().map(|ops| ops.iter().filter_map(|op| StepRoom::mix_bytes(d, op)).sum()).collect()
+    }
+
+    /// The bytes of `op` of `d` in plain bf16, where it is such a mix.
+    fn mix_bytes(d: &super::ModelDesc, op: &super::Op) -> Option<u64> {
+        let (down, _, inject) = op.gated_mix()?;
+        let rank = d.mats[down].rows;
+        crate::mix_parts::plain::takes(d.hidden, d.streams(), rank).then(|| crate::mix_parts::plain::bytes(d.hidden, rank, inject.is_some()) as u64)
+    }
+
+    /// Of what is kept (`kept_bytes`), the bytes of each of `layers` layers that only the GPU with that layer has; zeros where it has none.
+    pub(crate) fn kept_by_layer(&self, layers: usize) -> Vec<u64> {
+        match self.mixes.1 && self.layer_mixes.len() == layers {
+            true => self.layer_mixes.clone(),
+            false => vec![0; layers],
+        }
     }
 
     /// What such a scan keeps between its launches, and the mixes in plain bf16; 0 on another GPU, or of a model without either. None of the figures a plan holds at the least has any of it (`plan::work_with`):

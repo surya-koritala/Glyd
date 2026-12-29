@@ -245,7 +245,7 @@ fn an_alice_ai_release_is_planned_from_its_header() {
 /// layer's apart, each output's and each feed-forward's convolution). The release's experts are FP8 in stacks of interleaved gate and up rows with a
 /// byte's scale a run of 32, which the loader decodes to bf16 an expert at a time: sized as bf16 stacks are, their scales on no GPU. `fit` plans its
 /// penguin on a machine of H100s, its 48 layers cut over eight of them, 258 places of its 384 experts a layer on the GPUs beside its tower's room (seven
-/// and 214 before the route's work was the executor's measured one, #1081); one H100 and an RTX 4080
+/// and 214 before the route's work was the executor's measured one, #1081), and 36 more in all on the GPUs of the later stages, which keep no room for the tower; one H100 and an RTX 4080
 /// SUPER hold too few of the experts in the computer's memory.
 #[test]
 fn an_inkling2_release_is_planned_from_its_header() {
@@ -269,7 +269,7 @@ fn an_inkling2_release_is_planned_from_its_header() {
             "8xh100" => {
                 let l = p.load.as_ref().unwrap_or_else(|| panic!("{m}: {:?}", p.why));
                 let (sp, x) = (l.spread.as_ref().unwrap(), l.experts.unwrap());
-                assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_571_933_012_223, &[6, 12, 18, 24, 30, 36, 42][..], 8, 258, 384));
+                assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_573_721_736_051, &[6, 12, 18, 24, 30, 36, 42][..], 8, 258, 384));
             }
             _ => {
                 let held = if m == "h100" { "they take 852.9 GiB, and 200.0 GiB is free" } else { "they take 787.3 GiB, and 56.0 GiB is free" };
