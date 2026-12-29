@@ -1650,7 +1650,7 @@ pub(crate) mod tests {
 
     /// What Metal holds of the sequence in slot `slot` for each indexer of three caches, in order: its keys and its gates, a row a token, and its pools' keys. In
     /// a model with an indexer of regions these are its (`region_indexers`).
-    fn region_rows<'a>(ms: &'a [MetalModel], slot: usize) -> impl Iterator<Item = [&'a [f32]; 3]> {
+    fn region_rows(ms: &[MetalModel], slot: usize) -> impl Iterator<Item = [&[f32]; 3]> {
         ms.iter().flat_map(move |m| {
             let of = m.run.iter().filter(|s| m.blocks[s.block].index.len() == 3);
             of.map(move |step| [0, 1, 2].map(|j| m.seqs[slot].index[step.index + j].read::<f32>()))

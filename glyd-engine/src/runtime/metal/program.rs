@@ -553,8 +553,6 @@ pub struct Block {
     pub states: Vec<usize>,
     /// What its sparse attention's index keeps, f32: the positions a row stands for and a row's values.
     pub index: Vec<(usize, usize)>,
-    /// The values of its n-gram memory's rows of a token.
-    pub memo: Option<usize>,
 }
 
 /// The registers of a pass of up to `rows` tokens, the rows whose logits are asked, and the pairs by their experts.
@@ -763,10 +761,9 @@ impl Op {
                     p.pool(s, run.index(*keys)?, gates, norm, rope.as_ref().map(|r| &*r.inv), run.index(*to)?, which, b.ctx)
                 })
             }),
-            Op::Score { s, keys, w } => p.beside(|p| {
-                let runs = b.runs.iter();
-                runs.map(|run| p.score(s, r(IQ), run.index(*keys)?, w.map(r), b.pos, r(ADDS), run.rows.clone(), b.ctx)).collect()
-            }),
+            Op::Score { s, keys, w } => {
+                p.beside(|p| b.runs.iter().try_for_each(|run| p.score(s, r(IQ), run.index(*keys)?, w.map(r), b.pos, r(ADDS), run.rows.clone(), b.ctx)))
+            }
             Op::Pick(s) => p.pick(s, r(ADDS), b.pos, t),
             Op::Turn { x, heads, hd, r: w, at } => p.rope(r(*x), b.pos, &w.inv, (*heads, *hd, *at), w.dim as usize, w.style, w.af, t),
             Op::Keep { k, v, kv, hd, vd } => p.beside(|p| {
@@ -1201,7 +1198,7 @@ pub fn lower(d: usize, b: &kinds::Block, at: Place, r: Roles) -> Result<Block> {
         o = m.norm(n, "norm_out", o, o)?;
     }
     m.residual(b, h, o)?;
-    Ok(Block { ops: m.ops, kv: m.kv, kv_from: m.kv_from, states: m.states, index: m.index, memo: m.memo })
+    Ok(Block { ops: m.ops, kv: m.kv, kv_from: m.kv_from, states: m.states, index: m.index })
 }
 
 /// A block's launches being made.
@@ -1214,7 +1211,6 @@ struct Make<'a> {
     kv_from: Option<usize>,
     states: Vec<usize>,
     index: Vec<(usize, usize)>,
-    memo: Option<usize>,
 }
 
 /// A product to make: its role, its outputs and inputs, the register it reads and the one it writes.
@@ -1222,7 +1218,7 @@ type Prod<'s> = (&'s str, usize, usize, Reg, Reg);
 
 impl<'a> Make<'a> {
     fn new(d: usize, r: Roles<'a>, at: Place) -> Make<'a> {
-        Make { d, r, at, ops: Vec::new(), kv: None, kv_from: None, states: Vec::new(), index: Vec::new(), memo: None }
+        Make { d, r, at, ops: Vec::new(), kv: None, kv_from: None, states: Vec::new(), index: Vec::new() }
     }
 
     fn beside(&mut self, mut v: Vec<Op>) {
@@ -1466,7 +1462,6 @@ impl<'a> Make<'a> {
         if tables == 0 || d % tables != 0 {
             return err(format!("an averaged n-gram embedding of {tables} tables for a width of {d}"));
         }
-        self.memo = Some(d);
         self.ops.push(Op::Memo { n: d, to: MEMO });
         let h = HeadsShape { heads: tables, rows: d, at: 0, take: d, turned: false, from: d / tables, to: d };
         let m = self.r.dense("ngram_proj", tables * d, d / tables)?;
@@ -1488,7 +1483,6 @@ impl<'a> Make<'a> {
         let normed = n.form == NgramForm::EngramNormed;
         // (the normed form's rows end in whether the token adds anything: its pad does not, `memory::Memory::rows`)
         let read = n.dim + normed as usize;
-        self.memo = Some(read);
         if normed {
             self.ops.push(Op::Memo { n: read, to: JOINT });
             let part = |at: usize, wide: usize, to: Reg| Op::Part { from: (JOINT, read, at), to: (to, wide, 0), many: 1, wide };
@@ -1560,16 +1554,21 @@ impl<'a> Make<'a> {
                 let n = s.streams;
                 let shape = weigh_shape(s);
                 let s = Onto { d, rows: n, each: shape.each(), post: n, comb: shape.rounds.map(|_| 2 * n) };
-                return Ok(self.ops.push(Op::Onto { s, o }));
+                self.ops.push(Op::Onto { s, o });
+                return Ok(());
             }
-            Residual::GatedStreams(g) => return Ok(self.ops.push(Op::Onto { s: Onto { d, rows: g.streams, each: g.streams, post: 0, comb: None }, o })),
+            Residual::GatedStreams(g) => {
+                self.ops.push(Op::Onto { s: Onto { d, rows: g.streams, each: g.streams, post: 0, comb: None }, o });
+                return Ok(());
+            }
             Residual::DepthMix(p) => {
                 let Many::Sums { room, held } = self.at.rows else { return err("a mix over the depth's sums where the residual is one row") };
                 let to = |row: usize| (X, room * d, row * d);
-                return Ok(self.ops.push(match p.starts {
+                self.ops.push(match p.starts {
                     true => Op::Part { from: (o, d, 0), to: to(held), many: 1, wide: d },
                     false => Op::Plus { from: (o, d, 0), to: to(held - 1), wide: d },
-                }));
+                });
+                return Ok(());
             }
         };
         let (a, b) = (self.r.gpu.upload(&keep)?, self.r.gpu.upload(&add)?);

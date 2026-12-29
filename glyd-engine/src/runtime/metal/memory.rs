@@ -57,7 +57,7 @@ impl Memory {
         };
         let (sizes, offsets) = ngram::tables(n);
         let table = table(role("ngram"), n.dim / tables, sizes.iter().sum(), src, ck)?;
-        Ok(Memory { block: Some(block), of: Of::Block(n.clone()), table, row: n.dim / tables, sizes, offsets, mult, ids })
+        Ok(Memory { block: Some(block), of: Of::Block(*n), table, row: n.dim / tables, sizes, offsets, mult, ids })
     }
 
     /// Of an averaged embedding of `d` values (the model's own roles `extra`).

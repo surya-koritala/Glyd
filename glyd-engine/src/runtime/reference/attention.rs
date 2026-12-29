@@ -247,6 +247,7 @@ impl RegionKey {
 }
 
 /// What the reference made of a token's key and gate for the regions indexer, before any rounding: the two products, and how the key goes on from its.
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
 pub struct RegionMade {
     pub key: Vec<f32>,
     pub gate: Vec<f32>,
@@ -268,16 +269,20 @@ impl RegionMade {
     /// each other. The key is rounded three times (the product, the normed values, the turned ones), and the norm reads all of a row: one value of the
     /// product that lies at the middle of two bf16 and goes the other way moves every channel a little, and those near a middle of their own by a step
     /// or, turned with a larger one, by several. So each value of the product within `near` of a middle is taken both ways, each choice of them all is
-    /// normed, and `kept` has to be, whole, what one of them gives: every channel, and every pair that turns, by `testing::rounds_to`. A row with more
-    /// than ten values at a middle is refused.
+    /// normed, and `kept` has to be, whole, what one of them gives: every channel, and every pair that turns, by `testing::rounds_to`. A value so close to 0
+    /// that bf16's own steps are smaller than what the two engines differ by is any value within that. A row with more than ten values at a middle is refused.
     #[cfg(any(test, feature = "dev"))]
     pub fn makes(&self, kept: &[f32], near: f32) -> bool {
         use super::testing::{f32_sums_apart, rounds_to};
         let dim = self.key.len();
         let two = |x: f32, near: f32| (bf16(x - near), bf16(x + near));
         let most = |x: &[f32]| x.iter().fold(0f32, |a, v| a.max(v.abs()));
+        // (how far apart the two ends are where they lie close to 0, and not at a middle)
+        let loose = |(a, b): (f32, f32), near: f32| if b - a <= 4.0 * near { b - a } else { 0.0 };
         let raw: Vec<(f32, f32)> = self.key.iter().map(|&x| two(x, near)).collect();
-        let open: Vec<usize> = (0..dim).filter(|&i| raw[i].0 != raw[i].1).collect();
+        let open: Vec<usize> = (0..dim).filter(|&i| raw[i].0 != raw[i].1 && loose(raw[i], near) == 0.0).collect();
+        let end = |high: bool| self.how.normed(&raw.iter().map(|r| if high && loose(*r, near) > 0.0 { r.1 } else { r.0 }).collect::<Vec<f32>>());
+        let (low, high) = (end(false), end(true));
         if kept.len() != dim || open.len() > 10 {
             return false;
         }
@@ -287,17 +292,20 @@ impl RegionMade {
             open.iter().enumerate().filter(|(b, _)| way >> b & 1 == 1).for_each(|(_, &i)| x[i] = raw[i].1);
             let y = self.how.normed(&x);
             // (the norm's two sums over the row, the mean's and the variance's)
-            let by = f32_sums_apart(2, dim, most(&y));
+            let by = |i: usize| f32_sums_apart(2, dim, most(&y)) + if loose(raw[i], near) > 0.0 { (high[i] - low[i]).abs() } else { 0.0 };
             // (the first and the second channel of each pair rounded either way: four rows)
             let rows: Vec<Vec<f32>> = (0..4)
                 .map(|w| {
                     let side = |i: usize| if i < half { w & 1 } else { w >> 1 };
-                    let x: Vec<f32> = y.iter().enumerate().map(|(i, &v)| if side(i) == 0 { two(v, by).0 } else { two(v, by).1 }).collect();
+                    let x: Vec<f32> = y.iter().enumerate().map(|(i, &v)| if side(i) == 0 { two(v, by(i)).0 } else { two(v, by(i)).1 }).collect();
                     self.how.turned(&x, self.pos)
                 })
                 .collect();
             // (a turn is two products and their sum)
-            let is = |row: &[f32], i: usize| rounds_to(kept[i], row[i], f32_sums_apart(1, 2, most(&y)));
+            let turn = f32_sums_apart(1, 2, most(&y));
+            let own = |i: usize| loose(two(y[i], by(i)), by(i));
+            let slack = |i: usize| own(i) + if i < 2 * half { own((i + half) % (2 * half)) } else { 0.0 };
+            let is = |row: &[f32], i: usize| rounds_to(kept[i], row[i], turn + slack(i));
             (0..half).all(|i| rows.iter().any(|r| is(r, i) && is(r, i + half))) && (2 * half..dim).all(|i| rows.iter().any(|r| is(r, i)))
         })
     }
@@ -2695,8 +2703,7 @@ mod tests {
             assert!(made.makes(&own, near) && made.makes(&other, near), "key {n}, its product's value {at} either way");
             let apart: Vec<usize> = (0..dim).filter(|&i| own[i] != other[i]).collect();
             spread += apart.iter().filter(|&&i| i != at).count();
-            // (a value that lies at no middle, rounded the wrong way; and one channel of the key a step off)
-            // (where that moves the key at all)
+            // (a value that lies at no middle, rounded the wrong way, where that moves the key at all; and one channel of the key a step off)
             let wrong = made.other((at + 1) % dim);
             if wrong != own && wrong != other {
                 assert!(!made.makes(&wrong, near), "key {n}: a value of the product a step off");
