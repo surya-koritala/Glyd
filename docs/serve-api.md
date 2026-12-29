@@ -2789,7 +2789,7 @@ followed, and the directory and every file in it must be under DIR. Write each s
 Where it is on, vLLM's `/pause` and `/resume` and SGLang's `/pause_generation`, `/continue_generation` and `/update_weights_from_disk` (`model_path`, `abort_all_requests`, `weight_version`, `keep_pause`) are the same;
 their pauses cancel what runs unless `mode` is `wait`, and a mode that holds requests over the pause (`keep`, `in_place`, `retract`) is refused (400).
 
-It is for a model whole on one NVIDIA GPU; not run on one yet. A server is refused at its start with `--weights-dir` where it has LoRA adapters, a second model (`--with`), `--keep-weights`, `--share-weights` or `--load-mode stream`; where the
+It is for a model whole on one NVIDIA GPU. A server is refused at its start with `--weights-dir` where it has LoRA adapters, a second model (`--with`), `--keep-weights`, `--share-weights` or `--load-mode stream`; where the
 model runs on the processor or a Mac's GPU, or on several GPUs, or has layers or experts in the computer's memory; and for a GGUF file, a quantized checkpoint, the hummingbird level, a model whose experts' packs
 are kept in the cache, an embedding model and a reranker.
 
