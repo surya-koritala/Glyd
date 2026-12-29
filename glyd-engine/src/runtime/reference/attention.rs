@@ -281,18 +281,25 @@ impl RegionMade {
         let loose = |(a, b): (f32, f32), near: f32| if b - a <= 4.0 * near { b - a } else { 0.0 };
         let raw: Vec<(f32, f32)> = self.key.iter().map(|&x| two(x, near)).collect();
         let open: Vec<usize> = (0..dim).filter(|&i| raw[i].0 != raw[i].1 && loose(raw[i], near) == 0.0).collect();
-        let end = |high: bool| self.how.normed(&raw.iter().map(|r| if high && loose(*r, near) > 0.0 { r.1 } else { r.0 }).collect::<Vec<f32>>());
-        let (low, high) = (end(false), end(true));
+        // (how far the values close to 0 move each channel of the norm, whose mean and variance read them too: each one's own move, all of them added)
+        let low: Vec<f32> = raw.iter().map(|r| r.0).collect();
+        let from = self.how.normed(&low);
+        let mut moved = vec![0f32; dim];
+        for j in (0..dim).filter(|&j| loose(raw[j], near) > 0.0) {
+            let mut x = low.clone();
+            x[j] = raw[j].1;
+            moved.iter_mut().zip(self.how.normed(&x).iter().zip(&from)).for_each(|(m, (a, b))| *m += (a - b).abs());
+        }
         if kept.len() != dim || open.len() > 10 {
             return false;
         }
         let half = self.how.rope.freqs;
         (0..1usize << open.len()).any(|way| {
-            let mut x: Vec<f32> = raw.iter().map(|r| r.0).collect();
+            let mut x = low.clone();
             open.iter().enumerate().filter(|(b, _)| way >> b & 1 == 1).for_each(|(_, &i)| x[i] = raw[i].1);
             let y = self.how.normed(&x);
             // (the norm's two sums over the row, the mean's and the variance's)
-            let by = |i: usize| f32_sums_apart(2, dim, most(&y)) + if loose(raw[i], near) > 0.0 { (high[i] - low[i]).abs() } else { 0.0 };
+            let by = |i: usize| f32_sums_apart(2, dim, most(&y)) + moved[i];
             // (the first and the second channel of each pair rounded either way: four rows)
             let rows: Vec<Vec<f32>> = (0..4)
                 .map(|w| {
@@ -2723,6 +2730,41 @@ mod tests {
         }
         println!("{spread} other channels moved; refused: {stepped} keys of a wrong step, {mixed} mixed, {once} rounded once");
         assert!(spread >= 200 && stepped >= 100 && mixed >= 50 && once >= 150, "{spread}, {stepped}, {mixed}, {once}");
+    }
+
+    /// Every key that right roundings make is taken, of 3,000 products each made four times more in f32 values moved by up to half of what two engines' may
+    /// differ by, normed with the mean taken away before the squares and not after them; a value close to 0 moves the mean and the variance, and so each of the
+    /// other channels. The same keys with one channel a step off are refused.
+    #[test]
+    fn every_key_that_right_roundings_make_is_taken() {
+        let dim = 64usize;
+        let key = Norm { kind: NormKind::Layer, ..Norm::rms(1e-5) };
+        let rope = Rope::plain(1e4, 16);
+        let (inv, af) = rope::inv_freq(&rope);
+        let bfs = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<f32>>();
+        let (w, b) = (bfs(fill("regions.right.w", dim, 0.5, 1.5)), bfs(fill("regions.right.b", dim, -0.1, 0.1)));
+        let (mut refused, mut stepped) = (0, 0);
+        for n in 0..3000u32 {
+            let two = ["x", "y"].map(|k| fill(&format!("regions.right.{k}.{n}"), dim, -1.3, 1.3));
+            let raw: Vec<f32> = two[0].iter().zip(&two[1]).map(|(x, y)| x + y).collect();
+            let near = crate::runtime::reference::testing::f32_sums_apart(16, 256, raw.iter().fold(0f32, |m, x| m.max(x.abs())));
+            let how = RegionKey { norm: key, w: Some(w.clone()), b: b.clone(), rope: rope.clone(), inv: inv.clone(), af };
+            let made = RegionMade { key: raw.clone(), gate: Vec::new(), how, pos: n % 40 };
+            for k in 0..4 {
+                let off = fill(&format!("regions.right.off.{n}.{k}"), dim, -0.5, 0.5);
+                let x: Vec<f32> = raw.iter().zip(&off).map(|(r, e)| bf16(r + e * near)).collect();
+                let mean = x.iter().sum::<f32>() / dim as f32;
+                let r = 1.0 / (x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32 + key.eps).sqrt();
+                let y: Vec<f32> = x.iter().enumerate().map(|(i, v)| (v - mean) * r * w[i] + b[i]).collect();
+                let mut kept = bfs(made.how.turned(&bfs(y), made.pos));
+                refused += usize::from(!made.makes(&kept, near));
+                let at = (4 * n as usize + k) % dim;
+                kept[at] = f32::from_bits(kept[at].to_bits() + 0x1_0000);
+                stepped += usize::from(!made.makes(&kept, near));
+            }
+        }
+        println!("of 12,000 keys {refused} refused; with a channel a step off {stepped}");
+        assert!(refused == 0 && stepped > 11_000, "{refused}, {stepped}");
     }
 
     /// A layer with the regions indexer against its parts. Four heads of 8 over two key-value heads, a gate a head, the output product the identity
