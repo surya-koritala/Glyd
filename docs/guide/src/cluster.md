@@ -47,9 +47,9 @@ glyd cluster ps                                    # every model: its state, its
 glyd cluster stop glyd/Qwen3.8-9B-linnet
 ```
 
-- A model runs on two machines or more, those that `--on` names or any that hold it. Each needs its files already (`glyd-engine fetch` on each, or a
-  copy beside the cluster's own model): nothing is downloaded. `--ctx`, `--sessions`, `--drafts` and a level after the name (`MODEL:penguin`) are as
-  with `up`.
+- A model runs on two machines or more, those that `--on` names or any that hold it. Each needs its files: `run --fetch` downloads them there first
+  ([below](#a-models-files-on-each-machine)), without it nothing is downloaded. `--ctx`, `--sessions`, `--drafts` and a level after the name
+  (`MODEL:penguin`) are as with `up`.
 - It waits while the machines have too little memory, and `ps` says what is missing. No model that runs is moved or ended to make room. One that the
   free memory of a single machine holds is not cut in parts: `ps` says so, and `glyd serve` runs it there.
 - What was asked for stays asked for, over a restart of `up` and with a standby, until `stop`. A model whose machine is lost is placed again on those
@@ -74,6 +74,27 @@ curl http://127.0.0.1:9749/v1/chat/completions -H "Authorization: Bearer $OPENAI
   -d '{"model": "FILES", "messages": [{"role": "user", "content": "Name three rivers."}],
        "max_tokens": 200, "temperature": 0, "top_p": 1, "seed": 1}'
 ```
+
+## A model's files on each machine
+
+```bash
+glyd cluster fetch glyd/Qwen3.8-9B-linnet            # to every machine, or --on 2,3
+glyd cluster ps                                      # how far each machine is, and why one waits
+glyd cluster cancel glyd/Qwen3.8-9B-linnet
+glyd cluster delete glyd/Qwen3.8-9B-linnet --on 3    # asks first; --yes does not
+```
+
+- `join` says, before it asks to serve, that the operator may do both on that machine. Only these words, and `run --fetch`, download anything.
+- Each machine downloads from the Hub for itself, into the Hub's cache of the user who runs `join` there and with that user's own Hub login; a token
+  goes to no other machine. The machine that coordinates has the files first, also where `--on` does not name it, and the others bring the same
+  revision.
+- A machine that has the files downloads nothing. One without the room says how much it lacks and starts once that is there; what other downloads
+  still need of the same disk counts as taken. A failed download is tried again after 15 seconds, then ever more slowly up to 5 minutes. A machine with
+  `HF_HUB_OFFLINE` set says so and tries nothing.
+- `cancel` keeps what has come, and a later `fetch` goes on from there. A download ends with the `join` that runs it, and goes on with the next.
+- `delete` removes the model's folder from the Hub's cache, for every program on that machine. It is refused where the cluster runs the model or was
+  asked to, and each machine looks again whether it serves the model right before it deletes. It leaves a folder that can only be read, and what a
+  link leads to. What Glyd itself made of a model there stays: `glyd rm MODEL`.
 
 ## See the cluster
 

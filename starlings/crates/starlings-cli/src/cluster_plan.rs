@@ -302,6 +302,28 @@ impl TryFrom<FormRecord> for Form {
     }
 }
 
+/// A character that a terminal obeys, or that turns the order of what stands beside it.
+pub fn is_obeyed(c: char) -> bool {
+    let turns = ['\u{61c}', '\u{200e}', '\u{200f}'].contains(&c);
+    c.is_control() || turns || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+/// A reason in words, for another machine or the screen: one line of at most `most` bytes, with
+/// nothing in it that writes to a terminal.
+pub fn line(why: &str, most: usize) -> String {
+    let mut out = String::new();
+    for c in why.chars() {
+        let c = if is_obeyed(c) { ' ' } else { c };
+        if out.len() + c.len_utf8() > most {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+/// Whether `why`, from another machine, is such a line.
+pub fn is_line(why: &str, most: usize) -> bool {
+    why.len() <= most && !why.contains(is_obeyed)
+}
 /// Text that came from another machine, a pasted code or an engine, as it is printed: at most
 /// `most` characters, each control or non-ASCII character escaped.
 pub fn shown(text: &str, most: usize) -> String {

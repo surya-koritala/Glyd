@@ -37,11 +37,16 @@ use std::{
 };
 
 mod beside;
+mod files;
 mod keys;
 pub(crate) use keys::command as key_command;
 pub(crate) mod leave;
 mod meet;
 pub(crate) use meet::joining;
+/// Whether `name` is a model's name on the Hub.
+pub(crate) fn hub_name_ok(name: &str) -> bool {
+    meet::hub_ok(&[name.to_owned(), "0".repeat(40)])
+}
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -1097,7 +1102,7 @@ fn read_json(path: &Path) -> serde_json::Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
-fn confirm(question: &str, yes: bool) -> Result<()> {
+pub(crate) fn confirm(question: &str, yes: bool) -> Result<()> {
     if yes {
         return Ok(());
     }
@@ -5058,6 +5063,7 @@ fn join_in(state: &Path, args: &[OsString]) -> Result<()> {
              of the machines lose the first."
         );
     }
+    println!("{}", files::MAY);
     confirm(
         &format!(
             "Serve layers {}..{} here (and others of this model, where the machines are planned \
@@ -5310,6 +5316,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         "  With it this machine serves parts of other models of which it has the files, where the \
          cluster's operator starts them."
     );
+    println!("{}", files::MAY);
     confirm("Serve the saved stage again?", o.yes)?;
     if host != saved.host || o.at.is_some() {
         saved.host = host;

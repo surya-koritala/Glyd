@@ -315,6 +315,10 @@ pub enum Command {
     Models {
         from: usize,
     },
+    /// What is to be downloaded or deleted, the `from`th of it (`brings::Page`).
+    Brings {
+        from: usize,
+    },
     /// #200: what each worker runs beside the cluster's plan from now on, in a private file: all
     /// of it is more than one word to a daemon holds.
     Orders {
@@ -554,7 +558,9 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Err(USAGE.into());
     }
     let here = answers(&paths.state);
-    let asked = crate::asks::command(&here, rest).or_else(|| crate::up::key_command(&here, rest));
+    let asked = crate::asks::command(&here, rest)
+        .or_else(|| crate::brings::command(&here, rest))
+        .or_else(|| crate::up::key_command(&here, rest));
     if let Some(said) = asked {
         return said;
     }
@@ -804,8 +810,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Command::Status | Command::Nodes | Command::Revoke { .. } => answers(&paths.state),
         _ => paths.state.clone(),
     };
-    let reply: Reply = match admin_call(&asked, &command) {
-        Ok(reply) => reply,
+    let reply = match admin_call::<_, Reply>(&asked, &command) {
+        Ok(reply) => Reply {
+            message: printed(&reply.message),
+            ..reply
+        },
         Err(starlings_security::Error::AdminOutcomeUnknown) => {
             return Err("REFUSED: CONTROL_UNAVAILABLE: outcome unknown; check status".into());
         }
@@ -841,6 +850,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+/// A daemon's answer as it goes on the screen: a character that a terminal obeys is written as
+/// JSON writes it, so that a list in the answer stays the same list.
+fn printed(message: &str) -> String {
+    let mut out = String::new();
+    for c in message.chars() {
+        match crate::cluster_plan::is_obeyed(c) {
+            true => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            false => out.push(c),
+        }
+    }
+    out
 }
 /// `cluster nodes`' list with whether machines may ask to join now (`joining`), the same in every
 /// entry. Programs read this list, `up` among them: what is new in it is a field, never a line
@@ -1292,6 +1313,19 @@ pub fn mark_left(directory: &PrivateDir, config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A machine's own words in a list are printed as a list, and write nothing to the terminal.
+    #[test]
+    fn an_answer_writes_nothing_to_the_terminal() {
+        let said = serde_json::json!([{"device": "a\u{1b}[2J\u{9b}2J\u{7f}é\u{202e}\n"}]);
+        let answer = super::printed(&said.to_string());
+        assert!(
+            !answer.contains(crate::cluster_plan::is_obeyed),
+            "{answer:?}"
+        );
+        let read: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(read, said);
+    }
+
     /// Scripts read `cluster nodes` as v0.43.0 printed it: the answer of today still reads so,
     /// one JSON list on one line, and what is new is a field of its entries.
     #[test]

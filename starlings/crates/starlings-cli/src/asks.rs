@@ -6,6 +6,7 @@
 //! it. The machine that goes on in the coordinator's place has all of it (`starlings_security`).
 //!
 //! `run`, `stop`, `resume` and `ps` are its commands, asked on the machine that coordinates.
+use crate::brings::{self, Bring, Part};
 use crate::cluster::{Command, Result as Said};
 use crate::keeper::{Row, Want};
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,19 @@ pub enum Word {
     Gone {
         id: Id,
     },
+    /// A model is to be downloaded, or deleted (`brings`).
+    Bring {
+        bring: Bring,
+    },
+    /// Its operator cancelled that, or every machine is through.
+    BringOver {
+        id: Id,
+    },
+    /// How it stands on each machine, as `up` says.
+    BringStands {
+        id: Id,
+        parts: Vec<Part>,
+    },
     /// How each model stands now, and the one the cluster was started with.
     Stand {
         rows: Vec<Row>,
@@ -114,6 +128,7 @@ pub enum Refused {
     Full,
     Unknown,
     Invalid,
+    Bring(brings::Refused),
 }
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,6 +138,7 @@ impl std::fmt::Display for Refused {
             Self::Full => "the cluster has 16 models already: stop one first",
             Self::Unknown => "no model of the cluster has this id",
             Self::Invalid => "the model or its settings are not valid",
+            Self::Bring(why) => return why.fmt(f),
         };
         f.write_str(words)
     }
@@ -137,7 +153,7 @@ impl Default for Began {
         Self(new_id())
     }
 }
-fn new_id() -> Id {
+pub(crate) fn new_id() -> Id {
     let id = uuid::Uuid::new_v4().to_string();
     id.parse().expect("a new uuid is one")
 }
@@ -147,6 +163,8 @@ fn new_id() -> Id {
 pub struct Book {
     asks: Vec<Asked>,
     stopped: VecDeque<Id>,
+    #[serde(default)]
+    pub brings: brings::Book,
     #[serde(skip)]
     began: Began,
     /// How the models stand, as `up` said last; never written down.
@@ -170,9 +188,12 @@ impl Book {
     /// What was written down last, in place of what is here; how the models stand is kept.
     pub fn read(&mut self, saved: Option<&str>) -> Said<()> {
         let (rows, began) = (self.rows.take(), self.began);
+        let brings = std::mem::take(&mut self.brings);
         *self = saved.map_or(Ok(Self::default()), |text| {
             serde_json::from_str(text).map_err(|e| format!("the models asked for: {e}"))
         })?;
+        let asks = std::mem::replace(&mut self.brings, brings).asks;
+        self.brings.keep(asks);
         (self.rows, self.began) = (rows, began);
         Ok(())
     }
@@ -214,9 +235,16 @@ impl Book {
                 self.asks.retain(|a| a.want.id != id || !a.stops);
                 Ok(self.asks.len() != before)
             }
+            Word::Bring { bring } => self.brings.ask(bring).map_err(Refused::Bring),
+            Word::BringOver { id } => Ok(self.brings.over(id, now)),
+            Word::BringStands { id, parts } => {
+                self.brings.stand(id, parts);
+                Ok(false)
+            }
             Word::Stand { mut rows, first } => {
                 rows.truncate(MOST_ASKS);
                 for row in &mut rows {
+                    row.state = cut(std::mem::take(&mut row.state));
                     row.why = row.why.take().map(cut);
                 }
                 let first = first.map(|f| First {
@@ -294,19 +322,12 @@ impl Book {
         }
     }
 }
-/// At most `MOST_WHY` bytes, without control characters.
+/// At most `MOST_WHY` bytes, in one line.
 pub(crate) fn cut(why: String) -> String {
-    let mut out = String::new();
-    for c in why.chars().filter(|c| !c.is_control()) {
-        if out.len() + c.len_utf8() > MOST_WHY {
-            break;
-        }
-        out.push(c);
-    }
-    out
+    crate::cluster_plan::line(&why, MOST_WHY)
 }
 
-const USAGE: &str = "use run MODEL[:LEVEL] [--ctx N] [--sessions N] [--drafts N] [--on 2,3], \
+const USAGE: &str = "use run MODEL[:LEVEL] [--ctx N] [--sessions N] [--drafts N] [--on 2,3] [--fetch], \
                      stop MODEL|ID, resume MODEL|ID, or ps [--json]";
 const HERE: &str = "ask on the machine that coordinates the cluster: the first one, or the one that \
                     went on in its place";
@@ -353,6 +374,8 @@ fn run(state: &Path, model: &str, flags: &[&str]) -> Said<()> {
         drafts: 7,
         on: BTreeSet::new(),
     };
+    let fetches = flags.contains(&"--fetch");
+    let flags: Vec<&str> = flags.iter().filter(|f| **f != "--fetch").copied().collect();
     for flag in flags.chunks(2) {
         let &[flag, value] = flag else {
             return Err(USAGE.into());
@@ -377,7 +400,11 @@ fn run(state: &Path, model: &str, flags: &[&str]) -> Said<()> {
         }
     }
     let (id, name) = (short(&want.id), named(&want));
+    let bring = fetches.then(|| (want.model.clone(), want.on.clone()));
     say(state, Word::Start { want })?;
+    if let Some((model, on)) = bring {
+        brings::start(state, &model, on)?;
+    }
     let how = typed("`starlings ps` says how it stands");
     println!("ASKED: {name} runs as {id} as soon as machines of the cluster hold it; {how}.");
     Ok(())
@@ -398,6 +425,7 @@ fn ps(state: &Path, json: bool) -> Said<()> {
     let Page {
         asks, kept, first, ..
     } = all(state)?;
+    let brings = brings::all(state)?;
     if json {
         let own = first.iter().map(|first| {
             let machines: Vec<u32> = first.machines.iter().map(|p| p + 1).collect();
@@ -408,7 +436,9 @@ fn ps(state: &Path, json: bool) -> Said<()> {
         });
         let asked = asks.iter().map(|(a, row)| shown(a, row.as_ref()));
         let models: Vec<_> = own.chain(asked).collect();
-        let text = serde_json::to_string(&serde_json::json!({"kept": kept, "models": models}));
+        let text = serde_json::to_string(&serde_json::json!({
+            "kept": kept, "models": models, "files": brings::json(&brings),
+        }));
         println!("{}", text.map_err(|e| e.to_string())?);
         return Ok(());
     }
@@ -427,6 +457,9 @@ fn ps(state: &Path, json: bool) -> Said<()> {
     }
     for (asked, row) in &asks {
         println!("{}", line(asked, row.as_ref()));
+    }
+    for line in brings::lines(&brings) {
+        println!("{line}");
     }
     if !kept && !asks.is_empty() {
         let up = typed("`starlings up`");
@@ -469,15 +502,15 @@ fn line(asked: &Asked, row: Option<&Row>) -> String {
     line + &why.map(|w| format!("  {w}")).unwrap_or_default()
 }
 /// The commands in `words` as they are typed here.
-fn typed(words: &str) -> String {
+pub(crate) fn typed(words: &str) -> String {
     let program = format!("{} ", crate::app::host().name);
     words.replace("starlings ", &program)
 }
 /// The first characters of an id, enough to name one of a few models.
-fn short(id: &Id) -> String {
+pub(crate) fn short(id: &Id) -> String {
     id.to_string()[..8].into()
 }
-fn ask(state: &Path, command: &Command) -> Said<crate::cluster::Reply> {
+pub(crate) fn ask(state: &Path, command: &Command) -> Said<crate::cluster::Reply> {
     use starlings_security::Error;
     let call = || crate::up::in_turn(state, || starlings_security::admin_call(state, command));
     let mut reply: Result<crate::cluster::Reply, _> = call();
@@ -698,7 +731,8 @@ mod tests {
         let long = format!("machine 2: \n{}", "é".repeat(400));
         say(&mut book, kept(None, Some(&long), 0)).unwrap();
         let why = book.asks[0].paused.clone().unwrap();
-        assert!(why.starts_with("machine 2: é") && why.len() <= MOST_WHY);
+        // (one line of it: a space stands where the line ended)
+        assert!(why.starts_with("machine 2:  é") && why.len() <= MOST_WHY);
         assert_eq!(book.asks[0].found, found, "what was found is kept");
         assert_eq!(say(&mut book, Word::Resume { id: id(1) }), Ok(true));
         say(&mut book, kept(None, Some(&long), 0)).unwrap();

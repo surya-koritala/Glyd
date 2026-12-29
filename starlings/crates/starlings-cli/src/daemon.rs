@@ -560,6 +560,15 @@ impl Runtime {
                     serde_json::to_string(&page).map_err(|_| "ENCODING_FAILED")?,
                 )
             }
+            Command::Brings { from } => {
+                let saved = self.acting()?.models().map_err(security)?;
+                self.asks.read(saved.as_deref())?;
+                let page = self.asks.brings.page(from, Instant::now());
+                Reply::ok(
+                    "BRINGS",
+                    serde_json::to_string(&page).map_err(|_| "ENCODING_FAILED")?,
+                )
+            }
             Command::Orders { input } => {
                 let (files, name) = cluster::private_parent(&input)?;
                 let bytes = cluster::bytes_of(&files, &name, cluster::MOST_ORDERS_FILE)?;

@@ -419,7 +419,10 @@ pub(crate) fn help() {
         "Several models: cluster stage PRIVATE_CONFIG --approve DIGEST | stage-end MODEL_DIGEST | stages (a worker's running daemon; one stage of each model) | pipeline PRIVATE_CONFIG --approve DIGEST --beside | pipeline-end MODEL_DIGEST | pipelines (the coordinator's)"
     );
     println!(
-        "Models that come and go (the machine that coordinates): run MODEL[:LEVEL] [--ctx N] [--sessions N] [--drafts N] [--on 2,3] | stop MODEL|ID | resume MODEL|ID | ps [--json] | key MODEL|ID (a key for that model alone) | widen-key [--yes]"
+        "Models that come and go (the machine that coordinates): run MODEL[:LEVEL] [--ctx N] [--sessions N] [--drafts N] [--on 2,3] [--fetch] | stop MODEL|ID | resume MODEL|ID | ps [--json] | key MODEL|ID (a key for that model alone) | widen-key [--yes]"
+    );
+    println!(
+        "A model's files on each machine (the machine that coordinates): fetch MODEL [--on 2,3] | cancel MODEL | delete MODEL [--on 2,3] [--yes]"
     );
     println!("Advisory placement: plan preview INPUT_JSON (no reservations or execution)");
     println!(

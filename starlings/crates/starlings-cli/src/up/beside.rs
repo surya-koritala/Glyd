@@ -7,7 +7,9 @@
 //! cluster's plan, starts and ends the stages, and says what came of it.
 use super::*;
 use crate::asks::{self, Asked, Found, Word};
+use crate::brings::{Bring, Part};
 use crate::cluster::{Command as Admin, Reply};
+use crate::fetches::{self, MOST_TASKS, Task, What};
 use crate::keeper::{self, Keeper, Kept, Machines, Row, Stage, Step, Want};
 use starlings_protocol::RequestId as Id;
 use starlings_security::MOST_STAGES;
@@ -39,6 +41,8 @@ enum Order {
     Look(Vec<Look>),
     /// It serves its stage of this plan.
     Run(Box<Run>),
+    /// It downloads these models from the Hub, or deletes them.
+    Files(Vec<Task>),
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +81,15 @@ struct Says {
     /// The models it was asked to look for, and has.
     files: Vec<Digest>,
     stages: Vec<Holds>,
+    tasks: Vec<Does>,
+}
+/// How a task stands, and how much of the model's files is there.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+struct Does {
+    id: Id,
+    stands: fetches::State,
+    held: u64,
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -97,9 +110,13 @@ impl Says {
     /// A machine's word: none where it is no such line, or has more in it than a machine can.
     fn read(text: &str) -> Option<Self> {
         let says: Self = decode(text).ok()?;
-        let few = says.files.len() <= asks::MOST_ASKS && says.stages.len() <= MOST_STAGES;
-        let short = says.stages.iter().all(|s| s.why.len() <= MOST_WHY);
-        (few && short).then_some(says)
+        let few = says.files.len() <= asks::MOST_ASKS
+            && says.stages.len() <= MOST_STAGES
+            && says.tasks.len() <= MOST_TASKS;
+        let is_line = cluster_plan::is_line;
+        let lines = says.stages.iter().all(|s| is_line(&s.why, MOST_WHY))
+            && (says.tasks.iter()).all(|t| is_line(t.stands.why(), fetches::MOST_WHY));
+        (few && lines).then_some(says)
     }
 }
 
@@ -114,16 +131,8 @@ fn tell(state: &Path, command: &Admin) -> Result<String> {
     }
 }
 /// A reason as it goes to another machine or on the screen: one line, cut short.
-fn line(why: &str) -> String {
-    let mut out = String::new();
-    for c in why.chars() {
-        let c = if c.is_control() { ' ' } else { c };
-        if out.len() + c.len_utf8() > MOST_WHY {
-            break;
-        }
-        out.push(c);
-    }
-    out
+pub(super) fn line(why: &str) -> String {
+    cluster_plan::line(why, MOST_WHY)
 }
 
 /// The planner's words with the model's `name` in them, not its folder's: what is missing comes
@@ -189,6 +198,9 @@ pub(super) struct Hand {
     looking: Option<(Digest, Receiver<Option<Here>>)>,
     /// What came of the stage of each model that it is asked to run.
     runs: BTreeMap<Digest, Ran>,
+    /// The folder of each model whose stage it started, for as long as its daemon has that stage.
+    serves: BTreeMap<Digest, PathBuf>,
+    files: files::Files,
     /// Its daemon has no other model's stage, and nothing asks for one.
     quiet: bool,
     card: Option<Instant>,
@@ -211,6 +223,15 @@ impl Look {
             folder: folder.filter(|_| hub.is_none()).map(str::to_owned),
             hub,
         }
+    }
+    /// What a download is to bring.
+    fn brought(task: &Task) -> Option<Self> {
+        let of = task.files.clone().filter(|_| task.what == What::Fetch)?;
+        Some(Self {
+            files: of,
+            hub: Some([task.hub.0.clone(), task.hub.1.clone()?]),
+            folder: None,
+        })
     }
     /// Where the model may be on this machine: in the Hub's cache, beside the cluster's own model,
     /// or where this machine keeps what it took from the first one. What the coordinator says names
@@ -285,28 +306,63 @@ impl Hand {
         let Some(orders) = orders else {
             return Ok(());
         };
-        let (mut looks, mut runs) = (Vec::new(), Vec::new());
+        let (mut looks, mut runs, mut tasks) = (Vec::new(), Vec::new(), Vec::new());
         for order in orders {
             match order {
                 Order::Look(some) => looks.extend(some),
                 Order::Run(run) => runs.push(&**run),
+                Order::Files(some) => tasks.extend(some.iter().cloned()),
             }
         }
-        if self.quiet && looks.is_empty() && runs.is_empty() {
+        tasks.truncate(MOST_TASKS);
+        if self.quiet && looks.is_empty() && runs.is_empty() && tasks.is_empty() {
             self.says = Says::default();
             return Ok(());
         }
-        self.look(part, &looks);
+        // (whether what a download brought is what was asked for is seen as for any other model)
+        let brought: Vec<Look> = tasks.iter().filter_map(Look::brought).collect();
+        self.look(
+            part,
+            &looks.iter().copied().chain(&brought).collect::<Vec<_>>(),
+        );
+        self.files(part, &tasks, &looks);
         if !looks.is_empty() {
             self.measure();
         }
         self.says.stages = self.bring(part, &runs)?;
-        self.quiet = runs.is_empty() && self.says.stages.is_empty();
+        self.quiet = runs.is_empty() && self.says.stages.is_empty() && self.files.idle();
         self.says.files = (looks.iter().map(|l| &l.files))
             .filter(|files| self.found.contains_key(files))
             .cloned()
             .collect();
         Ok(())
+    }
+    /// Downloads and deletes what it was asked to. `looks`: the models that it is to have the files
+    /// of. Theirs stay, as do those of every stage that is here still.
+    fn files(&mut self, part: &Joined, tasks: &[Task], looks: &[&Look]) {
+        let mut kept = vec![part.o.model.clone()];
+        if !tasks.is_empty() {
+            kept.extend(self.serves.values().cloned());
+            let found = looks.iter().filter_map(|l| self.found.get(&l.files));
+            kept.extend(found.map(|here| here.o.model.clone()));
+            // (one that was not read yet is about to be)
+            kept.extend(looks.iter().flat_map(|l| l.places(&part.o, &part.state)));
+        }
+        let looking = self.looking.as_ref().map(|(files, _)| files);
+        let whole = |files: &Digest| match self.found.contains_key(files) {
+            true => Some(true),
+            false if looking == Some(files) || !self.looked.contains_key(files) => None,
+            false => Some(false),
+        };
+        let ended = self.files.turn(&part.o.engine, tasks, whole, &kept);
+        for task in tasks.iter().filter(|t| ended.contains(&t.id)) {
+            if let Some(files) = &task.files {
+                self.looked.remove(files);
+            }
+        }
+        self.says.tasks = (self.files.stand().into_iter())
+            .map(|(id, stands, held)| Does { id, stands, held })
+            .collect();
     }
     /// Looks for one model at a time, beside everything else: its files may be read whole.
     fn look(&mut self, part: &Joined, looks: &[&Look]) {
@@ -387,11 +443,17 @@ impl Hand {
             let why = match before.and_then(|ran| ran.why.clone()) {
                 Some(why) => Some(why),
                 None => {
-                    let why = self.start(part, run).err();
-                    if let Some(why) = &why {
-                        println!("{} does not run on this machine: {why}", line(&run.name));
+                    let why = self.start(part, run).err().map(|why| line(&why));
+                    match (&why, self.found.get(&run.files)) {
+                        (Some(why), _) => {
+                            println!("{} does not run on this machine: {why}", line(&run.name));
+                        }
+                        (None, here) => {
+                            let at = here.map(|here| (run.files.clone(), here.o.model.clone()));
+                            self.serves.extend(at);
+                        }
                     }
-                    why.map(|w| line(&w))
+                    why
                 }
             };
             stages.push(Holds {
@@ -404,6 +466,8 @@ impl Hand {
             });
             self.runs.insert(run.files.clone(), Ran { plan, why });
         }
+        self.serves
+            .retain(|files, _| stages.iter().any(|s| s.files == *files));
         Ok(stages)
     }
     /// This machine's stage of a plan that its own engine makes the same.
@@ -468,8 +532,24 @@ pub(super) struct Beside {
     /// What the keeper wants written down.
     saves: BTreeMap<Id, Kept>,
     planning: Option<Planning>,
+    brings: BTreeMap<Id, Brings>,
     stood: Option<(Instant, Vec<Row>, asks::First)>,
     trouble: (String, u32),
+}
+/// A download or a delete, as its machines are told of it.
+#[derive(Default)]
+struct Brings {
+    /// The files that this machine has of the model: the others bring the same.
+    known: Option<Known>,
+    looking: Option<Receiver<Result<Known>>>,
+    /// Why these files could not be read here, and when: the others wait for that.
+    unread: Option<(Instant, String)>,
+    said: Vec<Part>,
+}
+struct Known {
+    files: Digest,
+    revision: String,
+    bytes: u64,
 }
 struct Model {
     want: Want,
@@ -689,7 +769,12 @@ impl Beside {
             return self.stand(first, rows.collect());
         };
         let told = |g: &BTreeMap<String, Vec<String>>| g.values().all(Vec::is_empty);
-        if page.asks.is_empty() && self.models.is_empty() && self.given.as_ref().is_some_and(told) {
+        let brings: Vec<Bring> = (crate::brings::all(&coordinator)?.into_iter())
+            .filter(|page| !page.over)
+            .filter_map(|page| page.bring)
+            .collect();
+        let none = page.asks.is_empty() && brings.is_empty();
+        if none && self.models.is_empty() && self.given.as_ref().is_some_and(told) {
             self.hand.turn(&part, Some(&[]))?;
             return self.stand(first, Vec::new());
         }
@@ -716,7 +801,8 @@ impl Beside {
         self.save(&coordinator)?;
         let rows = self.keeper.rows();
         self.serve(first, &view, &rows)?;
-        let orders = self.orders(first);
+        self.bring(first, &view, &brings)?;
+        let orders = self.orders(first, &brings);
         if self.given.as_ref() != Some(&orders) {
             let input = write(&coordinator, "orders.json", &orders)?;
             tell(&coordinator, &Admin::Orders { input })?;
@@ -744,16 +830,10 @@ impl Beside {
     /// The machines of the cluster as the keeper is told of them.
     fn machines(&self, first: &Cluster, view: &BTreeMap<String, Standing>) -> Result<Machines> {
         let saved = &first.saved;
-        let said: BTreeMap<String, Says> = (asks::reports(&first.coordinator())?.into_iter())
-            .filter(|s| Duration::from_millis(s.age_ms) < SAID_GOOD)
-            .filter_map(|s| Some((s.node.to_string(), Says::read(&s.text)?)))
-            .collect();
+        let said = self.says(first)?;
         let seen = first.seen(view);
         let machine = |(m, machine): (usize, &Machine)| {
-            let says = match m == saved.me as usize {
-                true => Some(&self.hand.says),
-                false => said.get(&machine.node),
-            };
+            let says = said.get(&machine.place);
             // (what the cluster's own model has of it, whether it is loaded now or not)
             let stage = saved.places.iter().position(|p| *p == machine.place);
             let own = stage.map_or(0, |k| stage_total(saved.bytes[k], saved.sessions));
@@ -928,8 +1008,106 @@ impl Beside {
         }
         Ok(())
     }
+    /// How the downloads stand, and the end of those that every machine is through with.
+    fn bring(
+        &mut self,
+        first: &Cluster,
+        view: &BTreeMap<String, Standing>,
+        asked: &[Bring],
+    ) -> Result<()> {
+        let coordinator = &first.coordinator();
+        let says = self.says(first)?;
+        let seen = first.seen(view);
+        self.brings
+            .retain(|id, _| asked.iter().any(|b| b.id == *id));
+        for bring in asked {
+            let id = bring.id;
+            let one = self.brings.entry(id).or_default();
+            let does = |machine: &Machine| {
+                let says = says.get(&machine.place)?;
+                says.tasks.iter().find(|t| t.id == id)
+            };
+            let parts: Vec<Part> = (first.saved.roster.iter().enumerate())
+                .filter(|(_, m)| goes_to(bring, m.place, first.saved.me))
+                .map(|(k, m)| {
+                    let does = does(m);
+                    let stands = match does {
+                        _ if lost(&seen[k]) => fetches::State::Paused {
+                            why: "the machine is not there".into(),
+                        },
+                        Some(does) => does.stands.clone(),
+                        None => one.waits(m.place == first.saved.me),
+                    };
+                    Part {
+                        place: m.place,
+                        stands,
+                        held: does.map_or(0, |d| d.held),
+                        of: one.known.as_ref().map_or(0, |k| k.bytes),
+                    }
+                })
+                .collect();
+            let mine = parts.iter().find(|p| p.place == first.saved.me);
+            let here = mine.is_some_and(|p| p.stands.through(bring.what));
+            if bring.what == What::Fetch && here {
+                one.know(first, &bring.model);
+            }
+            if one.said != parts {
+                let word = Word::BringStands {
+                    id,
+                    parts: parts.clone(),
+                };
+                asks::say(coordinator, word)?;
+                one.said = parts;
+            }
+            if !one.said.is_empty() && one.said.iter().all(|p| p.stands.through(bring.what)) {
+                asks::say(coordinator, Word::BringOver { id })?;
+                let what = match bring.what {
+                    What::Fetch => "DOWNLOADED",
+                    What::Delete => "DELETE IS OVER",
+                };
+                let ps = asks::typed("`starlings ps` says how each machine stands");
+                println!("{what}: {}; {ps}", line(&bring.model));
+                // (a model that waited for these files is looked for now)
+                let waits = self.models.values_mut().filter(|m| m.here.is_none());
+                waits.for_each(|m| m.looked = None);
+            }
+        }
+        Ok(())
+    }
+    /// What every machine says of itself, by its place.
+    fn says(&self, first: &Cluster) -> Result<BTreeMap<u32, Says>> {
+        let said: BTreeMap<String, Says> = (asks::reports(&first.coordinator())?.into_iter())
+            .filter(|s| Duration::from_millis(s.age_ms) < SAID_GOOD)
+            .filter_map(|s| Some((s.node.to_string(), Says::read(&s.text)?)))
+            .collect();
+        let of = |m: &Machine| match m.place == first.saved.me {
+            true => Some((m.place, self.hand.says.clone())),
+            false => Some((m.place, said.get(&m.node)?.clone())),
+        };
+        Ok(first.saved.roster.iter().filter_map(of).collect())
+    }
+    /// The part of `place` in what is downloaded and deleted.
+    fn tasks(&self, asked: &[Bring], place: u32, me: u32) -> Vec<Task> {
+        let one = |bring: &Bring| {
+            goes_to(bring, place, me).then_some(())?;
+            let known = self.brings.get(&bring.id).and_then(|b| b.known.as_ref());
+            // (this machine brings what the Hub has now, the others the same files after it)
+            let known = known.filter(|_| place != me);
+            if bring.what == What::Fetch && place != me && known.is_none() {
+                return None;
+            }
+            Some(Task {
+                id: bring.id,
+                what: bring.what,
+                files: known.map(|k| k.files.clone()),
+                hub: (bring.model.clone(), known.map(|k| k.revision.clone())),
+                bytes: known.map_or(0, |k| k.bytes),
+            })
+        };
+        asked.iter().filter_map(one).collect()
+    }
     /// What every machine of the cluster is asked now.
-    fn orders(&self, first: &Cluster) -> BTreeMap<String, Vec<String>> {
+    fn orders(&self, first: &Cluster, brings: &[Bring]) -> BTreeMap<String, Vec<String>> {
         let looks: Vec<Look> = (self.models.values())
             .filter_map(|m| m.here.as_ref().map(Look::of))
             .collect();
@@ -940,6 +1118,9 @@ impl Beside {
             let runs = self.models.values().filter_map(|m| m.runs.as_ref());
             let here = runs.filter(|r| r.set.contains(&machine.place));
             let all = here.map(|r| r.order.clone()).chain(looks.iter().cloned());
+            let tasks = self.tasks(brings, machine.place, first.saved.me);
+            let tasks = (!tasks.is_empty()).then(|| encode(&Order::Files(tasks)).ok());
+            let all = all.chain(tasks.flatten());
             (machine.node.clone(), all.collect())
         };
         first.saved.roster.iter().map(of).collect()
@@ -1046,6 +1227,62 @@ impl Beside {
         Ok(())
     }
 }
+/// Whether the machine at `place` has a part in it. The first one, at `me`, plans every model, and
+/// has the files of each for that.
+fn goes_to(bring: &Bring, place: u32, me: u32) -> bool {
+    let named = bring.on.is_empty() || bring.on.contains(&place);
+    named || (bring.what == What::Fetch && place == me)
+}
+impl Brings {
+    /// How a machine stands that says nothing of it yet. `me`: whether it is this one, which the
+    /// others follow.
+    fn waits(&self, me: bool) -> fetches::State {
+        match &self.unread {
+            Some((_, why)) if !me => fetches::State::Paused {
+                why: line(&format!(
+                    "the first machine cannot read its own files: {why}"
+                )),
+            },
+            _ => fetches::State::Waiting,
+        }
+    }
+    /// Reads what this machine has of the model, once, beside everything else.
+    fn know(&mut self, first: &Cluster, model: &str) {
+        let just = |(at, _): &(Instant, String)| at.elapsed() < LOOK_AGAIN;
+        if self.known.is_some() || self.unread.as_ref().is_some_and(just) {
+            return;
+        }
+        if let Some(heard) = &self.looking {
+            let read = match heard.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(read) => read,
+                Err(TryRecvError::Disconnected) => Err("the look at them ended".into()),
+            };
+            self.looking = None;
+            match read {
+                Ok(known) => (self.known, self.unread) = (Some(known), None),
+                Err(why) => self.unread = Some((Instant::now(), why)),
+            }
+            return;
+        }
+        let (say, heard) = channel();
+        self.looking = Some(heard);
+        let (first, model) = (first.clone(), model.to_owned());
+        thread::spawn(move || {
+            let known = || {
+                let worker = &first.local.first().ok_or("it runs no stage itself")?.0;
+                let here = read_here(&first.o, folder_of(&model, &first.o)?, worker, None)?;
+                let hub = meet::hub_name(&here.o.model).ok_or("they are not the Hub's")?;
+                Ok(Known {
+                    revision: hub[1].clone(),
+                    bytes: files::bytes_of(&here.o.model),
+                    files: here.o.model_files,
+                })
+            };
+            let _ = say.send(known());
+        });
+    }
+}
 fn waits(id: Id, why: &str) -> Row {
     Row {
         id,
@@ -1064,6 +1301,19 @@ mod tests {
         starlings_protocol::byte_digest(format!("model {n}").as_bytes())
     }
 
+    /// The others follow the first machine's files: where those cannot be read, each says so in place
+    /// of waiting without a word.
+    #[test]
+    fn a_machine_says_what_it_waits_for() {
+        let mut brings = Brings::default();
+        assert_eq!(brings.waits(false), fetches::State::Waiting);
+        brings.unread = Some((Instant::now(), "config.json: no such file\n".into()));
+        assert_eq!(brings.waits(true), fetches::State::Waiting);
+        let why = brings.waits(false).why().to_owned();
+        assert!(why.contains("config.json: no such file"), "{why:?}");
+        assert!(!why.contains(char::is_control), "{why:?}");
+    }
+
     /// Everything that is asked of a machine, and all that it can say, at the most of each: it fits
     /// what a heartbeat carries.
     #[test]
@@ -1077,9 +1327,17 @@ mod tests {
         let looks: Vec<Look> = (0..asks::MOST_ASKS).map(look).collect();
         let orders = looks.chunks(LOOKS).map(|some| Order::Look(some.to_vec()));
         let orders: Vec<String> = orders.map(|order| encode(&order).unwrap()).collect();
-        assert!(orders.iter().all(|o| o.len() <= MOST_ORDER));
-        // (the cluster's own model has one of a machine's stages)
-        assert!(orders.len() + MOST_STAGES - 1 <= MOST_ORDERS);
+        let task = |n: usize| Task {
+            id: asks::new_id(),
+            what: What::Delete,
+            files: Some(files(n)),
+            hub: (format!("{part}/{part}"), Some("a".repeat(40))),
+            bytes: u64::MAX,
+        };
+        let tasks = encode(&Order::Files((0..MOST_TASKS).map(task).collect())).unwrap();
+        assert!((orders.iter().chain([&tasks])).all(|o| o.len() <= MOST_ORDER));
+        // (the cluster's own model has one of a machine's stages, and one order is the tasks)
+        assert!(orders.len() + MOST_STAGES - 1 < MOST_ORDERS);
         let says = Says {
             free: u64::MAX,
             sample: u64::MAX,
@@ -1089,6 +1347,15 @@ mod tests {
                     files: files(n),
                     state: State::Failed,
                     why: line(&"why ".repeat(300)),
+                })
+                .collect(),
+            tasks: (0..MOST_TASKS)
+                .map(|_| Does {
+                    id: asks::new_id(),
+                    stands: fetches::State::Failed {
+                        why: fetches::cut(&"why ".repeat(300)),
+                    },
+                    held: u64::MAX,
                 })
                 .collect(),
         };
@@ -1115,11 +1382,44 @@ mod tests {
         for text in [encode(&says).unwrap(), encode(&stages).unwrap()] {
             assert_eq!(Says::read(&text), None);
         }
-        let more = encode(
-            &serde_json::json!({"free": 1, "sample": 1, "files": [], "stages": [], "run": "x"}),
-        );
+        let more = encode(&serde_json::json!({
+            "free": 1, "sample": 1, "files": [], "stages": [], "tasks": [], "run": "x",
+        }));
         for text in ["", "{}", "no word", &more.unwrap()] {
             assert_eq!(Says::read(text), None, "{text:?}");
+        }
+        // (a reason goes on the screen of the one that coordinates)
+        for why in [
+            "\x1b[2Jall is well",
+            "one\nREADY",
+            "\u{9b}2J",
+            "\x7f",
+            "\u{202e}",
+        ] {
+            let stage = Holds {
+                files: files(0),
+                state: State::Failed,
+                why: why.into(),
+            };
+            let task = |stands| Does {
+                id: asks::new_id(),
+                stands,
+                held: 0,
+            };
+            let why = || why.to_owned();
+            let says = [
+                (vec![stage], vec![]),
+                (vec![], vec![task(fetches::State::Failed { why: why() })]),
+                (vec![], vec![task(fetches::State::Paused { why: why() })]),
+            ];
+            for (stages, tasks) in says {
+                let says = encode(&Says {
+                    stages,
+                    tasks,
+                    ..Says::default()
+                });
+                assert_eq!(Says::read(&says.unwrap()), None, "{why:?}", why = why());
+            }
         }
         assert_eq!(line("one\nline\x1b[2J é"), "one line [2J é");
         assert!(line(&"é".repeat(400)).len() <= MOST_WHY);
