@@ -976,7 +976,7 @@ pub fn prompt(a: &crate::args::Args) -> Result<()> {
     }
     let best = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b });
     for &ch in &chunks {
-        let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: ch, graph: false, device: 0, layout: a.layout()? };
+        let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: ch, part: 0, graph: false, device: 0, layout: a.layout()? };
         let mut e = engine(dir, &o, a)?;
         e.prefill(&toks)?;
         let lg = e.logits()?;
@@ -994,7 +994,7 @@ pub fn prof(a: &crate::args::Args) -> Result<()> {
     let ctx = a.num("ctx", 2048)?;
     let toks: Vec<u32> = (0..np).map(|i| (i as u32 * 37 + 11) % 4096).collect();
     for graph in [false, true] {
-        let o = crate::dynamic::Opts { ctx, chunk: 64, graph, device: 0, layout: a.layout()? };
+        let o = crate::dynamic::Opts { ctx, chunk: 64, part: 0, graph, device: 0, layout: a.layout()? };
         let mut e = engine(dir, &o, a)?;
         if !graph {
             println!("{}", e.describe());
@@ -1066,7 +1066,7 @@ pub fn prof(a: &crate::args::Args) -> Result<()> {
 pub fn check(a: &crate::args::Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let n: usize = a.num("tokens", 96)?;
-    let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, part: 0, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
     let plain = a.has("plain");
     let mut r = RefV4::load(dir, !plain)?;
     let mut e = engine(dir, &o, a)?;
@@ -1127,7 +1127,7 @@ pub fn layers(a: &crate::args::Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let n: usize = a.num("tokens", 4)?;
     let c = ConfigV4::load(dir)?;
-    let o = crate::dynamic::Opts { ctx: 256, chunk: 16, graph: false, device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: 256, chunk: 16, part: 0, graph: false, device: 0, layout: a.layout()? };
     let toks: Vec<u32> = (0..n).map(|i| if i == 0 { 2 } else { ((i as u32 - 1) * 37 + 11) % c.vocab as u32 }).collect();
     let mut r = RefV4::load(dir, !a.has("plain"))?;
     r.trace = Some(Vec::new());
@@ -1609,6 +1609,7 @@ pub fn gen(a: &crate::args::Args) -> Result<()> {
     let o = crate::dynamic::Opts {
         ctx: a.num("ctx", 4096)?,
         chunk: a.num("chunk", 256)?,
+        part: 0,
         graph: !a.has("no-graph"),
         device: a.flag("devices").and_then(|d| d.split(',').next()).and_then(|d| d.parse().ok()).unwrap_or(0),
         layout: a.layout()?,

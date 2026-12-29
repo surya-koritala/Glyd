@@ -115,6 +115,18 @@ SHA-256 that the join code vouches for; a copy that was cut off goes on from whe
 stopped, and the files stay in this machine's state directory, under `model/`, for its
 next start.
 
+`up` makes a new cluster in one step: the coordinator's keys, this machine's own nodes
+as members and what each may do are one transaction and a few files, all on disk before
+its daemon starts, and the coordinator's `config.json` is the last of them. A start that
+was cut short before that file is made anew by the next `up` in the same state directory;
+one cut short later, before the cluster's first plan is saved, is refused with what to
+remove. Where the disk takes 0.1 s or longer for each synced write, `up` and `join` say
+so once. Where the coordinator does not know in time whether it did what `up` asked, `up`
+asks again for up to a minute: a node's permissions and the cluster's plan are sent again,
+which twice leaves what once does, and an invitation or a token is only asked about
+(`invite-status`, `token-status`) and is used once it is active. After that `up` ends and
+says what to do.
+
 As it joins, each machine tells the first one its links: its GPUs' PCIe links, its memory
 nodes, and its network cards with their rates and whether each carries RDMA. It also
 measures the rate from the first machine to it and the time of a question and its answer,
@@ -169,6 +181,7 @@ starlings --state-dir /absolute/coordinator cluster drain
 starlings --state-dir /absolute/coordinator cluster stop
 # On a joined device, leave disables this local profile and stops its daemon:
 starlings --state-dir /absolute/worker cluster leave
+# (`cluster leave` without --state-dir does that for the machine's own `join`, and names the next command)
 # On the coordinator, revoke that device's credential:
 starlings --state-dir /absolute/coordinator cluster revoke NODE_UUID
 ```
@@ -199,7 +212,9 @@ Admin/handshake I/O has a five-second deadline; approved certificate delivery ha
 a ten-second deadline. Forced process termination can interrupt cleanup; the next
 exclusive startup validates and removes stale endpoints. The process lock persists.
 
-Leave retains identity/cache and writes a durable local disable marker. It also
+Leave retains identity/cache and writes a durable local disable marker; the coordinator
+is told with the last heartbeat. The next `join` or `up` in that state directory removes
+the old identity and enrolls anew; model files stay. It also
 works with the daemon stopped. It does **not** revoke the credential remotely;
 run coordinator revoke. The next authenticated heartbeat delivers revocation;
 disconnected registry authority expires within six seconds. Re-enrollment uses a fresh profile.

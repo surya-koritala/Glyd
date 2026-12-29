@@ -55,19 +55,47 @@ kernel void embed(device const uint* token [[buffer(0)]], device const Weight* w
 template [[host_name("embed_bf16")]] kernel decltype(embed<ushort>) embed<ushort>;
 template [[host_name("embed_f32")]] kernel decltype(embed<float>) embed<float>;
 
+// The most SIMD groups of a group of rms_norm.
+constant uint NORM_PARTS = 8;
+
 // The RMS norm of each row of D values of x into y (in place where they are one buffer): x / sqrt(mean(x^2) + eps), times w (mode 0), times 1 + w
-// (mode 1), or as it is (mode 2). Groups (rows).
+// (mode 1), or as it is (mode 2). Groups (rows) of 1 to NORM_PARTS SIMD groups. A lane takes four values at a time and a SIMD group every (parts)-th 128 of
+// them, so that a row is read in a few turns: one SIMD group alone, a value a lane, waits for the memory D / 32 times one after another, twice. The parts'
+// sums are added in order; their number is the host's, by D alone, so a row's norm has the same bits whatever rows are beside it.
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
                      constant uint& D [[buffer(3)]], constant float& eps [[buffer(4)]], constant uint& mode [[buffer(5)]],
-                     uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    device const float* xr = x + (ulong)g.x * D;
-    device float* yr = y + (ulong)g.x * D;
-    float s = 0.0f;
-    for (uint i = l; i < D; i += 32) s = fma(xr[i], xr[i], s);
-    float r = fast::rsqrt(simd_sum(s) / float(D) + eps);
-    for (uint i = l; i < D; i += 32) {
-        float v = xr[i] * r;
-        yr[i] = mode == 0 ? v * w[i] : (mode == 1 ? v * (1.0f + w[i]) : v);
+                     uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]], uint part [[simdgroup_index_in_threadgroup]],
+                     uint parts [[simdgroups_per_threadgroup]]) {
+    threadgroup float sums[NORM_PARTS];
+    if (parts > NORM_PARTS) return;
+    device const float* from = x + (ulong)g.x * D;
+    device float* to = y + (ulong)g.x * D;
+    device const packed_float4* from4 = (device const packed_float4*)from;
+    device const packed_float4* w4 = (device const packed_float4*)w;
+    device packed_float4* to4 = (device packed_float4*)to;
+    // (the values after the last four, where D is no multiple of 4: a lane of the first part each)
+    uint fours = D / 4, rest = 4 * fours + l;
+    bool more = part == 0 && rest < D;
+    float4 four = 0.0f;
+    for (uint i = 32 * part + l; i < fours; i += 32 * parts) {
+        float4 v = from4[i];
+        four = fma(v, v, four);
+    }
+    float s = four[0] + four[1] + four[2] + four[3];
+    if (more) s = fma(from[rest], from[rest], s);
+    s = simd_sum(s);
+    if (l == 0) sums[part] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float all = 0.0f;
+    for (uint p = 0; p < parts; p++) all += sums[p];
+    float r = fast::rsqrt(all / float(D) + eps);
+    for (uint i = 32 * part + l; i < fours; i += 32 * parts) {
+        float4 v = float4(from4[i]) * r;
+        to4[i] = mode == 0 ? v * float4(w4[i]) : (mode == 1 ? v * (1.0f + float4(w4[i])) : v);
+    }
+    if (more) {
+        float v = from[rest] * r;
+        to[rest] = mode == 0 ? v * w[rest] : (mode == 1 ? v * (1.0f + w[rest]) : v);
     }
 }
 
@@ -90,7 +118,7 @@ kernel void add_scaled(device float* x [[buffer(0)]], device const float* o [[bu
 
 // The rotary turn of every head of every token in place: x [T, H, hd], the first `dim` values of a head turned to its token's position pos[t] by the
 // angles pos inv[i] (inv [dim / 2]), cos and sin in f32 times `af`; pairs (i, i + dim / 2) (style 0, transformers' rotate_half) or (2i, 2i + 1)
-// (style 1). Groups (H, T).
+// (style 1); style 2 and 3 the same with cos and sin rounded to bf16. Groups (H, T).
 kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(1)]], device const float* inv [[buffer(2)]],
                  constant uint& H [[buffer(3)]], constant uint& hd [[buffer(4)]], constant uint& dim [[buffer(5)]], constant uint& style [[buffer(6)]],
                  constant float& af [[buffer(7)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
@@ -100,7 +128,34 @@ kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(
     for (uint i = l; i < half_; i += 32) {
         float a = p * inv[i];
         float c = precise::cos(a) * af, s = precise::sin(a) * af;
-        uint i1 = style == 0 ? i : 2 * i, i2 = style == 0 ? i + half_ : 2 * i + 1;
+        if ((style & 2) != 0) {
+            c = float(bfloat(c));
+            s = float(bfloat(s));
+        }
+        uint i1 = (style & 1) == 0 ? i : 2 * i, i2 = (style & 1) == 0 ? i + half_ : 2 * i + 1;
+        float x1 = r[i1], x2 = r[i2];
+        r[i1] = x1 * c - x2 * s;
+        r[i2] = x2 * c + x1 * s;
+    }
+}
+
+// `rope` for a sequence with pictures: angle i turns by one of the three positions of the token's place pos[t] of the sequence, turns [context, 3] at
+// axis[i] (axis [dim / 2]: 0 the time, 1 the row, 2 the column; a picture's may be below 0). Groups (H, T).
+kernel void rope_three(device float* x [[buffer(0)]], device const uint* pos [[buffer(1)]], device const float* inv [[buffer(2)]],
+                       constant uint& H [[buffer(3)]], constant uint& hd [[buffer(4)]], constant uint& dim [[buffer(5)]], constant uint& style [[buffer(6)]],
+                       constant float& af [[buffer(7)]], device const int* turns [[buffer(8)]], device const uint* axis [[buffer(9)]],
+                       uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    device float* r = x + ((ulong)g.y * H + g.x) * hd;
+    device const int* at = turns + (ulong)pos[g.y] * 3;
+    uint half_ = dim / 2;
+    for (uint i = l; i < half_; i += 32) {
+        float a = float(at[axis[i]]) * inv[i];
+        float c = precise::cos(a) * af, s = precise::sin(a) * af;
+        if ((style & 2) != 0) {
+            c = float(bfloat(c));
+            s = float(bfloat(s));
+        }
+        uint i1 = (style & 1) == 0 ? i : 2 * i, i2 = (style & 1) == 0 ? i + half_ : 2 * i + 1;
         float x1 = r[i1], x2 = r[i2];
         r[i1] = x1 * c - x2 * s;
         r[i2] = x2 * c + x1 * s;

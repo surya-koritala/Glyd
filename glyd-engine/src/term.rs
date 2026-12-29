@@ -8,7 +8,7 @@ use crate::ui::clean;
 use std::io::Write;
 
 /// What /? prints.
-pub const HELP: &str = "  /bye           leave (or Ctrl-D)\n  /clear         start a new chat\n  /think         turn the model's thinking on or off\n  \"\"\"            start and end a message of several lines";
+pub const HELP: &str = "  /bye           leave (or Ctrl-D)\n  /clear         start a new chat\n  /think         turn the model's thinking on or off\n  /speed         show or hide the speed under each answer\n  \"\"\"            start and end a message of several lines";
 
 /// The marks of a message of several lines.
 const FENCE: &str = "\"\"\"";
@@ -21,6 +21,8 @@ pub enum Line {
     Leave,
     Clear,
     Think,
+    /// /speed: the speed under each answer, shown or not
+    Speed,
     /// /?, /help, /h
     Help,
     /// A word after a slash that is no command (a slash with a space after its word is a message: "/usr/bin is a folder?").
@@ -40,6 +42,7 @@ pub fn line(text: &str) -> Line {
         "/bye" | "/exit" | "/quit" => Line::Leave,
         "/clear" => Line::Clear,
         "/think" => Line::Think,
+        "/speed" => Line::Speed,
         "/?" | "/help" | "/h" => Line::Help,
         _ if t.starts_with('/') && !t.contains(char::is_whitespace) => Line::Unknown(t.to_string()),
         _ => Line::Say(t.to_string()),
@@ -61,6 +64,11 @@ pub fn several(first: &str, more: &mut dyn FnMut() -> Option<String>) -> Option<
 /// Whether text is styled on a stream that is a terminal or not (`tty`): never where NO_COLOR is set (no-color.org: set to anything but nothing).
 pub fn styled(tty: bool) -> bool {
     tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+/// The line under an answer where the speed is asked for: the tokens written and the time the answer took. None for an answer of no tokens.
+pub fn speed(tokens: usize, secs: f64, stopped: bool) -> Option<String> {
+    (tokens > 0 && secs > 0.0).then(|| format!("({tokens} tokens, {:.1} tokens/s{})", tokens as f64 / secs, if stopped { ", stopped" } else { "" }))
 }
 
 fn dim(s: &str, on: bool) -> String {
@@ -99,13 +107,19 @@ impl<W: Write> Show<W> {
         let mut t = clean(text);
         match part {
             Part::Reasoning => {
-                if !self.thought {
+                if !self.thinking {
                     t = t.trim_start_matches('\n').to_string();
                     if t.is_empty() {
                         return;
                     }
                     (self.thought, self.thinking) = (true, true);
-                    self.put(&format!("{}\n", dim("Thinking...", self.styled)));
+                    // (a model may think again after a part of its answer: below that part, as the thinking before the answer is above it)
+                    let apart = match self.answer.as_str() {
+                        "" => "",
+                        a if a.ends_with('\n') => "\n",
+                        _ => "\n\n",
+                    };
+                    self.put(&format!("{apart}{}\n", dim("Thinking...", self.styled)));
                 }
                 self.put(&dim(&t, self.styled));
             }
@@ -199,6 +213,9 @@ mod tests {
             assert_eq!(line(help), Line::Help, "{help}");
         }
         assert_eq!((line("/clear"), line("/think"), line(" \n")), (Line::Clear, Line::Think, Line::Empty));
+        assert!(line("/speed") == Line::Speed && HELP.contains("/speed"));
+        assert_eq!(speed(120, 4.0, false).as_deref(), Some("(120 tokens, 30.0 tokens/s)"));
+        assert_eq!((speed(10, 1.0, true).as_deref(), speed(0, 1.0, false)), (Some("(10 tokens, 10.0 tokens/s, stopped)"), None));
         assert_eq!(line("/thnk"), Line::Unknown("/thnk".into()));
         // (a path at the start of a question is a message, and so is a slash inside one)
         assert_eq!(line("/usr/bin holds what?"), Line::Say("/usr/bin holds what?".into()));
@@ -245,6 +262,12 @@ mod tests {
         let (text, answer, thought) = shown(&[(Part::Reasoning, "hm")], true);
         assert_eq!(text, "\x1b[2mThinking...\x1b[0m\n\x1b[2mhm\x1b[0m\n\x1b[2m...done thinking.\x1b[0m\n\n");
         assert!(answer.is_empty() && thought);
+        // (a thought after a part of the answer, twice: each apart from the answer, which keeps none of them)
+        let again = [(Part::Content, "One."), (Part::Reasoning, "hm"), (Part::Content, "\nTwo.\n"), (Part::Reasoning, "\nso"), (Part::Content, "Three.")];
+        let (text, answer, thought) = shown(&again, false);
+        let (think, done) = ("Thinking...\n", "\n...done thinking.\n\n");
+        assert_eq!(text, format!("One.\n\n{think}hm{done}\nTwo.\n\n{think}so{done}Three.\n"));
+        assert_eq!((answer.as_str(), thought), ("One.\nTwo.\nThree.", true));
     }
 
     #[test]

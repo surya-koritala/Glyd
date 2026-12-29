@@ -111,6 +111,7 @@ impl RamBuilder {
         let slot = Buf::zeroed(plans.iter().map(|p| p.1).max().unwrap_or(0).max(ALIGN))?;
         let mut layers = Vec::with_capacity(self.layers.len());
         for ((l, v), (offsets, total)) in self.layers.into_iter().zip(plans) {
+            let mut packs = Vec::with_capacity(v.len());
             let host = Pinned::new(total.max(ALIGN))?;
             // SAFETY: the pinned buffer holds `total` bytes, written here alone.
             let dst = unsafe { std::slice::from_raw_parts_mut(host.ptr as *mut u8, total) };
@@ -125,9 +126,11 @@ impl RamBuilder {
                     Words::Twelve { sym, .. } => Words::Twelve { exc: at(1), exc_base: at(2), sym },
                 };
                 let Some(Mat::Packed(_)) = mats.get(*i) else { return err(format!("matrix {i} of layer {l} in the computer's memory is not a packed one")) };
-                mats[*i] = Mat::Packed(PackBuf::view(Pack { data: at(0), words, rows: p.rows as i64, cols: p.cols as i64 })?);
+                let pack = Pack { data: at(0), words, rows: p.rows as i64, cols: p.cols as i64 };
+                mats[*i] = Mat::Packed(PackBuf::view(pack)?);
+                packs.push((*i, pack));
             }
-            layers.push((l, host, total));
+            layers.push(Layer { l, host, bytes: total, packs });
         }
         Ok(Some(DenseRam { slot, layers }))
     }
@@ -136,7 +139,15 @@ impl RamBuilder {
 /// The dense layers of a stage in the computer's memory: the slot on the GPU, and each layer's bytes (pinned) as the slot holds them while it runs.
 pub struct DenseRam {
     slot: Buf,
-    layers: Vec<(usize, Pinned, usize)>,
+    layers: Vec<Layer>,
+}
+
+/// Layer `l`: its bytes, and its matrices, each by its number among the model's, as they lie in the slot while it runs.
+struct Layer {
+    l: usize,
+    host: Pinned,
+    bytes: usize,
+    packs: Vec<(usize, Pack)>,
 }
 
 impl DenseRam {
@@ -145,20 +156,32 @@ impl DenseRam {
     /// # Safety
     /// `s` is the stream the layer's ops run on, so the copy waits for the slot's last reader.
     pub unsafe fn fetch(&self, l: usize, s: Stream) -> Result<()> {
-        match self.layers.iter().find(|x| x.0 == l) {
-            Some((_, host, total)) => copy_h2d_async(self.slot.ptr, host.ptr as *const _, *total, s),
+        match self.layers.iter().find(|x| x.l == l) {
+            Some(x) => copy_h2d_async(self.slot.ptr, x.host.ptr as *const _, x.bytes, s),
             None => Ok(()),
         }
     }
 
     /// The GPU's bytes (the slot) and the computer's (every layer's).
     pub fn bytes(&self) -> (usize, usize) {
-        (self.slot.bytes, self.layers.iter().map(|x| x.2).sum())
+        (self.slot.bytes, self.layers.iter().map(|x| x.bytes).sum())
     }
 
     /// The layers it holds.
     pub fn layers(&self) -> Vec<usize> {
-        self.layers.iter().map(|x| x.0).collect()
+        self.layers.iter().map(|x| x.l).collect()
+    }
+
+    /// The bytes that `of` names in each layer's matrices (first and end, on the GPU, a whole number of words of 16 bits), with the matrix's number and what is copied to that place before the layer runs. None are named twice for a layer; two layers'
+    /// may lie in one place, or across one another's.
+    pub(crate) fn held<'a>(&'a self, of: impl Fn(&Pack) -> Option<(u64, u64)> + 'a) -> impl Iterator<Item = (usize, (u64, u64), &'a [u16])> {
+        self.layers.iter().flat_map(|x| x.packs.iter().map(move |(i, p)| (x, *i, p))).filter_map(move |(x, i, p)| {
+            let (at, end) = of(p)?;
+            let (from, to) = ((at - self.slot.ptr) as usize, (end - self.slot.ptr) as usize);
+            assert!(from % ALIGN == 0 && from <= to && to <= x.bytes, "bytes {from} to {to} of layer {} in the computer's memory, which has {}", x.l, x.bytes);
+            // SAFETY: the pinned buffer holds the layer's `bytes`, all written (`RamBuilder::finish`) and never again; the first of these is at a multiple of `ALIGN`, and any two bytes are a u16.
+            Some((i, (at, end), unsafe { std::slice::from_raw_parts((x.host.ptr as *const u8).add(from) as *const u16, (to - from) / 2) }))
+        })
     }
 }
 

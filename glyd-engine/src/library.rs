@@ -434,7 +434,7 @@ impl Model {
         if let Some(k) = o.top_k {
             p.top_k = k;
         }
-        p.seed = o.seed.unwrap_or_else(crate::sampler::fresh_seed);
+        p.seeded(o.seed);
         Ok(p)
     }
 

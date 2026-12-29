@@ -75,6 +75,25 @@ fn other(e: impl std::fmt::Display) -> HubError {
     HubError::Other(e.to_string())
 }
 
+/// What a revision may be, in words.
+pub const REVISION: &str = "a commit of 40 hex digits, or the name of a branch or a tag (letters, digits, '.', '_', '-', with '/' between its parts)";
+
+/// Whether `revision` is one: it becomes a part of the Hub's address, and a path below `refs/` in the cache. No part of a name is empty, `.` or `..`, or
+/// begins with `-`; a commit is such a name too.
+pub fn is_revision(revision: &str) -> bool {
+    let part = |p: &str| !["", ".", ".."].contains(&p) && !p.starts_with('-') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    revision.split('/').all(part)
+}
+
+fn revision_checked(revision: &str) -> Res<&str> {
+    is_revision(revision).then_some(revision).ok_or_else(|| other(format!("{revision:?} is no revision: {REVISION}")))
+}
+
+/// `revision` as the one part of the Hub's address that it is there: a name's `/` as %2F.
+fn revision_in_address(revision: &str) -> Res<String> {
+    Ok(revision_checked(revision)?.replace('/', "%2F"))
+}
+
 /// A file of a repo as the Hub lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -127,6 +146,8 @@ pub struct Hub {
     stop: Option<Arc<AtomicBool>>,
     /// The bytes of its downloads taken from packs on this computer in place of the network (`fetch`).
     copied: AtomicU64,
+    /// The bytes that the present download, or the last one, did not have to fetch: what was here already (`here`).
+    here: AtomicU64,
 }
 
 /// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
@@ -296,6 +317,12 @@ pub fn disk_free(_path: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 pub fn disk_free(path: &Path) -> Option<u64> {
+    drive(path).map(|(free, _)| free)
+}
+
+/// The free bytes and the size of the drive that holds `path`.
+#[cfg(windows)]
+pub fn drive(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -304,7 +331,7 @@ pub fn disk_free(path: &Path) -> Option<u64> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
     // SAFETY: a NUL-ended UTF-16 path and three u64s the call writes (ULARGE_INTEGER is a u64).
-    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0).then_some(free)
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0).then_some((free, total))
 }
 
 #[cfg(target_os = "linux")]
@@ -329,6 +356,9 @@ pub fn disk_free(path: &Path) -> Option<u64> {
     }
     Some(s.f_bavail.saturating_mul(if s.f_frsize > 0 { s.f_frsize } else { s.f_bsize }))
 }
+
+/// The most bytes of a file that are read to see how fast the connection is (`Hub::rate`).
+pub const RATE_MOST: u64 = 64_000_000;
 
 impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
@@ -361,6 +391,7 @@ impl Hub {
             threads: threads.max(1),
             stop: None,
             copied: AtomicU64::new(0),
+            here: AtomicU64::new(0),
         }
     }
 
@@ -473,7 +504,7 @@ impl Hub {
 
     /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for.
     pub fn list(&self, repo: &str, revision: &str) -> Res<Remote> {
-        let v = self.json(&format!("{}/api/models/{repo}/revision/{revision}?blobs=true", self.endpoint))?;
+        let v = self.json(&format!("{}/api/models/{repo}/revision/{}?blobs=true", self.endpoint, revision_in_address(revision)?))?;
         let commit = v.get("sha").and_then(Value::as_str).ok_or_else(|| other(format!("{repo}: the Hub named no commit")))?.to_string();
         let mut files = Vec::new();
         for f in v.get("siblings").and_then(Value::as_array).unwrap_or(&[]) {
@@ -516,7 +547,7 @@ impl Hub {
 
     /// A small file of a repo as text (config.json of the model's main branch, to see what it is before anything is downloaded).
     pub fn text(&self, repo: &str, revision: &str, path: &str) -> Res<String> {
-        let mut r = self.get(&format!("{}/{repo}/resolve/{revision}/{path}", self.endpoint), None)?;
+        let mut r = self.get(&format!("{}/{repo}/resolve/{}/{path}", self.endpoint, revision_in_address(revision)?), None)?;
         let s = r.status().as_u16();
         if matches!(s, 401 | 403 | 404) {
             return Err(HubError::Denied(s));
@@ -573,6 +604,7 @@ impl Hub {
         own_dirs(&snap).map_err(other)?;
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let done = AtomicU64::new(0);
+        self.here.store(0, Ordering::Relaxed);
         // (a pack's list of its pieces first, where it has one: those that a pack here holds already are copied from it, src/chunks.rs)
         let (first, rest): (Vec<&Entry>, Vec<&Entry>) = wanted.iter().partition(|e| e.path == chunks::FILE);
         let mut here: Option<(chunks::List, chunks::Here)> = None;
@@ -585,7 +617,7 @@ impl Hub {
                 here = Some((list, held));
             }
             if std::fs::metadata(&link).is_ok_and(|m| m.len() == e.size) {
-                done.fetch_add(e.size, Ordering::Relaxed);
+                self.is_here(&done, e.size);
                 continue;
             }
             if self.stopped() {
@@ -614,10 +646,11 @@ impl Hub {
 
     /// Records the commit under the name it was asked by (`refs/main`), which is what makes the snapshot the one a lookup by name finds: after the whole set of files is in, not before.
     pub fn pin(&self, remote: &Remote) -> Res<()> {
-        if remote.revision != remote.commit {
-            let refs = self.repo_dir(&remote.repo).join("refs");
-            own_dirs(&refs).map_err(other)?;
-            std::fs::write(refs.join(&remote.revision), &remote.commit).map_err(other)?;
+        let name = revision_checked(&remote.revision)?;
+        if name != remote.commit {
+            let at = self.repo_dir(&remote.repo).join("refs").join(name);
+            own_dirs(at.parent().unwrap()).map_err(other)?;
+            std::fs::write(at, &remote.commit).map_err(other)?;
         }
         Ok(())
     }
@@ -642,6 +675,16 @@ impl Hub {
     /// The bytes of this client's downloads that packs on this computer gave.
     pub fn copied(&self) -> u64 {
         self.copied.load(Ordering::Relaxed)
+    }
+
+    /// The bytes that the download counts as done and did not fetch: they are no measure of the connection.
+    pub fn here(&self) -> u64 {
+        self.here.load(Ordering::Relaxed)
+    }
+
+    fn is_here(&self, done: &AtomicU64, n: u64) {
+        self.here.fetch_add(n, Ordering::Relaxed);
+        done.fetch_add(n, Ordering::Relaxed);
     }
 
     /// The pieces of a weight file that packs here hold (`known`: its pieces, and what is here), written into the file being downloaded, `lacks` saying
@@ -679,12 +722,18 @@ impl Hub {
     ) -> Res<PathBuf> {
         let blob = blobs.join(&e.blob);
         if std::fs::metadata(&blob).is_ok_and(|m| m.len() == e.size) {
-            done.fetch_add(e.size, Ordering::Relaxed);
+            self.is_here(done, e.size);
             return Ok(blob);
         }
         let part = blobs.join(format!("{}.incomplete", e.blob));
         let map_path = blobs.join(format!("{}.ranges", e.blob));
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&part).map_err(other)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part)
+            .map_err(|e| other(format!("{}: {e}", part.display())))?;
         let n = e.size.div_ceil(self.range).max(1) as usize;
         let mut have = vec![false; n];
         if file.metadata().map_err(other)?.len() == e.size {
@@ -702,7 +751,7 @@ impl Hub {
             let _ = std::fs::remove_file(&map_path);
         }
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
-        done.fetch_add(have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum::<u64>(), Ordering::Relaxed);
+        self.is_here(done, have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum());
         // (what packs here hold of it, then of each range the parts they do not: `parts`)
         let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
             Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
@@ -711,7 +760,7 @@ impl Hub {
         let parts = |i: usize| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), &spans);
         let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
         let copied = todo.iter().map(|&i| range_len(i) - parts(i).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
-        done.fetch_add(copied, Ordering::Relaxed);
+        self.is_here(done, copied);
         self.copied.fetch_add(copied, Ordering::Relaxed);
         if !todo.is_empty() {
             let map = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&map_path).map_err(other)?);
@@ -984,6 +1033,39 @@ impl Hub {
             return Err(net(format!("{} for a range", resp.status().as_u16())));
         }
         resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
+    }
+
+    /// The bytes a second that this connection brings of the file `e`: as many connections as a download begins with read its beginning, each a part of its own,
+    /// until the first of them has its part or `most` is over from the first byte that came. Never more than RATE_MOST bytes are asked for, and what is read is kept
+    /// nowhere. None: nothing came.
+    pub fn rate(&self, remote: &Remote, e: &Entry, most: Duration) -> Option<f64> {
+        let url = self.resolve(remote, e).ok()?;
+        let (began, got, over) = (std::sync::OnceLock::new(), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+        let (all, connections) = (e.size.min(RATE_MOST), self.threads as u64);
+        let part = all.div_ceil(connections).max(1);
+        std::thread::scope(|s| {
+            for at in (0..all).step_by(part as usize) {
+                let (url, began, got, over) = (&url, &began, &got, &over);
+                s.spawn(move || {
+                    let Ok(mut resp) = self.get(url, Some((at, (at + part).min(all) - 1))) else { return };
+                    if resp.status().as_u16() != 206 {
+                        return;
+                    }
+                    let (mut r, mut buf) = (resp.body_mut().as_reader(), vec![0u8; 256 << 10]);
+                    while let Some(n) = r.read(&mut buf).ok().filter(|n| *n > 0) {
+                        let began: &std::time::Instant = began.get_or_init(std::time::Instant::now);
+                        got.fetch_add(n as u64, Ordering::Relaxed);
+                        if began.elapsed() >= most || over.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    // (with a connection fewer the others say less than the line brings)
+                    over.store(true, Ordering::Relaxed);
+                });
+            }
+        });
+        let took = began.get()?.elapsed().as_secs_f64().max(1e-3);
+        Some(got.load(Ordering::Relaxed) as f64 / took)
     }
 
     /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
@@ -1418,19 +1500,20 @@ fn without_others_write(handle: &std::fs::File) -> std::io::Result<()> {
 fn own_dirs(dir: &Path) -> std::io::Result<()> {
     let mut missing: Vec<&Path> = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).collect();
     missing.reverse();
+    let at = |d: &Path, e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", d.display()));
     for d in missing {
         match std::fs::create_dir(d) {
             // (Unix only: Windows refuses to open a folder as a file, "Access is denied", and its
             // folders have no such bits; there nothing is done to a folder made here)
             #[cfg(unix)]
-            Ok(()) => without_others_write(&std::fs::File::open(d)?)?,
+            Ok(()) => std::fs::File::open(d).and_then(|f| without_others_write(&f)).map_err(|e| at(d, e))?,
             #[cfg(not(unix))]
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at(d, e)),
         }
     }
-    std::fs::create_dir_all(dir)
+    std::fs::create_dir_all(dir).map_err(|e| at(dir, e))
 }
 
 #[cfg(test)]
@@ -1528,7 +1611,11 @@ pub(crate) mod tests {
             // (the Hub's answer to a gated repo's file the token cannot reach: X-Error-Code GatedRepo, 401 without a token and 403 with one)
             let code = if auth { "403 Forbidden" } else { "401 Unauthorized" };
             reply(&mut s, code, "X-Error-Code: GatedRepo\r\n", b"Access to model org/model is restricted.");
-        } else if path.starts_with("/api/models/org/model/revision/main") {
+        } else if path.strip_prefix("/api/models/org/model/revision/").is_some_and(|r| {
+            // (a revision is one part of the address, so a name's `/` comes as %2F)
+            let r = r.split('?').next().unwrap();
+            ["main", "v1.0", "refs%2Fpr%2F1"].contains(&r) || r == "c".repeat(40)
+        }) {
             // (a file named `.parameters` is not the repo's: its text is what the listing says of the safetensors' dtypes, BF16 where there is none)
             let params = find(".parameters").map_or_else(|| "{\"BF16\":1000}".to_string(), |b| String::from_utf8_lossy(&b).into_owned());
             let sibs: Vec<String> = mock
@@ -1571,7 +1658,8 @@ pub(crate) mod tests {
             if auth == path.starts_with("/store/") {
                 return reply(&mut s, "400 Bad Request", "", b"the storage got the token, or the bucket no signature");
             }
-            if b.is_empty() && range.is_some() {
+            let from = range.as_deref().and_then(|r| r.strip_prefix("bytes=")?.split_once('-')?.0.parse::<usize>().ok());
+            if from.is_some_and(|a| a >= b.len()) {
                 return reply(&mut s, "416 Range Not Satisfiable", "", b"");
             }
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
@@ -1597,6 +1685,43 @@ pub(crate) mod tests {
         } else {
             reply(&mut s, "404 Not Found", "", b"");
         }
+    }
+
+    /// A revision is a commit, a branch or a tag: nothing else is asked for or becomes a path, and a name with a `/` is asked for and kept whole.
+    #[test]
+    fn a_revision_is_a_commit_a_branch_or_a_tag() {
+        let (m, hub, dir) = mock();
+        let at = dir.join("models--org--model");
+        let commit = "c".repeat(40);
+        let main = hub.list("org/model", "main").unwrap();
+        m.log.lock().unwrap().clear();
+        let mut wrong = Vec::new();
+        for bad in ["../x", "/x", "a//b", "-x", "a/./b", "a/-b", "a/", "", "..", "a b", "a?b", "a%2Fb", "a\\b", "é", "main\n"] {
+            if hub.list("org/model", bad).is_ok() || hub.text("org/model", bad, "config.json").is_ok() || !m.log.lock().unwrap().is_empty() {
+                wrong.push(format!("{bad:?} is asked for: {:?}", m.log.lock().unwrap().iter().map(|l| &l.0).collect::<Vec<_>>()));
+                m.log.lock().unwrap().clear();
+            }
+            if hub.pin(&Remote { revision: bad.into(), ..main.clone() }).is_ok() {
+                wrong.push(format!("{bad:?} is pinned"));
+            }
+            for made in [at.join("x"), at.join("refs/a"), at.join("refs/-x")] {
+                if made.exists() {
+                    wrong.push(format!("{bad:?} made {}", made.display()));
+                    let _ = if made.is_dir() { std::fs::remove_dir_all(&made) } else { std::fs::remove_file(&made) };
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for good in ["main", "v1.0", "refs/pr/1"] {
+            let remote = hub.list("org/model", good).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!((&*remote.revision, &*remote.commit), (good, &*commit));
+            hub.pin(&remote).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(std::fs::read_to_string(at.join("refs").join(good)).unwrap(), commit);
+        }
+        // (a commit is no name: it has no file under refs/)
+        hub.pin(&hub.list("org/model", &commit).unwrap()).unwrap();
+        assert!(!at.join("refs").join(&commit).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn mock() -> (Mock, Hub, PathBuf) {
@@ -1642,6 +1767,28 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
         let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), 1024, 4);
         (m, hub, dir)
+    }
+
+    /// What the connection brings is told from the beginning of the file, read and thrown away: nothing of it is kept, of a large file no more than RATE_MOST is asked
+    /// for, and a file that the Hub does not give has no rate.
+    #[test]
+    fn the_rate_of_the_connection_is_seen_and_nothing_is_kept() {
+        let (m, hub, dir) = mock_with(vec![("model.safetensors".to_string(), bytes_of(1, 4 << 20))]);
+        let remote = hub.list("org/model", "main").unwrap();
+        let e = remote.files.iter().find(|e| e.path == "model.safetensors").unwrap();
+        for (size, most) in [(e.size, e.size), (20_000_000_000, RATE_MOST)] {
+            m.log.lock().unwrap().clear();
+            let rate = hub.rate(&remote, &Entry { size, ..e.clone() }, Duration::from_millis(200)).unwrap();
+            assert!(rate > 1e5, "{rate}");
+            let asked: Vec<(u64, u64)> = (m.log.lock().unwrap().iter().filter(|(path, ..)| path.starts_with("/store/")))
+                .filter_map(|(_, range, _)| range.as_deref()?.strip_prefix("bytes=")?.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())))
+                .filter(|r| *r != (0, 0))
+                .collect();
+            assert_eq!((asked.len(), asked.iter().map(|(a, b)| b + 1 - a).sum::<u64>()), (4, most), "{asked:?}");
+        }
+        let gone = Entry { path: "not-there.safetensors".to_string(), ..e.clone() };
+        assert_eq!(hub.rate(&remote, &gone, Duration::from_millis(200)), None);
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "{}", dir.display());
     }
 
     /// #1316: what a download makes loses only the group's and others' write, never gains a
@@ -1808,7 +1955,7 @@ pub(crate) mod tests {
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[0].1);
-        assert_eq!(ranges(), 100 - kept);
+        assert_eq!((ranges(), hub.here()), (100 - kept, kept as u64 * 1024));
         // and one told to stop before it begins asks for nothing
         std::fs::remove_dir_all(&dir).unwrap();
         stop.store(true, Ordering::SeqCst);

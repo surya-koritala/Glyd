@@ -12,38 +12,46 @@ pub use files::{
 };
 pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
-pub use streaming::{ClientResponse, ClientStream, ClientWatch};
+pub use streaming::{ClientResponse, ClientStream, ClientWatch, Credential, ScopeKey};
 mod listener;
 mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
 pub use client::{ClientListener, ClientRequest, IncomingClient};
-pub use listener::{IncomingPeer, ListenerBudget, ListenerUsage, PeerListener};
+pub use listener::{IncomingPeer, ListenerBudget, ListenerUsage, PeerListener, client_key};
 pub use passed::{Begun, PassedChat, is_passed};
 mod enrollment;
 pub mod network;
+mod orders;
+pub mod pairing;
+mod presence;
 pub mod probes;
 mod reconnect;
 mod registry;
 mod renewal;
 mod runtime;
 mod standby;
+pub mod tokens;
+mod votes;
+pub use orders::{MOST_ORDER, MOST_ORDERS, MOST_SAID, Said};
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
-    RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
-    heartbeat_delay,
+    Refused, RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView,
+    RouteSummary, coordinator_answers, heartbeat_delay,
 };
-pub use standby::{Copy as CoordinatorCopy, Duty, SILENT, Standing};
+pub use standby::{Copy as CoordinatorCopy, Duty, Standing};
+pub use votes::{MOST_HOLDERS, SILENT};
 mod transport;
+pub use presence::{Patience, Presence, State as PresenceState, Why};
 pub use runtime::StateLock;
 
 pub use authorization::{
     Action, ClientAdmission, ClientToken, ClientTokenIssuer, DataAdmission, EnrolledWorker, Scope,
     SecuredWorker, StageBackend, StageChunk, StageGrant, StageIssuer, StageRuntime, StageWorker,
-    step_invocation,
+    every_model, step_invocation,
 };
 pub use enrollment::{
     ApprovedEnrollment, Authority, EnrollmentReader, Identity, Invitation, InvitationIssuer,
-    PendingEnrollment, Role, Trust,
+    OwnNode, PendingEnrollment, Role, Trust,
 };
 pub use private_fs::PrivateDir;
 use serde::{Serialize, de::DeserializeOwned};
@@ -55,6 +63,10 @@ use std::{
 pub use transport::{Channel, PeerStream};
 
 const MAX_RECORD: usize = 16 * 1024;
+/// The most stages one machine's daemon holds at once, each of another model.
+pub const MOST_STAGES: usize = 4;
+/// The most models that one cluster serves at once.
+pub const MOST_MODELS: usize = 16;
 type Result<T> = std::result::Result<T, Error>;
 
 /// Errors intentionally contain no input, credential, path or library diagnostic.
@@ -74,6 +86,8 @@ pub enum Error {
     Transport,
     ProfileInUse,
     AddressInUse,
+    /// This kernel names an ordinary user's new files through /proc alone, and /proc is not there.
+    ProcMissing,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,7 +100,22 @@ macro_rules! redacted {
         impl From<$ty> for Error { fn from(_: $ty) -> Self { Self::$kind } }
     )+};
 }
-redacted!(Storage: private_fs::Error);
+impl From<private_fs::Error> for Error {
+    fn from(error: private_fs::Error) -> Self {
+        let cause = match error {
+            private_fs::Error::AtomicCommit { source, .. } => *source,
+            error => error,
+        };
+        match cause {
+            private_fs::Error::UnsupportedFilesystem { capability }
+                if capability == private_fs::LINK_THROUGH_PROC =>
+            {
+                Self::ProcMissing
+            }
+            _ => Self::Storage,
+        }
+    }
+}
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
         match error {
@@ -162,6 +191,18 @@ fn receive<T: DeserializeOwned>(io: &mut impl Read) -> Result<T> {
     let mut bytes = vec![0; len];
     io.read_exact(&mut bytes)?;
     decode(&bytes)
+}
+/// `receive`; None where the other end closed the connection before a byte of a record.
+fn receive_any<T: DeserializeOwned>(io: &mut impl Read) -> Result<Option<T>> {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let mut first = [0; 1];
+    match io.read_exact(&mut first) {
+        Ok(()) => receive(&mut Read::chain(&first[..], io)).map(Some),
+        Err(e) => match e.kind() {
+            UnexpectedEof | ConnectionReset | ConnectionAborted => Ok(None),
+            _ => Err(e.into()),
+        },
+    }
 }
 fn send(io: &mut impl Write, record: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(record)?;

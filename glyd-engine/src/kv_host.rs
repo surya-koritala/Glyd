@@ -16,12 +16,14 @@
 //!
 //! Eviction is by bytes: a block is taken out only where no block after it is held (a leaf of the chains the store holds), so a start that several conversations share
 //! (a system prompt) stays while any of them is held and is touched with each, and a chain goes from its end back: the tails of old answers go first. Among the
-//! leaves, the least recently used goes first; of the same round's, a reply's block before a prompt's, and the deeper before the shallower.
+//! leaves, the least recently used goes first; of the same round's, a reply's block before a prompt's, and the deeper before the shallower. On a model a layer
+//! group of which slides, a conversation is found whole or not at all: the use of a block is the last request for a conversation that goes over it there, not the
+//! time its copy came (`put_used`, `used`), and one that was away for too long gets no place (`let_in`).
 //!
 //! A block is found only by its name, which hashes its scope's root (a request's `cache_salt`: `kv::block_root`) with every token before it: a request of another
 //! scope never finds it. Where a recurrent model needs its states at the place it goes on from, only a block stored with them is a place to go on from (`resume`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -74,6 +76,68 @@ struct Entry {
     read: bool,
 }
 
+/// How many conversations' last requests are remembered (`Talks`), past which the half asked for longest ago are forgotten and count as new ones. A bound of its memory alone: some 5 MB.
+const TALKS: usize = 1 << 16;
+
+/// Once in how many requests a conversation has a place that would have none (`HostPages::let_in`): whether those the store holds are asked for any more is not known before they are. The number is a
+/// trade, and no figure of a model or a card: a smaller one gives somebody who comes back after a long break a place sooner, a larger one leaves more to conversations that take turns. At this one
+/// those find up to 6% less than with no such try (simulated with the pools and the store alone, 26 and 40 conversations in several orders, room for some 19 of them).
+const TRY: u64 = 32;
+
+/// The conversations asked for so far, whether the store holds anything of them or not (`HostPages::let_in`).
+#[derive(Default)]
+struct Talks {
+    /// The requests let in: each one's number is how many there were with it.
+    asks: u64,
+    /// By the name of a block of a conversation's last prompt which every later prompt of it has too: that request. It is the last full block but one: a template may end a prompt in other
+    /// tokens than those the next one has there (what opens the reply, before its text), a few at most.
+    last: HashMap<u128, u64>,
+    /// Of those the ones whose block of that name the store holds, by their requests: a conversation's end goes first, so the store has what the next prompt goes on from.
+    held: BTreeMap<u64, u128>,
+    /// The last request that had a place for a try (`TRY`).
+    tried: u64,
+}
+
+impl Talks {
+    /// The request of the conversation asked for longest ago whose end the store holds.
+    fn oldest(&self) -> Option<u64> {
+        self.held.keys().next().copied()
+    }
+    /// One more request, whose prompt's full blocks are named `keys` (`has`: whether the store holds a name): how many blocks the last prompt of its conversation had, and which request that was.
+    /// None where there was none.
+    fn asked_for(&mut self, keys: &[u128], has: impl Fn(u128) -> bool) -> Option<(usize, u64)> {
+        self.asks += 1;
+        let was = (0..keys.len()).rev().find_map(|i| self.last.remove(&keys[i]).map(|at| (i + 1, at)));
+        if let Some((_, at)) = was {
+            self.held.remove(&at);
+        }
+        if self.last.len() >= TALKS {
+            let since = self.asks.saturating_sub(TALKS as u64 / 2);
+            self.last.retain(|_, at| *at > since);
+            self.held.retain(|at, _| *at > since);
+        }
+        if let Some(&k) = keys.len().checked_sub(2).or(keys.len().checked_sub(1)).map(|i| &keys[i]) {
+            self.last.insert(k, self.asks);
+            if has(k) {
+                self.held.insert(self.asks, k);
+            }
+        }
+        was
+    }
+    /// The store holds the block named `key` from now on.
+    fn came(&mut self, key: u128) {
+        if let Some(&at) = self.last.get(&key) {
+            self.held.insert(at, key);
+        }
+    }
+    /// The store holds the block named `key` no more.
+    fn went(&mut self, key: u128) {
+        if let Some(at) = self.last.get(&key) {
+            self.held.remove(at);
+        }
+    }
+}
+
 /// A block's place in the order eviction takes them: the least recently used first, then a reply's before a prompt's, then the deepest.
 type Order = (u64, bool, std::cmp::Reverse<u32>, u128);
 
@@ -86,7 +150,7 @@ impl Entry {
 /// What the store has done since it was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostStats {
-    /// Blocks put in, blocks copied back out for a prompt, blocks evicted for room, and blocks refused (bigger than the store, or no room that could be made);
+    /// Blocks put in, blocks copied back out for a prompt, blocks evicted for room, and blocks refused (bigger than the store, no room that could be made, or the next to go themselves: `put_used`);
     /// and the copies back not made because they were priced above running their tokens again (`pays`: a copy, not a block).
     pub stored: u64,
     pub returned: u64,
@@ -206,6 +270,7 @@ pub struct HostPages {
     clock: u64,
     removed: Vec<u128>,
     images: Images,
+    talks: Talks,
     pub stats: HostStats,
 }
 
@@ -222,6 +287,7 @@ impl HostPages {
             clock: 0,
             removed: Vec::new(),
             images: Images::default(),
+            talks: Talks::default(),
             stats: HostStats::default(),
         }
     }
@@ -372,13 +438,24 @@ impl HostPages {
     /// Block `key` (after `parent`; None: its sequence's first) kept, of `part`: true where it is stored now, false where it was held already (it is touched).
     /// Err, why it is refused: bigger than the store, or the room is held by blocks that cannot go (pinned, or with blocks after them that cannot).
     pub fn put(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock) -> Result<bool, String> {
+        self.put_at(key, parent, part, block, None)
+    }
+
+    /// `put`, of the block at `depth` blocks into a conversation used last at `used` (`clock` then): a block leaves the GPU some time after its request, and others were let in since. It has no
+    /// place where it would be the next to go itself: the room is held by conversations used after its own, or by the blocks before it.
+    pub fn put_used(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock, used: u64, depth: u32) -> Result<bool, String> {
+        self.put_at(key, parent, part, block, Some((used, depth)))
+    }
+
+    fn put_at(&mut self, key: u128, parent: Option<u128>, part: Part, block: HostBlock, at: Option<(u64, u32)>) -> Result<bool, String> {
+        let used = at.map_or(self.clock, |x| x.0);
         // (taken out for the one that has them; told as gone where that one finds no room)
         let whole = self.lacks_states(key, &block);
         if whole {
             self.remove(key);
         }
         if self.contains(key) {
-            self.touch(key);
+            self.used(&[key], used);
             return Ok(false);
         }
         let size = block.size();
@@ -391,6 +468,12 @@ impl HostPages {
             if self.held + size <= self.limit && self.images.give_back_one().is_some() {
                 continue;
             }
+            let own: Option<Order> =
+                at.filter(|_| !self.kids.contains_key(&key)).map(|(used, depth)| (used, part == Part::Prompt, std::cmp::Reverse(depth), key));
+            if own.is_some_and(|own| self.leaves.first().is_some_and(|next| own < *next)) {
+                self.stats.refused += 1;
+                return Err("the host tier's room is held by blocks that go after this one".into());
+            }
             if !self.evict_one(Some(key)) {
                 self.stats.refused += 1;
                 return Err(match self.held + size <= self.limit {
@@ -399,13 +482,14 @@ impl HostPages {
                 });
             }
         }
-        let depth = parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1);
+        let depth = at.map_or_else(|| parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1), |x| x.1);
         if let Some(p) = parent {
             *self.kids.entry(p).or_insert(0) += 1;
             self.change(p, |_| ());
         }
         self.held += size;
-        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false, read: false });
+        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used, pinned: false, read: false });
+        self.talks.came(key);
         self.change(key, |_| ());
         if whole {
             self.removed.retain(|&k| k != key);
@@ -421,6 +505,21 @@ impl HostPages {
         self.change(key, |e| e.used = clock);
     }
 
+    /// The conversation whose blocks are named `keys` was used at `used`, wherever a request found them: those held are no older than that, so that eviction does not take a conversation that is
+    /// gone on with on the GPU for one nobody goes on with.
+    pub fn used(&mut self, keys: &[u128], used: u64) {
+        for &k in keys {
+            if self.map.get(&k).is_some_and(|e| e.used < used) {
+                self.change(k, |e| e.used = used);
+            }
+        }
+    }
+
+    /// The use that is now (`tick`).
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
     /// Block `key`, where it is held, changed by `f`, with its place among the blocks eviction may take (`leaves`) what it is after that.
     fn change(&mut self, key: u128, f: impl FnOnce(&mut Entry)) {
         let Some(e) = self.map.get_mut(&key) else { return };
@@ -434,6 +533,25 @@ impl HostPages {
     /// Blocks `take` gave out that were not loaded after all, taken off the count of those returned.
     pub fn unreturned(&mut self, n: usize) {
         self.stats.returned = self.stats.returned.saturating_sub(n as u64);
+    }
+
+    /// A request was let in whose prompt's full blocks are named `keys`, and goes on from the first `held` of them; a prompt is gone on from at every `every` blocks. Whether what it adds is worth
+    /// a place here. It is not where its conversation is not found and was asked for last before every conversation the store holds the end of: where conversations take turns each such one would push
+    /// out the one that comes back next, and none would be found, however many the store has room for. Those it holds stay, and are found.
+    /// One in `TRY` has a place all the same: a conversation that comes back after a long break to a store full of those nobody asks for any more.
+    pub fn let_in(&mut self, keys: &[u128], held: usize, every: usize) -> bool {
+        let oldest = self.talks.oldest().filter(|_| self.stats.evicted > 0);
+        let last = self.talks.asked_for(keys, |k| self.map.contains_key(&k));
+        // (a new conversation; or nothing was let go for room yet, and there is no choice to make)
+        let (Some((depth, at)), Some(oldest)) = (last, oldest) else { return true };
+        if at > oldest || held + every.max(1) > depth {
+            return true;
+        }
+        let due = self.talks.asks >= self.talks.tried + TRY;
+        if due {
+            self.talks.tried = self.talks.asks;
+        }
+        due
     }
 
     /// How many of `keys` the store holds one after another from the first.
@@ -489,6 +607,7 @@ impl HostPages {
             }
         }
         self.removed.push(key);
+        self.talks.went(key);
         Some(e.block)
     }
 
@@ -588,6 +707,19 @@ impl Rates {
         }
     }
 
+    /// Of two readings of the same copies the one to go by: each way's faster. What makes a reading slower than the link is what else the GPU and the bus did meanwhile, and a rate that is too
+    /// low is not found out by itself, since the copies it prices out are not made; one that is too high is: the copies are made, and measured.
+    pub fn faster(self, other: Rates) -> Rates {
+        let way = |a: (f64, f64), b: (f64, f64)| if b.1 > 0.0 && (a.1 <= 0.0 || b.0 * a.1 > a.0 * b.1) { b } else { a };
+        Rates { out: way(self.out, other.out), back: way(self.back, other.back) }
+    }
+
+    /// Whether both ways were measured and neither is far under what the GPU's `bus` carries, bytes a second (`FAR_UNDER`; None: nobody says, and `BUS_UNSAID` is taken).
+    pub fn believed(&self, bus: Option<f64>) -> bool {
+        let least = bus.unwrap_or(BUS_UNSAID) / FAR_UNDER;
+        [self.out, self.back].iter().all(|&(bytes, secs)| secs > 0.0 && bytes >= least * secs)
+    }
+
     /// The seconds a copy back of `back` bytes takes, with the copy to the host of the `out` bytes its blocks take the place of, which comes first: None
     /// before any copy was measured.
     pub fn secs(&self, back: usize, out: usize) -> Option<f64> {
@@ -596,10 +728,65 @@ impl Rates {
     }
 }
 
+/// `5.4 GB/s`, `7.0 MB/s`, `7.0 kB/s`.
+pub fn rate_text(bytes_per_s: f64) -> String {
+    match bytes_per_s {
+        r if r >= 1e9 => format!("{:.1} GB/s", r / 1e9),
+        r if r >= 1e5 => format!("{:.1} MB/s", r / 1e6),
+        r => format!("{:.1} kB/s", r / 1e3),
+    }
+}
+
+/// How far under the bus a reading of the copies' rates is asked again before it is used: under a thirty-second of it. Chosen: whole copies on the GPUs measured went at a twentieth of the bus and
+/// more, those of small blocks down to a twenty-eighth, and a reading taken while another program held the GPU or the bus at a thousandth and less. A reading asked again for nothing costs a start a
+/// fraction of a second.
+pub const FAR_UNDER: f64 = 32.0;
+
+/// The bus taken for a GPU whose link the system does not say: eight lanes of the third generation, the least a card of the kind this engine runs on is made with.
+pub const BUS_UNSAID: f64 = 8.0 * 0.985e9;
+
+/// When the rates are measured again because copies back are declined for their price (`Sched::price_again`): the copies declined that were counted when they were measured last, when that was,
+/// and how long after it the next is made. A rate that prices every copy out is never measured by a copy again, so without this one poor reading, at a start beside another program's work, would
+/// turn the tier off for as long as the server runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Again {
+    declined: u64,
+    at: std::time::Instant,
+    pub wait: std::time::Duration,
+}
+
+impl Again {
+    /// The first wait and the longest: chosen, a block copied there and back each is nothing beside the steps between them. A wait doubles each time the rates turn out as they were.
+    pub const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+    pub const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
+
+    pub fn new(now: std::time::Instant) -> Again {
+        Again { declined: 0, at: now, wait: Again::FIRST }
+    }
+
+    /// Whether the rates are to be measured now, with `declined` copies declined in all: where one was since the last time, once the wait is over at the first round where no prompt waits or is read
+    /// (`quiet`), and at any round once twice the wait is.
+    pub fn due(&self, declined: u64, quiet: bool, now: std::time::Instant) -> bool {
+        let since = now.saturating_duration_since(self.at);
+        declined > self.declined && since >= if quiet { self.wait } else { 2 * self.wait }
+    }
+
+    /// They were measured: a copy back goes at `is` bytes a second where it was priced at `was`.
+    pub fn measured(&mut self, declined: u64, now: std::time::Instant, was: f64, is: f64) {
+        let better = is > 2.0 * was;
+        (self.declined, self.at) = (declined, now);
+        self.wait = if better { Again::FIRST } else { (2 * self.wait).min(Again::LONGEST) };
+    }
+}
+
 /// Whether a copy back from the host priced at `copy` seconds (`Rates::secs`; None: no copy was measured yet, which no block on the host of a served model
 /// leaves so) is taken rather than its `tokens` tokens run again, at the rate this run's prompt passes have gone at (`pass_tokens` in `pass_ns`): where it takes
 /// less than `MARGIN` of the recompute. With no prompt pass or no copy measured there is nothing to weigh, and the copy is taken.
+/// (a development build's GLYD_ENGINE_KV_HOST_BACK=1: every copy is taken, so that a check of the blocks that come back has some on a GPU that would sooner run the tokens again)
 pub fn pays(copy: Option<f64>, tokens: usize, pass_tokens: u64, pass_ns: u64) -> bool {
+    if crate::tune!("GLYD_ENGINE_KV_HOST_BACK").is_some_and(|v| v != "0") {
+        return true;
+    }
     let Some(copy) = copy else { return true };
     if pass_tokens == 0 {
         return true;
@@ -628,6 +815,8 @@ pub struct Gauges {
     pub uncopied: AtomicU64,
     pub out_rate: AtomicU64,
     pub back_rate: AtomicU64,
+    /// The times the rates were measured again because copies back were declined (`Again`).
+    pub measured_again: AtomicU64,
     /// The sequences sent back for room whose images the store holds, and the bytes of memory it holds for them.
     pub images: AtomicU64,
     pub image_bytes: AtomicU64,
@@ -658,6 +847,7 @@ impl Gauges {
             uncopied: AtomicU64::new(0),
             out_rate: AtomicU64::new(0),
             back_rate: AtomicU64::new(0),
+            measured_again: AtomicU64::new(0),
             images: AtomicU64::new(0),
             image_bytes: AtomicU64::new(0),
             off: std::sync::OnceLock::new(),
@@ -689,8 +879,35 @@ impl Gauges {
         self.back_rate.store(if c.rates.back.1 > 0.0 { c.rates.back.0 / c.rates.back.1 } else { 0.0 } as u64, Relaxed);
     }
 
-    /// /stats' `kv_host` field (with its leading comma), where the tier is on or says why it is off; nothing where it was not asked for.
-    pub fn stats_field(&self) -> String {
+    /// The start's line where the tier is on: what it may hold, and the rate its copies back were found to go at, which says whether they will pay.
+    pub fn line(&self) -> String {
+        let (limit, back) = (self.limit.load(Relaxed) as f64 / (1u64 << 30) as f64, self.back_rate.load(Relaxed) as f64);
+        let rate = if back > 0.0 { format!(", and copied back at {} where that is faster than reading them again", rate_text(back)) } else { String::new() };
+        format!("Conversations that leave the GPU are kept in the computer's memory, up to {limit:.1} GiB of it{rate}.")
+    }
+
+    /// /v1/glyd/info's `kv_host`: whether the tier is on, or why not where it was asked for, its size, the rates its copies go at (null before any), the copies back declined for their price and
+    /// how often the rates were measured again for them. `tell`: whether callers are told what was found in the cache (`Context::tell_cached`): a rate moves, and a copy is declined, only where a prompt
+    /// was found here, so without it they are null.
+    pub fn info(&self, tell: bool) -> serde_json::Value {
+        let limit = self.limit.load(Relaxed);
+        let rate = |r: &AtomicU64| Some(r.load(Relaxed)).filter(|r| tell && *r > 0);
+        let count = |c: &AtomicU64| tell.then(|| c.load(Relaxed));
+        serde_json::json!({
+            "state": if limit > 0 && self.off.get().is_none() { "on" } else { "off" },
+            "why": self.off.get(),
+            "limit_bytes": limit,
+            "out_bytes_per_s": rate(&self.out_rate),
+            "back_bytes_per_s": rate(&self.back_rate),
+            "declined": count(&self.declined),
+            "measured_again": count(&self.measured_again),
+        })
+    }
+
+    /// /stats' `kv_host` field (with its leading comma), where the tier is on or says why it is off; nothing where it was not asked for. `tell`, as `info` has
+    /// it: null without it, the counts of what was found here (`returned`, `unread`, which is the rest of `evicted`, `declined` and `measured_again`) and the rates.
+    pub fn stats_field(&self, tell: bool) -> String {
+        let told = |c: &AtomicU64| if tell { c.load(Relaxed).to_string() } else { "null".into() };
         let limit = self.limit.load(Relaxed);
         if let Some(why) = self.off.get() {
             return format!(",\"kv_host\":{{\"state\":\"off\",\"why\":{}}}", serde_json::Value::from(why.as_str()));
@@ -699,21 +916,22 @@ impl Gauges {
             return String::new();
         }
         format!(
-            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{}}}",
+            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"stored_bytes\":{},\"unread\":{},\"owed\":{},\"waited\":{},\"uncopied\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"measured_again\":{},\"images\":{},\"image_bytes\":{}}}",
             self.held.load(Relaxed),
             self.blocks.load(Relaxed),
             self.stored.load(Relaxed),
-            self.returned.load(Relaxed),
+            told(&self.returned),
             self.evicted.load(Relaxed),
             self.refused.load(Relaxed),
-            self.declined.load(Relaxed),
+            told(&self.declined),
             self.stored_bytes.load(Relaxed),
-            self.unread.load(Relaxed),
+            told(&self.unread),
             self.owed.load(Relaxed),
             self.waited.load(Relaxed),
             self.uncopied.load(Relaxed),
-            self.out_rate.load(Relaxed),
-            self.back_rate.load(Relaxed),
+            told(&self.out_rate),
+            told(&self.back_rate),
+            told(&self.measured_again),
             self.images.load(Relaxed),
             self.image_bytes.load(Relaxed)
         )
@@ -723,6 +941,42 @@ impl Gauges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The rates are measured again only where a copy was declined since the last time: after the wait where the server is quiet, after twice the wait whatever it does. The wait doubles while the
+    /// rate turns out no better, up to the longest, and is the first one again once it is.
+    #[test]
+    fn declined_copies_have_the_rates_measured_again() {
+        let t = Instant::now();
+        let mut a = Again::new(t);
+        let (first, later) = (Again::FIRST, |d: Duration| t + d);
+        assert!(!a.due(0, true, later(100 * first)), "none declined");
+        assert!(!a.due(1, true, later(first / 2)) && a.due(1, true, later(first)));
+        assert!(!a.due(1, false, later(first)) && a.due(1, false, later(2 * first)));
+        a.measured(1, later(first), 7e6, 8e6);
+        assert_eq!(a.wait, 2 * first);
+        assert!(!a.due(1, true, later(100 * first)), "none since");
+        assert!(!a.due(2, true, later(2 * first)) && a.due(2, true, later(3 * first)));
+        for _ in 0..20 {
+            a.measured(2, later(first), 7e6, 7e6);
+        }
+        assert_eq!(a.wait, Again::LONGEST);
+        a.measured(3, later(first), 7e6, 5e9);
+        assert_eq!(a.wait, first);
+    }
+
+    /// Of several readings each way's fastest is gone by, and one far under the bus is not believed; a bus nobody names is taken for the least a card is made with.
+    #[test]
+    fn a_reading_far_under_the_bus_is_not_believed() {
+        let of = |out: f64, back: f64| Rates { out: (out * 0.5, 0.5), back: (back * 0.25, 0.25) };
+        let both = of(7e6, 5e9).faster(of(3e9, 6e6));
+        assert_eq!((both.out_rate(), both.back_rate()), (Some(3e9), Some(5e9)));
+        assert_eq!(Rates::default().faster(of(1.0, 2.0)), of(1.0, 2.0));
+        assert_eq!(of(1.0, 2.0).faster(Rates::default()), of(1.0, 2.0));
+        let bus = Some(crate::topology::link_rate((4, 16)));
+        assert!(both.believed(bus) && of(1.4e9, 1.4e9).believed(bus) && both.believed(None));
+        assert!(!of(3e9, 7e6).believed(bus) && !of(7e6, 3e9).believed(bus) && !of(3e9, 7e6).believed(None) && !Rates::default().believed(bus));
+    }
 
     fn block(n: usize) -> HostBlock {
         HostBlock { form: Form::Bf16, bytes: vec![n as u8; n], states: None }
@@ -809,6 +1063,51 @@ mod tests {
         assert_eq!(p.take_removed(), vec![5]);
     }
 
+    /// The conversation used last longest ago goes first, all of it before any of another's: also where its blocks came after the others', and where it is the others whose blocks a request found on
+    /// the GPU. A block of a conversation older than all that is held has no place.
+    #[test]
+    fn the_conversation_used_longest_ago_goes_first_and_whole() {
+        let mut h = HostPages::new(1200);
+        let talks: Vec<Vec<u128>> = (1..4).map(|t| chain(t, 1, 4)).collect();
+        // (asked for in the order 0, 1, 2; their blocks come in the order 2, 0, 1)
+        let at: Vec<u64> = (0..3)
+            .map(|_| {
+                h.tick();
+                h.clock()
+            })
+            .collect();
+        let put = |h: &mut HostPages, keys: &[u128], used: u64| {
+            (0..keys.len()).filter(|&i| h.put_used(keys[i], i.checked_sub(1).map(|p| keys[p]), Part::Prompt, block(100), used, i as u32) == Ok(true)).count()
+        };
+        for t in [2, 0, 1] {
+            assert_eq!(put(&mut h, &talks[t], at[t]), 4);
+        }
+        // (the first gone on with on the GPU: the second is the oldest now, and goes for a new one's three, from its end)
+        h.tick();
+        h.used(&[&talks[0][..], &[91, 92]].concat(), h.clock());
+        h.tick();
+        let now = h.clock();
+        assert_eq!(put(&mut h, &chain(4, 1, 3), now), 3);
+        assert_eq!(talks.iter().map(|t| h.run(t)).collect::<Vec<_>>(), [4, 1, 4]);
+        // (more of the second's own, used before all the others: they take the place of its last block, and then have none)
+        assert_eq!((put(&mut h, &chain(5, 1, 4), at[0]), h.stats.refused), (0, 4));
+        assert_eq!(talks.iter().map(|t| h.run(t)).collect::<Vec<_>>(), [4, 1, 4]);
+        // (one longer than the store: its first blocks stay, in whatever order they come)
+        let long = chain(6, 1, 20);
+        for back in [false, true] {
+            h.tick();
+            let now = h.clock();
+            for i in 0..20 {
+                let i = if back { 19 - i } else { i };
+                let _ = h.put_used(long[i], i.checked_sub(1).map(|p| long[p]), Part::Prompt, block(100), now, i as u32);
+            }
+            assert_eq!((h.run(&long), h.blocks()), (12, 12), "from its end {back}");
+            for &k in &long {
+                h.remove(k);
+            }
+        }
+    }
+
     /// Whatever is put, touched, taken out, given out and pinned, eviction takes the block a look through all of them finds: of those with no block after them
     /// held and not pinned, the least recently used, then a reply's before a prompt's, then the deepest.
     #[test]
@@ -868,6 +1167,49 @@ mod tests {
 
     /// A block kept without its states has them from the copy that brings them, in its place and not told as gone; one that has them is left as it is; and where the
     /// states find no room the block is gone and told so.
+    /// Conversations asked for in turn, more than the store has room for: one that was away for longer than the one that goes next gets no place (`let_in`), so those held are found at every
+    /// turn, where each would push out the next and none would be. Also where the order is not quite the same at every turn. One asked again sooner than that has a place.
+    #[test]
+    fn a_full_store_keeps_what_it_holds_while_all_are_away_for_longer() {
+        let talks: Vec<Vec<u128>> = (0..6).map(|t| chain(100 + t as u128, 0, 4)).collect();
+        // (four of six; each a turn: whether it was found, and whether what it added got a place)
+        let mut h = HostPages::new(4 * 4 * 10);
+        let turn = |h: &mut HostPages, t: usize| {
+            let held = h.run(&talks[t]);
+            h.tick();
+            h.take(&talks[t][..held]);
+            let place = h.let_in(&talks[t], held, 0);
+            if place {
+                put_chain(h, &talks[t], None, Part::Prompt, 10);
+            }
+            (held == 4, place)
+        };
+        assert_eq!((0..6).map(|t| turn(&mut h, t)).collect::<Vec<_>>(), [(false, true); 6], "all new, the first two let go for the last two");
+        for _ in 0..3 {
+            assert_eq!((0..6).map(|t| turn(&mut h, t)).collect::<Vec<_>>(), [[(false, false); 2].as_slice(), &[(true, true); 4]].concat());
+        }
+        // (not quite the same order at every turn: each two change places)
+        assert_eq!([1, 0, 3, 2, 5, 4].map(|t| turn(&mut h, t)), [(false, false), (false, false), (true, true), (true, true), (true, true), (true, true)]);
+        assert_eq!(
+            [0, 0].map(|t| turn(&mut h, t)),
+            [(false, false), (false, true)],
+            "asked again sooner than the oldest was: a place, for which that one goes"
+        );
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|t| h.run(&talks[t])), [4, 0, 4, 0, 4, 4]);
+    }
+
+    /// A conversation is known again by the last block but one of its last prompt: a template may end a prompt in tokens the next one has others in the place of.
+    #[test]
+    fn a_conversation_is_known_again_where_its_prompts_ends_part() {
+        let mut t = Talks::default();
+        // (the first prompt's six blocks, of which the next one has five, then others)
+        let (first, next) = (chain(1, 0, 6), [&chain(1, 0, 6)[..5], &chain(2, 0, 4)[..]].concat());
+        assert_eq!(t.asked_for(&first, |_| false), None);
+        assert_eq!(t.asked_for(&next, |_| false), Some((5, 1)));
+        assert_eq!(t.asked_for(&chain(3, 0, 1), |_| false), None, "a prompt of one block");
+        assert_eq!((t.asked_for(&chain(3, 0, 1), |_| false), t.last.len()), (Some((1, 3)), 2), "one entry a conversation");
+    }
+
     #[test]
     fn a_block_kept_without_its_states_has_them_from_a_later_copy() {
         let with = |n: usize| HostBlock { form: Form::Bf16, bytes: vec![7; 40], states: Some(vec![9; n]) };

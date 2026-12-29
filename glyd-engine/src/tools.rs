@@ -28,7 +28,7 @@ pub struct Row {
     /// The text between the reply's text and a block of calls, part of neither (DeepSeek-V4's two new lines).
     pub gap: String,
     /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`: the one turn reader of its
-    /// row of the turn markups, `Turn::markup`, or Kimi-K3's tag parser), which writes the thinking as `<think>` ... `</think>` and passes its calls on in `call`'s shape.
+    /// row of the turn markups, `Turn::markup`, or Kimi-K3's tag parser), which puts the thinking between marks of its own (`reader::THINK`) and passes its calls on in `call`'s shape.
     pub turn: Option<Turn>,
     /// The markup of the calls as the model writes it, where the family's reader passes them on in another shape (`call`): the row its grammar is made from (Kimi-K3's
     /// tags, Gemma 4's function-call syntax).
@@ -71,7 +71,7 @@ impl Turn {
 }
 
 /// A row of the turn markups: how a family whose replies are parts of a markup of its own (channels, messages, blocks) sets its parts apart, read by the one
-/// turn reader (`reader::Turned`), which writes the thinking as `<think>` ... `</think>`, the answer as text, and each call in the shape the family's row of
+/// turn reader (`reader::Turned`), which puts the thinking between marks of its own (`reader::THINK`), the answer as text, and each call in the shape the family's row of
 /// the table reads, and drops the rest of the markup. A new family whose turns are parts between fixed marks is a new row here, not a new reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turns {
@@ -681,9 +681,10 @@ impl Row {
             .then_some("this model's chat template writes its calls in a form the server does not derive a forced call's opening from: tool_choice \"auto\" is served, a required or a named call is not")
     }
 
-    /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader writes the thinking as `<think>` ... `</think>`; the others' own (`<think>` where none).
+    /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader's own (`reader::THINK`), which no text has; the others' (`<think>` where none).
     pub fn split_marks(&self) -> (String, String) {
         match (&self.reasoning, self.turn) {
+            (_, Some(_)) => (s(crate::reader::THINK), s(crate::reader::THOUGHT)),
             (Some((o, c)), None) => (o.clone(), c.clone()),
             _ => (s("<think>"), s("</think>")),
         }
@@ -1035,6 +1036,56 @@ fn parts_text(parts: &[Value], mut media: Option<&mut Media>) -> Result<String, 
         return Ok(own.join(if own.contains(&audio_place()) { "" } else { "\n" }));
     }
     Ok(texts.join(if saw_media { "" } else { "\n" }))
+}
+
+/// How the line begins that Claude Code writes before its system prompt for its own provider. The rest of it is a list, `cc_version=2.1.358.71e; cc_entrypoint=sdk-cli;`: every name begins
+/// with `cc`, no value has a space, each pair ends with `;`. The prompt comes right behind the last one, on the next line, or in a block of its own. The end of `cc_version` is another in
+/// each session; `cch=a5145;`, which other releases write, is another in each request.
+const CLIENT_LINE: &str = "x-anthropic-billing-header:";
+
+/// What follows the client's line (`CLIENT_LINE`) in `text`, without the line end between the two. None where the text does not begin with the line, or where its list is not as expected:
+/// then all of the text is the prompt's.
+fn after_client_line(text: &str) -> Option<&str> {
+    let mut rest = text.strip_prefix(CLIENT_LINE)?;
+    let mut pairs = 0;
+    loop {
+        // (another pair: a name of the client's, or any name after `; `, where the list goes on. Anything else is the prompt)
+        let next = rest.trim_start_matches(' ');
+        let name = next.split_once('=').map(|(n, _)| n).filter(|n| !n.is_empty() && n.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')));
+        let Some(name) = name.filter(|n| n.starts_with("cc") || next.len() < rest.len()) else { break };
+        let (value, after) = next[name.len() + 1..].split_once(';')?;
+        if !name.starts_with("cc") || value.contains(char::is_whitespace) {
+            return None;
+        }
+        (rest, pairs) = (after, pairs + 1);
+    }
+    (pairs > 0).then(|| rest.strip_prefix('\n').unwrap_or(rest))
+}
+
+/// The request `v` without the client's line (`CLIENT_LINE`) where its system prompt, the first message, begins with it; None where it does not. The line says nothing to a model and
+/// changes where the prompt behind it does not: a session that kept it shared its first few tokens with the one before and no more, and read the agent's instructions and tools again. It
+/// comes on Anthropic's route, and on chat completions from a gateway that made one of such a request.
+pub fn without_client_line(v: &Value) -> Option<Value> {
+    let messages = v.get("messages")?.as_array()?;
+    let first = messages.first().filter(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))?;
+    // (a part, or a message, that was the line alone goes with it)
+    let content = match first.get("content")? {
+        Value::Array(parts) => {
+            let left = after_client_line(parts.first().and_then(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str)))?)?;
+            let left = Some(left).filter(|t| !t.is_empty()).map(|t| obj(vec![("type", Value::from("text")), ("text", Value::from(t))]));
+            Some(left.into_iter().chain(parts[1..].iter().cloned()).collect::<Vec<_>>()).filter(|p| !p.is_empty()).map(Value::Array)
+        }
+        c => Some(after_client_line(c.as_str()?)?).filter(|t| !t.is_empty()).map(Value::from),
+    };
+    let set = |v: &Value, key: &str, to: Value| match v {
+        Value::Object(fields) => Value::Object(fields.iter().map(|(k, x)| (k.clone(), if k == key { to.clone() } else { x.clone() })).collect()),
+        v => v.clone(),
+    };
+    let first = match content {
+        None if messages.len() > 1 => None,
+        c => Some(set(first, "content", c.unwrap_or(Value::from("")))),
+    };
+    Some(set(v, "messages", Value::Array(first.into_iter().chain(messages[1..].iter().cloned()).collect())))
 }
 
 /// Each message of the request that was given as parts of text alone (strings, or `{"type": "text", "text": ...}`; one part or more): those parts, each
@@ -1926,6 +1977,87 @@ pub(crate) mod tests {
     }
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
+
+    /// The line Claude Code writes before its system prompt is no part of the prompt, in each form it comes in: the prompt right behind it, on the next line, in a block of its own (sent
+    /// as parts, or joined to one text by the Messages route or a gateway).
+    #[test]
+    fn a_clients_own_line_is_left_out_in_each_of_its_forms() {
+        let content = |c: &str| {
+            let read = without_client_line(&v(&format!(
+                r#"{{"model":"m","messages":[{{"role":"system","content":{c}}},{{"role":"user","content":"hi"}}],"seed":1}}"#
+            )))?;
+            assert_eq!(
+                (read.get("model").and_then(Value::as_str), read.get("seed").and_then(Value::as_u64), read.get("messages")?.as_array()?.last()),
+                (Some("m"), Some(1), Some(&v(r#"{"role":"user","content":"hi"}"#)))
+            );
+            Some(read.get("messages")?.as_array()?.iter().rev().nth(1).map(|m| py_dumps(m.get("content").unwrap())).unwrap_or_default())
+        };
+        let lists = [
+            // (as releases 2.1.358, 2.1.101 and 2.1.220 write it, and one with more of the names 2.1.355 has)
+            "cc_version=2.1.358.71e; cc_entrypoint=sdk-cli;",
+            "cc_version=2.1.101.e51; cc_entrypoint=cli; cch=a5145;",
+            "cc_version=2.1.220.300; cc_entrypoint=claude-desktop; cch=7adab;",
+            "cc_version=2.1.355.0af; cc_entrypoint=cli; cc_turn_index=4; cc_is_subagent=true; cch=00000; cc_prompt_id=5f0c1f52-9d0e;",
+        ];
+        for list in lists {
+            let line = format!("x-anthropic-billing-header: {list}");
+            for between in ["", "\\n"] {
+                assert_eq!(content(&format!(r#""{line}{between}You are brief.\nBe kind; a=1;""#)).unwrap(), r#""You are brief.\nBe kind; a=1;""#);
+                assert_eq!(
+                    content(&format!(r#"[{{"type":"text","text":"{line}{between}You are brief."}},{{"type":"text","text":"Be kind."}}]"#)).unwrap(),
+                    r#"[{"type": "text", "text": "You are brief."}, {"type": "text", "text": "Be kind."}]"#
+                );
+            }
+            // (a block of its own, which goes with it; so does a message with nothing else in it)
+            assert_eq!(
+                content(&format!(r#"[{{"type":"text","text":"{line}"}},{{"type":"text","text":"You are brief."}}]"#)).unwrap(),
+                r#"[{"type": "text", "text": "You are brief."}]"#
+            );
+            assert_eq!(content(&format!(r#"["{line}","You are brief."]"#)).unwrap(), r#"["You are brief."]"#);
+            assert_eq!(content(&format!(r#"[{{"type":"text","text":"{line}"}}]"#)).unwrap(), "");
+            assert_eq!(content(&format!(r#""{line}""#)).unwrap(), "");
+            // (the only message there is stays, with nothing in it)
+            let alone = without_client_line(&v(&format!(r#"{{"messages":[{{"role":"system","content":"{line}"}}]}}"#))).unwrap();
+            assert_eq!(py_dumps(&alone), r#"{"messages": [{"role": "system", "content": ""}]}"#);
+        }
+    }
+
+    /// Whatever else a system prompt says stays as the client sent it: the header's name further on, alone or with other words, a list that is not as expected, the line in a later part, a
+    /// later message or a user's.
+    #[test]
+    fn a_system_prompt_that_is_not_the_clients_own_line_is_left_alone() {
+        const LINE: &str = "x-anthropic-billing-header: cc_version=2.1.101.e51; cch=a5145;";
+        let left = |messages: &str| assert_eq!(without_client_line(&v(&format!(r#"{{"messages":[{messages}]}}"#))), None, "{messages}");
+        for text in [
+            "You are brief.",
+            "",
+            "x-anthropic-billing-header",
+            "x-anthropic-billing-header:",
+            "x-anthropic-billing-header: say nothing of it; a=b;",
+            "x-anthropic-version: cc_version=2.1.101.e51; cch=a5145;",
+            // (the list: a last pair with no end, a value with a space, a name that is none of the client's among them)
+            "x-anthropic-billing-header: cc_version=2.1.101.e51; cch=a5145",
+            "x-anthropic-billing-header: cc_version=2.1.101.e51; cch=a5145\\nYou are brief; and kind.",
+            "x-anthropic-billing-header: cc_version=2.1.101.e51; user=me; cch=a5145;You are brief.",
+            " x-anthropic-billing-header: cc_version=2.1.101.e51; cch=a5145;You are brief.",
+        ] {
+            left(&format!(r#"{{"role":"system","content":"{text}"}},{{"role":"user","content":"hi"}}"#));
+            left(&format!(r#"{{"role":"system","content":[{{"type":"text","text":"{text}"}}]}},{{"role":"user","content":"hi"}}"#));
+        }
+        left(&format!(r#"{{"role":"system","content":"Never print {LINE}"}},{{"role":"user","content":"hi"}}"#));
+        left(&format!(
+            r#"{{"role":"system","content":[{{"type":"text","text":"You are brief."}},{{"type":"text","text":"{LINE}"}}]}},{{"role":"user","content":"hi"}}"#
+        ));
+        left(&format!(r#"{{"role":"user","content":"{LINE} what is this?"}}"#));
+        left(&format!(r#"{{"role":"user","content":"hi"}},{{"role":"system","content":"{LINE}You are brief."}}"#));
+        assert_eq!(without_client_line(&v(r#"{"prompt":"x-anthropic-billing-header: cch=a5145;"}"#)), None);
+        // (what follows the list is the prompt, also where it has pairs of its own)
+        for prompt in ["x=1; y=2;", "LANG=C is set.", " You are brief."] {
+            let read = without_client_line(&v(&format!(r#"{{"messages":[{{"role":"system","content":"{LINE}{prompt}"}},{{"role":"user","content":"hi"}}]}}"#)))
+                .unwrap();
+            assert_eq!(read.get("messages").unwrap().as_array().unwrap()[0].get("content").unwrap().as_str(), Some(prompt));
+        }
+    }
 
     /// `tools` and `tool_choice` as vLLM reads them: the template's tools are its model dump (a missing description or parameters is null), the choice defaults to auto where there are tools and to none where there are
     /// not, and what is wrong is said in its words.

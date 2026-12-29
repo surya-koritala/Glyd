@@ -154,11 +154,13 @@ idempotent table creation. Revocation is a permanent tombstone for an enrolled
 node ID and survives restart. Revoked nodes still count toward the 64-member cap.
 No automatic membership compaction or stale-backup recovery is supported.
 
-There are at most 128 live TLS stream handles and 64 registered worker handles per
+There are at most 192 live TLS stream handles and 64 registered worker handles per
 runtime. These limits bound local tracking; listener-wide handshake/IP/frame/queue
 budgets remain GLY-166. One policy mutex intentionally serializes bounded local
-dispatch and administrative changes. No throughput or revocation-latency SLA is
-claimed; measure contention before changing the design.
+dispatch and administrative changes. Under it the enrollment rows are read from memory,
+decoded, for as long as the database is unchanged; what they allow, and whether a
+certificate and a token are in date, is decided at each check. No throughput or
+revocation-latency SLA is claimed; measure contention before changing the design.
 
 Dependencies are unchanged apart from the internal `starlings-security` →
 `starlings-core` edge. File exclusion uses Rust `File::try_lock` and safely duplicated

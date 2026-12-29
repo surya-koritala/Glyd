@@ -8923,6 +8923,10 @@ mod tests {
             assert!(matches!(ops[11], Op::Cols { from: Slot::Mid, to: Slot::Gu, to_row: 1024, to_at: 512, width: 512, .. }));
             assert!(matches!(ops[12], Op::GeluMul { inter: 512 }));
         }
+        // (a pass that ends for the rows that are read moves the branch's as they lie, which is closer than the slot is wide: the MLP's rows are)
+        let end = super::super::read_rows::End::of(&m, &|op| super::super::read_rows::described(&m, op), None).unwrap();
+        assert_eq!((end.at, m.widths[Slot::Gu as usize]), ((23, 11), 4096));
+        assert!(end.slots.contains(&(Slot::X, 512)) && end.slots.contains(&(Slot::Gu, 1024)), "{end:?}");
         // (Gemma 4's per-layer inputs, from a table of their own, stay refused by name)
         let mut c = config.clone();
         c["text_config"]["model_type"] = "gemma4_text".into();

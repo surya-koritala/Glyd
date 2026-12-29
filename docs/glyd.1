@@ -12,10 +12,10 @@ glyd \- LLM weights and KV cache compressed without loss, the engine that runs t
 With a command, glyd runs, serves and manages language models on Glyd's own engine. With a file and no command it compresses or decompresses the file (glyd \-\-help lists the options).
 .SH COMMANDS
 .TP
-.B glyd run MODEL[:LEVEL]
+.B glyd run [MODEL[:LEVEL]]
 Chat with a model in the terminal and at one URL.
 .br
-MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, said in a line where it is a lossy one. \-\-prompt TEXT answers once and exits: within 2,048 tokens (\-\-max\-tokens N), of which the thinking of a model that thinks takes at most half (\-\-reasoning\-budget N: that many, \-1 no bound; \-\-no\-think: none). Where the service is running the chat goes through it.
+MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory, a GGUF file or a model of Ollama's (ollama:NAME). LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, said in a line where it is a lossy one. With no MODEL it opens the one of the last time, or one of those on this computer; where none runs here it offers one, with its size and how long the download takes, and downloads it only after a yes. At a terminal the same model has a page in the browser too, for this computer alone: http://localhost:8000, or the next free port. \-\-prompt TEXT answers once and exits: within 2,048 tokens (\-\-max\-tokens N), of which the thinking of a model that thinks takes at most half (\-\-reasoning\-budget N: that many, \-1 no bound; \-\-no\-think: none). Where the service is running the chat goes through it.
 .br
 Flags:
 .br
@@ -34,8 +34,6 @@ Flags:
 \-\-frequency\-penalty X
 .br
 \-\-goal WORD
-.br
-\-\-host ADDRESS
 .br
 \-\-host\-margin GIB
 .br
@@ -92,6 +90,8 @@ Flags:
 \-\-max\-tokens N: the most tokens of that answer (2,048, and never more than the context has left after the prompt)
 .br
 \-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
+.br
+\-\-no\-open: with no MODEL: the page is not opened in the browser; its address is said
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -386,7 +386,7 @@ Flags:
 .B glyd ls
 The models downloaded, with their level and size on disk.
 .br
-A model's 16\-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. \-\-license adds each model's license as its downloaded model card states it (\- where no card of it is here: glyd pull fetches it); \-\-json gives it always.
+A model's 16\-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. Models that Ollama, LM Studio and llama.cpp keep on this computer come last, read where they are and never changed: each with what to type for it (ollama:NAME, or a path), or the reason glyd does not run it. \-\-license adds each model's license as its downloaded model card states it (\- where no card of it is here: glyd pull fetches it); \-\-json gives it always.
 .br
 Flags:
 .br
@@ -784,10 +784,10 @@ Flags:
 .br
 \-\-offline
 .TP
-.B glyd update [VERSION] [\-\-check | \-\-download]
+.B glyd update [VERSION] [\-\-check | \-\-download | \-\-glyd\-code]
 Move this glyd to the latest release, or to the one named (to go back).
 .br
-For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.
+For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged. \-\-glyd\-code moves nothing of the install: it downloads Glyd Code, the coding agent that glyd code opens, of this glyd's own version, checked as the other files are.
 .br
 Flags:
 .br
@@ -796,6 +796,8 @@ Flags:
 \-\-check: say what is installed, what is staged and what is newest, and change nothing
 .br
 \-\-download: download and check the release into the staging folder, and change nothing of the install
+.br
+\-\-glyd\-code: download Glyd Code, the coding agent glyd code opens, of this version
 .TP
 .B glyd tray
 Glyd's icon in the menu bar or the system tray: the service, its models and its settings.
@@ -971,7 +973,7 @@ The GPU's memory, the link to it, the main memory and the disk under DIR.
 .B glyd bench MODEL[:LEVEL] [\-\-suite gate|bar|full]
 The benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON.
 .br
-docs/bench.md. \-\-compare BASE CAND is the regression gate; \-\-bar is the speed bar of a GPU.
+docs/bench.md. \-\-compare BASE CAND is the regression gate; \-\-bar is the speed bar of a GPU. \-\-ttft\-ms and \-\-itl\-ms count the requests a second that met those targets (goodput); \-\-rate sends the requests at a rate, waiting for no reply, and of several rates finds the highest at which enough of them met the targets.
 .br
 Flags:
 .br
@@ -995,6 +997,8 @@ Flags:
 .br
 \-\-bits B: the bits a weight of the level, for the record
 .br
+\-\-burstiness X: with \-\-rate, how the requests come: 1, at random (a Poisson process); less, in bursts; more, evenly; inf, all one gap apart (1)
+.br
 \-\-cc M.m: with \-\-bar, the GPU's compute capability where the result does not say it
 .br
 \-\-compare: BASE CAND: the regression gate, CAND's results against BASE's
@@ -1013,15 +1017,19 @@ Flags:
 .br
 \-\-floor X: with \-\-compare, the least share of a change that is not noise (0.003)
 .br
+\-\-good\-share X: with a target, the share of the requests that must meet it for a rate to pass (0.9)
+.br
 \-\-gpu\-name NAME: with \-\-bar, the GPU's name where the result does not say it
 .br
 \-\-history DIR: with \-\-compare, earlier results on the same GPU and model, for the spread from one session to another
+.br
+\-\-itl\-ms X: the target for the mean time between a reply's tokens, in milliseconds: the result says how many requests met it (goodput)
 .br
 \-\-kl\-max X: with \-\-compare and \-\-quality, the largest mean KL that passes (0.005)
 .br
 \-\-label TEXT: a label kept in the result
 .br
-\-\-loads LIST: the loads by hand: KIND:USERS, as short:1,4k:8
+\-\-loads LIST: the loads by hand: KIND:USERS, as short:1,4k:8, or KIND+RATErps:REQUESTS, as talk+4rps:200
 .br
 \-\-max\-tokens N: the tokens of each reply (128)
 .br
@@ -1041,11 +1049,17 @@ Flags:
 .br
 \-\-quiet: no line for each round
 .br
+\-\-rate LIST: the requests sent at this many a second, waiting for no reply: 4; 1,2,4, each; or 1..32, a search for the highest that passes
+.br
 \-\-released DATE: with \-\-bar, the model's release date where the result does not say it
 .br
 \-\-report DIR: the results in DIR as one table
 .br
-\-\-runs N: the rounds of each load (5)
+\-\-requests N: with \-\-rate, the requests of each load at each rate (100, or what \-\-loads says)
+.br
+\-\-runs N: the rounds of each load (5; 1 with \-\-rate)
+.br
+\-\-seed N: what the prompts, their lengths and the times they come at are made from (1000)
 .br
 \-\-source REPO: the model the weights came from, for the record
 .br
@@ -1056,6 +1070,8 @@ Flags:
 \-\-synthetic X: with \-\-compare, CAND's speeds scaled by X first: the gate's own check
 .br
 \-\-title TEXT: the title of \-\-report's table
+.br
+\-\-ttft\-ms X: the target for the time to a first token, in milliseconds: the result says how many requests met it (goodput)
 .br
 \-\-warmup N: the rounds run first and not counted (1)
 .br
@@ -1167,7 +1183,7 @@ Flags:
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br
-Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
+Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With \-\-write they go into the tool's own file: what changes is shown, your other settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
 .br
 Flags:
 .br
@@ -1176,6 +1192,23 @@ Flags:
 \-\-port N
 .br
 \-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
+.br
+\-\-write: put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen\-code, goose, continue, hermes)
+.TP
+.B glyd code [MODEL] [\-\- WORDS] | \-\-remove
+A coding agent in this folder, on a model that runs on this computer.
+.br
+The agent is Glyd Code: Glyd's own build of OpenCode (https://opencode.ai, MIT), a project of its own that neither makes it nor stands behind it. It is downloaded once, on a yes, and checked as Glyd's other files are; it asks nothing of the network by itself, and keeps its settings and conversations in folders of its own. An OpenCode that is installed here is opened where Glyd Code is not wanted (say no) or where nobody is there to ask, with the model given to it and none of its files changed. A server or the background service that runs here already is used, once it has proved that it is this account's; else MODEL is served for as long as the agent is open. MODEL is a name; a folder or a file is written as a path, as in ./NAME. With none it opens on the model it worked on last, else on one of this computer's, or asks whether to download one. Glyd Code lists every model of this computer that calls tools, and choosing one loads it. WORDS go to the agent as they are (\-\-auto, \-\-prompt TEXT, run TASK), but for those that would replace the model, the server or the folder; \-\- \-\-session ID goes on with a conversation, and the line to do so is printed when it ends.
+.br
+Flags:
+.br
+\-\-context N
+.br
+\-\-dir FOLDER: the folder to work in (this one)
+.br
+\-\-remove: take Glyd Code's program away again; its settings and conversations stay
+.br
+\-\-web: the page in the browser of an OpenCode that is installed here, in place of the screen in this terminal
 .TP
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.
@@ -1186,15 +1219,27 @@ Flags:
 .br
 \-\-offline
 .TP
-.B glyd pack MODEL OUT
-A model's weights for Glyd's GPU layouts, packed on the CPU (glyd\-gpu's).
+.B glyd pack MODEL OUT \-\-level LEVEL
+A model saved in the folder OUT at a lossy level, by \-\-calibrate with codes chosen for the model's own inputs.
 .br
-The glyd\-gpu program's command, which the release's install does not include: cargo install \-\-git https://github.com/surya\-koritala/Glyd glyd\-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).
+OUT is a folder that glyd run, serve and verify take as MODEL. With \-\-calibrate the model first reads some texts on the GPU, and each matrix's codes are chosen so that its products of what it was given change least; the pack has the size of a plain one. The embedding, the output layer, a draft head, the experts of a model that narrows their input (Nemotron 3 Super) and any expert that no token of the texts chose keep the nearest codes, and the command says which. Without \-\-level the command is the glyd\-gpu program's, which the release's install does not include (cargo install \-\-git https://github.com/surya\-koritala/Glyd glyd\-gpu). glyd run packs a model for this computer's GPU by itself.
+.br
+Flags:
+.br
+\-\-devices LIST
+.br
+\-\-calibrate: choose the codes by what the model's matrices are given as it reads some texts (on the GPU; off unless asked for)
+.br
+\-\-level LEVEL: the level of the save: kestrel (six bits a weight), linnet (five) or wren (four)
+.br
+\-\-texts FILE: the texts of \-\-calibrate: a JSON list of lists of the model's token ids, in place of the ones glyd has
+.br
+\-\-threads N: the processor's threads that pack (16)
 .TP
 .B glyd cluster COMMAND
-One model across computers: up, join, ls, leave and the rest of the cluster tool (glyd cluster \-\-help).
+One model across computers: up, join, status, ls, leave and the rest of the cluster tool (glyd cluster \-\-help).
 .br
-A machine joins with a one\-time invitation and only after the operator approves its key's fingerprint on the coordinator; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up \-\-model M \-\-machines 2 on the first machine, glyd cluster join \-\-model M on the second (or \-\-from\-first, which takes the model's files from the first machine); glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).
+A machine joins only after the operator's yes on the first one; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up \-\-model M \-\-machines 2 on the first machine, glyd cluster join on the second: it finds the first on the local network (announced only while it waits, on TCP 9743; \-\-no\-announce to not), both screens show the same check words, and a yes on both lets it in (join \-\-at ADDRESS where nothing is found, or the codes carried by hand). It uses its own copy of the model (\-\-model M names one) or takes the first machine's files; glyd cluster status shows the machines, the layers each holds and what they do now, glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).
 .SH SHARED FLAGS
 The same flag means the same wherever a command takes it.
 .TP
@@ -1256,7 +1301,7 @@ the config file to read in place of the default one (docs/config.md); none reads
 the context window in tokens
 .TP
 .B \-\-device WHERE
-where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the dense models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU
+where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU
 .TP
 .B \-\-devices LIST
 the GPUs to use, as the driver numbers them (0,1)
@@ -1364,7 +1409,7 @@ the most tokens of one prompt in a step where another sequence is there to wait 
 with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)
 .TP
 .B \-\-lora NAME=PATH
-a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
+a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id (for glyd service and glyd code a path is written as one, as in ./NAME); a request whose model is NAME runs with it (once for each adapter)
 .TP
 .B \-\-lora\-dir DIR
 the directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start

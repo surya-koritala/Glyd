@@ -4,13 +4,14 @@
 use crate::args::Args;
 use crate::ffi::{err, Result};
 
-pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | batch MODEL IN OUT [--errors FILE] | connect [TOOL] | doctor [--json | --bundle [FILE] | --report [MODEL ...]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
+pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | batch MODEL IN OUT [--errors FILE] | connect [TOOL] | code [MODEL] [--dir FOLDER] [--web] [--context N] [-- WORDS] | doctor [--json | --bundle [FILE] | --report [MODEL ...]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
 
 /// The commands of the engine that `glyd` takes as its own where the engine is linked (the same words as `glyd-engine`'s): what a model is run, served, fetched, packed-for-this-GPU, checked or costed with.
 pub const COMMANDS: &[&str] = &[
     "run",
     "serve",
     "connect",
+    "code",
     "doctor",
     "login",
     "supports",
@@ -30,6 +31,7 @@ pub const COMMANDS: &[&str] = &[
     "names",
     "verify",
     "prepare",
+    "pack",
     "costs",
     "rates",
     "fit",
@@ -73,6 +75,7 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     #[cfg(windows)]
     crate::os::win::read_escape_codes();
     keep_buffers();
+    crate::vendor::tell_runtimes();
     if let Err(e) = run(prog, Args::from(args), dev) {
         // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)
         if e.msg.starts_with(&format!("{prog} ")) {
@@ -99,7 +102,9 @@ pub(crate) fn model_from_env(a: &mut Args, env: &dyn Fn(&str) -> Option<String>)
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     model_from_env(&mut a, &|k| std::env::var(k).ok());
     // (the flags as given: what a variant, the environment, the config file and a model's name add below are the command's own)
-    let given: Vec<String> = a.flags.iter().map(|(k, _)| k.clone()).collect();
+    // (and without the words `glyd code` hands on to OpenCode, which are no flags of its own)
+    let hands_on = !a.handed_on().is_empty();
+    let given: Vec<String> = a.flags.iter().map(|(k, _)| k.clone()).filter(|k| !(hands_on && k.is_empty())).collect();
     // a flag that nothing reads (a slip of the hand, or a flag of a later release) is refused before anything is read or started: `serve MODEL --exact-reply` once
     // served as if the flag were not there. `qwenserve` refuses its own, with what took the place of each flag of its old engine (src/dynamic/qwen4x.rs)
     if let Some(c) = a.pos.first().filter(|c| *c != "qwenserve") {
@@ -107,8 +112,22 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             return err(u.refusal(prog, c));
         }
     }
+    // the service has each model by its name: it runs in the account's own folder, whatever folder it was started in (src/own_folder.rs)
+    if a.pos.first().is_some_and(|c| c == "service") && crate::config::read_by(&a) {
+        match crate::own_folder::go_as_service(&mut a.flags) {
+            Ok(line) => line.iter().for_each(|l| eprintln!("{prog}: {l}")),
+            Err(e) => {
+                eprintln!("{prog}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     // a panic or an engine error that ends `run`, `serve` or `service` is written down in the state folder, for `glyd doctor --report` (src/crash.rs; off with GLYD_NO_CRASH_RECORD=1)
     crate::crash::install(&a);
+    // (a server that `glyd code` started ends when that does: from the first, while its model is still looked for)
+    if a.pos.first().is_some_and(|c| c == "serve") {
+        crate::code::end_with_starter();
+    }
     // and output that cannot be written (a full disk, a file that refuses writes) is said in a line and ends the command with status 1, not a panic or a record
     crate::crash::on_lost_output(prog);
     // a variant (src/variant.rs): `glyd serve NAME` serves its base with its settings, and `glyd rm NAME` takes it out of the store, before a name is looked up
@@ -143,6 +162,30 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if a.has("offline") {
         crate::net::set_offline();
     }
+    // a GPU of AMD's that lacks nothing but AMD's runtime: brought before the first question to a driver, which settles whose GPUs this process runs on (src/amd.rs)
+    if matches!(a.pos.first().map(String::as_str), Some("run" | "serve")) && !a.has("help") && !a.has("version") && a.flag("device").is_none_or(|d| d == "gpu")
+    {
+        if let Err(e) = crate::amd::bring(&|line| eprintln!("{prog}: {line}")) {
+            eprintln!("{prog}: {}", e.msg);
+        }
+    }
+    // `glyd run` with no model named: the one of the last time, one of those here, or one that the person says yes to (src/code/which.rs), its flags looked at first
+    let mut opening = crate::cli::Opening::default();
+    if a.pos == ["run"] && !a.has("help") && !a.has("version") {
+        let given: Vec<&str> = given.iter().map(String::as_str).collect();
+        if let Some(why) = refusal_of(prog, "run", &given) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        if let Err(code) = crate::code::for_a_chat(&mut a) {
+            std::process::exit(code);
+        }
+        opening.by_itself = true;
+        if crate::cli::has_a_page(&a) {
+            crate::ui::be_brief();
+        }
+    }
+    opening.keep = a.pos.get(1).filter(|_| a.pos[0] == "run").map(|m| crate::code::kept_word(m));
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {
         eprintln!("{prog}: {e}");
@@ -197,7 +240,7 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
     match cmd {
         // where the service is running, the chat goes through it (src/service.rs); else a process of its own as before
-        Some("run") => std::process::exit(crate::service::attach(&a).unwrap_or_else(|| crate::cli::run(&a))),
+        Some("run") => std::process::exit(crate::service::attach(&a, &opening).unwrap_or_else(|| crate::cli::run(&a, &opening))),
         Some("serve") => std::process::exit(crate::cli::serve(&a)),
         // which servers hold which pack, for machines that load it from them (src/broker.rs)
         Some("broker") => std::process::exit(crate::broker::cmd(&a)),
@@ -210,6 +253,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),
+        // OpenCode, a coding agent of its own project, opened on the model that runs here (src/code.rs)
+        Some("code") => std::process::exit(crate::code::code(&a)),
         Some("login") => std::process::exit(crate::cli::login(&a)),
         Some("supports") => std::process::exit(crate::cli::supports(&a)),
         Some("preflight") => std::process::exit(crate::cli::preflight(&a)),
@@ -247,6 +292,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         // the quality suite of a server, a lossy pack's card against the lossless level, the cards side by side (src/quality.rs, docs/quality.md)
         Some("quality") => std::process::exit(crate::quality::cmd(&a)),
         Some("prepare") => std::process::exit(crate::cli::prepare_cmd(&a)),
+        // a model saved at a lossy level, its codes by the model's own inputs where asked (src/calibrate.rs); a development build's `pack` takes a layout instead
+        Some("pack") if a.has("level") => std::process::exit(crate::cli::pack_cmd(&a)),
         // the cost profile of a model at a level, and this machine's memory tiers (docs/cost-profile.md)
         Some("costs") => crate::costs::costs_cmd(&a),
         Some("rates") => crate::costs::tiers_cmd(&a),
@@ -276,11 +323,11 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
 }
 
-/// The refusal of a flag the command `c` does not take (`cmdtable::refuse_flag`), where the engine holds the command to the table: not `pack`, whose row
-/// is glyd-gpu's command (the front door sends `glyd pack` there). The engine's own `pack` is its development command, which takes `--layout` and `--usage`
+/// The refusal of a flag the command `c` does not take (`cmdtable::refuse_flag`), where the engine holds the command to the table: not a `pack` with no
+/// `--level`, which the front door sends to glyd-gpu. The engine's own `pack` without one is its development command, which takes `--layout` and `--usage`
 /// (`glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json`, which the hummingbird level's refusal names and the GPU job runs).
 fn refusal_of(prog: &str, c: &str, given: &[&str]) -> Option<String> {
-    (c != "pack").then(|| crate::cmdtable::refuse_flag(prog, c, given)).flatten()
+    (c != "pack" || given.contains(&"level")).then(|| crate::cmdtable::refuse_flag(prog, c, given)).flatten()
 }
 
 #[cfg(test)]
@@ -314,6 +361,8 @@ mod tests {
     #[test]
     fn the_engines_own_pack_takes_its_flags() {
         assert_eq!(refusal_of("glyd-engine", "pack", &["layout", "usage"]), None);
+        assert_eq!(refusal_of("glyd", "pack", &["level", "calibrate", "texts", "threads", "devices"]), None);
+        assert!(refusal_of("glyd", "pack", &["level", "layout"]).is_some_and(|e| e.contains("--layout is not a flag of this command")));
         assert!(refusal_of("glyd-engine", "fit", &["port"]).is_some_and(|e| e.contains("--port is not a flag of this command")));
     }
 

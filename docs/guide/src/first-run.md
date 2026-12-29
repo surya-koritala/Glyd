@@ -1,6 +1,13 @@
 # First run
 
-A few commands (with a source build, `target/release/glyd`):
+```bash
+glyd run
+```
+
+opens a chat. The first time it says which model runs well on this computer, how large its download is and about how long that takes on your connection, and downloads it
+after a yes; [with no name](#with-no-name), below, has the rest. The other commands name the model.
+
+A few of them (with a source build, `target/release/glyd`):
 
 ```bash
 glyd doctor                       # what this computer has: GPU, driver, library, disk, Hub
@@ -8,7 +15,7 @@ glyd fit granite4.2:3b            # the plan for this GPU, before anything is do
 glyd run granite4.2:3b            # download, pack, then a chat in the terminal and at http://localhost:8000
 ```
 
-On a Mac the same commands run dense models and plain mixtures of experts on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
+On a Mac the same commands run a model on the Mac's GPU where it has all of the model's layers ([Install](install.md#on-a-mac) names the families). On a machine with no GPU, and on a Mac for a model
 its GPU does not run yet, they run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and slow, the release's weights as
 stored. Take a small model there, of 1B or 2B parameters:
 
@@ -19,6 +26,18 @@ glyd run LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --prompt "What is the capital of France?
 
 On the CPU of an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 GiB) loads in 3 seconds and writes about 8 tokens a second.
 
+## With no name
+
+`glyd run` by itself opens a chat with the model of the last time. The first time it takes the model that is on this computer already, and asks which where several run here.
+Where there is none, it offers the largest recent one of Glyd's catalog that runs well here, with its licence and size, and about how long the download takes on your
+connection. Where that is more than about five minutes, a small one that is ready sooner is offered beside it: Enter takes the first, `2` the small one, `n` neither. Nothing
+is downloaded before you say so, but for one thing: to see how fast the connection is, up to 64 MB of the model's file are read, for two seconds at most, and none of it is kept.
+
+When the model is ready, its page opens in your browser, and the same chat is in the terminal. `--no-open` leaves the browser alone; over SSH, and on a computer with no
+screen, no browser is opened. Where nobody is at the terminal (a script, a pipe) nothing is asked and nothing is downloaded, and the last line says what to type.
+
+[`glyd code`](tools.md) with no name finds its model by the same rule. An agent needs a model that calls tools and more context, so the two may offer different ones.
+
 ## Names
 
 A model is a Hub id (`ibm-granite/granite-4.2-3b`), a directory, a GGUF file, or a short name: `NAME[:SIZE][:LEVEL]`, for example
@@ -27,7 +46,9 @@ A model is a Hub id (`ibm-granite/granite-4.2-3b`), a directory, a GGUF file, or
 plan `glyd fit` shows, with the level it takes), and say so in one line (this one is `glyd fit granite4.2 --machine rtx4080s`, the preset of an RTX 4080 SUPER):
 `glyd: granite4.2 is granite4.2:8b (ibm-granite/granite-4.2-8b) at penguin: the largest size that gets 10 tokens/s and 8192 tokens of context on NVIDIA GeForce RTX 4080 SUPER, about 57 tokens/s, 14065 context; the others: 3b: 124 tokens/s, 32768 context; 30b: 6 tokens/s, 4269 context. To choose another: granite4.2:SIZE[:LEVEL]`.
 `granite4.2:30b` (a size, and `:wren` for its level) is taken as it is; a level alone (`granite4.2:wren`) is asked of every size. Where no size
-reaches the floors the fastest that fits is taken and the line says so; where none fits, the refusal says why for each. `glyd fit granite4.2 --machine rtx4090`
+reaches the floors the fastest that fits is taken and the line says so; where none fits, the refusal says why for each. On a Mac, where the plan has no speed, the
+size is the one that `glyd run` with no name would take of them, at a lower level where that is what the Mac's memory keeps up with; one that you name is taken as it is, and
+where it is slow there, a line says so. On a computer with no graphics card it is the smallest. `glyd fit granite4.2 --machine rtx4090`
 shows the choice for another machine. `glyd ls --all` lists the names and what each is:
 
 ```bash
@@ -40,6 +61,10 @@ Short names offer models released in the last six months: the window moves with 
 An older model (Gemma 4 12B, released 2026-05-23, is one from 2026-06-08 on) still works by its short name and its Hub id.
 
 ## GGUF files
+
+A model that Ollama, LM Studio or llama.cpp has on this computer needs no second download: `glyd ls` lists what is there, with what to type for each. The pages
+for people who come from [Ollama](from-ollama.md), [llama.cpp](from-llama-cpp.md), [LM Studio](from-lm-studio.md) and [vLLM](from-vllm.md) put their commands
+beside Glyd's.
 
 A GGUF file runs where it holds 16-bit weights (BF16, or F16 and F32 where every value is a bf16 value) or quantized ones of the types below.
 The model can be the file, any part of a split file, a directory of GGUF files or a Hub repo of them. Of several files the BF16 one is taken,
@@ -187,10 +212,12 @@ An MLX checkpoint is read under its release's names, by the rules mlx-lm and mlx
 (`language_model.model.`) and head (`language_model.lm_head`) are the release's `model.language_model.` and `lm_head`; a stack of experts in
 mlx-lm's switch layers (`switch_mlp`, one tensor of every expert) is the release's experts one by one; a depthwise convolution stored with
 MLX's channels last is read at the release's shape; and the norms that the Qwen3.5 layout's MLX conversions store as one plus the release's
-value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
-mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
+value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower and the
+projector of an mlx-vlm checkpoint are the release's too, each tensor by the end of its name and a convolution stored with MLX's channels last at
+the release's shape, where they are the tensors of the tower its config describes, one for one, and are stored as floats. Any other tower is
+not read: the text model runs, and `run` says so.
 
-On a Mac, a model the Metal backend runs (dense attention, MLP and mixture-of-experts blocks) is not decoded: its GPU multiplies by the codes, scales and
+On a Mac, a dense model or a plain mixture of experts is not decoded: its GPU multiplies by the codes, scales and
 biases as the files store them, each matrix at its own bits. The model takes the memory its files take, `glyd fit` counts the same bytes, and no copy is
 written to the cache (a small folder there points at the checkpoint, which must stay where it is). `--device cpu`, a lossy level (`:kestrel`) and
 `glyd cluster` still make the 16-bit copy.
@@ -302,7 +329,8 @@ functions `run` and `serve` do, from the same GPU's free memory: the weights, th
 small reserve the GPU keeps. Where `run` would refuse, `fit` refuses in the same words and exits 3. `run` prints its plan before it loads
 (`Plan: ...`). `fit --json` prints the plan as `glyd-plan/1` for scripts: `level`, `context`, `users`, the bytes of each part, `kv_format`
 (`bf16`, or `12-bit` where `GLYD_KV=lossless` asks for the lossless 12-bit pages and they reserve no more than bf16 for the plan; `fit` and `run` say which in their plan line, "keys and values in bf16" or "in 12-bit pages", and `run` and `serve` load what the plan says), and `experts`
-(places a layer on the GPU, bytes in the computer's memory and on the disk) where a mixture of experts keeps them off the GPU.
+(places a layer on the GPU, bytes in the computer's memory and on the disk) where a mixture of experts keeps them off the GPU. `pack` is what a
+save of the plan's level by `glyd pack` takes on the disk, where the release is on this computer and the level is kestrel, linnet or wren.
 
 The one size `fit` estimates is the lossless level's (penguin), which depends on how well the weights compress: 10.75 bits a weight
 (12.04 on A100, H100 and B200). Measured on an RTX 4080 SUPER, Qwen3-8B loaded 0.2% above that and Qwen3-0.6B 2.3% below it. After a
@@ -317,11 +345,13 @@ from the packed copy.
   that thinks before it answers thinks on the standard error, and its thinking takes at most half of that room: there it is closed for the
   model and the answer follows, with a line that says so. `--reasoning-budget N` gives the thinking N tokens (`-1`: no bound), and
   `--no-think` turns it off.
-- In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/?` lists these, and a
-  line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
-  shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
+- In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/speed` shows
+  or hides the speed under each answer (hidden at first), `/?` lists these, and a line that starts with `"""` begins a message of several
+  lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
 - `MODEL:LEVEL` picks a level: [Choosing a level](levels.md). `--context N` sets the context.
-- The chat page is at `http://localhost:8000` while it runs: the same server as [serve](serve.md).
+- The chat page is at `http://localhost:8000` while it runs, or at the next free port, which the first line of the chat says: the same page and API as
+  [serve](serve.md), from the one model that is loaded, for this computer alone. `glyd serve MODEL --host ADDRESS` is for other computers too. One answer
+  (`--prompt`), a pipe and a log have no page.
 - A gated model needs a Hugging Face token: `glyd login`, or `HF_TOKEN` in the environment.
 - The packed models are in `$GLYD_CACHE` (default `~/.cache/glyd`), the downloads in the Hub cache (`$HF_HOME`, default
   `~/.cache/huggingface`). Set either to put them on another drive.

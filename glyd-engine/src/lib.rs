@@ -27,6 +27,7 @@ macro_rules! tmark {
     };
 }
 
+pub mod amd;
 pub mod args;
 pub mod backend;
 pub mod batch;
@@ -38,6 +39,7 @@ pub mod bucket;
 /// The user guide's fit calculator: `fit` of a release given by its files, the library built for WebAssembly (docs/guide/src/fit-calculator.md).
 pub mod calculator;
 pub mod calib;
+pub mod calibrate;
 pub mod cb2_prefill;
 pub mod cb_pack;
 #[cfg(feature = "dev")]
@@ -53,6 +55,7 @@ pub mod cli;
 /// The commands and their flags as one table, the file of the root crate (src/cmdtable.rs): the help, the man page and the flags a command refuses are made from it.
 #[path = "../../src/cmdtable.rs"]
 pub mod cmdtable;
+pub mod code;
 pub mod config;
 pub mod conn;
 pub mod connect;
@@ -69,6 +72,7 @@ pub mod cpu_hbg;
 mod cpu_simd;
 pub mod crash;
 pub mod deepseek_v4;
+pub mod dense_hopper;
 pub mod dense_ram;
 #[cfg(test)]
 mod deploy;
@@ -83,6 +87,7 @@ pub(crate) mod kt {
 #[cfg(any(test, feature = "dev"))]
 pub mod addfamily;
 pub mod ahead;
+pub mod aside;
 pub mod device;
 pub mod disk;
 pub mod doctor;
@@ -90,10 +95,14 @@ pub mod draft;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;
+#[cfg(feature = "dev")]
+pub(crate) mod early;
 pub mod embed;
 pub mod engine_api;
 pub mod entry;
 pub mod experts_core;
+pub mod experts_hopper;
+pub mod experts_tile;
 pub mod f8;
 #[cfg(test)]
 mod families;
@@ -121,6 +130,8 @@ pub mod hbd_mat;
 pub mod hbg_store;
 #[cfg(feature = "dev")]
 pub mod hbpack;
+#[cfg(feature = "dev")]
+pub mod headbench;
 pub mod held;
 #[cfg(feature = "dev")]
 pub mod heldcheck;
@@ -131,11 +142,17 @@ pub mod intake;
 pub mod kcheck;
 #[cfg(feature = "dev")]
 pub mod kcheck35;
+#[cfg(feature = "dev")]
+pub mod kcheck_block;
 pub mod kcheck_hb;
+#[cfg(feature = "dev")]
+pub mod kcheck_hopper;
 #[cfg(feature = "dev")]
 pub mod kcheck_moe;
 #[cfg(feature = "dev")]
 pub mod kcheck_nh;
+#[cfg(feature = "dev")]
+pub mod kcheck_prep;
 #[cfg(feature = "dev")]
 pub mod kcheck_rows;
 pub mod kept;
@@ -169,6 +186,7 @@ pub mod lora;
 pub mod loracheck;
 pub mod machine;
 pub mod mapped;
+pub mod mix_parts;
 pub mod models;
 pub mod moe;
 pub mod moe_cb;
@@ -193,9 +211,12 @@ pub mod audio;
 pub mod opscheck;
 pub mod os;
 pub mod otel;
+pub mod others;
+mod own_folder;
 pub mod pack;
 #[cfg(feature = "dev")]
 pub mod packcheck;
+pub mod parts;
 pub mod pixels;
 pub mod plan;
 pub mod plancheck;
@@ -216,6 +237,8 @@ pub mod qx_trellis;
 pub mod reader;
 #[cfg(feature = "dev")]
 pub mod report;
+/// Room for a model on Windows before it loads.
+pub mod room;
 pub mod runtime;
 pub mod sampler;
 pub mod sched;

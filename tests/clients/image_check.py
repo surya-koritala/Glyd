@@ -14,6 +14,7 @@ URL, so nothing is fetched.
                                     over a token's (a clip at 16 kHz and one at 44.1 kHz in two channels resampled first), the same clip twice the same
                                     reply and another clip another, two clips and an image in one message, `audio_url`, a stream, Ollama's `images`
                                     carrying a clip, and what is not read (MP3, bytes that are no WAV, a clip past 60 s, a system message's) refused in words
+    image_check.py see URL DIR deaf  the same on a device that reads no clips: one is refused in words
     image_check.py text URL         a served model that reads text alone: an image and a clip are refused in words on every API
     image_check.py text URL exact   a model that reads images served with --exact-replies, its towers left off: the same, and the refusal says why
 
@@ -434,6 +435,27 @@ class Settings:
         return self.per * self.per + rows * (cols + 1)
 
 
+# (more ways to ask of the same picture or clip, for `twice`)
+OTHER_WORDS = ("Say what this is.", "What do you make of it?", "Tell me more about this.", "Is there anything in it?", "Name one thing here.", "What comes first?")
+
+
+def twice(said_of):
+    """What `said_of(salt)` says (its tokens first, their log-probabilities last) of one request read whole twice, each time under a cache salt of its own: the same reply, the log-probabilities apart.
+    Asked once more under the second salt, most of the prompt comes from the prefix cache and its last tokens are read by themselves, by the kernels for few rows, whose sums are added in another order. These
+    small random models hold every token about as likely as the next, so the words may be others there, but the first token has to be as likely as it was. Of a model with experts not for every prompt: where two
+    experts of a router score the same but for the last bits, the other one is taken and the token's chance moves by a tenth or two (15 of 400 prompts of plain text did so on an RTX 4080 SUPER, and none of 400 of
+    a model without experts). So the question is put in `OTHER_WORDS` too, and two of the seven may be such; rows that came back wrong would move them all."""
+    said = [said_of("first"), said_of("second")]
+    assert said[0][:-1] == said[1][:-1], said
+    said.append(said_of("second"))
+    off = [abs(said[2][-1][0] - said[1][-1][0])]
+    for words in OTHER_WORDS:
+        whole, kept = said_of(words, words), said_of(words, words)  # (a salt of its own: read whole, then from the cache)
+        off.append(abs(kept[-1][0] - whole[-1][0]))
+    assert sum(x >= 0.05 for x in off) <= 2, (off, said)
+    return said
+
+
 def post(url, path, body, headers=None):
     """The status and the reply's JSON (an error's body too)."""
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **(headers or {})})
@@ -530,16 +552,15 @@ def see(url, directory):
     @check
     def the_same_request_twice_is_the_same_reply():
         # (the tokens themselves: their log-probabilities name each one written)
-        def said_of(name):
-            d = ask([{"role": "user", "content": [image_part(name), text_part("What is in the picture?")]}], logprobs=True, ignore_eos=True)
+        def said_of(name, salt, words="What is in the picture?"):
+            d = ask([{"role": "user", "content": [image_part(name), text_part(words)]}], logprobs=True, ignore_eos=True, cache_salt=salt)
             written = d["choices"][0]["logprobs"]["content"]
             assert len(written) == 8, d
             return [t["token"] for t in written], d["choices"][0]["message"]["content"], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
 
-        said = [said_of("wide"), said_of("wide")]
-        assert said[0][:3] == said[1][:3], said
+        said = twice(lambda *of: said_of("wide", *of))
         # (a picture of the same size and other colours is the same count of tokens and another prompt to the model: its rows reach the text)
-        other = said_of("other")
+        other = said_of("other", "other")
         assert other[2] - said[0][2] == count["other"] - count["wide"] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
         # (and another picture in its place is another prompt)
         other = ask([{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}], ignore_eos=True)
@@ -656,6 +677,18 @@ def see(url, directory):
         assert ask(one)["usage"]["prompt_tokens"] == len(prompt_of(one))
 
 
+def deaf(url, _directory):
+    """A server that reads a model's images and not its clips (a Mac's GPU): a clip is refused in words, and the server goes on."""
+
+    @check
+    def a_clip_is_refused_in_words():
+        clip = {"type": "input_audio", "input_audio": {"data": wav_b64("low"), "format": "wav"}}
+        status, d = post(url, "/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), clip]}]))
+        assert status == 400 and "audio" in d["error"]["message"], (status, d)
+        status, d = post(url, "/v1/chat/completions", chat([{"role": "user", "content": "abc abc"}]))
+        assert status == 200, (status, d)
+
+
 def hear(url, directory):
     config = json.load(open(f"{directory}/config.json"))
     added = {t["content"]: t["id"] for t in json.load(open(f"{directory}/tokenizer.json"))["added_tokens"]}
@@ -725,16 +758,15 @@ def hear(url, directory):
 
     @check
     def the_same_clip_twice_is_the_same_reply_and_another_clip_another():
-        def said_of(name):
-            d = ask([{"role": "user", "content": [clip_part(name), text_part("What is said in the clip?")]}], logprobs=True, ignore_eos=True)
+        def said_of(name, salt, words="What is said in the clip?"):
+            d = ask([{"role": "user", "content": [clip_part(name), text_part(words)]}], logprobs=True, ignore_eos=True, cache_salt=salt)
             written = d["choices"][0]["logprobs"]["content"]
             assert len(written) == 8, d
             return [t["token"] for t in written], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
 
-        said = [said_of("tone"), said_of("tone")]
-        assert said[0][:2] == said[1][:2], said
+        said = twice(lambda *of: said_of("tone", *of))
         # (a clip of the same length and another sound: the same count of tokens and another prompt to the model: its rows reach the text)
-        other = said_of("hum")
+        other = said_of("hum", "other")
         assert other[1] == said[0][1] and (other[0], other[2]) != (said[0][0], said[0][2]), (other, said[0])
 
     @check
@@ -877,11 +909,11 @@ def main():
         # (and one at 16 kHz, which the reader resamples to the tower's rate)
         open(f"{args[0]}/low.wav", "wb").write(wav("low"))
         return 0
-    if mode == "see" and len(args) == 2:
+    if mode == "see" and len(args) in (2, 3) and args[2:] in ([], ["deaf"]):
         see(args[0].rstrip("/"), args[1])
-        # (a model whose family reads audio too: its clips)
+        # (a model whose family reads audio too: its clips, or on a device that reads none their refusal)
         if json.load(open(f"{args[1]}/config.json")).get("audio_config"):
-            hear(args[0].rstrip("/"), args[1])
+            (deaf if args[2:] else hear)(args[0].rstrip("/"), args[1])
     elif mode == "text" and len(args) in (1, 2) and args[1:] in ([], ["exact"]):
         text(args[0].rstrip("/"), exact=args[1:] == ["exact"])
     else:

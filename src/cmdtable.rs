@@ -212,9 +212,9 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("cluster", "SPEC", "plan for the machines of a glyd cluster before they are joined: each machine's free GPU memory in GiB, with its free computer memory after a colon where known (16,16,24 or 16:32,24:64); each machine's layers and bytes are printed").on(&["fit"]),
     Flag::new("collectives", "WHICH", "for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own").global("own").on(&["run", "serve", "batch", "fit"]),
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
-    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench"]),
-    Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the dense models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
-    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
+    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
+    Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
+    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
     Flag::new("embed-batch-wait", "MS", "the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once").model("0").on(&["serve", "service"]),
@@ -228,7 +228,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
     Flag::new("goal", "WORD", "what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)").model("the highest level that loads").on(&["run", "serve", "fit"]),
     Flag::new("grpc-port", "N", "also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate").global("none").on(&["serve"]),
-    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["run", "serve", "service", "connect", "broker"]),
+    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["serve", "service", "connect", "broker"]),
     Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare"]),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "bench"]),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
@@ -253,7 +253,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("load-mode", "MODE", "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) direct (the GPU's weights read past the page cache) or stream (run, serve and batch of a model that is not on this computer: its weights read as it loads from the Hub, from s3://BUCKET/DIR or from https://HOST/DIR, and never written to the disk). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct").model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory").on(&["run", "serve", "batch", "service", "fit"]),
     Flag::new("long-prefill-token-threshold", "N", "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("long-prefill-token-threshold-adaptive", "", "with --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)").model("off").on(&["serve", "service"]),
-    Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)").on(&["serve", "batch"]),
+    Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id (for glyd service and glyd code a path is written as one, as in ./NAME); a request whose model is NAME runs with it (once for each adapter)").on(&["serve", "batch"]),
     Flag::new("lora-dir", "DIR", "the directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start").on(&["serve"]),
     Flag::new("lora-min-slot-ms", "MS", "with --max-loras below the adapters given, the least time an adapter stays in its GPU slot once copied there, so that the slots change at most --max-loras times in that time whatever the requests ask (500 where it is not set)").on(&["serve", "batch"]),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on").on(&["fit", "doctor", "bench"]),
@@ -382,11 +382,13 @@ const COST_RAM_EXPERTS: Flag = Flag::new("ram-experts", "X", "the share of the e
 pub const CMDS: &[Cmd] = &[
     Cmd {
         name: "run",
-        args: "MODEL[:LEVEL]",
+        args: "[MODEL[:LEVEL]]",
         summary: "chat with a model in the terminal and at one URL",
-        detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
+        detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory, a GGUF file or a model of Ollama's (ollama:NAME). LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
                  said in a line where it is a lossy one. \
-                 --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
+                 With no MODEL it opens the one of the last time, or one of those on this computer; where none runs here it offers one, with its size and how long the \
+                 download takes, and downloads it only after a yes. At a terminal the same model has a page in the browser too, for this computer alone: http://localhost:8000, \
+                 or the next free port. --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
                  (--reasoning-budget N: that many, -1 no bound; --no-think: none). Where the service is running the chat goes through it.",
         flags: &[],
         own: &[
@@ -403,6 +405,7 @@ pub const CMDS: &[Cmd] = &[
             LOSSY,
             Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
             NO_DRAFT,
+            Flag::new("no-open", "", "with no MODEL: the page is not opened in the browser; its address is said"),
             OFFLOAD_MODE,
             OFFLOAD_PROMOTE,
             OFFLOAD_WINDOW,
@@ -464,7 +467,9 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
-                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. --license adds each model's license as its \
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. Models that Ollama, LM Studio \
+                 and llama.cpp keep on this computer come last, read where they are and never changed: each with what to type for it (ollama:NAME, or a path), or the \
+                 reason glyd does not run it. --license adds each model's license as its \
                  downloaded model card states it (- where no card of it is here: glyd pull fetches it); --json gives it always.",
         flags: &[],
         own: &[],
@@ -638,7 +643,7 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "update",
-        args: "[VERSION] [--check | --download]",
+        args: "[VERSION] [--check | --download | --glyd-code]",
         summary: "move this glyd to the latest release, or to the one named (to go back)",
         detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a \
                  download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, \
@@ -649,11 +654,13 @@ pub const CMDS: &[Cmd] = &[
                  (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run \
                  and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update --download in \
                  the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, \
-                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.",
+                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged. --glyd-code moves nothing \
+                 of the install: it downloads Glyd Code, the coding agent that glyd code opens, of this glyd's own version, checked as the other files are.",
         flags: &[],
         own: &[
             Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
             Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
+            Flag::new("glyd-code", "", "download Glyd Code, the coding agent glyd code opens, of this version"),
         ],
     },
     Cmd {
@@ -744,13 +751,15 @@ pub const CMDS: &[Cmd] = &[
         name: "bench",
         args: "MODEL[:LEVEL] [--suite gate|bar|full]",
         summary: "the benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON",
-        detail: "docs/bench.md. --compare BASE CAND is the regression gate; --bar is the speed bar of a GPU.",
+        detail: "docs/bench.md. --compare BASE CAND is the regression gate; --bar is the speed bar of a GPU. --ttft-ms and --itl-ms count the requests a second that met those targets \
+                 (goodput); --rate sends the requests at a rate, waiting for no reply, and of several rates finds the highest at which enough of them met the targets.",
         flags: &[],
         own: &[
             Flag::new("against", "URL", "measure a server that is running, in place of one the bench starts"),
             Flag::new("bandwidth-gbs", "X", "the GPU's memory bandwidth where the bench's table has no figure for it"),
             Flag::new("bar", "", "A B: the speed bar of a GPU, from two results"),
             Flag::new("bits", "B", "the bits a weight of the level, for the record"),
+            Flag::new("burstiness", "X", "with --rate, how the requests come: 1, at random (a Poisson process); less, in bursts; more, evenly; inf, all one gap apart (1)"),
             Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
             Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
             DRAFT,
@@ -760,11 +769,13 @@ pub const CMDS: &[Cmd] = &[
             EXPERT_CACHE,
             Flag::new("family", "NAME", "with --bar, the model's family where the result does not say it"),
             Flag::new("floor", "X", "with --compare, the least share of a change that is not noise (0.003)"),
+            Flag::new("good-share", "X", "with a target, the share of the requests that must meet it for a rate to pass (0.9)"),
             Flag::new("gpu-name", "NAME", "with --bar, the GPU's name where the result does not say it"),
             Flag::new("history", "DIR", "with --compare, earlier results on the same GPU and model, for the spread from one session to another"),
+            Flag::new("itl-ms", "X", "the target for the mean time between a reply's tokens, in milliseconds: the result says how many requests met it (goodput)"),
             Flag::new("kl-max", "X", "with --compare and --quality, the largest mean KL that passes (0.005)"),
             Flag::new("label", "TEXT", "a label kept in the result"),
-            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8"),
+            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8, or KIND+RATErps:REQUESTS, as talk+4rps:200"),
             Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
             Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
             NO_DRAFT,
@@ -774,14 +785,18 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("quality", "", "the next-token distribution after 48 prefixes of one text, kept in the result"),
             Flag::new("quality-ref", "FILE", "a result whose distribution the KL is taken against"),
             Flag::new("quiet", "", "no line for each round"),
+            Flag::new("rate", "LIST", "the requests sent at this many a second, waiting for no reply: 4; 1,2,4, each; or 1..32, a search for the highest that passes"),
             Flag::new("released", "DATE", "with --bar, the model's release date where the result does not say it"),
             Flag::new("report", "DIR", "the results in DIR as one table"),
-            Flag::new("runs", "N", "the rounds of each load (5)"),
+            Flag::new("requests", "N", "with --rate, the requests of each load at each rate (100, or what --loads says)"),
+            Flag::new("runs", "N", "the rounds of each load (5; 1 with --rate)"),
+            Flag::new("seed", "N", "what the prompts, their lengths and the times they come at are made from (1000)"),
             Flag::new("source", "REPO", "the model the weights came from, for the record"),
             Flag::new("stale-ok", "", "with --bar, results of a model released more than 6 months ago are taken"),
             Flag::new("suite", "NAME", "the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)"),
             Flag::new("synthetic", "X", "with --compare, CAND's speeds scaled by X first: the gate's own check"),
             Flag::new("title", "TEXT", "the title of --report's table"),
+            Flag::new("ttft-ms", "X", "the target for the time to a first token, in milliseconds: the result says how many requests met it (goodput)"),
             Flag::new("warmup", "N", "the rounds run first and not counted (1)"),
             Flag::new("weights-gib", "GIB", "the weights' size where the server does not say it"),
             Flag::new("z", "X", "with --compare, the deviations of the spread that are noise (3)"),
@@ -831,12 +846,34 @@ pub const CMDS: &[Cmd] = &[
         name: "connect",
         args: "[TOOL]",
         summary: "what to give a program so that it talks to the server on this computer",
-        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \
+        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, \
+                 Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With --write they go into the tool's own file: what changes is shown, your other \
+                 settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. A server with \
                  --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
                  then say https and name the file to trust.",
         flags: &[],
         own: &[
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
+            Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
+        ],
+    },
+    Cmd {
+        name: "code",
+        args: "[MODEL] [-- WORDS] | --remove",
+        summary: "a coding agent in this folder, on a model that runs on this computer",
+        detail: "The agent is Glyd Code: Glyd's own build of OpenCode (https://opencode.ai, MIT), a project of its own that neither makes it nor stands behind it. It is \
+                 downloaded once, on a yes, and checked as Glyd's other files are; it asks nothing of the network by itself, and keeps its settings and conversations \
+                 in folders of its own. An OpenCode that is installed here is opened where Glyd Code is not wanted (say no) or where nobody is there to ask, with the \
+                 model given to it and none of its files changed. A server or the background service that runs here already is used, once it has proved that it is \
+                 this account's; else MODEL is served for as long as the agent is open. MODEL is a name; a folder or a file is written as a path, as in ./NAME. With \
+                 none it opens on the model it worked on last, else on one of this computer's, or asks whether to download one. Glyd Code lists every model of \
+                 this computer that calls tools, and choosing one loads it. WORDS go to the agent as they are (--auto, --prompt TEXT, run TASK), but for those that would replace the model, the server or the \
+                 folder; -- --session ID goes on with a conversation, and the line to do so is printed when it ends.",
+        flags: &[],
+        own: &[
+            Flag::new("dir", "FOLDER", "the folder to work in (this one)"),
+            Flag::new("remove", "", "take Glyd Code's program away again; its settings and conversations stay"),
+            Flag::new("web", "", "the page in the browser of an OpenCode that is installed here, in place of the screen in this terminal"),
         ],
     },
     Cmd {
@@ -850,17 +887,27 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "pack",
-        args: "MODEL OUT",
-        summary: "a model's weights for Glyd's GPU layouts, packed on the CPU (glyd-gpu's)",
-        detail: "The glyd-gpu program's command, which the release's install does not include: cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).",
+        args: "MODEL OUT --level LEVEL",
+        summary: "a model saved in the folder OUT at a lossy level, by --calibrate with codes chosen for the model's own inputs",
+        detail: "OUT is a folder that glyd run, serve and verify take as MODEL. With --calibrate the model first reads some texts on the GPU, and each matrix's \
+                 codes are chosen so that its products of what it was given change least; the pack has the size of a plain one. The \
+                 embedding, the output layer, a draft head, the experts of a model that narrows their input (Nemotron 3 Super) and any expert \
+                 that no token of the texts chose keep the nearest codes, and the command says which. Without --level the command is the glyd-gpu \
+                 program's, which the release's install does not include (cargo install --git \
+                 https://github.com/surya-koritala/Glyd glyd-gpu). glyd run packs a model for this computer's GPU by itself.",
         flags: &[],
-        own: &[],
+        own: &[
+            Flag::new("calibrate", "", "choose the codes by what the model's matrices are given as it reads some texts (on the GPU; off unless asked for)"),
+            Flag::new("level", "LEVEL", "the level of the save: kestrel (six bits a weight), linnet (five) or wren (four)"),
+            Flag::new("texts", "FILE", "the texts of --calibrate: a JSON list of lists of the model's token ids, in place of the ones glyd has"),
+            Flag::new("threads", "N", "the processor's threads that pack (16)"),
+        ],
     },
     Cmd {
         name: "cluster",
         args: "COMMAND",
-        summary: "one model across computers: up, join, ls, leave and the rest of the cluster tool (glyd cluster --help)",
-        detail: "A machine joins with a one-time invitation and only after the operator approves its key's fingerprint on the coordinator; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join --model M on the second (or --from-first, which takes the model's files from the first machine); glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
+        summary: "one model across computers: up, join, status, ls, leave and the rest of the cluster tool (glyd cluster --help)",
+        detail: "A machine joins only after the operator's yes on the first one; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join on the second: it finds the first on the local network (announced only while it waits, on TCP 9743; --no-announce to not), both screens show the same check words, and a yes on both lets it in (join --at ADDRESS where nothing is found, or the codes carried by hand). It uses its own copy of the model (--model M names one) or takes the first machine's files; glyd cluster status shows the machines, the layers each holds and what they do now, glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
         flags: &[],
         own: &[],
     },
@@ -902,6 +949,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("after"),
     DevFlag::value("b"),
     DevFlag::switch("bar").but(&["quality"]),
+    DevFlag::value("before"),
     DevFlag::switch("best"),
     DevFlag::value("bf16-pct"),
     DevFlag::value("block"),
@@ -912,7 +960,8 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("buf"),
     DevFlag::value("busy"),
     DevFlag::switch("by-layers"),
-    DevFlag::value("calibrate"),
+    DevFlag::switch("calibrate").but(&["ceiling"]),
+    DevFlag::switch("calibrated"),
     DevFlag::switch("card"),
     DevFlag::value("case"),
     DevFlag::switch("cb2"),
@@ -931,15 +980,18 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("cpu-ref"),
     DevFlag::value("cut"),
     DevFlag::switch("cut-back"),
-    DevFlag::value("cuts"),
+    DevFlag::value("cuts").but(&["skinnybench"]),
     DevFlag::value("date"),
     DevFlag::switch("decode"),
     DevFlag::switch("decoded"),
     DevFlag::value("dense"),
     DevFlag::value("depth"),
+    DevFlag::value("dims"),
     DevFlag::value("dirs"),
     DevFlag::switch("draft-head"),
     DevFlag::switch("draft-model"),
+    DevFlag::switch("drafter"),
+    DevFlag::value("draws"),
     DevFlag::value("dump"),
     DevFlag::value("eff"),
     DevFlag::switch("encode"),
@@ -948,6 +1000,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("errors"),
     DevFlag::value("evals"),
     DevFlag::value("evals-script"),
+    DevFlag::value("every-token"),
     DevFlag::switch("exact"),
     DevFlag::value("exchange-us"),
     DevFlag::switch("expect-apart"),
@@ -967,6 +1020,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("gap-us"),
     DevFlag::value("gathers"),
     DevFlag::value("gib"),
+    DevFlag::value("given"),
     DevFlag::switch("glm"),
     DevFlag::value("glyd"),
     DevFlag::switch("gpu"),
@@ -1000,7 +1054,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("least"),
     DevFlag::value("lengths"),
     DevFlag::value("lens"),
-    DevFlag::value("level"),
     DevFlag::value("levels"),
     DevFlag::switch("list-cases"),
     DevFlag::switch("load").but(&["stackcheck"]),
@@ -1018,6 +1071,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("mirostat"),
     DevFlag::value("misses"),
     DevFlag::switch("mla"),
+    DevFlag::value("mlx"),
     DevFlag::value("mode"),
     DevFlag::value("models"),
     DevFlag::value("modes"),
@@ -1033,6 +1087,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("no-weights"),
     DevFlag::value("none"),
     DevFlag::value("note"),
+    DevFlag::value("of"),
     DevFlag::switch("one"),
     DevFlag::value("only"),
     DevFlag::value("ops"),
@@ -1048,6 +1103,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("plain"),
     DevFlag::value("plan").but(&["storebench"]),
     DevFlag::value("plant"),
+    DevFlag::switch("poor-rate"),
     DevFlag::value("pos"),
     DevFlag::value("positions"),
     DevFlag::switch("precise"),
@@ -1075,6 +1131,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("ref-from"),
     DevFlag::switch("refuse"),
     DevFlag::value("refused"),
+    DevFlag::switch("remade"),
     DevFlag::value("repo"),
     DevFlag::value("report").but(&["tiercheck"]),
     DevFlag::value("resident"),
@@ -1087,15 +1144,16 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("rows"),
     DevFlag::switch("same"),
     DevFlag::switch("samples"),
+    DevFlag::value("scan"),
     DevFlag::switch("score").but(&["dsv4gen"]),
     DevFlag::value("scratch"),
-    DevFlag::value("seed"),
     DevFlag::switch("sequence").but(&["floortrace"]),
     DevFlag::switch("servable"),
     DevFlag::value("serve-mode"),
     DevFlag::value("sessions"),
     DevFlag::value("shapes"),
     DevFlag::value("share"),
+    DevFlag::switch("shared-tile"),
     DevFlag::switch("short"),
     DevFlag::value("side"),
     DevFlag::switch("sidecar"),
@@ -1114,24 +1172,29 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("table"),
     DevFlag::switch("tables"),
     DevFlag::value("tasks"),
-    DevFlag::value("threads"),
     DevFlag::switch("ties"),
     DevFlag::value("tiles"),
     DevFlag::switch("time"),
     DevFlag::value("times"),
+    DevFlag::value("together"),
     DevFlag::value("tokens"),
     DevFlag::value("top"),
     DevFlag::value("tp"),
+    DevFlag::value("tries"),
     DevFlag::value("truth"),
+    DevFlag::value("units"),
     DevFlag::value("url"),
     DevFlag::value("usage"),
     DevFlag::value("value"),
+    DevFlag::switch("values"),
     DevFlag::switch("verbose"),
     DevFlag::switch("version"),
     DevFlag::value("vocab"),
     DevFlag::value("wait"),
     DevFlag::value("warm"),
+    DevFlag::value("ways"),
     DevFlag::switch("whole"),
+    DevFlag::switch("whole-rows"),
     DevFlag::value("widths"),
     DevFlag::value("worker-exe"),
     DevFlag::switch("workers"),
@@ -1214,8 +1277,9 @@ const FIRST: &[(&str, &[(&str, &str, &str)])] = &[
     (
         "Run a model",
         &[
-            ("run", "MODEL", "chat with a model, in this terminal and in a browser"),
+            ("run", "", "chat with a model, in this terminal and in a browser"),
             ("serve", "MODEL", "the OpenAI-compatible API and the chat page"),
+            ("code", "[MODEL]", "a coding agent in this folder, on a local model"),
             ("connect", "[TOOL]", "what to give a program so that it uses that server"),
         ],
     ),
@@ -1300,6 +1364,12 @@ fn capital(s: &str) -> String {
 pub fn refuse_flag(prog: &str, command: &str, given: &[&str]) -> Option<String> {
     let c = cmd(command)?;
     let f = *given.iter().find(|f| !f.is_empty() && !c.takes(f))?;
+    if (command, f) == ("run", "host") {
+        return Some(format!(
+            "{prog} run: --host is not a flag of this command, whose page is for this computer alone. {prog} serve MODEL --host ADDRESS gives other computers the page and \
+             the API. {prog} help run lists this command's flags"
+        ));
+    }
     let takes: Vec<&Cmd> = CMDS.iter().filter(|o| o.takes(f)).collect();
     // (what the flag does: the shared row's words, else those of the first command that takes it)
     let what = FLAGS.iter().find(|x| x.is(f)).or_else(|| takes.first().and_then(|o| o.all_flags().find(|x| x.is(f)))).map(|x| x.text);
@@ -1763,6 +1833,13 @@ mod tests {
         assert!(old.is_empty(), "{}", old.join("\n"));
     }
 
+    /// The installers (scripts/install.sh, scripts/install.ps1) look for these words in `glyd help run` before they open a chat with no model named: a version that
+    /// does not have them needs a name.
+    #[test]
+    fn the_help_of_run_has_the_words_that_the_installers_look_for() {
+        assert!(help("run").unwrap().contains("With no MODEL"));
+    }
+
     /// A flag of another command is refused, naming the commands that take it (`fit --port`, `run --users`, `pull --context` and `ls --lora` were taken and did
     /// nothing), and the program's name is said once.
     #[test]
@@ -1776,7 +1853,7 @@ mod tests {
         for (command, f, takes) in [
             ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect"),
             ("run", "users", "serve, service, fit, bench, batch"),
-            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch"),
+            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
             ("ls", "lora", "serve, batch"),
             ("serve", "prompt", "run, kv, preflight, costs"),
         ] {
@@ -1784,6 +1861,9 @@ mod tests {
             assert!(e.starts_with(&format!("glyd {command}: --{f} is not a flag of this command (")), "{e}");
             assert!(e.contains(&format!("Those that take it: {takes}. glyd help {command} lists")), "{command} --{f}: {e}");
         }
+        // (the page of a chat is for this computer; the command that opens one to others is named)
+        let e = refuse_flag("glyd", "run", &["host"]).unwrap();
+        assert!(e.starts_with("glyd run: --host is not a flag of this command") && e.contains("glyd serve MODEL --host ADDRESS"), "{e}");
         // (a flag no command of the table takes: a development command's)
         assert!(refuse_flag("glyd-engine", "serve", &["steps"])
             .unwrap()

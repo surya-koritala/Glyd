@@ -1,6 +1,6 @@
 [package]
 name = "glyd-engine"
-version = "0.43.0"
+version = "0.45.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Glyd's own inference engine: Qwen3 on CUDA from Glyd-packed weights, every matrix compressed, the lossless KV cache, a chat and an OpenAI-compatible API"
@@ -79,7 +79,8 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "cr
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 [build-dependencies]
-# (the sha256 of each package of kernels: build.rs, write_packages)
+# (the sha256 of each package of kernels, and of each file of AMD's runtime: build.rs, write_packages)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.11"
 
 [[bin]]

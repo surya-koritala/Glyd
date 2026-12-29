@@ -4,10 +4,54 @@ use crate::{
     enrollment::tests::{enrolled, setup},
 };
 use starlings_protocol::{Decimal, Lease, NodeCapabilities, Session, SessionState, TensorHeader};
-use std::{net::TcpStream, thread};
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    thread,
+};
+
+/// What a machine says of itself with a heartbeat.
+fn sample(node: &crate::Identity, sequence: u64) -> crate::ResourceSample {
+    let mut caps: NodeCapabilities = starlings_protocol::decode(
+        include_bytes!("../../../../../examples/node-capabilities.json"),
+        FixtureMode::Simulation,
+    )
+    .unwrap();
+    caps.fixture = false;
+    caps.node_id = node.node();
+    caps.cluster_id = node.cluster();
+    caps.snapshot_id = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    caps.backends[0].build_digest = starlings_protocol::byte_digest(b"synthetic-stage-build");
+    crate::ResourceSample {
+        sequence: Decimal(sequence),
+        capabilities: caps,
+        links: vec![],
+    }
+}
+/// One heartbeat of a machine and the coordinator's reply.
+fn heartbeat(
+    authority: &Authority,
+    listener: &PeerListener,
+    client: &mut RegistryClient,
+    sample: Option<crate::ResourceSample>,
+) {
+    thread::scope(|threads| {
+        let reader = authority.enrollment_reader().unwrap();
+        let server = threads.spawn(
+            || match listener.accept().unwrap().registry(reader).unwrap() {
+                RegistryRequest::Heartbeat(p) => p.respond().unwrap(),
+                _ => panic!("expected heartbeat"),
+            },
+        );
+        client.heartbeat(sample).unwrap();
+        server.join().unwrap();
+    });
+}
 
 struct Fixture {
     temp: tempfile::TempDir,
+    /// Where the machines' heartbeats go.
+    listener: PeerListener,
     authority: Authority,
     nodes: Vec<crate::Identity>,
     pins: Vec<Invitation>,
@@ -145,35 +189,11 @@ impl Fixture {
         // snapshot is not renewed by constructing a plan or reading its issuer.
         for (node, client) in nodes.iter().zip(&mut registry) {
             for sample_sequence in 1..=2 {
-                let mut caps: NodeCapabilities = starlings_protocol::decode(
-                    include_bytes!("../../../../../examples/node-capabilities.json"),
-                    FixtureMode::Simulation,
-                )
-                .unwrap();
-                caps.fixture = false;
-                caps.node_id = node.node();
-                caps.cluster_id = node.cluster();
-                caps.snapshot_id = uuid::Uuid::new_v4().to_string().parse().unwrap();
-                caps.backends[0].build_digest =
-                    starlings_protocol::byte_digest(b"synthetic-stage-build");
-                let sample = crate::ResourceSample {
-                    sequence: Decimal(sample_sequence),
-                    capabilities: caps,
-                    links: vec![],
-                };
-                thread::scope(|threads| {
-                    let reader = authority.enrollment_reader().unwrap();
-                    let server = threads.spawn(|| {
-                        match listener.accept().unwrap().registry(reader).unwrap() {
-                            RegistryRequest::Heartbeat(p) => p.respond().unwrap(),
-                            _ => panic!("expected heartbeat"),
-                        }
-                    });
-                    client.heartbeat(Some(sample)).unwrap();
-                    server.join().unwrap();
-                });
+                let sample = Some(sample(node, sample_sequence));
+                heartbeat(&authority, &listener, client, sample);
             }
         }
+        assert!(!authority.test_given());
         let issuers = leases
             .iter()
             .map(|lease| {
@@ -184,8 +204,10 @@ impl Fixture {
                     .unwrap()
             })
             .collect();
+        assert!(authority.test_given(), "a lease counts");
         Self {
             temp,
+            listener,
             authority,
             nodes,
             pins,
@@ -1341,6 +1363,151 @@ fn renewed_authority_keeps_an_already_waiting_data_read_live() {
     );
 }
 
+/// How long the second stage waited for its step's data, and what came of it; how long after the
+/// last renewal that was; and how long the first stage waited for the coordinator's next record.
+struct Waited {
+    data: Result<()>,
+    whole: Duration,
+    after_renewal: Duration,
+    record: Option<(Result<bool>, Duration)>,
+}
+/// A stage waits for a step's data that the stage before it does not send, both connections open.
+/// The coordinator renews the grants for `renewed`. Then the data comes (`silent` false), or both
+/// the coordinator and the stage before stop, and close nothing.
+fn wait_for_data(renewed: Duration, silent: bool) -> Waited {
+    let mut f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker(&w0), f.worker_at(&w1, 1)];
+    let mut registry = std::mem::take(&mut f.registry);
+    let f = &f;
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let grants = [
+        f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+            .unwrap(),
+        f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+            .unwrap(),
+    ];
+    let mut header = f.template.clone();
+    header.lease_id = f.leases[1].lease_id;
+    let bytes = header.total_tensor_bytes.0;
+    let budget = crate::ReceiveBudget::new(bytes, bytes, bytes).unwrap();
+    let data =
+        PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+    let longest = Instant::now() + Duration::from_secs(60);
+    let (send, told) = std::sync::mpsc::channel::<()>();
+    thread::scope(|threads| {
+        let before = threads.spawn({
+            let (owner, grant, header, data) = (&owners[0], &grants[0], &header, &data);
+            move || {
+                let peer = PeerStream::connect_stage(
+                    TcpStream::connect(data.local_addr().unwrap()).unwrap(),
+                    &f.nodes[0],
+                    &f.pins[0],
+                    grant.clone(),
+                )
+                .unwrap();
+                let admission = owner.data_admission(&peer, grant, header.clone()).unwrap();
+                let mut stream = crate::DataStream::connect(peer, &admission).unwrap();
+                // (its connection stays open until the wait at the other end is over)
+                if told.recv().is_ok() {
+                    let mut flow = stream
+                        .begin_send(std::slice::from_ref(&admission), longest)
+                        .unwrap();
+                    flow.receive_control().unwrap();
+                    flow.send_chunk(&vec![0x80; bytes as usize]).unwrap();
+                    flow.receive_control().unwrap();
+                    flow.finish().unwrap();
+                }
+            }
+        });
+        let waiting = threads.spawn({
+            let (owner, grant, header, data) = (&owners[1], &grants[1], &header, &data);
+            move || {
+                let peer = data
+                    .accept()
+                    .unwrap()
+                    .stage(&f.nodes[1], &f.pins[1], grant.clone())
+                    .unwrap();
+                let admission = owner.data_admission(&peer, grant, header.clone()).unwrap();
+                let mut stream = crate::DataStream::accept(peer, &admission).unwrap();
+                let mut flow = stream
+                    .begin_receive(std::slice::from_ref(&admission), &budget, longest)
+                    .unwrap();
+                flow.grant_credit(bytes).unwrap();
+                let from = Instant::now();
+                let got = flow.receive_chunk();
+                (got, from.elapsed(), Instant::now())
+            }
+        });
+        let from = Instant::now();
+        let mut last = from;
+        for sequence in 3.. {
+            if from.elapsed() >= renewed {
+                break;
+            }
+            for (node, client) in f.nodes.iter().zip(&mut registry) {
+                let sample = Some(sample(node, sequence));
+                heartbeat(&f.authority, &f.listener, client, sample);
+            }
+            last = Instant::now();
+            f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+                .unwrap();
+            f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+                .unwrap();
+            thread::sleep(Duration::from_millis(900));
+        }
+        let mut record = None;
+        if silent {
+            let from = Instant::now();
+            record = Some((w0.receive_record::<bool>(), from.elapsed()));
+        } else {
+            send.send(()).unwrap();
+        }
+        let (data, whole, ended) = waiting.join().unwrap();
+        drop(send);
+        before.join().unwrap();
+        Waited {
+            data,
+            whole,
+            after_renewal: ended - last,
+            record,
+        }
+    })
+}
+
+/// A machine that falls silent and closes nothing (a cable pulled) is seen by nothing on its
+/// connection. A wait for its data ends with the grant, two seconds after the last renewal, and a
+/// wait for its record after a record's two seconds. The control: with the grant renewed the same
+/// wait goes on past the ten seconds that a frame has, and the data is taken when it comes.
+#[test]
+fn a_silent_machine_ends_a_wait_in_two_seconds_and_a_renewed_grant_keeps_it() {
+    let (silent, control) = thread::scope(|threads| {
+        let silent = threads.spawn(|| wait_for_data(Duration::from_secs(3), true));
+        let control = threads.spawn(|| wait_for_data(Duration::from_secs(12), false));
+        (silent.join().unwrap(), control.join().unwrap())
+    });
+    let (record, record_took) = silent.record.unwrap();
+    println!(
+        "WAITS silent: data {:.2?} after the last renewal ({:.2?} in all), record {record_took:.2?}; \
+         renewed: {:.2?}, {:?}",
+        silent.after_renewal, silent.whole, control.whole, control.data
+    );
+    assert_eq!(control.data, Ok(()), "after {:.2?}", control.whole);
+    assert!(
+        control.whole > Duration::from_secs(11),
+        "{:?}",
+        control.whole
+    );
+    assert!(silent.data.is_err() && record.is_err());
+    // (it did wait: the grant's end came, and nothing sooner)
+    assert!(silent.whole > Duration::from_secs(3), "{:?}", silent.whole);
+    for took in [silent.after_renewal, record_took] {
+        let two = Duration::from_millis(1_800)..Duration::from_millis(3_500);
+        assert!(two.contains(&took), "{took:?}");
+    }
+}
+
 #[test]
 fn the_sampled_token_returns_to_the_first_stage_as_its_next_decode_step() {
     use starlings_protocol::{
@@ -1763,6 +1930,430 @@ fn stage_accept_drops_junk_and_foreign_connections_and_waits_for_the_granted_pee
             )
             .err(),
         Some(Error::Expired)
+    );
+}
+
+/// A socket that counts what comes.
+struct Counted {
+    socket: TcpStream,
+    came: usize,
+}
+impl Read for Counted {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.socket.read(bytes)?;
+        self.came += count;
+        Ok(count)
+    }
+}
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.socket.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+/// A handshake with node `to`'s port as whoever holds `local` (no certificate where none) makes it: whether the port answered, that is,
+/// whether a byte of it came. How the handshake ends says nothing here: the port refuses the client's certificate after its own answer.
+fn stranger(
+    f: &Fixture,
+    to: usize,
+    address: std::net::SocketAddr,
+    local: Option<&crate::Identity>,
+    alpn: &[u8],
+) -> bool {
+    let trust = f.authority.trust().unwrap();
+    let config = crate::transport::client_config(&trust, local, alpn).unwrap();
+    let name = f.nodes[to].member.name().try_into().unwrap();
+    let mut client = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
+    let socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut port = Counted { socket, came: 0 };
+    let _ = client.complete_io(&mut port);
+    port.came > 0
+}
+/// The heartbeats of machines at work, each with what the machine says of itself: at the first connection of a test, and then two seconds
+/// apart. A machine counts as online for `REGISTRY_TTL` after its last one: a test that may take longer has to go on with them.
+#[derive(Default)]
+struct Beats {
+    last: Option<Instant>,
+    sent: u64,
+}
+impl Beats {
+    fn due(
+        &mut self,
+        authority: &Authority,
+        listener: &PeerListener,
+        nodes: &[crate::Identity],
+        machines: &mut [RegistryClient],
+    ) {
+        if self
+            .last
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.sent += 1;
+            for (node, machine) in nodes.iter().zip(machines) {
+                // (after the two of the fixture)
+                heartbeat(
+                    authority,
+                    listener,
+                    machine,
+                    Some(sample(node, 2 + self.sent)),
+                );
+            }
+            self.last = Some(Instant::now());
+        }
+    }
+}
+/// A machine of another cluster.
+fn foreign() -> crate::Identity {
+    let (_temp, _, mut elsewhere, files) = setup();
+    enrolled(&mut elsewhere, &files, Role::Worker, "foreign")
+}
+
+/// A data port within one second: the approved peer connects as often as it has requests (40 times); connections without a certificate,
+/// or with another cluster's, come between those and while one is at work, eight times and no ninth.
+#[test]
+fn a_data_port_takes_its_peer_forty_times_a_second_and_a_stranger_eight() {
+    let mut f = Fixture::new();
+    let mut beats = Beats::default();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker_at(&w0, 0), f.worker_at(&w1, 1)];
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let foreign = foreign();
+    let budget = ListenerBudget::default();
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    // One wait of the port for its peer, which connects after `before`: both ends, and how many the port refused meanwhile.
+    let mut machines = std::mem::take(&mut f.registry);
+    let mut taken = |before: &dyn Fn()| {
+        beats.due(&f.authority, &f.listener, &f.nodes, &mut machines);
+        let grants = [
+            f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+                .unwrap(),
+            f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+                .unwrap(),
+        ];
+        thread::scope(|threads| {
+            let port = threads.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(5);
+                listener.accept_stage(&f.nodes[1], &f.pins[1], &grants[1], address.ip(), until)
+            });
+            before();
+            let peer = PeerStream::connect_stage(
+                TcpStream::connect(address).unwrap(),
+                &f.nodes[0],
+                &f.pins[0],
+                grants[0].clone(),
+            );
+            let (stream, refused) = port.join().unwrap()?;
+            Ok::<_, Error>((stream, peer?, refused))
+        })
+    };
+    let ask = |local| stranger(&f, 1, address, local, crate::Channel::Data.alpn());
+    budget.one_second();
+    let at_work = taken(&|| ()).unwrap();
+    for n in 2..=40 {
+        let of = taken(&|| ()).map(|(.., refused)| refused);
+        assert_eq!(of, Ok(0), "the approved peer's connection {n} of a second");
+    }
+    for (kind, local) in [
+        ("no certificate", None),
+        ("another cluster's certificate", Some(&foreign)),
+    ] {
+        for n in 1..=7 {
+            let of = taken(&|| assert!(ask(local), "stranger {n} of a second, {kind}"));
+            assert_eq!(of.map(|(.., refused)| refused), Ok(1), "{n}, {kind}");
+        }
+        // (the eighth and the ninth in one wait of the port)
+        let of = taken(&|| {
+            assert!(ask(local), "stranger 8 of a second, {kind}");
+            assert!(
+                !ask(local),
+                "a stranger's ninth connection of a second is let into the handshake ({kind})"
+            );
+            budget.one_second();
+        });
+        assert_eq!(of.map(|(.., refused)| refused), Ok(1), "{kind}");
+    }
+    drop(at_work);
+}
+
+/// A request port within one second: the coordinator connects 40 times; a machine of the cluster, which is approved but not the one that
+/// may ask here, eight times and no ninth, as one of another cluster and one with no certificate.
+#[test]
+fn a_request_port_takes_its_coordinator_forty_times_a_second_and_a_stranger_eight() {
+    let mut f = Fixture::new();
+    let mut beats = Beats::default();
+    let mut machines = std::mem::take(&mut f.registry);
+    let fence = machines[1].fence();
+    let binding = GenerationBinding {
+        version: Version,
+        epoch: f.authority.registry_epoch().unwrap(),
+        model: f.plan.manifest_digest.clone(),
+        profile: f.plan.execution_profile.clone(),
+    };
+    let foreign = foreign();
+    let budget = ListenerBudget::default();
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    // What the port made of the next connection: refused at once, or whether its handshake named the coordinator.
+    let port = || {
+        listener.accept().map(|incoming| {
+            incoming
+                .generation(&f.nodes[1], &f.pins[1], fence.clone(), binding.clone())
+                .is_ok()
+        })
+    };
+    budget.one_second();
+    for n in 1..=40 {
+        beats.due(&f.authority, &f.listener, &f.nodes, &mut machines);
+        let of = thread::scope(|threads| {
+            let port = threads.spawn(port);
+            let made = GenerationStream::connect(
+                TcpStream::connect(address).unwrap(),
+                f.authority.identity(),
+                &f.authority.trust().unwrap(),
+                f.nodes[1].node(),
+                binding.clone(),
+            );
+            (port.join().unwrap(), made.is_ok())
+        });
+        assert_eq!(
+            of,
+            (Ok(true), true),
+            "the coordinator's connection {n} of a second"
+        );
+    }
+    for (kind, local) in [
+        ("no certificate", None),
+        ("another cluster's certificate", Some(&foreign)),
+        ("another machine's certificate", Some(&f.nodes[0])),
+    ] {
+        budget.one_second();
+        for n in 1..=9 {
+            beats.due(&f.authority, &f.listener, &f.nodes, &mut machines);
+            let of = thread::scope(|threads| {
+                let port = threads.spawn(port);
+                let answered = stranger(&f, 1, address, local, crate::generation::ALPN);
+                (port.join().unwrap(), answered)
+            });
+            let expected = if n < 9 {
+                (Ok(false), true)
+            } else {
+                (Err(Error::Capacity), false)
+            };
+            assert_eq!(of, expected, "stranger {n} of a second, {kind}");
+        }
+    }
+}
+
+/// The connections that arrive at one moment in the tests below: one of every session that a stage holds at most.
+const TOGETHER: usize = 16;
+/// `TOGETHER` connections to `address` that have all arrived before `port` takes the first, each then made a channel by `channel` on a
+/// thread of its own: what `port` says, and how many have their channel.
+fn arrive_together<T, C: Send>(
+    address: std::net::SocketAddr,
+    port: impl FnOnce() -> T,
+    channel: impl Fn(TcpStream) -> Result<C> + Sync,
+) -> (T, usize) {
+    let arrived = std::sync::Barrier::new(TOGETHER + 1);
+    thread::scope(|threads| {
+        let connect = || {
+            let socket = TcpStream::connect(address).unwrap();
+            arrived.wait();
+            channel(socket)
+        };
+        let made: Vec<_> = (0..TOGETHER).map(|_| threads.spawn(connect)).collect();
+        arrived.wait();
+        let port = port();
+        let made: Vec<_> = made.into_iter().map(|m| m.join().unwrap()).collect();
+        (port, made.iter().filter(|m| m.is_ok()).count())
+    })
+}
+
+/// A data port with sixteen of its peer's connections there at one moment: it takes each in its turn, a request's a wait.
+#[test]
+fn a_data_port_takes_sixteen_connections_that_arrive_together() {
+    let f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker_at(&w0, 0), f.worker_at(&w1, 1)];
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let grants = [
+        f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+            .unwrap(),
+        f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+            .unwrap(),
+    ];
+    let budget = ListenerBudget::default();
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    budget.one_second();
+    let take = |_| {
+        let until = Instant::now() + Duration::from_secs(5);
+        listener
+            .accept_stage(&f.nodes[1], &f.pins[1], &grants[1], address.ip(), until)
+            .map(|(_, refused)| refused)
+    };
+    let (taken, made) = arrive_together(
+        address,
+        || (0..TOGETHER).map(take).collect::<Vec<_>>(),
+        |socket| PeerStream::connect_stage(socket, &f.nodes[0], &f.pins[0], grants[0].clone()),
+    );
+    assert_eq!(
+        (taken, made),
+        (vec![Ok(0); TOGETHER], TOGETHER),
+        "the sixteen connections at a data port"
+    );
+}
+
+/// A request port with a request of every session there at one moment: it takes one, ends its handshake and takes the next, as a
+/// stage does, the channels before it still open.
+#[test]
+fn a_request_port_takes_sixteen_connections_that_arrive_together() {
+    let f = Fixture::new();
+    let binding = GenerationBinding {
+        version: Version,
+        epoch: f.authority.registry_epoch().unwrap(),
+        model: f.plan.manifest_digest.clone(),
+        profile: f.plan.execution_profile.clone(),
+    };
+    let budget = ListenerBudget::with_share(2 * TOGETHER).for_approved(1, TOGETHER);
+    let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+    let trust = f.authority.trust().unwrap();
+    budget.one_second();
+    // (as a stage does: the coordinator's address alone may ask here)
+    let next = || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Some(incoming) = listener.try_accept_of(|ip| ip.is_loopback())? {
+                return Ok(incoming);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(Error::Expired)
+    };
+    let take = |_| {
+        next()?.generation(
+            &f.nodes[1],
+            &f.pins[1],
+            f.registry[1].fence(),
+            binding.clone(),
+        )
+    };
+    let (taken, made) = arrive_together(
+        listener.local_addr().unwrap(),
+        || (0..TOGETHER).map(take).collect::<Vec<_>>(),
+        |socket| {
+            GenerationStream::connect(
+                socket,
+                f.authority.identity(),
+                &trust,
+                f.nodes[1].node(),
+                binding.clone(),
+            )
+        },
+    );
+    let taken: Vec<_> = taken.into_iter().map(|t| t.map(|_| ())).collect();
+    assert_eq!(
+        (taken, made),
+        (vec![Ok(()); TOGETHER], TOGETHER),
+        "the sixteen connections at a request port"
+    );
+}
+
+/// A stage's data port and its request port beside two hundred silent connections from an address that has nothing to ask there: the
+/// approved peer has its channel within a second, and none of the others is kept.
+#[cfg(unix)]
+#[test]
+fn a_stage_s_ports_take_their_peer_beside_two_hundred_connections_from_elsewhere() {
+    let f = Fixture::new();
+    let (mut c0, mut w0) = f.pair_at(0);
+    let (mut c1, mut w1) = f.pair_at(1);
+    let owners = [f.worker_at(&w0, 0), f.worker_at(&w1, 1)];
+    let (zero, one) = (f.template.source_stage, f.template.destination_stage);
+    let grants = [
+        f.refresh_at(&owners[0], &mut c0, &mut w0, 0, zero, one)
+            .unwrap(),
+        f.refresh_at(&owners[1], &mut c1, &mut w1, 1, zero, one)
+            .unwrap(),
+    ];
+    let binding = GenerationBinding {
+        version: Version,
+        epoch: f.authority.registry_epoch().unwrap(),
+        model: f.plan.manifest_digest.clone(),
+        profile: f.plan.execution_profile.clone(),
+    };
+    let trust = f.authority.trust().unwrap();
+    let peer: std::net::IpAddr = "::1".parse().unwrap();
+    // Two hundred connections, then the peer's by `connect`, at a port that takes it by `take`.
+    let beside = |what: &str,
+                  take: &(dyn Fn(&PeerListener, Instant) -> bool + Sync),
+                  connect: &dyn Fn(TcpStream) -> bool| {
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("[::]:0".parse().unwrap(), budget.clone()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::scope(|threads| {
+            let taken = threads.spawn(|| take(&listener, Instant::now() + Duration::from_secs(5)));
+            let others: Vec<_> = (0..200)
+                .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+                .collect();
+            let begun = Instant::now();
+            let made = connect(TcpStream::connect((peer, port)).unwrap());
+            let took = begun.elapsed();
+            assert!(
+                made && took < Duration::from_secs(1),
+                "the peer's connection at {what}: {made}, {took:?}"
+            );
+            assert!(taken.join().unwrap(), "{what}");
+            for mut other in others {
+                other
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let read = std::io::Read::read(&mut other, &mut [0]);
+                let kept = matches!(&read, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                assert!(!kept, "{what} keeps a connection from elsewhere");
+            }
+        });
+    };
+    beside(
+        "a data port",
+        &|listener, until| {
+            listener
+                .accept_stage(&f.nodes[1], &f.pins[1], &grants[1], peer, until)
+                .is_ok_and(|(_, refused)| refused == 200)
+        },
+        &|socket| {
+            PeerStream::connect_stage(socket, &f.nodes[0], &f.pins[0], grants[0].clone()).is_ok()
+        },
+    );
+    beside(
+        "a request port",
+        &|listener, until| {
+            while Instant::now() < until {
+                if let Ok(Some(incoming)) = listener.try_accept_of(|ip| ip == peer) {
+                    return incoming
+                        .generation(
+                            &f.nodes[1],
+                            &f.pins[1],
+                            f.registry[1].fence(),
+                            binding.clone(),
+                        )
+                        .is_ok();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            false
+        },
+        &|socket| {
+            let to = f.nodes[1].node();
+            GenerationStream::connect(socket, f.authority.identity(), &trust, to, binding.clone())
+                .is_ok()
+        },
     );
 }
 

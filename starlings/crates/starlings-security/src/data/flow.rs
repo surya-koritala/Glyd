@@ -10,6 +10,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// The longest either side waits for a flow to begin: a lease's time. The stage at the other end
+/// may have other requests' passes to run first. From the first bytes on, all of the flow has
+/// `transport::TIMEOUT`. A peer that closes ends the wait at once; one that falls silent and does
+/// not close ends it with the grant, which lasts two seconds and which only the coordinator renews.
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(60);
+
 type Key = (NodeId, SessionId, GenerationId, InvocationId);
 struct BudgetState {
     total: u64,
@@ -166,6 +172,8 @@ struct Contract {
     scope: DataScope,
     total: u64,
     deadline: Instant,
+    /// Whether the other side's first frame is here, and `deadline` the whole flow's.
+    begun: bool,
     records: usize,
     header_bytes: usize,
     control: usize,
@@ -180,7 +188,7 @@ impl Contract {
         if admissions.is_empty() || admissions.len() > 8 {
             return Err(Error::Invalid);
         }
-        let deadline = deadline.min(Instant::now() + transport::TIMEOUT);
+        let deadline = deadline.min(Instant::now() + LONGEST);
         // Refuse a poisoned stream before reserving or allocating any payloads.
         stream.peer.admitted_frame(&admissions[0], deadline, |io| {
             admissions[0].check(io, None, receiving, || ())
@@ -231,6 +239,7 @@ impl Contract {
             scope,
             total,
             deadline,
+            begun: false,
             records: 256,
             header_bytes: 1024 * 1024,
             control,
@@ -246,6 +255,22 @@ impl Contract {
             return Err(Error::Expired);
         }
         Ok(())
+    }
+}
+impl DataStream {
+    /// The other side's next frame: the first of a flow may be long in coming (`LONGEST`), and
+    /// begins the time that all of the flow has.
+    fn next_frame<T>(
+        &mut self,
+        admission: &DataAdmission<'_>,
+        (deadline, begun): (Instant, bool),
+        read: impl FnOnce(&mut crate::PeerStream) -> Result<T>,
+    ) -> Result<(T, Instant)> {
+        if !begun {
+            return self.peer.awaited_frame(admission, deadline, read);
+        }
+        let value = self.peer.admitted_frame(admission, deadline, read)?;
+        Ok((value, deadline))
     }
 }
 fn poison(stream: &mut DataStream, admission: &DataAdmission<'_>) {
@@ -357,8 +382,8 @@ impl FlowReceiver<'_, '_> {
                 return Err(Error::Denied);
             }
             let admission = &self.admissions[self.cursor.tensor];
-            let deadline = self.contract.deadline;
-            let frame = self.stream.peer.admitted_frame(admission, deadline, |io| {
+            let by = (self.contract.deadline, self.contract.begun);
+            let (frame, deadline) = self.stream.next_frame(admission, by, |io| {
                 admission.check(io, None, true, || ())?;
                 if self.contract.records == 0 {
                     return Err(Error::Capacity);
@@ -387,6 +412,7 @@ impl FlowReceiver<'_, '_> {
                 })?;
                 Ok((h.tensor_index, h.end_of_tensor))
             })?;
+            (self.contract.deadline, self.contract.begun) = (deadline, true);
             let receipt = DataControl::ReceiptAck {
                 protocol_version: Version,
                 scope: self.contract.scope.clone(),
@@ -469,53 +495,56 @@ impl FlowSender<'_, '_> {
         let _ = self.admissions[0].abort();
     }
     pub fn receive_control(&mut self) -> Result<DataControl> {
-        let result =
-            self.stream
-                .peer
-                .admitted_frame(&self.admissions[0], self.contract.deadline, |io| {
-                    if self.finished || self.contract.records == 0 {
-                        return Err(Error::Denied);
+        let by = (self.contract.deadline, self.contract.begun);
+        let result = self.stream.next_frame(&self.admissions[0], by, |io| {
+            if self.finished || self.contract.records == 0 {
+                return Err(Error::Denied);
+            }
+            self.admissions[0].check(io, None, true, || ())?;
+            let (header, bytes) = DataStream::read_header(io, self.contract.header_bytes)?;
+            self.contract.record(bytes)?;
+            let DataHeader::Control(control) = &header else {
+                return Err(Error::Denied);
+            };
+            let index = match control {
+                DataControl::Credit { .. } => self.contract.control,
+                DataControl::ReceiptAck { tensor_index, .. } => tensor_index.get() as usize,
+                _ => return Err(Error::Denied),
+            };
+            let admission = self.admissions.get(index).ok_or(Error::Denied)?;
+            admission.check(io, Some(&header), true, || ())?;
+            match control {
+                DataControl::Credit { bytes, .. } => {
+                    self.granted = self
+                        .granted
+                        .checked_add(bytes.0)
+                        .filter(|n| *n <= self.contract.total)
+                        .ok_or(Error::Capacity)?;
+                    self.credit = self.credit.checked_add(bytes.0).ok_or(Error::Capacity)?;
+                }
+                DataControl::ReceiptAck {
+                    received_through_bytes: bytes,
+                    ..
+                } => {
+                    if bytes.0 <= self.receipts[index] || bytes.0 > self.sent[index] {
+                        return Err(Error::Replay);
                     }
-                    self.admissions[0].check(io, None, true, || ())?;
-                    let (header, bytes) = DataStream::read_header(io, self.contract.header_bytes)?;
-                    self.contract.record(bytes)?;
-                    let DataHeader::Control(control) = &header else {
-                        return Err(Error::Denied);
-                    };
-                    let index = match control {
-                        DataControl::Credit { .. } => self.contract.control,
-                        DataControl::ReceiptAck { tensor_index, .. } => tensor_index.get() as usize,
-                        _ => return Err(Error::Denied),
-                    };
-                    let admission = self.admissions.get(index).ok_or(Error::Denied)?;
-                    admission.check(io, Some(&header), true, || ())?;
-                    match control {
-                        DataControl::Credit { bytes, .. } => {
-                            self.granted = self
-                                .granted
-                                .checked_add(bytes.0)
-                                .filter(|n| *n <= self.contract.total)
-                                .ok_or(Error::Capacity)?;
-                            self.credit =
-                                self.credit.checked_add(bytes.0).ok_or(Error::Capacity)?;
-                        }
-                        DataControl::ReceiptAck {
-                            received_through_bytes: bytes,
-                            ..
-                        } => {
-                            if bytes.0 <= self.receipts[index] || bytes.0 > self.sent[index] {
-                                return Err(Error::Replay);
-                            }
-                            self.receipts[index] = bytes.0;
-                        }
-                        _ => unreachable!(),
-                    }
-                    Ok(control.clone())
-                });
-        if result.is_err() {
-            self.abort();
+                    self.receipts[index] = bytes.0;
+                }
+                _ => unreachable!(),
+            }
+            Ok(control.clone())
+        });
+        match result {
+            Ok((control, deadline)) => {
+                (self.contract.deadline, self.contract.begun) = (deadline, true);
+                Ok(control)
+            }
+            Err(error) => {
+                self.abort();
+                Err(error)
+            }
         }
-        result
     }
     pub fn send_chunk(&mut self, bytes: &[u8]) -> Result<()> {
         let result = (|| {
@@ -666,6 +695,7 @@ mod tests {
             scope: scope(),
             total: 1,
             deadline: Instant::now() + transport::TIMEOUT,
+            begun: true,
             records: 2,
             header_bytes: 5,
             control: 0,

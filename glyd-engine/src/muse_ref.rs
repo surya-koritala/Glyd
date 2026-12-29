@@ -474,7 +474,7 @@ pub fn cmd(a: &crate::args::Args) -> Result<()> {
 pub fn check(a: &crate::args::Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let n: usize = a.num("tokens", 80)?;
-    let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
+    let o = crate::dynamic::Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, part: 0, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
     let mut r = RefMuse::load(dir)?;
     let mut e = crate::dynamic::muse::load(dir, &o)?;
     println!("{}", e.describe());

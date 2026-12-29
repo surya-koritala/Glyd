@@ -46,6 +46,9 @@ pub struct Entry {
     pub released: Option<String>,
     /// The published packs the model runs from where no level is asked (`"packs"`), where the manifest names them.
     pub packs: Option<Packs>,
+    /// The license, where the manifest names it, and whether the Hub gives the files only to an account that has asked for them.
+    pub license: Option<String>,
+    pub gated: bool,
 }
 
 /// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
@@ -155,7 +158,15 @@ impl Manifest {
                     Some(_) => return Err(format!("{name}:{size}: \"measured\" is null or a path in the repository")),
                 }
                 let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
-                models.push(Entry { size, repo, default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false), released, packs });
+                models.push(Entry {
+                    size,
+                    repo,
+                    default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false),
+                    released,
+                    packs,
+                    license: m.get("license").and_then(|l| l.as_str()).map(str::to_string),
+                    gated: m.get("gated").is_some_and(|g| g.as_bool() != Some(false)),
+                });
             }
             if models.is_empty() || models.iter().filter(|e| e.default).count() != 1 {
                 return Err(format!("{name}: it needs models, and exactly one of them \"default\""));
@@ -314,9 +325,14 @@ impl Resolved {
     }
 }
 
-/// Whether `arg` is something other than a short name: a Hub id (it has a `/`), a path, a GGUF file, a Windows drive, or a file or directory here (`exists`).
+/// Whether `arg` is something other than a short name: a model of Ollama's (`ollama:NAME`), a Hub id (it has a `/`), a path, a GGUF file, a Windows drive, or a file or directory here (`exists`).
 fn is_location(arg: &str, exists: &dyn Fn(&str) -> bool) -> bool {
-    arg.contains('/') || arg.contains('\\') || arg.starts_with(['.', '~']) || arg.to_ascii_lowercase().ends_with(".gguf") || exists(arg)
+    crate::others::is_ollama(arg)
+        || arg.contains('/')
+        || arg.contains('\\')
+        || arg.starts_with(['.', '~'])
+        || arg.to_ascii_lowercase().ends_with(".gguf")
+        || exists(arg)
 }
 
 /// `arg` as a short name of the manifest: Ok(None) where it is not one (a Hub id, a path: the rest of the engine takes it as it is), Err where it looks like a name and is not in the
@@ -383,7 +399,8 @@ fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Resul
 /// The model word of a command's arguments made a Hub id where it is a short name (one line says which). Err: the refusal, for the caller to print; exit 1.
 pub fn resolve_args(a: &mut Args) -> Result<(), String> {
     const TAKES_MODEL: [&str; 11] = ["run", "serve", "fetch", "pull", "prepare", "preflight", "supports", "costs", "fit", "verify", "rm"];
-    if !a.pos.first().is_some_and(|c| TAKES_MODEL.contains(&c.as_str())) {
+    // (and `pack` at a level: without one it is a development command, or glyd-gpu's)
+    if !a.pos.first().is_some_and(|c| TAKES_MODEL.contains(&c.as_str()) || c == "pack" && a.has("level")) {
         return Ok(());
     }
     let Some(arg) = a.pos.get(1).cloned() else { return Ok(()) };
@@ -408,7 +425,7 @@ pub fn resolve_args(a: &mut Args) -> Result<(), String> {
                 if let Some(fam) = m.family(&r.family).filter(|f| f.models.len() > 1) {
                     let (c, line) = crate::choose::choose(fam, r.level.as_deref(), a)?;
                     eprintln!("glyd: {line}");
-                    let level = r.level.clone();
+                    let level = r.level.clone().or(c.tag);
                     a.pos[1] = Resolved {
                         name: format!("{}:{}", fam.name, c.picked.size),
                         repo: c.picked.repo,
@@ -707,6 +724,18 @@ fn describe(repo: &str, m: &Manifest) -> (String, Option<String>) {
         return (level, None);
     }
     ("penguin".to_string(), m.name_of(repo))
+}
+
+/// The name that a person is shown for the model `name` (a repo or a short name, with or without a level): the catalog's, with its level where that is not
+/// penguin; `name` as it is where the catalog has none.
+pub fn shown(name: &str, m: &Manifest) -> String {
+    let (repo, tag) = levels::split_tag(name);
+    let (level, short) = describe(repo, m);
+    match (short, tag.unwrap_or(level)) {
+        (None, _) => name.to_string(),
+        (Some(n), level) if level == "penguin" => n,
+        (Some(n), level) => format!("{n}:{level}"),
+    }
 }
 
 /// The models in the Hub's cache `cache`, the least repo first.
@@ -1144,7 +1173,7 @@ fn json_str(s: &str) -> String {
 
 /// `glyd ls [--all] [--json]`: the models downloaded (name, level, size on disk, repo), and the packed copies made for this GPU; `--all` adds the names the manifest has that are not downloaded.
 pub fn ls(a: &Args) -> i32 {
-    ls_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root())
+    ls_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root(), &crate::others::find())
 }
 
 /// What `ls` lists: the models in the Hub's cache, each with its decoded copies; the LoRA adapters apart (each with the base its config names); and what the
@@ -1229,10 +1258,10 @@ fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(Strin
     out
 }
 
-/// `ls` over the Hub's cache `cache` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
+/// `ls` over the Hub's cache `cache`, the models of other programs `others` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
 /// the engine's cache: `store::cache_root`). What the engine's cache holds for a model that is not downloaded (its Hub files taken out by `huggingface-cli
 /// delete-cache`, another install or by hand) is listed apart, by the name `glyd rm` takes it out by.
-fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
+fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::others::Other]) -> i32 {
     let (m, cache, packed) = (m, cache.to_path_buf(), packed.to_path_buf());
     let root = packed.parent().unwrap_or(&packed).to_path_buf();
     let Listing { local, copies, adapters, left: groups } = listing(m, &cache, &packed);
@@ -1305,9 +1334,10 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
             })
             .collect();
         println!(
-            "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"unclaimed_decoded_bytes\":{unclaimed},\"left\":[{}],\"cache\":{},\"packed\":{}}}",
+            "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"unclaimed_decoded_bytes\":{unclaimed},\"left\":[{}],\"others\":{},\"cache\":{},\"packed\":{}}}",
             items.join(","),
             left_json.join(","),
+            crate::others::json(others),
             json_str(&cache.to_string_lossy()),
             json_str(&packed.to_string_lossy())
         );
@@ -1331,6 +1361,8 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
             }
         }
     };
+    // (what other programs keep on this computer, by what to type for each)
+    let other_lines = || crate::others::lines(others).iter().for_each(|l| println!("{l}"));
     // (what the engine's cache holds besides: the packed copies, and what was made for models that are not downloaded, each under the name glyd rm takes)
     let rest = || {
         if packed_bytes > 0 {
@@ -1361,6 +1393,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
     if local.is_empty() && missing.is_empty() {
         println!("No models downloaded ({}). glyd pull NAME downloads one (glyd ls --all: the names).", cache.display());
         adapter_lines();
+        other_lines();
         rest();
         return 0;
     }
@@ -1373,6 +1406,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         println!("\n- : no model card of it is here; glyd pull NAME fetches the card (and nothing that is here already)");
     }
     adapter_lines();
+    other_lines();
     rest();
     0
 }
@@ -1569,7 +1603,7 @@ pub fn remove_in(arg: &str, m: &Manifest, cache: &Path, packed_root: &Path) -> R
 ///   and records, the decoded copies by the names and sizes of the repo's files where they are there, by the repo they record, and by the files `listed`
 ///   gives where the repo is gone and a copy records none;
 /// - a place in the engine's cache as `ls` shows it (`gguf/STEM-KEY`, a pack's name): that directory, and the packs of a copy;
-/// - a GGUF file of this computer's: the copies decoded from it and their packs (the file stays).
+/// - a GGUF file of this computer's, or a model of Ollama's (`ollama:NAME`): the copies decoded from it and their packs (the file stays).
 ///
 /// Only directories `scan` and `made_in` find are taken out, never a path made of `arg`. Err: why nothing was taken out, in words.
 pub fn remove_with(
@@ -1581,10 +1615,12 @@ pub fn remove_with(
 ) -> Result<Vec<Removed>, String> {
     // (the copies decoded from GGUF files and quantized checkpoints are beside the packed copies, in the engine's cache: `store::cache_root`)
     let root = packed_root.parent().unwrap_or(packed_root);
-    // a GGUF file of this computer's: its decoded copies and their packs (the file is the user's, and stays)
-    if arg.to_ascii_lowercase().ends_with(".gguf") && Path::new(arg).is_file() {
+    // a GGUF file of this computer's, or a model of Ollama's by its name there: its decoded copies and their packs (the file is the user's, and stays)
+    let blob = if crate::others::is_ollama(arg) { Some(crate::others::ollama_model(arg).map_err(|r| r.what)?.0) } else { None };
+    let file = blob.as_deref().unwrap_or(arg);
+    if blob.is_some() || arg.to_ascii_lowercase().ends_with(".gguf") && Path::new(arg).is_file() {
         let mut gone = Vec::new();
-        remove_copies(arg, gguf_copies(root, &file_named(Path::new(arg))), root, packed_root, &mut gone);
+        remove_copies(arg, gguf_copies(root, &file_named(Path::new(file))), root, packed_root, &mut gone);
         if gone.is_empty() {
             return Err(format!("{arg}: no copy decoded from it is kept (glyd ls shows what is)"));
         }
@@ -1885,7 +1921,8 @@ mod tests {
         assert_eq!(recent_cutoff("2028-08-31"), "2028-02-29");
         assert_eq!(recent_cutoff("2027-03-31"), "2026-09-30");
         assert_eq!(recent_cutoff("2027-01-15"), "2026-07-15");
-        for day in [manifest().updated, "2026-12-08".to_string(), "2027-03-01".to_string(), "2027-12-31".to_string()] {
+        // (from the manifest's own date on: a day before it still has the families the manifest marks)
+        for day in [manifest().updated, "2027-01-15".to_string(), "2027-03-01".to_string(), "2027-12-31".to_string()] {
             let cut = recent_cutoff(&day);
             for f in manifest().aged(&day).families {
                 let released = f.models.iter().find(|e| e.default).and_then(|e| e.released.clone()).unwrap();
@@ -1967,12 +2004,30 @@ mod tests {
             );
         }
         let recent: Vec<&str> = m.families.iter().filter(|f| !f.legacy).map(|f| f.name.as_str()).collect();
-        for want in ["granite4.2", "qwen3.8", "glm", "kimi", "muse"] {
+        for want in ["qwen4", "qwen3.8", "nemotron3.5", "muse-glimmer", "muse-spark", "granite4.2", "glm"] {
             assert!(recent.contains(&want), "{want}");
         }
         // the unversioned names point at the recent ones
-        assert_eq!(resolve("qwen", &m).unwrap().unwrap().name, "qwen3.8:27b");
+        let of = |name: &str| resolve(name, &m).unwrap().map(|r| (r.name, r.repo)).unwrap();
+        let is = |name: &str, repo: &str| (name.to_string(), repo.to_string());
+        for name in ["qwen", "qwen4", "qwen-4", "qwen:35b", "qwen4-35b-a3b"] {
+            assert_eq!(of(name), is("qwen4:35b-a3b", "Qwen/Qwen4-35B-A3B"), "{name}");
+        }
+        for name in ["nemotron", "nemotron3.5", "nemotron-3.5-lightning", "nemotron:30b", "nemotron-3.5-lightning-30b-a3b"] {
+            assert_eq!(of(name), is("nemotron3.5:30b-a3b", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"), "{name}");
+        }
+        for name in ["muse", "muse-glimmer", "muse-glimmer-1.5", "muse:1.5", "muse-glimmer-1.5-30b"] {
+            assert_eq!(of(name), is("muse-glimmer:1.5-30b", "meta-models/Muse-Glimmer-1.5-30B"), "{name}");
+        }
         assert_eq!(resolve("gemma", &m).unwrap().unwrap().name, "gemma4:12b");
+        // (Muse-Glimmer-30B is another release than 1.5's: its name is not taken for it, and a size of the family the name was of before is refused with the sizes)
+        assert!(resolve("muse-glimmer-30b", &m).is_err());
+        assert!(resolve("muse:816b-a42b", &m).unwrap_err().contains("muse-glimmer has no size 816b-a42b. Its sizes: 1.5-30b."));
+        // (the versions before them keep their own names)
+        assert_eq!(of("qwen3.8"), is("qwen3.8:27b", "Qwen/Qwen3.8-27B"));
+        assert_eq!(of("muse-spark"), is("muse-spark:816b-a42b", "meta-models/Muse-Spark-Open-816B-A42B"));
+        assert_eq!(of("nemotron-3"), is("nemotron3:120b-a12b", "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"));
+        assert_eq!(of("kimi"), is("kimi:k3", "moonshotai/Kimi-K3"));
         assert_eq!(resolve("muse-spark-open", &m).unwrap().unwrap().repo, "meta-models/Muse-Spark-Open-816B-A42B");
         assert_eq!(resolve("qwen3.8:flash-next", &m).unwrap().unwrap().repo, "Qwen/Qwen3.8-Flash-Next");
         // the older ones still resolve, by their own names
@@ -2023,7 +2078,7 @@ mod tests {
         for name in ["Qwen3.5", "qwen-3.5", "QWEN_3.5:9B", "qwen35"] {
             assert_eq!(resolve(name, &m).unwrap().unwrap().name, "qwen3.5:9b", "{name}");
         }
-        assert_eq!(resolve("nemotron", &m).unwrap().unwrap().repo, "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16");
+        assert_eq!(resolve("nemotron:kestrel", &m).unwrap().unwrap().model(), "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16:kestrel");
     }
 
     /// A model with published packs: its name as one word, its modes as tags, the first mode where none is tagged, and `--pack MODE` on the commands that load it.
@@ -2035,7 +2090,7 @@ mod tests {
             (r.name.clone(), r.model(), r.mode)
         };
         let flash = |mode: &str| ("qwen3.8:flash-next".to_string(), "Qwen/Qwen3.8-Flash-Next:hummingbird".to_string(), Some(mode.to_string()));
-        for name in ["qwen3.8-flash-next", "Qwen3.8-Flash-Next", "qwen3.8:flash-next", "qwen-flash-next", "qwen3.8-flash-next:hummingbird"] {
+        for name in ["qwen3.8-flash-next", "Qwen3.8-Flash-Next", "qwen3.8:flash-next", "qwen-3.8-flash-next", "qwen3.8-flash-next:hummingbird"] {
             assert_eq!(of(name), flash("precise"), "{name}");
         }
         assert_eq!(of("qwen3.8-flash-next:fast"), flash("fast"));
@@ -2103,7 +2158,7 @@ mod tests {
         assert!(
             e.contains("Did you mean qwen3.5?")
                 && e.contains("granite4.2 (3b, 8b, 30b)")
-                && e.contains("older ones also resolve: gemma4, qwen3.6, qwen3.5, qwen3"),
+                && e.contains("older ones also resolve: gemma4, kimi, qwen3.6, qwen3.5, qwen3"),
             "{e}"
         );
         let e = resolve("llama", &m).unwrap_err();
@@ -2171,8 +2226,8 @@ mod tests {
         assert_eq!(said("org/old"), None, "no card here: not known, and nothing made up");
         let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", "https://huggingface.co");
         assert_eq!((j["name"].as_str(), j["card"].as_str()), (Some("apache-2.0"), Some("https://huggingface.co/org/stated")));
-        assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed")), 0);
-        assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed")), 0);
+        assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);
+        assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2360,7 +2415,7 @@ mod tests {
         assert_eq!(decoded_copies(&dir("org/m-GGUF"), "org/m-GGUF", &root), vec![sized(&q4), sized(&q8)]);
         assert_eq!(decoded_copies(&dir("org/q-GPTQ"), "org/q-GPTQ", &root), vec![(qc.clone(), 700)]);
         assert_eq!(all_copies(&root).len(), 5);
-        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed, &[]), 0);
         // rm REPO: the repo, its copies and their packs; nothing of another's
         let gone = remove_in("org/m-GGUF", &m, &cache, &packed).unwrap();
         let decoded: Vec<&str> = gone.iter().filter_map(|g| g.decoded.as_deref()).collect();
@@ -2537,8 +2592,8 @@ mod tests {
         let dory_bytes = dir_bytes(&dory) + dir_bytes(&dory_pack);
         assert_eq!(l.left[2].1.iter().map(|x| x.bytes).sum::<u64>(), dory_bytes);
         assert_eq!(l.left[0].1[0].file.as_deref(), Some("Aion-Q4_K_M.gguf"), "a copy that records no repo is said by its file");
-        assert_eq!(ls_in(&Args::from(["ls".to_string()]), &m, &cache, &packed), 0);
-        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string()]), &m, &cache, &packed, &[]), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed, &[]), 0);
 
         let rm = |arg: &str, listed: &dyn Fn(&str) -> Option<Vec<(String, u64)>>| remove_with(arg, &m, &cache, &packed, listed);
         // rm REPO: what records the repo (the copy and its pack), its files gone
@@ -2631,6 +2686,13 @@ mod tests {
         assert!(Manifest::parse("{\"version\":1,\"updated\":\"yesterday\",\"families\":[]}").unwrap_err().contains("YYYY-MM-DD"));
     }
 
+    /// The program's own manifest, dated `day`.
+    fn dated(day: &str) -> String {
+        let own = format!("\"updated\": \"{}\"", manifest().updated);
+        assert_eq!(EMBEDDED.matches(&own).count(), 1);
+        EMBEDDED.replace(&own, &format!("\"updated\": \"{day}\""))
+    }
+
     fn sha(b: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
@@ -2641,7 +2703,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-names-refresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("models.json");
-        let body = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2026-12-24\"");
+        let body = dated("2099-01-01");
         assert_ne!(body, EMBEDDED);
         let url = "https://example.test/models.json";
         let served = |body: String, sum: String| {
@@ -2662,12 +2724,12 @@ mod tests {
         let junk = "{\"version\":9}".to_string();
         assert!(refresh_with(&served(junk.clone(), sha(junk.as_bytes())), url, &dest, "").unwrap_err().contains("update glyd") && !dest.exists());
         // the same date as the one in use: up to date, nothing written
-        assert_eq!(refresh_with(&served(EMBEDDED.to_string(), sha(EMBEDDED.as_bytes())), url, &dest, "2026-12-08"), Ok(Refreshed::UpToDate));
+        assert_eq!(refresh_with(&served(EMBEDDED.to_string(), sha(EMBEDDED.as_bytes())), url, &dest, &manifest().updated), Ok(Refreshed::UpToDate));
         assert!(!dest.exists());
         // later, and listed: kept
         assert_eq!(
-            refresh_on(&served(body.clone(), sha(body.as_bytes())), url, &dest, "2026-11-20", "2027-01-01"),
-            Ok(Refreshed::Updated { from: "2026-11-20".into(), to: "2026-12-24".into() })
+            refresh_on(&served(body.clone(), sha(body.as_bytes())), url, &dest, "2026-11-20", "2099-01-01"),
+            Ok(Refreshed::Updated { from: "2026-11-20".into(), to: "2099-01-01".into() })
         );
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), body);
         assert!(!dest.with_extension("json.part").exists());
@@ -2681,7 +2743,7 @@ mod tests {
     fn a_manifest_dated_in_the_future_is_not_kept() {
         let dir = std::env::temp_dir().join(format!("glyd-names-future-{}", std::process::id()));
         let dest = dir.join("models.json");
-        let body = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2099-01-01\"");
+        let body = dated("2099-01-01");
         let sum = sha(body.as_bytes());
         let fetch = |u: &str| -> Result<Vec<u8>, String> {
             Ok(if u.ends_with(".sha256") { format!("{sum}  models.json").into_bytes() } else { body.clone().into_bytes() })
@@ -2689,7 +2751,7 @@ mod tests {
         let e = refresh_on(&fetch, "https://x.test/models.json", &dest, "2026-11-20", "2026-12-01").unwrap_err();
         assert!(e.contains("which is after 2026-12-01") && !dest.exists(), "{e}");
         // tomorrow is allowed (a release made in another time zone)
-        let near = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2026-12-02\"");
+        let near = dated("2026-12-02");
         let sum2 = sha(near.as_bytes());
         let fetch2 = |u: &str| -> Result<Vec<u8>, String> { Ok(if u.ends_with(".sha256") { sum2.clone().into_bytes() } else { near.clone().into_bytes() }) };
         assert!(matches!(refresh_on(&fetch2, "https://x.test/models.json", &dest, "2026-11-20", "2026-12-01"), Ok(Refreshed::Updated { .. })));

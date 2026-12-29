@@ -192,6 +192,7 @@ fn is_engine_command(cmd: &str) -> bool {
             | "ps"
             | "stop"
             | "connect"
+            | "code"
             | "bench"
             | "batch"
             | "names"
@@ -216,11 +217,14 @@ struct Facts {
     external: Option<PathBuf>,
     /// The command's word is a file here (`./fit`), which the compression program takes where there is no engine.
     is_file: bool,
+    /// The command names a level (`--level wren`): `pack` is then the engine's.
+    level: bool,
 }
 
 impl Facts {
-    fn read(cmd: &str) -> Facts {
-        Facts { gpu_tool_beside: gpu_tool_beside(), external: find_engine(), is_file: Path::new(cmd).exists() }
+    fn read(cmd: &str, after: &[String]) -> Facts {
+        let level = after.iter().any(|a| a == "--level" || a.starts_with("--level="));
+        Facts { gpu_tool_beside: gpu_tool_beside(), external: find_engine(), is_file: Path::new(cmd).exists(), level }
     }
 
     /// The engine that runs a command: the linked one, else a program found.
@@ -256,6 +260,9 @@ fn route(cmd: &str, f: &Facts) -> Route {
     let engine = f.engine();
     if let (true, Some(e)) = (cmd == "verify" && !f.gpu_tool_beside, &engine) {
         return e.clone(); // (no glyd-gpu beside this program, as install.sh lays it out: `glyd verify MODEL` is the engine's)
+    }
+    if cmd == "pack" && f.level {
+        return engine.unwrap_or(Route::NoEngine); // (a save at a level, `glyd pack MODEL OUT --level wren`, is the engine's; without one it is glyd-gpu's)
     }
     if matches!(cmd, "pack" | "verify") {
         return Route::GpuTool; // (a file named pack or verify: ./pack)
@@ -326,10 +333,89 @@ fn take_secret(args: &mut Vec<String>, names: &[&str]) -> Option<String> {
     found
 }
 
+/// The cluster's API on each of its machines: the engine's own server in front of the cluster, which runs the tokens.
+#[cfg(feature = "engine")]
+mod cluster_api {
+    use glyd_engine::server::afar::{self, Afar, Ask, Fault, Finish, Made, Times, Why};
+    use starlings_cli::api::front::{tokens, Front, Given, Run};
+    use std::sync::Arc;
+
+    struct Cluster(Arc<Front>);
+
+    fn fault(f: tokens::Fault) -> Fault {
+        let why = match f.why {
+            tokens::Why::Denied => Why::Denied,
+            tokens::Why::Forbidden => Why::Forbidden,
+            tokens::Why::Invalid => Why::Invalid,
+            tokens::Why::NoModel => Why::NoModel,
+            tokens::Why::Busy => Why::Busy,
+            tokens::Why::NotReady => Why::NotReady,
+            tokens::Why::Failed => Why::Failed,
+            tokens::Why::Unreachable => Why::Unreachable,
+            tokens::Why::Lost => Why::Lost,
+            tokens::Why::Stopped => Why::Stopped,
+            tokens::Why::Differs => Why::Differs,
+        };
+        let said = Fault::new(why, f.words);
+        match f.after {
+            Some(seconds) => said.after(seconds),
+            None => said,
+        }
+    }
+
+    impl Afar for Cluster {
+        fn admits(&self, token: &str) -> Result<(), Fault> {
+            self.0.admits(token).map_err(fault)
+        }
+        fn ready(&self) -> Result<(), Fault> {
+            self.0.ready().map_err(fault)
+        }
+        fn view(&self) -> Result<Vec<u8>, Fault> {
+            self.0.view_for_a_client().map_err(fault)
+        }
+        fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> Result<Finish, Fault> {
+            let run = Run {
+                prompt: ask.prompt,
+                made: ask.made,
+                most: ask.most,
+                ends: ask.ends,
+                temperature: ask.temperature,
+                top_p: ask.top_p,
+                top_k: ask.top_k,
+                min_p: ask.min_p,
+                seed: ask.seed,
+                scope: ask.scope,
+                kept: ask.kept,
+            };
+            let ended = self.0.run(ask.token, &run, ask.gone, each).map_err(fault)?;
+            Ok(match ended {
+                tokens::Ended::Stop => Finish::Stop,
+                tokens::Ended::Length => Finish::Length,
+                tokens::Ended::Gone => Finish::Stopped,
+            })
+        }
+    }
+
+    pub fn open(given: Given) -> Result<Box<dyn std::any::Any + Send>, String> {
+        let made = Made {
+            dir: given.dir,
+            names: given.names,
+            window: given.context as usize,
+            responses: given.responses as usize,
+            listen: given.listen,
+            times: Times::default(),
+        };
+        let opened = afar::open(made, Arc::new(Cluster(given.front))).map_err(|e| e.to_string())?;
+        Ok(Box::new(opened))
+    }
+}
+
 /// `glyd cluster WORDS`: the cluster tool's commands (starlings-cli's), this program the engine of its stages where the engine is linked in.
 #[cfg(feature = "cluster")]
 fn cluster(words: &[String]) -> ! {
     use std::process::ExitCode;
+    #[cfg(feature = "engine")]
+    starlings_cli::api::front::set_opener(cluster_api::open);
     let code = starlings_cli::app::run(
         starlings_cli::app::Host::glyd(cfg!(feature = "engine"), env!("CARGO_PKG_VERSION")),
         words.iter().map(std::ffi::OsString::from).collect(),
@@ -572,7 +658,7 @@ fn run() -> io::Result<()> {
         print!("{}", if args[2] == "schema" { glyd::cmdtable::config_schema() } else { glyd::cmdtable::config_page() });
         return Ok(());
     }
-    match route(&args[1], &Facts::read(&args[1])) {
+    match route(&args[1], &Facts::read(&args[1], &args[2..])) {
         Route::Codec => {}
         other => go(other, &args[1..]),
     }
@@ -1041,7 +1127,7 @@ mod tests {
 
     /// A computer with nothing installed, which a test adds to.
     fn bare() -> Facts {
-        Facts { gpu_tool_beside: false, external: None, is_file: false }
+        Facts { gpu_tool_beside: false, external: None, is_file: false, level: false }
     }
 
     fn engine_program() -> Option<PathBuf> {
@@ -1067,6 +1153,14 @@ mod tests {
         f.gpu_tool_beside = false;
         assert_eq!(route("verify", &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked());
         // (as install.sh lays it out: `verify MODEL` is the engine's)
+        // `pack` at a level is the engine's, whatever else is installed
+        for beside in [false, true] {
+            (f.gpu_tool_beside, f.level) = (beside, true);
+            assert_eq!(route("pack", &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked());
+            f.level = false;
+            assert_eq!(route("pack", &f), Route::GpuTool);
+        }
+        assert_eq!(route("pack", &Facts { level: true, ..bare() }), Route::NoEngine.or_linked());
     }
 
     /// `glyd pack` where glyd-gpu is not here (the release's install has no glyd-gpu) says so, how to get it, and that glyd packs a model for this GPU itself; before,
@@ -1149,9 +1243,9 @@ mod tests {
         let list = &list[..list.find("];").unwrap()];
         let words: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
         assert!(words.len() > 25 && words.contains(&"run"), "{words:?}");
-        // (`completion` is this program's own: it completes the compression commands too)
+        // (`completion` is this program's own: it completes the compression commands too; `pack` is the engine's at a level, else glyd-gpu's)
         for cmd in words.into_iter().filter(|c| *c != "completion") {
-            let mut f = bare();
+            let mut f = Facts { level: cmd == "pack", ..bare() };
             f.external = engine_program();
             assert_eq!(route(cmd, &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked(), "{cmd}");
         }
@@ -1159,7 +1253,7 @@ mod tests {
 
     #[test]
     fn fit_pull_and_rangeworker_are_the_engines() {
-        for cmd in ["fit", "pull", "ls", "rm", "service", "ps", "stop", "connect", "bench", "batch", "names", "rangeworker"] {
+        for cmd in ["fit", "pull", "ls", "rm", "service", "ps", "stop", "connect", "code", "bench", "batch", "names", "rangeworker"] {
             assert!(is_engine_command(cmd));
             let mut f = bare();
             f.external = engine_program();

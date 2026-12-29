@@ -176,6 +176,12 @@ pub struct Sampling {
     pub temperature: f64,
     pub top_p: f64,
     pub seed: BoundedU32<0, 2147483647>,
+    /// The most likely tokens a draw is of (0: all), and the least share of the most likely one's
+    /// probability a token of it has. Absent: the model's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<BoundedU32<0, 16777215>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -271,6 +277,10 @@ pub struct ChatRequest {
     pub seed: Option<BoundedU32<0, 2147483647>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    /// The scope in which the machines may go on from what an earlier request left, as `glyd
+    /// serve` reads it: a request with one finds only what requests with the same one left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

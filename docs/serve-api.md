@@ -34,8 +34,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
   over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
-  one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for one user at a time: a server of
-  several does not load it and says so at its start, and one of `--users 1` loads it.
+  one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
+  16 users at once, on an H100 or another whole Hopper GPU for up to 64: a server of more does not load it and says so at its start. A block draft model (DFlash, DFlash 2 and DSpark, `--draft DIR`), which guesses a whole
+  block in one pass, guesses for every user of a server whose model one GPU holds whole, whatever layers the model has, and in the place of the model's own draft head.
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
@@ -260,7 +261,8 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 
 ## Operations: metrics, readiness and drain
 
-`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on:
+`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on, the
+figures below. They are the operator's: some of them count what was found in the cache, whatever callers are told of it, so do not leave this route open to a server's users.
 
 | metric | kind | what |
 |---|---|---|
@@ -282,7 +284,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_batch_tokens` | gauge | the tokens the running sequences hold in the KV cache now: their prompts and replies so far |
 | `glyd_sequences_admitted_total{priority,key}`, `glyd_queue_depth_by_class{priority,key}` | counter, gauge | sequences let in to run, and those waiting, by their request's priority (`0` unless served by priority; the first 16 values seen, then `other`) and key (`--key-policy`'s label of its key, `other` for one it does not name, `none` for a request with no key) |
 | `glyd_key_tokens_total{key}` | counter | with `--key-policy`: what each key's requests cost in the fairness among keys, their prompt tokens not found in the cache and their tokens made (The scheduler) |
-| `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), and of them the swapped ones (`/stats`' `preemptions` and `swapped`) |
+| `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total`, `glyd_sequences_swap_no_room_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), of them the swapped ones, and those whose swap would have been quicker than running their tokens again, but for which the computer's memory for swaps had no room (`/stats`' `preemptions`, `swapped` and `swap_no_room`) |
 | `glyd_sequences_sent_back_total{reason}` | counter | the same sequences sent back by why: `room` (the KV cache ran out), `priority` (a request of a higher priority, `--priority-scheduling-preemption-threshold`), `memory` (another program took the GPU's memory, or the KV cache was made smaller for it), `taken_back` (12-bit pages a step could not store exactly); they add up to `glyd_sequences_preempted_total` (`/stats`' `sent_back`) |
 | `glyd_request_queue_time_seconds`, `glyd_request_prefill_time_seconds`, `glyd_request_decode_time_seconds`, `glyd_request_inference_time_seconds` | histogram | a sequence's time by phase, as vLLM names them: waiting before it was first let in to run, from then to its first token, from its first token to its end, and from being let in to its end (observed as it ends) |
 | `glyd_step_duration_seconds` | histogram | each scheduler step (one model pass of rows that decode and prompt chunks), from its launch to its results read; its `_count` is the steps |
@@ -524,14 +526,23 @@ nothing is kept for a conversation's next turn.
 
 ## The chat page
 
-`GET /` is a chat page, the one `glyd run` opens: a conversation with the model served, its thinking folded away, and Markdown with tables,
-quotes and lists, drawn as text and never as HTML. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
+`GET /` is a chat page, in the look of Glyd Code's, light or dark as the computer is set: a box to type in with the model's name in it (the
+catalog's, where it has one), a button for a new chat, and one menu for all else (whether the model thinks before it answers, the speed, the
+computer's figures). It says that nothing typed leaves the computer only where it is read at the computer that has the model; opened from another
+one, it names the one that has it. It draws a conversation with the
+model served, its thinking folded away, and Markdown with tables, quotes and lists, as text and never as HTML. Its two typefaces come from the
+same server (`/fonts/`), so it needs no network. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
 Code switch between them); a finished ` ```html ` or ` ```svg ` block has Preview, which runs it in a frame sandboxed to its scripts alone: no
 same origin (it reaches neither the page, its storage nor the server), no network (`connect-src 'none'`, under the page's own policy of inline
-scripts and styles), no forms. A script error in it is said under it, with Ask to fix. Each answer says how long its first words took and its
-tokens a second. Stats shows, once a second while it is open, the tokens written a second, the GPU's load, memory, temperature and power
+scripts and styles), no forms. A script error in it is said under it, with Ask to fix. An answer has Copy under it, and with "Speed under each
+answer" on also how long its first words took and its tokens a second. "The computer's figures, live" shows, once a second while it is on, the
+tokens written a second, the GPU's load, memory, temperature and power
 (through nvidia-smi), the CPU, the RAM and the disk's reads (through /proc, on Linux), each with its last two minutes, and the requests running
 and waiting.
+
+`glyd run` at a terminal has the same page and the same API beside its chat, from the one model that is loaded, until the chat is left: at this
+computer's own address alone, on port 8000 (`--port N`) or the next free one, as its first line says. With `--prompt`, in a pipe or into a log it
+has neither.
 
 `GET /v1/glyd/status` (every server; the key guards it as it guards `/v1`) is what the page reads: `engine.state` (`loading`, `writing` while a
 request runs, `idle`) with `engine.seconds` in it and `engine.made` (the tokens written since it began writing), `running`, `waiting`,
@@ -554,12 +565,15 @@ The default address is `http://127.0.0.1:8000` (`--port N` for another; if 8000 
 | `ollama` libraries, LangChain `ChatOllama`, programs with an Ollama setting | `OLLAMA_HOST=http://127.0.0.1:8000` (`--ollama-port 11434` for the programs that look at Ollama's own port) | `ollama` |
 | Open WebUI (container) | its Ollama and OpenAI connections set to the server (below) | `open-webui` |
 | Continue | `~/.continue/config.yaml`: a chat model through the OpenAI API, autocomplete through Ollama's | `continue` |
+| OpenCode | a provider of its own in `opencode.json`, through the OpenAI API; `glyd code` opens it with nothing to set up | `opencode` |
 
 A container on Linux reaches a server on this computer's own address only from the host's network: `docker run --network=host -e PORT=3000 -e OLLAMA_BASE_URL=http://127.0.0.1:8000 -e OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1 ... ghcr.io/open-webui/open-webui:main`.
 Docker Desktop (macOS, Windows) and Podman reach it as `host.docker.internal` and `host.containers.internal`; the Host check answers those two names (it still refuses every other name and every other site's Origin), and
 the address stays this computer's own. A server on another interface (`--host 0.0.0.0`) needs a key (or `--insecure-no-auth`), answers any Host (or those of `--allowed-hosts`) and still refuses another page's Origin. On Linux, Docker's `host.docker.internal:host-gateway` reaches the Docker bridge, not 127.0.0.1: use `--host 172.17.0.1` (with a key) or `--network=host`. WSL reaches a server on Windows' 127.0.0.1 as `localhost` (mirrored networking or localhost forwarding); another name goes in `--allowed-hosts`.
 
 The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain, and through two agent frameworks that each take a forced call to its end (the call, the tool run with its arguments, the result sent back, the model's reply): the OpenAI Agents SDK (on chat completions and on Responses) and LlamaIndex's FunctionAgent (streamed and not), and LlamaIndex's streamed call read from chunks of 64 tokens (`stream_interval`), whose first chunk holds the call's start and its arguments. The tool each is given is the schema the check holds the call to, which it reads off the request the framework sent. Open WebUI and Continue against a real model are run in the testing phase.
+
+A gateway and more frameworks run there too (`scripts/ci_serve_frameworks.sh`), each at its newest release: LiteLLM's proxy in front of the server (chat, streams, forced calls, a JSON schema, embeddings, and the same reply and token counts as without it), LangGraph (a graph with a tool, a thread that goes on from its checkpoint, one stopped before the tool and resumed, a stream) and PydanticAI (typed output through a tool, a JSON schema and a stream) in `tests/clients/frameworks_check.py`; CrewAI (three agents whose requests are in flight together, a fourth that reads their answers, a tool) in `crewai_check.py`; and the Vercel AI SDK from TypeScript (text, streams, a tool's result sent back, typed objects, embeddings; chat completions and Responses) in `ai_sdk_check.mts`. Each is also given a wrong key (401), a prompt too long (400), a full queue (503) and a key past its rate (429), and what it raises must have the server's words and status. The one exception is CrewAI's: an agent with `respect_context_window=False` ends the program with CrewAI's own words for a prompt too long (1.15.56).
 
 It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `docling-vl`, `cosmos-vl`, `inkling2-vl`, `step5-vl`, `dots-vl`, `kimi-vl`, `minimax-vl`, `unlimited-vl`, `unlimited2-vl`, `minicpm-v`, `north`, `muse` and the others `scripts/ci_serve_images.sh` lists: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; with `--exact-replies` the towers are left off, the text is served and an image or a clip is refused 400 in words that name the flag; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs. The `muse` model reads clips of audio too (a small audio tower of the release's kind): a clip's place is its tokens between its two marks, as many as the processor's arithmetic says (one at 16 kHz and one at 44.1 kHz in two channels resampled first); the same clip twice is the same reply and another clip of the same length another; two clips and an image in one message, an `audio_url` part, a stream and Ollama's `images` carrying a clip are answered; MP3, bytes that are no WAV file, a clip past 60 seconds and a system message's clip are refused in words; and a model that reads text alone refuses an `input_audio` part.
 
@@ -632,8 +646,9 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
 ## /v1/responses
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
-of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function` only),
+of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function`, alone or in a `namespace`, below),
 `tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`, `background`.
+The functions of a `namespace` tool (Codex sends its own so) are told to the model by the namespace's name and theirs, joined with two underscores (`geo__get_weather`), and a call of one comes back with its own `name` and its `namespace`; the namespace's description is not told to the model.
 `conversation`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
 `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `.done`, `response.reasoning_text.delta`, `.done`, `response.function_call_arguments.delta`, `.done`,
@@ -706,9 +721,9 @@ request it is the same as and run as any chat request is. Read: `system` (a stri
 `tools` (custom tools; the ones Anthropic runs, `web_search` and the like, are left out), `tool_choice` (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`), `thinking` (`enabled` or `adaptive` shows the model's thinking in
 a `thinking` block with an empty signature, which this server cannot make; else it is off; `budget_tokens` of an `enabled` thinking is the most tokens it may be, as `thinking_token_budget`), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`, `truncate_prompt_tokens` (not Anthropic's: a chat too long for the context loses its oldest turns, A prompt longer than the context, below); `cache_control` does not choose what is cached: a request finds what the
 server holds of its prompt whatever it marks. A request with a marker has what it leaves held before other requests' for the marker's time (5 minutes, an hour with
-`ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
+`ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). The line Claude Code writes before its system prompt for its own provider (`x-anthropic-billing-header:` and a list of `cc_NAME=VALUE;`) is another in each session, in some releases in each request, so it is no part of the prompt here, nor in a chat completion a gateway made of such a request: with it, a new session would find nothing of the instructions and tools the server has read before. A line of any other form stays. `messages` may hold a message of the role `system`: an instruction from there on, after a user's turn (one of tool results too) and before an assistant's or at the end; anywhere else it is a 400 that names the message, and what holds from the start goes in `system`. Text is read there (a string or text blocks; `tool_addition` and `tool_removal` are refused by name), `clear_at: "next_user_message"` ends it with the next user's message, and an `output_config` in it is not read, as at the top. It stays where it was sent, so the prompt before it is found in the cache: as a system message where the model's chat template has a place for one there, else at the end of the user's turn after a blank line (after a tool's result, as a user's turn of its own). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
 `content_block_stop`, `message_delta` (the `stop_reason`: `end_turn`, `max_tokens`, `stop_sequence` with the string, `tool_use`; the usage) and `message_stop`, with a `ping` while a request waits for its turn. Errors are
-`{"type": "error", "error": {"type", "message"}}` (`invalid_request_error`, `authentication_error`, `not_found_error`, `api_error`). `/v1/models` carries `type`, `display_name` and `created_at` beside OpenAI's fields.
+`{"type": "error", "error": {"type", "message"}}` (`invalid_request_error`, `authentication_error`, `not_found_error`, `api_error`). `/v1/models` carries `type`, `display_name` (the catalog's name of the model, where it has one) and `created_at` beside OpenAI's fields.
 
 ## /api (Ollama)
 
@@ -1073,6 +1088,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
   `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
   driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
+  `host_weights_bytes` (the weights the plan keeps in the computer's memory: the experts and the layers the graphics card does not hold; 0 where it holds all),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
@@ -1143,6 +1159,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `build.version` | 1 |
 | `capabilities` | 2 |
 | `chat_template.bos_token` | 2 |
+| `chat_template.enable_thinking` | after 21 |
 | `chat_template.eos_token` | 2 |
 | `chat_template.source` | 2 |
 | `chat_template.system_role` | 2 |
@@ -1181,6 +1198,13 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `fields.refused` | 1 |
 | `info_version` | 2 |
 | `instance_id` | 9 |
+| `kv_host.back_bytes_per_s` | after 21 |
+| `kv_host.declined` | after 21 |
+| `kv_host.limit_bytes` | after 21 |
+| `kv_host.measured_again` | after 21 |
+| `kv_host.out_bytes_per_s` | after 21 |
+| `kv_host.state` | after 21 |
+| `kv_host.why` | after 21 |
 | `level.effective` | 1 |
 | `level.lossless` | 1 |
 | `level.requested` | 1 |
@@ -1210,6 +1234,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `limits.stored_responses` | 12 |
 | `limits.wait_cap_seconds` | 20 |
 | `limits.waiting_timeout_seconds` | 10 |
+| `load.host_weights_bytes` | after 21 |
 | `load.lock` | 7 |
 | `load.lock_limit` | 7 |
 | `load.lock_limit_bytes` | 7 |
@@ -1308,7 +1333,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 - `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
   `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it), `builtin` (Glyd's, for a
   release whose files give none) or `operator` (the file given at the start with `--chat-template`); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
-  message (a conversation that begins with one renders, and its text is in the prompt). Null where the model has no template: a chat is then lines of `role: text`.
+  message (a conversation that begins with one renders, and its text is in the prompt). `enable_thinking` is what the template does where a request's
+  `chat_template_kwargs` do not give it: `on`, `off`, or `model` (it writes neither, and the model decides); null where giving it changes nothing. The server's own
+  default is `defaults.thinking`. `chat_template` is null where the model has no template: a chat is then lines of `role: text`.
 - `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images), `audio` (it reads clips of audio) and `insert` (it has fill-in-the-middle tokens) where so. The list is
   `/api/show`'s. A model with no tools or no thinking has no such entry, and `chat_template.tools` or `.thinking` is false
   (`a_model_with_no_tools_or_no_thinking_says_so`).
@@ -1412,7 +1439,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
-  (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
+  (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
   bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts in the expert cache, across GPUs or at the hummingbird level, and Kimi-K3 and ERNIE 5.5 (their experts work in a latent space), decode one sequence a step (their
   replies are not held to the bit at several rows there), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
@@ -1441,7 +1468,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
   tokens. They count in `max_tokens` and in `completion_tokens`, and the reply's state is as after them: its thinking and tool calls read, its
   grammar and stop strings where they were, a draw of the seed's generator passed for each, so the next token is the one the first server was to
-  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
+  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`; a sampled request that names no seed goes on by draws of its own). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
   as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
@@ -1480,24 +1507,31 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is
   kept only where it is the model's own token at that place, or the request's own draw there, so a reply is the same tokens drafted or not, a sampled one for
-  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. On a model with no experts, or with
-  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own (with no experts, of up to 48 where the engine's own
-  few-row products suit the model's matrices: Ada GPUs of 58 processors and more); a step of more rows, one that reads a prompt beside them, and on a model with
-  experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
+  the same `seed`, but for what several requests at once change in any reply's last bits (above), with drafts or without. What a draft head or a draft model
+  guesses for a sampled reply is itself drawn, from its own row at the request's temperature, `top_k`, `top_p` and `min_p` and with the number of the seed
+  that the request's draw of that token takes. For a sampled request that has no `seed`, neither its own nor from the server's defaults, more of these are kept
+  where the step draws its rows' tokens on the GPU: each with the chance that the model's row, as the request cuts it, gives the token over the drafter's, and
+  in the place of one that is not kept stands a token drawn from what the model's row has over the drafter's. Every token is then as likely as with no drafts,
+  but no seed says which reply it is. On a model with no experts, or with
+  all of them in one GPU's memory, a step of up to 16 rows, drafts among them, gives each the bits of its own. From 17 to 64 rows
+  that all decode it is one other set of bits, the same at any of those counts (with no experts, where the engine's own few-row products suit the model's matrices: Ada GPUs of 58 processors and
+  more). So a step of more than 16 rows, one that reads a prompt beside them, and on a model with experts in the expert cache, across GPUs or at the hummingbird level any step of several rows may part a reply
   where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
   `--no-draft` turns drafting off for every request.
-  The drafts are a draft model's where there is one; else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
+  The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has), or those of the block draft model that
+  `--draft DIR` names, which guesses for every user in the place of the model's own draft head and may be stored in any quantized form that Glyd reads a model in (rows of the embedding that it holds otherwise than the model are read from its own files, and the start says how many; beside a Llama, Mistral, Qwen2 or Qwen3 model without experts none is loaded yet, and the start says so); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the
   head loaded where there is room beside it; where it does not, the head has its room before the context grows over the GPU, down to 8,192 tokens a user, and
   the plan says what the context would be without it. The head takes memory: on a GPU the model and its conversations fill, each conversation is shorter with
-  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, as many tokens as its guesses so far and the
-  times of the steps say pay. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
-  part from the one with no guesses where two tokens are nearly as likely, and `--exact-replies`, which leaves the head out, holds the words. Qwen4's guesses only for a request that runs alone, since a guess
-  cannot yet be taken back in its n-gram memory beside other requests; while several run nothing is guessed. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
+  it than without, and `--no-draft` leaves it out and gives the room back. It guesses for every user at once, and says how sure it is
+  of each guess. A step runs the surest of them over all its users, as many as pay by the times of the steps. Beside it each request's own prompt and reply are
+  looked up as below, and of the two guesses the one worth more tokens rides. On a model with experts they can make a step more than 16 rows (above) from 5 users on, where without a head that begins at 17: from there a reply may
+  part from the one with no guesses where two tokens are nearly as likely, and `--exact-replies`, which leaves the head out, holds the words. Else the drafts are the tokens that followed the reply's last ones where they stood before, in the prompt or the reply (prompt lookup): a
   file written out again with a change is mostly drafts. They ride in the step beside the other requests' rows, for as many as decode, and only those that
-  are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone;
+  are likely enough to be kept to pay for their rows. A model with latent attention, and a request with a grammar or a penalty, is drafted while it runs alone
+  (beside a draft head one with a grammar, an open tool call, a bias or a list of allowed tokens is drafted beside the others too, each guess's row under the grammar's mask);
   a request with `logprobs`, `min_tokens`, a thinking budget or an adapter is not drafted.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
@@ -1634,8 +1668,8 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   tokens say it: whether the last of the thinking's marks in them opens it). The budget and a grammar's wait then hold as in a chat.
 - A reply begun by a forced tool call has its thinking closed in the prompt (above), so there is none to bound. A reply held to a grammar that waits for the
   thinking (A grammar after the thinking, below) has its grammar start at the forced close as at any other: the budget bounds the wait.
-- A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
-  ahead of it, and a model with a draft model takes plain steps for it. A request with none runs as before, token for token.
+- A request with a budget has each token chosen once the one before it is known, since the mark may take a sample's place: its own row of the step waits for that,
+  the other requests' rows do not, and a model with a draft model guesses nothing for it. A request with none runs as before, token for token.
 - The usage of a chat on a model whose thinking the server follows has `completion_tokens_details.reasoning_tokens`: the reply's tokens of thinking, from the
   opening mark where the model wrote it to the closing mark, among `completion_tokens`. The Responses API has them as `output_tokens_details.reasoning_tokens`.
 - The tests: `a_thinking_past_its_budget_is_closed_and_the_answer_follows` and `the_thinking_is_followed_token_by_token` (the scheduler),
@@ -2266,9 +2300,15 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   and the blocks the copies would take the place of, which go to the host first) at the rates its copies to the host and back have gone at (measured on a
   block as the tier is turned on, then on every copy), against the tokens the copy saves at the rate the prompt passes have run at. A copy is taken where it
   is priced under four fifths of the recompute (`kv_host::pays`, `a_copy_back_priced_over_its_recompute_is_declined_and_costs_nothing`). One that is declined
-  costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
+  costs the request nothing: nothing is copied and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
   nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
   benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
+- A poor reading of those rates does not last. At the start one far under what the GPU's bus carries (a thirty-second of it) is asked again a few times before it is used, since another program may
+  hold the GPU or the bus just then. Later, where copies back were declined, the rates are measured again with a few blocks there and back, five seconds after the last time at the earliest and,
+  while they turn out as they were, after twice as long each time, up to ten minutes; it is done between two steps where no prompt waits or is read, or at the latest after twice the wait
+  (`a_poor_first_reading_of_the_copies_rates_mends_itself`). The start's lines say the rate copies back go at, and the log says once when they are priced out and when a new reading lets them in
+  again, with the copies made and declined so far. `kv_host` of `/v1/glyd/info` has the rates (`out_bytes_per_s`, `back_bytes_per_s`), the copies declined for their price (`declined`) and how often
+  the rates were measured again (`measured_again`), shown where cached usage is (`GLYD_ENGINE_CACHED_USAGE=1`: Endpoints, above) and null elsewhere.
 - No request waits for the copy of a conversation nobody came back to. Most of what a busy server's cache lets go is asked for once, so its blocks are copied
   beside the steps, ahead of their going, for under a hundredth of the GPU's time; where that has not kept up (many long prompts at once), a block goes
   without a copy, its name is kept (16 bytes), and its conversation, if it comes back, runs those tokens again. The blocks of a conversation that came back
@@ -2279,13 +2319,17 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
+- On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
+  tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
+  longer than any of them was away gets a place only once in 32 requests, and nothing is copied for one without a place.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
-  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
+  "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
   price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks
   whose copy to the host is still to be made or on its way; `waited`: blocks a step waited for the copy of before it wrote them; `uncopied`: blocks that left
-  without a copy; the rates the copies have gone at, 0 before any; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
-  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them),
+  without a copy; the rates the copies have gone at, 0 before any; `measured_again`: how often they were measured again because copies were declined; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
+  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them; `returned`, `unread`, `declined`, `measured_again` and the rates are shown where cached
+  usage is, and null elsewhere),
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
   `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_stored_bytes_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` and
   `glyd_kv_host_blocks_unread_total` (counters) where it is on.
@@ -2296,7 +2340,9 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   as they are kept, since the GPU keeps a few and writes one over at every prompt's end. The GPU gathers a step's blocks into memory of its own before the step's work, and one transfer brings them to the computer beside the steps: no
   step waits for the link. A block taken before it was copied is sent so before the step that writes it, where the transfers before have made way.
   What goes is every layer
-  group's copy of the block that holds its name then: a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
+  group's copy of the block that holds its name then, of sliding-window layers only the windows a later request is likely to go on from (those the cache keeps, too: behind a prompt's
+  end, behind a conversation's last token, behind the end of a start that was found, and behind one that was lost and run again): a block that a window has only passed goes without a copy
+  (`a_tier_holds_the_windows_conversations_go_on_from`), and a request that parts from an earlier one there runs its start again once, after which the GPU keeps that window. A copy has a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
   keys), a ring in lossless 12-bit pages as the page is (its escape chunks and its raw slab with it), and, for a model with recurrent states (Gated DeltaNet,
   Mamba-2, Kimi delta attention, short convolutions, DeepSeek-V4's compressors), the states after the block's last token where the block ends a boundary whose
   states the engine keeps; a block that ends none goes without them, and a start is found on the host only to a block that has them, as on the GPU. A block's

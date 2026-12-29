@@ -76,7 +76,7 @@ pub fn prompt_lp_check(a: &crate::args::Args) -> Result<()> {
                 resumed: Default::default(),
                 cached: Default::default(),
                 created: Default::default(),
-                salt: 0,
+                scope: 0,
                 pin: 0,
                 priority: 0,
                 key: 0,

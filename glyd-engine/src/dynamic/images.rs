@@ -215,6 +215,11 @@ impl Images {
             return Ok(None);
         }
         let (k, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+        // (a vision part with keys the description does not know: the text model alone, its images refused with the keys named)
+        if let Some(why) = &k.blind {
+            eprintln!("images: off ({why}): text is served, a request with an image is refused");
+            super::rows::set_media_off(format!(" ({why})"));
+        }
         let Some(mut v) = Images::open_images(dir, &k, &label, d, rows, dev, tower)? else { return Ok(None) };
         // (an audio tower beside it, Muse Spark's: its clips read too; one this engine cannot run, or whose settings it does not read, leaves the model
         // reading images alone, the reason said)
@@ -381,32 +386,9 @@ impl Images {
         if clips > 0 && (heard.is_none() || self.mrope || self.deep.is_some()) {
             return err("this model reads no audio (its description has no audio tower this engine runs)");
         }
-        let grids: Vec<(usize, usize)> = images.iter().filter(|i| i.clip.is_none()).map(|i| i.grid()).collect();
-        // (the image token's places, an image's or a crop's of an image of slices, and the audio token's, a clip's; each as long as its rows)
-        let wanted: Vec<(usize, u32)> =
-            images.iter().flat_map(|i| i.runs().into_iter().map(|n| (n, if i.clip.is_some() { heard.unwrap_or(t) } else { t }))).collect();
-        let found = crate::vision::places_of(prompt, |x| x == t || Some(x) == heard, &wanted);
-        if found.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>() != wanted {
-            return err(format!(
-                "{} images and clips of {:?} tokens and places of {:?} tokens for them in the prompt",
-                images.len(),
-                wanted.iter().map(|w| w.0).collect::<Vec<_>>(),
-                found.iter().map(|r| r.1).collect::<Vec<_>>()
-            ));
-        }
-        let found: Vec<(usize, usize)> = found.into_iter().map(|r| (r.0, r.1)).collect();
         let walk = self.paged.map(|(marker, modulo)| Walk::new(prompt, t, marker, modulo)).transpose()?;
-        let (pos, next) = match (self.mrope && walk.is_none(), &self.prep.slices) {
-            (true, Some((s, _))) => {
-                let crops: Vec<(usize, usize)> = images.iter().flat_map(|i| i.slices.as_ref().map(|g| g.crops.clone()).unwrap_or_default()).collect();
-                let (pos, next) = crate::vision::canvas_positions(prompt, t, s, &crops)?;
-                (pos.into_iter().map(|p| p.map(|x| x as i32)).collect(), next as i32)
-            }
-            (true, None) => crate::vision::positions(prompt, t, &grids, self.prep.centred)?,
-            (false, _) => (Vec::new(), 0),
-        };
-        let mut runs = found.into_iter();
-        let images = images.iter().map(|img| Seen { runs: runs.by_ref().take(img.runs().len()).collect(), img: img.clone(), rows: None }).collect();
+        let crate::vision::Laid { runs, pos, next } = crate::vision::laid(&self.prep, self.mrope && walk.is_none(), heard, prompt, images)?;
+        let images = images.iter().zip(runs).map(|(img, runs)| Seen { runs, img: img.clone(), rows: None }).collect();
         self.seqs.insert(slot, SeqImages { pos, next, walk, images });
         Ok(())
     }
@@ -503,8 +485,9 @@ impl Dyn {
         unsafe { copy_h2d_async(v.rpos.ptr, w.as_ptr() as *const _, w.len() * 4, self.dev.stream) }
     }
 
-    /// `tokens` of the sequence in `slot` about to run from position `at` on (`Images::told`).
+    /// `tokens` of the sequence in `slot` about to run from position `at` on (`Images::told`; its rings are written so far, whether or not the pass comes to its end).
     pub(super) fn pages_told(&mut self, slot: usize, at: usize, tokens: &[u32]) -> Result<()> {
+        self.written.to(slot, at + tokens.len());
         self.vis.as_mut().map_or(Ok(()), |v| v.told(slot, at, tokens))
     }
 

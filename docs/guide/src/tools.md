@@ -2,21 +2,47 @@
 
 `glyd connect [TOOL]` finds the server that runs here (ports 8000 to 8020, then Ollama's 11434, or `--port N`) and prints
 what each tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
-(`glyd serve MODEL`).
+(`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)).
 
 | Tool | What it is given | `glyd connect` |
 | :--- | :--- | :--- |
-| OpenAI SDKs, LangChain `ChatOpenAI`, aider | `OPENAI_BASE_URL=http://127.0.0.1:8000/v1`, `OPENAI_API_KEY` (any, or the server's key) | `openai` |
+| OpenAI SDKs, LangChain `ChatOpenAI` | `OPENAI_BASE_URL=http://127.0.0.1:8000/v1`, `OPENAI_API_KEY` (any, or the server's key) | `openai` |
 | Claude Code, Anthropic SDKs | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_API_KEY` | `anthropic` |
 | `ollama` libraries, LangChain `ChatOllama` | `OLLAMA_HOST=http://127.0.0.1:8000` (`--ollama-port 11434` for programs that look at Ollama's port) | `ollama` |
 | Open WebUI (container) | its Ollama and OpenAI connections set to the server | `open-webui` |
 | Continue | `~/.continue/config.yaml`: a chat model through the OpenAI API | `continue` |
+| OpenCode | a provider of its own through the OpenAI API (`glyd code` opens a build of it with nothing to set up, [below](#a-coding-agent-glyd-code)) | `opencode` |
+| Codex CLI | a profile of its own, through the Responses API | `codex` |
+| Qwen Code, Kilo Code, Pi | a provider in the tool's settings, through the OpenAI API | `qwen-code`, `kilo`, `pi` |
+| Goose | a provider file of its own | `goose` |
+| Cline (command line) | the `cline auth` line that sets it up | `cline` |
+| Hermes Agent | `~/.hermes/config.yaml` | `hermes` |
+| aider | `OPENAI_API_BASE`, `OPENAI_API_KEY`, and the model as `openai/NAME` | `aider` |
 
 The model name can be anything: the server answers with the one it runs. `GET /v1/models` shows it. Without a key set, any
 key works; with `GLYD_API_KEY` set on the server, use that key.
 
 An agent that sends many tool definitions needs more context than the default (the [Models](models.md) page has each
 family's): start the server with `--context N`.
+
+## Written into the tool's file
+
+```sh
+glyd connect codex --write
+```
+
+shows what changes, writes it, and says how to start the tool. It does so for `codex`, `opencode`, `kilo`, `pi`, `qwen-code`, `goose`, `continue` and `hermes`.
+
+- **Your settings stay.** Codex and Goose read a file of its own for Glyd, and yours is not opened. In the JSON files Glyd's entry is added, or renewed where it is
+  there, and every other line stays as you wrote it, comments too. A default model you chose stays the default; the line that is printed starts the tool on
+  Glyd's.
+- **YAML files are not edited.** `continue` and `hermes` are written where there is no file yet. Where there is one, `glyd connect TOOL` prints the lines to add.
+- **The file as it was** is kept beside it as `NAME.before-glyd`.
+- **No key is written,** only the name of the variable that has it, `GLYD_API_KEY`, which has to be set where the tool is started. With a
+  key, the files of Continue and Hermes Agent are yours to write: the key would have to stand in them.
+- **After another model** is served, run it again: the file has the model's name and its context.
+
+Where the server's context is short for an agent, `glyd connect` says so, with the command that starts it with more.
 
 ## Containers
 
@@ -29,7 +55,7 @@ two names and no others. A server started with `--host 0.0.0.0` is open to the n
 
 An agent framework is an OpenAI or Anthropic client that sends its tools with every request, so it is given what the table above
 gives those clients: the server's base URL and a key (any, or `GLYD_API_KEY`). Claude Code, LangChain and aider are in the table;
-`glyd connect` prints their lines. What the two frameworks below need besides:
+`glyd connect` prints their lines. What the frameworks below need besides:
 
 **OpenAI Agents SDK** (`pip install openai-agents`). Give the agent a model made with a client that has the server's address:
 
@@ -76,52 +102,337 @@ asyncio.run(main())
 `FunctionAgent(..., initial_tool_choice="get_weather")` forces its first call. LlamaIndex counts the tokens of a chat with tiktoken, which fetches its table from the Internet
 the first time: on a computer with no network, call `set_global_tokenizer(lambda text: text.split())` (from `llama_index.core`) before the agent runs.
 
+**LangGraph** (`pip install langgraph langchain-openai`). Its nodes call a LangChain model, so a graph needs `ChatOpenAI` with the server's address, and nothing
+of Glyd's own. Tools, checkpoints, a graph stopped before a tool and resumed, and streams work as with any other provider:
+
+```python
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+
+def get_weather(city: str) -> str:
+    """The weather in a city."""
+    return "sunny"
+
+llm = ChatOpenAI(model="glyd", base_url="http://127.0.0.1:8000/v1", api_key="none").bind_tools([get_weather])
+
+graph = StateGraph(MessagesState)
+graph.add_node("agent", lambda state: {"messages": [llm.invoke(state["messages"])]})
+graph.add_node("tools", ToolNode([get_weather]))
+graph.add_edge(START, "agent")
+graph.add_conditional_edges("agent", tools_condition)
+graph.add_edge("tools", "agent")
+app = graph.compile(checkpointer=InMemorySaver())
+
+out = app.invoke({"messages": [("user", "What is the weather in Paris?")]}, {"configurable": {"thread_id": "1"}})
+print(out["messages"][-1].content)
+```
+
+**PydanticAI** (`pip install 'pydantic-ai-slim[openai]'`). An agent's `output_type` is held by the server's grammar, both as a tool (the default) and as a JSON schema
+(`NativeOutput(Weather)`):
+
+```python
+from pydantic import BaseModel
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+class Weather(BaseModel):
+    city: str
+    days: int
+
+model = OpenAIChatModel("glyd", provider=OpenAIProvider(base_url="http://127.0.0.1:8000/v1", api_key="none"))
+print(Agent(model, output_type=Weather).run_sync("Three days in Paris: which city, how many days?").output)
+```
+
+**CrewAI** (`pip install crewai`). Say how long the server's context is, since CrewAI takes a model it does not know to have 8,192 tokens. Agents whose tasks
+have `async_execution=True` ask at the same time, and the server runs as many at once as its `--users`:
+
+```python
+import os
+
+os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"  # without these CrewAI reports its use to its makers
+os.environ["CREWAI_TRACING_ENABLED"] = "false"
+
+from crewai import LLM, Agent, Crew, Task
+
+llm = LLM(model="openai/glyd", base_url="http://127.0.0.1:8000/v1", api_key="none", context_window_size=32768)
+reporter = Agent(role="Reporter", goal="Say what is asked", backstory="You are brief.", llm=llm)
+tasks = [Task(description=f"One line about {c}", expected_output="one line", agent=reporter, async_execution=True) for c in ("Paris", "Rome")]
+last = Task(description="Say which of the two is larger", expected_output="one line", agent=reporter, context=tasks)
+print(Crew(agents=[reporter], tasks=[*tasks, last]).kickoff())
+```
+
+CrewAI always leaves the choice of a tool to the model; `additional_params={"extra_body": {"tool_choice": "required"}}` in `LLM(...)` forces a call.
+For a prompt too long for the model CrewAI makes a summary by itself (our checks do not cover that); with `respect_context_window=False` the program ends instead, with
+CrewAI's words (`Context length exceeded`) and not the server's, which are in its log (CrewAI 1.15.56).
+
+**Vercel AI SDK**, from TypeScript (`npm install ai @ai-sdk/openai-compatible zod`):
+
+```ts
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { generateText, Output } from 'ai';
+import { z } from 'zod';
+
+const glyd = createOpenAICompatible({
+  name: 'glyd',
+  baseURL: 'http://127.0.0.1:8000/v1',
+  apiKey: 'none',
+  includeUsage: true, // the counts of a stream
+  supportsStructuredOutputs: true, // a typed object is held to its schema by the server
+});
+
+const { output } = await generateText({
+  model: glyd('glyd'),
+  prompt: 'Three days in Paris: which city, how many days?',
+  output: Output.object({ schema: z.object({ city: z.string(), days: z.number().int() }) }),
+});
+console.log(output);
+```
+
+`createOpenAI({ baseURL, apiKey })` of `@ai-sdk/openai` uses the Responses API, which works too. The SDK does not send a reasoning effort for a model it
+does not know, unless the request's `providerOptions` have `openai: { forceReasoning: true, reasoningEffort: 'none' }`.
+
 With `--tool-strict forced`, the default, a call the framework forces (`tool_choice` naming a function, or `required`) is held to the tool's schema by a grammar: its
 arguments are of the schema's types, enums and bounds, and every key the schema's `required` names is there. A call the model makes of its own accord is read from the model's markup and held to the schema only where the
 tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
 task grows the chat: start the server with a context to fit it (`--context N`, above).
 
+**Errors.** A wrong key (401), a prompt longer than the context (400), a full queue (503) and a key past its rate (429) reach the caller of each of these with the server's
+words and its status, but for the case of CrewAI above. Most of them try a 429 or a 503 again by themselves, a few times, before they say it.
+
+## Gateways: LiteLLM
+
+[LiteLLM](https://docs.litellm.ai)'s proxy puts many models behind one address. Glyd is an `openai/` model in its settings, `config.yaml`:
+
+```yaml
+model_list:
+  - model_name: glyd
+    litellm_params:
+      model: openai/glyd
+      api_base: http://127.0.0.1:8000/v1
+      api_key: os.environ/GLYD_API_KEY   # or none, where the server has no key
+```
+
+```sh
+pip install 'litellm[proxy]'
+export LITELLM_MASTER_KEY=sk-...          # a key you make: the proxy does not start without one
+export LITELLM_LOCAL_MODEL_COST_MAP=True  # its table of prices is not fetched from the Internet
+litellm --config config.yaml --host 127.0.0.1 --port 4000 --telemetry False
+```
+
+Programs then use `http://127.0.0.1:4000/v1` and the proxy's key. Chats, streams, tool calls, JSON schemas, token counts and embeddings (an entry of its own, for a
+server of an embedding model) come through as the server gives them, and its errors with their status and words after LiteLLM's own.
+
+## A coding agent: glyd code
+
+```sh
+cd my-project
+glyd code
+```
+
+opens **Glyd Code**, a coding agent for the terminal, in this folder and already working on a model that runs on this computer. `glyd code qwen3.8:27b` names
+the model; with no name `glyd code` finds one (below).
+
+Glyd Code is based on [OpenCode](https://opencode.ai) (MIT). It is not made by or affiliated with the OpenCode team. It is their program at a fixed version
+with changes of ours, all of them in the folder [`code/`](https://github.com/surya-koritala/Glyd/tree/main/code): our name and colours, what Glyd says of the
+model, folders of its own, and no call to a server that you did not set up.
+
+The releases up to v0.43.0 do not have it.
+
+- **The program.** It is not part of Glyd's own download. The first `glyd code` says how large it is and asks once; it then downloads the one that belongs to
+  this version of Glyd, and checks it as `glyd update` checks a release. `glyd update --glyd-code` does the same with no question. `glyd code --remove` takes it
+  away, and leaves your settings and conversations. Its licences are beside it (`LICENSES.txt`). It has no certificate from Apple or Microsoft yet, so a copy that you
+  download by hand in a browser may be stopped at its first start: [Unsigned downloads](install.md#unsigned-downloads) says how to go on.
+- **The model.** Where a `glyd serve` or the background service runs here already, its model is used. Else the model you name is loaded (and downloaded first,
+  where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which level, and with how much context; the
+  panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
+- **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
+  an agent best first, and asks which. Where there is none, it offers the largest recent model of Glyd's catalog that runs well here and comes within an hour
+  over a line of 100 Mbit/s, and says its name, its licence, how large the download is and about how long it takes on your connection. Where that is more than about
+  five minutes, a small one that is ready sooner is offered beside it; where it is not, a larger one that runs well here too is named. A model runs well where the
+  plan of `glyd fit` has a working pace for it with 32,768 tokens of context, wherever its weights are. It is offered at the highest level that the plan has such a
+  pace for, which its name says: at a higher one, some of its experts may have to be copied to the card as they are needed, and the plan has no speed for that.
+  For a Mac the plan has no speed at all: there a model runs well where what it reads for a token is little beside what the memory of the Mac's chip brings in a second.
+  Nothing is downloaded before you say yes, but for up to 64 MB of the model's file that are read to see how fast the connection is, and not kept.
+- **Part of a model in the computer's memory.** A model with experts can keep some of them there. Where the plan keeps a working pace all the same, `glyd code`
+  loads it so, and says it with the speed that is planned. The plan is made again as the model loads: where it does not keep that pace any more, or
+  whole layers would be there, the model is not loaded, and the screen says why. `GLYD_DEGRADE=yes` takes every such step, and `GLYD_DEGRADE=no` none.
+- **A model of your own folder.** A model is a path only where it is written as one: `glyd code ./NAME`, `../NAME`, `~/models/NAME` or a whole path. Any other
+  word is a model's name, whatever folders are here.
+- **More than one window.** A second `glyd code`, in another folder or terminal, works on the model that the first one loaded. It stays until the last of them is
+  closed. A window opened with `--context N` has a server of its own.
+- **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
+  Where a `glyd serve` of yours answers, its one model is the list.
+- **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
+  the size of its download. Choosing one says its licence, where it runs, where it is kept and about how long it takes, and asks. The screen then shows how far
+  the download is, and the model is loaded when it is here. A download that you stop is kept as far as it came, and goes on from there the next time.
+- **No room for it.** Where another model of yours holds the memory, `glyd code` says which one, how much it holds and what lets go of it, and offers to work on that
+  one instead.
+- **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it
+  again.
+- **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
+  them at the same level. `--context N` sets it. Before the window is full, the history so far is shortened to a summary, and what is not in the summary is
+  forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
+- **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
+  a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. The list of providers to connect
+  (`/connect`, and Providers in the page's settings) has those alone that you have set up, by naming them in the settings below. An agent that a project adds and
+  gives another model keeps that model, so work handed to it goes to that model's provider; the two agents Glyd Code starts with, `build` and `plan`, work on
+  Glyd's model whatever a project's settings say.
+- **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
+  where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
+  begins as the model's template has it.
+- **Tokens per second.** The line under an answer can say how fast it was written. It does so once you turn it on: `/settings`, *Session*, *TPS* in the terminal, and
+  *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
+- **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
+  was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
+- **Its settings** are in `~/.config/glyd/code`, its conversations in `~/.local/share/glyd/code`. An OpenCode that you have installed is not touched, and touches
+  nothing of it. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
+- **Its own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen, `glyd code -- mcp list`. Words that would
+  replace the model, the server or the folder are refused before anything is loaded.
+- **In the browser.** `glyd code MODEL --web` opens the same agent on a page in your browser, with the same folder, model and conversations. The page is on this
+  computer alone, at an address of its own on a free port, behind a password made for that start. The link that opens it signs you in once, within five minutes, so
+  there is nothing to log in to. The browser is told to refuse every address but the page's own. Ctrl-C in the terminal ends it.
+- **Going on with a conversation.** When Glyd Code ends, it prints the command that opens the conversation again, such as `glyd code MODEL -- --session ID`.
+  Another day, or after a restart of the computer, `glyd code -- --continue` opens the last one of this folder, and `/sessions` in the agent lists them all.
+- **Not in it.** OpenCode can also drive Claude Code through Anthropic's Claude Agent SDK. The licence of that SDK does not let us pass it on, so this part is
+  left out.
+
+`--dir FOLDER` works in another folder.
+
+### With an OpenCode of your own
+
+Where you say no to the download and [OpenCode](https://opencode.ai) 2 or later is installed here, `glyd code` opens that instead, now and from then on. It does the same
+where nobody is there to ask. `--web` then opens OpenCode's own page.
+
+Glyd's settings are given to that one start of OpenCode, in its environment. No file of yours is changed, and your other providers stay in its list of models. Its
+free cloud models are hidden for that start. When it ends, `glyd code` prints the command that goes on with the conversation on Glyd's model. (OpenCode's own line
+for it, `opencode -s ID`, opens it with your own settings.) Another server that you trust can be put in OpenCode's own settings: `glyd connect opencode` prints them.
+
 ## Coding agents
 
 An agent sends its instructions and every tool's schema with each request: Claude Code's are about 11,800 tokens before the task's first word, so start
 the server with room for them and the work (`glyd serve MODEL --context 65536`). Each agent below was run against a server through a task that takes
-tool calls (read a file, write another, say what was in it); the model's words decide how well it works, so give it a model that calls tools.
+tool calls; the model's words decide how well it works, so give it a model that calls tools.
 
 **Claude Code.** `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=none claude`. Add `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` so that it
-does not call its maker's other services. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
+does not call its maker's other services. It takes the context of a model it does not know for 1M tokens: `CLAUDE_CODE_MAX_CONTEXT_TOKENS` gives it the server's
+`--context`, and `glyd connect claude` prints it, so that a long session is shortened in time. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
+Before its system prompt Claude Code writes a line for its own provider, `x-anthropic-billing-header:` and a list of `cc_NAME=VALUE;`, which is another in each
+session. The server leaves out exactly this line, and only where it stands at the very start of the system prompt, so that a new session finds the instructions
+and tools of the last one already read. No other word of a prompt is changed for this: a line that is not of this form is read as it was sent.
+What Claude Code says of its surroundings (the folder, the shell, the date) comes as a system message behind your first words, and is read there; a model whose
+chat template takes a system message only at the start reads it at the end of your turn.
 
 **Continue** (its editor extension and its command line `cn`, `npm i -g @continuedev/cli`). Both read `~/.continue/config.yaml`, which `glyd connect continue`
 prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --auto` runs one task with its tools allowed; each session is kept in
 `~/.continue/sessions/`.
 
-**Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). Give it the server as a custom
-provider in `~/.hermes/config.yaml`:
+**OpenCode** (`curl -fsSL https://opencode.ai/v2/install | bash`). `glyd code` opens it with nothing to set up (above); `glyd connect opencode` prints the
+settings for `~/.config/opencode/opencode.json`, for a session you start yourself. `opencode run --standalone --auto "TASK"` runs one task with its tools allowed.
 
-```yaml
-model:
-  provider: custom
-  default: glyd
-  base_url: http://127.0.0.1:8000/v1
-  api_key: none
-  context_length: 65536
-  max_tokens: 8192
-```
+**Codex CLI** (`npm i -g @openai/codex`). `glyd connect codex --write` makes a profile of its own, `~/.codex/glyd.config.toml`, and `codex --profile glyd` starts on it;
+your own `config.toml` is left as it is. It talks to the Responses API. Its search of the web is OpenAI's and runs on their servers, so the profile turns it off.
+`codex exec --profile glyd "TASK"` runs one task.
 
-`context_length` is the server's `--context`. Set `max_tokens` too: without it Hermes asks for the whole context as its reply, and the server refuses a
-request whose prompt and reply cannot both fit ("Context length exceeded" in Hermes's words). `hermes chat -q "TASK" -Q -t file` runs one task with its file
-tools. At its first run it downloads a command scanner of its own into `~/.hermes/bin`.
+**Qwen Code** (`npm i -g @qwen-code/qwen-code`), **Kilo Code** (`npm i -g @kilocode/cli`), **Pi** (`npm i -g @earendil-works/pi-coding-agent`) and **Goose**: `glyd connect TOOL --write`,
+then the line it prints. For one task without questions: `qwen -y "TASK"`, `kilo run --auto "TASK"`, `pi -p "TASK"`, and `goose run --with-builtin developer -t "TASK"` with
+`GOOSE_MODE=auto`.
+
+**Cline** (`npm i -g cline`). `glyd connect cline` prints the `cline auth` line that puts the server into its settings. `cline "TASK"` runs one task; in a folder it has not been
+told to trust it needs `CLINE_TRUST_WORKSPACE=1`.
+
+**aider** (`aider-chat`). It takes the server from two variables and edits the files you name; `--test-cmd "CMD" --auto-test` has it run your tests after each edit. It shortens the history of a model that it does not know early, with a
+request of its own each time: the line that `glyd connect aider` prints has `--max-chat-history-tokens` for the server's context.
+
+**Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). `glyd connect hermes` prints its
+`~/.hermes/config.yaml`, with the server as a custom provider. `context_length` there is the server's `--context`. `max_tokens` is set too: without it Hermes asks for the whole
+context as its reply, and the server refuses a request whose prompt and reply cannot both fit ("Context length exceeded" in Hermes's words). `hermes chat -q "TASK" -Q -t file`
+runs one task with its file tools. At its first run it downloads a command scanner of its own into `~/.hermes/bin`.
 
 **Reasoning efforts.** A client may send any of OpenAI's efforts (`reasoning_effort`, or the Responses API's `reasoning.effort`) to a model whose template
 takes others: the server gives each the nearest the template takes (Qwen4's takes `low`, `high` and `xhigh`: `none` and `minimal` are thinking off, `medium`
 is `high`, `max` is `xhigh`). `--reasoning-effort-map` changes it effort by effort (the API reference, The chat template's arguments).
 
+## What works
+
+Each row is a real run on the day it names, against `glyd serve` with a context of 65,536 tokens; its record is linked below. A newer version of a tool may behave otherwise.
+
+**Mends a project.** The agent is given a small project whose tests fail for two faults in two files. It has to run the tests, find the faults, mend them and run the
+tests again until they pass; a check then runs the tests itself and sees that the agent left them as they were.
+
+| Tool | Version | Ran on | Set up with |
+| :--- | :--- | :--- | :--- |
+| Codex CLI | 0.180.0 | 2026-12-29 | `glyd connect codex --write` |
+| Cline (command line) | 3.0.77 | 2026-12-29 | `glyd connect cline` |
+| Qwen Code | 0.34.0 | 2026-12-29 | `glyd connect qwen-code --write` |
+| Kilo Code (command line) | 7.11.3 | 2026-12-29 | `glyd connect kilo --write` |
+| OpenCode | 2.6.7 | 2026-12-29 | `glyd connect opencode --write` |
+| Pi | 1.12.0 | 2026-12-29 | `glyd connect pi --write` |
+| Goose | 1.64.0 | 2026-12-29 | `glyd connect goose --write` |
+| Hermes Agent | 0.19.0 | 2026-12-29 | `glyd connect hermes --write` |
+| aider | 0.86.2 | 2026-12-29 | `glyd connect aider` |
+| mini-swe-agent | 3.1.0 | 2026-12-29 | its own settings, for an OpenAI base URL |
+| gptme | 0.41.1 | 2026-12-29 | its own settings, for an OpenAI base URL |
+| Mistral Vibe | 3.2.9 | 2026-12-29 | its own settings, for an OpenAI base URL |
+
+**Reads a file and writes another.** A shorter task: a word is read from one file, written alone into a second one and said in the reply.
+
+| Tool | Version | Ran on | Set up with |
+| :--- | :--- | :--- | :--- |
+| Claude Code | 2.1.337 | 2026-12-10 | `glyd connect claude` |
+| Continue's `cn` | 1.5.47 | 2026-12-10 | `glyd connect continue` |
+
+**Chats.** Two turns, with streaming; the second asks for what the first one said.
+
+| Tool | Version | Ran on | Set up with |
+| :--- | :--- | :--- | :--- |
+| Open WebUI, through each of its two connections | 0.13.4 | 2026-12-29 | `glyd connect open-webui` |
+| AnythingLLM | 1.21.0 | 2026-12-29 | its Generic OpenAI provider |
+| `llm` (command line) | 0.38 | 2026-12-29 | an entry in its `extra-openai-models.yaml` |
+
+The records: [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) (a Nemotron model at wren on a 16 GB card) and
+[2026-12-10](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients) (a Qwen model at wren on a 24 GB card). All of them ran on Linux.
+
+## Coding agents at a longer task
+
+One task for every agent, against a server with a context of 65,536 tokens on a 16 GB card, on 2026-12-29: a project of eight small files whose test stops at the first of seven
+faults, each behind the last, and at a function that is still to be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be
+told twice to go on. A check then runs the test itself, and sees that the agent ran it and left it as it was.
+
+The agents did it on a dense Nemotron model (penguin) and on a Nemotron mixture of experts (wren); Kilo Code and Pi have run on the second alone. A cell has the requests it took and the share of its prompts, after the first,
+that the server had in its cache; the last column is that share for one more question in the same session, taken up again by a new start of the agent.
+
+| Agent | Version | Dense | Mixture of experts | Taken up again (dense, experts) |
+| :--- | :--- | :--- | :--- | :--- |
+| OpenCode | 2.7.0 | 23, 96% | 27, 96% | 0%, 28% |
+| Cline (command line) | 3.0.77 | 40, 98% | 32, 97% | -, - |
+| OpenHands (command line) | 1.16.0 | 26, 98% | 34, 93% | 99%, 94% |
+| Goose | 1.64.0 | 30, 98% | 37, 99% | 0%, 24% |
+| Codex CLI | 0.180.0 | 24, 97% | 36, 92% | 99%, 92% |
+| aider | 0.86.2 | 14, 14% | 4, 0% | 22%, 0% |
+| Claude Code | 2.1.358 | 28, 98% | 27, 93% | 99%, 96% |
+| Continue's `cn` | 1.5.47 | 28, 86% | 36, 84% | 2%, 0% |
+| Hermes Agent | 0.19.0 | 32, 98% | 46, 95% | 78%, 87% |
+| Qwen Code | 0.34.0 | 26, 98% | 44, 95% | 0%, 68% |
+| Kilo Code (command line) | 7.11.3 | not run | 26, 99% | -, 60% |
+| Pi | 1.12.0 | not run | 46, 98% | -, 0% |
+
+Whether a session that is taken up again is found depends on the agent and the model. Some agents send the model's earlier thoughts back with each turn, and these models' templates
+leave them out once a new question comes, so the prompt changes from there on. aider sends its files anew in each request. Cline 3.0.77 takes a session up again in a terminal's
+window alone, so it was not asked. OpenHands was installed from its own release: from PyPI, 1.16.0 does not start, since `authlib`, which it imports, is not installed with it.
+
+The [record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) has every run, prompt by prompt. To run it on your model:
+`tests/clients/agents_check.sh http://127.0.0.1:8000 --glyd "$(command -v glyd)" --only opencode,codex`, against a server started with `GLYD_ENGINE_CACHED_USAGE=1`, on Linux with
+Docker.
+
 ## What is checked
 
 The clients are checked in [tests/clients/](https://github.com/surya-koritala/Glyd/tree/main/tests/clients): `run.sh URL [KEY]`
 runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks, each with the newest release of its library, against a
-running server; `agents_check.sh URL` runs Claude Code, Continue's `cn` and Hermes Agent, each in a throwaway environment, through the task above and
-checks the file each wrote, its reply and its record of the session; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
-called through each of its connections. All of them ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
+running server; `agents_check.sh URL --glyd PATH` runs twelve coding agents, each in a throwaway environment, through the longer task above; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
+called through each of its connections. `run.sh`'s checks and Open WebUI's ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
 ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients)). Open WebUI runs a tool and asks for the
 reply in a chat of its own page; to a caller of its API it hands the model's call, which is what the check sees.
 

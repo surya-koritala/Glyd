@@ -122,6 +122,24 @@ pub fn meminfo() -> Option<String> {
     std::fs::read_to_string("/proc/meminfo").ok()
 }
 
+/// What all programs together may commit on Windows, RAM and page file (its commit limit; a job's, where this process is in one with less), and what is free of it, in
+/// bytes. None on another system, or where Windows does not say.
+pub fn commit() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    return win::commit();
+    #[cfg(not(windows))]
+    None
+}
+
+/// The page files as Windows' settings have them, a line each (`room::page_file` reads them); none: there is no page file. None on another system, or where
+/// the setting cannot be read.
+pub fn page_files() -> Option<Vec<String>> {
+    #[cfg(windows)]
+    return win::page_files();
+    #[cfg(not(windows))]
+    None
+}
+
 /// The processor's name: /proc/cpuinfo's on Linux (`cpu_of`), machdep.cpu.brand_string on macOS, the registry's ProcessorNameString on Windows. None where
 /// the system does not say.
 pub fn cpu_name() -> Option<String> {
@@ -341,6 +359,70 @@ pub fn drop_cached(f: &std::fs::File, offset: u64, len: u64) {
     let _ = (f, offset, len);
 }
 
+/// `c` started with the listener `l` open in it too: as long as it runs, no other program can have `l`'s port, whatever becomes of this process. (It is not told of
+/// it; a program does not close what it does not know. `c` is started once.)
+#[cfg(unix)]
+pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    extern "C" {
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+    let fd = l.as_raw_fd();
+    // SAFETY: between the fork and the exec only fcntl is called, which may be there; F_SETFD (2) with no flag keeps the descriptor, open here until after the
+    // start, across the exec.
+    unsafe {
+        c.pre_exec(move || match fcntl(fd, 2, 0i32) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    c.spawn()
+}
+
+#[cfg(windows)]
+pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
+    win::inherited(std::os::windows::io::AsRawSocket::as_raw_socket(l) as *mut std::ffi::c_void, || c.spawn())
+}
+
+/// The number `l` has in a program that `spawn_holding` started with it.
+pub fn number_of(l: &std::net::TcpListener) -> u64 {
+    #[cfg(unix)]
+    let n = std::os::fd::AsRawFd::as_raw_fd(l) as u64;
+    #[cfg(windows)]
+    let n = std::os::windows::io::AsRawSocket::as_raw_socket(l);
+    #[cfg(not(any(unix, windows)))]
+    let n = {
+        let _ = l;
+        0
+    };
+    n
+}
+
+/// The listener of the number `n` that this process was started with (`spawn_holding`, `number_of`).
+#[cfg(any(unix, windows))]
+pub fn listener_of(n: u64) -> std::net::TcpListener {
+    // SAFETY: the number is of a listener this process was given for this one use; nothing else here has it.
+    #[cfg(unix)]
+    return unsafe { std::os::fd::FromRawFd::from_raw_fd(n as i32) };
+    #[cfg(windows)]
+    {
+        // (Windows' sockets are started for a process by the first one std makes)
+        let _ = std::net::TcpListener::bind("127.0.0.1:0");
+        // SAFETY: as above.
+        unsafe { std::os::windows::io::FromRawSocket::from_raw_socket(n) }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn listener_of(_n: u64) -> std::net::TcpListener {
+    unreachable!("no program is started here")
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_holding(c: &mut std::process::Command, _l: &std::net::TcpListener) -> std::io::Result<std::process::Child> {
+    c.spawn()
+}
+
 #[cfg(unix)]
 mod unix {
     use std::ffi::c_void;
@@ -473,6 +555,8 @@ pub mod win {
             overlapped: *mut c_void,
         ) -> i32;
         fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut [usize; 10], bytes: u32) -> i32;
+        fn VirtualAlloc(address: *mut c_void, bytes: usize, kind: u32, protect: u32) -> *mut c_void;
+        fn VirtualFree(address: *mut c_void, bytes: usize, kind: u32) -> i32;
         fn VirtualLock(address: *const c_void, bytes: usize) -> i32;
         fn VirtualUnlock(address: *const c_void, bytes: usize) -> i32;
         fn GetProcessWorkingSetSize(process: *mut c_void, min: *mut usize, max: *mut usize) -> i32;
@@ -700,6 +784,19 @@ pub mod win {
         out
     }
 
+    /// `spawn` run while `handle` is one that a process started now gets too.
+    pub fn inherited<T>(handle: *mut c_void, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // SAFETY: a handle of this process's own, open here until after the start; the call changes a flag of it.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let out = spawn();
+        // SAFETY: as above.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        out
+    }
+
     /// The file marked sparse (FSCTL_SET_SPARSE); a refusal leaves it as it was, only slower to fill out of order.
     pub fn set_sparse(f: &std::fs::File) {
         use std::os::windows::io::AsRawHandle;
@@ -753,6 +850,15 @@ pub mod win {
 
     /// Physical memory: the total and what is available, in bytes.
     pub fn memory() -> Option<(u64, u64)> {
+        status().map(|s| (s.total_phys, s.avail_phys))
+    }
+
+    /// The commit limit and what is free of it, in bytes (the call names them after the page file; they are RAM and page file together).
+    pub fn commit() -> Option<(u64, u64)> {
+        status().map(|s| (s.total_page_file, s.avail_page_file))
+    }
+
+    fn status() -> Option<MemoryStatusEx> {
         let mut s = MemoryStatusEx {
             length: std::mem::size_of::<MemoryStatusEx>() as u32,
             load: 0,
@@ -765,7 +871,76 @@ pub mod win {
             avail_extended_virtual: 0,
         };
         // SAFETY: a struct of the size its length says.
-        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some((s.total_phys, s.avail_phys))
+        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s)
+    }
+
+    /// Memory committed and never touched, in blocks (src/room.rs): it counts in the commit charge and takes no RAM. Dropped, all of it is given back.
+    pub struct Committed(Vec<(*mut c_void, usize)>);
+
+    impl Committed {
+        /// None held yet, with the list's own room for `blocks` of them (the list is not to grow while memory is short).
+        pub fn with_room_for(blocks: usize) -> Committed {
+            Committed(Vec::with_capacity(blocks))
+        }
+
+        /// A block of `bytes` more: whether Windows gave it.
+        pub fn take(&mut self, bytes: usize) -> bool {
+            const COMMIT_AND_RESERVE: u32 = 0x1000 | 0x2000;
+            const PAGE_READWRITE: u32 = 0x04;
+            // SAFETY: a new range of the system's choosing, which nothing reads or writes; null where it is refused.
+            let p = unsafe { VirtualAlloc(std::ptr::null_mut(), bytes, COMMIT_AND_RESERVE, PAGE_READWRITE) };
+            if !p.is_null() {
+                self.0.push((p, bytes));
+            }
+            !p.is_null()
+        }
+
+        /// The last block given back: its bytes; 0 where none is held.
+        pub fn give(&mut self) -> usize {
+            const RELEASE: u32 = 0x8000;
+            let Some((p, bytes)) = self.0.pop() else { return 0 };
+            // SAFETY: a range `take` was given, released once and whole (the size is then 0, as the call asks).
+            unsafe { VirtualFree(p, 0, RELEASE) };
+            bytes
+        }
+    }
+
+    impl Drop for Committed {
+        fn drop(&mut self) {
+            while self.give() > 0 {}
+        }
+    }
+
+    /// The registry's PagingFiles (HKLM's `SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management`), its lines.
+    pub fn page_files() -> Option<Vec<String>> {
+        const LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+        const LINES_ONLY: u32 = 0x20; // (RRF_RT_REG_MULTI_SZ)
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (sub, value) = (wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"), wide("PagingFiles"));
+        let mut text = [0u16; 2048];
+        let mut bytes = std::mem::size_of_val(&text) as u32;
+        // SAFETY: two NUL-terminated names and a buffer of the bytes said; the call writes at most those.
+        let r = unsafe {
+            RegGetValueW(LOCAL_MACHINE, sub.as_ptr(), value.as_ptr(), LINES_ONLY, std::ptr::null_mut(), text.as_mut_ptr() as *mut c_void, &mut bytes)
+        };
+        let said = &text[..(bytes as usize / 2).min(text.len())];
+        (r == 0).then(|| said.split(|&c| c == 0).map(|l| String::from_utf16_lossy(l).trim().to_string()).filter(|l| !l.is_empty()).collect())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    /// Windows says its commit limit, no less than what is free of it; blocks are taken and given back, and more than any computer has is refused; the page
+    /// files' setting is read.
+    #[test]
+    fn windows_says_and_gives_what_programs_may_commit() {
+        let (limit, left) = super::commit().expect("the commit limit");
+        assert!(limit >= 1 << 30 && left <= limit, "{limit} {left}");
+        let mut c = super::win::Committed::with_room_for(2);
+        assert!(c.take(1 << 20) && c.take(2 << 20) && !c.take(1 << 46));
+        assert_eq!((c.give(), c.give(), c.give()), (2 << 20, 1 << 20, 0));
+        let files = super::page_files().expect("the setting");
+        println!("{files:?}: {:?}", crate::room::page_file(&files));
     }
 }
 

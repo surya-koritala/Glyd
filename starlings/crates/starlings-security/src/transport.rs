@@ -1,4 +1,4 @@
-use crate::{Error, Identity, Result, Trust, enrollment::Member};
+use crate::{Error, Identity, Result, Trust, enrollment::Member, presence::End};
 use rcgen::PublicKeyData;
 use rustls::{
     ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
@@ -17,7 +17,7 @@ use std::{
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// Inside one frame, a passed membership check is reused this long; revocation by this
 /// process also shuts the socket at once (`State::reconcile`).
-const RECHECK: Duration = Duration::from_millis(10);
+pub(crate) const RECHECK: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     Control,
@@ -260,7 +260,13 @@ impl PeerStream {
         if self.failed {
             return Err(Error::Expired);
         }
-        let deadline = deadline.min(Instant::now() + TIMEOUT);
+        self.frame(deadline.min(Instant::now() + TIMEOUT), operation)
+    }
+    fn frame<T>(
+        &mut self,
+        deadline: Instant,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.frame_deadline = Some(deadline);
         self.checked = None;
         let result = frame_operation(deadline, Instant::now, || operation(self));
@@ -279,18 +285,52 @@ impl PeerStream {
         deadline: Instant,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.with_grant(admission, |io| io.frame_until(deadline, operation))
+    }
+    fn with_grant<T>(
+        &mut self,
+        admission: &crate::DataAdmission<'_>,
+        frame: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let Some(grant) = admission.transport_grant() else {
-            return self.frame_until(deadline, operation);
+            return frame(self);
         };
         if !grant.same(self.stage_grant()?) {
             return Err(Error::Denied);
         }
         let old = std::mem::replace(&mut self.policy, PeerPolicy::Stage(grant.clone()));
         let old_socket = self.wire.socket.stage.replace(grant);
-        let result = self.frame_until(deadline, operation);
+        let result = frame(self);
         self.policy = old;
         self.wire.socket.stage = old_socket;
         result
+    }
+    /// `admitted_frame` for a frame that may be long in coming: up to `wait` until its first bytes
+    /// are here, on the socket itself, and from then a frame's usual time for all of it. Gives
+    /// that later deadline too.
+    pub(crate) fn awaited_frame<T>(
+        &mut self,
+        admission: &crate::DataAdmission<'_>,
+        wait: Instant,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Instant)> {
+        let operation = |io: &mut Self| {
+            let value = operation(io)?;
+            let by = io.frame_deadline.ok_or(Error::Expired)?;
+            if Instant::now() >= by {
+                return Err(Error::Expired);
+            }
+            Ok((value, by))
+        };
+        self.with_grant(admission, |io| {
+            if io.failed {
+                return Err(Error::Expired);
+            }
+            io.wire.socket.first = Some(TIMEOUT);
+            let result = io.frame(wait, operation);
+            io.wire.socket.first = None;
+            result
+        })
     }
     #[cfg(test)]
     pub(crate) fn io_deadline(&self) -> Instant {
@@ -343,6 +383,10 @@ impl Read for PeerStream {
         self.check_io()?;
         self.operation_deadline();
         let result = self.wire.read(bytes).map_err(redacted_io);
+        if let Some(deadline) = &mut self.frame_deadline {
+            // (`awaited_frame`: sooner once the first bytes are here)
+            *deadline = self.wire.socket.deadline;
+        }
         if self.check_io().is_err() {
             bytes.fill(0);
             return Err(io::Error::new(
@@ -426,21 +470,7 @@ pub(crate) fn client_until(
         socket = crate::reconnect::client(socket, local, expected.node, deadline)
             .inspect_err(|e| crate::registry_failure("client_proof", e))?;
     }
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots(&trust.ca)?);
-    let mut config = if let Some(identity) = local {
-        builder.with_client_auth_cert(
-            vec![identity.member.certificate.clone().into()],
-            PrivatePkcs8KeyDer::from(identity.key.serialize_der()).into(),
-        )?
-    } else {
-        builder.with_no_client_auth()
-    };
-    config.resumption = Resumption::disabled();
-    config.enable_early_data = false;
-    config.alpn_protocols = vec![alpn.to_vec()];
+    let config = client_config(trust, local, alpn)?;
     let name = ServerName::try_from(expected.name()).map_err(|_| Error::Invalid)?;
     let wire = Wire::handshake_until(
         Connection::Client(ClientConnection::new(Arc::new(config), name)?),
@@ -463,6 +493,29 @@ pub(crate) fn client_until(
         return Err(Error::Denied);
     }
     Ok(wire)
+}
+/// How a client with `local`'s certificate, or with none, makes its handshake.
+pub(crate) fn client_config(
+    trust: &Trust,
+    local: Option<&Identity>,
+    alpn: &[u8],
+) -> Result<ClientConfig> {
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots(&trust.ca)?);
+    let mut config = if let Some(identity) = local {
+        builder.with_client_auth_cert(
+            vec![identity.member.certificate.clone().into()],
+            PrivatePkcs8KeyDer::from(identity.key.serialize_der()).into(),
+        )?
+    } else {
+        builder.with_no_client_auth()
+    };
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Ok(config)
 }
 pub(crate) fn server_until(
     socket: TcpStream,
@@ -620,7 +673,7 @@ pub(crate) struct Wire {
     socket: DeadlineSocket,
 }
 impl Wire {
-    fn handshake_until(
+    pub(crate) fn handshake_until(
         connection: Connection,
         socket: TcpStream,
         alpn: &[u8],
@@ -649,6 +702,7 @@ impl Wire {
             deadline: handshake_by.min(deadline),
             handshake_bytes: Some(128 * 1024),
             stage: None,
+            first: None,
         };
         connection.set_buffer_limit(Some(64 * 1024));
         connection.complete_io(&mut socket)?;
@@ -686,6 +740,72 @@ impl Wire {
     pub fn reset_deadline(&mut self) {
         self.socket.deadline = Instant::now() + TIMEOUT;
     }
+    /// Whether something is to be read, the peer's end included: at once where it is here, else as
+    /// it comes within `wait`.
+    pub(crate) fn waits(&mut self, wait: Duration) -> Result<bool> {
+        if self
+            .connection
+            .process_new_packets()?
+            .plaintext_bytes_to_read()
+            > 0
+        {
+            return Ok(true);
+        }
+        let socket = &self.socket.socket;
+        // (a timeout of none at all would be no timeout)
+        socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        match socket.peek(&mut [0]) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// What the other side does with its turn within `wait`.
+    pub(crate) fn turn(&mut self, wait: Duration) -> Turn {
+        let until = Instant::now() + wait;
+        loop {
+            match self
+                .connection
+                .process_new_packets()
+                .map(|s| s.plaintext_bytes_to_read())
+            {
+                Ok(0) => (),
+                Ok(_) => return Turn::Taken,
+                Err(_) => return Turn::Over(End::Closed),
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Turn::Waits;
+            }
+            let socket = &self.socket.socket;
+            if socket.set_read_timeout(Some(left)).is_err() {
+                return Turn::Over(End::Lost);
+            }
+            match socket.peek(&mut [0]) {
+                Ok(0) => return Turn::Over(End::Closed),
+                Ok(_) => return Turn::Taken,
+                Err(e) => match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => (),
+                    // (the system's own asking in vain, `keep_alive`, has this name as well, and
+                    // on Windows the wait set above does: that one is over by now)
+                    io::ErrorKind::TimedOut if Instant::now() >= until => (),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                        return Turn::Over(End::Closed);
+                    }
+                    _ => return Turn::Over(End::Lost),
+                },
+            }
+        }
+    }
     /// Says that nothing more comes, so that the peer's read ends (Ok(0)) and is not cut.
     pub(crate) fn finish(&mut self) -> Result<()> {
         match &mut self.connection {
@@ -695,13 +815,25 @@ impl Wire {
         Ok(self.flush()?)
     }
 }
+/// What a peer does whose turn it is (`Wire::turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// Something of it is here to be read.
+    Taken,
+    /// Nothing yet, over a connection that is open.
+    Waits,
+    Over(End),
+}
 impl Read for Wire {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.socket.remaining()?;
-        match &mut self.connection {
+        let count = match &mut self.connection {
             Connection::Client(conn) => rustls::Stream::new(conn, &mut self.socket).read(bytes),
             Connection::Server(conn) => rustls::Stream::new(conn, &mut self.socket).read(bytes),
-        }
+        }?;
+        // (what the last read of the socket brought along is not read from it again)
+        self.socket.begun(count);
+        Ok(count)
     }
 }
 impl Write for Wire {
@@ -725,8 +857,18 @@ pub(crate) struct DeadlineSocket {
     pub(crate) deadline: Instant,
     pub(crate) handshake_bytes: Option<usize>,
     pub(crate) stage: Option<crate::StageGrant>,
+    /// While a frame is waited for: the time all of it has once its first bytes are here.
+    pub(crate) first: Option<Duration>,
 }
 impl DeadlineSocket {
+    /// `count` bytes came: where they are the first of a frame waited for, its time begins.
+    fn begun(&mut self, count: usize) {
+        if count > 0
+            && let Some(time) = self.first.take()
+        {
+            self.deadline = self.deadline.min(Instant::now() + time);
+        }
+    }
     fn wait_budget(&self) -> io::Result<Duration> {
         let remaining = self.remaining()?;
         let Some(grant) = &self.stage else {
@@ -771,6 +913,7 @@ impl Read for DeadlineSocket {
                 result => break result?,
             }
         };
+        self.begun(count);
         if let Some(left) = &mut self.handshake_bytes {
             *left -= count;
         }
@@ -886,6 +1029,7 @@ mod limits_tests {
             deadline: Instant::now() + Duration::from_millis(100),
             handshake_bytes: Some(8),
             stage: None,
+            first: None,
         };
         client.write_all(&[0; 16]).unwrap();
         let mut bytes = [0; 16];
@@ -992,5 +1136,166 @@ mod limits_tests {
             client.join().unwrap();
         });
         assert_eq!(budget.usage().unwrap().connections, 0);
+    }
+    /// A member of the cluster connects as often as it has something to ask: 40 times within one second at one port.
+    #[test]
+    fn a_member_connects_forty_times_a_second() {
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "often");
+        let trust = authority.trust().unwrap();
+        let budget = ListenerBudget::default();
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.one_second();
+        for n in 1..=40 {
+            let taken = thread::scope(|s| {
+                let port = s.spawn(|| {
+                    let incoming = listener.accept()?;
+                    incoming.authenticate(&authority.identity, &trust, Channel::Control)
+                });
+                let made = PeerStream::connect(
+                    TcpStream::connect(address).unwrap(),
+                    &worker,
+                    &trust,
+                    authority.identity.node(),
+                    Channel::Control,
+                );
+                port.join().unwrap().and(made).map(|_| ())
+            });
+            assert_eq!(taken, Ok(()), "connection {n} of a second");
+        }
+    }
+    /// Requests of sixteen members' clients that arrive at one moment at the port where members ask, from an address the port knows, each
+    /// handshake on a thread of its own as a coordinator makes them: eight begin before the first has ended, the others wait for their
+    /// places, none is dropped.
+    #[test]
+    fn sixteen_members_that_ask_together_are_all_heard() {
+        const TOGETHER: usize = 16;
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "together");
+        let trust = authority.trust().unwrap();
+        let budget = ListenerBudget::with_share(2 * TOGETHER);
+        let listener = PeerListener::bind("127.0.0.1:0".parse().unwrap(), budget.clone()).unwrap();
+        let address = listener.local_addr().unwrap();
+        budget.one_second();
+        budget.know(address.ip());
+        let arrived = std::sync::Barrier::new(TOGETHER + 1);
+        thread::scope(|threads| {
+            let ask = || {
+                let socket = TcpStream::connect(address).unwrap();
+                arrived.wait();
+                let node = authority.identity.node();
+                PeerStream::connect(socket, &worker, &trust, node, Channel::Api).is_ok()
+            };
+            let asked: Vec<_> = (0..TOGETHER).map(|_| threads.spawn(ask)).collect();
+            arrived.wait();
+            let (mut taken, mut dropped) = (Vec::new(), 0);
+            let mut take = |taken: &mut Vec<_>| match listener.try_accept() {
+                Ok(Some(incoming)) => taken.push(incoming),
+                Ok(None) => thread::sleep(Duration::from_millis(1)),
+                Err(_) => dropped += 1,
+            };
+            let until = Instant::now() + Duration::from_secs(5);
+            while taken.len() < crate::listener::MAX_HANDSHAKES && Instant::now() < until {
+                take(&mut taken);
+            }
+            // (none of the eight has ended: the next ones wait)
+            (0..20).for_each(|_| take(&mut taken));
+            let in_progress = taken.len();
+            let hear = |incoming: crate::IncomingPeer| {
+                threads.spawn(|| incoming.authenticate(&authority.identity, &trust, Channel::Api))
+            };
+            let mut heard: Vec<_> = taken.drain(..).map(hear).collect();
+            while heard.len() < TOGETHER && Instant::now() < until {
+                take(&mut taken);
+                heard.extend(taken.drain(..).map(hear));
+            }
+            let heard: Vec<_> = heard.into_iter().map(|h| h.join().unwrap()).collect();
+            let heard = heard.iter().filter(|h| h.is_ok()).count();
+            let asked = asked.into_iter().map(|a| a.join().unwrap());
+            assert_eq!(
+                (in_progress, dropped, heard, asked.filter(|a| *a).count()),
+                (crate::listener::MAX_HANDSHAKES, 0, TOGETHER, TOGETHER),
+                "in progress before the first ends, dropped, heard, answered"
+            );
+        });
+    }
+    /// Two hundred connections from one address that say nothing, or no more than their first byte, and then a member at another address,
+    /// whose own is known to the port or not yet: it is heard within a second.
+    #[cfg(unix)]
+    #[test]
+    fn a_member_is_heard_within_a_second_beside_two_hundred_connections_from_elsewhere() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// The port's thread ends where the test does, by a failure too.
+        struct Ends<'a>(&'a AtomicBool);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (_temp, _, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, crate::Role::Worker, "beside");
+        let trust = authority.trust().unwrap();
+        for (said, known) in [(0, false), (0, true), (1, false), (1, true)] {
+            let budget = ListenerBudget::with_share(crate::listener::MAX_CONNECTIONS);
+            // (one port for both kinds of address, the machine's own two)
+            let listener = PeerListener::bind("[::]:0".parse().unwrap(), budget.clone()).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let [elsewhere, member] =
+                ["127.0.0.1", "::1"].map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), port));
+            let ended = AtomicBool::new(false);
+            thread::scope(|threads| {
+                let ends = Ends(&ended);
+                threads.spawn(|| {
+                    while !ended.load(Ordering::Relaxed) {
+                        match listener.try_accept() {
+                            Ok(Some(incoming)) => {
+                                threads.spawn(|| {
+                                    let _ = incoming
+                                        .authenticate(&authority.identity, &trust, Channel::Api)
+                                        .map(|mut s| s.receive_record::<bool>());
+                                });
+                            }
+                            _ => thread::sleep(Duration::from_millis(1)),
+                        }
+                    }
+                });
+                let ask = || {
+                    let node = authority.identity.node();
+                    let socket = TcpStream::connect(member).unwrap();
+                    PeerStream::connect(socket, &worker, &trust, node, Channel::Api)
+                };
+                if known {
+                    let first = ask().unwrap();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !budget.knows(member.ip()) && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(budget.knows(member.ip()), "a member's address is not known");
+                    drop(first);
+                }
+                let others: Vec<_> = (0..200)
+                    .map(|_| {
+                        let mut socket = TcpStream::connect(elsewhere).unwrap();
+                        let _ = socket.write_all(&[22][..said]);
+                        socket
+                    })
+                    .collect();
+                let begun = Instant::now();
+                let answered = ask().is_ok();
+                let took = begun.elapsed();
+                let handshakes = budget.usage().unwrap().handshakes;
+                drop((others, ends));
+                assert!(
+                    answered && took < Duration::from_secs(1),
+                    "the member (known: {known}) beside others that say {said} bytes: {answered}, {took:?}"
+                );
+                assert!(handshakes <= 5, "{handshakes} handshakes in progress");
+                assert!(
+                    !budget.knows(elsewhere.ip()),
+                    "a stranger's address is known"
+                );
+            });
+        }
     }
 }

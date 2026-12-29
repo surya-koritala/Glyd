@@ -1,7 +1,7 @@
 //! Recurrent states written now and then.
 //!
-//! A row that reads its sequence's whole state and writes it back moves the state twice (the gated delta rule's of a 27B model: 151 MB each way), though it adds a hundredth of that. So a row leaves
-//! its notes instead: what it adds, in a ring of its sequence's. The state is written once in a few rows, and the rows since then, the held ones, are run again in registers before a step's own
+//! A row that reads its sequence's whole state and writes it back moves the state twice (the gated delta rule's of a 27B model: 151 MB each way), though it adds a hundredth of that; and a row of a
+//! token guessed ahead has a place of its own to write to. So a row leaves its notes instead: what it adds, in a ring of its sequence's. The state is written once in a few rows, and the rows since then, the held ones, are run again in registers before a step's own
 //! (kernels/causal_conv.h `HeldStates`). Run again they give the values the rows gave, so the state is the same bits whenever it is written.
 //!
 //! A sequence holds its states, the tokens they are after (`Seq::written`; None: all it has) and the ring. The note of the token at position p is in the ring's row p mod its rows, so the held rows
@@ -11,7 +11,8 @@
 //! a client that went): it writes them after the rows that have landed. So a sequence can go on from wherever its tokens end. A token guessed to
 //! follow the sequence's own rides so too: where it is not kept, the sequence has fewer tokens, and that is all.
 //!
-//! Every operation of a description that goes on from a state takes its rows so, or none does (`notes`): the gated delta rule, and the states that are a sequence's last inputs (`inputs`).
+//! Every operation of a description that goes on from a state takes its rows so, or none does (`notes`): the gated delta rule, the selective scan, and the states that are a sequence's last
+//! inputs (`inputs`).
 use super::{ModelDesc, Op};
 use crate::dev::Buf;
 use crate::ffi::{err, Result};
@@ -19,11 +20,11 @@ use crate::ffi::{err, Result};
 /// The most rows a step runs again (kernels/causal_conv.h `HELD`).
 pub(super) const BACK: usize = crate::kern::HELD;
 
-/// The state of `op` that is its sequence's last inputs, where its kernels take notes: which, a row's bf16 values and the rows it holds. The delta rule's convolution, and the n-gram
+/// The state of `op` that is its sequence's last inputs, where its kernels take notes: which, a row's bf16 values and the rows it holds. The delta rule's convolution and the scan's, and the n-gram
 /// embedding's last ids (an int two bf16 values wide) and convolution (four streams of `hidden`). A note is the row's input: none is run again, each is read where it is.
 pub(super) fn inputs(op: &Op, hidden: usize) -> Option<(usize, usize, usize)> {
     match *op {
-        Op::GdnConv { state, cd, .. } => Some((state, cd, 3)),
+        Op::GdnConv { state, cd, .. } | Op::MambaConv { state, cd, .. } => Some((state, cd, 3)),
         Op::NgramRows(x) => Some((x.hist, 2, x.order - 1)),
         Op::NgramAdd(x) => x.conv.map(|c| (c.state, 4 * hidden, (c.taps_n - 1) * c.dilation)),
         _ => None,
@@ -37,6 +38,7 @@ pub(super) fn notes(d: &ModelDesc) -> std::result::Result<Vec<usize>, String> {
         match (op, inputs(op, d.hidden)) {
             (_, Some((state, values, _))) => out[state] = values * 2,
             (&Op::GdnDelta { state, nk, nv, .. }, _) => (out[state], worth) = (crate::kern::noted_bytes(nk, nv), true),
+            (&Op::MambaScan { state, nh, ng, .. }, _) if scans_hold() => (out[state], worth) = (crate::kern::scan_noted_bytes(nh, ng), true),
             _ if op.states().is_empty() => {}
             _ => return Err(format!("the kernels of its operation {} take no notes", super::rows::op_name(op))),
         }
@@ -46,6 +48,11 @@ pub(super) fn notes(d: &ModelDesc) -> std::result::Result<Vec<usize>, String> {
         None if worth => Ok(out),
         None => Err("its states are its last inputs alone".into()),
     }
+}
+
+/// Whether the selective scan's rows are held: always, but where a development build is told to write its states at every step (GLYD_ENGINE_HELD_SCAN=0).
+fn scans_hold() -> bool {
+    crate::tune!("GLYD_ENGINE_HELD_SCAN").is_none_or(|v| v != "0")
 }
 
 /// The most rows a sequence has in a step: its own, and where guesses ride in the steps (`guesses`) up to seven of tokens guessed to follow it.
@@ -58,10 +65,11 @@ pub(super) fn a_step(guesses: bool) -> usize {
 }
 
 /// The bytes of the notes a server of `users` sequences of `d` keeps, for its plan, where it guesses ahead (`guessed`) and those tokens ride in its steps the notes of theirs among them: none where
-/// an operation of `d` takes none (`notes`), or where its steps are of one sequence.
+/// an operation of `d` takes none (`notes`), or where its steps are of one sequence, unless guesses ride there beside held rows alone (`held_alone`).
 pub(crate) fn planned(d: &ModelDesc, users: usize, guessed: bool) -> Option<u64> {
-    let n = notes(d).ok().filter(|_| users > 1)?;
-    Some(Held::bytes(&n, Held::ring(a_step(guessed && super::rides(d)))) as u64 * users as u64)
+    let guesses = guessed && super::rides(d);
+    let n = notes(d).ok().filter(|_| users > 1 || guesses && super::held_alone(d))?;
+    Some(Held::bytes(&n, Held::ring(a_step(guesses))) as u64 * users as u64)
 }
 
 /// Whether `notes` bytes, every sequence's, have room in the `budget` of the pools they are taken from, of which every sequence's whole context takes `whole`. They take what the conversations can never
@@ -108,16 +116,19 @@ pub(crate) struct Done {
     pub back: [u64; BACK + 1],
     pub refused: u64,
     pub turned: u64,
+    /// The refused guesses by their places in 16 tokens: the last of a few that one compressed entry stands for wrote that entry, which the row that takes its place writes again.
+    pub refused_at: [u64; 16],
 }
 
-/// A development build's planted mistakes (GLYD_ENGINE_HELD=drop, refused), which the checks have to see: the oldest held row left out, or the row of a guessed token that was not kept left among
-/// the held ones.
+/// A development build's planted mistakes (GLYD_ENGINE_HELD=drop, refused, input:STATE), which the checks have to see: the oldest held row left out, the row of a guessed token that was not kept
+/// left among the held ones, or, in the one state named, a row's note of such a token left in the place of the last kept one's.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Plant {
     #[default]
     None,
     Drop,
     Refused,
+    Input(usize),
 }
 
 /// The rings of the sequences' held rows.
@@ -128,6 +139,8 @@ pub(super) struct Held {
     rings: Option<Buf>,
     each: usize,
     at: Vec<usize>,
+    /// The bytes of a row's note for each state.
+    noted: Vec<usize>,
     /// The rows of a ring; 0: this engine's states are written at every step.
     rows: usize,
     /// The most tokens guessed to follow the sequences' own that ride in a step of theirs; 0: none.
@@ -160,6 +173,7 @@ impl Held {
             rings,
             each,
             at,
+            noted: notes.to_vec(),
             rows,
             guesses,
             seqs: vec![Seq::default(); slots],
@@ -168,7 +182,8 @@ impl Held {
             plant: match crate::tune!("GLYD_ENGINE_HELD").as_deref() {
                 Some("drop") => Plant::Drop,
                 Some("refused") => Plant::Refused,
-                _ => Plant::None,
+                Some(v) => v.strip_prefix("input:").and_then(|s| s.parse().ok()).filter(|&s| s < notes.len()).map_or(Plant::None, Plant::Input),
+                None => Plant::None,
             },
         })
     }
@@ -176,6 +191,12 @@ impl Held {
     /// The bytes of every ring.
     pub fn room(&self) -> usize {
         self.rings.as_ref().map_or(0, |b| b.bytes)
+    }
+
+    /// The row of a guessed token that was not kept is left among the held ones from now on (`Plant::Refused`), or none is: for checks.
+    #[cfg(feature = "dev")]
+    pub fn plant_refused(&mut self, on: bool) {
+        self.plant = if on { Plant::Refused } else { Plant::None };
     }
 
     /// Whether this engine's sequences hold rows.
@@ -226,8 +247,19 @@ impl Held {
         if reached && to < n {
             self.seqs[slot].refused = true;
             self.done.refused += (n - to) as u64;
+            (to..n).for_each(|at| self.done.refused_at[at % 16] += 1);
         }
         reached
+    }
+
+    /// The planted mistake of one state (`Plant::Input`): of the sequence in `slot`, of whose `n` tokens the first `to` are kept, where the note of the first refused one is, where that of the last
+    /// kept one, if it is held yet, and their bytes.
+    pub fn misplaced(&self, slot: usize, n: usize, to: usize) -> Option<(u64, u64, usize)> {
+        let (Plant::Input(state), Some(rings), Some(seq)) = (self.plant, &self.rings, self.seqs.get(slot)) else { return None };
+        let held = to < n && to > seq.written.unwrap_or(n);
+        let (ring, bytes) = (rings.ptr + (slot * self.each + self.at[state]) as u64, self.noted[state]);
+        let note = |token: usize| ring + (token % self.rows * bytes) as u64;
+        held.then(|| (note(to), note(to - 1), bytes))
     }
 
     /// The sequence in `slot` is cut back to its first `to` tokens, which it `reaches`.
@@ -341,6 +373,31 @@ mod tests {
                 (1..=3).rev().map(|b| if b <= held { ring + 4 * ((first + held - b) % 9) as u64 } else { state + 4 * (3 - (b - held)) as u64 }).collect();
             assert_eq!(got, want, "first {first}, held {held}");
         }
+    }
+
+    /// A state-space layer has notes for both of its states: the inputs of its convolution, and what a row adds to the scan's.
+    #[test]
+    fn a_selective_scans_rows_are_held() {
+        let mut scans = 0;
+        for f in ["nemotron_h_config.json", "nemotron_h_moetoy_config.json"] {
+            let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(f)).unwrap();
+            let c = crate::nemotron::ConfigNemotronH::parse(&text, f, None).unwrap();
+            // (a shape the executor does not run has no description)
+            let Ok(d) = super::super::nemotron::describe(&c, &super::super::Stage::whole(c.layers)) else { continue };
+            let notes = notes(&d).unwrap();
+            for op in d.layers.iter().flatten() {
+                match *op {
+                    Op::MambaConv { state, cd, .. } => assert_eq!(notes[state], 2 * cd, "{f}"),
+                    // (a head's 64 inputs and its decay, and a group's 128 of B as bf16, in whole pieces of 16 bytes)
+                    Op::MambaScan { state, nh, ng, .. } => {
+                        assert_eq!((notes[state], notes[state] % 16), (4 * (nh * 65).next_multiple_of(4) + 256 * ng, 0), "{f}");
+                        scans += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(scans > 0, "no description with such a layer");
     }
 
     /// Sequences that begin together write their states in different steps.

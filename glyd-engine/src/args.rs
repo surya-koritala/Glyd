@@ -70,7 +70,10 @@ impl Args {
         let (mut pos, mut flags) = (Vec::new(), Vec::new());
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
-            if a == "-p" {
+            if a == "--" && pos.first().is_some_and(|c| c == "code") {
+                // (`glyd code MODEL -- WORDS`: the rest is another program's, kept under no name as it is: `handed_on`)
+                flags.extend(it.by_ref().map(|w| (String::new(), Some(w))));
+            } else if a == "-p" {
                 // (glyd run's short form of --prompt)
                 flags.push(("prompt".to_string(), it.next()));
             } else if let Some(f) = a.strip_prefix("--") {
@@ -90,6 +93,12 @@ impl Args {
             }
         }
         Args { pos, flags }
+    }
+
+    /// The words after `--` on the line of `glyd code`, which go to the program it opens; no other command has any.
+    pub fn handed_on(&self) -> Vec<String> {
+        let code = self.pos.first().is_some_and(|c| c == "code");
+        self.flags.iter().filter(|(k, _)| code && k.is_empty()).filter_map(|(_, w)| w.clone()).collect()
     }
 
     pub fn flag(&self, name: &str) -> Option<&str> {
@@ -392,7 +401,9 @@ mod tests {
                         assert!(!c.takes(f) && e.starts_with(&format!("glyd {}: --{f} is not a flag of this command", c.name)), "glyd {} --{f}: {e}", c.name);
                         let named =
                             if takers.is_empty() { "a development command's".to_string() } else { format!("Those that take it: {}. ", takers.join(", ")) };
-                        assert!(e.contains(&named) && !e.contains("glyd: glyd"), "glyd {} --{f}: {e}", c.name);
+                        // (`run --host` is told what does it: the server that other computers reach)
+                        let told = e.contains(&named) || (c.name, *f) == ("run", "host") && e.contains("glyd serve MODEL --host");
+                        assert!(told && !e.contains("glyd: glyd"), "glyd {} --{f}: {e}", c.name);
                         refused += 1;
                     }
                 }
@@ -420,13 +431,15 @@ mod tests {
             ("doctor.rs", "", &["doctor"], &[]),
             ("backend.rs", "", &["backend"], &[]),
             ("connect.rs", "", &["connect"], &[]),
+            ("code.rs", "", &["code"], &[]),
             ("costs.rs", "costs_json", &["costs", "preflight"], &[]),
+            ("cli.rs", "pack_cmd", &["pack"], &[]),
             ("costs.rs", "tiers_cmd", &["rates"], &[]),
             // (the server a batch run starts is given the TLS flags empty: plain HTTP on 127.0.0.1, whatever the config file sets for serve)
             ("batch.rs", "", &["batch"], &["tls-cert", "tls-client-auth", "tls-client-ca", "tls-key"]),
             ("bench.rs", "", &["bench"], &[]),
-            // (`--with` is `serve`'s: the plan of the first of two models that share the GPU is made there)
-            ("plan.rs", "", &["fit"], &["with"]),
+            // (`--with` is `serve`'s: the plan of the first of two models that share the GPU is made there; `--draft-tokens` that of `run` and `serve`, for the places of a block draft model's guesses)
+            ("plan.rs", "", &["fit"], &["with", "draft-tokens"]),
             ("load_mode.rs", "", &["run", "serve", "service", "fit"], &[]),
             ("kv_host.rs", "", &["serve", "service", "fit"], &[]),
             ("offload.rs", "offload_args", &["run", "serve"], &[]),
@@ -447,8 +460,8 @@ mod tests {
             ("cli.rs", "status_file", &["run", "serve"], &[]),
             ("cli.rs", "tagged", &["run", "serve", "prepare"], &[]),
             // (a machine named is `fit`'s: these plan for the computer they run on)
-            ("cli.rs", "degrade_gate", &["run", "serve", "prepare"], &["machine"]),
-            ("cli.rs", "load_lossy", &["run", "serve"], &[]),
+            ("cli.rs", "gate_by", &["run", "serve", "prepare"], &["machine"]),
+            ("cli.rs", "load_at", &["run", "serve"], &[]),
             ("cli.rs", "open_lossy", &["run", "serve"], &[]),
             ("cli.rs", "load_cpu", &["run", "serve"], &[]),
             ("cli.rs", "draft_dir", &["run", "serve", "fit", "prepare", "preflight"], &[]),
@@ -527,6 +540,17 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "read and not in the table, so refused:\n{}", missing.join("\n"));
+    }
+
+    /// The words after `--` of `glyd code` are kept as they are, and none of them is a flag of Glyd's; every other command reads `--` as before.
+    #[test]
+    fn the_words_after_two_dashes_are_handed_on_by_code_alone() {
+        let of = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        let a = of(&["code", "m", "--dir", "x", "--", "--session", "s 1", "-p", "--web", "--", "--zzz"]);
+        assert_eq!(a.handed_on(), ["--session", "s 1", "-p", "--web", "--", "--zzz"]);
+        assert_eq!((a.pos.len(), a.flag("dir"), a.has("web"), a.has("prompt"), a.unknown()), (2, Some("x"), false, false, None));
+        assert!(of(&["code", "m"]).handed_on().is_empty() && of(&["code", "--"]).handed_on().is_empty());
+        assert!(of(&["run", "m", "--", "x", "--no-think"]).handed_on().is_empty() && of(&["run", "m", "--", "x", "--no-think"]).has("no-think"));
     }
 
     /// A flag nothing reads is found, with the nearest that something does: of the command's own first.

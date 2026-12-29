@@ -85,6 +85,8 @@ pub struct Context {
     /// The users' requests this server has accepted and not yet answered (a request that generates: `server::dispatch`'s `generating`), from the
     /// moment it is accepted, before its first step: what the self-benchmark yields to (#1287).
     pub users: Arc<std::sync::atomic::AtomicUsize>,
+    /// Where the replies' tokens are made, for a server whose model runs on a cluster (src/server/afar.rs); unset: the scheduler's.
+    pub afar: OnceLock<crate::server::afar::Front>,
 }
 
 /// A page's route picked by the model's router (`sched::ModelStep::look`), asked from a request's thread: done when it returns.
@@ -316,7 +318,16 @@ impl Context {
             look: OnceLock::new(),
             watch: Default::default(),
             users: Default::default(),
+            afar: OnceLock::new(),
         })
+    }
+
+    /// A context whose server tells its callers what was found in the cache (`tell_cached`), for the checks and tests that read those counts.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn telling() -> Arc<Context> {
+        let rt = Context::new();
+        rt.tell_cached.store(true, std::sync::atomic::Ordering::Relaxed);
+        rt
     }
 
     /// The rate the model's prompts run at here, in tokens a second: the server's own prompt passes' once they have read `RATE_FROM` tokens (the scheduler's

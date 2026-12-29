@@ -246,7 +246,7 @@ __device__ __forceinline__ void skinny_entry(const unsigned char* data, const un
 }
 // (each form is a kernel of its own: with the asking behind a test in it, the plain one was slower on matrices of 3,840 rows at 1 row, RTX 4080 SUPER)
 #define SKINNY(NAME, BITS, ASK) \
-    extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, int wide) { skinny_entry<BITS, false, ASK>(data, blocks, x, y, N, K, M, 0, wide != 0); }
+    extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, int wide) { waits_first(); skinny_entry<BITS, false, ASK>(data, blocks, x, y, N, K, M, 0, wide != 0); }
 SKINNY(x4, 4, false)
 SKINNY(x5, 5, false)
 SKINNY(x6, 6, false)
@@ -255,12 +255,12 @@ SKINNY(a5, 5, true)
 SKINNY(a6, 6, true)
 // the exact four-bit layout (Int4H): Int4's steps, its own scales over `base` (the pack's tiers[1])
 #define SKINNY_H(NAME, ASK) \
-    extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide) { skinny_entry<4, true, ASK>(data, blocks, x, y, N, K, M, base, wide != 0); }
+    extern "C" __global__ void __launch_bounds__(256, 2) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide) { waits_first(); skinny_entry<4, true, ASK>(data, blocks, x, y, N, K, M, base, wide != 0); }
 SKINNY_H(x4h, false)
 SKINNY_H(a4h, true)
 // split over two blocks, asking L2 ahead (`base` is the exact four-bit layout's alone; Int6 is not split: skinny.rs, `form`)
 #define SKINNY_SPLIT(NAME, BITS, X) \
-    extern "C" __global__ void __launch_bounds__(128, 4) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, float* parts, int* done, int wide) { skinny_entry<BITS, X, true, 2>(data, blocks, x, y, N, K, M, base, wide != 0, parts, done); }
+    extern "C" __global__ void __launch_bounds__(128, 4) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, float* parts, int* done, int wide) { waits_first(); skinny_entry<BITS, X, true, 2>(data, blocks, x, y, N, K, M, base, wide != 0, parts, done); }
 SKINNY_SPLIT(s4, 4, false)
 SKINNY_SPLIT(s5, 5, false)
 SKINNY_SPLIT(s4h, 4, true)
@@ -271,7 +271,7 @@ __device__ __forceinline__ void skinny_tiles(const unsigned char* data, const un
     skinny_mma_t<BITS, X, T, ASK, 1>(data, blocks, x, y, N, K, M, base, wide, red, nullptr, nullptr);
 }
 #define SKINNY_T(NAME, BITS, X, T, ASK, PER) \
-    extern "C" __global__ void __launch_bounds__(256, PER) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide) { skinny_tiles<BITS, X, T, ASK>(data, blocks, x, y, N, K, M, base, wide != 0); }
+    extern "C" __global__ void __launch_bounds__(256, PER) skinny##NAME(const unsigned char* data, const unsigned char* blocks, const unsigned short* x, unsigned short* y, int N, int K, int M, unsigned base, int wide) { waits_first(); skinny_tiles<BITS, X, T, ASK>(data, blocks, x, y, N, K, M, base, wide != 0); }
 SKINNY_T(t3l4, 4, false, 3, false, 2)
 SKINNY_T(t3a4, 4, false, 3, true, 2)
 SKINNY_T(t4l4, 4, false, 4, false, 2)

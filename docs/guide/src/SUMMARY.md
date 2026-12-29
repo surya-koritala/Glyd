@@ -4,6 +4,10 @@
 
 - [Install](install.md)
 - [First run](first-run.md)
+- [Coming from Ollama](from-ollama.md)
+- [Coming from llama.cpp](from-llama-cpp.md)
+- [Coming from LM Studio](from-lm-studio.md)
+- [Coming from vLLM](from-vllm.md)
 - [What runs on a 16 GB card](16gb.md)
 - [What fits on a machine](fit-calculator.md)
 - [Choosing a level](levels.md)
@@ -12,6 +16,7 @@
 - [Sharing the GPU with another program](sharing-a-gpu.md)
 - [Connecting tools](tools.md)
 - [Several GPUs and Starlings](multi-gpu.md)
+- [A cluster's API](cluster.md)
 - [Kubernetes: the Helm chart](kubernetes.md)
 - [Amazon SageMaker](sagemaker.md)
 - [Vertex AI](vertex.md)

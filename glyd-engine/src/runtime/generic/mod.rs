@@ -598,6 +598,7 @@ impl Reading<'_> {
             vision: None,
             tower: None,
             audio: None,
+            blind: None,
             looped,
         })
     }

@@ -243,6 +243,7 @@ pub fn mean(g: &NgramMean, p: &Params, before: &[u32], t: u32, word: &[f32]) -> 
 
 /// A sequence's state in an n-gram layer: its tokens so far (the last `order` - 1 kept) and the convolution's inputs of the last (conv - 1)
 /// dilation positions (oldest first, zeros before the sequence).
+#[derive(Clone)]
 pub struct NgramState {
     pub before: Vec<u32>,
     pub conv: Vec<Vec<f32>>,

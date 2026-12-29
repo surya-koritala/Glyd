@@ -1,10 +1,13 @@
 //! Bounded control loop; optional explicitly approved worker warm-up runs separately.
-use crate::cluster::{self, Command, Config, Paths, Reply, Result, role_label, security};
+use crate::{
+    api::view::{Board, Paces},
+    cluster::{self, Command, Config, Paths, Reply, Result, role_label, security},
+};
 use starlings_protocol::NodeId;
 use starlings_security::{
     AdminListener, Authority, Identity, Invitation, InvitationIssuer, ListenerBudget, Notice,
     PeerListener, PendingEnrollment, PrivateDir, RegistryClient, RegistryFence, RegistryRequest,
-    Role, StateLock, heartbeat_delay,
+    Role, StateLock, heartbeat_delay, tokens,
 };
 use std::{
     collections::BTreeMap,
@@ -38,6 +41,8 @@ pub enum Launch {
 }
 /// #450: the model's files as the coordinator gives them.
 struct Giving {
+    /// The model's name, for people.
+    name: String,
     listener: PeerListener,
     files: Arc<starlings_security::ModelFiles>,
 }
@@ -46,11 +51,16 @@ struct StandingBy {
     file: PathBuf,
     /// When the file read last was written.
     held: Option<std::time::SystemTime>,
+    /// Most of the machines gave it their word, and it is not known yet whether they follow.
+    went_on: bool,
 }
 impl StandingBy {
     /// Holds a later copy, and goes on as the coordinator where most of the machines have lost
-    /// it: true once it does.
+    /// it: true once they follow this one.
     fn turn(&mut self, authority: &mut Authority, state: &PrivateDir) -> Result<bool> {
+        if self.went_on {
+            return self.followed(authority, state);
+        }
         let written = std::fs::metadata(&self.file)
             .and_then(|m| m.modified())
             .ok();
@@ -66,14 +76,28 @@ impl StandingBy {
         }
         match authority.take_over() {
             Ok(Some(epoch)) => {
+                println!("GOES_ON epoch={}", epoch.number.0);
+                self.went_on = true;
+                Ok(false)
+            }
+            Ok(None) | Err(starlings_security::Error::Busy) => Ok(false),
+            Err(error) => Err(security(error)),
+        }
+    }
+    fn followed(&mut self, authority: &Authority, state: &PrivateDir) -> Result<bool> {
+        match authority.followed() {
+            Ok(Some(true)) => {
+                let epoch = authority.registry_epoch().map_err(security)?.number.0;
                 state
-                    .write_atomic_durable(
-                        cluster::TAKEN_FILE,
-                        epoch.number.0.to_string().as_bytes(),
-                    )
+                    .write_atomic_durable(cluster::TAKEN_FILE, epoch.to_string().as_bytes())
                     .map_err(|_| "PRIVATE_STATE_REQUIRED")?;
-                println!("TOOK_OVER epoch={}", epoch.number.0);
+                println!("TOOK_OVER epoch={epoch}");
                 Ok(true)
+            }
+            Ok(Some(false)) => {
+                println!("STANDS_BY_AGAIN: most of the machines follow another");
+                self.went_on = false;
+                Ok(false)
             }
             Ok(None) | Err(starlings_security::Error::Busy) => Ok(false),
             Err(error) => Err(security(error)),
@@ -86,32 +110,158 @@ struct Pipeline {
     listener: starlings_security::ClientListener,
     /// Where the cluster's other machines pass the requests asked at them (#582).
     members: Option<PeerListener>,
+    /// Each model served, by its files' digest: the one the daemon began with (`config`) and
+    /// those that came beside it (#200).
+    models: BTreeMap<starlings_protocol::Digest, Arc<Served>>,
+    /// When the stages were last told what to end (`pipeline::forget`), and whether they are now.
+    forgot: (Instant, Arc<AtomicBool>),
+}
+/// One model of the coordinator's.
+struct Served {
     /// The sessions the stages offer (GLY-190), each held by one request, and the requests
     /// waiting for one (#1308).
-    sessions: Arc<crate::pipeline::Sessions>,
-    /// What the requests are served with: `config`, shared with each request's thread.
-    serving: Arc<crate::pipeline::Current>,
+    sessions: crate::pipeline::Sessions,
+    /// What the requests are served with, shared with each request's thread.
+    serving: crate::pipeline::Current,
+}
+impl Served {
+    fn of(route: &crate::routes::PipelineRoute) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            sessions: crate::pipeline::Sessions::new(route.stages[0].more_data.len() + 1)
+                .map_err(security)?,
+            serving: crate::pipeline::Serving::new(route.clone()).into(),
+        }))
+    }
+}
+/// One pipeline as `cluster pipelines` gives it.
+#[derive(serde::Serialize)]
+struct Standing {
+    model: starlings_protocol::Digest,
+    /// The requests its plan runs at once, those that run, and those that wait for their turn.
+    sessions: usize,
+    running: usize,
+    waiting: usize,
 }
 impl Pipeline {
-    /// #200: another plan of the same model at the same address, from the next request on. A
-    /// request that runs keeps the one it began with, and goes on with this one where a stage of
-    /// its own was lost.
-    fn replace(&mut self, config: crate::routes::PipelineRoute) -> Result<()> {
+    /// #200: another plan of a model at the same address, from the next request on. A request that
+    /// runs keeps the one it began with, and goes on with this one where a stage of its own was
+    /// lost. `beside`: of a model that is not served yet.
+    fn put(&mut self, config: crate::routes::PipelineRoute, beside: bool) -> Result<()> {
         if config.listen != self.config.listen
             || config.members != self.config.members
             || config.plan.cluster_id != self.config.plan.cluster_id
-            || config.plan.manifest_digest != self.config.plan.manifest_digest
-            || config.stages[0].more_data.len() != self.config.stages[0].more_data.len()
         {
-            return Err("PIPELINE_REFUSED: another cluster, model, address or sessions".into());
+            return Err("PIPELINE_REFUSED: another cluster or address".into());
         }
-        *self
-            .serving
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::pipeline::Serving::new(config.clone());
-        self.config = config;
+        let model = config.plan.manifest_digest.clone();
+        match self.models.get(&model) {
+            Some(there) => {
+                // (the machines left may hold fewer sessions than all of them did, or more again)
+                there.sessions.set(config.stages[0].more_data.len() + 1);
+                *(there.serving.write()).unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    crate::pipeline::Serving::new(config.clone());
+            }
+            None if !beside => {
+                return Err("PIPELINE_REFUSED: another model; --beside serves it too".into());
+            }
+            None if self.models.len() >= starlings_security::MOST_MODELS => {
+                return Err(format!(
+                    "PIPELINES_FULL: {} models are served, the most a cluster takes",
+                    self.models.len()
+                ));
+            }
+            None => {
+                self.models.insert(model.clone(), Served::of(&config)?);
+            }
+        }
+        if model == self.config.plan.manifest_digest {
+            self.config = config;
+        }
         Ok(())
+    }
+    /// No request is taken for `model` any more, and none that runs waits for its stages: whether
+    /// it was served.
+    fn end(&mut self, model: &starlings_protocol::Digest) -> bool {
+        let ended = self.models.remove(model);
+        if let Some(served) = &ended {
+            crate::pipeline::end(&served.serving);
+        }
+        ended.is_some()
+    }
+    /// The model the cluster began with.
+    fn own(&self) -> Option<&Arc<Served>> {
+        self.models.get(&self.config.plan.manifest_digest)
+    }
+    fn standing(&self) -> Vec<Standing> {
+        (self.models.iter())
+            .map(|(model, served)| {
+                let (running, waiting) = served.sessions.usage();
+                Standing {
+                    model: model.clone(),
+                    sessions: served.sessions.count(),
+                    running,
+                    waiting,
+                }
+            })
+            .collect()
+    }
+}
+/// What a worker's machine runs beside the cluster's plan (#200), between its coordinator and the
+/// program on this machine that acts on it: one file for each way, of this daemon's own time.
+struct Beside {
+    dir: PrivateDir,
+    state: std::path::PathBuf,
+    /// Orders that could not be written yet.
+    owed: Option<Vec<String>>,
+}
+/// What was said longer ago says nothing of the machine now: the program that says it is gone.
+const SAID_GOOD: Duration = Duration::from_secs(30);
+impl Beside {
+    fn open(state: &std::path::Path) -> Result<Self> {
+        for file in [cluster::ORDERS_FILE, cluster::SAID_FILE] {
+            match std::fs::remove_file(state.join(file)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("STATE_UNAVAILABLE: {file}: {e}"));
+                }
+                _ => (),
+            }
+        }
+        Ok(Self {
+            dir: PrivateDir::open(state).map_err(|_| "PRIVATE_STATE_REQUIRED")?,
+            state: state.into(),
+            owed: None,
+        })
+    }
+    /// With the next heartbeat goes what is said now. A worker for which nothing ever was asks for
+    /// no orders.
+    fn say(&self, registry: &mut RegistryClient) {
+        let file = self.state.join(cluster::SAID_FILE);
+        let Ok(written) = std::fs::metadata(&file).and_then(|m| m.modified()) else {
+            return;
+        };
+        // (a clock that was set back makes nothing old)
+        let old = written.elapsed().is_ok_and(|age| age > SAID_GOOD);
+        let most = starlings_security::MOST_SAID as u64 + 1;
+        let said = (!old)
+            .then(|| cluster::bytes_of(&self.dir, cluster::SAID_FILE, most).ok())
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        if registry.ask_orders(said).is_err() {
+            eprintln!("SAID_REFUSED: what this machine says of itself is no short line");
+        }
+    }
+    fn hear(&mut self, registry: &mut RegistryClient) {
+        self.owed = registry.take_orders().or(self.owed.take());
+        let Some(orders) = &self.owed else { return };
+        let written = serde_json::to_vec(orders).map_err(|e| e.to_string());
+        let written = written.and_then(|bytes| {
+            let file = cluster::ORDERS_FILE;
+            (self.dir.write_atomic(file, &bytes)).map_err(|e| format!("{e:?}"))
+        });
+        match written {
+            Ok(()) => self.owed = None,
+            Err(error) => eprintln!("ORDERS_NOT_KEPT reason={error}"),
+        }
     }
 }
 struct Route {
@@ -141,13 +291,25 @@ struct Runtime {
     observing_topology: Arc<AtomicBool>,
     service: Option<crate::service::Owner>,
     route: Option<Route>,
-    stage: Option<crate::stage::Owner>,
+    stages: Arc<crate::stage::Stages>,
     pipeline: Option<Pipeline>,
+    /// The models asked for: read from the authority's database at each word.
+    asks: crate::asks::Book,
     giving: Option<Giving>,
     probe_server: Option<crate::links::Server>,
     probe_worker: Option<crate::links::Worker>,
+    /// The cluster as this coordinator saw it a moment ago.
+    board: Arc<Board>,
 }
 impl Runtime {
+    /// The authority of the machine that coordinates, not of one that stands by.
+    fn acting(&self) -> Result<&Authority> {
+        let authority = self.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
+        match authority.standing().map_err(security)?.0 {
+            starlings_security::Standing::Acting => Ok(authority),
+            _ => Err("COORDINATOR_REQUIRED".into()),
+        }
+    }
     fn invitation_issuer(
         &self,
         role: Role,
@@ -352,7 +514,11 @@ impl Runtime {
                     "Explicitly approved fixed client route enabled".into(),
                 )
             }
-            Command::Pipeline { config, approved } => {
+            Command::Pipeline {
+                config,
+                approved,
+                beside,
+            } => {
                 config.validate(&approved).map_err(security)?;
                 if self.draining {
                     return Err("ADMISSION_CLOSED".into());
@@ -360,23 +526,98 @@ impl Runtime {
                 self.pipeline
                     .as_mut()
                     .ok_or("PIPELINE_REQUIRED")?
-                    .replace(*config)?;
+                    .put(*config, beside)?;
                 Reply::ok(
                     "PIPELINE_ACTIVE",
                     "The approved plan serves from the next request on".into(),
                 )
             }
-            Command::Service if self.stage.is_some() => Reply::ok(
-                "SERVICE",
-                serde_json::to_string(
-                    &self
-                        .stage
-                        .as_ref()
-                        .map(crate::stage::Owner::status)
-                        .transpose()?,
+            Command::PipelineEnd { model } => {
+                let pipeline = self.pipeline.as_mut().ok_or("PIPELINE_REQUIRED")?;
+                let there = pipeline.end(&model);
+                Reply::ok("PIPELINE_ENDED", format!("there={there}"))
+            }
+            Command::Model { word } => {
+                let authority = self.acting()?;
+                let saved = authority.models().map_err(security)?;
+                self.asks.read(saved.as_deref())?;
+                match self.asks.say(*word, Instant::now()) {
+                    Ok(true) => {
+                        let text = self.asks.text();
+                        self.acting()?.keep_models(&text).map_err(security)?;
+                    }
+                    Ok(false) => (),
+                    Err(why) => return Err(why.to_string()),
+                }
+                Reply::ok("MODEL_HEARD", "kept".into())
+            }
+            Command::Models { from } => {
+                let saved = self.acting()?.models().map_err(security)?;
+                self.asks.read(saved.as_deref())?;
+                let page = self.asks.page(from, Instant::now());
+                Reply::ok(
+                    "MODELS",
+                    serde_json::to_string(&page).map_err(|_| "ENCODING_FAILED")?,
                 )
-                .map_err(|_| "ENCODING_FAILED")?,
+            }
+            Command::Brings { from } => {
+                let saved = self.acting()?.models().map_err(security)?;
+                self.asks.read(saved.as_deref())?;
+                let page = self.asks.brings.page(from, Instant::now());
+                Reply::ok(
+                    "BRINGS",
+                    serde_json::to_string(&page).map_err(|_| "ENCODING_FAILED")?,
+                )
+            }
+            Command::Orders { input } => {
+                let (files, name) = cluster::private_parent(&input)?;
+                let bytes = cluster::bytes_of(&files, &name, cluster::MOST_ORDERS_FILE)?;
+                let orders = serde_json::from_slice(&bytes)
+                    .map_err(|_| "ORDERS_REFUSED: no list of orders is in this file")?;
+                self.acting()?.give_orders(orders).map_err(security)?;
+                Reply::ok("ORDERS_GIVEN", "with each worker's next heartbeats".into())
+            }
+            Command::Reports { from } => {
+                let mut said = self.acting()?.workers_said().map_err(security)?;
+                let all = said.len();
+                // (two of the longest fit one answer)
+                let page = said.drain(from.min(all)..all).take(2).collect();
+                Reply::ok(
+                    "REPORTS",
+                    serde_json::to_string(&cluster::Reports { said: page, all })
+                        .map_err(|_| "ENCODING_FAILED")?,
+                )
+            }
+            Command::Pipelines => {
+                let pipeline = self.pipeline.as_ref().ok_or("PIPELINE_REQUIRED")?;
+                Reply::ok(
+                    "PIPELINES",
+                    serde_json::to_string(&pipeline.standing()).map_err(|_| "ENCODING_FAILED")?,
+                )
+            }
+            // (what a machine of one stage says is what it said before there could be more)
+            Command::Service if !self.stages.none() => Reply::ok(
+                "SERVICE",
+                serde_json::to_string(&self.stages.status()?.first().map(|s| &s.status))
+                    .map_err(|_| "ENCODING_FAILED")?,
             ),
+            Command::Stages => Reply::ok(
+                "STAGES",
+                serde_json::to_string(&self.stages.status()?).map_err(|_| "ENCODING_FAILED")?,
+            ),
+            Command::Stage { config, approved } => {
+                config.validate(&approved).map_err(security)?;
+                if self.draining {
+                    return Err("ADMISSION_CLOSED".into());
+                }
+                let fence = self.fence.clone().ok_or("WORKER_REQUIRED")?;
+                self.stages.put(*config, self.state.clone(), fence)?;
+                Reply::ok("STAGE_STARTS", "The approved stage loads".into())
+            }
+            Command::StageEnd { model } => {
+                let there = self.stages.take(&model)?;
+                Reply::ok("STAGE_ENDS", format!("there={there}"))
+            }
             Command::Service => Reply::ok(
                 "SERVICE",
                 serde_json::to_string(
@@ -409,17 +650,21 @@ impl Runtime {
                     .map_err(security)?;
                 Reply::ok("PLAN_PUBLISHED", format!("revision={revision}"))
             }
-            Command::Standby { here, node, text } => {
+            Command::Standby { here, nodes, text } => {
                 let authority = self.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
                 authority.keep_text(&text).map_err(security)?;
-                authority.name_standby(here, node).map_err(security)?;
+                authority.name_standbys(here, &nodes).map_err(security)?;
+                let nodes: Vec<String> = nodes.iter().map(NodeId::to_string).collect();
                 Reply::ok(
                     "STANDBY_NAMED",
-                    format!("{node} is given a copy of this coordinator, its keys included"),
+                    format!(
+                        "{}: each is given a copy of this coordinator, its keys included",
+                        nodes.join(" ")
+                    ),
                 )
             }
             Command::Standing => {
-                let (standing, standby, places) = self
+                let (standing, standbys, places) = self
                     .authority
                     .as_ref()
                     .ok_or("COORDINATOR_REQUIRED")?
@@ -428,12 +673,20 @@ impl Runtime {
                 Reply::ok(
                     "STANDING",
                     serde_json::json!({
-                        "standing": standing, "standby": standby, "places": places,
+                        "standing": standing, "standby": standbys.first(), "places": places,
+                        "standbys": standbys,
                     })
                     .to_string(),
                 )
             }
             Command::Topology => topology(self.fence.clone(), self.addresses.clone(), self.mdns)?,
+            Command::View => {
+                let view = self.board.json().ok_or("the coordinator starts")?;
+                PrivateDir::open(&self.state)
+                    .and_then(|d| d.write_atomic_durable(crate::api::status::VIEW_FILE, &view))
+                    .map_err(|_| "STATE_UNAVAILABLE")?;
+                Reply::ok("VIEW", "in the coordinator's directory".into())
+            }
             Command::Nodes => {
                 let nodes = self
                     .authority
@@ -456,8 +709,15 @@ impl Runtime {
                     )
                 } else if let Some(fence) = &self.fence {
                     let (epoch, status) = fence.status().map_err(security)?;
+                    let turned_away = fence.turned_away().map_err(security)?;
                     (
-                        format!("{:?} epoch={}", status, epoch.number.0).to_lowercase(),
+                        format!(
+                            "{:?} epoch={}{}",
+                            status,
+                            epoch.number.0,
+                            if turned_away { " unanswered=yes" } else { "" }
+                        )
+                        .to_lowercase(),
                         match status {
                             starlings_security::NodeStatus::Online => "open",
                             starlings_security::NodeStatus::Draining
@@ -508,17 +768,20 @@ impl Runtime {
                     ),
                 )
             }
-            Command::Drain | Command::Stop => {
+            Command::Drain | Command::Stop | Command::Restart => {
                 if let Some(service) = &self.service {
                     service.drain();
                 }
-                if let Some(stage) = &self.stage {
-                    stage.drain();
-                }
-                self.stopping |= matches!(cmd, Command::Stop);
+                self.stages.drain();
+                let again = matches!(cmd, Command::Restart);
+                self.stopping |= again || matches!(cmd, Command::Stop);
                 self.draining = true;
                 if let Some(fence) = &self.fence {
-                    fence.drain().map_err(security)?;
+                    if again {
+                        fence.restart().map_err(security)?;
+                    } else {
+                        fence.drain().map_err(security)?;
+                    }
                 }
                 self.approvals.clear();
                 let reserved = self
@@ -543,14 +806,12 @@ impl Runtime {
                 if let Some(service) = &self.service {
                     service.drain();
                 }
-                if let Some(stage) = &self.stage {
-                    stage.drain();
-                }
+                self.stages.drain();
                 cluster::mark_left(directory, &self.config)?;
                 self.stopping = true;
                 self.draining = true;
                 if let Some(fence) = &self.fence {
-                    fence.drain().map_err(security)?;
+                    fence.leave().map_err(security)?;
                 }
                 self.approvals.clear();
                 Reply::ok("LEFT_LOCAL", "Local membership disabled; identity and cache retained. Revoke this node on the coordinator.".into())
@@ -601,6 +862,28 @@ impl Runtime {
                     starlings_security::ClientToken::load(&files, &name).map_err(security)?;
                 let active = authority.client_token_active(&token).map_err(security)?;
                 Reply::ok("TOKEN_STATUS", format!("active={active}"))
+            }
+            Command::WidenToken { input } => {
+                let authority = self.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
+                let (files, name) = cluster::private_parent(&input)?;
+                let token =
+                    starlings_security::ClientToken::load(&files, &name).map_err(security)?;
+                authority.widen_client_token(&token).map_err(security)?;
+                Reply::ok(
+                    "TOKEN_WIDENED",
+                    "This token is for every model of the cluster from now on".into(),
+                )
+            }
+            Command::RenewToken { input, lifetime } => {
+                let (files, name) = cluster::private_parent(&input)?;
+                let token =
+                    starlings_security::ClientToken::load(&files, &name).map_err(security)?;
+                self.authority
+                    .as_ref()
+                    .ok_or("COORDINATOR_REQUIRED")?
+                    .renew_client_token(&token, lifetime)
+                    .map_err(security)?;
+                Reply::ok("TOKEN_RENEWED", format!("lifetime={lifetime}"))
             }
             Command::RevokeToken { input } => {
                 let (files, name) = cluster::private_parent(&input)?;
@@ -770,6 +1053,7 @@ pub fn run(
         let mut client =
             RegistryClient::open(&paths.state, identity, bootstrap).map_err(security)?;
         client.enable_persistent();
+        client.runs(crate::app::release());
         client
             .configure_routes(
                 if config.routes.is_empty() {
@@ -780,11 +1064,12 @@ pub fn run(
                 config.source,
             )
             .map_err(security)?;
+        client.stands_at(config.at);
         // (#582: the cluster's plan, a later one than this machine holds)
         if config.role == Role::Worker {
             let held = Notice::load(lock.directory()).map_err(security)?;
             client.ask_notice(held.map_or(0, |n| n.revision.0));
-            // (its coordinator gives a copy of itself to the standby the operator named, and to no
+            // (its coordinator gives a copy of itself to the standbys the operator named, and to no
             // other machine: every worker asks)
             let copy = cluster::copy_bytes(&paths.state.join(cluster::COPY_FILE));
             client.ask_copy(copy.map_or_else(
@@ -820,11 +1105,13 @@ pub fn run(
             observing_topology: Arc::new(AtomicBool::new(false)),
             service: None,
             route: None,
-            stage: None,
+            stages: Default::default(),
             pipeline: None,
+            asks: Default::default(),
             giving: None,
             probe_server: None,
             probe_worker: None,
+            board: Arc::default(),
         },
         stopping,
         launch,
@@ -886,6 +1173,7 @@ fn serve(
         Some(Launch::Standby(file)) => Some(StandingBy {
             file: file.clone(),
             held: None,
+            went_on: false,
         }),
         _ => None,
     };
@@ -895,6 +1183,19 @@ fn serve(
             standby.turn(authority, lock.directory())?;
         } else {
             authority.start_registry().map_err(security)?;
+        }
+        authority.runs(crate::app::release()).map_err(security)?;
+        #[cfg(any(debug_assertions, feature = "test-backend"))]
+        if let Some(all) = crate::up::test_pace() {
+            authority
+                .be_patient(starlings_security::Patience {
+                    ended: all + starlings_security::REGISTRY_TTL,
+                    busy: all * 3,
+                    split: all * 2,
+                    steady: all,
+                    ..Default::default()
+                })
+                .map_err(security)?;
         }
         authority.maintain(0).map_err(security)?;
     }
@@ -918,8 +1219,8 @@ fn serve(
         Some(Launch::Worker(r)) => Some(*r.clone()),
         _ => None,
     };
-    let stage_route = match &launch {
-        Some(Launch::Stage(r)) => Some(*r.clone()),
+    let models = match &launch {
+        Some(Launch::Stage(r)) => Some(r.model.clone()),
         _ => None,
     };
     match launch {
@@ -945,11 +1246,8 @@ fn serve(
             runtime.activate_route(*route)?;
         }
         Some(Launch::Stage(route)) => {
-            runtime.stage = Some(crate::stage::Owner::start(
-                *route,
-                paths.state.clone(),
-                runtime.fence.clone().ok_or("WORKER_REQUIRED")?,
-            )?)
+            let fence = runtime.fence.clone().ok_or("WORKER_REQUIRED")?;
+            runtime.stages.put(*route, paths.state.clone(), fence)?;
         }
         Some(Launch::Pipeline(route)) => {
             if runtime.authority.is_none() || runtime.route.is_some() {
@@ -957,12 +1255,12 @@ fn serve(
             }
             runtime.pipeline = Some(Pipeline {
                 // #1316: on loopback every local caller is one address, so the share of one is
-                // what the pipeline serves and queues at once (two sessions and `MAX_WAITING`):
+                // what the pipeline serves and queues at once (its sessions and `MAX_WAITING`):
                 // a fifth local caller is not refused while the queue has room. Fairness among
                 // them is the queue's, by verified client token.
                 listener: starlings_security::ClientListener::bind(
                     route.listen,
-                    ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+                    ListenerBudget::with_share(crate::pipeline::CALLERS),
                 )
                 .map_err(security)?,
                 // (a machine's share is what one machine's own clients have here)
@@ -971,23 +1269,31 @@ fn serve(
                     .map(|address| {
                         PeerListener::bind(
                             address,
-                            ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+                            // (every machine's heartbeats come in at the registry port)
+                            ListenerBudget::with_share(crate::pipeline::CALLERS)
+                                .for_approved(
+                                    crate::pipeline::MAX_STAGES,
+                                    route.stages[0].more_data.len() + 1,
+                                )
+                                .knowing(&budget),
                         )
                     })
                     .transpose()
                     .map_err(security)?,
-                sessions: Arc::new(crate::pipeline::Sessions::new(
-                    route.stages[0].more_data.len() + 1,
-                )),
-                serving: Arc::new(crate::pipeline::Serving::new((*route).clone()).into()),
+                models: [(route.plan.manifest_digest.clone(), Served::of(&route)?)].into(),
+                forgot: (Instant::now(), Default::default()),
                 config: *route,
             });
         }
         Some(Launch::Files(gives)) => {
             runtime.giving = Some(Giving {
+                name: crate::api::words::name(&gives.model),
                 files: Arc::new(gives.files()?),
-                listener: PeerListener::bind(gives.listen, ListenerBudget::default())
-                    .map_err(security)?,
+                listener: PeerListener::bind(
+                    gives.listen,
+                    ListenerBudget::default().knowing(&budget),
+                )
+                .map_err(security)?,
             });
         }
         Some(Launch::Standby(..)) | None => (),
@@ -996,10 +1302,7 @@ fn serve(
         .service
         .as_ref()
         .map(crate::service::Owner::announcement);
-    let stage_report = runtime
-        .stage
-        .as_ref()
-        .map(crate::stage::Owner::announcement);
+    let stages = runtime.stages.clone();
     let ui = ui
         .map(|config| ui_listener(paths, &runtime, config, signal.clone()))
         .transpose()?;
@@ -1010,7 +1313,16 @@ fn serve(
         let kept = PrivateDir::open(&paths.state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
         let resource_identity = (runtime.config.role == Role::Worker)
             .then_some((runtime.config.node, runtime.config.cluster));
+        let mut beside = (resource_identity.is_some())
+            .then(|| Beside::open(&paths.state))
+            .transpose()?;
         let memory = Arc::new(Mutex::new(None));
+        let facts = Arc::new(Mutex::new(None));
+        if resource_identity.is_some() {
+            // (where models are kept on this machine: beside the one it serves)
+            let models = models.as_ref().unwrap_or(&paths.state);
+            tell_of_this_machine(models.clone(), facts.clone(), stopped.clone());
+        }
         if resource_identity.is_some() {
             let memory = memory.clone();
             let stopped = stopped.clone();
@@ -1041,8 +1353,9 @@ fn serve(
                 .name("registry-heartbeat".into())
                 .spawn(move || {
                     let mut sample_sequence = 0u64;
-                    // (#1316: whether the last sample advertised the stage; a change is sent at once)
-                    let advertised = || stage_report.as_deref().map(crate::stage::advertised);
+                    let mut refused = None;
+                    // (#1316: whether the last sample advertised each stage; a change is sent at once)
+                    let advertised = || stages.advertised();
                     while !stopped.load(Ordering::Relaxed) {
                         let said = advertised();
                         let sample = if let Some((node, cluster)) = resource_identity {
@@ -1066,9 +1379,7 @@ fn serve(
                                 if let (Some(route), Some(report)) = (&worker_route, &service_report) {
                                     crate::service::qualify_sample(report, route, &mut capabilities);
                                 }
-                                if let (Some(route), Some(report)) = (&stage_route, &stage_report) {
-                                    crate::stage::qualify_sample(report, route, &mut capabilities);
-                                }
+                                stages.qualify_sample(&mut capabilities);
                                 Some(starlings_security::ResourceSample {
                                     sequence: starlings_protocol::Decimal(next),
                                     capabilities,
@@ -1078,11 +1389,23 @@ fn serve(
                         } else {
                             None
                         };
+                        if let Some(beside) = &beside {
+                            beside.say(&mut registry);
+                        }
+                        if let Some(facts) = facts.lock().ok().and_then(|mut f| f.take()) {
+                            registry.say(facts);
+                        }
                         let began = Instant::now();
                         let heartbeat = registry.heartbeat(sample).inspect_err(|_error| {
                             #[cfg(feature = "test-backend")]
                             let _ = writeln!(std::io::stderr(), "REGISTRY_HEARTBEAT_FAILED reason={_error:?}");
                         });
+                        // (once for each reason, not with every heartbeat)
+                        let why = registry.refused();
+                        if let Some(why) = why.filter(|_| why != refused) {
+                            eprintln!("NOT_TAKEN_IN: {why}");
+                        }
+                        refused = why.or(refused.filter(|_| heartbeat.is_err()));
                         // (#582: kept for the `join` that runs this daemon, which acts on it)
                         if let Some(notice) = registry.take_notice() {
                             match notice.save(&kept) {
@@ -1093,7 +1416,10 @@ fn serve(
                                 }
                             }
                         }
-                        // (#582: this machine is the cluster's standby: its coordinator reads it)
+                        if let Some(beside) = &mut beside {
+                            beside.hear(&mut registry);
+                        }
+                        // (#582: this machine is a standby of the cluster: its coordinator reads it)
                         if let Some(copy) = registry.take_copy()
                             && let Err(error) = kept.write_atomic_durable(cluster::COPY_FILE, &copy)
                         {
@@ -1135,10 +1461,9 @@ fn serve(
         );
     }
     let mut maintained = Instant::now();
-    let mut ui_published = Instant::now();
-    if let (Some(ui), Some(authority)) = (&ui, &runtime.authority) {
-        ui.publish(crate::ui::snapshot(authority, ui_route(&runtime)));
-    }
+    let mut paces = Paces::default();
+    let mut shown = Instant::now();
+    show(&runtime, &mut paces, ui.as_ref());
     let result = (|| -> Result<()> {
         while !runtime.stopping && !signal.load(Ordering::Relaxed) {
             runtime
@@ -1287,13 +1612,18 @@ fn serve(
                 let authority = runtime.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
                 if let Ok(reader) = authority.enrollment_reader() {
                     let admission = authority.client_admission();
-                    let (sessions, serving) = (pipeline.sessions.clone(), pipeline.serving.clone());
+                    let (models, board) = (pipeline.models.clone(), runtime.board.clone());
+                    let own = pipeline.config.plan.manifest_digest.clone();
                     workers.push(
                         thread::Builder::new()
                             .name("pipeline-generation".into())
                             .spawn(move || {
-                                let _ = crate::pipeline::dispatch(
-                                    incoming, &admission, &reader, &serving, &sessions,
+                                let _ = dispatch_pipeline(
+                                    incoming,
+                                    &admission,
+                                    &reader,
+                                    (&own, &models),
+                                    &board,
                                 )
                                 .inspect_err(|error| {
                                     let _ = writeln!(
@@ -1306,18 +1636,53 @@ fn serve(
                     );
                 }
             }
+            if let Some(pipeline) = &mut runtime.pipeline
+                && pipeline.forgot.0.elapsed() >= Duration::from_secs(1)
+                && pipeline.models.values().any(|m| m.sessions.keeps())
+                && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
+            {
+                pipeline.forgot.0 = Instant::now();
+                let models: Vec<_> = (pipeline.models.values())
+                    .filter(|m| m.sessions.keeps())
+                    .cloned()
+                    .collect();
+                let under_way = pipeline.forgot.1.clone();
+                if !under_way.swap(true, Ordering::AcqRel) {
+                    workers.push(
+                        thread::Builder::new()
+                            .name("pipeline-forget".into())
+                            .spawn(move || {
+                                for m in &models {
+                                    crate::pipeline::forget(&reader, &m.serving, &m.sessions);
+                                }
+                                under_way.store(false, Ordering::Release);
+                            })
+                            .map_err(|_| "THREAD_UNAVAILABLE")?,
+                    );
+                }
+            }
             if let Some(pipeline) = &runtime.pipeline
                 && let Some(members) = &pipeline.members
                 && let Ok(Some(incoming)) = members.try_accept()
+                && let Ok(api) = pipeline.listener.local_addr()
                 && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
             {
-                let api = pipeline.config.listen;
+                // (a machine that asks what is served answers for the model the cluster began with)
+                let served = pipeline.own().cloned();
+                let board = runtime.board.clone();
                 workers.push(
                     thread::Builder::new()
                         .name("member-request".into())
                         .spawn(move || {
                             // (the request itself is admitted, and said, at the API's listener)
-                            let _ = incoming.passed(&reader, api);
+                            let _ = incoming.passed(&reader, api, |path| match path {
+                                tokens::FRONT_PATH => {
+                                    let serving = &served.as_ref()?.serving;
+                                    let served = crate::pipeline::serves_now(&reader, serving)?;
+                                    serde_json::to_vec(&served).ok()
+                                }
+                                _ => board.json(),
+                            });
                         })
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
                 );
@@ -1344,15 +1709,12 @@ fn serve(
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
                 );
             }
-            if let Some(ui) = &ui {
-                if ui_published.elapsed() >= Duration::from_secs(1) {
-                    let authority = runtime.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
-                    ui.publish(crate::ui::snapshot(authority, ui_route(&runtime)));
-                    ui_published = Instant::now();
-                }
-                if let Some(job) = ui.try_accept() {
-                    workers.push(job);
-                }
+            if shown.elapsed() >= Duration::from_secs(1) {
+                show(&runtime, &mut paces, ui.as_ref());
+                shown = Instant::now();
+            }
+            if let Some(job) = ui.as_ref().and_then(crate::ui::Ui::try_accept) {
+                workers.push(job);
             }
             match admin.try_accept() {
                 Ok(Some(request)) => {
@@ -1442,9 +1804,7 @@ fn serve(
     if let Some(service) = &runtime.service {
         service.drain();
     }
-    if let Some(stage) = &runtime.stage {
-        stage.drain();
-    }
+    runtime.stages.drain();
     drop(peers);
     runtime.probe_server = None;
     drop(admin);
@@ -1471,11 +1831,7 @@ fn serve(
         .as_mut()
         .map(crate::service::Owner::join)
         .transpose();
-    let stage_joined = runtime
-        .stage
-        .as_mut()
-        .map(crate::stage::Owner::join)
-        .transpose();
+    let stage_joined = runtime.stages.join();
     result?;
     joined?;
     service_joined?;
@@ -1554,9 +1910,38 @@ fn ui_listener(
     let _ = std::io::stdout().flush();
     Ok(ui)
 }
-fn ui_route(runtime: &Runtime) -> Option<(&crate::routes::PipelineRoute, SocketAddr)> {
-    let pipeline = runtime.pipeline.as_ref()?;
-    Some((&pipeline.config, pipeline.listener.local_addr().ok()?))
+/// The cluster as this coordinator sees it now, for whoever asks until the next time.
+fn show(runtime: &Runtime, paces: &mut Paces, ui: Option<&crate::ui::Ui>) {
+    let (Some(authority), Ok(state)) = (&runtime.authority, PrivateDir::open(&runtime.state))
+    else {
+        return;
+    };
+    let runs = runtime.pipeline.as_ref().map(|pipeline| {
+        let own = &pipeline.config.plan.manifest_digest;
+        let mut models: Vec<_> = pipeline.models.iter().collect();
+        models.sort_by_key(|(model, _)| *model != own);
+        let runs = |(_, served): (_, &Arc<Served>)| {
+            let (running, waiting) = served.sessions.usage();
+            crate::api::view::Runs {
+                serving: crate::pipeline::serving(&served.serving),
+                running: running as u32,
+                waiting: waiting as u32,
+            }
+        };
+        models.into_iter().map(runs).collect::<Vec<_>>()
+    });
+    let runs = runs.unwrap_or_default();
+    let gives = runtime.giving.as_ref();
+    let gives = gives.map(|g| (g.name.as_str(), g.files.bytes()));
+    let view = crate::api::view::view(authority, &state, &runtime.addresses, &runs, gives, paces);
+    if let Some(ui) = ui {
+        let route = runtime.pipeline.as_ref();
+        let route = route.and_then(|p| Some((&p.config, p.listener.local_addr().ok()?)));
+        ui.publish(crate::ui::snapshot(authority, route, view.as_ref()));
+    }
+    if let Some(view) = &view {
+        runtime.board.put(view);
+    }
 }
 fn topology(
     fence: Option<RegistryFence>,
@@ -1703,40 +2088,45 @@ fn control_reply(tx: &SyncSender<Event>, command: Command) -> Reply {
     {
         return Reply::error("CONTROL_BUSY".into());
     }
-    received
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap_or_else(|_| {
-            if stage
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                eprintln!("CONTROL_WAIT_EXPIRED phase=queued");
-                Reply::error("CONTROL_EXPIRED: not executed".into())
-            } else {
-                let observed = stage.load(Ordering::Acquire);
-                let phase = match observed {
-                    1 | 11..=18 => "executing",
-                    3 => "finished",
-                    _ => "unavailable",
-                };
-                let step = match observed {
-                    11 => "private_parent",
-                    12 => "clock",
-                    13 => "policy_lock",
-                    14 => "expired_rows",
-                    15 => "transaction",
-                    16 => "publish_private_file",
-                    17 => "commit",
-                    18 => "finished",
-                    _ => "none",
-                };
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "CONTROL_WAIT_EXPIRED phase={phase} invitation_step={step}"
-                );
-                Reply::error("CONTROL_UNAVAILABLE: outcome unknown; check status".into())
-            }
-        })
+    let wait = Duration::from_secs(3);
+    // (a test's slow disk is quicker than a real one, and so is this)
+    #[cfg(feature = "test-backend")]
+    let wait = std::env::var("STARLINGS_TEST_CONTROL_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(wait, Duration::from_millis);
+    received.recv_timeout(wait).unwrap_or_else(|_| {
+        if stage
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            eprintln!("CONTROL_WAIT_EXPIRED phase=queued");
+            Reply::error("CONTROL_EXPIRED: not executed".into())
+        } else {
+            let observed = stage.load(Ordering::Acquire);
+            let phase = match observed {
+                1 | 11..=18 => "executing",
+                3 => "finished",
+                _ => "unavailable",
+            };
+            let step = match observed {
+                11 => "private_parent",
+                12 => "clock",
+                13 => "policy_lock",
+                14 => "expired_rows",
+                15 => "transaction",
+                16 => "publish_private_file",
+                17 => "commit",
+                18 => "finished",
+                _ => "none",
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "CONTROL_WAIT_EXPIRED phase={phase} invitation_step={step}"
+            );
+            Reply::error("CONTROL_UNAVAILABLE: outcome unknown; check status".into())
+        }
+    })
 }
 
 fn next_heartbeat(began: Instant, finished: Instant, delay: Duration, failed: bool) -> Instant {
@@ -1762,6 +2152,69 @@ fn registry_memory(_stopped: &AtomicBool) -> starlings_adapters::resources::Host
         }
     }
     starlings_adapters::resources::HostSnapshot::collect_memory()
+}
+
+/// A request to the pipelines' listener, with the model that its token and its body say.
+fn dispatch_pipeline(
+    mut incoming: starlings_security::IncomingClient,
+    admission: &starlings_security::ClientAdmission,
+    reader: &starlings_security::EnrollmentReader,
+    (own, models): (
+        &starlings_protocol::Digest,
+        &BTreeMap<starlings_protocol::Digest, Arc<Served>>,
+    ),
+    board: &Board,
+) -> std::result::Result<(), starlings_security::Error> {
+    // (the one the cluster began with first: a request that names none is for it)
+    let mut known: Vec<_> = models.keys().cloned().collect();
+    known.sort_by_key(|model| model != own);
+    let model = incoming.model(admission, &known)?;
+    let served = models
+        .get(&model)
+        .ok_or(starlings_security::Error::Denied)?;
+    crate::pipeline::dispatch(
+        incoming,
+        admission,
+        reader,
+        &served.serving,
+        &served.sessions,
+        board,
+    )
+}
+
+/// Asks this machine about itself every other second, for the people who run the cluster. On a
+/// thread nobody waits for: a driver that hangs holds up neither a heartbeat nor the daemon's end.
+fn tell_of_this_machine(
+    models: PathBuf,
+    latest: Arc<Mutex<Option<starlings_protocol::MachineFacts>>>,
+    stopped: Arc<AtomicBool>,
+) {
+    let _ = thread::Builder::new()
+        .name("machine-facts".into())
+        .spawn(move || {
+            let mut machine =
+                starlings_adapters::machine::Machine::new(crate::app::release(), &models);
+            while !stopped.load(Ordering::Relaxed) {
+                let addresses: Vec<_> = starlings_security::network::interfaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| (i.name, i.address))
+                    .collect();
+                let facts = machine.facts(&addresses);
+                // (several machines of a test are one computer: each has a name of its own there)
+                #[cfg(feature = "test-backend")]
+                let facts = match std::env::var("STARLINGS_TEST_NAME") {
+                    Ok(name) => starlings_protocol::MachineFacts { name, ..facts },
+                    Err(_) => facts,
+                };
+                let Ok(mut latest) = latest.lock() else {
+                    return;
+                };
+                *latest = Some(facts);
+                drop(latest);
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
 }
 
 fn dispatch_client(
@@ -1986,6 +2439,7 @@ mod tests {
                 additional_listen: vec![],
                 routes: vec![],
                 source: None,
+                at: None,
                 cache_dir: temp.path().join("cache"),
             },
             authority: Some(authority),
@@ -2001,11 +2455,13 @@ mod tests {
             observing_topology: Arc::new(AtomicBool::new(false)),
             service: None,
             route: None,
-            stage: None,
+            stages: Default::default(),
             pipeline: None,
+            asks: Default::default(),
             giving: None,
             probe_server: None,
             probe_worker: None,
+            board: Arc::default(),
         };
         let budget = ListenerBudget::default();
         let status = runtime
@@ -2080,6 +2536,7 @@ mod tests {
                 additional_listen: vec![],
                 routes: vec![],
                 source: None,
+                at: None,
                 cache_dir: temp.path().join("cache"),
             },
             addresses: vec![],
@@ -2092,11 +2549,13 @@ mod tests {
             observing_topology: Arc::new(AtomicBool::new(false)),
             service: None,
             route: None,
-            stage: None,
+            stages: Default::default(),
             pipeline: None,
+            asks: Default::default(),
             giving: None,
             probe_server: None,
             probe_worker: None,
+            board: Arc::default(),
         };
         // Exercise the actual admin dispatch with host queries forbidden on this thread.
         let (topology_reply, topology_result) = mpsc::sync_channel(1);

@@ -1,10 +1,31 @@
 //! Families whose replies are turns of a markup of their own, read as the engine's other replies are. A reader sits between a reply's text and the reasoning split and the tool parser behind them
-//! (`conv::Stream`): it turns the family's markup into the shape those two read, the thinking as `<think>` ... `</think>` and each call in the shape of the family's row of the table of parsers
+//! (`conv::Stream`): it turns the family's markup into the shape those two read, the thinking between two marks of its own (`THINK`, `THOUGHT`) and each call in the shape of the family's row of the table of parsers
 //! (`tools::Row::call`: a hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, its arguments written as JSON as they come, or Muse's ATEM block as it is), and drops the rest of the markup.
 //! A family's markup is a row of the turn markups (`tools::Turns`: Gemma 4's channels, Muse's messages, Inkling's blocks), read by the one turn reader (`Turned`); Kimi-K3's tag language is read by
 //! code of its own (`xtml::Xtml`, `tools::Turn::markup` says why). All are behind `Reader`.
 
 use crate::tools::{Between, Body, Part, Turns};
+
+/// What opens and closes the thinking in a reader's text, wherever in the reply it stands: two of Unicode's noncharacters, which are a process's own, so that a
+/// `<think>` the model wrote as text is told from them. The reply's text has neither: one the model writes is U+FFFD there (`conv::Stream`).
+pub const THINK: &str = "\u{1FFFE}";
+pub const THOUGHT: &str = "\u{1FFFF}";
+
+/// A reader's text with the thinking's marks by their usual names, for one who is given the reply as one text (a plain completion).
+pub fn named(text: &str) -> String {
+    text.replace(THINK, "<think>").replace(THOUGHT, "</think>")
+}
+
+/// Stop strings as a reader's text has them: one that names a mark of the thinking is found where the reader put the mark, too.
+pub fn stops(given: &[String]) -> Vec<String> {
+    let marked = given.iter().map(|s| s.replace("<think>", THINK).replace("</think>", THOUGHT)).filter(|s| s.contains(is_mark));
+    given.iter().cloned().chain(marked).collect()
+}
+
+/// Whether `c` is one of the thinking's marks.
+pub fn is_mark(c: char) -> bool {
+    [THINK, THOUGHT].iter().any(|m| m.starts_with(c))
+}
 
 /// A reply's text, read as it comes.
 pub trait Reader: Send {
@@ -198,8 +219,8 @@ impl Func {
     }
 }
 
-/// The one turn reader: a reply in the markup of a row of the turn markups (`tools::Turns`), its parts set apart by the row's marks. The thinking becomes
-/// `<think>` ... `</think>`, the answer is text, and a call goes on as the row's `Body` says; the rest of the markup is dropped.
+/// The one turn reader: a reply in the markup of a row of the turn markups (`tools::Turns`), its parts set apart by the row's marks. The thinking is put
+/// between `THINK` and `THOUGHT`, the answer is text, and a call goes on as the row's `Body` says; the rest of the markup is dropped.
 ///
 /// Where text stands between the parts (`Between::Text`, Gemma 4's), the reply is the answer's text, and a part's mark opens the thinking or a call; the thinking
 /// is closed by a closing mark, or by a call's mark; a mark of `dropped` is dropped where it stands. Where a header does (`Between::Header`, Muse's and Inkling's), a
@@ -212,7 +233,7 @@ pub struct Turned {
     part: Option<Part>,
     /// A call in a function syntax being read (`Body::Func`).
     func: Option<Func>,
-    /// The `<think>` of a reply that starts inside its thinking, sent with its first text.
+    /// The `THINK` of a reply that starts inside its thinking, sent with its first text.
     lead: bool,
     /// Just inside the thinking: its first word (`Turns::think_word`) and the new line after it are the format's.
     skip_word: bool,
@@ -283,14 +304,14 @@ impl Turned {
         let thinking = self.part == Some(Part::Think);
         match self.t.opens.iter().find(|(m, _)| *m == mark).map(|(_, p)| *p) {
             Some(Part::Think) if !thinking => {
-                out.push_str("<think>");
+                out.push_str(THINK);
                 self.part = Some(Part::Think);
                 self.skip_word = !self.t.think_word.is_empty();
             }
             Some(Part::Think) => {}
             Some(Part::Call | Part::Named) => {
                 if thinking {
-                    out.push_str("</think>");
+                    out.push_str(THOUGHT);
                 }
                 if matches!(self.t.body, Body::Func { .. } | Body::Args { .. }) {
                     self.part = Some(Part::Call);
@@ -303,12 +324,12 @@ impl Turned {
             }
             Some(Part::Text) => {
                 if thinking {
-                    out.push_str("</think>");
+                    out.push_str(THOUGHT);
                 }
                 self.part = None;
             }
             None if thinking && self.t.closes.contains(&mark) => {
-                out.push_str("</think>");
+                out.push_str(THOUGHT);
                 self.part = None;
             }
             None => {}
@@ -589,10 +610,10 @@ impl Turned {
                 .trim()
                 .to_string();
                 if part != Part::Think && std::mem::take(&mut self.think_open) {
-                    out.push_str("</think>");
+                    out.push_str(THOUGHT);
                 }
                 if part == Part::Think && !self.think_open {
-                    out.push_str("<think>");
+                    out.push_str(THINK);
                     self.think_open = true;
                 }
                 // (a call passed on as the model wrote it: its header first, with the lead it was read without)
@@ -640,7 +661,7 @@ impl Reader for Turned {
         self.buf.push_str(text);
         let mut out = String::new();
         if std::mem::take(&mut self.lead) {
-            out.push_str("<think>");
+            out.push_str(THINK);
         }
         match self.t.between {
             Between::Text => loop {
@@ -653,10 +674,11 @@ impl Reader for Turned {
                     break;
                 }
             },
-            // (a header's lead is dropped as it comes)
+            // (a header's lead is dropped as it comes, a lead that may still be a longer one once it is whole)
             Between::Header => {
                 while self.step(&mut out) {
-                    if self.part.is_none() {
+                    let more = self.t.header_leads.iter().any(|l| l.len() > self.buf.len() && l.starts_with(self.buf.as_str()));
+                    if self.part.is_none() && !more {
                         if let Some(rest) = self.t.header_leads.iter().find_map(|l| self.buf.strip_prefix(l.as_str())) {
                             self.buf = rest.to_string();
                         }
@@ -670,7 +692,7 @@ impl Reader for Turned {
     fn finish(&mut self) -> String {
         let mut out = String::new();
         if std::mem::take(&mut self.lead) {
-            out.push_str("<think>");
+            out.push_str(THINK);
         }
         let rest = std::mem::take(&mut self.buf);
         match (self.t.between, self.part) {
@@ -695,7 +717,7 @@ impl Reader for Turned {
                     let text = rest.replace(h.as_str(), "");
                     if !text.trim().is_empty() {
                         if std::mem::take(&mut self.think_open) {
-                            out.push_str("</think>");
+                            out.push_str(THOUGHT);
                         }
                         out.push_str(&text);
                     }
@@ -717,7 +739,7 @@ impl Reader for Turned {
 mod tests {
     use super::*;
 
-    /// A reply read in pieces of `n` characters: what it reads as.
+    /// A reply read in pieces of `n` characters: what it reads as, the thinking's marks by their names.
     fn read(reply: &str, n: usize, in_think: bool) -> String {
         let mut g = Turned::new(Turns::gemma(), in_think, false);
         let chars: Vec<char> = reply.chars().collect();
@@ -725,7 +747,7 @@ mod tests {
         for c in chars.chunks(n.max(1)) {
             out.push_str(&g.feed(&c.iter().collect::<String>()));
         }
-        out + &g.finish()
+        named(&(out + &g.finish()))
     }
 
     /// The same whatever the pieces: a marker split across tokens reads as one.

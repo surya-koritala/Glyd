@@ -1,6 +1,7 @@
 //! The description executor's blocks in the host tier of KV pages (#569; src/kv_host.rs, docs/serve-api.md "The host tier of KV pages"). A named block that the
 //! pools will take for another use, or drop for room, is copied to the host before the step that writes it (`Pages::clean_next`, `take_leaving`):
-//! in every layer group that holds its name, each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
+//! in every layer group that holds its name (a sliding group's only where a request may go on from there: not a block that a window has passed and that lies in no
+//! window worth keeping, `Pool::passed`), each ring's bytes of it as the pools hold them, the copy a swap makes of a sequence (src/dynamic/swap.rs): a ring in
 //! bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its keys), a ring in 12-bit pages as `Lib::kv_save` images its page
 //! (the page, the escape chunks its directory names, its raw slab where it is raw), with the places of chunks and of a slab it does not hold left out. A model
 //! with recurrent states (the delta rule's, Mamba-2's, Kimi delta attention's, the short convolutions', DeepSeek-V4's compressors' open windows) has the states
@@ -348,9 +349,12 @@ enum Which<'a> {
     Keys(&'a [u128]),
 }
 
-/// The times blocks are copied to the host as the tier is turned on, and one back, to measure the rates (`Dyn::host_calibrate`), and the most blocks at once.
+/// The times blocks are copied to the host as the tier is turned on, and back, to measure the rates (`Dyn::host_measured`), and the most blocks at once.
 const CALIBRATE: usize = 4;
 const CALIBRATE_BLOCKS: usize = 16;
+/// The waits before a reading that is not believed (`Rates::believed`) is asked again as the tier is turned on: chosen, each long enough for another program's burst to pass, a sixth of a second
+/// in all.
+const ASKED_AGAIN: [u64; 4] = [10, 20, 40, 80];
 /// The share of the steps' time on the GPU that gathering blocks ahead of their going may take (`Queue::credit`): chosen, the most the tier may cost a server
 /// whose conversations never come back. The time is this GPU's own, of its steps and of its copies.
 const SHARE: f64 = 0.01;
@@ -377,7 +381,7 @@ const TIMED: usize = 3;
 struct Queue {
     out: Vec<(u128, HostBlock)>,
     owed: VecDeque<Owed>,
-    armed: Option<usize>,
+    armed: Option<Step>,
     /// The step is counted, and the copies beside it and the event it begins with are still to be queued (`Dyn::host_beside`).
     due: bool,
     expect: f64,
@@ -417,7 +421,21 @@ impl Paces {
     }
 }
 
+/// The step under way (`Dyn::host_before`): its rows, and whether its time tells how long a step of as many takes (`Paces`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    rows: usize,
+    tells: bool,
+}
+
 impl Queue {
+    /// The step under way does more with its rows than a step does: its time is not taken for one's.
+    fn aside(&mut self) {
+        if let Some(s) = &mut self.armed {
+            s.tells = false;
+        }
+    }
+
     /// The owed blocks `which` names, taken off the queue in the order they were noted.
     fn take(&mut self, which: Which) -> VecDeque<Owed> {
         let named = |o: &Owed| match which {
@@ -606,12 +624,14 @@ impl Drop for Stage {
 }
 
 /// Where a development build's check makes a copy back from the host fail (`fail_copy_back`; `glyd-engine keepcheck CASE --kv-host`): the blocks taken and nothing
-/// copied into them, or the copy made and its end not waited for; or lets it end with a recurrent model's states made zeros, which the check's comparison must see.
+/// copied into them, or the copy made and its end not waited for; or lets it end with a recurrent model's states made zeros, or with those of a boundary before, which the check's comparison
+/// must see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     BeforeCopy = 1,
     AfterCopy = 2,
     SpoiledStates = 3,
+    EarlierStates = 4,
 }
 
 /// The place the next copy back fails at (0: none).
@@ -821,40 +841,98 @@ impl Dyn {
         let _ = self.host_calibrate();
     }
 
-    /// The rates of this GPU's copies measured as the tier is turned on, before any request: a block of every group sent to the host as a leaving block is
-    /// (`host_send`), CALIBRATE_BLOCKS times together where a part of the staging memory holds as many, and written back as a copy back writes it
-    /// (`host_load`), CALIBRATE times. The block is block 0 of every pool, which no sequence is ever given; it is written with the bytes just read from it,
-    /// so it holds what it held. An engine with a ring in 12-bit pages is not measured here (its copies go through the library's save and load, which take a
-    /// page some step wrote).
+    /// The rates of this GPU's copies measured as the tier is turned on, before any request. A reading far under what the card's bus carries is asked again, a little later each time, and the
+    /// fastest is taken: another program may hold the GPU or the bus just now.
     fn host_calibrate(&mut self) -> Result<()> {
-        let Some(hx) = &self.host_kv else { return Ok(()) };
-        if hx.shape.form() != Form::Bf16 {
+        let mut rates = self.host_measured(CALIBRATE)?;
+        if rates == Rates::default() {
             return Ok(());
+        }
+        let bus = crate::dev::pci_address(self.dev.ordinal).and_then(|gpu| crate::topology::bus_rate(&gpu));
+        for wait in ASKED_AGAIN {
+            if rates.believed(bus) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            rates = rates.faster(self.host_measured(CALIBRATE)?);
+        }
+        // (a development build's: a first reading of so many bytes a second both ways, as one beside other work gives)
+        if let Some(poor) = crate::tune!("GLYD_ENGINE_KV_HOST_FIRST_RATE").and_then(|v| v.parse::<f64>().ok()) {
+            rates = Rates { out: (poor, 1.0), back: (poor, 1.0) };
+        }
+        if let Some(hx) = &self.host_kv {
+            hx.q.borrow_mut().rates = rates;
+        }
+        Ok(())
+    }
+
+    /// `ModelStep::host_measure`: the rates measured again beside the server's own work, what is under way let go to its end first, and taken in the place of those before: bytes a second back, as
+    /// a copy was priced until now and is from now on. Where a block cannot be measured (`host_measured`) the rate back is forgotten, so that the next copy back is priced at the rate of the
+    /// copies out, which are measured all along, and is measured itself.
+    pub(super) fn host_measure_again(&mut self) -> Result<Option<(f64, f64)>> {
+        let Some(hx) = &self.host_kv else { return Ok(None) };
+        let was = hx.q.borrow().rates;
+        self.host_land(Land::All)?;
+        let mut rates = self.host_measured(1)?;
+        if rates == Rates::default() {
+            rates = Rates { back: (0.0, 0.0), ..was };
+        }
+        if let Some(hx) = &self.host_kv {
+            hx.q.borrow_mut().rates = rates;
+        }
+        Ok(Some((was.back_rate().unwrap_or(0.0), rates.back_rate().unwrap_or(0.0))))
+    }
+
+    /// The rates of this GPU's copies now: a block of every group sent to the host as a leaving block is (`host_send`), CALIBRATE_BLOCKS times together where a part of the staging memory holds as
+    /// many, and as many written back as a copy back writes them (`host_load`), `times` times, the fastest of each way (`Rates::faster`). The block is block 0 of every pool, which no sequence is
+    /// ever given; it is written with the bytes just read from it, so it holds what it held. An engine with a ring in 12-bit pages is not measured here, and its rates are none (its copies go
+    /// through the library's save and load, which take a page some step wrote).
+    fn host_measured(&self, times: usize) -> Result<Rates> {
+        let Some(hx) = &self.host_kv else { return Ok(Rates::default()) };
+        if hx.shape.form() != Form::Bf16 {
+            return Ok(Rates::default());
         }
         self.dev.sync()?;
         let block = Owed { key: 0, blocks: (0..hx.shape.groups.len()).map(|g| (g, 0)).collect(), back: true };
         let n = (hx.stage.borrow().part / self.host_cost(hx, &block)).clamp(1, CALIBRATE_BLOCKS);
-        for _ in 0..CALIBRATE {
-            self.host_send(hx, vec![block.clone(); n])?;
-            self.host_land(Land::All)?;
-            let made = std::mem::take(&mut hx.q.borrow_mut().out);
-            let d = decode(&hx.shape, 0, &made[0].1).map_err(Error)?;
-            let (t, mut bytes) = (std::time::Instant::now(), 0);
-            for (g, rings) in &d.sections {
-                for (bytes_of, &(r, form)) in rings.iter().zip(&hx.shape.groups[*g].1) {
-                    let RingForm::Bf16 { per, values } = form else { continue };
-                    let (ko, vo) = self.ring_off[r];
-                    self.kc.write_later(ko as usize, &bytes_of[..per])?;
-                    if values {
-                        self.vc.write_later(vo as usize, &bytes_of[per..])?;
+        // (the blocks that came to the host before these, which the scheduler has not taken yet, and the rates so far stay as they are)
+        let (before, kept) = {
+            let mut q = hx.q.borrow_mut();
+            (std::mem::take(&mut q.out), std::mem::take(&mut q.rates))
+        };
+        let mut best = Rates::default();
+        let mut measured = || -> Result<()> {
+            for _ in 0..times {
+                self.host_send(hx, vec![block.clone(); n])?;
+                self.host_land(Land::All)?;
+                let (made, mut one) = {
+                    let mut q = hx.q.borrow_mut();
+                    (std::mem::take(&mut q.out), std::mem::take(&mut q.rates))
+                };
+                let Some((_, first)) = made.first() else { return Err(Error("no block came of those sent".into())) };
+                let d = decode(&hx.shape, 0, first).map_err(Error)?;
+                let (t, mut bytes) = (std::time::Instant::now(), 0);
+                for (g, rings) in (0..n).flat_map(|_| &d.sections) {
+                    for (bytes_of, &(r, form)) in rings.iter().zip(&hx.shape.groups[*g].1) {
+                        let RingForm::Bf16 { per, values } = form else { continue };
+                        let (ko, vo) = self.ring_off[r];
+                        self.kc.write_later(ko as usize, &bytes_of[..per])?;
+                        if values {
+                            self.vc.write_later(vo as usize, &bytes_of[per..])?;
+                        }
+                        bytes += bytes_of.len();
                     }
-                    bytes += bytes_of.len();
                 }
+                self.kc.writes_done()?;
+                one.back(bytes, t.elapsed().as_secs_f64());
+                best = best.faster(one);
             }
-            self.kc.writes_done()?;
-            hx.q.borrow_mut().rates.back(bytes, t.elapsed().as_secs_f64());
-        }
-        Ok(())
+            Ok(())
+        };
+        let ran = measured();
+        let mut q = hx.q.borrow_mut();
+        (q.out, q.rates) = (before, kept);
+        ran.map(|()| best)
     }
 
     /// `ModelStep::host_save` (#594: a conversation's blocks saved to a file): the blocks named among `keys` that the pools hold by name copied to the host now,
@@ -1000,16 +1078,23 @@ impl Dyn {
         if !(pg.pages.came_back(k) || hx.stage.borrow().quiet()?) {
             return Ok(());
         }
-        self.host_tell(k);
+        let passing = self.host_passing();
+        self.host_tell(k, &passing);
         self.host_copy(Which::Keys(&[k]), false)
     }
 
-    /// The block named `key` owed to the host with every group's block that holds the name, where it is not already: its states are to go.
-    fn host_tell(&mut self, key: u128) {
+    /// The blocks that the sequences whose blocks go next (`Queue::ahead`) will give up as passed (`Pages::passing`).
+    fn host_passing(&self) -> Vec<(usize, u32)> {
+        self.host_kv.as_ref().zip(self.paged.as_ref()).map_or_else(Vec::new, |(hx, pg)| pg.pages.passing(&hx.q.borrow().ahead))
+    }
+
+    /// The block named `key` owed to the host with every group's block that holds the name, where it is not already: its states are to go, or it goes next itself. Not those of `passing`
+    /// (`Pages::passing`), which no request goes on from.
+    fn host_tell(&mut self, key: u128, passing: &[(usize, u32)]) {
         let (Some(hx), Some(pg)) = (self.host_kv.as_mut(), self.paged.as_mut()) else { return };
         let q = hx.q.get_mut();
         if !q.owed.iter().any(|o| o.key == key) {
-            q.owed.extend(pg.pages.tell(key).map(Owed::from));
+            q.owed.extend(pg.pages.tell(key, passing).map(Owed::from));
         }
     }
 
@@ -1189,7 +1274,7 @@ impl Dyn {
     pub(super) fn host_before(&mut self, writes: &[(usize, usize, usize)]) -> Result<()> {
         #[cfg(feature = "dev")]
         if let Some(pg) = &self.paged {
-            for (bad, read) in writes.iter().map(|&(slot, at, _)| pg.pages.unwritten(slot, at, self.chunk)) {
+            for (bad, read) in writes.iter().map(|&(slot, at, _)| pg.pages.unwritten(slot, at, self.one)) {
                 super::pages::UNWRITTEN.fetch_add(bad as u64, std::sync::atomic::Ordering::Relaxed);
                 super::pages::WINDOW_READ.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1204,11 +1289,12 @@ impl Dyn {
         let rows: usize = writes.iter().map(|x| x.2).sum();
         let q = self.host_kv.as_mut().expect("on").q.get_mut();
         q.expect = q.paces.expect(rows);
-        (q.armed, q.due) = (Some(rows), true);
+        (q.armed, q.due) = (Some(Step { rows, tells: true }), true);
         let hx = self.host_kv.as_mut().expect("on");
         if hx.stage.get_mut().ahead() {
             let next = std::mem::take(&mut hx.q.get_mut().next);
-            self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k));
+            let passing = self.host_passing();
+            self.named.lru.unsent().into_iter().chain(next).for_each(|k| self.host_tell(k, &passing));
         }
         Ok(())
     }
@@ -1292,21 +1378,30 @@ impl Dyn {
         Ok(())
     }
 
+    /// The step `host_before` began keeps or reads back every one of its rows, where a prompt's pass reads its last: what is sent beside it is weighed as beside any
+    /// step, but its own time is not taken for the pace of a prompt's passes, which it would make too long (`Paces`).
+    pub(super) fn host_aside(&self) {
+        if let Some(hx) = &self.host_kv {
+            hx.q.borrow_mut().aside();
+        }
+    }
+
     /// A step's work is queued and the host is about to wait for it, or to go on beside it: its end marked on the stream, and while the GPU runs it, the blocks to be
     /// sent before the next one found (`host_look_ahead`), and those that have landed given memory of their own, within FIT of the time such steps have taken
     /// (`host_land`). Once a step.
     pub(super) fn host_window(&self) -> Result<()> {
         let Some(hx) = &self.host_kv else { return Ok(()) };
-        let (Some(rows), due) = ({
+        let (Some(step), due) = ({
             let q = &mut *hx.q.borrow_mut();
             (q.armed.take(), std::mem::take(&mut q.due))
         }) else {
             return Ok(());
         };
-        // (the pair `host_beside` began: the first that waits to be read by no one; none where the step failed before it embedded its tokens)
-        if let Some(t) = hx.steps.iter().find(|t| !due && t.rows.get().is_none()) {
+        // (the pair `host_beside` began: the first that waits to be read by no one; none where the step failed before it embedded its tokens. One whose
+        // time tells nothing is left to the next step, which begins it again)
+        if let Some(t) = hx.steps.iter().find(|t| !due && step.tells && t.rows.get().is_none()) {
             t.ended.record(self.dev.stream)?;
-            t.rows.set(Some(rows));
+            t.rows.set(Some(step.rows));
         }
         let secs = FIT * hx.q.borrow().expect;
         self.host_look_ahead();
@@ -1321,7 +1416,7 @@ impl Dyn {
         }
     }
 
-    /// `ModelStep::host_dropped`: the host tier let the blocks named `keys` go: the pools' blocks of those names are copied again when they leave.
+    /// `ModelStep::host_dropped`: the host tier let the blocks named `keys` go: the pools' blocks of those names are copied again once a request has asked for them since.
     pub(super) fn host_dropped_of(&mut self, keys: &[u128]) {
         if let (Some(_), Some(pg)) = (&self.host_kv, self.paged.as_mut()) {
             pg.pages.host_dropped(keys);
@@ -1329,15 +1424,18 @@ impl Dyn {
     }
 
     /// `ModelStep::host_price`: what copying back the start of `tokens` tokens named `keys` moves (`host_reach` gave `tokens`): the bytes copied back, each
-    /// entry the pools lack its group's rings', and the bytes copied to the host first, the blocks the copies would take the place of (`Pages::displaced`:
-    /// each such name's rings in every group that would go with it).
+    /// entry the pools lack its group's rings', and a recurrent model's states where they come from the host; and the bytes copied to the host first, the
+    /// blocks the copies would take the place of (`Pages::displaced`: each such name's rings in every group that would go with it).
     pub(super) fn host_price_of(&self, keys: &[u128], tokens: usize) -> Option<(usize, usize)> {
         let (hx, pg) = (self.host_kv.as_ref()?, self.paged.as_ref()?);
         let ring = |g: usize| hx.shape.groups[g].1.iter().map(|r| r.1.bytes()).sum::<usize>();
-        let lacks = pg.pages.lacks(keys, (tokens / BLOCK).min(keys.len()), self.chunk);
+        let n = (tokens / BLOCK).min(keys.len());
+        let lacks = pg.pages.lacks(keys, n, self.one);
         let mut takes = vec![0usize; pg.pages.groups()];
         lacks.iter().for_each(|l| takes[l.group] += 1);
-        let back = lacks.iter().map(|l| ring(l.group)).sum();
+        // (a recurrent model's states at the start's end, where the GPU keeps none of them: they alone may be what comes back)
+        let states: usize = if n > 0 && !self.cuts() && self.kept_copy(keys, n).is_none() { hx.shape.states.iter().sum() } else { 0 };
+        let back = states + lacks.iter().map(|l| ring(l.group)).sum::<usize>();
         let (names, short) = pg.pages.displaced(&takes, &hx.q.borrow().ahead);
         let out: usize = names.iter().map(|&(_, m)| HEAD + (0..takes.len()).filter(|g| m & (1 << g) != 0).map(|g| 4 + ring(g)).sum::<usize>()).sum();
         // (and the blocks a group is short of even with those of the sequences known to give theirs up next: priced as going to the host)
@@ -1357,15 +1455,15 @@ impl Dyn {
             keys.iter().map(|&k| host(k).and_then(|b| decode(&hx.shape, k, b).ok()).map_or((0, false), |d| (d.groups(), d.states.is_some()))).collect();
         let has = |g: usize, i: usize| held[i].0 & (1 << g) != 0 || pg.pages.named(g, keys[i]).is_some();
         let n = if self.cuts() {
-            pg.pages.fit_by(keys, self.chunk, has)
+            pg.pages.fit_by(keys, self.one, has)
         } else {
             let kept = |j: usize| self.kept_copy(keys, j).is_some() || held[j - 1].1;
-            super::snaps::hit(keys, self.named.every, BLOCK, kept, |j| pg.pages.fit_by(&keys[..j], self.chunk, has)) / BLOCK
+            super::snaps::hit(keys, self.named.every, BLOCK, kept, |j| pg.pages.fit_by(&keys[..j], self.one, has)) / BLOCK
         };
         if n == 0 {
             return (0, Vec::new());
         }
-        let mut want: Vec<usize> = pg.pages.lacks(keys, n, self.chunk).into_iter().map(|l| l.key).collect();
+        let mut want: Vec<usize> = pg.pages.lacks(keys, n, self.one).into_iter().map(|l| l.key).collect();
         if !self.cuts() && self.kept_copy(keys, n).is_none() {
             want.push(n - 1);
         }
@@ -1398,7 +1496,7 @@ impl Dyn {
             return alone(self);
         }
         self.settle_slot(t)?;
-        let (n, chunk) = (to / BLOCK, self.chunk);
+        let (n, chunk) = (to / BLOCK, self.one);
         let pg = self.paged.as_mut().expect("paged");
         let lacks = pg.pages.lacks(keys, n, chunk);
         if !pg.pages.hold_named(t, keys, n, chunk) {
@@ -1619,6 +1717,10 @@ impl Dyn {
                     // (the host has them)
                     self.named.lru.sent(i);
                     let spoiled = asked(Fault::SpoiledStates);
+                    // (those of a boundary before: of the sequence's start, which are zeros, where the copy brings none)
+                    let before =
+                        asked(Fault::EarlierStates).then(|| keys[..n - 1].iter().rev().find_map(|k| read.iter().find(|x| x.0 == *k)?.1.states.as_ref()));
+                    let (states, spoiled) = (before.flatten().unwrap_or(states), spoiled || before == Some(None));
                     self.fill_copy(i, |e, i| {
                         states.iter().enumerate().try_for_each(|(j, s)| if spoiled { e.named.bufs[i][j].zero() } else { e.named.bufs[i][j].write(0, s) })
                     })?;
@@ -1799,6 +1901,19 @@ mod tests {
         assert!(near(p.expect(usize::MAX / 2), 1.0));
     }
 
+    /// A pass that reads every row back (`Dyn::host_aside`) is no measure of a step of as many rows, and the step after it is one again.
+    #[test]
+    fn a_pass_that_reads_every_row_back_tells_no_pace() {
+        let mut q = Queue::default();
+        q.aside();
+        assert_eq!(q.armed, None);
+        q.armed = Some(Step { rows: 512, tells: true });
+        q.aside();
+        assert_eq!(q.armed.take(), Some(Step { rows: 512, tells: false }));
+        q.armed = Some(Step { rows: 8, tells: true });
+        assert_eq!(q.armed.take(), Some(Step { rows: 8, tells: true }));
+    }
+
     /// What a check puts wrong in a block on its way back (`with_a_wrong_value`): other bytes of the same length, in a block that is read as a right one is, in bf16, in
     /// 12-bit pages and in a raw one.
     #[test]
@@ -1882,15 +1997,15 @@ mod tests {
     /// every entry a step at its end reads holds the tokens of a sequence that ran them and never lost a block. Its blocks are found by name afterwards as any are.
     #[test]
     fn a_conversations_blocks_that_left_the_pools_come_back_from_the_host() {
-        // (the whole of its start, ten blocks; and a request that shares its first six alone, whose window is of blocks the sliding group passed in the middle of the
-        // conversation: those on the host are its to read, by the same names, and hold the same tokens)
+        // (the whole of its start, ten blocks; and the first six, where its prompt ended: their window is of blocks the sliding group passed as the reply was written, which are kept for the next
+        // turn (`Pages::prompt_ends`), and come back by the same names with the same tokens)
         for start in [10, 6] {
-            come_back(start);
+            come_back(start, 6);
         }
     }
 
-    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks.
-    fn come_back(start: usize) {
+    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks, whose prompt was `prompt` blocks.
+    fn come_back(start: usize, prompt: usize) {
         let (slots, ctx, slack, window) = (3, 1024, 32, 48);
         let mut p = Pages::new(&[24, 24], &[None, Some(window + slack)], slots, ctx);
         p.host_keep(true);
@@ -1926,6 +2041,7 @@ mod tests {
         // the conversation: 160 tokens in passes of 32, its full blocks named after each pass (as the scheduler does)
         let conv = toks(1, 160);
         let keys = crate::kv::block_names(root, &conv);
+        p.prompt_ends(0, prompt * BLOCK, BLOCK, slack);
         for to in (32..=160).step_by(32) {
             assert!(p.grow(0, to));
             assert_eq!(out(&gpu, &mut p, &mut store), 0, "nothing leaves while there is room");
@@ -2046,7 +2162,7 @@ mod tests {
         assert_eq!(p.adopt(1, &keys, slack), 320);
         p.release(1);
         // copied ahead: of the 5 blocks a growth takes first, 3 are free, so the 2 oldest named ones (the chain's end), each in both groups; told once
-        let ahead: Vec<Leaving> = p.clean_next(&[], 8, 5, &[0, 1]).into_iter().filter_map(|k| p.tell(k)).collect();
+        let ahead: Vec<Leaving> = p.clean_next(&[], 8, 5, &[0, 1]).into_iter().filter_map(|k| p.tell(k, &[])).collect();
         assert_eq!(ahead.iter().map(|l| (l.key, l.blocks.len())).collect::<Vec<_>>(), vec![(keys[19], 2), (keys[18], 2)]);
         assert!(p.clean_next(&[], 8, 5, &[0, 1]).is_empty());
         owe(&mut q, ahead);

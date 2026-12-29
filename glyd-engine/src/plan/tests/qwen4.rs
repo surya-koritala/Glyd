@@ -155,8 +155,9 @@ fn qwen4s_lines_agree_with_its_plan_on_the_laptop_and_the_apple_preset() {
 }
 
 /// The draft head the release ships, beside a server's plan of the whole model on one GPU: its matrices at the level's layout, its blocks' experts among them, its norms and mixer as they are, and
-/// the keys, values and pooled keys of its two blocks for every token the pools hold. Its guesses are checked in a pass of one sequence, so it takes no places for states. It never costs the plan a
-/// token of a context that was named; a GPU with less left has the plan without it, which says so, and `--no-draft` leaves it out.
+/// the keys, values and pooled keys of its two blocks for every token the pools hold. Its guesses ride in the steps beside the rows each sequence holds, which the plan counts, and take no places for
+/// the states after them: the n-gram embedding's have none. It never costs the plan a token of a context that was named; a GPU with less left has the plan without it, which says so, and `--no-draft`
+/// leaves it out.
 #[test]
 fn the_releases_draft_head_is_planned_beside_a_server() {
     let (config, _) = recorded_release("Qwen4-35B-A3B");
@@ -172,18 +173,19 @@ fn the_releases_draft_head_is_planned_beside_a_server() {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     assert!((0.45..0.60).contains(&gib(h.weights)), "{:.3} GiB", gib(h.weights));
     assert!((1024..4096).contains(&h.per_token), "{} bytes a token", h.per_token);
-    assert!(!h.room.places() && !h.experts);
+    assert!(h.held_alone && h.held > 0 && h.experts, "{h:?}");
+    let state = 128 << 20;
     for users in [1usize, 4] {
         let n = lv.needs(layout, users, false, true, 0);
         let least = (60..400u64).map(|x| x << 27).find(|&free| sizing::one_gpu(&n, free, Some(ctx), "g").is_ok()).expect("a GPU that holds the model");
         let (mut left, mut held) = (0, 0);
         for free in (0..24).map(|x| least + (x << 27)) {
             let p = sizing::one_gpu(&n, free, Some(ctx), "g").unwrap();
-            let w = sizing::head_first(p.clone(), &n, &h, 0, true);
+            let w = sizing::head_first(p.clone(), &n, &h, state, true);
             assert!(w.gpu_total() <= free && (w.context, w.users, w.weights) == (p.context, p.users, p.weights), "{free}: {w:?}");
             match &w.head {
                 Head::Held(x) => {
-                    assert!(x.places == 0 && x.bytes >= h.weights && x.instead_of.is_none(), "{x:?}");
+                    assert!(w.notes == users as u64 * h.held && x.place == 0 && x.bytes >= h.weights && x.instead_of.is_none(), "{x:?}");
                     held += 1;
                 }
                 Head::Left(why) => {
@@ -228,7 +230,8 @@ fn the_pools_of_a_plan_with_the_draft_head_hold_a_whole_context() {
                     assert!(head.rings.iter().any(|r| r.ratio > 1), "{:?}", head.rings);
                     let sr = crate::dynamic::SeqRoom::beside(&low, &head.rings, p.context, lv.chunk);
                     let (keep, all) = (vec![None; sr.per.len()], sr.least.iter().map(|l| l * users).collect::<Vec<_>>());
-                    let blocks = crate::dynamic::pool_blocks(sr.pool_budget(users, p.kv, 0), &sr.per, &sr.covers, &keep, &all, &sr.least);
+                    let blocks =
+                        crate::dynamic::pool_blocks(sr.pool_budget(users, p.kv, 0).saturating_sub(p.notes), &sr.per, &sr.covers, &keep, &all, &sr.least);
                     if blocks.iter().zip(&sr.covers).any(|(&b, &t)| b < p.context.div_ceil(t)) {
                         short.push(format!("{} tokens, {free} bytes free: {blocks:?} blocks of {:?} tokens", p.context, sr.covers));
                     }
@@ -249,17 +252,17 @@ fn the_pools_of_a_plan_with_the_draft_head_hold_a_whole_context() {
 }
 
 /// The notes a server's sequences keep beside their recurrent states (`sizing::with_notes`) come after everything else the plan counts. Over GPUs from one that just holds the model to one with room to
-/// spare, for a context that was asked and one that was not, with the model's draft head and without: the plan with them is the plan without them in every other word; on a full GPU they are of the
+/// spare, for a context that was asked and one that was not, guessed ahead and not: the plan with them is the plan without them in every other word; on a full GPU they are of the
 /// conversations' room, an eighth of it at most, and the plan's bytes do not move; between the two they take what is left and the rest from there; and where there is enough left, all of it. The engine
 /// decides the same of the same bytes (`SeqRoom::holds_notes`, which `Dyn::page` goes by); a plan that counts notes and has no bytes for them, and one that has the bytes and does not say so, are seen
-/// not to agree with it.
+/// not to agree with it. A plan with the model's draft head has counted the rows of its guesses with it (`with_head`), and nothing is added.
 #[test]
 fn the_notes_of_the_states_take_what_everything_else_leaves() {
     let (config, _) = recorded_release("Qwen4-35B-A3B");
-    let (c, layout, users, notes) = (mc(&config), crate::weights::Layout::Int4, 16usize, 179_863_552u64);
+    let (c, layout, users) = (mc(&config), crate::weights::Layout::Int4, 16usize);
     let name = "Qwen/Qwen4-35B-A3B";
     // (how many plans leave the notes no room, have them of the conversations' room, of what is left and of that, and of what is left alone)
-    let (mut seen, mut planted) = ([0usize; 4], 0);
+    let (mut seen, mut planted, mut headed) = ([0usize; 4], 0, 0);
     for (ctx, more) in [(Some(2048usize), "--no-draft"), (Some(2048), ""), (Some(12_288), "--no-draft"), (None, "--no-draft"), (None, "")] {
         let asked = ctx.map(|c| c.to_string());
         let words: Vec<&str> =
@@ -268,17 +271,25 @@ fn the_notes_of_the_states_take_what_everything_else_leaves() {
         let lv = sizing::level_of(&a, name, "Qwen4-35B-A3B", layout, &c, None, None, ctx).unwrap_or_else(|r| panic!("{}", r.what));
         let low = &lv.layers.as_ref().expect("its layers").low;
         let rings = lv.head.as_ref().map_or(Vec::new(), |h| h.as_ref().expect("its head").rings.clone());
+        let notes = crate::dynamic::notes_planned(low, users, more.is_empty()).expect("a model whose states take notes");
+        assert_eq!(notes == 179_863_552, !more.is_empty(), "{notes} bytes, {words:?}");
+        // (nine rows a sequence, and sixteen with those of its guesses)
+        let says = if more.is_empty() { "304 MiB of it for notes" } else { "171 MiB of it for notes" };
         let plan = |free: u64| sizing::lossy_plan_of(&a, "Qwen4-35B-A3B", layout, &c, free, "g", Some(0), &[], ctx, &lv).ok().filter(|p| p.experts.is_none());
         let least = (60..800u64).map(|x| x << 26).find(|&free| plan(free).is_some()).expect("a GPU that holds the model");
         for free in (0..=160u64).map(|x| least + (x << 25)) {
             let p = plan(free).expect("a larger GPU holds it too");
             let w = sizing::with_notes(&a, p.clone(), low, &rings);
             let said = format!("{words:?} on {free} bytes: {}", w.text());
+            if p.head.held().is_some() {
+                assert!(p.notes == notes && w == p && w.gpu_total() <= free, "{said}");
+                headed += 1;
+                continue;
+            }
             assert!(p.notes == 0 && w.gpu_total() <= free.max(p.gpu_total()), "{said}");
             // (nothing is given up for them: the context, the users, the head, the work and the reserve are as they were)
             assert_eq!(LoadPlan { kv: p.kv, notes: 0, ..w.clone() }, p, "{said}");
-            let head = if w.head.held().is_some() { &rings[..] } else { &[] };
-            let sr = crate::dynamic::SeqRoom::beside(low, head, w.context, w.chunk);
+            let sr = crate::dynamic::SeqRoom::beside(low, &[], w.context, w.chunk);
             let agrees = |w: &LoadPlan| sr.holds_notes(users, w.kv, notes) == (w.notes > 0);
             assert!(agrees(&w) && [0, notes].contains(&w.notes), "{said}");
             let (spare, more) = (free.saturating_sub(p.gpu_total()), w.kv - p.kv);
@@ -309,15 +320,140 @@ fn the_notes_of_the_states_take_what_everything_else_leaves() {
                     assert!(!agrees(&LoadPlan { notes: 0, ..w.clone() }), "{said}");
                 }
             }
-            assert_eq!(w.text().contains("171 MiB of it for notes"), w.notes > 0, "{said}");
-            assert_eq!(w.json("m").contains("\"state_notes_bytes\":179863552"), w.notes > 0, "{said}");
+            assert_eq!(w.text().contains(says), w.notes > 0, "{said}");
+            assert_eq!(w.json("m").contains(&format!("\"state_notes_bytes\":{notes}")), w.notes > 0, "{said}");
         }
     }
-    assert!(seen.iter().all(|&n| n > 0) && planted > 0, "{seen:?}, {planted} planted");
+    assert!(seen.iter().all(|&n| n > 0) && planted > 0 && headed > 0, "{seen:?}, {planted} planted, {headed} with the head");
 }
 
-/// Where a plan counts no notes (`sizing::with_notes`): `run`, one user, two models on one GPU, and a model none of whose states a step moves; and the whole way, of a machine, `serve` at the context the
-/// graph of many short conversations has.
+/// The token embedding of a model whose description reads it on the host is on the GPU where the plan leaves room for it, after everything else has its own (`sizing::with_embedding`). Over GPUs from
+/// one that just holds the model to one with room to spare, for a context that was asked and one that was not, guessed ahead and not: it is there exactly where what is left holds its lossless
+/// bytes, and the plan is then the plan without it in every other word: no user, token of context, note, place of a guess or byte of the reserve is given up for it. Not beside experts in the
+/// computer's memory, nor over several GPUs.
+#[test]
+fn the_token_embedding_is_on_the_gpu_where_everything_else_leaves_room() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, layout) = (mc(&config), crate::weights::Layout::Int4);
+    let name = "Qwen/Qwen4-35B-A3B";
+    let (mut there, mut not) = (0, 0);
+    for (ctx, more) in [(Some(2048usize), "--no-draft"), (Some(2048), ""), (Some(12_288), ""), (None, "--no-draft"), (None, "")] {
+        let asked = ctx.map(|c| c.to_string());
+        let words: Vec<&str> =
+            ["serve", name, "--users", "16", more].into_iter().filter(|w| !w.is_empty()).chain(asked.iter().flat_map(|c| ["--context", c.as_str()])).collect();
+        let a = args(&words);
+        let lv = sizing::level_of(&a, name, "Qwen4-35B-A3B", layout, &c, None, None, ctx).unwrap_or_else(|r| panic!("{}", r.what));
+        let e = lv.embed.expect("an embedding read on the host, which its loader can hold on the GPU");
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let bf16 = 2 * d.shapes[&d.embed].iter().product::<usize>() as u64;
+        // (lossless whatever the level: about two thirds of its bf16, not the level's quarter)
+        assert!(e.stored == bf16 && lv.tables > e.stored && (0.65..0.76).contains(&(e.held as f64 / bf16 as f64)), "{e:?} of {bf16}");
+        let low = &lv.layers.as_ref().expect("its layers").low;
+        let rings = lv.head.as_ref().map_or(Vec::new(), |h| h.as_ref().expect("its head").rings.clone());
+        let plan = |free: u64| {
+            let p = sizing::lossy_plan_of(&a, "Qwen4-35B-A3B", layout, &c, free, "g", Some(0), &[], ctx, &lv).ok().filter(|p| p.experts.is_none())?;
+            Some(sizing::with_notes(&a, p, low, &rings).with_tables(lv.tables))
+        };
+        let least = (60..800u64).map(|x| x << 26).find(|&free| plan(free).is_some()).expect("a GPU that holds the model");
+        for free in (0..=160u64).map(|x| least + (x << 25)).chain([80 << 30, 400 << 30]) {
+            let p = plan(free).expect("a larger GPU holds it too");
+            let w = sizing::with_embedding(p.clone(), lv.embed);
+            let said = format!("{words:?} on {free} bytes: {}", w.text());
+            assert_eq!(w.embed > 0, p.gpu_total() + e.held <= free, "{said}");
+            assert_eq!(w.text().contains("its token embedding ("), w.embed > 0, "{said}");
+            assert_eq!(w.json("m").contains(&format!("\"embedding_on_gpu_bytes\":{}", e.held)), w.embed > 0, "{said}");
+            if w.embed == 0 {
+                assert_eq!(w, p, "{said}");
+                not += 1;
+                continue;
+            }
+            assert!(w.embed == e.held && w.weights_on_gpu() == p.weights_on_gpu() + e.held && w.gpu_total() <= free, "{said}");
+            assert_eq!(LoadPlan { weights: p.weights, tables: p.tables, embed: 0, ..w.clone() }, p, "{said}");
+            assert_eq!(p.tables - w.tables, e.stored, "{said}");
+            there += 1;
+        }
+        // (the card it fits by a few MB and the one it just does not, found to a MB: on both the same users, context and all the rest as without it)
+        let fits = |free: u64| sizing::with_embedding(plan(free).expect("a larger GPU holds it too"), lv.embed).embed > 0;
+        let (mut no, mut yes) = (least, 400 << 30);
+        assert!(!fits(no) && fits(yes), "{words:?}");
+        while yes - no > 1 << 20 {
+            let mid = no + (yes - no) / 2;
+            *(if fits(mid) { &mut yes } else { &mut no }) = mid;
+        }
+        for (free, has) in [(yes, true), (no, false)] {
+            let p = plan(free).unwrap();
+            let w = sizing::with_embedding(p.clone(), lv.embed);
+            let left = free as i64 - (p.gpu_total() + e.held) as i64;
+            assert!((w.embed > 0) == has && (left >= 0) == has && left.abs() < 4 << 20, "{words:?}: {left} bytes left of {free}: {}", w.text());
+            assert_eq!((w.users, w.context, w.kv, w.notes, w.guesses, w.level), (p.users, p.context, p.kv, p.notes, p.guesses, p.level), "{}", w.text());
+            assert!(ctx.is_none_or(|c| w.context == c) && w.users == 16, "{}", w.text());
+        }
+        // (nor is it moved twice, or without its bytes among the tables' of the host)
+        let w = sizing::with_embedding(plan(400 << 30).unwrap(), lv.embed);
+        assert_eq!(sizing::with_embedding(LoadPlan { tables: e.stored - 1, ..w.clone() }, lv.embed).tables, e.stored - 1);
+    }
+    assert!(there > 100 && not > 100, "{there} with it on the GPU, {not} without");
+    // (the whole way, of a machine: on a GPU with room, and not where the experts are in the computer's memory)
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4-embed", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let fit = |level: &str, machine: &str| {
+        let words = ["fit".to_string(), format!("{}:{level}", dir.display()), "--machine".into(), machine.into(), "--context".into(), "8192".into()];
+        fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{level} on {machine}: {}", r.what))
+    };
+    let f = fit("wren", "h100");
+    assert!(f.json["embedding_on_gpu_bytes"].as_u64().is_some_and(|b| b > 500 << 20) && f.text.contains("its token embedding ("), "{}", f.text);
+    let f = fit("kestrel", "rtx4080s");
+    assert!(!f.json["experts"].is_null() && f.json["embedding_on_gpu_bytes"].is_null(), "{}", f.text);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The copies in bf16 of a model's smaller matrices (`sizing::with_copies`): two bytes for each weight of the matrices of its layers and of its shared experts that the products of whole rows take, and none of the tile's, the
+/// embedding's, the head's or a routed expert's. A plan has all of them where what everything else leaves free holds them, and is then the plan without them in every other word; where they are a byte too many, for a model
+/// whose experts are in the computer's memory, or for one across GPUs, it has none.
+#[test]
+fn the_smaller_matrices_are_copied_where_everything_else_leaves_room() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let (c, name) = (mc(&config), "Qwen/Qwen4-35B-A3B");
+    let a = args(&["serve", name, "--users", "16", "--context", "8192"]);
+    let level = |layout| sizing::level_of(&a, name, "Qwen4-35B-A3B", layout, &c, None, None, Some(8192)).unwrap_or_else(|r| panic!("{}", r.what));
+    let lv = level(crate::weights::Layout::Int4);
+    // (the output of each layer's mixer, 2,048 x 4,096, and its shared expert's two, 1,024 x 2,048 and 2,048 x 512)
+    let layers = c.layers().unwrap() as u64;
+    let bytes = |rows: u64, cols: u64| 2 * rows * cols;
+    assert_eq!((layers, lv.copies), (40, layers * (bytes(2048, 4096) + bytes(1024, 2048) + bytes(2048, 512))));
+    // (whatever the block layout; the lossless one has none of these products)
+    assert_eq!(level(crate::weights::Layout::Int6).copies, lv.copies);
+    let plan = |free: u64| {
+        sizing::lossy_plan_of(&a, "Qwen4-35B-A3B", crate::weights::Layout::Int4, &c, free, "g", Some(0), &[], Some(8192), &lv)
+            .ok()
+            .filter(|p| p.experts.is_none())
+    };
+    let least = (60..800u64).map(|x| x << 26).find(|&free| plan(free).is_some()).expect("a GPU that holds the model");
+    let (mut with, mut without) = (0, 0);
+    for free in (0..=80u64).map(|x| least + (x << 25)).chain([80 << 30, 400 << 30]) {
+        let p = plan(free).expect("a larger GPU holds it too");
+        for (free, has) in [(p.gpu_total() + lv.copies, true), (p.gpu_total() + lv.copies - 1, false), (p.free, p.free >= p.gpu_total() + lv.copies)] {
+            let p = LoadPlan { free, ..p.clone() };
+            let w = sizing::with_copies(p.clone(), lv.copies);
+            let said = w.text();
+            assert_eq!(
+                (w.copies, w.weights_on_gpu(), w.gpu_total()),
+                if has { (lv.copies, p.weights_on_gpu() + lv.copies, p.gpu_total() + lv.copies) } else { (0, p.weights_on_gpu(), p.gpu_total()) },
+                "{said}"
+            );
+            assert_eq!(LoadPlan { copies: 0, ..w.clone() }, p, "{said}");
+            assert_eq!(said.contains("its smaller matrices once more in 16 bits ("), has, "{said}");
+            assert_eq!(w.json("m").contains(&format!("\"unpacked_copies_bytes\":{}", lv.copies)), has, "{said}");
+            *(if has { &mut with } else { &mut without }) += 1;
+        }
+        assert_eq!(sizing::with_copies(p.clone(), 0), p);
+    }
+    assert!(with > 80 && without > 80, "{with} with them, {without} without");
+}
+
+/// Where a plan counts no notes (`sizing::with_notes`): `run`, one user without guesses, two models on one GPU, and a model none of whose states a step moves; and the whole way, of a machine, `serve`
+/// at the context the graph of many short conversations has. With guesses, which ride in the steps beside held rows alone, for one user too, and with the rows of up to seven guesses.
 #[test]
 fn the_notes_of_the_states_are_a_servers_of_several_users() {
     let (config, table) = recorded_release("Qwen4-35B-A3B");
@@ -326,17 +462,22 @@ fn the_notes_of_the_states_are_a_servers_of_several_users() {
     let model = format!("{}:wren", dir.to_str().unwrap());
     let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
     for (users, notes) in [("1", 0), ("2", 22_482_944), ("16", 179_863_552)] {
-        for more in [&[][..], &["--no-draft"]] {
-            let words = [&["serve", &model, "--machine", "a6000", "--context", "2048", "--users", users][..], more].concat();
-            assert_eq!(plan(&words).notes, notes, "{words:?}: {}", plan(&words).text());
-        }
+        let words = ["serve", &model, "--machine", "a6000", "--context", "2048", "--users", users];
+        let (guessed, plain) = (plan(&words), plan(&[&words[..], &["--no-draft"]].concat()));
+        assert_eq!(plain.notes, notes, "{users} users: {}", plain.text());
+        // (a sequence's 16 rows in place of 9, each user's rounded up to 256 bytes)
+        let users = users.parse::<u64>().unwrap();
+        assert!((users * 11_241_472 * 16).abs_diff(guessed.notes * 9) <= users * 16 * 256, "{users} users: {}", guessed.text());
     }
-    // (the release's own weights, whose plan says its GPU's bytes: the notes among them)
+    // (the release's own weights, whose plan says its GPU's bytes: the notes among them. Nothing is guessed ahead there, so one user has none)
     let lossless = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "16"]);
     let on_gpu = |p: &LoadPlan| p.spread.as_ref().map(|s| s.stage_bytes[0]).expect("its GPU's bytes");
     let one = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "1"]);
     assert!(lossless.notes == 179_863_552 && one.notes == 0 && on_gpu(&lossless) >= on_gpu(&one) + lossless.notes, "{}", lossless.text());
     assert_eq!(plan(&["run", &model, "--machine", "a6000", "--context", "2048"]).notes, 0);
-    assert_eq!(plan(&["serve", &model, "--machine", "a6000", "--context", "2048", "--users", "16", "--with", "m"]).notes, 0);
+    // (of two models on one GPU the first has none for its states alone; the rows of a head's guesses are counted with the head, as its weights are)
+    let first = ["serve", &model, "--machine", "a6000", "--context", "2048", "--users", "16", "--with", "m"];
+    let (guessed, plain) = (plan(&first), plan(&[&first[..], &["--no-draft"]].concat()));
+    assert!(plain.notes == 0 && guessed.notes > 0 && guessed.head.held().is_some(), "{}, and {}", plain.text(), guessed.text());
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }

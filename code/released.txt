@@ -1,0 +1,7 @@
+# Whether Glyd's releases have Glyd Code's files: the first word below, no or yes; after a yes, the day and who said it.
+#
+# The yes is for the parts as they are now: those under the LGPL (LGPL.txt) and those whose licence is not in allowed.txt (exceptions.tsv). A new part of
+# either kind is a new question.
+# While it says yes, release.yml builds, tries and signs Glyd Code for each system and attaches it with the sources of its LGPL parts, and `glyd code` offers it.
+# With no, a release has none of it, and `glyd code` opens the OpenCode that is installed.
+yes 2026-12-28 surya-koritala

@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
-const MAX_SCOPES: usize = 32;
+pub(crate) const MAX_SCOPES: usize = 32;
 pub(crate) const OVERLAP_SECONDS: i64 = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +30,18 @@ pub enum Action {
 pub struct Scope {
     pub model: Digest,
     pub action: Action,
+}
+/// A request to any model that this cluster runs, now or later: what a client may be permitted and
+/// its key be made for, and never what one of them gets by itself (#200). A name of its own among
+/// the models' digests, which no model's files have.
+pub fn every_model() -> Scope {
+    Scope {
+        model: starlings_protocol::byte_digest(b"glyd cluster: every model of this cluster"),
+        action: Action::Infer,
+    }
+}
+fn covers_every(scopes: &[Scope], action: Action) -> bool {
+    action == Action::Infer && scopes.contains(&every_model())
 }
 
 /// Bearer secret. Persist only in a protected file; never log or put in arguments.
@@ -70,7 +82,8 @@ impl ClientToken {
         read_record(directory, name)
     }
 }
-// ponytail: one policy lock for at most 64 members; shard only after measured contention.
+// ponytail: one policy lock for at most 64 members. Measured at 16 requests on 8 stages (#200): of the
+// 43 us a check holds it, 20 are the file check, which could come before it, and 18 the clock's row.
 #[derive(Clone)]
 pub(crate) struct Access(Arc<Mutex<State>>);
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS revoked (node TEXT PRIMARY KEY);
@@ -98,14 +111,17 @@ pub(crate) struct State {
 /// connection moves `PRAGMA data_version`, a write on this one moves `total_changes`. Every
 /// decision (roles, scopes, certificate and token times) is still made from the rows on each check.
 /// Under one `StateGuard` the other connections' version is read once, when the first check (or
-/// `Access::lock`) looks; this connection's own writes are seen at once.
+/// `Access::lock`) looks; this connection's own writes are seen at once. The rows are kept decoded,
+/// and a certificate's dates read once: every record of every request is checked under the one
+/// lock, twice, and 16 requests on 8 stages send thousands a second (#200).
 #[derive(Default)]
 struct Memo {
     key: Option<(i64, u64)>,
     fresh: bool,
-    members: BTreeMap<NodeId, Option<Member>>,
-    previous: BTreeMap<NodeId, Option<(Member, i64)>>,
-    grants: BTreeMap<NodeId, Option<Vec<u8>>>,
+    members: BTreeMap<NodeId, Option<Arc<Member>>>,
+    previous: BTreeMap<NodeId, Option<Arc<(Member, i64)>>>,
+    grants: BTreeMap<NodeId, Option<Arc<[Scope]>>>,
+    dates: BTreeMap<Vec<u8>, x509_parser::certificate::Validity>,
     tokens: BTreeMap<String, Option<(String, Vec<u8>, i64)>>,
 }
 pub(crate) struct LiveConnection {
@@ -205,6 +221,9 @@ impl RuntimeWorker {
             .map_err(|_| Error::Denied)
     }
 }
+/// The connections one process holds at once: a coordinator's to each stage for each request (16
+/// requests on 8 stages, #200), and 64 for all else.
+const CONNECTIONS: usize = 16 * 8 + 64;
 impl Access {
     pub fn open(path: &Path, cluster: starlings_protocol::ClusterId) -> Result<Self> {
         let directory = PrivateDir::open(path)?;
@@ -256,11 +275,12 @@ impl Access {
             private_fs::verify(&state._lock.0)?;
             let current = now()?;
             // (one read for the clock floor and the other connections' version)
-            let (persisted, version): (i64, i64) = state.database.query_row(
-                "SELECT observed, (SELECT data_version FROM pragma_data_version) FROM clock WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let (persisted, version): (i64, i64) = state
+                .database
+                .prepare_cached(
+                    "SELECT observed, (SELECT data_version FROM pragma_data_version) FROM clock WHERE id=1",
+                )?
+                .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             if current < state.clock.max(persisted) {
                 return Err(Error::Expired);
             }
@@ -317,8 +337,8 @@ impl Access {
         state.credential(&local)?;
         state.credential(&peer)?;
         state.connections.retain(|c| c.strong_count() > 0);
-        // ponytail: bounded linear scan; use indexed connection sets if the 128-stream ceiling changes.
-        if state.connections.len() >= 128 {
+        // ponytail: bounded linear scan; use indexed connection sets if this ceiling grows much.
+        if state.connections.len() >= CONNECTIONS {
             return Err(Error::Capacity);
         }
         let live = Arc::new(LiveConnection {
@@ -408,7 +428,11 @@ impl State {
     fn remember(&self, version: i64) {
         let key = Some((version, self.database.total_changes()));
         let mut memo = self.memo.borrow_mut();
-        let rows = memo.members.len() + memo.previous.len() + memo.grants.len() + memo.tokens.len();
+        let rows = memo.members.len()
+            + memo.previous.len()
+            + memo.grants.len()
+            + memo.dates.len()
+            + memo.tokens.len();
         // ponytail: one reset for any change, bounded at 1,024 rows; per-table invalidation if churn matters.
         if memo.key != key || rows > 1024 {
             *memo = Memo {
@@ -418,16 +442,35 @@ impl State {
         }
         memo.fresh = true;
     }
-    fn member_row(&self, node: NodeId) -> Result<Option<Member>> {
+    /// The dates of a certificate; whether it is valid is asked of them at each check.
+    fn dates(&self, certificate: &[u8]) -> Result<x509_parser::certificate::Validity> {
+        if let Some(found) = self.memo.borrow().dates.get(certificate) {
+            return Ok(found.clone());
+        }
+        let (rest, parsed) =
+            x509_parser::parse_x509_certificate(certificate).map_err(|_| Error::Invalid)?;
+        if !rest.is_empty() {
+            return Err(Error::Expired);
+        }
+        let dates = parsed.validity().clone();
+        (self.memo.borrow_mut().dates).insert(certificate.to_vec(), dates.clone());
+        Ok(dates)
+    }
+    /// The certificates whose dates are kept.
+    #[cfg(test)]
+    pub(crate) fn kept_dates(&self) -> usize {
+        self.memo.borrow().dates.len()
+    }
+    fn member_row(&self, node: NodeId) -> Result<Option<Arc<Member>>> {
         if let Some(found) = self.memo.borrow().members.get(&node) {
             return Ok(found.clone());
         }
         let record: Option<Vec<u8>> = self.database.query_row("SELECT record FROM members WHERE node=?1 AND NOT EXISTS(SELECT 1 FROM revoked WHERE node=?1)", [node.to_string()], |r| r.get(0)).optional()?;
-        let member: Option<Member> = record.map(|r| decode(&r)).transpose()?;
+        let member: Option<Arc<Member>> = record.map(|r| decode(&r).map(Arc::new)).transpose()?;
         self.memo.borrow_mut().members.insert(node, member.clone());
         Ok(member)
     }
-    fn previous_row(&self, node: NodeId) -> Result<Option<(Member, i64)>> {
+    fn previous_row(&self, node: NodeId) -> Result<Option<Arc<(Member, i64)>>> {
         if let Some(found) = self.memo.borrow().previous.get(&node) {
             return Ok(found.clone());
         }
@@ -440,7 +483,7 @@ impl State {
             )
             .optional()?;
         let previous = row
-            .map(|(record, expires)| Ok::<_, Error>((decode(&record)?, expires)))
+            .map(|(record, expires)| Ok::<_, Error>(Arc::new((decode(&record)?, expires))))
             .transpose()?;
         self.memo
             .borrow_mut()
@@ -448,7 +491,7 @@ impl State {
             .insert(node, previous.clone());
         Ok(previous)
     }
-    fn grants_row(&self, node: NodeId) -> Result<Option<Vec<u8>>> {
+    fn grants_row(&self, node: NodeId) -> Result<Option<Arc<[Scope]>>> {
         if let Some(found) = self.memo.borrow().grants.get(&node) {
             return Ok(found.clone());
         }
@@ -460,8 +503,11 @@ impl State {
                 |r| r.get(0),
             )
             .optional()?;
-        self.memo.borrow_mut().grants.insert(node, bytes.clone());
-        Ok(bytes)
+        let scopes = bytes
+            .map(|bytes| decode::<Vec<Scope>>(&bytes).map(Arc::from))
+            .transpose()?;
+        self.memo.borrow_mut().grants.insert(node, scopes.clone());
+        Ok(scopes)
     }
     fn token_row(&self, token_hash: &str) -> Result<Option<(String, Vec<u8>, i64)>> {
         if let Some(found) = self.memo.borrow().tokens.get(token_hash) {
@@ -483,9 +529,9 @@ impl State {
     }
     pub fn member(&self, node: NodeId) -> Result<Member> {
         self.refresh()?;
-        self.member_memo(node)
+        self.member_memo(node).map(Arc::unwrap_or_clone)
     }
-    fn member_memo(&self, node: NodeId) -> Result<Member> {
+    fn member_memo(&self, node: NodeId) -> Result<Arc<Member>> {
         let member = self.member_row(node)?.ok_or(Error::Denied)?;
         if member.cluster != self.cluster {
             return Err(Error::Denied);
@@ -502,14 +548,13 @@ impl State {
             return Err(Error::Denied);
         }
         if member.certificate != current.certificate {
-            let (previous, expires) = self.previous_row(member.node)?.ok_or(Error::Denied)?;
-            if expires <= now()? || previous.certificate != member.certificate {
+            let row = self.previous_row(member.node)?.ok_or(Error::Denied)?;
+            let (previous, expires) = &*row;
+            if *expires <= now()? || previous.certificate != member.certificate {
                 return Err(Error::Expired);
             }
         }
-        let (rest, cert) =
-            x509_parser::parse_x509_certificate(&member.certificate).map_err(|_| Error::Invalid)?;
-        if !rest.is_empty() || !cert.validity().is_valid() {
+        if !self.dates(&member.certificate)?.is_valid() {
             return Err(Error::Expired);
         }
         Ok(())
@@ -525,18 +570,21 @@ impl State {
         if action == Action::Control && member.role != Role::Coordinator {
             return Err(Error::Denied);
         }
-        let bytes = self.grants_row(node)?;
-        let scopes: Vec<Scope> = decode(&bytes.ok_or(Error::Denied)?)?;
-        if scopes.contains(&Scope {
-            model: model.clone(),
-            action,
-        }) {
+        let scopes = self.grants_row(node)?.ok_or(Error::Denied)?;
+        // (what a machine holds and serves is named to it model by model; a client may have all)
+        let every = member.role == Role::Controller && covers_every(&scopes, action);
+        if every || (scopes.iter()).any(|s| s.action == action && s.model == *model) {
             Ok(())
         } else {
             Err(Error::Denied)
         }
     }
-    fn token(&self, token_hash: &str, model: &Digest, action: Action) -> Result<(NodeId, i64)> {
+    pub(crate) fn token(
+        &self,
+        token_hash: &str,
+        model: &Digest,
+        action: Action,
+    ) -> Result<(NodeId, i64)> {
         self.refresh()?;
         self.token_memo(token_hash, model, action)
     }
@@ -560,16 +608,14 @@ impl State {
         }
         self.allows_memo(node, model, action)?;
         let scopes: Vec<Scope> = decode(&bytes)?;
-        if scopes.contains(&Scope {
-            model: model.clone(),
-            action,
-        }) {
-            let (_, certificate) = x509_parser::parse_x509_certificate(&member.certificate)
-                .map_err(|_| Error::Invalid)?;
-            Ok((
-                node,
-                expires.min(certificate.validity().not_after.timestamp()),
-            ))
+        if covers_every(&scopes, action)
+            || scopes.contains(&Scope {
+                model: model.clone(),
+                action,
+            })
+        {
+            let dates = self.dates(&member.certificate)?;
+            Ok((node, expires.min(dates.not_after.timestamp())))
         } else {
             Err(Error::Denied)
         }
@@ -583,9 +629,9 @@ impl State {
         self.token_memo(&owner.0, &plan.manifest_digest, Action::Infer)?;
         for stage in &plan.stages {
             if self.registry.as_ref().is_some_and(|registry| {
-                !registry.eligible(
+                !registry.gives(
+                    crate::registry::Given::Lease(plan.authority_epoch),
                     stage.node_id,
-                    plan.authority_epoch,
                     std::time::Instant::now(),
                 )
             }) {
@@ -602,9 +648,23 @@ impl State {
     /// makes that matter.
     pub(crate) fn count_machines(&mut self) -> Result<()> {
         if let Some(registry) = &mut self.registry
-            && registry.standby.is_some()
+            && registry.shared()
         {
-            registry.machines = crate::standby::machines(&self.database)?;
+            registry.machines = crate::standby::machines(&self.database)?.len();
+        }
+        Ok(())
+    }
+    /// The time that went by is counted for every machine (`presence`). A standby that waits is
+    /// asked in passing only, so it counts from the moment it goes on.
+    pub(crate) fn pass(&mut self, now: std::time::Instant) -> Result<()> {
+        let Some(registry) = &mut self.registry else {
+            return Ok(());
+        };
+        let went = now.saturating_duration_since(std::mem::replace(&mut registry.passed, now));
+        if registry.waiting.is_none() {
+            let machines = crate::standby::machines(&self.database)?;
+            registry.presences.only(machines);
+            registry.presences.pass(went);
         }
         Ok(())
     }
@@ -893,6 +953,74 @@ impl ClientTokenIssuer {
     }
 }
 impl Authority {
+    /// `token` is for every model of this cluster from now on, and its client with it: only by the
+    /// operator's word at the coordinator itself. One that has ended or was revoked is not, and no
+    /// other token gains anything.
+    pub fn widen_client_token(&self, token: &ClientToken) -> Result<()> {
+        if !self.client_token_active(token)? {
+            return Err(Error::Denied);
+        }
+        let token = hash(&token.secret);
+        let mut state = self.access.lock()?;
+        state.refresh()?;
+        let (node, scopes, _) = state.token_row(&token)?.ok_or(Error::Denied)?;
+        let client = node.parse().map_err(|_| Error::Invalid)?;
+        let granted = state.grants_row(client)?.ok_or(Error::Denied)?;
+        let wider = |mut scopes: Vec<Scope>| -> Result<Vec<u8>> {
+            let every = every_model();
+            if !scopes.contains(&every) {
+                scopes.push(every);
+            }
+            match scopes.len() > MAX_SCOPES {
+                true => Err(Error::Capacity),
+                false => Ok(serde_json::to_vec(&scopes)?),
+            }
+        };
+        let (scopes, granted) = (wider(decode(&scopes)?)?, wider(granted.to_vec())?);
+        let transaction = state
+            .database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE grants SET scopes=?2 WHERE node=?1",
+            (&node, granted),
+        )?;
+        // (one revoked since the look above has no row any more)
+        if transaction.execute(
+            "UPDATE tokens SET scopes=?2 WHERE hash=?1",
+            (&token, scopes),
+        )? != 1
+        {
+            return Err(Error::Denied);
+        }
+        transaction.commit()?;
+        state.reconcile()
+    }
+    /// Lets `token` be good for `lifetime_seconds` from now, with the rights it has. Only one that
+    /// is good now: one that has ended or was revoked is not brought back, and none ends sooner.
+    pub fn renew_client_token(&self, token: &ClientToken, lifetime_seconds: u32) -> Result<()> {
+        if !(1..=3600).contains(&lifetime_seconds) {
+            return Err(Error::Invalid);
+        }
+        if !self.client_token_active(token)? {
+            return Err(Error::Denied);
+        }
+        let expires = now()?
+            .checked_add(i64::from(lifetime_seconds))
+            .ok_or(Error::Invalid)?;
+        let mut state = self.access.lock()?;
+        if state.clock_floor() >= expires {
+            return Err(Error::Expired);
+        }
+        // (one revoked since the look above has no row any more)
+        let renewed = state.database.execute(
+            "UPDATE tokens SET expires=MAX(expires,?2) WHERE hash=?1 AND expires>?3",
+            (hash(&token.secret), expires, state.clock_floor()),
+        )?;
+        if renewed != 1 {
+            return Err(Error::Denied);
+        }
+        state.reconcile()
+    }
     pub fn revoke_client_token(&self, token: &ClientToken) -> Result<()> {
         let mut state = self.access.lock()?;
         state
@@ -923,6 +1051,7 @@ impl Authority {
         self.access.checkpoint(false)?;
         let mut state = self.access.lock()?;
         state.reconcile()?;
+        state.pass(std::time::Instant::now())?;
         for runtime in state.workers.iter().filter_map(Weak::upgrade) {
             runtime
                 .lock()
@@ -1066,7 +1195,7 @@ impl SecuredWorker {
                 return Err(Error::Denied);
             }
             let identity = runtime.worker.recovery();
-            fence.register(&self.inner, identity.node_id, identity.cluster_id)?;
+            fence.register("", &self.inner, identity.node_id, identity.cluster_id)?;
             runtime.registry = Some(fence);
         }
         Ok(self)
@@ -1276,6 +1405,172 @@ mod review_regressions {
             state.allows(worker.node(), &model, Action::Infer),
             Err(Error::Denied)
         );
+    }
+    /// No key does more tomorrow than it said when it was handed out: one for a model never reaches
+    /// another by itself, one for every model reaches each from its first day, and an old one is
+    /// widened by the operator's word alone, once it is good.
+    #[test]
+    fn a_key_reaches_the_models_it_was_made_for() {
+        use crate::enrollment::tests::enrolled;
+        let (_temp, _path, mut authority, files) = crate::enrollment::tests::setup();
+        let client = enrolled(&mut authority, &files, Role::Controller, "client").node();
+        let guest = enrolled(&mut authority, &files, Role::Controller, "guest").node();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "worker").node();
+        let scope = |name: &[u8], action| Scope {
+            model: starlings_protocol::byte_digest(name),
+            action,
+        };
+        let [first, second] = [&b"first"[..], b"second"].map(|m| scope(m, Action::Infer));
+        let reaches = |token: &ClientToken, scope: &Scope| {
+            (authority.client_admission()).with_access(token, scope, || ()) == Ok(())
+        };
+        let issue = |node, scope: &Scope| {
+            authority.issue_client_token(node, std::slice::from_ref(scope), 60)
+        };
+        // A cluster of one model, saved before there could be more.
+        for node in [client, guest, worker] {
+            authority
+                .set_permissions(node, std::slice::from_ref(&first))
+                .unwrap();
+        }
+        let old = issue(client, &first).unwrap();
+        let handed_out = issue(client, &first).unwrap();
+        let guests = issue(guest, &first).unwrap();
+        assert!(matches!(issue(client, &every_model()), Err(Error::Denied)));
+        // Its second model: each member that serves it is permitted it, and no key reaches it.
+        for node in [client, guest, worker] {
+            authority
+                .set_permissions(node, &[first.clone(), second.clone()])
+                .unwrap();
+        }
+        for token in [&old, &handed_out, &guests] {
+            assert!(reaches(token, &first) && !reaches(token, &second));
+        }
+        // The operator's word: that key does, and no other.
+        authority.widen_client_token(&old).unwrap();
+        authority.widen_client_token(&old).unwrap();
+        for token in [&handed_out, &guests] {
+            assert!(reaches(token, &first) && !reaches(token, &second));
+        }
+        let later = scope(b"one that starts next year", Action::Infer);
+        assert!([&first, &second, &later].map(|m| reaches(&old, m)) == [true; 3]);
+        assert!(authority.client_token_active(&old).unwrap());
+        // (a request, and never a model's files)
+        assert!(!reaches(&old, &scope(b"first", Action::Artifact)));
+        // It stays good where its first model was stopped; one made for that model does not.
+        let of = |node| authority.permissions(node).unwrap();
+        assert_eq!(of(client).len(), 3);
+        authority
+            .set_permissions(client, &[second.clone(), every_model()])
+            .unwrap();
+        assert!(authority.client_token_active(&old).unwrap() && reaches(&old, &second));
+        // A key of a new cluster is for every model from the start.
+        let new = issue(client, &every_model()).unwrap();
+        assert!([&first, &second, &later].map(|m| reaches(&new, m)) == [true; 3]);
+        // A machine that serves is permitted model by model, whatever its list says.
+        authority.set_permissions(worker, &[every_model()]).unwrap();
+        let state = authority.access.lock().unwrap();
+        assert_eq!(
+            state.allows(worker, &first.model, Action::Infer),
+            Err(Error::Denied)
+        );
+        drop(state);
+        // One that was taken back, or that nobody was given, is not widened.
+        authority.revoke_client_token(&guests).unwrap();
+        let unknown = ClientToken {
+            version: Version,
+            secret: [7; 32],
+        };
+        for token in [&guests, &unknown] {
+            assert_eq!(authority.widen_client_token(token), Err(Error::Denied));
+            assert!(!reaches(token, &first));
+        }
+        assert_eq!(of(guest), [first, second]);
+    }
+    /// A key that is renewed is good past its first end; one that ended, was revoked, was never
+    /// issued or whose rights were taken is not brought back, and a renewal never ends one sooner.
+    #[test]
+    fn a_token_is_renewed_only_while_it_is_good() {
+        let (_temp, _path, mut authority, files) = crate::enrollment::tests::setup();
+        let controller = crate::enrollment::tests::enrolled(
+            &mut authority,
+            &files,
+            Role::Controller,
+            "renewed-controller",
+        );
+        let scopes = [Scope {
+            model: starlings_protocol::byte_digest(b"a model of a renewed token"),
+            action: Action::Infer,
+        }];
+        authority
+            .set_permissions(controller.node(), &scopes)
+            .unwrap();
+        let issue = |lifetime| {
+            authority
+                .issue_client_token(controller.node(), &scopes, lifetime)
+                .unwrap()
+        };
+        let ends = |token: &ClientToken| -> Option<i64> {
+            let state = authority.access.lock().unwrap();
+            state
+                .database
+                .query_row(
+                    "SELECT expires FROM tokens WHERE hash=?1",
+                    [hash(&token.secret)],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let token = issue(60);
+        let first = ends(&token).unwrap();
+        for lifetime in [0, 3601, u32::MAX] {
+            assert_eq!(
+                authority.renew_client_token(&token, lifetime),
+                Err(Error::Invalid)
+            );
+        }
+        authority.renew_client_token(&token, 3600).unwrap();
+        let later = ends(&token).unwrap();
+        assert!(later >= first + 3500, "{first} {later}");
+        authority.renew_client_token(&token, 1).unwrap();
+        assert_eq!(ends(&token), Some(later));
+        assert!(authority.client_token_active(&token).unwrap());
+
+        let unknown = ClientToken {
+            version: Version,
+            secret: [7; 32],
+        };
+        assert_eq!(
+            authority.renew_client_token(&unknown, 60),
+            Err(Error::Denied)
+        );
+        assert_eq!(ends(&unknown), None);
+        let revoked = issue(60);
+        authority.revoke_client_token(&revoked).unwrap();
+        assert_eq!(
+            authority.renew_client_token(&revoked, 60),
+            Err(Error::Denied)
+        );
+        assert_eq!(ends(&revoked), None);
+        authority.set_permissions(controller.node(), &[]).unwrap();
+        assert_eq!(authority.renew_client_token(&token, 60), Err(Error::Denied));
+        authority
+            .set_permissions(controller.node(), &scopes)
+            .unwrap();
+        // (its end has passed: the row may still be there)
+        authority
+            .access
+            .lock()
+            .unwrap()
+            .database
+            .execute("UPDATE tokens SET expires=1", [])
+            .unwrap();
+        assert_eq!(authority.renew_client_token(&token, 60), Err(Error::Denied));
+        assert!(!authority.client_token_active(&token).unwrap());
+        let last = issue(60);
+        authority.drain().unwrap();
+        assert_eq!(authority.renew_client_token(&last, 60), Err(Error::Denied));
     }
     #[test]
     fn token_activation_snapshot_is_read_only_and_file_presence_is_not_activation() {

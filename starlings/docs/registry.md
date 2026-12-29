@@ -179,13 +179,22 @@ A network peer cannot fake that completion. Replay tombstones survive the handof
 no KV state or ambiguous invocation is resumed.
 
 `cluster nodes` returns enrolled remote nodes, roles, online/offline/draining/revoked
-status, schedulability and fresh-link counts. Disconnected nodes become offline;
+status, schedulability and fresh-link counts, and, where `up` of several machines made the
+cluster, whether others may ask to join now (`joining`: `open` or `closed`, the same in every
+entry). Disconnected nodes become offline;
 revocation remains a durable tombstone. Local drain is immediate; coordinator
 revocation reaches a connected device on its next heartbeat and otherwise its
 old authority expires locally. Coordinator drain refuses enrollment and work but
 keeps the shared port open for authenticated drain/revocation replies. Stop closes
 all listeners. Remote stop/leave sends a bounded best-effort draining heartbeat;
 loss of that message falls back to expiry.
+
+A worker's heartbeat can carry `facts`: what the machine says of itself for the people who run the
+cluster (its name, release, processor, memory, disk, GPUs and networks), at most 4 KiB, when they
+changed. They are shown and never judged by: no placement, no admission and no right hangs on
+them. Facts that cannot be read are left out, control characters are taken from them, and none of
+it costs the machine its heartbeat. A coordinator that does not know the field refuses the
+heartbeat; the worker then leaves it out.
 
 ## Integration and remaining limits
 

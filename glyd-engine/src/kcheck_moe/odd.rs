@@ -12,7 +12,7 @@ use crate::moe_ref::scores;
 const NAN: [u32; 2] = [0x7fc0_0000, 0xffc0_0000];
 
 /// A line of the check: what it is of, and what was not as it has to be (none: it passed).
-fn say(tally: &mut Tally, name: String, wrong: &[String]) {
+pub(super) fn say(tally: &mut Tally, name: String, wrong: &[String]) {
     if wrong.is_empty() {
         println!("ok   {name}");
     } else {

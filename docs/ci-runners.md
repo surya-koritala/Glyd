@@ -23,27 +23,30 @@ duplicates of a key and caches of merged pull requests first) before evictions s
   `quantized.rs`, `net.rs`, `glyd-net/`, or a `cfg(windows)`/`cfg(unix)` line in a Rust file's diff), it runs the Windows release build's tests of the
   changed modules (GitHub's Windows machine, about 13 minutes: most of it the engine's build).
 - **After the merge** (the push a batch's merge makes to main): the slow checks, by the paths main got since its last push whose run passed: the GPU tests
-  (both parts; every family's logits where a family, a kernel or the logits' fixtures changed), the engine's tests of minutes (its ignored tests that hold
+  (left to main's next full run, which has them whole; on the push itself where no timer's run of main began in the last three hours, or a run of main
+  failed in them), the engine's tests of minutes (its ignored tests that hold
   a rule and `glyd-engine/tests/after-merge.txt`; the job also saves main's incremental build state of the engine, which the gate's engine parts restore on
   GitHub's runners), the recorded plans, the kernels' compile for every architecture and for AMD (HIP), the Metal backend on GitHub's
   macOS and the fuzz targets' build. Each push to main starts its run at once, beside an earlier push's run still going; it reads its changes against the newest earlier
   push whose run passed or is still going, so every commit is in one run's range. The GPU
   job waits for a GPU machine rather than being skipped. A failure opens or adds to the issue "Main: slow checks failing" with the pull requests landed since
   main's last run that passed; the lander stops while it is open. What a batch changes is therefore on main, checked by the gate alone, for the length of one
-  such run (about 30 minutes with two GPU machines online, longer while the GPU job waits for one).
+  such run, and for the GPU tests until the next full run has ended: three hours at most, and always before a release.
 - **The full run** (every two hours when main changed, nightly, by hand, `full-ci`): everything, including Windows, macOS and aarch64 Linux. A release needs
   one that passed on its commit.
 
-## The AWS CPU machines (AWS_RUNNERS)
+## The project's own machines (AWS_RUNNERS)
 
-While the repository variable `AWS_RUNNERS` is set (any value), the Linux jobs that route through `changes` run on the project's AWS CPU machine when one
-is online: the builds and tests, Checks, its lint and the site on its runners labelled `glyd-aws-heavy`, the seconds-long jobs (tree size, sign-off, the
-result jobs, the installers' parse) on `glyd-aws-light`. A landing batch's run and a push to main wait up to 3 minutes for one to come online, then run on
-GitHub's runners as before; a pull request's own run does not wait. `What this run checks` itself, the kernels' compile, Starlings, macOS, a fork's pull
-request and the release's builds stay where they were. `gh variable delete AWS_RUNNERS` puts everything back at the next run.
+While the repository variable `AWS_RUNNERS` is set (any value), the Linux jobs of `ci.yml` and of Starlings' nightly wait for the project's own machines: the
+builds and tests, Checks, its lint and the site for a runner labelled `glyd-aws-heavy`, the seconds-long jobs (`What this run checks`, tree size, sign-off,
+the result jobs) for one labelled `glyd-aws-light`. The PC's runners carry both labels and take the jobs while it is on; while it is off an AWS CPU machine
+is started for them. The kernels' compile (a CUDA container) and Starlings' gate run on the PC, and on GitHub's runners while the PC is off. Starlings'
+nightly has its Windows and aarch64 jobs on the AWS pools while `AWS_PLATFORMS` is `on`. On GitHub's runners stay macOS, the HIP compile and the images
+(they need administrator rights), the installers' parse, CodeQL, a fork's pull request and the release's builds. `gh variable delete AWS_RUNNERS` puts the Linux jobs back on
+GitHub's runners at the next run: do it where neither machine can run, or the jobs wait.
 
-The machine (one c7i.16xlarge, 64 cores, two at most) is started by the owner's tooling when a pull request is labelled `ready` or a batch's or main's run
-is waiting, boots in about 3 minutes, makes a build of main for each kind of job on a second disk (XFS with copy-on-write copies), and runs several
+The AWS machine (one c7i.16xlarge, 64 cores) is started by the owner's tooling when a run waits and the PC is off, boots in about 3 minutes, makes a build of
+main for each kind of job on a second disk (XFS with copy-on-write copies), and runs several
 runners side by side, each in a mount namespace of its own so that every job's checkout is at the one path the build was made at. A job's target/ is a
 copy-on-write copy of that build (`.github/scripts/aws/warm-target.sh`, `GLYD_WARM_COPY`), so it builds only what its change touched, incrementally,
 and no job ever sees another's build. The machine ends itself after 30 idle minutes and 12 hours after it starts. No AWS credential is on it; the jobs run

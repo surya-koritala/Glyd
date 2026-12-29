@@ -1,8 +1,9 @@
 //! Kimi-K3's replies (its tag format: `<|open|>TAG KEY="VALUE"...<|sep|>` ... `<|close|>TAG<|sep|>`; research/kimi-k3.md 8.3) read as the engine's other
-//! replies are, so that the reasoning split and the tool calls are the ones the server already has: the think channel as `<think>` ... `</think>`, the
+//! replies are, so that the reasoning split and the tool calls are the ones the server already has: the think channel between the readers' marks (`reader::THINK`), the
 //! response's text as it is, each call as a hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (each argument by its `type`: a string's
 //! text as a JSON string, any other's text the JSON it is), the rest of the markup (the message, the response's and the tools' tags) dropped.
 
+use crate::reader::{THINK, THOUGHT};
 use glyd_gpu::json::{self, Value};
 
 const OPEN: &str = "<|open|>";
@@ -47,7 +48,7 @@ pub struct Xtml {
     call: Option<(String, Vec<(String, String)>)>,
     arg: Option<(String, String, String)>,
     raw: Option<String>,
-    /// The `<think>` a reply that starts inside the think channel has not written, sent with its first text.
+    /// The `THINK` a reply that starts inside the think channel has not written, sent with its first text.
     lead: bool,
 }
 
@@ -62,7 +63,7 @@ impl Xtml {
         self.buf.push_str(text);
         let mut out = String::new();
         if std::mem::take(&mut self.lead) {
-            out.push_str("<think>");
+            out.push_str(THINK);
         }
         loop {
             let next = [self.buf.find(OPEN), self.buf.find(CLOSE)].into_iter().flatten().min();
@@ -121,7 +122,7 @@ impl Xtml {
 
     fn start(&mut self, name: String, attrs: Vec<(String, String)>, out: &mut String) {
         match name.as_str() {
-            "think" => out.push_str("<think>"),
+            "think" if !self.thinking() => out.push_str(THINK),
             "call" => self.call = Some((attr(&attrs, "tool").unwrap_or("").to_string(), Vec::new())),
             "argument" => self.arg = Some((attr(&attrs, "key").unwrap_or("").to_string(), attr(&attrs, "type").unwrap_or("string").to_string(), String::new())),
             "json" => self.raw = Some(String::new()),
@@ -130,12 +131,19 @@ impl Xtml {
         self.open.push(name);
     }
 
+    fn thinking(&self) -> bool {
+        self.open.iter().any(|o| o == "think")
+    }
+
     fn close(&mut self, name: &str, out: &mut String) {
+        let thinking = self.thinking();
         if let Some(i) = self.open.iter().rposition(|o| o == name) {
             self.open.truncate(i);
         }
+        if thinking && !self.thinking() {
+            out.push_str(THOUGHT);
+        }
         match name {
-            "think" => out.push_str("</think>"),
             "argument" => {
                 if let (Some((key, ty, text)), Some(call)) = (self.arg.take(), &mut self.call) {
                     // (a string's text as it is; another type's text the JSON it is, else kept as a string)
@@ -179,7 +187,7 @@ mod tests {
         for p in cs.chunks(pieces) {
             out.push_str(&x.feed(&p.iter().collect::<String>()));
         }
-        out + &x.finish()
+        crate::reader::named(&(out + &x.finish()))
     }
 
     /// A reply that starts in the think channel reads as `<think>` reasoning `</think>`, the response's text, and its call as a hermes one, whatever the pieces it comes in.

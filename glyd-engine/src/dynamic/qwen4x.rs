@@ -122,7 +122,7 @@ pub fn load_stage_hb(
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8: None,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: None,
@@ -145,19 +145,20 @@ pub fn load_stage_hb(
 /// expert cache `caching` gives (src/tiering.rs: its places a layer on the GPU, every expert in the computer's memory at the level's block layout, the
 /// cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader holds its experts. A caching that asks for layers'
 /// matrices in the computer's memory is refused in words: the family's stay on the GPU. `saved`: the experts at the level saved once from the release
-/// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again. `draft`: with the model's draft head, that many guesses a
-/// sequence (src/dynamic/follow.rs).
+/// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again. `draft`: with the model's draft head, or with a block draft model beside
+/// it (src/dynamic/block.rs), and so many guesses a sequence (src/dynamic/follow.rs). `embed`: its token embedding on the GPU and not on the host (`Placing::embed`).
 pub fn stage_held(
     dir: &Path,
     m: &ModelConfig,
     o: &Opts,
     caching: Option<&crate::hbg_store::HbCaching>,
     saved: Option<&super::experts::SavedExperts>,
-    draft: Option<usize>,
+    draft: Option<super::block::Drafts>,
+    embed: bool,
 ) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
-    if draft.is_some() && caching.is_some() {
-        return err(format!("{}: its draft head's guesses are checked where every expert is on the GPU, and these are in an expert cache", c.family));
+    if draft.is_some() && caching.is_some() && super::block::checks_its_guesses() {
+        return err(format!("{}: a draft's guesses are checked where every expert is on the GPU, and these are in an expert cache", c.family));
     }
     if let Some(k) = caching.filter(|k| k.dense > 0) {
         return err(format!(
@@ -167,15 +168,15 @@ pub fn stage_held(
     }
     let st = Stage::whole(c.layers);
     let level = experts_at(o.layout);
-    let d = lowered_of(dir, m, o.ctx + o.chunk + 16)?.staged(&st);
-    let (kinds, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    let mut d = lowered_of(dir, m, o.ctx + o.chunk + 16)?.staged(&st);
+    let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     let store = caching.map(crate::hbg_store::store_for);
     let held = super::experts::Held {
         hb: None,
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8: None,
-        dense: None,
+        family: m.family(),
         codebooks: None,
         codes: None,
         stored: None,
@@ -190,11 +191,16 @@ pub fn stage_held(
             })
             .collect()
     };
-    // (the head's experts are none of the saved copy's: packed at the level from the release's tensors as they are read)
+    // (the head's experts are none of the saved copy's: read from `dir` at the level, a release's tensors packed as they are read, a packed directory's packs
+    // as saved, `Described::as_saved`)
     let own = super::experts::Held { cache: None, saved: None, ..held };
     let head = |ck: &Checkpoint, _: Layout| head_blocks(&kinds, c.layers, ck, level, &own);
-    let spec = draft.map(|k| head_spec(dir, m, o, k, &head)).transpose()?;
-    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
+    let spec = match draft {
+        Some(super::block::Drafts::Own(k)) => Some(head_spec(dir, m, o, k, &head)?),
+        Some(super::block::Drafts::Block(at, k)) => Some(super::block::beside(at, k, &kinds, &mut d, o.chunk).map_err(|e| e.context(&label))?),
+        None => None,
+    };
+    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, embed, ..Default::default() })
 }
 
 /// The experts of the draft head's blocks of the model of `layers` layers described by `kinds`, read from `ck` and held at `level`: each block the expert cache's next layer after the model's.
@@ -287,8 +293,17 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
     // (each layer's experts the Moe kind's block of its roles, every expert on the GPU at the level; the MTP layers' after the model's, each the expert cache's
     // next layer)
     let (kinds, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
-    let held =
-        super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None, saved: None };
+    let held = super::experts::Held {
+        hb: None,
+        cache: None,
+        ordinal: o.device,
+        f8: None,
+        family: m.family(),
+        codebooks: None,
+        codes: None,
+        stored: None,
+        saved: None,
+    };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_ffn_layers(&kinds, st.layers).map(|(ix, m, roles)| super::experts::block(m, roles, hidden, ck, level, (ix, &held))).collect()
@@ -501,8 +516,17 @@ pub fn load_cached_stage(dir: &Path, m: &ModelConfig, o: &Opts, k: &Caching, st:
         };
         // (each layer's experts the Moe kind's block at the codes pack's hummingbird level: its places in the stage's one store)
         let codes = Codes { pack: &pack, places, store: &store, common: &common };
-        let held =
-            super::experts::Held { hb: None, cache: None, ordinal: dev, f8: None, dense: None, codebooks: None, codes: Some(codes), stored: None, saved: None };
+        let held = super::experts::Held {
+            hb: None,
+            cache: None,
+            ordinal: dev,
+            f8: None,
+            family: m.family(),
+            codebooks: None,
+            codes: Some(codes),
+            stored: None,
+            saved: None,
+        };
         super::experts::of_ffn_layers(&kinds, st.layers)
             .map(|(ix, m, roles)| {
                 crate::status::STATUS.beat();
@@ -716,7 +740,7 @@ pub fn http(snap: &Path, pack: &Path, a: &crate::args::Args) -> Result<()> {
     // (the Monitor's places, as v0.34.2's server gave them: the chat page's "Experts kept on the GPU")
     let (gb, per_layer) = monitor_places(&sp, &m, pack, &form)?;
     crate::monitor::places(gb, per_layer);
-    let o = Opts { ctx, chunk, graph: true, device: sp.devices[0], layout: Some(layout) };
+    let o = Opts { ctx, chunk, part: 0, graph: true, device: sp.devices[0], layout: Some(layout) };
     if gpus.len() > 1 {
         println!(
             "{}",
@@ -1015,7 +1039,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
         got.push(ids);
     }
     // the same model, pack and places on the scheduler in this process, the same prompts one after another
-    let o = Opts { ctx, chunk, graph: true, device: 0, layout: Some(form.layout) };
+    let o = Opts { ctx, chunk, part: 0, graph: true, device: 0, layout: Some(form.layout) };
     let mut k = Caching::of_form(&pack, &form, users);
     k.places = Some(places);
     let mut e = load_cached(&dir, &o, &k)?;
@@ -1041,7 +1065,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
             resumed: Default::default(),
             cached: Default::default(),
             created: Default::default(),
-            salt: 0,
+            scope: 0,
             pin: 0,
             priority: 0,
             key: 0,
@@ -1094,7 +1118,7 @@ pub fn serve_score(a: &crate::args::Args) -> Result<()> {
         return err(format!("--from {from}: 1 to {} (a prompt of the ids before it, a step of each after)", ids.len().saturating_sub(1)));
     }
     let out = a.flag("out").ok_or_else(|| Error("servescore: --out FILE".into()))?;
-    let o = Opts { ctx: a.either("context", "ctx", 4096usize)?, chunk: a.num("chunk", 1024usize)?, graph: true, device: 0, layout: Some(form.layout) };
+    let o = Opts { ctx: a.either("context", "ctx", 4096usize)?, chunk: a.num("chunk", 1024usize)?, part: 0, graph: true, device: 0, layout: Some(form.layout) };
     let mut k = Caching::of_form(pack, &form, 1);
     k.places = a.flag("places").map(|p| p.parse::<usize>().map_err(|_| Error(format!("--places {p}: a number")))).transpose()?;
     let mut e = load_cached(dir, &o, &k)?;
@@ -1294,14 +1318,16 @@ mod tests {
         assert!(e.contains("qwenserve --hi6: not a flag of the server") && e.contains("--hi, --side, --no-side"), "{e}");
     }
 
-    /// `--hi` takes the attention blocks' own matrices and the LM head (`Described::attention_and_head`, `at_hi`), as v0.34.2's engine did: in the tiny model, each
+    /// `--hi` takes the attention blocks' own matrices and the LM head (`Described::parts`, `layouts_of`), as v0.34.2's engine did: in the tiny model, each
     /// indexed attention layer's q, k and v product, its indexer's product and its o product, and the LM head; none of a Gated DeltaNet layer's, none of the gated
     /// residuals' bottlenecks or inject, not the embedding or the n-gram block's (the shared expert is the codes block's, as int8 rows at any level).
     #[test]
     fn the_second_layout_takes_the_attentions_own_matrices_and_the_head() {
         let d = describe(&tiny()).unwrap();
         let m = super::super::lower::qwen4x(&d, vec![2000], 1100).unwrap();
-        let hi = super::super::at_hi(&m, &d.attention_and_head());
+        use crate::weights::Layout;
+        let table = crate::parts::Parts::all(Layout::Int4).with(crate::parts::Part::Attention, Layout::Int5).with(crate::parts::Part::Head, Layout::Int5);
+        let hi: Vec<bool> = super::super::layouts_of(&m, &table, &d.parts()).iter().map(|&l| l == Layout::Int5).collect();
         let attn = d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(_)))).count();
         let picked: Vec<&str> = (0..m.mats.len()).filter(|&k| hi[k]).map(|k| m.mats[k].members[0].as_str()).collect();
         assert!(attn > 0 && picked.len() == 3 * attn + 1, "{attn} attention layers: {picked:?}");
@@ -1312,6 +1338,88 @@ mod tests {
         let others = (0..m.mats.len()).filter(|&k| !hi[k]).flat_map(|k| m.mats[k].members.iter());
         assert!(others.clone().all(|n| !n.contains(".self_attn.")), "an attention matrix left at the layout");
         assert!(others.clone().any(|n| n.contains("hyper_connection")) && others.clone().any(|n| n.contains("linear_attn")));
+    }
+
+    /// A save whose experts are at four bits and everything else at six is loaded so without being told: the matrices it keeps in bf16 and the loader packs itself, the mixers of the residual
+    /// streams and the attention's indexer's product, are packed in six-bit codes, for its glyd.json says the levels of its parts. The same save without that line is loaded by the family's
+    /// table, all at four bits, as before saves said it, and `verify` says that it is; one whose line this glyd does not know is refused. What is packed is what `host_pack` makes, on the
+    /// processor alone.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_save_with_the_rest_at_six_bits_is_loaded_with_its_mixers_at_six() {
+        use super::super::{host_pack, packed_as_loaded, stored};
+        use crate::ffi::Words;
+        use crate::parts::{kept_words, Part, Parts};
+        use crate::weights::{Item, Layout};
+        use glyd_gpu::json::{to_python, Value};
+        use glyd_gpu::pack::{INT4_TAG, INT6_TAG};
+        use glyd_gpu::safetensors::Checkpoint;
+        let dir = std::env::temp_dir().join(format!("glyd-qwen4-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (src, out) = (dir.join("src"), dir.join("out"));
+        crate::logits::qwen4_random(&src).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let table = Parts::parse("mlp=wren,rest=kestrel", Layout::Int4).unwrap();
+        let plan = crate::pack::level_plan_by(&src, Layout::Int4, Some(&config), None, Some(table)).unwrap().unwrap();
+        let source = glyd_gpu::save::Source::find(src.to_str().unwrap()).unwrap();
+        glyd_gpu::save::save_planned(&source, &out, 2, 5 << 30, Layout::Int4, &plan).unwrap();
+        glyd_gpu::save::verify(&out, 2, &glyd_gpu::save::Decoder::Cpu).unwrap();
+        // (its packs: the routed experts at four bits, the others at six)
+        let of = crate::runtime::describe::describe_config(&config).unwrap().parts();
+        let (level, manifest) = stored(&out).unwrap().unwrap();
+        let held = Parts::held(&manifest, level, &of).expect("a table");
+        assert_eq!(
+            [Part::Experts, Part::Shared, Part::Attention, Part::Recurrent].map(|p| held.at(p)),
+            [Layout::Int4, Layout::Int6, Layout::Int6, Layout::Int6]
+        );
+        // (what the loader packs itself: each matrix at the layout it says, and packed in it)
+        let check = |want: Layout, tag: u32| {
+            let kept = packed_as_loaded(&out, &config).unwrap();
+            let named = |s: &str| kept.iter().filter(|(it, _)| it.members[0].contains(s)).count();
+            assert!(named("hyper_connection") > 0 && named("indexer") > 0, "{:?}", kept.iter().map(|x| &x.0.members).collect::<Vec<_>>());
+            let (ck, v7) = (Checkpoint::open(&out).unwrap(), stored(&out).unwrap());
+            let d = super::lowered_of(&out, &config, 1100).unwrap();
+            for (it, layout) in &kept {
+                assert_eq!(*layout, want, "{:?}", it.members);
+                let same = |x: &Item| x.members == it.members;
+                let k = d.mats.iter().position(same).expect("a matrix of the loader's");
+                let Words::Tiered { tiers, .. } = host_pack(&ck, v7.as_ref(), &d, k, *layout).unwrap().words else {
+                    panic!("{:?}: no block layout", it.members)
+                };
+                assert_eq!(tiers[0] >> 24, tag, "{:?}", it.members);
+            }
+            kept.len()
+        };
+        let n = check(Layout::Int6, INT6_TAG);
+        assert_eq!(kept_words(&out).unwrap().unwrap(), format!("{n} matrices it keeps in 16 bits are packed as the model loads: {n} at the kestrel level"));
+        assert_eq!(manifest.get("parts").and_then(Value::as_str), Some("experts=wren,mlp=wren,rest=kestrel"), "the save says its table");
+        // (and the values of the mixes' matrices for the kernels that multiply by them in bf16, which are the release's, bit for bit, whatever level their packs have)
+        let (ck, release, d) = (Checkpoint::open(&out).unwrap(), Checkpoint::open(&src).unwrap(), super::lowered_of(&out, &config, 1100).unwrap());
+        let values = super::super::mix_values(&ck, &d, true, None).unwrap();
+        let mixes: Vec<_> = d.layers.iter().flatten().filter_map(super::super::Op::gated_mix).collect();
+        assert!(!mixes.is_empty() && values.len() == 2 * mixes.len(), "{} of {} mixes", values.len(), mixes.len());
+        for (k, v) in &values {
+            let it = &d.mats[*k];
+            assert!(it.members[0].contains("hyper_connection") && *v == crate::weights::item_words_as(&release, it, &d.stored).unwrap(), "{:?}", it.members);
+        }
+        assert!(super::super::mix_values(&ck, &d, true, Some(&vec![false; d.mats.len()])).unwrap().is_empty(), "matrices of layers another GPU has");
+        // (the same save with another line in the place of its own, or none)
+        let say = |parts: Option<&str>| {
+            let Value::Object(mut top) = manifest.clone() else { panic!("glyd.json is an object") };
+            top.retain(|(k, _)| k != "parts");
+            top.extend(parts.map(|p| ("parts".to_string(), Value::from(p))));
+            std::fs::write(out.join("glyd.json"), to_python(&Value::Object(top), 1)).unwrap();
+        };
+        say(Some("experts=wren,mixers=kestrel,rest=wren"));
+        let e = packed_as_loaded(&out, &config).unwrap_err().msg;
+        assert!(e.contains("no kind of part \"mixers\"") && e.contains("which this glyd does not know"), "{e}");
+        say(None);
+        if crate::tune!("GLYD_ENGINE_PARTS").is_none() {
+            assert_eq!(check(Layout::Int4, INT4_TAG), n);
+            let words = kept_words(&out).unwrap().unwrap();
+            assert!(words.contains(&format!("{n} at the wren level")) && words.contains(&format!("{n} of them are at another level")), "{words}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A block layout's share of a matrix's bf16 bytes is its step's: four bits about 28%, five 35%, six 41%; penguin's are its own.
@@ -1549,6 +1657,15 @@ mod tests {
         super::super::head::shift_rings(&mut h, big.rings.len()).unwrap();
         let rings: Vec<usize> = h.layers[0].iter().flat_map(|op| op.rings()).collect();
         assert_eq!(rings, [7, 8, 8, 6]);
+        // (its later passes read the lists of its first one again: two pools of 4 tokens, the open pool's 3, and their count.)
+        let bytes = super::super::picked::KeptPicks::row_bytes;
+        assert_eq!(bytes(&h), 4 * (2 * 4 + 3) + 4);
+        // (one whose rows would share the room of the lists with another indexer's, or that moves its states, reads none again)
+        let (mut two, mut joined) = (h.clone(), h.clone());
+        two.layers.push(two.layers[0].clone());
+        joined.first =
+            super::super::Op::MtpIn { norm_embed, norm_hidden, front: super::super::MtpFront::Joined { eh: embed, norm: super::super::NormW::Plain } };
+        assert_eq!((bytes(&two), bytes(&joined)), (0, 0));
         // (a model without the MTP layer has no head)
         let mut plain = c.clone();
         plain["text_config"].as_object_mut().unwrap().remove("mtp_num_hidden_layers");
@@ -1567,7 +1684,7 @@ mod tests {
         crate::logits::qwen4x_random(&dir).unwrap();
         let k =
             super::Caching { places: Some(1), offload: crate::offload::Offload::default(), ..super::Caching::new(&dir.join("pack"), super::PackMode::Fast, 1) };
-        let o = super::super::Opts { ctx: 256, chunk: 64, graph: false, device: 0, layout: None };
+        let o = super::super::Opts { ctx: 256, chunk: 64, part: 0, graph: false, device: 0, layout: None };
         let e = super::load_cached(&dir, &o, &k).err().map(|e| e.msg).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(e.contains("128 neurons over a width of 256") && e.contains("exactly 640 neurons over a width of 2560"), "{e}");

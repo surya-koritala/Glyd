@@ -177,7 +177,7 @@ impl super::Dyn {
         self.pieces.clear();
         (self.pieces.first, self.pieces.off) = (first, false);
         self.graphs_off.set(false);
-        let on = self.pieces_on() && self.pieces_take(self.chunk);
+        let on = self.pieces_on() && self.pieces_take(self.one);
         self.graphs_off.set(off);
         on
     }
@@ -197,7 +197,7 @@ impl super::Dyn {
         }
         let whole = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).is_some_and(|rt| rt.graphs);
         let sizes: Vec<usize> =
-            pieces_sizes(self.chunk, self.head_room().min(self.seqs.len()).min(self.chunk), whole).into_iter().filter(|&n| self.pieces_take(n)).collect();
+            pieces_sizes(self.one, self.head_room().min(self.seqs.len()).min(self.chunk), whole).into_iter().filter(|&n| self.pieces_take(n)).collect();
         for n in sizes {
             if self.pieces.sets.iter().any(|s| s.rows == n) {
                 continue;
@@ -227,19 +227,22 @@ impl super::Dyn {
         for b in &self.big.slots {
             b.fill_async(0, self.dev.stream)?;
         }
+        // (as a pass that holds a prompt's rows says them (`Dyn::dec`): one of 17 rows and more that all decode is eager where its products are others (`pieces_pass`), and up to 16 rows the products
+        // are the same ones either way. With no word here a set of 17 to 64 rows held the products of rows that decode, and a prompt's chunk replayed them)
+        self.dec.set(0);
         self.pmode.set(Mode::Warm);
         let r = self.forward(&self.big, n, (pp, pp), 1);
         self.pmode.set(Mode::Eager);
-        r?;
-        self.dev.sync()?;
-        self.pieces_capture(n, (pp, pp), 1)
+        let r = r.and_then(|_| self.dev.sync()).and_then(|_| self.pieces_capture(n, (pp, pp), 1));
+        self.dec.set(usize::MAX);
+        r
     }
 
     /// A pass of the big model on its `n` rows (the embedding queued), which no whole graph takes: its pieces' replay where its size's set was captured (`Pieces::meet`;
     /// in a check, captured first where none is); else eager.
     pub(super) unsafe fn pieces_pass(&mut self, n: usize, pos: (u64, u64), head: usize) -> crate::ffi::Result<()> {
         // (17 rows and more that all decode take other products than a prompt's as many rows (`Dyn::lin_whole`), and a set of pieces is found by its rows alone: such a pass eager)
-        let few = n > super::rows::EXACT_ROWS && self.dec.get() >= n && n <= self.skinny.most();
+        let few = n > super::rows::EXACT_ROWS && self.dec.get() >= n && n <= if self.tiles() { crate::skinny::TILE_ROWS } else { self.skinny.most() };
         if few || !self.pieces_on() || !self.pieces_take(n) {
             return self.forward(&self.big, n, pos, head);
         }
@@ -355,7 +358,7 @@ impl super::Dyn {
     }
 }
 
-/// The sizes `Dyn::capture_pieces` captures: a full pass's (`chunk` rows: the prompt and mixed steps of long prompts); and where the description takes no whole graph of
+/// The sizes `Dyn::capture_pieces` captures: a long prompt's full pass (`chunk` rows, the most of one sequence); and where the description takes no whole graph of
 /// its decode steps (the latent attention's, the picked attention's, DeepSeek-V4's), the decode steps' of 2 to 16 rows and of 32 and 64, up to the `users` served (a step of
 /// other rows runs eager; one row is its sequence's own graph).
 pub(super) fn pieces_sizes(chunk: usize, users: usize, whole: bool) -> Vec<usize> {

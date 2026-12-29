@@ -27,7 +27,7 @@ contracts/tests in the PR and Linear issue.
 | ID | Decision / status | Accountable role | Review trigger and milestone |
 | --- | --- | --- | --- |
 | D01 | Independent repository; established | Maintainer | Any source boundary change; all milestones |
-| D02 | Study Exo; copy no implementation; established | Maintainer | Any requested reuse; all milestones |
+| D02 | Copy no other project's implementation; established | Maintainer | Any requested reuse; all milestones |
 | D03 | License undecided; established | Project owner | Before publication/distribution; GLY-205, M6 |
 | D04 | Rust orchestration, separate inference processes; accepted | Maintainer | Required backend language/runtime changes; M2/M3 |
 | D05 | Whole requests first; independent software may proceed while external qualification stays open | Maintainer | Complete actual milestone acceptance and review before claiming qualification; current Refocus in Linear |
@@ -180,8 +180,9 @@ tombstone to its revoked current certificate. Control/data authorization is unch
 Persist startup epoch increments and known-worker boot changes before admission.
 A worker restart fences the global cluster; per-device plan incarnations are deferred
 until measured need. This is one configured coordinator with exclusive local state,
-not consensus or protection against cloned profiles. One named standby may replace it
-([a standby coordinator](standby.md)): not an election, a majority of the machines asking it.
+not consensus or protection against cloned profiles. The machines the operator
+names as standbys may replace it ([a standby coordinator](standby.md)): the one that most of the
+machines give their word to, one word a machine at a time.
 
 Retain monotonic boot/sample high-water marks, but never restore freshness after
 restart. Repeated/omitted samples cannot freshen themselves. Receiver monotonic age

@@ -17,3 +17,16 @@ GGUF_DIR=~/gguf bash scripts/consumer_bench.sh results/
 ```
 
 It runs the models of your GPU's tier on Glyd and on every other engine it finds, and writes `results/README.md`.
+
+## How many requests a second a server carries
+
+```bash
+glyd bench MODEL --loads talk:200 --rate 1..32 --ttft-ms 500 --itl-ms 50 --out result.json
+```
+
+The requests come at a rate, as users do, and wait for no earlier reply. Each is held to the two targets: the time to its first token and the mean time between its tokens. `glyd bench` prints the
+percentiles of both, the goodput (the requests a second that met the targets) and the highest rate at which 90% of the requests did (`--good-share`). `--burstiness 0.5` sends them in
+bursts. `--against URL` measures any OpenAI-compatible server in the same way.
+
+The loads are made from a seed, with nothing to download: `talk` (chats of ShareGPT-like lengths), `--suite long` (long prompts), `agent*8` (agents that begin with the same tools) and
+`--suite batch`. [docs/bench.md](https://github.com/surya-koritala/Glyd/blob/main/docs/bench.md) says how each figure is taken.

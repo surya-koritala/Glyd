@@ -40,6 +40,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cp "$here/starlings" "$here/glyd-engine" \
     "$here/LICENSE-glyd-engine" "$here/install.sh" "$here/SHA256SUMS" "$stage/"
+[ ! -f "$here/NOTICE-glyd-engine" ] || cp "$here/NOTICE-glyd-engine" "$stage/"
 touch "$stage/.starlings-install"
 # A broken binary or unsupported host must not remove a working installation.
 version=$("$stage/starlings" --version)

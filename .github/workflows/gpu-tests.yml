@@ -100,6 +100,10 @@ jobs:
           "$E" --version
           "$E" bandwidth
           "$E" topkcheck
+          # (a block draft model's kernels, its convolutions and its choice among pairs, against the CPU reference; then the same with a fault put in, which must fail)
+          "$E" blockdraftcheck
+          planted() { OUT=$("$E" blockdraftcheck --plant "$1" || true); echo "$OUT"; echo "$OUT" | grep -q "^FAIL $2" || { echo "the fault planted in $1 was not found"; exit 1; }; }
+          planted conv "the convolutions"; planted walk "the choice among pairs"; planted beside "the choice among pairs"
           "$E" kvshapes
           # (R17: what the engine folded from the GPU library's host side, the packed products' ways for every GPU code, the GPU's class and the KV cache's sizes, against the library's own)
           GLYD_GPU_LIB="$GLYD_GPU_LIB_BUILT" "$E" foldcheck
@@ -149,14 +153,35 @@ jobs:
             GLYD_ENGINE_OVERLAP=0 "$E" usercheck "$c" --draft 3 --level wren --users 4
           done
           "$E" usercheck qwen35 --draft 3 --level wren --users 1
-          # (a head whose model keeps states that no guess can yet be taken back in beside other requests: it guesses for the request that runs alone, in a pass that is gone back in, and every reply is the one
-          # with no head, greedy and drawn, with guesses refused at the last place of a pool of keys and to the context's last places; and nothing is guessed while another request comes and goes)
+          # (a head that goes on from the model's streams, whose pools of keys are a mean of four, beside states that no place takes: a guessed row is held beside them until it is known whether it stays,
+          # for one request alone too)
           "$E" draftcheck qwen4x --level penguin
           # (that head has an indexed attention of its own, whose prompt rows under the indexer's budget read every token by plain attention, as the model's do. The check holds a pass's last row, which
           # at 64 tokens a pass lies past the budget. At 4 tokens a pass the head's first passes lie under it and begin past position 0: each is held to the same rows by their picks, and a run that
           # holds no such row fails)
           "$E" draftcheck qwen4x --level penguin --k 1 --chunk 4
-          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l"; done
+          for l in penguin wren; do "$E" usercheck qwen4x --draft 3 --level "$l" --users 8; done
+          "$E" usercheck qwen4x --draft 3 --level wren --users 1
+          # (`red LINE NAME=VALUE COMMAND`: a fault that a development build is asked for, which the check has to see: it ends red, and by a line of its own that begins so)
+          red() { local line=$1; shift; env "$@" > "$RUNNER_TEMP/red.log" 2>&1 && { cat "$RUNNER_TEMP/red.log"; echo "a planted fault was not seen: $*"; exit 1; }
+            cat "$RUNNER_TEMP/red.log"; grep -q "^FAIL $line" "$RUNNER_TEMP/red.log" || { echo "red with no line of its own: $*"; exit 1; }; }
+          # (that head multiplies four rows a token, in launches of no more rows than have their own bits: here with all of a pass's rows in one)
+          red "qwen4x: the draft head multiplies 4 rows a token" GLYD_ENGINE_HEAD_STREAMS=0 "$E" usercheck qwen4x --draft 3 --level wren --users 4
+          # (the rows of that family's n-gram tables, gathered while the GPU runs what comes before them: the same scores as with rows gathered before the pass; then with rows no pass waited for)
+          "$E" promptscheck qwen4x
+          red "qwen4x at penguin" GLYD_ENGINE_GATHER_LATE=unread "$E" promptscheck qwen4x
+          # (a block draft model of a checkpoint of its own, which guesses a whole block in one pass, on random models with one: every guess it makes for four sequences at once is the one it makes for that sequence
+          # alone, with one block in a pass, with three and with all four, each row with the bits it has alone, and a planted fault has to show there; with the engine's own products only as many blocks'
+          # guesses are others as another order of the sums changes by itself, and near ties alone; then the replies beside those with no guess, greedy and drawn, alone and at once, and its room against the plan's)
+          for c in muse-glimmer dense; do "$E" usercheck "$c" --draft 15 --level linnet --users 8; done
+          "$E" usercheck dense --draft 15 --level penguin --users 4
+          # (its passes queued behind a step whose tokens nobody has read yet: here before that step has run, then without the keys of the guesses that were kept)
+          for f in early unkept; do red "dense: a draft head's passes queued behind the step" GLYD_ENGINE_HEAD_BEHIND=$f "$E" usercheck dense --draft 15 --level penguin --users 4; done
+          # (the draft heads that DeepSeek's models bring, which guess in blocks for one user at a time: their replies, and the last place of the longest context the model takes)
+          for c in deepseek-v4 deepseek-v41; do "$E" usercheck "$c" --draft 4 --level penguin --users 2; done
+          # (Qwen 4's head beside other requests: a reply that is not the one made alone is judged where it parts, by its rows' scores and the choices of experts and picks before them, and passes for a
+          # near tie alone; a wrong word planted in a reply must be seen)
+          for l in penguin wren; do "$E" usercheck qwen4 --draft 2 --level "$l"; done
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -164,11 +189,22 @@ jobs:
           # (values that do not compress, pools of one chunk and the least slabs: the newest sequence paused, no page void, no request failed)
           GLYD_KV12_SHIFT=60 GLYD_KV12_POOL=1,0 "$E" usercheck gemma4 --users 8 --kv12
           # (tokens guessed by prompt lookup in the steps of several users, through recurrent states too: every reply the one with no guesses; and the buffers the engine made for a step's rows within what a plan
-          # counts for them. 16 users leave room for guesses only where the model keeps its rows' bits past 16, which so small a one does with GLYD_SKINNY=all on Ada from 58 processors. The PASS line looked for is
+          # counts for them. 16 users leave room for guesses only where a pass of more than 16 rows is one of few rows, which so small a model's is with GLYD_SKINNY=all on Ada from 58 processors; and past 16 rows the replies are
+          # held token for token only without the tile all processors share (GLYD_ENGINE_TILES=0). The PASS line looked for is
           # printed only where guesses rode in the shared steps, some of them kept and some not: a check with none is no check)
           rode() { "$E" usercheck "$1" --lookup --users "$2" --level wren > "$RUNNER_TEMP/rode.log" 2>&1 || { cat "$RUNNER_TEMP/rode.log"; return 1; }
             cat "$RUNNER_TEMP/rode.log"; grep -q "^PASS $1: the same at once, guessed from those replies" "$RUNNER_TEMP/rode.log" || { echo "$1, $2 users: no guess rode in a shared step"; return 1; }; }
-          GLYD_SKINNY=all rode gemma4 16
+          GLYD_ENGINE_TILES=0 GLYD_SKINNY=all rode gemma4 16
+          # (the tile itself, on whole matrices of the sizes models have: a row's bits the same at every count from 1 to 64 and in a second run, and no further from the exact product than the library's)
+          "$E" skinnybench --shared-tile "--shapes=few 2560,many 3840" --bits 4,13,5,6 --m 17,32,48,64 --mb 512
+          # (the gated residuals' mix with its products cut over all processors, on random matrices of several shapes: no sum further from the exact one than those of the launches it replaces, a row's bits the same at every
+          # count from 1 to 64 and however its parts are added. Then with one part of one row's sums lost, which it has to see. src/mix_parts.rs)
+          "$E" mixcheck --bits 4,5,6,13 --mb 256 --no-speed
+          "$E" mixcheck --bits 6 --mb 256 --no-speed --plant part > "$RUNNER_TEMP/mix.log" 2>&1 && { cat "$RUNNER_TEMP/mix.log"; echo "a lost part of a mix was not seen"; exit 1; }
+          grep -q "^MIX FAIL" "$RUNNER_TEMP/mix.log" || { cat "$RUNNER_TEMP/mix.log"; echo "the check of the mix ended red with no line of its own"; exit 1; }
+          # (and with the tile: a step's rows have one set of bits up to 16 of them and another from 17 to 64; the PASS line looked for is that of the step of 64)
+          GLYD_SKINNY=all "$E" roundcheck gemma4 --level wren > "$RUNNER_TEMP/tile.log" 2>&1 || { cat "$RUNNER_TEMP/tile.log"; exit 1; }
+          cat "$RUNNER_TEMP/tile.log"; grep -q "^PASS 64 rows a step, .* against the step of 17" "$RUNNER_TEMP/tile.log" || { echo "no step of 64 rows was held to the step of 17"; exit 1; }
           rode qwen35 4
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
@@ -187,6 +223,9 @@ jobs:
           # case's reference in tests/logits where one bounds the level; the Hummingbird level to the digest of this GPU's kernel set in tests/packs, which fails where none is recorded)
           # (no --scratch: the packs are made by this run, in a folder of its own that goes with it. A folder kept between jobs holds another commit's packs)
           "$E" packcheck --engine
+          # (the packs whose codes their model's own inputs chose are held there to the plain packs over many rows; codes made by other matrices' inputs have to be seen)
+          GLYD_ENGINE_CALIBRATE=astray "$E" packcheck --calibrated dense > "$RUNNER_TEMP/astray.log" 2>&1 && { cat "$RUNNER_TEMP/astray.log"; echo "codes made by other matrices' inputs were not seen"; exit 1; }
+          cat "$RUNNER_TEMP/astray.log"; grep -q "^FAIL dense-i4 by its inputs" "$RUNNER_TEMP/astray.log"
       - name: MoE kernel checks (blocking; the peak GPU memory is printed and held under 12,000 MiB)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |
@@ -336,10 +375,18 @@ jobs:
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
           /tmp/clients/bin/pip install -q openai ollama
           bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
+      # (Node for the AI SDK's check, which is TypeScript: the image has none)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.part == 2 && inputs.scope == 'all'
+        with:
+          node-version: 24
+      - name: A gateway and the agent frameworks on small random models made here (LiteLLM's proxy, LangGraph, PydanticAI, CrewAI, the Vercel AI SDK from TypeScript, each at its newest release; tools, streams, usage, typed output, and the server's errors as each tells them; scripts/ci_serve_frameworks.sh)
+        if: matrix.part == 2 && inputs.scope == 'all'
+        run: bash scripts/ci_serve_frameworks.sh "$E"
       - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; and one with its draft head at wren, its replies held to a start without the head, conversations of several turns that go to the computer's memory and come back among them; scripts/ci_serve_small.sh)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: bash scripts/ci_serve_small.sh "$E"
-      - name: Images on small random models made here (LFM3-VL's vision tower, Granite Vision's, MiniCPM-V 4.7's and North's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)
+      - name: Images on small random models made here (LFM3-VL's vision tower, Granite Vision's, MiniCPM-V 4.7's and North's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; seven of them once more as MLX checkpoints; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: bash scripts/ci_serve_images.sh "$E"
       - name: The 12-bit lossless KV pages of a dense model with recurrent layers between its attention ones (a random Qwen3.5-layout model made here, on the executor; kvpages.rs kv12check, logits.rs usercheck --kv12)
@@ -373,17 +420,21 @@ jobs:
         if: matrix.part == 1 && inputs.scope == 'all'
         run: |
           "$E" levelcheck --fixtures glyd-engine/tests/logits
-      - name: A model's layers as worker processes over their protocol, two and three stages (#200; random models of the Qwen3.5 layout, the plain dense kind, the described layers without and with experts, Kimi-K3's and GLM-5.3-Flash's; range.rs rangecheck --workers) every token and logit the whole model's in one process, bit for bit
+      - name: A model's layers as worker processes over their protocol, two and three stages (#200; random models of the Qwen3.5 layout, the plain dense kind, the described layers without and with experts, Kimi-K3's and GLM-5.3-Flash's; range.rs rangecheck --workers) every token and logit the whole model's in one process, bit for bit; and their steps of eight sessions (rangecheck --steps 8), every row its session's own pass
         if: matrix.part == 1 && inputs.scope == 'all'
         run: |
           # (each worker loads its layers by the stage loader serve --split cuts with; every case runs, the failed ones are named at the end)
           failed=""
+          # (a step's run fails too where the mistake it plants itself, two sessions' caches swapped, does not show)
           for c in qwen35 dense granite mellum kimi glm; do
             d="$RUNNER_TEMP/range-$c"
             "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
             for cuts in 2 1,2; do
               "$E" rangecheck "$d" --workers --cuts "$cuts" --prompt 96 --new 16 --chunk 32 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts)"; }
+              "$E" rangecheck "$d" --steps 8 --cuts "$cuts" --prompt 96 --chunk 64 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts, steps)"; }
             done
+            # (a prompt's chunk of 24 and of 64 tokens has kernels of its own at a level of block words only)
+            [ "$c" != granite ] || "$E" rangecheck "$d:linnet" --steps 8 --cuts 2 --prompt 96 --chunk 64 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/range.log"; failed="$failed $c(linnet, steps)"; }
             rm -rf "$d" "$RUNNER_TEMP/range.log"
           done
           [ -z "$failed" ] || { echo "the stages as worker processes differ from the whole model for:$failed"; exit 1; }
@@ -406,7 +457,7 @@ jobs:
             rm -rf "$d" "$RUNNER_TEMP/cluster.log"
           done
           [ -z "$failed" ] || { echo "the cluster's stages differ from the whole model for:$failed"; exit 1; }
-      - name: glyd cluster up on three machines through real engine processes (#200; up --machines 3 and two joins on loopback, each process's GPU sized so that the engine's planner cuts the model in three; random models of the Qwen3.5 layout without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model) the plan's cuts fit --machine's, the answer's tokens the whole model's in one process
+      - name: glyd cluster up on three machines through real engine processes (#200; up --machines 3 and two joins on loopback, each process's GPU sized so that the engine's planner cuts the model in three; random models of the Qwen3.5 layout without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model) the plan's cuts fit --machine's for eight sessions, the answer's tokens and those of eight requests at once the whole model's in one process
         if: matrix.part == 1
         run: |
           # (the test runs where STARLINGS_UP_ENGINE and STARLINGS_UP_MODEL are set, and prints its record: a run whose record does not say the tokens are equal fails; every case runs, the failed ones are named at the end)
@@ -415,13 +466,13 @@ jobs:
           for c in qwen35 qwen35moe kimi glm; do
             d="$RUNNER_TEMP/up-$c"
             "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
-            STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 \
+            STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 STARLINGS_UP_SESSIONS=8 \
               cargo test --locked -p starlings-cli --features test-backend --test daemon real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model -- --nocapture \
               > "$RUNNER_TEMP/up.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/up.log" || { tail -n 60 "$RUNNER_TEMP/up.log"; failed="$failed $c"; }
             rm -rf "$d" "$RUNNER_TEMP/up.log"
           done
           [ -z "$failed" ] || { echo "glyd cluster up on three machines differs from the whole model for:$failed"; exit 1; }
-      - name: glyd cluster at each level through real engine processes (#200; random models of the Qwen3.5 layout, the described layers without and with experts; the pipeline at kestrel, linnet, wren and penguin coded in two and three stages, linnet with two users at once; up and join on two machines at kestrel, linnet and wren, and at the level the planner chooses; starlings-cli tests/daemon.rs) the answer's tokens the same level's whole model's in one process
+      - name: glyd cluster at each level through real engine processes (#200; random models of the Qwen3.5 layout, the described layers without and with experts; the pipeline at kestrel, linnet, wren and penguin coded in two and three stages, linnet with eight users at once; up and join on two machines at kestrel, linnet and wren, and at the level the planner chooses; starlings-cli tests/daemon.rs) the answer's tokens the same level's whole model's in one process
         if: matrix.part == 2
         run: |
           # (every case runs, the failed ones are named at the end; a record that does not say the tokens are equal fails)
@@ -438,10 +489,10 @@ jobs:
                   > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:$layout($cuts)"; }
               done
             done
-            # (two users at once at a lossy level: each answer the same prompt's alone)
-            STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS=2 STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 STARLINGS_RANGE_LAYOUT=i5 STARLINGS_RANGE_SESSIONS=2 \
+            # (eight users at once at a lossy level: each answer the same prompt's alone, and the whole model's)
+            STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS=2 STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 STARLINGS_RANGE_LAYOUT=i5 STARLINGS_RANGE_SESSIONS=8 \
               cargo test --locked -p starlings-cli --features test-backend --test daemon real_pipeline_daemons_generate_through_two_stages_like_the_whole_model -- --nocapture \
-              > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"answers_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:i5(two users)"; }
+              > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"at_once_equal_to_whole":8' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:i5(eight users)"; }
             if [ "$c" = qwen35 ]; then
               for level in kestrel linnet wren auto; do
                 STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 STARLINGS_UP_MACHINES=2 STARLINGS_UP_LEVEL="$level" \
@@ -463,7 +514,7 @@ jobs:
             GLYD_ENGINE_STEP_TOKENS=64 "$E" usercheck "$c" --users 4 --level penguin
             GLYD_ENGINE_ONE_STEP=0 "$E" usercheck "$c" --users 4 --level penguin
             # (one sequence's logits by what its step holds beside it, against its row alone: what the other sequences hold changes nothing, and a step of 16 rows or fewer is the row's own
-            # pass bit for bit; in a larger one a row stays within its kind's bound, or picked other experts or pools and holds to the reference by its own picks. logits.rs roundcheck)
+            # pass bit for bit; in a larger one a row stays within its kind's bound, or picked other experts or pools and holds to the reference by its own picks. logits/rounds.rs)
             "$E" roundcheck "$c"
             # (and where every reply is to be the reply alone: decode steps of up to 64 sequences, not a bit of a row's logits differing from its row alone)
             GLYD_ENGINE_BATCH_PREFILL=0 "$E" roundcheck "$c"
@@ -505,10 +556,12 @@ jobs:
           # has it copied back: /stats kv_host stored and returned, the start a sequence that never lost a block finds, both replies the same passes' by hand. logits.rs keepcheck --kv-host)
           for c in gemma4 qwen35 dense kimi; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host; done
           for c in gemma4 qwen35; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host --kv12; done
+          # (one poor reading of the rate its copies go at, planted, does not turn the tier off: measured again in the middle of a reply, whose tokens and logits stay the same to the bit)
+          for c in gemma4 dense qwen35 lfm3 kimi qwen35moe; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --poor-rate; done
           # (and with several users at once: 4 conversations whose blocks leave the GPU for two long prompts and come back beside each other and beside a new request, steps launched ahead: each finds
           # all its last turn left, and every reply is the reply with the tier off, to the bit; bf16 and 12-bit pages, and with drafts, with recurrent states too. A wrong value in a layer group's block,
           # and wrong states, on the way back from the host are to be found. logits.rs users_from_host)
-          for c in dense gemma4 qwen35 kimi qwen35moe; do
+          for c in dense gemma4 qwen35 kimi qwen35moe lfm3; do
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1
             GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --kv12
           done
@@ -518,6 +571,9 @@ jobs:
           for c in gemma4 qwen35; do GLYD_ENGINE_KV_HOST_BUSY=1 GLYD_ENGINE_PAGES=96 "$E" usercheck "$c" --users 4 --kv-host-memory 1 --lookup; done
           # (a sliding window's blocks are written before they are read, where drafted conversations are cut back near their ends)
           for c in domynedge granite-swa; do "$E" usercheck "$c" --cut-back --users 2; done
+          # (a server gave its cache back and the GPU had no memory for it at the first try to have it again: once it has, a sequence's steps launch what they launched before, one graph each and not
+          # its kernels one by one, and the replies are the same to the bit. logits/remade.rs)
+          for c in dense qwen35 lfm3; do "$E" usercheck "$c" --remade; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, each its own thread, every pass's logits the
           # one-GPU run's bits, the long prompt's chunks queued through the stages; then 4 prompts at once through the scheduler on the stages, each sequence's rows its own
           # jobs, each reply the one-GPU reply alone, #614 #197. Held on one GPU; never run on several here)
@@ -566,7 +622,7 @@ jobs:
             rm -rf "$RUNNER_TEMP/tp-$c"
           done
           [ -z "$failed" ] || { echo "every layer across two places differs from one GPU for:$failed"; exit 1; }
-      - name: A row beside more than 16 others where a token picks its experts or its pools (random models made here; a row whose picks part from its row alone is held to the CPU reference taking the same picks; four row counts and one chunk size, every one of them at night; logits.rs roundcheck, logits/by_reference.rs)
+      - name: A row beside more than 16 others where a token picks its experts or its pools (random models made here; a row whose picks part from its row alone is held to the CPU reference taking the same picks; four row counts and one chunk size, every one of them at night; logits/rounds.rs, logits/by_reference.rs)
         if: matrix.part == 2 && inputs.scope == 'all'
         env:
           FORM: ${{ !inputs.nightly && '--short' || '' }}
@@ -642,6 +698,10 @@ jobs:
           "$E" nhrandom "$d/model"
           echo "4 12 6" > "$d/io/toy.txt"
           seq 1 12 > "$d/io/ids.txt"
+          # (a prompt's scan, every way the kernels have it, held to the recurrence in 64 bits; its last line is a planted mistake, which it has to see. This card takes
+          # the five launches by itself, so the one launch of other cards runs here alone, and in a whole model held to its reference's logits)
+          "$E" scancheck
+          GLYD_ENGINE_SCAN=one "$E" logitscheck nemotron-puzzle --fixtures glyd-engine/tests/logits
           "$E" nhtoy "$d/model" "$d/io"
           "$E" nhoffload "$d/model" "$d/io"
           # (the puzzle: layers of 16, 24 and 12 experts. 3 and 8 places are fewer than every layer's experts; 14 hold every expert of the layer of 12

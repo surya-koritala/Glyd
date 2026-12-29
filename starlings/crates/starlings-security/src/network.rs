@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub const MAX_ROUTES: usize = 4;
+pub const MAX_ROUTES: usize = 8;
 pub const POLICY: &str =
     "explicit-local-unicast; no DNS, auto-enrollment, router changes or public destinations";
 
@@ -44,7 +44,8 @@ pub fn validate_routes(routes: &[SocketAddr], source: Option<SocketAddr>) -> Res
     Ok(())
 }
 
-pub(crate) fn connect(
+/// A connection to `address`, from this machine's own `source` where one is named.
+pub fn connect(
     address: SocketAddr,
     source: Option<SocketAddr>,
     timeout: Duration,

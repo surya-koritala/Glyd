@@ -70,8 +70,9 @@ typedef hipStream_t cudaStream_t;
  * 25 from the experts' products splitting K by the layer's shape alone (an expert's whole rows and the layer's experts), never by the pairs a call holds:
  *    a pair's sum is the same whatever shares its call (other bits than 24's where a call of few pairs split K; the workspaces no larger);
  * 26 from the experts' products taking the step products for every call (the tiled GEMM, the rows kernel and Hopper's wgmma route where a development
- *    build's tuning variable asks): a pair's kernel no longer turns on how many tokens share its call (other bits than 25's for prompts). */
-#define GLYD_GPU_API_VERSION 26
+ *    build's tuning variable asks): a pair's kernel no longer turns on how many tokens share its call (other bits than 25's for prompts);
+ * 27 from glyd_gpu_kv_decode_bf16's cache on a 16-byte line, as glyd_gpu_kv_prefill_bf16's (4 bytes before). */
+#define GLYD_GPU_API_VERSION 27
 
 #ifdef __cplusplus
 extern "C" {
@@ -598,7 +599,7 @@ int glyd_gpu_kv_prefill(const uint16_t* q, int64_t q_stride, const uint16_t* key
                         const uint8_t* kbase, const uint8_t* vbase, const int32_t* block_table, int64_t H, int64_t G, int64_t D,
                         int64_t A, const uint8_t* escape, int64_t nchunks, const uint8_t* raw, int64_t nslabs, double scale,
                         int64_t round_scores, double softcap, const float* sinks, uint16_t* out, int64_t out_stride, cudaStream_t cs);
-/* glyd_gpu_kv_decode_from's attention with the keys and values in a bf16 cache in place of the pages: kc and vc [places][H][D] (4-byte aligned), token p of
+/* glyd_gpu_kv_decode_from's attention with the keys and values in a bf16 cache in place of the pages: kc and vc [places][H][D] (16-byte aligned), token p of
  * sequence b at block_table[b bt_stride + p / 16] * 16 + p % 16, or p modulo cap where block_table is null. D 128, 256 or 512. The same kernel, plan and merge
  * (with the same splits, ppc and floor): where the cache holds the values the pages hold, the outputs are glyd_gpu_kv_decode_from's bit for bit. */
 int glyd_gpu_kv_decode_bf16(const uint16_t* q, int64_t q_stride, const uint16_t* kc, const uint16_t* vc, const int32_t* block_table, int64_t bt_stride, int64_t cap,

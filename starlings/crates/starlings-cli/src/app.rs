@@ -60,6 +60,14 @@ pub(crate) fn host() -> Host {
     HOST.get().copied().unwrap_or(Host::STARLINGS)
 }
 
+/// A command on the cluster's models or keys as it is typed here.
+pub(crate) fn typed(words: &str) -> String {
+    match host().prefix.is_empty() {
+        true => format!("{} cluster {words}", host().name),
+        false => format!("{} {words}", host().name),
+    }
+}
+
 /// This program started again with the host's prefix: the words of a command follow.
 pub(crate) fn this_program() -> Result<Command, String> {
     let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
@@ -83,8 +91,9 @@ pub(crate) fn default_engine() -> Option<PathBuf> {
 /// meet: `join` with `--model` or `--from-first` is the two-machine `starlings join`, else it is `cluster join INVITATION`; `ls` is `cluster nodes`; words that
 /// already begin with `cluster` (this program calling itself) are left as they are.
 pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
-    const TOP: [&str; 9] = [
+    const TOP: [&str; 10] = [
         "up",
+        "status",
         "daemon",
         "doctor",
         "probe",
@@ -110,11 +119,14 @@ pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
     let Some(command) = args.get(at).map(|a| a.to_string_lossy().into_owned()) else {
         return out;
     };
-    let model = args.iter().any(|a| a == "--model" || a == "--from-first");
+    // (`join`, alone or with its options, finds the first machine; `join FILE` takes an invitation)
+    let finds = args
+        .get(at + 1)
+        .is_none_or(|a| a.to_string_lossy().starts_with("--"));
     // (`cluster ...` is already the Starlings shape: this program's own calls of itself, `glyd cluster cluster status`)
     let top = TOP.contains(&command.as_str())
         || command == "cluster"
-        || (command == "join" && model)
+        || (command == "join" && finds)
         || matches!(command.as_str(), "--help" | "-h" | "--version" | "-V");
     if command == "ls" {
         out[at] = "nodes".into();
@@ -283,6 +295,8 @@ pub fn run(host: Host, args: Vec<OsString>) -> ExitCode {
         #[cfg(feature = "test-backend")]
         [arg, ..] if arg == "fit" => starlings_adapters::partial::fixture::fit(),
         #[cfg(feature = "test-backend")]
+        [arg, ..] if arg == "backend" => starlings_adapters::partial::fixture::backend(),
+        #[cfg(feature = "test-backend")]
         [arg, ..] if arg == "fixture-service" => {
             starlings_adapters::service::fixture::run();
         }
@@ -367,12 +381,23 @@ pub(crate) fn help() {
     println!("Run a model across two GPUs (docs/beta.md):");
     println!("  starlings up --model glyd/Qwen3.8-27B-linnet              one machine");
     println!("  starlings up --model glyd/Qwen3.8-27B-linnet --machines 2  first of two machines");
-    println!("  starlings join --model glyd/Qwen3.8-27B-linnet            second machine");
     println!(
-        "  starlings join --from-first                               or: it takes the model's files from the first"
+        "  starlings join                                            second machine: it finds the first, and both show the same words"
     );
     println!(
-        "  (options: --ctx N --sessions 1|2 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
+        "  starlings join --at 192.168.1.10                          or: the first machine's address, where it is not found"
+    );
+    println!(
+        "  starlings join --model glyd/Qwen3.8-27B-linnet            or: with this copy of the model (none: its own, or the first machine's files)"
+    );
+    println!(
+        "  starlings status                                          on any of them: the machines, what each holds and does (--json)"
+    );
+    println!(
+        "  starlings leave                                           on a machine that joined: it leaves the cluster"
+    );
+    println!(
+        "  (options: --cluster NAME --no-announce --ctx N --sessions 1-16 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();
     println!("Usage: starlings [--help | --version | doctor | probe CACHE_DIRECTORY]");
@@ -389,6 +414,15 @@ pub(crate) fn help() {
     );
     println!(
         "Cluster plan: cluster publish-plan PRIVATE_FILE | pipeline PRIVATE_CONFIG --approve DIGEST (coordinator; the plan of the pipeline it serves) | await-plan REVISION_HELD (a joined worker, before its daemon runs)"
+    );
+    println!(
+        "Several models: cluster stage PRIVATE_CONFIG --approve DIGEST | stage-end MODEL_DIGEST | stages (a worker's running daemon; one stage of each model) | pipeline PRIVATE_CONFIG --approve DIGEST --beside | pipeline-end MODEL_DIGEST | pipelines (the coordinator's)"
+    );
+    println!(
+        "Models that come and go (the machine that coordinates): run MODEL[:LEVEL] [--ctx N] [--sessions N] [--drafts N] [--on 2,3] [--fetch] | stop MODEL|ID | resume MODEL|ID | ps [--json] | key MODEL|ID (a key for that model alone) | widen-key [--yes]"
+    );
+    println!(
+        "A model's files on each machine (the machine that coordinates): fetch MODEL [--on 2,3] | cancel MODEL | delete MODEL [--on 2,3] [--yes]"
     );
     println!("Advisory placement: plan preview INPUT_JSON (no reservations or execution)");
     println!(
@@ -413,6 +447,9 @@ pub(crate) fn help() {
     );
     println!("Service state: cluster service (readiness, retained pin and process-group cleanup)");
     println!("Token activation snapshot: cluster token-status PRIVATE_TOKEN (no secret output)");
+    println!(
+        "A token that is still good, for longer: cluster renew-token PRIVATE_TOKEN SECONDS (1 to 3600 from now)"
+    );
     println!(
         "Inactive descriptor export: service template NEW_PRIVATE_DIRECTORY (no install or start)"
     );
@@ -448,7 +485,7 @@ pub(crate) fn help() {
     );
     println!("Resource diagnostics: cluster resources NODE (coordinator only)");
     println!(
-        "Cluster: init [--listen IP:PORT ...] | invite worker|client FILE [--via IP:PORT] | invite-status FILE | prepare FILE | approve NODE FINGERPRINT | join FILE [--via IP:PORT] | routes IP:PORT ... [--source IP:0] | discover --interface LOCAL_IPV4 | status | nodes | topology | drain | stop | leave | revoke NODE"
+        "Cluster: init [--listen IP:PORT ...] | invite worker|client FILE [--via IP:PORT] | invite-status FILE | prepare FILE | approve NODE FINGERPRINT | join FILE [--via IP:PORT] | routes IP:PORT ... [--source IP:0] [--at IP] | listen IP:PORT | discover --interface LOCAL_IPV4 | status | nodes | topology | drain | stop | leave | revoke NODE"
     );
     #[cfg(feature = "test-backend")]
     println!("Development only: fake-smoke | simulate (simulation, no model execution)");
@@ -477,6 +514,9 @@ mod tests {
             "up --model glyd/M --machines 2",
             "join --model glyd/M",
             "join --from-first --yes",
+            "join",
+            "join --cluster den --at 192.168.1.10",
+            "--state-dir /s join",
             "daemon --mdns 10.0.0.2",
             "probe /tmp/cache",
             "plan preview in.json",

@@ -5,6 +5,8 @@ use crate::runtime::config::ModelConfig;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+pub mod turns;
+
 /// The bytes of a piece a long text's tokens are counted in (`Tok::within_most`).
 const PIECE: usize = 64 << 10;
 
@@ -45,6 +47,8 @@ pub struct Tok {
     segmented: bool,
     /// The tokenizer with no added tokens (`encode_text`), made at the first ask.
     plain: std::sync::OnceLock<Option<Tokenizer>>,
+    /// The pieces of the chats' prompts read before (`encode_turns`).
+    turns: turns::Turns,
 }
 
 impl Tok {
@@ -106,6 +110,7 @@ impl Tok {
             specials: std::sync::OnceLock::new(),
             segmented,
             plain: std::sync::OnceLock::new(),
+            turns: Default::default(),
         })
     }
 
@@ -143,6 +148,15 @@ impl Tok {
             (end.starts_with(name.as_str()) && !c.writes_within_turn(name)).then_some(first)
         });
         out.extend(turn.filter(|t| !out.contains(t)));
+        out
+    }
+
+    /// Every token a reply ends at: the model's own (its config's and its tokenizer's) and the chat template's end of a turn (`turn_ends`), each once.
+    pub fn ends(&self, chat: Option<&crate::chat::Chat>) -> Vec<u32> {
+        let mut out = self.ends.clone();
+        out.extend(self.turn_ends(chat));
+        out.sort_unstable();
+        out.dedup();
         out
     }
 

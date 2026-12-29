@@ -58,7 +58,10 @@ These are exit 3 unless noted. The message says what to do; the usual ones:
 | `... runs on the CPU backend (no GPU was found)` (not a refusal) | No GPU here: the model runs on the CPU, slowly. | Expected on a machine without a GPU, and on a Mac for a model its GPU does not run yet, which `glyd fit MODEL` explains ([Install](install.md#no-gpu-the-cpu-backend)). A small model; `glyd fit MODEL` says whether it fits the memory. |
 | `X does not fit this computer's memory: it needs ...` | The plan of the CPU backend, or of a Mac's GPU: weights, keys and values and the margin for the system are more than is free. | A smaller model, less `--context`, fewer `--users`, or `--host-margin GIB` to keep less for the system. |
 | `X at the hummingbird level on the CPU: the CPU backend runs penguin, kestrel, linnet and wren` | Hummingbird's experts are read by the GPU's kernels alone. | Run another level on the CPU (`glyd run MODEL:wren --device cpu`), or hummingbird on an NVIDIA GPU. |
-| `AMD GPUs run in development builds only (GLYD_HIP=1)` | AMD is a development build. | `GLYD_HIP=1 cargo build --release -p glyd-engine`. |
+| `this build of Glyd has no kernels for AMD GPUs` | A release from before AMD's kernels were in it, or a build of your own without them. | `glyd update`; from source, `GLYD_HIP=1 cargo build --release -p glyd --features engine`. |
+| `an AMD GPU that this user may not open (/dev/kfd)` | Linux gives the GPU's compute part to the groups `render` and `video`. | `sudo usermod -aG render,video "$USER"`, then sign out and in again. |
+| `an AMD GPU, but AMD's runtime (HIP) is not here` | It could not be downloaded, or the program has not been started since the card was put in. | `glyd backend fetch`, which needs no administrator rights ([AMD's runtime](https://github.com/surya-koritala/Glyd/blob/main/docs/backends.md#amds-runtime)). |
+| `an AMD GPU, but this program was not given it (/dev/kfd is not here)` | A container without the GPU. | `docker run --device /dev/kfd --device /dev/dri ...`. |
 | `Apple GPUs are not supported yet` | A plan for a preset with an Apple GPU, or a machine file that mixes Apple GPUs with others (`--machine`). | On a Mac itself `glyd run` and `glyd serve` use the Metal backend; a machine file of Apple GPUs alone (a cluster of Macs, as `glyd cluster` writes it) is planned as one Metal stage a Mac. |
 | `glyd service` says its port is in use, and names the program | Something else has the service's port. The service never moves to another port. | Stop that program, or `glyd service --port N`; `glyd ps`, `stop` and `run` read `--port N` or `GLYD_SERVICE_PORT=N`. |
 | `port 8000 is in use by another program` (exit 1) | You gave `--port` and something else has it. | Another port, `--port 8001`. Without `--port` the server takes the next free port up to 8020. |
@@ -72,6 +75,8 @@ A model with tables read by rows (Qwen 4's n-gram tables and its embedding: 42 G
 start says so: "Its tables read by rows (39.1 GiB) are read into the computer's memory behind the start". `top` then shows them as the server's memory (RES, and
 SHR beside it). They are file pages: `free` still counts them as `available`, and the system hands them to any program that asks for memory; the server then
 reads its rows from the disk again. To keep more memory out of their reach, raise the margin: `glyd serve MODEL --host-margin 32` (GiB).
+Where the GPU has room left once the context, the users and the guesses have theirs, the embedding is on the GPU and not among those tables: `glyd fit MODEL` says so,
+with the bytes it takes there. Nothing is given up for it.
 
 ## The first minutes of a server on a cloud volume are slower
 

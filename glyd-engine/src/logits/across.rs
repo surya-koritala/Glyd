@@ -6,7 +6,8 @@
 //! router or an indexer then picks otherwise at a near tie, and from there the readings compute different sums. So neither is held to the other: each is held to the CPU's f32 reference on its
 //! own picks (`by_reference`), whether or not the two lie within the kind's bound of each other. At a level that loses no bit alone: the reference reads the release's own values.
 
-use super::{by_reference::ByReference, dyn_opts, fill, hist, level_layout, load_dyn, room, routers_of, Ch, DynOpts, Kept, BESIDE_KL};
+use super::by_reference::{ByReference, Kept};
+use super::{dyn_opts, fill, hist, level_layout, load_dyn, room, routers_of, Ch, DynOpts, BESIDE_KL};
 use crate::ffi::{err, Result};
 use crate::sched::{ModelStep, Row};
 use std::path::Path;

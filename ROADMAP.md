@@ -1,6 +1,6 @@
 # Roadmap
 
-Milestones in execution order. A milestone is not a version: releases are numbered as they ship (v0.36.x, v0.37.0 and on), and a milestone is done when its issues are. 1.0.0 is a long way off and no milestone promises it. Tracks within a milestone run in parallel. Each milestone ends on a gate measured on real hardware, with the result committed under `benchmarks/`. GPU checks run on one 16 GB card (an RTX 4080 SUPER); a model larger than that card rests on code parity with the reference engines and on small random models of its layout in the GPU job. Model families are the ones with a release in the last six months. Design: [docs/architecture.md](docs/architecture.md) · Runtime RFC: [docs/design/runtime.md](docs/design/runtime.md) · Hardware budget: [docs/hardware-plan.md](docs/hardware-plan.md). Every item is a GitHub issue with tasks, acceptance criteria, test hardware and dependencies, under its milestone's epic; the epics are tracked in [#118](https://github.com/surya-koritala/Glyd/issues/118). Checkboxes and the table match GitHub on 2026-12-22; the table counts each milestone's issues, with the open ones in brackets.
+Milestones in execution order. A milestone is not a version: releases are numbered as they ship (v0.36.x, v0.37.0 and on), and a milestone is done when its issues are. No 1.0.0 is planned. Tracks within a milestone run in parallel. Each milestone ends on a gate measured on real hardware, with the result committed under `benchmarks/`. GPU checks run on one 16 GB card (an RTX 4080 SUPER); a model larger than that card rests on code parity with the reference engines and on small random models of its layout in the GPU job. Model families are the ones with a release in the last six months. Design: [docs/architecture.md](docs/architecture.md) · Runtime RFC: [docs/design/runtime.md](docs/design/runtime.md) · Hardware budget: [docs/hardware-plan.md](docs/hardware-plan.md). Every item is a GitHub issue with tasks, acceptance criteria, test hardware and dependencies, under its milestone's epic; the epics are tracked in [#118](https://github.com/surya-koritala/Glyd/issues/118). Checkboxes and the table match GitHub on 2026-12-22; the table counts each milestone's issues, with the open ones in brackets.
 
 | Shipped in | Milestone | Epic | Issues (open) | Focus |
 | :--- | :--- | :--- | ---: | :--- |
@@ -12,7 +12,7 @@ Milestones in execution order. A milestone is not a version: releases are number
 | v0.38.0 to v0.43.0 | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 23 (0) | macOS/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
 | in progress (Turing and the packages of kernels released; AMD built from source, run in an emulator only) | [M5b AMD ROCm and older NVIDIA](https://github.com/surya-koritala/Glyd/milestone/9) | [#445](https://github.com/surya-koritala/Glyd/issues/445) | 8 (5) | HIP device layer (`R1b`), warp/fragment portability (`V0`), RDNA 3/4, Strix Halo, MI300X, AMD libs (`V8b`), Turing (`V5`), dynamic backend bundles |
 | in progress (Helm chart, TLS, watchdog, batch runner, SBOMs released) | [M6 Stable and operable](https://github.com/surya-koritala/Glyd/milestone/7) | [#125](https://github.com/surya-koritala/Glyd/issues/125) | 36 (3) | Stable CLI/API/packs, Helm/LWS, `llm-d`/GAIE/Dynamo/SMG, deterministic mode, SBOM, published vLLM/SGLang comparison |
-| after 1.0 | [Later: datacenter scale](https://github.com/surya-koritala/Glyd/milestone/8) | [#210](https://github.com/surya-koritala/Glyd/issues/210) | 21 (21) | P/D disaggregation, NIXL RDMA, wide EP/NVL72, custom compressed `tcgen05`, RL weight updates, Vulkan, MCP |
+| later | [Later: datacenter scale](https://github.com/surya-koritala/Glyd/milestone/8) | [#210](https://github.com/surya-koritala/Glyd/issues/210) | 21 (21) | P/D disaggregation, NIXL RDMA, wide EP/NVL72, custom compressed `tcgen05`, RL weight updates, Vulkan, MCP |
 | not set | [Optimization: performance across families](https://github.com/surya-koritala/Glyd/milestone/10) | none | 52 (52) | Speed and memory tuning once the families run: kernels, CUDA graphs, kernel libraries, measured rates, published benchmarks |
 | after the speed work | [Open-source ecosystem](https://github.com/surya-koritala/Glyd/milestone/12) | [#1678](https://github.com/surya-koritala/Glyd/issues/1678) | 10 (10) | Coding agents, chat apps, frameworks, gateways, evaluation harnesses and fine-tuned models proven end to end; a public table made from the runs; moving to Glyd |
 
@@ -24,7 +24,7 @@ Glyd's goal is one unified, zero-Python Rust inference engine from an 8 GB lapto
 2. **Pull CUDA `R1a` (#134) and NVIDIA `V8a` (#255) into M2.** A unified 8 GB → datacenter engine depends on a **split execution bottom**: own custom fused kernels for compressed weights (`mma`/`mma12`, lossy tiers, Hummingbird), 12-bit lossless KV, and async MoE streaming; delegate compute-bound dense prefill, long-context paged attention, and native FP8/NVFP4/`sm_100` GEMMs to proven Apache-2.0/MIT/BSD libraries (CUTLASS, FlashInfer, cuBLASLt, Marlin). Pulling `R1a` and `V8a` into M2 prevents writing throwaway kernels during M2/M3 and ensures M6's B200 comparison does not pit `mma.sync` against `tcgen05`. (The device seam shipped with M2; `R1a`'s remaining speed check and all of `V8a` are now under [Optimization](#optimization-performance-across-families).) Meanwhile, `#230`'s MLX spike validates the cross-vendor `Backend` seam before any CUDA assumptions harden.
 3. **Keep M3 focused on the consumer adoption launch.** The model families of the last six months, canonical GGUF quants, quantized safetensors, long context (>40K for coding agents), Ibis folded into `glyd run`, installers, the coding-agent kit (`P25`), and the `plan.rs` web calculator (`P26`). v0.36.0 and v0.36.1 shipped the first part of it; the rest is listed open below. Secondary modalities/features (Vision, Embeddings, Batched LoRA, general Spec Decode, macOS builds) live in M5a so M3 ships cleanly and fast.
 4. **Ship M4 (NVIDIA multi-GPU/cluster) ahead of M5a (Apple/CPU) and M5b (AMD/Turing).** 95%+ of rentable CI and datacenter GPUs are NVIDIA, whereas 4 target AMD GPUs have zero rentals on Lambda, AWS or Vast.ai ([docs/hardware-plan.md](docs/hardware-plan.md)). Shipping M4 right after M3 proves the full 8 GB → 8× H100 vision months earlier instead of stalling on unrentable hardware.
-5. **Split Apple/CPU (`M5a`) from AMD/Turing (`M5b`).** Most developers test on Apple Silicon laptops and deploy to Linux/NVIDIA servers, so `M4 + M5a` covers ~90%+ of real users. `M5b` can advance in parallel as AMD hardware access or contributors arrive, without blocking `v1.0.0`.
+5. **Split Apple/CPU (`M5a`) from AMD/Turing (`M5b`).** Most developers test on Apple Silicon laptops and deploy to Linux/NVIDIA servers, so `M4 + M5a` covers ~90%+ of real users. `M5b` can advance in parallel as AMD hardware access or contributors arrive, without blocking the others.
 
 ### Rules for agents working on this repository
 
@@ -35,15 +35,18 @@ Glyd's goal is one unified, zero-Python Rust inference engine from an 8 GB lapto
 - **Real hardware gates only.** Never check off a `needs-gpu` acceptance criterion from a compile-only or mocked test; commit measured results under `benchmarks/`. GPU checks run on one 16 GB card; a model that does not fit it is held to code parity with the reference engines, and its hardware boxes stay open.
 - **Keep docs and GitHub in sync.** When closing an issue, update the epic checklist and this file in the same PR.
 
-## Where it stands (v0.43.0, 2026-12-23)
+## Where it stands (v0.45.0, 2026-12-29)
 
 Released and not there yet are listed apart. What has only run on one GPU, or never on real hardware, says so.
 
-**Released: v0.43.0** (2026-12-23; v0.42.0 on 2026-12-22, v0.41.0 on 2026-12-21, v0.40.0 and v0.39.0 on 2026-12-10, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
-- One program and no Python on any path. Installers for Linux (x86_64, aarch64) and Windows x86_64 (preview), PyPI, Homebrew, Docker images;
-  `glyd update` and uninstall. The installers put a small program in place and fetch the one package of GPU kernels this computer's GPU takes. An icon
-  in the menu bar or the system tray (`glyd tray`). On a Mac with Apple silicon dense models run on the Apple GPU; other models there, and a Linux machine with no
-  GPU, use the CPU backend (correct and slow).
+**Released: v0.45.0** (2026-12-29; v0.44.1 on 2026-12-29, v0.44.0 on 2026-12-28, v0.43.0 on 2026-12-23, v0.42.0 on 2026-12-22, v0.41.0 on 2026-12-21, v0.40.0 and v0.39.0 on 2026-12-10, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
+- One program and no Python on any path. One line installs it on Linux (x86_64, aarch64), Windows x86_64 and a Mac, offers a model that fits the computer
+  and opens a chat; PyPI, Homebrew, Docker images; `glyd update` and uninstall. The installers put a small program in place and fetch the one package of GPU
+  kernels this computer's GPU takes. An icon in the menu bar or the system tray (`glyd tray`).
+- Glyd Code (`glyd code`): a coding agent on a model of this computer, in the terminal or on a page of the browser, our own build of OpenCode (MIT; not made by
+  or affiliated with the OpenCode team).
+- On a Mac with Apple silicon most families' text models run on the Apple GPU, at penguin, kestrel, linnet and wren and for several users at once; the others there,
+  and a Linux machine with no GPU, use the CPU backend (correct and slow).
 - Model families, not single models: the README's table has 38 families, all on one executor from a description of layer kinds. Glyd follows the
   families released in the last six months; a model no builder knows is read from its own files where its layers are plain ones, and a
   daily check lists new releases and what each needs.
@@ -64,11 +67,12 @@ Released and not there yet are listed apart. What has only run on one GPU, or ne
   computer's memory, and a server that gives its GPU memory back when idle; gRPC for routers; HTTPS, a Unix socket, a step watchdog, and a runner of batch files.
 - Operating: a Helm chart (one GPU node has run it; the autoscaler and several replicas have not), Prometheus metrics with a dashboard and
   alerts, traces, and SBOMs in SPDX and CycloneDX. `glyd cluster` (one model over several machines, Macs and NVIDIA together
-  for some) goes on when a machine is lost, and is experimental: it is slow.
+  for some) goes on when a machine is lost, takes a machine in after both screens showed the same words, and answers on every machine what `glyd serve` answers.
+  It is experimental: it is slow, and its newest pieces have run on one computer alone.
 - For other programs: a Rust API and a C library (`glyd-engine-c`, ABI 1).
 - Hardware: NVIDIA Turing to Blackwell on Linux x86_64, driver R535 or newer; run on the 40 series, A10G, L4, T4 and an RTX PRO 4500 Blackwell; the packages
   for Hopper have not run on their GPU; Linux aarch64 run on a T4G; Windows x86_64 in preview;
-  AMD RDNA 3 and 4 and the MI300 series as a development build (`GLYD_HIP=1`), run in an emulator and on no card; Apple silicon by Metal for dense models at penguin;
+  AMD's Radeon RX 6000, 7000 and 9000 and the MI300 series as a preview, run on one small GPU inside a Ryzen and on no card; Apple silicon by Metal;
   other models there, and CPU-only machines, on the CPU backend.
 - Proof: real releases are checked on one RTX 4080 SUPER (16 GB) and an L4 (24 GB), with the records under `benchmarks/gpu/`; larger models rest
   on code parity with the reference engines and on small random models of their layouts in the GPU job. An end-to-end audit as a user runs
@@ -82,8 +86,8 @@ vLLM and Python.
 **Not there yet**: quantized GGUF files and AWQ, GPTQ and NVFP4 checkpoints run from their own packed codes on the GPU (they are decoded to
 16-bit weights at load); GPUs with NVLink or peer access, and more than four in a machine, run on real hardware (#194, #195); a cluster
 that is fast; the largest recent releases loaded (described and planned only);
-video; a fast CPU path; the lossy levels on Metal; AMD releases; code-signing certificates for Windows and macOS
-(#223); a published speed comparison with the other engines (the bar for 1.0.0, #845: speed work starts after the features).
+video; a fast CPU path; images on Metal; AMD releases run on a graphics card; code-signing certificates for Windows and macOS
+(#223); a published speed comparison with the other engines (#845).
 
 ---
 
@@ -354,7 +358,7 @@ Gate: Apple M1 and M4 (unified memory) and CPU x86_64/arm64 pass KL thresholds a
 
 Extend the unified runtime to AMD GPUs (RDNA 3/4, Strix Halo, CDNA 3/4 MI300X/MI325X/MI355X) and older NVIDIA Turing (`sm_75`), through the HIP device layer (`R1b`), warp/fragment kernel portability (`V0`), AMD kernel library delegation (`V8b`: hipBLASLt, aiter, composable_kernel), and dynamic vendor backend downloads (`P7b`).
 
-**Why split into its own track / Agent rules:** [docs/hardware-plan.md](docs/hardware-plan.md) records zero rentals on Lambda, AWS or Vast.ai for RX 7900 XTX, RX 9070 XT, Strix Halo or MI300X. Splitting M5b lets AMD progress in parallel as hardware access or contributors join without blocking M4, M5a or NVIDIA 1.0. Never mark AMD/Turing acceptance criteria complete from compile-only checks — real hardware KL and `glyd bench` records are mandatory. Keep `V0` zero-overhead on CUDA.
+**Why split into its own track / Agent rules:** [docs/hardware-plan.md](docs/hardware-plan.md) records zero rentals on Lambda, AWS or Vast.ai for RX 7900 XTX, RX 9070 XT, Strix Halo or MI300X. Splitting M5b lets AMD progress in parallel as hardware access or contributors join without blocking the others. Never mark AMD/Turing acceptance criteria complete from compile-only checks — real hardware KL and `glyd bench` records are mandatory. Keep `V0` zero-overhead on CUDA.
 
 - [ ] R1b HIP device layer over the backend seam ([#446](https://github.com/surya-koritala/Glyd/issues/446))
 - [ ] P7b Small core that downloads its backend ([#160](https://github.com/surya-koritala/Glyd/issues/160))
@@ -372,16 +376,16 @@ Gate: Per device (NVIDIA T4; AMD RX 7900 XTX, RX 9070 XT, Strix Halo, MI300X), t
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/7) · [Epic #125](https://github.com/surya-koritala/Glyd/issues/125)
 
-1.0 commits to stable CLI, HTTP APIs, token-level engine API, library API and pack formats, with operations (Helm, LeaderWorkerSet, dashboards), router integration (`llm-d`, Gateway API inference extension, Dynamo, SMG), a deterministic batch-invariant mode, supply-chain security (SBOM, provenance, reproducible builds), and a published comparison with vLLM and SGLang.
+M6 commits to a stable CLI, HTTP APIs, token-level engine API, library API and pack formats, with operations (Helm, LeaderWorkerSet, dashboards), router integration (`llm-d`, Gateway API inference extension, Dynamo, SMG), a deterministic batch-invariant mode, supply-chain security (SBOM, provenance, reproducible builds), and a published comparison with vLLM and SGLang.
 
 **Why here / Agent rules:**
-- **Blackwell B200 rule (`#208` vs `#192`):** Never publish a B200 (`sm_100`) comparison against vLLM/SGLang running `mma.sync` against their native `tcgen05` kernels. Standard `sm_100` dense prefill and FP8/NVFP4 GEMMs MUST run via CUTLASS/FlashInfer (`V8a`, #255) before benchmarking B200; if `sm_100` library support is not ready at 1.0 freeze, gate M6 on H100/H200 + RTX 5090 (`sm_120`) and publish B200 once `V8a`/`V7` lands.
-- **AMD non-blocking rule:** MI300X comparisons publish when M5b (`V2`, #185) lands and do not block NVIDIA 1.0.
+- **Blackwell B200 rule (`#208` vs `#192`):** Never publish a B200 (`sm_100`) comparison against vLLM/SGLang running `mma.sync` against their native `tcgen05` kernels. Standard `sm_100` dense prefill and FP8/NVFP4 GEMMs MUST run via CUTLASS/FlashInfer (`V8a`, #255) before benchmarking B200; if `sm_100` library support is not ready, gate M6 on H100/H200 + RTX 5090 (`sm_120`) and publish B200 once `V8a`/`V7` lands.
+- **AMD non-blocking rule:** MI300X comparisons publish when M5b (`V2`, #185) lands and do not block it.
 
 - [ ] D2 Integrate with KV-aware routers: llm-d, Gateway API, SMG ([#203](https://github.com/surya-koritala/Glyd/issues/203))
 - [x] D5 Deterministic, batch-invariant mode ([#206](https://github.com/surya-koritala/Glyd/issues/206))
 - [ ] D7 Published comparison with vLLM and SGLang, per quality tier ([#208](https://github.com/surya-koritala/Glyd/issues/208))
-- [ ] D8 1.0 stability: CLI, API and pack formats ([#209](https://github.com/surya-koritala/Glyd/issues/209))
+- [ ] D8 Stability: CLI, API and pack formats ([#209](https://github.com/surya-koritala/Glyd/issues/209))
 - [ ] D3b Helm, LeaderWorkerSet, images and dashboards ([#258](https://github.com/surya-koritala/Glyd/issues/258))
 - [x] D6b SBOM, provenance level and reproducible builds ([#259](https://github.com/surya-koritala/Glyd/issues/259))
 - [ ] D9 Token-level engine API for Dynamo and SMG ([#260](https://github.com/surya-koritala/Glyd/issues/260))
@@ -402,13 +406,13 @@ Gate: A documented stable surface with CI compatibility checks; `llm-d` routes t
 
 ---
 
-## Later: datacenter scale (after 1.0)
+## Later: datacenter scale
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/8) · [Epic #210](https://github.com/surya-koritala/Glyd/issues/210)
 
 Work deferred until the single-node server and small clusters are adopted: prefill/decode disaggregation with compressed KV transfer, NIXL RDMA KV transport, wide expert parallelism and NVL72, RL weight updates, custom `tcgen05` kernels for Glyd's compressed weight formats (standard `sm_100` dense/FP8/NVFP4 GEMMs are delegated via `V8a` #255), a Vulkan fallback, and an MCP wrapper.
 
-**Agent rules:** Do not start these issues before v1.0.0 unless explicitly prioritized; preserve clean extension hooks in M2–M6 (128-bit content-addressed blocks, `KvTransport`, `Collective`, deterministic mode).
+**Agent rules:** Preserve clean extension hooks in M2–M6 (128-bit content-addressed blocks, `KvTransport`, `Collective`, deterministic mode).
 
 - [ ] P5d MCP server for any model ([#157](https://github.com/surya-koritala/Glyd/issues/157))
 - [ ] V6 A fallback for other GPUs ([#191](https://github.com/surya-koritala/Glyd/issues/191))
@@ -425,7 +429,7 @@ Work deferred until the single-node server and small clusters are adopted: prefi
 - [ ] Snapshot and restore of a loaded server ([#601](https://github.com/surya-koritala/Glyd/issues/601))
 - [ ] Text diffusion language models ([#639](https://github.com/surya-koritala/Glyd/issues/639))
 
-Revisited after 1.0, by demand.
+Taken up by demand.
 
 ## Optimization: performance across families
 

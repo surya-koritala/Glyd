@@ -19,9 +19,6 @@ use glyd_gpu::json::{self, Value};
 use glyd_gpu::safetensors::Checkpoint;
 use std::path::Path;
 
-/// 64-row groups of the embedding decoded at once for a prompt chunk.
-pub(crate) const EMBED_GROUPS: usize = 32;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KindG4 {
     Sliding,
@@ -574,9 +571,12 @@ fn split_of(a: &crate::args::Args, dir: &Path, desc: crate::dynamic::ModelDesc, 
 fn load_dyn(dir: &Path, ctx: usize, chunk: usize, graph: bool, layout: Option<Layout>, draft: Option<(&Path, usize)>) -> Result<crate::dynamic::Dyn> {
     let c = ConfigG4::load(dir)?;
     let spec = match draft {
-        Some((d, k)) => {
-            Some(crate::dynamic::DraftSpec { dir: d, desc: crate::dynamic::gemma4::describe_draft(&ConfigG4::load_for(d, true)?, &c), k, experts: None })
-        }
+        Some((d, k)) => Some(crate::dynamic::DraftSpec {
+            dir: d,
+            desc: crate::dynamic::gemma4::describe_draft(&crate::dynamic::gemma4::draft_config(d, &c)?, &c),
+            k,
+            experts: None,
+        }),
         None => None,
     };
     crate::dynamic::Dyn::new(
@@ -584,7 +584,7 @@ fn load_dyn(dir: &Path, ctx: usize, chunk: usize, graph: bool, layout: Option<La
         &ModelConfig::load(dir)?,
         crate::dynamic::gemma4::lowered(dir, &c)?,
         spec,
-        &crate::dynamic::Opts { ctx, chunk, graph, device: 0, layout },
+        &crate::dynamic::Opts { ctx, chunk, part: 0, graph, device: 0, layout },
     )
 }
 
@@ -605,7 +605,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let graph = !a.has("no-graph") && !prof;
     let mut e: Box<dyn Pass> = if a.flag("split").is_some() {
         let c = ConfigG4::load(dir)?;
-        let so = crate::dynamic::Opts { ctx, chunk, graph, device: 0, layout };
+        let so = crate::dynamic::Opts { ctx, chunk, part: 0, graph, device: 0, layout };
         let sp = split_of(a, dir, crate::dynamic::gemma4::lowered(dir, &c)?, &so)?.expect("--split given");
         eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), sp.describe());
         Box::new(sp)

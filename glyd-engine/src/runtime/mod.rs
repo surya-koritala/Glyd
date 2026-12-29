@@ -14,6 +14,7 @@ pub mod cuda;
 pub mod describe;
 #[cfg(test)]
 pub(crate) mod describe_tests;
+pub mod drafter;
 pub mod generic;
 pub mod kinds;
 pub mod metal;

@@ -31,7 +31,7 @@ pub struct Cfg {
     pub lead: String,
     /// A family's own markup (Kimi-K3's tags, Gemma 4's), read as the other models' replies are (`reader::Reader`).
     pub reader: Option<crate::reader::ReaderKind>,
-    /// The marks of the thinking the split reads (the row's: `tools::Row::split_marks`); None: `<think>` and `</think>`.
+    /// The marks of the thinking the split reads (the row's: `tools::Row::split_marks`); None: `<think>` and `</think>`. A reader's text has the reader's.
     pub marks: Option<(String, String)>,
     /// The marks that are special tokens of the model's, read by their ids (`tools::Marks`): the reader, the thinking's split and the stop strings take each as a
     /// character of its own, which the client is sent as the mark's name (or as nothing, where the text leaves out the special tokens).
@@ -162,12 +162,16 @@ impl Choice {
             tool = Some(ts);
         }
         let hide = |t: &str| cfg.by_id.hide(t);
-        let stops: Vec<String> = cfg.stops.iter().map(|s| hide(s)).collect();
+        let mut stops: Vec<String> = cfg.stops.iter().map(|s| hide(s)).collect();
+        if cfg.reader.is_some() {
+            stops = crate::reader::stops(&stops);
+        }
         let mut c = Choice {
             stream,
             stops: Stops::new(&stops).including(cfg.include_stop),
             ends: Stops::new(&cfg.ends.iter().map(|s| hide(s)).collect::<Vec<String>>()),
             split: match &cfg.marks {
+                _ if cfg.reader.is_some() => Splitter::read(),
                 Some((open, close)) => Splitter::with_marks(cfg.in_thinking, &hide(open), &hide(close)),
                 None => Splitter::new(cfg.in_thinking),
             },
@@ -190,9 +194,14 @@ impl Choice {
         c
     }
 
-    /// Text of the reader's (its marks read by their ids as their characters) as the client is sent it.
+    /// Text of the reader's (its marks read by their ids as their characters) as the client is sent it: the thinking's marks by their names, where the reply is
+    /// not split (a plain completion's).
     fn shown(&self, t: &str) -> String {
-        self.cfg.by_id.show(t, !self.cfg.skip_special)
+        let t = self.cfg.by_id.show(t, !self.cfg.skip_special);
+        if self.cfg.reader.is_some() {
+            return crate::reader::named(&t);
+        }
+        t
     }
 
     /// An event of the tool stream into a delta: text is content, a call is a call (the first only, where the request has no parallel calls).
@@ -349,7 +358,7 @@ impl Choice {
         }
         // the end-of-sequence token is not in the reply's text and is one of its tokens
         let tokens = self.tokens + (finish == Finish::Stop && !self.stops.hit) as usize;
-        let stop = self.stops.matched.as_deref().map(|s| self.cfg.by_id.show(s, true));
+        let stop = self.stops.matched.as_deref().map(|s| crate::reader::named(&self.cfg.by_id.show(s, true)));
         d.made = tokens;
         Ok((d, Done { finish_reason, tokens, calls, content, stop }))
     }

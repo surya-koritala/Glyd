@@ -280,7 +280,8 @@ pub struct StageRoute {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub head_rows: u32,
     /// GLY-190: requests the stage serves at once, each in its own engine session (the
-    /// engine's `--sessions`, 1 or 2). Each slot after the first has its own data listener.
+    /// engine's `--sessions`, `pipeline::MAX_SESSIONS` at most). Each slot after the first has its
+    /// own data listener.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub sessions: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,7 +360,7 @@ impl StageRoute {
             || self.stage_bytes.0 == 0
             || self.stage_bytes.0 > self.engine_bytes_limit.0
             || self.head_rows > starlings_protocol::MAX_DECODE_ROWS.min(self.chunk_tokens)
-            || !(1..=2).contains(&self.sessions)
+            || !(1..=crate::pipeline::MAX_SESSIONS as u32).contains(&self.sessions)
             || self.more_data_listen.len() + 1 != self.sessions as usize
             || self.more_data_listen.iter().any(|&a| {
                 !starlings_security::network::local_address(a, false)
@@ -492,6 +493,24 @@ pub struct PipelineRoute {
     /// Empty: no check (a route approved before it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_profiles: Vec<Vec<String>>,
+    /// What the cluster's machines answer its API with (`api`). Absent, as in records approved
+    /// before it: none asks this coordinator for tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<PipelineFront>,
+}
+/// What a machine that answers the cluster's API is held to by its coordinator.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineFront {
+    /// The model as people name it, and its level.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub level: String,
+    /// What it read of the model (`api::words`).
+    pub words: Digest,
+    /// Every token of a request is below it.
+    pub vocabulary: u32,
 }
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -525,7 +544,7 @@ impl PipelineRoute {
             || self.stages.iter().any(|s| {
                 !starlings_security::network::local_address(s.endpoint, false)
                     || !starlings_security::network::local_address(s.data, false)
-                    || s.more_data.len() > 1
+                    || s.more_data.len() >= crate::pipeline::MAX_SESSIONS
                     || s.more_data.len() != self.stages[0].more_data.len()
                     || s.more_data
                         .iter()
@@ -543,6 +562,10 @@ impl PipelineRoute {
                 .stage_profiles
                 .iter()
                 .any(|p| p.is_empty() || p.len() > 4 || p.iter().any(|w| w.len() > 128))
+            || self
+                .front
+                .as_ref()
+                .is_some_and(|f| f.vocabulary == 0 || f.vocabulary >= 1 << 24)
             || serde_json::to_vec(self)?.len() > 16 * 1024
         {
             return Err(Error::Denied);

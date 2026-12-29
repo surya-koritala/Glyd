@@ -370,6 +370,18 @@ pub struct Indexer {
 }
 
 impl Indexer {
+    /// The norms of its queries and keys, whichever its form has.
+    fn norms_mut(&mut self) -> Vec<&mut Norm> {
+        let of = match &mut self.form {
+            IndexForm::Gated { key } => vec![key],
+            IndexForm::Mean { norm } | IndexForm::Max { norm, .. } => vec![norm],
+            IndexForm::Grouped { key, pool } => vec![key, pool],
+            IndexForm::Regions { query, key } => vec![query, key],
+            IndexForm::Dash(d) => vec![&mut d.norm],
+        };
+        of.into_iter().chain(self.q_in.as_mut()).collect()
+    }
+
     /// The positions of a sequence within which an indexer of the regions form (`IndexForm::Regions`) keeps every key, so that its attention is the
     /// attention over every key: `top_k + block`, from the kind's own rule. The query at position p is in region p / block, the regions closed before
     /// it number p / block, and it keeps every one of them while they number no more than the `top_k / block` it keeps, with its own region whatever
@@ -670,11 +682,12 @@ pub enum AttnRounding {
     /// less than its readers round hides a release's real fault behind the rounding's difference.
     FlashTable,
     /// transformers' eager attention in bf16: as `Flash`, the rope in bf16 arithmetic (cos and sin bf16, each product and their sum
-    /// rounded), and each score the bf16 of its dot product, times the scale and rounded again (and so through a soft-cap) (Gemma 4).
+    /// rounded), and each score the bf16 of its dot product, times the scale and rounded again (and so through a soft-cap). No builder names it: a class
+    /// that has a scaled-dot-product attention takes that one unless it is told otherwise, and a score of tens is a sixteenth to an eighth from the next bf16.
     Eager,
     /// transformers in bf16 around an attention whose scores and softmax are f32 (SDPA): the queries times the scale before the rope,
     /// rounded; the rope in bf16 arithmetic; the probabilities f32; the output rounded, its norm rounded, the gate's activation rounded and
-    /// its product rounded (Muse Spark).
+    /// its product rounded (Muse Spark; Gemma 4, whose scale is 1).
     Sdpa,
 }
 
@@ -1044,6 +1057,9 @@ pub struct Mla {
     /// The shared key part RMS-normed by a weight of its own before its rotary (dots3.note's `k_rope_only_layernorm`, role `k_rope_norm` [rope_dim]): the
     /// key-value latent's product's last `rope_dim` values normed, then turned and cached. None elsewhere.
     pub k_rope_norm: Option<Norm>,
+    /// The latents and their shared key part kept bf16, each value rounded once as it is cached, over f32 arithmetic (`AttnRounding::Kept`'s of keys and
+    /// values: the Metal backend's caches). No description says it: a check's copy of one does (`ModelDesc::f32_over_bf16_keys`).
+    pub kept: bool,
 }
 
 impl Mla {
@@ -1092,6 +1108,9 @@ impl std::fmt::Debug for Mla {
         }
         if let Some(n) = &self.k_rope_norm {
             s.field("k_rope_norm", n);
+        }
+        if self.kept {
+            s.field("kept", &self.kept);
         }
         s.finish()
     }
@@ -1177,6 +1196,8 @@ pub struct Comp {
     pub head_mix: usize,
     /// The heads' mix held whole (`Mla::mix_whole`: role `mix` [heads, heads], the GGUF converter's I + V U^T, in place of `mix_u` and `mix_v`).
     pub mix_whole: bool,
+    /// The window's keys kept bf16, each value rounded once as it is cached, over f32 arithmetic (`Mla::kept`). No description says it.
+    pub kept: bool,
 }
 
 /// Where a V4.1 compressed attention's parts come from: None, the layer's own; Some(b), block b's of the description (the most recent source
@@ -2355,14 +2376,71 @@ pub struct DSpark {
     /// Where a target layer's features are read, the mean over the streams either way: false, the streams the layer's attention reads (before the
     /// layer: DeepSeek's); true, the streams the layer leaves (after its feed-forward: ERNIE's).
     pub after: bool,
+    /// The parts of a DFlash drafter (`DFlash`), whose block is laid out and chosen from in its own way. None: DSpark's.
+    pub flash: Option<DFlash>,
+}
+
+/// What a DFlash or DFlash2 drafter's block has that DSpark's has not. Its context is DSpark's (main_x = `main_norm`(`main_proj` [the hidden states of the
+/// target's layers `DSpark::targets`, side by side])), its blocks plain attentions and gated MLPs on one residual stream: each attention's keys and values
+/// of the context are its own `k` and `v` products of main_x, normed and rotated at the context's position, and its rows read every key of the block, those
+/// after them too (`Attn::two_sided` under a window, which counts from each row's own position), but in the layers `causal` names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlash {
+    /// Each noise row predicts the token at its own position, the anchor's row none: a block of n rows drafts n - 1 tokens. False: every row predicts the
+    /// token after its own, the anchor's the first (DSpark's layout): n tokens.
+    pub fill: bool,
+    /// The drafter's layers in which a row of the block reads no row after it. The context comes before every row and is read by all.
+    pub causal: Vec<usize>,
+    /// The convolutions over the block's rows around each block's body. None: none.
+    pub conv: Option<BlockConv>,
+    /// The choice among pairs of candidates. None: each row's largest logit, whatever the other rows choose.
+    pub pairs: Option<PairPick>,
+    /// The factor on the embedding rows of the anchor and the noise.
+    pub embed_scale: f32,
+    /// The drafter's own arithmetic on the model's head's product: the factor, then cap tanh(z / cap) where it has a cap. The model's own (its scale, its
+    /// cap) is not applied.
+    pub logit_scale: f32,
+    pub logit_cap: Option<f32>,
+    /// Beside a model of several residual streams: what a target layer leaves is read as the one row that the next layer's first mixer makes of the streams (after an n-gram embedding before it),
+    /// and after the model's last layer as its final mixer's. False: as the streams' mean. A model of one residual has that alone.
+    pub mixed: bool,
+}
+
+/// The convolution a DFlash2 block has on either side of its body, over the rows of the drafted block: y[row][c] = the sum over the taps t of
+/// (`conv_base`[side][t][c] + w[side][t][c / group]) x[row - t][c], no tap before the block's first row, in f32. Side 0 is of the body's
+/// normed input, side 1 of its output. w = `conv_proj` [2 taps hidden/group, hidden] of the normed input before side 0, a row's own, serves both sides.
+/// Roles of each block: `conv_base` [2, taps, hidden], `conv_proj`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockConv {
+    pub taps: usize,
+    pub group: usize,
+}
+
+/// A DFlash2 drafter's choice of its tokens, left to right: each row's `top` tokens of the largest logits are its candidates, and candidate c after the
+/// token p chosen before it (the anchor at first) scores logit(c) + the sum over the rank of `pair_before`[p] (`pair_hidden` h) `pair_after`[c], h the
+/// row's final normed state; the largest is the token. Roles of the drafter: `pair_hidden` [rank, hidden], `pair_before` and `pair_after` [vocab, rank].
+///
+/// A DSpark drafter of plain layers has the same choice without the row's state (`state` false, no `pair_hidden`): its Markov head, whose `markov_w1` is `pair_before` and
+/// `markov_w2` is `pair_after`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairPick {
+    pub rank: usize,
+    pub top: usize,
+    /// The row's state is a factor of the score.
+    pub state: bool,
 }
 
 impl DSpark {
     /// The refusal of a drafter whose targets are read after their layers: the CPU reference's taps read them there, the executor's at a layer's input.
     pub const AFTER_NOT_RUN: &'static str = "a drafter whose targets are read after their layers, which the executor does not run yet";
+
+    /// The tokens one pass drafts.
+    pub fn guesses(&self) -> usize {
+        self.block - self.flash.as_ref().is_some_and(|f| f.fill) as usize
+    }
 }
 
-/// The derived form, with `after` said only where it is set: the other drafters' descriptions read as they did before the field (the digests of
+/// The derived form, with `after` and `flash` said only where they are set: the other drafters' descriptions read as they did before the field (the digests of
 /// tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for DSpark {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2371,6 +2449,9 @@ impl std::fmt::Debug for DSpark {
         s.field("confidence", &self.confidence);
         if self.after {
             s.field("after", &self.after);
+        }
+        if let Some(f) = &self.flash {
+            s.field("flash", f);
         }
         s.finish()
     }
@@ -3782,15 +3863,18 @@ impl ModelDesc {
     pub fn f32_over_bf16_keys(&mut self) {
         self.f32_arithmetic();
         for b in self.blocks.iter_mut().chain(self.mtp.iter_mut().flat_map(|m| m.blocks.iter_mut())) {
-            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
-                a.rounding = AttnRounding::Kept;
+            match &mut b.body {
+                Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::Kept,
+                Body::Mixer(Mixer::Mla(a)) => a.kept = true,
+                Body::Mixer(Mixer::Compressed(c)) => c.kept = true,
+                _ => {}
             }
         }
     }
 
     /// Every rounding point a description names in f32: the attentions' (`AttnRounding::F32`), the residual streams', the norms' (the blocks', the final
-    /// one, the latent attentions' q and key-value latents', a latent block of experts'), the head's (`Head::rounding`): the description as transformers
-    /// runs it in float32, which the fixtures of `tests/runtime` were recorded in.
+    /// one, an attention's of its queries, keys, values and output, the latent attentions' q and key-value latents', a latent block of experts'), the
+    /// head's (`Head::rounding`): the description as transformers runs it in float32, which the fixtures of `tests/runtime` were recorded in.
     pub fn f32_arithmetic(&mut self) {
         self.final_norm.rounding = Rounding::F32;
         for b in self.blocks.iter_mut().chain(self.mtp.iter_mut().flat_map(|m| m.blocks.iter_mut())) {
@@ -3799,9 +3883,18 @@ impl ModelDesc {
                 n.rounding = Rounding::F32;
             }
             match &mut b.body {
-                Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::F32,
+                Body::Mixer(Mixer::Attention(a)) => {
+                    a.rounding = AttnRounding::F32;
+                    let gate = a.gate.as_mut().and_then(|g| g.norm.as_mut());
+                    let own = [&mut a.q_norm, &mut a.k_norm, &mut a.v_norm, &mut a.o_norm];
+                    own.into_iter().flatten().chain(gate).for_each(|n| n.rounding = Rounding::F32);
+                    a.indexer.iter_mut().flat_map(Indexer::norms_mut).for_each(|n| n.rounding = Rounding::F32);
+                }
                 Body::Mixer(Mixer::Linear(l)) => l.rounding = LinearRounding::F32,
-                Body::Mixer(Mixer::Mla(m)) => (m.q_norm.rounding, m.kv_norm.rounding) = (Rounding::F32, Rounding::F32),
+                Body::Mixer(Mixer::Mla(m)) => {
+                    let own = [&mut m.q_norm, &mut m.kv_norm].into_iter().chain(m.k_rope_norm.as_mut());
+                    own.chain(m.indexer.iter_mut().flat_map(Indexer::norms_mut)).for_each(|n| n.rounding = Rounding::F32);
+                }
                 // (a latent block's norms: Kimi-K3's on the weighed sum, Muse Spark's on the projected input and each expert's output)
                 Body::Ffn(Ffn::Moe(Moe { latent: Some(l), .. })) => {
                     l.norm_in.iter_mut().chain(&mut l.expert_norm).chain(&mut l.norm_out).for_each(|n| n.rounding = Rounding::F32)

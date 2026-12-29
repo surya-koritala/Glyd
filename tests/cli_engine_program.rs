@@ -233,7 +233,7 @@ fn the_whole_help_explains_the_models_first_and_documents_its_exit_status() {
     let t = tmp("usage");
     let o = glyd(&["--help"], "/nonexistent", &t, &[]);
     let err = text(&o.stderr);
-    let (models, files) = (err.find("glyd run MODEL").expect("run"), err.find("compress or decompress a file").expect("files"));
+    let (models, files) = (err.find("glyd run [MODEL").expect("run"), err.find("compress or decompress a file").expect("files"));
     assert!(models < files, "{err}");
     for cmd in ["glyd serve", "glyd pull", "glyd ls", "glyd fit", "glyd doctor", "Exit status: 0 done, 1 an error, 3 not supported"] {
         assert!(err.contains(cmd), "{cmd}: {err}");
@@ -249,7 +249,7 @@ fn glyd_alone_names_the_models_commands_where_an_engine_is_here_and_the_files_wh
     let o = glyd(&[], t.to_str().unwrap(), &t, &[]);
     let models = text(&o.stderr);
     assert!(o.status.success() && text(&o.stdout).is_empty(), "{}", text(&o.stdout));
-    assert!(models.contains("\n  glyd run MODEL ") && models.contains("\n  glyd doctor ") && !models.contains("glyd compress"), "{models}");
+    assert!(models.contains("\n  glyd run      ") && models.contains("\n  glyd doctor ") && !models.contains("glyd compress"), "{models}");
     let o = glyd(&[], "/nonexistent", &t, &[]);
     let files = text(&o.stderr);
     assert!(

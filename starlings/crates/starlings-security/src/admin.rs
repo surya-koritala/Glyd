@@ -57,8 +57,8 @@ impl AdminListener {
         #[cfg(windows)]
         let listener = windows_listener(&capability, "D:P(A;;GA;;;OW)")?;
         let mut file = directory.create("admin.cap")?;
+        // (not synced: it is this process's alone, and the next one takes away what is left of it)
         file.write_all(&capability)?;
-        file.sync_all()?;
         listener.set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)?;
         Ok(Self {
             listener,
@@ -115,18 +115,19 @@ impl AdminListener {
     }
 }
 #[cfg(windows)]
-fn windows_listener(capability: &[u8; 32], descriptor: &str) -> Result<Listener> {
+fn windows_listener(capability: &[u8; 32], descriptor: &str) -> std::io::Result<Listener> {
     use interprocess::{
         local_socket::GenericNamespaced,
         os::windows::{local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor},
     };
-    let descriptor = widestring::U16CString::from_str(descriptor).map_err(|_| Error::Invalid)?;
+    let descriptor = widestring::U16CString::from_str(descriptor)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let descriptor = SecurityDescriptor::deserialize(&descriptor)?;
     let name = format!("starlings-{}", crate::hash(capability));
-    Ok(ListenerOptions::new()
+    ListenerOptions::new()
         .name(name.to_ns_name::<GenericNamespaced>()?)
         .security_descriptor(descriptor)
-        .create_sync()?)
+        .create_sync()
 }
 
 impl AdminRequest {
@@ -415,8 +416,17 @@ mod tests {
         drop(listener);
         // Explicit native owner SID exercises the elevated-owner case regardless
         // of whether this runner's default owner is the user or Administrators.
+        const ERROR_INVALID_OWNER: i32 = 1307;
+        let owned = match windows_listener(&capability, "O:BAD:P(A;;GA;;;OW)") {
+            // (Windows lets an administrator alone give a pipe to that group)
+            Err(e) if e.raw_os_error() == Some(ERROR_INVALID_OWNER) => {
+                eprintln!("not run: this account cannot make a pipe the administrators own");
+                return;
+            }
+            other => other.unwrap(),
+        };
         let listener = AdminListener {
-            listener: windows_listener(&capability, "O:BAD:P(A;;GA;;;OW)").unwrap(),
+            listener: owned,
             directory,
             capability,
             budget,

@@ -102,6 +102,9 @@ always bit for bit one card's `glyd serve` answer. `glyd cluster` reads a prompt
 model, which is the one `serve` reads it in (the plan prints it); where the context is too short for that chunk it reads 32
 tokens a pass, and then a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
 
+`glyd.exe` has the same commands as `glyd cluster`, but no cluster has been run on Windows with a GPU yet: use Linux, or a Mac
+(below), for each machine.
+
 Build it (from the repository root; the binary is `target/release/starlings`):
 
 ```bash
@@ -112,11 +115,37 @@ Run it, from the [beta guide](https://github.com/surya-koritala/Glyd/blob/main/s
 
 ```bash
 starlings up --model glyd/Qwen3.8-27B-linnet                 # one machine, its GPUs
-starlings up --model glyd/Qwen3.8-27B-linnet --machines 2    # first machine: prints a join code
-starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: enter the code, approve on the first
+starlings up --model glyd/Qwen3.8-27B-linnet --machines 2    # first machine: waits for the second
+starlings join                                               # second machine: finds the first; a yes on both lets it in
 ```
 
-- It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
+How another machine joins:
+
+- `join` lists the clusters that wait for machines on its networks, with each one's name, address and release; Enter asks the
+  only one, a number one of several. `--cluster NAME` picks one by its name (`up --cluster NAME` gives it, else it is the first
+  machine's own name). A cluster of another release is listed with what to do, and not joined: a cluster runs one release.
+  Update Glyd on all its machines together: one that is left on another release is refused, and the first machine's screen says so. A machine whose coordinator gives it no answer says that on its own screen: the coordinator is probably the one that was left on an older release.
+- Both screens then show the same four check words, and both operators are asked. Say yes only where the words are the same:
+  other words mean that another machine stands between the two. Without the yes on the first machine nothing joins, and being
+  seen on the network gives a machine nothing. The first machine asks about one machine at a time. A machine it said no to is
+  heard again after 30 seconds, then a minute, then two, up to ten: one that keeps asking and is always told no is on the
+  screen five times in the first ten minutes, and after that once in ten minutes at most. No address is heard more than six
+  times in ten minutes, and all of them together not more than forty.
+- The machine uses its own copy of the model where its Hugging Face cache has the same files, else it asks whether to take them
+  from the first machine. `--model DIR|NAME` names a copy; a Mac needs one of its own.
+- While the first machine waits for others, and only then, it is announced by multicast DNS on its private networks and listens
+  on TCP 9743. What is announced is the cluster's name, its Glyd release and its address, to everyone on those networks, so
+  anyone there sees which release waits. Where the machine's own name is not for them, give `--cluster NAME`, or start `up`
+  with `--no-announce`. Once all are there both end. `glyd cluster status` on the first machine says
+  so while it is open; `glyd cluster ls` has it as `joining` in each entry.
+- Where nothing is found, the likely reasons are a Mac that has not let the program onto the local network (System Settings >
+  Privacy & Security > Local Network), a firewall or a network that stops multicast (guest Wi-Fi, most VPNs), and an `up` that does
+  not wait for machines. `join --at ADDRESS`, the address the first machine shows, needs no multicast.
+- The codes carried by hand work as before, on any network: press Enter on the first machine for a join code, paste it at `join`'s
+  prompt, and paste the approval code back.
+
+- It opens a web UI and an API on loopback (port 9750). As `glyd cluster` the API is the whole one that `glyd serve` answers, on every
+  machine: [A cluster's API](cluster.md). The `starlings` program answers `/v1/chat/completions` alone.
 - A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
   layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
   machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
@@ -124,31 +153,75 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   runs): the plan counts each machine's layers as its own GPU holds them, and the stages hand each other one tensor both can
   read. The two kinds of GPU round their sums otherwise, so an answer can differ from one GPU's in its last bits; the plan
   says so.
-- It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
-  request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
-- Every session has its own keys and values on every stage, for the whole context. Where the sessions asked do not all fit
-  beside the layers (a long `--ctx` at a lossy level), `up` refuses before any stage loads and says how many fit.
+- It answers several requests at once: as many as fit beside the layers, up to 8, or as `--sessions` says (1 to 16). `up`
+  prints how many. Every session has its own keys and values on every stage, for the whole context, and the plan counts them;
+  more sessions never lower the level or the context. A number named that does not fit is refused before any stage loads, with
+  the number that does. One more request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503
+  with `Retry-After`.
+- The requests that are being answered share their passes: a machine takes the next token of all that wait on it in one pass
+  of its GPU, and while one machine runs some of them the next runs the others. A new prompt is read in chunks between those
+  passes, so a long prompt holds the others up by one chunk at a time. Each request gets the answer it gets by itself, to the
+  bit at every level. Guessed tokens (`--drafts`) are for a request that is alone.
+- A conversation's next turn goes on from what the machines still hold of it: only the new tokens are read. Each session keeps
+  its last conversation until another takes its place, and a prompt that begins as an earlier one did (the same instructions
+  and files, say) goes on from there too. As with `glyd serve` without `--exact-replies`, such an answer can part from the one
+  a prompt read from its first token gets, where two tokens are nearly as likely. A model with recurrent states goes on at a
+  conversation's end alone, and one with a sliding window near its end, from a place where all its layers still hold their
+  window; where the client changed an earlier turn, or left the reasoning out, they read the prompt again.
+- What one token's requests leave is found by that token's requests alone, and ends when the token is withdrawn or runs out.
+  Callers who share a token and are not to learn of each other's prompts each send a `cache_salt` (any string that is not
+  empty; a gateway before the callers sets it): a request with one finds only what requests with the same one left. The usage
+  says how many tokens were found (`prompt_tokens_details.cached_tokens`) only where the request has a `cache_salt`. By how
+  soon its first token comes, a caller can still tell whether a prompt that begins as its own was run before in the same
+  scope.
+- An answer, or the reading of a prompt, may take longer than the 60 seconds for which a machine's room is given to a request:
+  it then goes on after the tokens it has, in the same stream.
 - A client that closes its connection ends only its own request: the stage finishes the step it is on (a prompt's chunk) and
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.
-- With three machines or more, one that stops answering for 30 seconds is planned without: the machines left load its layers
-  between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). An answer that
-  had begun waits and goes on where it was. The machine is planned with again once it is back.
+- With three machines or more, one that is lost is planned without: the machines left load its layers
+  between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). They may hold
+  fewer sessions than before; the requests past those wait their turn. An answer that
+  had begun waits and goes on where it was. The machine is planned with again once it has been back for a minute, at most
+  every ten minutes. A machine that starts later than the others, or is back before the model serves, keeps its place: it
+  serves as soon as its layers are loaded.
+- When a machine counts as lost depends on what became of its connection, and `up` says which it was. One that was stopped
+  there, whose program ended or that the network does not reach is lost after 30 seconds. One whose
+  connection is open while it says nothing is there and busy (it loads a model, its disk holds it up): it has 90 seconds,
+  and so has one that starts its part again for a new plan.
+  Where the network reaches no more than half of the machines, it is rather the network than so many machines at once:
+  `up` says `HOLDING` and moves no layers for three minutes. In a cluster of two machines that is so for the other machine
+  alone: one that the network does not reach has the three minutes there. The time for which the first machine itself slept or stood
+  still is held against no other. `glyd cluster nodes` gives the same for each machine in its field `presence`.
+- A machine may come back under another address (a router gives it a new one after a restart, or it moves from Wi-Fi to a
+  cable). It says `MOVED`, tells the first machine, and is planned with where it is now. Nothing is asked and no code is
+  needed: a machine is known by the key it joined with, not by its address.
+- Where the first machine has another address, `up` goes on there by itself. While a machine of the cluster is missing, the
+  first one is announced on its private networks (the cluster's name, its release and its address, as while it waits for new
+  machines), and the machines that lost it look for that. They go only to the one that proves the key they joined with, and say
+  `FOUND`. New machines are not let in by this. With `up --no-announce`, or where the network stops multicast, start `join --at
+  ADDRESS` again on each of the others, with the address the first machine shows.
 - `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
   no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
-  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the
-  cluster's keys, so name a machine you trust as the first ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)).
+  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by.
+  `--standby 2,3` names several, and `--standby any` every machine: one of them goes on, and the next where that one is lost
+  too, as long as more than half of the machines are left. Three machines go on after one loss, five after two in turn.
+  A standby holds a copy of the cluster's keys, so name only machines you trust as the first
+  ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)). More may be named when `up`
+  is started again; none can be left out again.
   Without `--standby` the first machine is the one the cluster cannot lose.
 - Every machine of the cluster answers the API at its own 127.0.0.1:9750 with the cluster's token: one that does not
   coordinate passes the request to the one that does. A client on any of them asks its own machine and changes nothing where
-  the standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
-- The chat listener on 127.0.0.1 takes 18 connections at once from all local callers together (what two sessions and the
+  a standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
+- The chat listener of `starlings` on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
-  first. The first machine accepts TCP 9741-9742 (the cluster) from every other machine and its stage's data ports (9761, and 9762
-  with two sessions) from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its
-  data ports (the next one or two) from machine k. Two machines: 9741-9742 and 9761-9762 from the second to the first, 9770-9772
-  the other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
+  first. The first machine accepts TCP 9743 from the others until they have joined, TCP 9741-9742 (the cluster) from every
+  other machine and its stage's data ports, one a session, from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its data ports
+  from machine k. Machine k+1's data ports start at 9841 + 16k (with one or two sessions they are the ports after its stage's:
+  9761 + 10k). Two machines with 8 sessions: 9741-9742 and 9841-9848 from the second to the first, 9770 and 9857-9864 the
+  other way. `up` and `join` print this table for the machines at hand. The ports of further models are in
+  [A cluster's API](cluster.md#more-models-on-the-same-machines). Before it says READY, `up` tries every path a
   request takes, both ways, and a closed one stops it, naming the machine, the address and the port.
 - Each machine reads in full only the weight files of its own layers, once the plan is known, where the model came from the
   Hugging Face cache (`glyd-engine fetch`, or a Hub name) and that cache's `blobs` folder and files only your account (or
@@ -159,9 +232,16 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   that stage does not start. Its engine reads no other file's tensors. The files the engine names are in its `describe`
   (`files`). A model in a plain folder, or on macOS or Windows, is read whole on every machine before the codes, as
   before; `--verify-files` reads every file at every check.
+- `up` and `join` fetch the [GPU kernels](backends.md) this computer's GPU takes where they are not here yet, with your proxy,
+  certificates or mirror, before anything starts. A stage itself downloads nothing and does not see your environment: no token,
+  no proxy and no library path reaches it, only Glyd's cache folder and the package of kernels you chose (`GLYD_BACKEND`). With
+  `HF_HUB_OFFLINE=1` nothing is fetched, and `glyd backend install FILE` takes the kernels from a file. A driver that only
+  `LD_LIBRARY_PATH` finds is not found by a stage: add its folder to the system's own list (a file in `/etc/ld.so.conf.d`, then
+  `ldconfig`).
 - Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.
 
 The same commands are in `glyd` as `glyd cluster up`, `join`, `ls` and `leave`: an experiment, for trying out and not for serving users yet
-([ROADMAP](https://github.com/surya-koritala/Glyd/blob/main/ROADMAP.md)). It is not part of the engine's `serve`.
+([ROADMAP](https://github.com/surya-koritala/Glyd/blob/main/ROADMAP.md)). It is not part of the engine's `serve`. A model that
+one GPU of the machines holds makes no cluster: `up` says so before it downloads the model, and `glyd serve` runs it there.

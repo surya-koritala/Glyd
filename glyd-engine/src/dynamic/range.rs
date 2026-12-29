@@ -23,6 +23,12 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
+pub(crate) use super::rows::stage::StageRow;
+
+/// `rangecheck --steps`: a step of several sessions against each one's own passes.
+#[cfg(feature = "dev")]
+mod steps;
+
 pub const PROTOCOL: &str = "glyd-range/1";
 /// A frame's head (JSON) is at most this; a body at most the worker's `max_body_bytes` (describe says), itself at most MAX_BODY.
 pub const MAX_HEAD: usize = 1 << 20;
@@ -31,10 +37,25 @@ pub const MAX_BODY: usize = 64 << 20;
 const KEEP: usize = 256;
 const KEEP_BODY: usize = 64 << 20;
 /// The operations, as describe lists them.
-const OPS: [&str; 13] =
-    ["describe", "inspect", "prepare", "commit", "begin_session", "run_chunk", "status", "cancel", "end_session", "unload", "exit", "tokenize", "detokenize"];
-/// The most sessions a stage holds at once (`--sessions`).
-const MAX_SESSIONS: usize = 2;
+const OPS: [&str; 14] = [
+    "describe",
+    "inspect",
+    "prepare",
+    "commit",
+    "begin_session",
+    "run_chunk",
+    "run_step",
+    "status",
+    "cancel",
+    "end_session",
+    "unload",
+    "exit",
+    "tokenize",
+    "detokenize",
+];
+/// The most sessions a stage holds at once (`--sessions`), and the most rows of one `run_step`: as many as one pass takes with every row's bits those of its
+/// own pass (`EXACT_ROWS`).
+const MAX_SESSIONS: usize = super::EXACT_ROWS;
 /// A request id: 1 to 128 of these.
 const ID_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-";
 
@@ -292,9 +313,21 @@ pub(crate) trait StageEngine {
     /// The last verify chunk's (position, rows), where the last chunk was one.
     fn verified(&self) -> Option<(usize, usize)>;
     fn rewind(&mut self, keep: usize) -> Result<()>;
+    /// The session goes on after its first `keep` tokens (1 to those it holds): how many it then holds. That is `keep`, or a place before it that the model can go back
+    /// to; 0, and nothing has changed, where there is none (recurrent states are what they are after the last token; a window that slid on has given up what is behind it).
+    fn resume(&mut self, keep: usize) -> Result<usize>;
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
+    /// `stage_rows` of a prompt's rows: they take the kernels a prompt's take on one GPU, where the same number of rows that decode may take others (Metal's take the same).
+    fn stage_chunk(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.stage_rows(tokens, at, io, head)
+    }
     fn head_out(&self, rows: usize, whole: bool) -> Result<super::HeadOut>;
+    /// The most rows `stage_step` runs in one pass (1: a sequence's row at a time).
+    fn step_most(&self) -> usize;
+    /// A token of each of up to `step_most` sessions through the stage in one pass: `io` as `stage_rows`' (each slot [rows, width]), the last stage's head on
+    /// every row.
+    fn stage_step(&mut self, rows: &[StageRow], io: &mut Vec<u16>) -> Result<()>;
     /// The token `sm` draws from row `row` of the last pass's head, and its logit.
     fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)>;
 }
@@ -319,6 +352,11 @@ impl StageEngine for Dyn {
         Dyn::select(self, i)
     }
     fn reset(&mut self) -> Result<()> {
+        // (a sequence of a stage of several: its blocks back in the pools first)
+        if self.paged.is_some() {
+            let seq = self.seqs().1;
+            crate::sched::ModelStep::release(self, &[seq as i32])?;
+        }
         Dyn::reset(self)
     }
     fn session_bytes(&self) -> (u64, u64) {
@@ -334,14 +372,39 @@ impl StageEngine for Dyn {
     fn rewind(&mut self, keep: usize) -> Result<()> {
         Dyn::rewind(self, keep)
     }
+    fn resume(&mut self, keep: usize) -> Result<usize> {
+        // (a verify pass was the last: a place among its rows is what they left there, the recurrent states with them)
+        if let Some((start, _)) = self.pending.filter(|&(start, rows)| keep > start && keep <= start + rows) {
+            Dyn::rewind(self, keep - start)?;
+            return Ok(keep);
+        }
+        let seq = self.seqs().1 as i32;
+        let kept = crate::sched::ModelStep::resume(self, seq, keep)?;
+        if kept > 0 {
+            self.pending = None;
+        }
+        Ok(kept)
+    }
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.hold_blocks(at + tokens.len())?;
         Dyn::verify_rows(self, tokens, at, io, head)
     }
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.hold_blocks(at + tokens.len())?;
         Dyn::stage_rows(self, tokens, at, io, head)
+    }
+    fn stage_chunk(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.hold_blocks(at + tokens.len())?;
+        Dyn::stage_chunk(self, tokens, at, io, head)
     }
     fn head_out(&self, rows: usize, whole: bool) -> Result<super::HeadOut> {
         Dyn::head_out(self, rows, whole)
+    }
+    fn step_most(&self) -> usize {
+        Dyn::step_most(self)
+    }
+    fn stage_step(&mut self, rows: &[StageRow], io: &mut Vec<u16>) -> Result<()> {
+        Dyn::stage_step(self, rows, io)
     }
     fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)> {
         // (drawn from what this GPU makes of the row (`sched::draw_row`: its candidates, the request's changes put on it, its weights and tokens by range), as one GPU's
@@ -430,11 +493,23 @@ impl<E: StageEngine> StageEngine for Residual<E> {
     fn rewind(&mut self, keep: usize) -> Result<()> {
         self.e.rewind(keep)
     }
+    fn resume(&mut self, keep: usize) -> Result<usize> {
+        self.e.resume(keep)
+    }
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         self.around(io, |e, io| e.verify_rows(tokens, at, io, head))
     }
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         self.around(io, |e, io| e.stage_rows(tokens, at, io, head))
+    }
+    fn stage_chunk(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.around(io, |e, io| e.stage_chunk(tokens, at, io, head))
+    }
+    fn step_most(&self) -> usize {
+        self.e.step_most()
+    }
+    fn stage_step(&mut self, rows: &[StageRow], io: &mut Vec<u16>) -> Result<()> {
+        self.around(io, |e, io| e.stage_step(rows, io))
     }
     fn head_out(&self, rows: usize, whole: bool) -> Result<super::HeadOut> {
         self.e.head_out(rows, whole)
@@ -455,11 +530,8 @@ fn engine_of(s: &Setup) -> Result<Box<dyn StageEngine>> {
     #[cfg(not(target_os = "macos"))]
     {
         let mut e = (s.model.make)(s.st, &s.o)?;
-        if s.st.last {
-            e.set_head_rows(s.head_rows)?;
-        }
-        // (each session more: its own keys and values, states and graph)
-        e.add_seqs(s.sessions - 1)?;
+        // (each session its own keys and values, states and place; their steps' rows one pass where the model's are held to the bit there)
+        e.stage_seqs(s.sessions, s.head_rows)?;
         Ok(match s.residual.then(|| super::residual_alone(&s.model.desc)).flatten() {
             Some(of) => Box::new(Residual { e, of }),
             None => Box::new(e),
@@ -723,9 +795,10 @@ impl Setup {
                 ("kv", text(if METAL { "the stage's attention layers' keys and values, f32 (the Metal backend's), for context_tokens positions a session: made at prepare, overwritten by position" } else { "the stage's full-attention layers' keys and values, bf16, for context_tokens positions: the stage's, made at prepare, overwritten by position" })),
                 ("recurrent", text("the stage's linear-attention layers' convolution state (bf16) and delta-rule state (fp32): the stage's, zeroed at begin_session")),
                 ("reset", text("begin_session zeroes the recurrent states and sets the position to 0; the keys and values are written over as positions are used")),
+                ("from", text("begin_session may carry from {session, keep}: that open session ends and the new one goes on in its place after its first keep tokens; the reply's tokens says how many it holds, keep or fewer (0: as begun anew) where the model cannot go back there")),
                 ("verify", text("run_chunk verify true (phase decode, 1 to verify_rows rows): each row as a decode step at its position, bit for bit; the next run_chunk may carry keep_previous K (1 to that chunk's rows): before it runs, the stage keeps the verify chunk's first K rows and drops the rest, and its position_start is the verify chunk's + K. Every stage gets the same K")),
             ])),
-            ("limits", obj(vec![("context_tokens", num(self.o.ctx)), ("chunk_tokens", num(self.o.chunk)), ("max_head_bytes", num(MAX_HEAD)), ("max_body_bytes", num(self.max_body)), ("sessions", num(self.sessions)), ("kept_replies", num(KEEP)), ("kept_reply_bytes", num(KEEP_BODY)), ("head_rows", num(if self.st.last { self.head_rows } else { 0 })), ("verify_rows", num(if verified_level(&self.level) && !METAL { VERIFY_ROWS.min(self.o.chunk) } else { 0 }))])),
+            ("limits", obj(vec![("context_tokens", num(self.o.ctx)), ("chunk_tokens", num(self.o.chunk)), ("max_head_bytes", num(MAX_HEAD)), ("max_body_bytes", num(self.max_body)), ("sessions", num(self.sessions)), ("step_rows", num(MAX_SESSIONS)), ("kept_replies", num(KEEP)), ("kept_reply_bytes", num(KEEP_BODY)), ("head_rows", num(if self.st.last { self.head_rows } else { 0 })), ("verify_rows", num(if verified_level(&self.level) && !METAL { VERIFY_ROWS.min(self.o.chunk) } else { 0 }))])),
             ("ops", list(OPS.map(text))),
             ("files", self.files.json()),
             ("device", match METAL {
@@ -952,6 +1025,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
     let o = Opts {
         ctx: a.num("ctx", 4096usize)?,
         chunk: a.num("chunk", 1024usize.min(chunk_most))?,
+        part: 0,
         graph: !(cfg!(feature = "dev") && a.has("no-graph")),
         device: a.num("device", 0i32)?,
         layout,
@@ -1009,7 +1083,8 @@ fn setup_of(a: &Args) -> Result<Setup> {
         .checked_mul(bytes_per_row)
         .filter(|&b| b <= MAX_BODY)
         .ok_or_else(|| Error(format!("--chunk {}: a chunk's boundary takes more than a frame's {MAX_BODY} bytes ({bytes_per_row} a row)", o.chunk)))?;
-    let max_body = chunk_bytes.max(model.desc.vocab.saturating_mul(4).saturating_mul(head_rows)).min(MAX_BODY);
+    // (a chunk's boundary, a step's of a row a session, or the head's logits)
+    let max_body = chunk_bytes.max(sessions * bytes_per_row).max(model.desc.vocab.saturating_mul(4).saturating_mul(head_rows)).min(MAX_BODY);
     let tokens_in = !METAL && !st.first && super::reads_tokens(&model.desc, st.layers);
     // (on a Mac a release runs as stored, the lossless level as `glyd run` holds it on the Apple GPU; a save at its own level)
     let level = match (METAL, layout, dir.join("glyd.json").exists()) {
@@ -1232,7 +1307,10 @@ fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mute
 
 /// The memory the stage holds, as the counters say: the weights, the keys and values, the states, the rest (the activations, the workspaces, the logits, the rotary tables), everything.
 fn allocated(e: &Dyn) -> Vec<(&'static str, Value)> {
-    let h = e.held().expect("the dynamic engine says what it holds");
+    let mut h = e.held().expect("the dynamic engine says what it holds");
+    // (the sessions' shares, alike: what the pools of several sessions hold beside them (a block a group that is no session's) is of the rest)
+    let k = e.seqs().0 as u64;
+    h.kv = h.kv / k * k;
     let (live, peak, _) = crate::dev::held_now();
     let (free, total) = e.dev.mem_info().unwrap_or((0, 0));
     vec![
@@ -1349,6 +1427,9 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if !h.committed {
                 return err("commit before a session");
             }
+            if let Some(from) = f.head.get("from").filter(|v| !matches!(v, Value::Null)) {
+                return goes_on(from, s, h, counter, live);
+            }
             let Some(seq) = (0..s.sessions).find(|&q| h.sessions.iter().all(|x| x.seq != q)) else {
                 return err(format!(
                     "{}: open; this worker takes {} at a time (--sessions); end one first",
@@ -1361,18 +1442,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             *counter += 1;
             let handle = handle('s', s.inc, *counter);
             h.sessions.push(Session { handle: handle.clone(), n: 0, cancelled: false, seq });
-            // (the session's own: the sequences are alike)
-            let (kv, state) = h.e.session_bytes();
-            Ok((
-                vec![
-                    ("session", text(&handle)),
-                    ("context_tokens", num(h.e.capacity())),
-                    ("kv_bytes", num(kv)),
-                    ("state_bytes", num(state)),
-                    ("tokens", num(0)),
-                ],
-                Vec::new(),
-            ))
+            Ok((begun(&*h.e, &handle, 0), Vec::new()))
         }
         "run_chunk" => {
             let hs = get_str(&f.head, "session").ok_or_else(|| Error("run_chunk needs the session".into()))?;
@@ -1455,7 +1525,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if n == 0 || n > s.o.chunk || (phase == "decode" && n > if verify { verify_rows } else { 1 }) {
                 return err(format!("{n} rows: a prefill chunk has 1 to {} tokens, a decode step one, a verify chunk 1 to {verify_rows}", s.o.chunk));
             }
-            if at + n + 1 > e.capacity() {
+            // (the last row may stand at the context's last place: `Dyn::stage_rows`)
+            if at + n > e.capacity() {
                 return err(format!("{n} rows at {at}: the context holds {}", e.capacity()));
             }
             if !s.st.first && f.body.len() != n * bpr {
@@ -1485,6 +1556,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             let mut io = if s.st.first { Vec::new() } else { bytes_words(&f.body) };
             if verify {
                 e.verify_rows(&tokens, at, &mut io, rows)?;
+            } else if phase == "prefill" {
+                e.stage_chunk(&tokens, at, &mut io, rows)?;
             } else {
                 e.stage_rows(&tokens, at, &mut io, rows)?;
             }
@@ -1552,6 +1625,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             }
             Ok((pairs, Vec::new()))
         }
+        "run_step" => run_step(f, s, held, live),
         "end_session" => {
             let hs = get_str(&f.head, "session").ok_or_else(|| Error("end_session needs the session".into()))?;
             check_handle(hs, 's', s.inc)?;
@@ -1575,6 +1649,238 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
         "exit" => Ok((vec![("bye", Value::Bool(true))], Vec::new())),
         other => err(format!("{other}: not an operation ({})", OPS.join(", "))),
     }
+}
+
+/// What `begin_session` answers: the session's handle, its bytes (its own: the sequences are alike) and the tokens it holds.
+fn begun(e: &dyn StageEngine, handle: &str, tokens: usize) -> Vec<(&'static str, Value)> {
+    let (kv, state) = e.session_bytes();
+    vec![("session", text(handle)), ("context_tokens", num(e.capacity())), ("kv_bytes", num(kv)), ("state_bytes", num(state)), ("tokens", num(tokens))]
+}
+
+/// `begin_session` with `from` {session, keep}: an open session ends and another goes on in its place after its first `keep` tokens, their keys and values as they are
+/// (a conversation's next turn, or the rest of a run that paused). The reply's `tokens` says how many it holds: `keep`, or fewer where the model cannot go back there
+/// (`StageEngine::resume`), 0 as a session begun anew has. A `from` that is refused leaves the open session as it was.
+fn goes_on(from: &Value, s: &Setup, h: &mut Held, counter: &mut usize, live: &Mutex<Live>) -> Answer {
+    let hs = get_str(from, "session").ok_or_else(|| Error("begin_session's from needs the session".into()))?;
+    check_handle(hs, 's', s.inc)?;
+    let i = h.sessions.iter().position(|x| x.handle == hs).ok_or_else(|| Error(format!("{hs}: no session of this handle is open")))?;
+    let n = h.sessions[i].n;
+    let keep = get_u64(from, "keep").ok_or_else(|| Error("begin_session's from needs keep, the tokens to go on after".into()))? as usize;
+    if keep == 0 || keep > n {
+        return err(format!("keep {keep}: the session holds {n} tokens; 1 to {n} go on"));
+    }
+    if h.sessions[i].cancelled || live.lock().unwrap_or_else(|e| e.into_inner()).asked(hs) {
+        return err(format!("{hs}: cancelled; end the session"));
+    }
+    // (a development build's planted mistake: another session's place, `rangecheck --steps --plant another`)
+    if h.sessions.len() > 1 && crate::tune!("GLYD_ENGINE_STEP_FAULT").is_some_and(|v| v == "another") {
+        let j = (i + h.sessions.len() - 1) % h.sessions.len();
+        let (a, b) = (h.sessions[i].seq, h.sessions[j].seq);
+        (h.sessions[i].seq, h.sessions[j].seq) = (b, a);
+    }
+    h.e.select(h.sessions[i].seq)?;
+    let kept = h.e.resume(keep)?;
+    if kept == 0 {
+        h.e.reset()?;
+    }
+    *counter += 1;
+    let handle = handle('s', s.inc, *counter);
+    (h.sessions[i].handle, h.sessions[i].n) = (handle.clone(), kept);
+    Ok((begun(&*h.e, &handle, kept), Vec::new()))
+}
+
+/// One entry of a `run_step`: a session's row as it was asked, once it is checked.
+struct StepEntry {
+    /// The session's place in `Held::sessions`.
+    ses: usize,
+    row: StageRow,
+    sampler: Option<Sampler>,
+}
+
+/// What one entry of a `run_step` answers: its pairs, and its row of the boundary where the stage hands one on; or why not.
+type StepAnswer = Result<(Vec<(&'static str, Value)>, Vec<u16>)>;
+
+/// `run_step`: a decode step of 1 to MAX_SESSIONS sessions, a token each, as few passes as the stage takes them in (one, where its rows have the bits of their own
+/// passes together: `StageEngine::step_most`). An entry that cannot run is refused by itself and leaves its session as it was; the others run. The entries' boundary
+/// rows come and go in the body one entry after another, a refused one's left out of the reply's.
+fn run_step(f: &Frame, s: &Setup, held: &mut Option<Held>, live: &Mutex<Live>) -> Answer {
+    let rows = f.head.get("rows").and_then(Value::as_array).ok_or_else(|| Error("run_step needs its rows".into()))?;
+    let n = rows.len();
+    if n == 0 || n > MAX_SESSIONS {
+        return err(format!("{n} rows: a step has 1 to {MAX_SESSIONS}, a session's each"));
+    }
+    let names: Vec<&str> = rows.iter().map(|r| get_str(r, "session").unwrap_or("")).collect();
+    if let Some(h) = names.iter().enumerate().find(|&(i, h)| names[..i].contains(h)).map(|x| x.1) {
+        return err(format!("{h}: a session twice in one step"));
+    }
+    let row_words = s.bytes_per_row / 2;
+    let want = if s.st.first { 0 } else { n * s.bytes_per_row };
+    if f.body.len() != want {
+        return err(format!("a body of {} bytes, where {n} rows of the boundary take {want}", f.body.len()));
+    }
+    let words = bytes_words(&f.body);
+    let Some(Held { e, sessions, .. }) = held.as_mut() else { return err("no session is open: nothing is loaded") };
+    let mut out: Vec<Option<StepAnswer>> = Vec::with_capacity(n);
+    let mut entries: Vec<(usize, StepEntry)> = Vec::with_capacity(n);
+    for (i, r) in rows.iter().enumerate() {
+        let io = if s.st.first { &[][..] } else { &words[i * row_words..(i + 1) * row_words] };
+        match step_entry(r, io, s, &mut **e, sessions, live) {
+            Ok(x) => {
+                entries.push((i, x));
+                out.push(None);
+            }
+            Err(x) => out.push(Some(Err(x))),
+        }
+    }
+    let slots: Vec<usize> = s.boundary.iter().map(|b| b.2).collect();
+    let mut passes = 0;
+    let most = e.step_most().max(1);
+    let mut lost = None;
+    for part in entries.chunks_mut(most) {
+        let step: Vec<StageRow> = part.iter().map(|x| x.1.row).collect();
+        let mut io = match s.st.first {
+            true => Vec::new(),
+            false => by_slot(part.iter().map(|x| &words[x.0 * row_words..(x.0 + 1) * row_words]), &slots),
+        };
+        passes += 1;
+        // (the step ran or may have: its sessions are past it, and one whose row then fails takes no more chunks)
+        let ran = e.stage_step(&step, &mut io).and_then(|()| if s.st.last { e.head_out(step.len(), false).map(|h| h.0) } else { Ok(Vec::new()) });
+        let picks = match ran {
+            Ok(p) => p,
+            Err(x) => {
+                let gone = x.sticky();
+                for (i, entry) in part.iter() {
+                    sessions[entry.ses].cancelled = true;
+                    out[*i] = Some(err(format!("{}; the step's rows may have run, so the session takes no more chunks: end it and begin another", x.msg)));
+                }
+                if gone {
+                    lost = Some(x);
+                    break;
+                }
+                continue;
+            }
+        };
+        for (j, (i, entry)) in part.iter_mut().enumerate() {
+            let ses = &mut sessions[entry.ses];
+            ses.n = entry.row.at + 1;
+            let a = step_answer(s, &mut **e, (j, entry), &picks, live, ses).map(|pairs| match s.st.last {
+                true => (pairs, Vec::new()),
+                false => (pairs, row_of(&io, &slots, step.len(), j)),
+            });
+            if a.is_err() {
+                ses.cancelled = true;
+            }
+            out[*i] = Some(a);
+        }
+    }
+    if let Some(x) = lost {
+        // (a lost device: the worker answers this and ends)
+        return Err(x);
+    }
+    let mut body: Vec<u16> = Vec::new();
+    let (mut heads, mut handed) = (Vec::with_capacity(n), 0usize);
+    for (a, name) in out.into_iter().zip(&names) {
+        match a.unwrap_or_else(|| err("the step's pass did not run")) {
+            Ok((pairs, io)) => {
+                let mut all = vec![("ok", Value::Bool(true))];
+                all.extend(pairs);
+                heads.push(obj(all));
+                handed += usize::from(!io.is_empty());
+                body.extend(io);
+            }
+            // (`cancelled`: whether the session takes no more chunks, or is as it was)
+            Err(x) => {
+                let over = sessions.iter().any(|q| q.handle == *name && q.cancelled);
+                heads.push(obj(vec![("ok", Value::Bool(false)), ("error", text(&x.msg)), ("cancelled", Value::Bool(over))]));
+            }
+        }
+    }
+    let mut pairs = vec![("rows", list(heads)), ("passes", num(passes))];
+    if !s.st.last {
+        pairs.push(("body", obj(vec![("what", text("boundary")), ("rows", num(handed)), ("bytes", num(body.len() * 2))])));
+    }
+    Ok((pairs, words_bytes(&body)))
+}
+
+/// An entry of a `run_step` checked before anything runs: its session open and not cancelled, its position the session's next, its token in the vocabulary where this
+/// stage reads tokens, its boundary's numbers finite, its sampling taken where this stage draws.
+fn step_entry(r: &Value, io: &[u16], s: &Setup, e: &mut dyn StageEngine, sessions: &mut [Session], live: &Mutex<Live>) -> Result<StepEntry> {
+    let hs = get_str(r, "session").ok_or_else(|| Error("a step's row needs the session".into()))?;
+    check_handle(hs, 's', s.inc)?;
+    let ses = sessions.iter().position(|x| x.handle == hs).ok_or_else(|| Error(format!("{hs}: no session of this handle is open")))?;
+    if sessions[ses].cancelled || live.lock().unwrap_or_else(|e| e.into_inner()).asked(hs) {
+        sessions[ses].cancelled = true;
+        return err(format!("{hs}: cancelled; end the session"));
+    }
+    let at = get_u64(r, "position_start").ok_or_else(|| Error("a step's row needs position_start".into()))? as usize;
+    if at != sessions[ses].n {
+        return err(format!("position_start {at}, where the session holds {} tokens: a step's row continues the sequence", sessions[ses].n));
+    }
+    if at + 2 > e.capacity() {
+        return err(format!("a row at {at}: the context holds {}", e.capacity()));
+    }
+    let given = r.get("token").filter(|v| !matches!(v, Value::Null));
+    let token = match (s.st.first || s.tokens_in, given) {
+        (true, Some(v)) => token_ids(&[v.as_u64().ok_or_else(|| Error("token: a token id".into()))?], s.model.desc.vocab)?[0],
+        (true, None) => return err("this stage reads the row's token id: its run_step needs token"),
+        (false, Some(_)) => return err("a later stage whose layers read no token ids takes none (the row's boundary)"),
+        (false, None) => 0,
+    };
+    if let Some(i) = io.iter().position(|w| w & 0x7F80 == 0x7F80) {
+        return err(format!("the boundary's word {i} is not a finite number"));
+    }
+    let sampler = match r.get("sampling") {
+        Some(v) if s.st.last && !matches!(v, Value::Null) => Some(sampler_of(v, &s.defaults, s.o.ctx)?),
+        _ => None,
+    };
+    Ok(StepEntry { ses, row: StageRow { seq: sessions[ses].seq, token, at }, sampler })
+}
+
+/// What entry `j` of a pass of a `run_step` answers once the pass ran: where its session is, and on the last stage its token (the greedy one, or its sampler's) and
+/// the token's logit.
+fn step_answer(
+    s: &Setup,
+    e: &mut dyn StageEngine,
+    (j, entry): (usize, &mut StepEntry),
+    picks: &[(u32, f32)],
+    live: &Mutex<Live>,
+    ses: &Session,
+) -> Result<Vec<(&'static str, Value)>> {
+    if live.lock().unwrap_or_else(|e| e.into_inner()).asked(&ses.handle) {
+        return err(format!("{}: cancelled during this step; its output is withdrawn and the session is closed to new chunks (end it)", ses.handle));
+    }
+    let mut pairs = vec![("position_end", num(ses.n))];
+    if s.st.last {
+        let (mut token, mut logit) = *picks.get(j).ok_or_else(|| Error(format!("the head gave {} rows, not row {j}", picks.len())))?;
+        if let Some(sm) = entry.sampler.as_mut() {
+            (token, logit) = e.draw(j, sm)?;
+        }
+        if !logit.is_finite() {
+            return err(format!("the head's logit of token {token} is {logit}, not a finite number (the stage's numbers overflowed)"));
+        }
+        pairs.extend([("token", num(token)), ("logit", num(logit))]);
+    }
+    Ok(pairs)
+}
+
+/// Rows of a boundary, each its slots' words one after another (as a `run_step`'s body has them), as a pass takes them: each slot's rows together.
+fn by_slot<'a>(rows: impl Iterator<Item = &'a [u16]> + Clone, slots: &[usize]) -> Vec<u16> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    for &w in slots {
+        rows.clone().for_each(|r| out.extend_from_slice(&r[at..at + w]));
+        at += w;
+    }
+    out
+}
+
+/// Row `j` of a pass's `n` rows, each slot's rows together, as `run_step`'s body has it: its slots' words one after another.
+fn row_of(io: &[u16], slots: &[usize], n: usize, j: usize) -> Vec<u16> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    for &w in slots {
+        out.extend_from_slice(&io[at + j * w..at + (j + 1) * w]);
+        at += n * w;
+    }
+    out
 }
 
 // ---- the client: a worker process ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -1606,7 +1912,24 @@ impl Client {
     /// `exe worker --model DIR --layers A..B` with the options, and `ram`'s flags (`ram_args`); stderr is this process's.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(exe: &Path, dir: &Path, layers: (usize, usize), o: &Opts, head_rows: usize, sessions: usize, k: usize, ram: &[String]) -> Result<Client> {
+        Client::spawn_with(exe, dir, layers, o, head_rows, sessions, k, ram, &[])
+    }
+
+    /// `spawn` with variables of the worker's environment (a check's planted mistake).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with(
+        exe: &Path,
+        dir: &Path,
+        layers: (usize, usize),
+        o: &Opts,
+        head_rows: usize,
+        sessions: usize,
+        k: usize,
+        ram: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<Client> {
         let mut c = std::process::Command::new(exe);
+        c.envs(env.iter().copied());
         c.arg("rangeworker")
             .arg("--model")
             .arg(dir)
@@ -1813,6 +2136,21 @@ fn same(what: &str, a: &(Vec<u32>, Vec<Vec<f32>>), b: &(Vec<u32>, Vec<Vec<f32>>)
 fn stage_bounds(cuts: &[usize], nl: usize) -> Vec<(usize, usize)> {
     let b: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(nl)).collect();
     b.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Where `--cuts A,B` (or `--cut A`; the middle where neither) cut `nl` layers.
+#[cfg(feature = "dev")]
+fn cuts_of(a: &Args, nl: usize) -> Result<Vec<usize>> {
+    let number = |flag: &str, v: &str| v.trim().parse::<usize>().map_err(|_| Error(format!("--{flag} {v}: layer numbers")));
+    let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
+        (Some(v), _) => v.split(',').map(|x| number("cuts", x)).collect::<Result<_>>()?,
+        (None, Some(v)) => vec![number("cut", v)?],
+        (None, None) => vec![nl / 2],
+    };
+    if cuts.windows(2).any(|w| w[0] >= w[1]) || cuts.iter().any(|&c| c == 0 || c >= nl) {
+        return err(format!("cuts {cuts:?}: ascending, inside 1..{nl}"));
+    }
+    Ok(cuts)
 }
 
 /// A chunk through the workers in turn: the first stage's tokens, the boundary through the middle, the last stage's reply (`last`: its request's further
@@ -2181,7 +2519,10 @@ fn spelled<'a>(tok: &Tok, texts: &[&'a str]) -> Option<&'a str> {
 fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((Vec<u32>, Vec<Vec<f32>>), u64)> {
     use crate::sched::{Ev, Reply, Sched, Submit};
     let Some((k, step)) = r.as_step(1)? else { return err("the whole model is no scheduler's step") };
-    let mut s = Sched::new(step, k).keeping(false).recording_rows(true);
+    // (the routers' choices not traced: a traced pass runs a prompt's every row to the end, where a server's, and a worker's, end for the row that is read. A development build's
+    // GLYD_ENGINE_STAGE_FAULT=traced plants that difference, which the first sampled line has to see)
+    let traced = crate::tune!("GLYD_ENGINE_STAGE_FAULT").as_deref() == Some("traced");
+    let mut s = Sched::new(step, k).keeping(false).recording_rows(true).tracing_choices(traced);
     let (tx, rx) = mpsc::channel();
     let reply = Reply { params, max_new: new, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     s.submit(Submit {
@@ -2192,7 +2533,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
         resumed: Default::default(),
         cached: Default::default(),
         created: Default::default(),
-        salt: 0,
+        scope: 0,
         pin: 0,
         priority: 0,
         key: 0,
@@ -2213,7 +2554,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
         }
     }
     let rows: Vec<Vec<f32>> = s.rows.iter().flatten().map(|x| x.1.clone()).collect();
-    // (the routers' choices no longer traced: the next request's step is captured, where a trace reads them)
+    // (the rows no longer recorded: the next request's scheduler asks for its own)
     s.stop_rows();
     Ok(((toks, rows), s.stats.row_reads))
 }
@@ -2221,9 +2562,16 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
 /// `rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D] [--no-graph] [--workers [--worker-exe PATH] [--sessions 2] [--boundary residual]]` (docs/range-worker.md): the whole model's
 /// greedy tokens and logits of a random prompt, then the same through the stages chained in this process (`Split`, each stage's weights loaded once), then through worker processes with
 /// `--workers`; every step's logits and token compared bit for bit. `--sessions 2`: the workers hold two sessions, run a pass each in turn (plain, drafted, one cancelled
-/// and ended mid-way), each against its own whole-model run. Prints "all checks passed", or the first difference and exits 1.
+/// and ended mid-way), each against its own whole-model run. `--steps N`: the workers' steps of N sessions instead (range/steps.rs). Prints "all checks passed", or the
+/// first difference and exits 1.
 #[cfg(feature = "dev")]
 pub fn rangecheck(a: &Args) -> Result<()> {
+    if a.has("steps") {
+        return steps::check(a, a.num("steps", 0usize)?);
+    }
+    if a.num("sessions", 1usize)? > 2 {
+        return err("--sessions: 1 or 2 (--steps N: up to 16 sessions, their rows a step)");
+    }
     #[cfg(target_os = "macos")]
     if METAL {
         return rangecheck_metal(a);
@@ -2256,14 +2604,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
     let ram = experts_ram(a)?;
     let model = Model::load(&dir, ctx, ram.map(|r| r.0))?;
     let (nl, vocab) = (model.layers, model.desc.vocab);
-    let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
-        (Some(v), _) => v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--cuts {v}: layer numbers")))).collect::<Result<_>>()?,
-        (None, Some(v)) => vec![v.trim().parse::<usize>().map_err(|_| Error(format!("--cut {v}: a layer number")))?],
-        (None, None) => vec![nl / 2],
-    };
-    if cuts.windows(2).any(|w| w[0] >= w[1]) || cuts.iter().any(|&c| c == 0 || c >= nl) {
-        return err(format!("cuts {cuts:?}: ascending, inside 1..{nl}"));
-    }
+    let cuts = cuts_of(a, nl)?;
     let weights = match (dir.join("glyd.json").exists(), layout) {
         (true, _) => Weights::Saved,
         (false, None) => Weights::Release,
@@ -2377,7 +2718,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| Error(format!("this program's path: {e}")))?,
         };
-        let o = Opts { ctx, chunk, graph: true, device: 0, layout };
+        let o = Opts { ctx, chunk, part: 0, graph: true, device: 0, layout };
         let t0 = Instant::now();
         let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, sessions, k, &[])).collect::<Result<_>>()?;
         for w in &mut ws {
@@ -2592,15 +2933,8 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
     let model = Model::load(&dir, ctx, ram.map(|r| r.0))?;
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let bpr: usize = model.boundary().iter().map(|x| 2 * x.2).sum();
-    let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
-        (Some(v), _) => v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--cuts {v}: layer numbers")))).collect::<Result<_>>()?,
-        (None, Some(v)) => vec![v.trim().parse::<usize>().map_err(|_| Error(format!("--cut {v}: a layer number")))?],
-        (None, None) => vec![nl / 2],
-    };
-    if cuts.windows(2).any(|w| w[0] >= w[1]) || cuts.iter().any(|&c| c == 0 || c >= nl) {
-        return err(format!("cuts {cuts:?}: ascending, inside 1..{nl}"));
-    }
-    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
+    let cuts = cuts_of(a, nl)?;
+    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, part: 0, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
     let level = level_name(&dir, layout)?;
     let sessions = a.num("sessions", 1usize)?;
     if !(1..=MAX_SESSIONS).contains(&sessions) {
@@ -2650,9 +2984,9 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
         Run::One(e) if hk > 1 => {
             e.set_head_rows(hk)?;
             for (i, ch) in prompt.chunks(o.chunk).enumerate() {
-                e.stage_rows(ch, i * o.chunk, &mut Vec::new(), 0)?;
+                e.stage_chunk(ch, i * o.chunk, &mut Vec::new(), 0)?;
             }
-            e.stage_rows(&whole.0[..hk], np, &mut Vec::new(), hk)?;
+            e.stage_chunk(&whole.0[..hk], np, &mut Vec::new(), hk)?;
             Some(e.head_out(hk, true)?)
         }
         _ => None,

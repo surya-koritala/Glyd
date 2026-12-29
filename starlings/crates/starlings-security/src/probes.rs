@@ -3,6 +3,7 @@ use crate::{
     AuthorityEpoch, EnrollmentReader, Error, Identity, Invitation, NodeStatus, RegistryFence,
     Result, Role, Trust,
     authorization::{Access, LiveConnection},
+    registry::Given,
     transport,
 };
 use serde::{Deserialize, Serialize};
@@ -245,7 +246,7 @@ impl ProbeObservation {
         }
         let state = authority.access.lock().ok()?;
         state.credential(&state.member(node).ok()?).ok()?;
-        if state.draining || !state.registry.as_ref()?.online(node, self.report.epoch) {
+        if state.draining || !state.registry.as_ref()?.stands(node, self.report.epoch) {
             return None;
         }
         Some(ProbeView {
@@ -288,10 +289,13 @@ impl Session {
                 state.credential(&live.local)?;
                 state.credential(&live.peer)?;
                 if state.draining
-                    || !state
-                        .registry
-                        .as_ref()
-                        .is_some_and(|r| r.online(live.peer.node, self.epoch))
+                    || !state.registry.as_ref().is_some_and(|r| {
+                        r.gives(
+                            Given::Measurement(self.epoch),
+                            live.peer.node,
+                            Instant::now(),
+                        )
+                    })
                 {
                     return Err(Error::Expired);
                 }

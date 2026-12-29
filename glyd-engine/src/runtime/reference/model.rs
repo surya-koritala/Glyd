@@ -653,6 +653,13 @@ impl RefModel {
         rows
     }
 
+    /// A picture's row that stands in its token's embedding's place, as the first block reads it: through the embedding's norm, where the model has one, as the
+    /// token's own row goes (`forward_rows`).
+    #[cfg(test)]
+    pub fn at_the_embedding(&self, row: &[f32]) -> Vec<f32> {
+        self.desc.embed.norm.map_or(row.to_vec(), |n| norm(&n, row, self.p.opt("embed_norm"), None))
+    }
+
     /// `forward_seen`, the head on every token's row, or on the last alone, or each token's head input with no head (`rows`); `both`: the input read both
     /// ways (`hidden_rows`).
     fn forward_rows(&mut self, tokens: &[u32], start: u32, rows: Rows, both: bool, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
@@ -684,6 +691,13 @@ impl RefModel {
         }
         let pos: Vec<u32> = (0..tokens.len() as u32).map(|i| start + i).collect();
         let seqs = vec![self.slot.at; tokens.len()];
+        let rounds = self.rounds;
+        let stored = |x: &mut [f32]| x.iter_mut().filter(|_| rounds).for_each(|v| *v = super::bf16(*v));
+        // (before the first block all that is made of the embedding's rows is made of them as `seen` leaves them)
+        if !self.layers.is_empty() {
+            stored(&mut x);
+            seen(&mut x);
+        }
         // (the value source of the attentions with a value residual: the embedding's rows, kept where a block has one)
         let x0: Vec<f32> = if self.layers.iter().any(RefLayer::v_res) { x.clone() } else { Vec::new() };
         let ple: Vec<Vec<f32>> = tokens.iter().map(|&t| self.per_layer_input(t)).collect::<Result<_>>()?;
@@ -703,11 +717,11 @@ impl RefModel {
         // (the normed inputs of the blocks a later block reads, `Moe::input_of`: each token's, held when the block runs)
         let sources: std::collections::BTreeSet<usize> = self.layers.iter().filter_map(RefLayer::input_of).collect();
         let mut held: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = std::collections::BTreeMap::new();
-        let rounds = self.rounds;
-        let stored = |x: &mut [f32]| x.iter_mut().filter(|_| rounds).for_each(|v| *v = super::bf16(*v));
         for b in 0..self.layers.len() {
-            stored(&mut x);
-            seen(&mut x);
+            if b > 0 {
+                stored(&mut x);
+                seen(&mut x);
+            }
             if self.layers[b].enters.is_some() {
                 if n != 1 {
                     return err(format!("block {b}: a looped run's entry on {n} residual streams, where it is the one stream's"));

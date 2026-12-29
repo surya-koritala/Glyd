@@ -22,6 +22,8 @@ pub struct Chat {
     row: std::sync::OnceLock<(crate::tools::Row, Option<String>)>,
     /// The roles whose content the template reads as a list of typed parts (`typed_roles`), found once.
     typed: std::sync::OnceLock<[bool; 3]>,
+    /// Whether the template writes a system message after a user's turn where it stands (`later_system`), found once.
+    later: std::sync::OnceLock<bool>,
     /// What the template writes for an image part of a user's message (`image_part`), found once.
     image: std::sync::OnceLock<Option<String>>,
     /// `renders_of` an image part (`image_turn`).
@@ -608,6 +610,7 @@ impl Chat {
             origin: "model",
             row: std::sync::OnceLock::new(),
             typed: std::sync::OnceLock::new(),
+            later: std::sync::OnceLock::new(),
             image: std::sync::OnceLock::new(),
             image_renders: std::sync::OnceLock::new(),
             audio: std::sync::OnceLock::new(),
@@ -1165,6 +1168,41 @@ impl Chat {
         })
     }
 
+    /// Whether the template writes a system message that comes after a user's turn, or after a tool's result, where it stands: found by renders of a probe conversation with one, at the end and
+    /// before the assistant's turn, behind a system prompt and with none. A template that refuses such a message, leaves it out, or writes it before what it follows has no place for it. (A
+    /// conversation that the template does not write without it says nothing of it.)
+    pub fn later_system(&self) -> bool {
+        *self.later.get_or_init(|| {
+            let says = |role: &str, word: &str| (format!(r#"{{"role":"{role}","content":"glyd_probe_{word}"}}"#), format!("glyd_probe_{word}"));
+            let (first, asked, later, answer, next) =
+                (says("system", "first"), says("user", "asked"), says("system", "later"), says("assistant", "answer"), says("user", "next"));
+            let call = format!(
+                r#"{{"role":"assistant","content":"","tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"{PROBE_FN}","arguments":{{"{}":"glyd_probe_call","{}":{}}}}}}}]}}"#,
+                PROBE_TEXT.0, PROBE_COUNT.0, PROBE_COUNT.1
+            );
+            let call = (call, "glyd_probe_call".to_string());
+            let result = (r#"{"role":"tool","tool_call_id":"call_1","content":"glyd_probe_result"}"#.to_string(), "glyd_probe_result".to_string());
+            // (whether the template writes the conversation with each message's word once, in their order)
+            let written = |list: &[&(String, String)], tools: bool| {
+                let texts: Vec<&str> = list.iter().map(|m| m.0.as_str()).collect();
+                let Ok(messages) = json::parse(&format!("[{}]", texts.join(","))) else { return false };
+                let tools = if tools { self.probe_tool().ok().map(|t| vec![t]) } else { None };
+                let Ok(text) = self.render_json(&messages, &Options { tools, ..Options::new(true) }) else { return false };
+                let at: Vec<Option<usize>> = list.iter().map(|m| text.find(&m.1).filter(|_| text.matches(&m.1).count() == 1)).collect();
+                at.iter().all(Option::is_some) && at.is_sorted()
+            };
+            let mut said = Vec::new();
+            for (before, tools) in [(vec![&asked], false), (vec![&first, &asked], false), (vec![&asked, &call, &result], true)] {
+                for after in [vec![], vec![&answer, &next]] {
+                    if written(&[before.clone(), after.clone()].concat(), tools) {
+                        said.push(written(&[before.clone(), vec![&later], after].concat(), tools));
+                    }
+                }
+            }
+            !said.is_empty() && said.iter().all(|w| *w)
+        })
+    }
+
     /// What the template writes for an image part (`{"type": "image"}`) of a user's message given as typed parts: the probe conversation rendered
     /// with a part of text alone and with an image part before it, and what the second has where the first has nothing, before the text. None where
     /// the template reads no typed parts of a user's, writes nothing for an image, or writes the two otherwise than alike around it. A message with
@@ -1508,10 +1546,13 @@ mod tests {
     /// that calls itself without end is one too; and what the templates of models give their namespaces is given as it was.
     #[test]
     fn a_template_without_end_is_refused() {
+        // (half the stack that a server's thread has. Code that is not optimized takes five times the stack a level of a macro, and has more than such a thread's: with 1 MiB this test ended the whole run wherever the system had no larger
+        // stack of an ended thread to give it.)
+        let stack = if cfg!(debug_assertions) { 4 << 20 } else { 1 << 20 };
         let on_half = |src: &str| {
             let c = Chat::from_template(src).unwrap();
             let run = move || c.render(&[Message::new("user", "hi")], false, None).map_err(|e| e.to_string());
-            std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap()
+            std::thread::Builder::new().stack_size(stack).spawn(run).unwrap().join().unwrap()
         };
         for (value, print) in
             [("ns", "{{ ns }}"), ("(ns,)", "{{ ns }}"), ("[{'a': ns}]", "{{ ns ~ '' }}"), ("1, ns", "{{ ns | string }}"), ("[ns] if ns else 2", "{{ [ns] }}")]

@@ -19,6 +19,8 @@ set -euo pipefail
 engine=$1
 days=$2
 out=$3
+# (one order of names for `sort` and `comm`, whatever the machine's language and tools)
+export LC_ALL=C
 night=${4:-/dev/null}
 max=${MAX:-60}
 [[ "$days" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || { echo "DAYS and MAX: whole numbers" >&2; exit 2; }

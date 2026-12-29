@@ -142,6 +142,7 @@ mod tests {
             additional_listen: vec![],
             routes: vec![],
             source: None,
+            at: None,
         };
         config.save(&profile).unwrap();
         let original = fs::read(state.join("config.json")).unwrap();

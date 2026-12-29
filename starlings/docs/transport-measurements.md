@@ -45,5 +45,5 @@ copy buffers, metadata and TLS use additional unmeasured memory.
 
 The local [raw record](../benchmarks/2026-10-16-loopback-transport/README.md) validates
 the harness only. It is not wired-link, model/inference, native allocation/drain,
-device profile, calibrated planner or Exo qualification. GLY184/175/241 and the
+device profile or calibrated planner qualification. GLY184/175/241 and the
 deployed183/native gates remain open.

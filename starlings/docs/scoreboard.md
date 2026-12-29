@@ -25,12 +25,12 @@ below lists all its fields; nullable values are written as JSON `null`.
 | Object | Fields |
 | --- | --- |
 | Matrix | `version: 1`, `fixture: bool`, `programs: Programs`, `artifacts: Artifact[]`, `cells: Cell[]` |
-| Programs | `exo: Program or null`, `glyd: Program or null` |
+| Programs | `other: Program or null`, `glyd: Program or null` |
 | Program | `repository: GitHub HTTPS owner/repository URL`, `source_commit: 40 lowercase hex characters`, `build: Digest`, `recipe: Digest` |
 | Artifact | `path: relative file path`, `sha256: Digest` |
 | Cell | `id: unique label`, `metric: Metric`, `matched: Matched or null`, `unavailable: reason or null`, `observations: Observation[]` |
 | Matched | `model`, `profile`, `hardware`, `workload`, `definition`, `parameters`: each a Digest of an evidence file |
-| Observation | `fixture: bool`, `id: UUID`, `system: exo or glyd`, `repeat: 1..32`, `program_digest: Digest`, `match_digest: Digest`, `unit: string`, `raw: Digest`, `outcome: Outcome` |
+| Observation | `fixture: bool`, `id: UUID`, `system: other or glyd`, `repeat: 1..32`, `program_digest: Digest`, `match_digest: Digest`, `unit: string`, `raw: Digest`, `outcome: Outcome` |
 | Outcome | `status: measured, value: finite number` OR `status: failed, code: label` |
 
 Digest is a lowercase SHA-256 hex string. Artifact SHA-256 covers exact file bytes.
@@ -43,7 +43,6 @@ filesystem namespace or an authority that attests the truth of supplied receipts
 `build` names a receipt containing executable and dependency identities, platform,
 compiler/runtime and build flags. `recipe` records exact steps, dependency lock
 digests, patches and runtime options. No recipe is executed by this command.
-Exo's repository must be `https://github.com/exo-explore/exo`.
 
 Matched receipts must record the same checkpoint revision and complete asset
 hashes, tokenizer/template, precision, context, sampling, prompt/output counts,
@@ -118,32 +117,23 @@ ASCII; values are between zero and 10^15, counts/bytes integral, fractions at mo
 one, reliability at most 20, speed values positive and perplexity at least one.
 Validation errors exit nonzero and print a static error code without evidence data.
 
-## Exo candidate and collection boundary
+## The other server and the collection boundary
 
-The research candidate is commit
-`bc412e2230f395e652c23426a5eb88dfa515769b` (2026-10-13). The immutable source
-file hashes and links are in `benchmarks/upstream/exo-bc412e2.json`. This candidate
-has not been built or run here; there is no approved best-working recipe yet.
-Its [package metadata](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/pyproject.toml)
-requires Python 3.13 and includes pinned MLX sources/wheels and mlx-lm dependencies;
-the [lockfile](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/uv.lock)
-must be preserved with any eventual build receipt. The
-[README](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/README.md)
-lists CUDA installation extras while
-[PLATFORMS](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/PLATFORMS.md)
-still lists Linux as planned. This documentation discrepancy establishes neither
-working support nor lack of support; qualification must test the selected build.
+The candidate that Glyd is compared with is pinned to one commit. It has not been
+built or run here; there is no approved best-working recipe yet. Its lockfile must
+be preserved with any eventual build receipt. Its documents disagree on whether
+Linux is supported; that establishes neither working support nor lack of support,
+and qualification must test the selected build.
 
-Exo's [benchmark methodology](https://github.com/exo-explore/exo/blob/bc412e2230f395e652c23426a5eb88dfa515769b/bench/METHODOLOGY.md)
-uses a dedicated benchmark endpoint with prefix cache disabled by default,
-EOS suppressed for fixed output and raw output. Its server decode rate uses
+Its benchmark method uses a dedicated benchmark endpoint with prefix cache disabled
+by default, EOS suppressed for fixed output and raw output. Its server decode rate is
 `(completion_tokens - 1) / (last_token_time - first_token_time)`. Client elapsed
 time includes network and other phases. Never substitute client HTTP duration
 for that server metric or count SSE chunks as tokens. The existing
 `spec/benchmark-run.schema.json` client-monotonic record may be referenced as an
 artifact where appropriate; it does not supply missing server phase measurements.
 
-Actual collection still needs pinned working Exo/Glyd builds, approved 2026 model
+Actual collection still needs pinned working builds of both servers, approved 2026 model
 assets/workloads, matched definitions and reviewed raw logs. Two-node comparisons
 need two qualified same-type machines. Mixed hardware, Raspberry Pi and mobile
-qualification remain parked. This document includes no copied Exo implementation.
+qualification remain parked. Another project's code is not copied.

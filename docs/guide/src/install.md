@@ -7,9 +7,9 @@
 | Linux x86_64, NVIDIA Turing or newer (RTX 20 series, T4 and later), driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
 | Linux x86_64, NVIDIA older than Turing (Volta, Pascal and before) | Refused: "older than the engine runs on". |
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
-| macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models and plain mixtures of experts run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the other kinds of model on the CPU backend, correct and slow (below). |
+| macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. The text models of the families named below run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the others on the CPU backend, correct and slow. |
 | Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | The engine: `run`, `serve`, `fit`, `doctor`, from a zip with `glyd.exe` (the engine linked in) and `install.ps1` (below), which fetches the kernels of the machine's GPU (about 6 MB). Run from install to uninstall on an A10G under Windows Server 2022: [the record](https://github.com/surya-koritala/Glyd/blob/main/benchmarks/gates/windows-2026-12-23/README.md) has what passed and what failed. Under Windows' WDDM driver the plans keep 1 GiB more of the GPU free than on Linux. [Ibis](ibis.md) has PowerShell scripts for its own model. |
-| AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
+| AMD (Linux x86_64: Radeon RX 6000, 7000 and 9000, the larger GPUs inside Ryzen AI processors, Instinct MI300 and later) | A preview: the same line as above. It needs no ROCm. It was tried on one small GPU inside a Ryzen, and on no card yet; on Windows (Radeon alone) it is built and not tried. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
 
 The refusals are what `glyd run` prints (exit 3). `glyd doctor` says what the machine has.
@@ -22,12 +22,15 @@ curl -LsSf https://getglyd.com/install.sh | sh
 
 On Linux x86_64 with an NVIDIA GPU, the script installs `glyd` with the engine in one folder (its kernels are in the program: no GPU library)
 (about 100 MB, no Python, no PyTorch), checks each download against the release's sha256, and ends with what `glyd doctor` finds, in short, and
-the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, the line that puts it there comes right before that command. It
+the command to type next. Where the folder of the links (`~/.local/bin`) is not on your PATH, it adds one line to your shell's startup file (`~/.bashrc`, `~/.zshrc`, or a
+file of its own for fish), says so, and takes that line out again with `--uninstall`; `GLYD_NO_PATH=1` leaves the file as it is. At a terminal it prints a few lines; a log
+and `GLYD_VERBOSE=1` have every step. It
 also sets up the background service as a user unit of your account (see [Serving](serve.md)); `GLYD_NO_SERVICE=1` in front of
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
 On a Mac it installs the release's `glyd` for the Mac, with the engine linked in ([On a Mac](#on-a-mac)). On Linux with no NVIDIA GPU, or one older than Turing, it installs the file compression program, and with `--engine=cpu` the engine too,
-which runs models there on the CPU backend.
+which runs models there on the CPU backend. At a terminal it installs the engine there without being asked, and says so where the computer has an NVIDIA card
+whose driver is not installed.
 
 On Linux its first line says the GPU it found and what it installs for it, from `nvidia-smi`: the GPU's name, its driver and its compute capability.
 
@@ -43,12 +46,21 @@ same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--e
 
 ## On a Mac
 
-`glyd run` and `glyd serve` run a dense model on the Mac's own GPU, through Metal, with nothing more to install: at the lossless level (penguin)
-from the release's own weights, and at kestrel, linnet and wren from the model's packs at that level, which take a half to a third of the memory
-(`glyd run MODEL:kestrel`; the first run packs the model, once). So does a mixture of experts with one plain router and SwiGLU experts.
+`glyd run` and `glyd serve` run a model on the Mac's own GPU, through Metal, with nothing more to install, where the GPU has every kind of its layers: at the
+lossless level (penguin) from the release's own weights, and at kestrel, linnet and wren, where the family has those levels, from the model's packs, which take
+a half to a third of the memory (`glyd run MODEL:kestrel`; the first run packs the model, once).
+
+The families whose text models run whole on it: Gemma, Qwen, Llama, Mistral, Nemotron, Kimi, GLM, DeepSeek, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, MiniMax, ERNIE, Hunyuan, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, A.X, AliceAI, Ricursive, Nanbeige, Dory, LongCat, dots, MiniCPM, Alpamayo, Ergo, Intern, Step, Apertus.
+
+Each kind of layer is held to the engine's reference arithmetic on small models, at each of the four levels. Of the releases themselves, ones of Granite,
+Mellum, Nanbeige, MiniCPM and Cohere have been run on a Mac's GPU so far.
 `glyd fit MODEL` says before a download what each level needs and which of the two runs the model, the GPU or the CPU backend, and why where it
-is the CPU: a kind of layer the Metal backend does not have yet, or a save of the model at penguin (the release itself runs on the GPU).
-Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
+is the CPU: a kind of layer the Metal backend does not have yet.
+Images are read on the Mac's GPU too, at every level: the vision tower runs in the 16-bit weights of the release, each of its stages held to the same
+reference on small models, and releases of MiniCPM and Cohere have answered about a picture there. An MLX checkpoint's images are
+read as its release's where its vision tower is found whole ([first run](first-run.md)). Not read there yet: clips of audio, the images of
+Granite Vision, and pages read by Unlimited OCR's second release. A model whose images the GPU does not read is served for text,
+says why as it starts, and refuses an image in words; so does the CPU backend, which reads text alone. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
 
 - The model and its keys and values are held in the memory the CPU and the GPU share, within the limit macOS gives the GPU; `glyd doctor` shows
   that limit and how to raise it.
@@ -159,7 +171,7 @@ user PATH):
 & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
 ```
 
-Takes out the background service (up to v0.43.0 it did not: run `glyd service uninstall` first), then `glyd.exe`, `glyd-engine.exe`, the engine's licence and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
+Takes out the background service (up to v0.43.0 it did not: run `glyd service uninstall` first), then `glyd.exe`, `glyd-engine.exe`, the engine's licence, its credits (`NOTICE-engine`) and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
 the folder's entry on your user PATH, and the folder itself where nothing else is left in it: it removes those files by name, never the folder as a whole.
 The models and the cache (`%USERPROFILE%\.cache\huggingface\hub`, `%USERPROFILE%\.cache\glyd`) and the config file (`%APPDATA%\glyd`) stay, and it says where they
 are. `$env:GLYD_UNINSTALL = '1'` before `irm https://getglyd.com/install.ps1 | iex` does the same. A `glyd.exe` that is still running is not removed: the script
@@ -199,7 +211,7 @@ offline too, and `glyd update --check` and `glyd ps` say that it is staged. One 
 
 A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `glyd update` says the command that updates it (`brew upgrade glyd`,
 `uv tool upgrade glyd`, `python3 -m pip install --upgrade glyd`, ...). Offline (`GLYD_OFFLINE=1` or `HF_HUB_OFFLINE=1`) it refuses, unless
-`GLYD_RELEASE_URL=file:///DIR` holds the named release's files. It goes through `HTTPS_PROXY` and trusts a company's certificate authority
+`GLYD_RELEASE_URL=file:///DIR` (on Windows also `C:\DIR`) holds the named release's files. It goes through `HTTPS_PROXY` and trusts a company's certificate authority
 (`SSL_CERT_FILE`) by the same rules as every other command ([Proxies, company certificates and no network](corporate-networks.md)).
 `GLYD_UPDATE_DIR=FOLDER` updates the install in that folder in place of the one the running `glyd` is in.
 

@@ -1,4 +1,5 @@
 //! Application integration shared by the daemon and bounded acceptance harnesses.
+pub mod api;
 pub mod app;
 pub mod benchmark;
 pub mod calibration;
@@ -18,17 +19,26 @@ pub mod scoreboard;
 pub mod ui;
 
 // The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
+mod asks;
+mod brings;
 mod cluster;
 mod cluster_plan;
+mod console;
 mod daemon;
 mod discovery;
+mod disk;
+mod fetches;
+mod guests;
+mod keeper;
 mod links;
 mod models;
+mod nearby;
 mod service;
 mod service_template;
 #[cfg(feature = "test-backend")]
 mod simulation;
 mod stage;
+mod surroundings;
 mod task_routing;
 mod up;
 

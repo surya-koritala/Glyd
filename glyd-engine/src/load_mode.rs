@@ -121,6 +121,8 @@ pub fn lock_room(want: u64, held: u64, limit: &LockLimit, what: &str) -> Result<
 #[derive(Clone, Debug, Default)]
 struct State {
     choice: Choice,
+    /// The weights the plan keeps in the computer's memory for the GPU's use (`HostLoad::pinned`).
+    host: u64,
     locked: u64,
     refused: u64,
     warnings: Vec<String>,
@@ -147,16 +149,18 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// A load's start (`run`, `serve`, a worker of the service), after its plan and before it reads a weight: the mode `a` asks for, chosen for the plan's host tier
 /// (`LoadPlan::host_tier`); its reads made past the page cache where it is so chosen; and, where it locks, the system's limit checked against what the plan
-/// would lock. The lines the start says of it (none for the default with nothing to say).
-pub fn begin(a: &Args, plan: &crate::plan::LoadPlan) -> Done<Vec<String>> {
+/// would lock. The lines the start says of it (none for the default with nothing to say). Before any of it, on Windows, the room the plan takes on the GPUs
+/// `devices` and in the computer's memory is made, or the load refused (src/room.rs; `say`: its line while it waits).
+pub fn begin(a: &Args, plan: &crate::plan::LoadPlan, devices: &[i32], say: &dyn Fn(&str)) -> Done<Vec<String>> {
     let mode = of(a)?;
     if let Some(r) = crate::stream::refusal(plan) {
         return Err(r);
     }
+    crate::room::before_a_load(plan, devices, say)?;
     let choice = choose(mode, plan.host_tier());
-    let mut st = State { choice, ..State::default() };
-    glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
     let load = plan.host_load(choice);
+    let mut st = State { choice, host: load.pinned, ..State::default() };
+    glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
     let mut lines = Vec::new();
     if mode == Mode::Stream {
         // (a model already on this computer is read from here)
@@ -288,14 +292,16 @@ impl HostLoad {
 }
 
 /// /v1/glyd/info's `load`: the mode asked for and what it chose (reads past the page cache, locks), the bytes locked in RAM by the load's locks and those a lock
-/// was refused for, the pinned memory the process holds now (the driver's, page-locked), the system's limit of locked memory, and the load's warnings. Before
-/// a load (a made-up server) the default mode with nothing done.
+/// was refused for, the pinned memory the process holds now (the driver's, page-locked), the weights the plan keeps in the computer's memory (experts and dense
+/// layers; part of the pinned memory), the system's limit of locked memory, and the load's warnings. Before a load (a made-up server) the default mode with
+/// nothing done.
 pub fn report() -> serde_json::Value {
     let st = state().clone().unwrap_or_default();
     let limit = crate::os::lock_limit();
     json!({
         "mode": st.choice.mode.name(), "uncached": st.choice.uncached, "lock": st.choice.lock,
         "locked_bytes": st.locked, "lock_refused_bytes": st.refused, "pinned_bytes": crate::dev::pinned_bytes(),
+        "host_weights_bytes": st.host,
         "lock_limit_bytes": limit.bytes, "lock_limit": limit.what,
         "streamed": crate::stream::read_so_far().map(|(bytes, requests)| json!({ "bytes": bytes, "requests": requests })),
         "warnings": st.warnings,
@@ -429,9 +435,20 @@ mod tests {
         v.iter().map(|b| b & 1 == 1).collect()
     }
 
+    /// Whether `dir` is on a file system held in memory (tmpfs).
+    #[cfg(target_os = "linux")]
+    fn in_ram(dir: &Path) -> bool {
+        let name = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        // SAFETY: zeros are a value of this plain struct, and the call fills it for a name that ends in a zero byte.
+        let mut at: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(name.as_ptr(), &mut at) }, 0);
+        at.f_type as i64 == libc::TMPFS_MAGIC as i64
+    }
+
     /// A load that read past the page cache ends: of a file in the cache the part a mapping serves from is still there, though nothing has touched it through the
     /// mapping, and the rest is let go; once the mapping is gone the next load's end lets go of all of it. (Beside the test's own program and not in the
-    /// system's folder for temporary files, which may be held in memory: such a file has no pages to let go, and the test would say nothing.)
+    /// system's folder for temporary files, which may be held in memory: such a file has no pages to let go, and the test would say nothing. Where the program itself
+    /// lies in memory, a build folder in /dev/shm, the test says so and ends.)
     #[cfg(target_os = "linux")]
     #[test]
     fn a_loads_end_leaves_the_pages_that_are_read_while_serving() {
@@ -440,6 +457,10 @@ mod tests {
         const PART: usize = 16 << 20;
         let d = std::env::current_exe().unwrap().with_file_name(format!("glyd-load-end-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
+        if in_ram(&d) {
+            println!("skipped: {} lies in memory (tmpfs), whose files have no pages to let go", d.display());
+            return std::fs::remove_dir_all(&d).unwrap();
+        }
         let path = d.join("w.safetensors");
         std::fs::write(&path, vec![7u8; 3 * PART]).unwrap();
         // (only pages the disk has are let go)

@@ -1,7 +1,9 @@
 //! The experts of a layer in one launch (kernels/experts.cu): both products of every chosen expert, the activation between them and each token's weighted sum, for any layer whose
-//! two stacks are in the four-bit block layout. Two kernels: one for a decode step's few rows (`Form::Few`), one for a pass of many (`Form::Many`: a prompt's, or many users' steps at
-//! once). A small launch before either makes the board its blocks take their work from. What they write is what the step products (`fold::moe` twice and their sum) write, bit for bit:
+//! two stacks are in the four-bit block layout. Two forms: one for a decode step's few rows (`Form::Few`; how few is a matter of the GPU: `few`), one for a pass of many (`Form::Many`: a
+//! prompt's, or many users' steps at once). A small launch before either makes the board its blocks take their work from. What they write is what the step products (`fold::moe` twice and their sum) write, bit for bit:
 //! the activation's rows in the plan's order and the tokens' sums. (Each pair's weighted row too, which `Form::Many` keeps in an order of its own.)
+//!
+//! (A round of many users on Hopper has another launch, whose bits are its own: `experts_tile`.)
 //!
 //! `glyd-engine expertsbench [--rows 1,4,8,16] [--shapes all|NAME,...] [--reps N (200)] [--mb N (2000)] [--no-speed]` (a development build's) holds both to the step products' bits on
 //! random layers, then times a layer's experts both ways; `expertsbench launches [--rows 64,256,1024,2048] [--skew 0,1]` says where a pass's time goes, launch by launch, before and after.
@@ -14,12 +16,25 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 /// The most rows of `Form::Few`. (A unit has 8 pairs of an expert at most, so an expert many rows choose is read once for each 8 of them.) On an L40S `Form::Many` was
 /// the slower at 4 and 8 rows, so that a decode step keeps a kernel of its own.
 pub const ROWS: usize = 16;
+/// The same on Hopper, for the steps of many users, each with its guesses. Past `ROWS` rows a processor holds four blocks of `Form::Few` there and not two (kernels/experts.cu: experts_core4_int4).
+/// From 24 rows on that was the faster beside the step products, and took less energy; up to 16 rows two blocks are clearly the faster on some layers (an H100 PCIe, 2026-12-25, four
+/// layers' shapes, even choices and uneven ones, each launch held on the card for some seconds).
+const ROWS_HOPPER: usize = 64;
+/// The processors of a Hopper GPU from which that is so, and from which it takes one launch at all: a whole one's. A slice of one has fewer, was not measured, and keeps the step products.
+const SMS_HOPPER: i64 = 114;
+/// The most pairs an expert, on average over a layer's experts, of such a call: as far as four blocks were the faster on every layer. (With 8, where every expert has a whole unit of pairs in each of
+/// the step products' groups, they were not.)
+const PAIRS_AN_EXPERT_FOUR: usize = 6;
 /// The pairs an expert, on average over a layer's experts, below which a pass of many rows takes `Form::Many`: as far as it was measured, and faster (up to 64 pairs an expert on 256
 /// experts of 2048 by 512 and 171 on 48 of 1280 by 512, both at 2,048 rows, even choices and uneven ones). Measured on an RTX 4080 SUPER and an L40S, not derived from their properties.
 const PAIRS_AN_EXPERT: usize = 172;
 /// The same on an L4: where the step products' first goes to their prompt kernel, which unpacks a weight once for 128 pairs. Up to there one launch was the faster at every count
 /// measured; past it the slower at 107 pairs an expert spread evenly, and the faster at 107 uneven ones, 128 and 171 (whole layers, 48 experts of 1280 by 512).
 const PAIRS_AN_EXPERT_L4: usize = crate::fold::MOE_PROMPT_FROM[0] as usize;
+/// The same on Hopper, as far as it was measured there (an H100 PCIe, 2026-12-25, up to 85 pairs an expert on 48 experts of 1280 by 512 and 64 on 256 of 2048 by 512), and the pairs an expert from
+/// which it is so. Below them, from 17 rows on, the step products are the faster there: a processor holds more of the small blocks they are cut into (`fold::moe_groups`) than of these. (Up to
+/// `ROWS_HOPPER` rows and `PAIRS_AN_EXPERT_FOUR` pairs an expert `Form::Few` is faster than either.)
+const PAIRS_AN_EXPERT_HOPPER: std::ops::Range<usize> = 12..crate::fold::MOE_PROMPT_FROM[0] as usize;
 /// The shared memory of a block of `Form::Many`'s launch beside its own arrays: its sums (kernels/experts.cu: `part`, 8 of 64 rows by 24 pairs, fp32).
 const MANY_SHARED: u32 = 8 * 64 * 24 * 4;
 /// The matrix rows of a unit of `Form::Many`'s second product: a layer's width is a multiple of it.
@@ -28,13 +43,15 @@ const MANY_ROWS: usize = 128;
 const PAIRS: usize = 512;
 /// The shared memory a launch may ask for with no more said (CUDA's own limit for a kernel nobody allowed more), which the plan's keeps to.
 const PLAIN_SHARED: u32 = 48 << 10;
+/// The pairs of an expert a unit of `Form::Few` has at the most (kernels/experts.cu: GROUP).
+const GROUP: i32 = 8;
 /// A block's threads.
 const THREADS: u32 = 256;
 
 /// The kernel a call takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
-    /// up to `ROWS` rows
+    /// few rows (`few`)
     Few,
     /// more
     Many,
@@ -44,6 +61,8 @@ pub enum Form {
 pub struct ExpertsCore {
     plan: crate::kt::experts_plan,
     few: crate::kt::experts_core_int4,
+    /// `few` with four blocks a processor, for more than `ROWS` rows
+    four: crate::kt::experts_core4_int4,
     board: crate::kt::experts_board,
     many: crate::kt::experts_many_int4,
 }
@@ -52,7 +71,6 @@ pub struct ExpertsCore {
 static FORCE: AtomicI32 = AtomicI32::new(0);
 /// The calls that took one launch (`taken`).
 static TAKEN: AtomicU64 = AtomicU64::new(0);
-
 /// How a check has the experts computed, whatever the GPU and the pairs: None the rule's choice, Some(false) the step products, Some(true) one launch wherever it can run.
 pub fn force(one: Option<bool>) {
     FORCE.store(one.map_or(0, |o| 1 + o as i32), Ordering::Relaxed);
@@ -63,6 +81,12 @@ pub fn taken() -> u64 {
     TAKEN.load(Ordering::Relaxed)
 }
 
+/// What a check says where a development build was asked for one launch at every call that can take it (GLYD_ENGINE_EXPERTS_ONE=1) and no call did: a comparison of the two ways, or a list of words by the one,
+/// would have judged nothing.
+pub fn asked_and_never_ran() -> Option<&'static str> {
+    (taken() == 0 && forced() == Some(true)).then_some("GLYD_ENGINE_EXPERTS_ONE=1 asks for a layer's experts in one launch, and no call took it")
+}
+
 /// `force`'s choice, or a development build's GLYD_ENGINE_EXPERTS_ONE (0: never, 1: wherever it can run).
 fn forced() -> Option<bool> {
     match FORCE.load(Ordering::Relaxed) {
@@ -71,21 +95,51 @@ fn forced() -> Option<bool> {
     }
 }
 
-/// The pairs an expert below which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
-/// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4 and an L40S.
-fn pairs_an_expert(code: i64) -> Option<usize> {
-    match code - 89 {
-        crate::fold::GEFORCE | crate::fold::L40S => Some(PAIRS_AN_EXPERT),
-        crate::fold::L4 => Some(PAIRS_AN_EXPERT_L4),
+/// Whether a check, or a development build's switch, has the experts computed by the step products alone.
+pub(crate) fn never() -> bool {
+    forced() == Some(false)
+}
+
+/// The pairs an expert with which a GPU of this code (`fold::gpu_code`) takes a pass of many rows in one launch; None: a class it was not measured on, which keeps the step products for
+/// few rows and many. Measured: GeForce Ada (an RTX 4080 SUPER), an L4, an L40S and a whole Hopper GPU of `sms` processors (an H100 PCIe; a slice of one keeps the step products).
+pub(crate) fn pairs_an_expert(code: i64, sms: i64) -> Option<std::ops::Range<usize>> {
+    use crate::fold::{generation, ADA, GEFORCE, HOPPER, L4, L40S};
+    match code {
+        _ if generation(code) == HOPPER => (sms >= SMS_HOPPER).then_some(PAIRS_AN_EXPERT_HOPPER),
+        _ if [GEFORCE + ADA, L40S + ADA].contains(&code) => Some(0..PAIRS_AN_EXPERT),
+        _ if code == L4 + ADA => Some(0..PAIRS_AN_EXPERT_L4),
         _ => None,
     }
+}
+
+/// Whether a call of `t` rows of `k` choices is one of few rows on a GPU of this code (`fold::gpu_code`) and so many processors.
+pub(crate) fn few(code: i64, sms: i64, experts: usize, (t, k): (usize, usize)) -> bool {
+    use crate::fold::{generation, HOPPER};
+    t <= ROWS || (generation(code) == HOPPER && sms >= SMS_HOPPER && t <= ROWS_HOPPER && t * k <= PAIRS_AN_EXPERT_FOUR * experts)
+}
+
+/// Whether a call is one of few rows on the current GPU. A development build's GLYD_ENGINE_EXPERTS_FOUR=0 leaves the steps of more than `ROWS` rows to the step products, as they were.
+fn few_here(experts: usize, (t, k): (usize, usize)) -> Result<bool> {
+    if t <= ROWS {
+        return Ok(true);
+    }
+    if crate::tune!("GLYD_ENGINE_EXPERTS_FOUR").as_deref() == Some("0") {
+        return Ok(false);
+    }
+    Ok(few(crate::fold::this_gpu()?, crate::fold::sm_count()?, experts, (t, k)))
+}
+
+/// `pairs_an_expert` for replies that are `exact` or not. On Hopper exact replies keep the step products: one launch writes the same bits, but they are what those replies had there before it, and
+/// `--exact-replies` promises the kernels a GPU had.
+pub(crate) fn pairs_for(code: i64, sms: i64, exact: bool) -> Option<std::ops::Range<usize>> {
+    pairs_an_expert(code, sms).filter(|_| !(exact && crate::fold::generation(code) == crate::fold::HOPPER))
 }
 
 /// Whether the current GPU is of a class the kernels of this file, and the router's for many tokens, were measured on (or a check asks for them: `force`).
 pub(crate) fn measured() -> Result<bool> {
     Ok(match forced() {
         Some(f) => f,
-        None => pairs_an_expert(crate::fold::this_gpu()?).is_some(),
+        None => pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact()).is_some(),
     })
 }
 
@@ -140,15 +194,24 @@ pub fn shape(up: &Pack, down: &Pack, experts: usize) -> Option<(usize, usize)> {
 impl ExpertsCore {
     /// The kernels in the current context's module.
     pub fn load() -> Result<ExpertsCore> {
-        Ok(ExpertsCore { plan: crate::dev::here()?, few: crate::dev::here()?, board: crate::dev::here()?, many: crate::dev::here()? })
+        Ok(ExpertsCore {
+            plan: crate::dev::here()?,
+            few: crate::dev::here()?,
+            four: crate::dev::here()?,
+            board: crate::dev::here()?,
+            many: crate::dev::here()?,
+        })
     }
 
-    /// The blocks of a form's launch the GPU holds at once, for a call of `pairs` pairs. (A kernel is allowed the largest call's shared memory at every size asked for: the allowance is
+    /// The blocks of a form's launch the GPU holds at once, for a call of `t` rows and `pairs` pairs. (A kernel is allowed the largest call's shared memory at every size asked for: the allowance is
     /// the kernel's, so that a smaller one set after it would refuse the larger calls to come.)
-    fn blocks(form: Form, pairs: usize) -> Result<usize> {
+    fn blocks(form: Form, t: usize, pairs: usize) -> Result<usize> {
         use crate::dev::Typed;
         let (a_sm, sms) = match form {
-            Form::Few => crate::fold::per_sm_most(crate::kt::experts_core_int4::NAME, THREADS, core_shared(pairs), core_shared(PAIRS))?,
+            Form::Few => {
+                let name = if t > ROWS { crate::kt::experts_core4_int4::NAME } else { crate::kt::experts_core_int4::NAME };
+                crate::fold::per_sm_most(name, THREADS, core_shared(pairs), core_shared(PAIRS))?
+            }
             Form::Many => crate::fold::per_sm_most(crate::kt::experts_many_int4::NAME, THREADS, MANY_SHARED, MANY_SHARED)?,
         };
         Ok((a_sm * sms) as usize)
@@ -156,9 +219,9 @@ impl ExpertsCore {
 
     /// The form that can take a call: `shape`'s stacks, a fused activation, and products whose K the step products leave whole (few experts of few rows: they split it over blocks, and the
     /// parts' sum has another order). None: the step products alone.
-    pub fn form(up: &Pack, down: &Pack, experts: usize, act: i64, t: usize, k: usize) -> Result<Option<Form>> {
+    pub fn form(up: &Pack, down: &Pack, experts: usize, act: i64, (t, k): (usize, usize)) -> Result<Option<Form>> {
         let Some((h, i)) = shape(up, down, experts) else { return Ok(None) };
-        let form = if t <= ROWS { Form::Few } else { Form::Many };
+        let form = if few_here(experts, (t, k))? { Form::Few } else { Form::Many };
         let fits = match form {
             Form::Few => t * k <= PAIRS && plan_shared(experts, t * k) <= PLAIN_SHARED,
             Form::Many => h.is_multiple_of(MANY_ROWS) && t * k <= i32::MAX as usize / (h / 64 + i / 64),
@@ -168,13 +231,17 @@ impl ExpertsCore {
     }
 
     /// The form a step's call takes: `form`'s where it was measured to be the faster (`pairs_an_expert`).
-    pub fn choice(up: &Pack, down: &Pack, experts: usize, act: i64, t: usize, k: usize) -> Result<Option<Form>> {
+    pub fn choice(up: &Pack, down: &Pack, experts: usize, act: i64, (t, k): (usize, usize)) -> Result<Option<Form>> {
         let wanted = match forced() {
             Some(f) => f,
-            None => pairs_an_expert(crate::fold::this_gpu()?).is_some_and(|most| t <= ROWS || t * k < most * experts),
+            None => {
+                let few = few_here(experts, (t, k))?;
+                pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact())
+                    .is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
+            }
         };
         if wanted {
-            ExpertsCore::form(up, down, experts, act, t, k)
+            ExpertsCore::form(up, down, experts, act, (t, k))
         } else {
             Ok(None)
         }
@@ -185,7 +252,7 @@ impl ExpertsCore {
     /// # Safety
     /// Live device buffers of the sizes `Call` says, the board alone in use by this call; the context of `load` is current.
     pub unsafe fn run(&self, s: Stream, c: &Call) -> Result<()> {
-        let (Some((h, i)), Some(form)) = (shape(c.up, c.down, c.experts), ExpertsCore::form(c.up, c.down, c.experts, c.act, c.t, c.k)?) else {
+        let (Some((h, i)), Some(form)) = (shape(c.up, c.down, c.experts), ExpertsCore::form(c.up, c.down, c.experts, c.act, (c.t, c.k))?) else {
             return err(format!("the experts' one launch does not take {} rows of {} choices over {} experts, activation {}", c.t, c.k, c.experts, c.act));
         };
         let (Words::Tiered { blocks: up_scales, .. }, Words::Tiered { blocks: down_scales, .. }) = (&c.up.words, &c.down.words) else {
@@ -193,14 +260,19 @@ impl ExpertsCore {
         };
         let pairs = c.t * c.k;
         // (a block for every unit at most: a group of pairs has a unit for each 64 rows of its two products, and there are as many groups as pairs where all have experts of their own)
-        let blocks = ExpertsCore::blocks(form, pairs)?.min(pairs * (i / 64 + h / 64)) as u32;
+        let blocks = ExpertsCore::blocks(form, c.t, pairs)?.min(pairs * (i / 64 + h / 64)) as u32;
         let (e, t, k, h, i, act) = (c.experts as i32, c.t as i32, c.k as i32, h as i32, i as i32, c.act as i32);
         TAKEN.fetch_add(1, Ordering::Relaxed);
         match form {
             Form::Few => {
-                launch!(self.plan, [1, 1, 1], [32, 1, 1], smem plan_shared(c.experts, pairs), s; c.ids, t, k, e, h, c.plan, c.board, c.y)?;
-                launch!(self.few, [blocks, 1, 1], [THREADS, 1, 1], smem core_shared(pairs), s;
-                    c.up.data, *up_scales, c.down.data, *down_scales, e, h, i, t, k, act, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y)
+                launch!(self.plan, [1, 1, 1], [32, 1, 1], smem plan_shared(c.experts, pairs), s; c.ids, t, k, e, h, GROUP, c.plan, c.board, c.y)?;
+                if c.t > ROWS {
+                    launch!(self.four, [blocks, 1, 1], [THREADS, 1, 1], smem core_shared(pairs), s;
+                        c.up.data, *up_scales, c.down.data, *down_scales, e, h, i, t, k, act, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y)
+                } else {
+                    launch!(self.few, [blocks, 1, 1], [THREADS, 1, 1], smem core_shared(pairs), s;
+                        c.up.data, *up_scales, c.down.data, *down_scales, e, h, i, t, k, act, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y)
+                }
             }
             Form::Many => {
                 crate::fold::moe_way(c.ids, pairs as i64, c.experts as i64, c.plan, s)?;
@@ -368,15 +440,26 @@ mod bench {
         lib.moe(c.down, e, c.a, t, k, false, c.plan, 0, c.wts, c.ids, c.y, c.slots, c.t * c.k * h * 4, 0, s, (0, 0))
     }
 
-    /// Both forms' bits against the step products' on random layers, and one input of each `reps` times (`Form::Many`'s a tenth as often).
+    /// Both forms' bits against the step products' on random layers, and one input of each `reps` times (`Form::Many`'s a tenth as often). A layer whose K the step products split on this GPU is
+    /// named as open, and never counted as held.
     fn check(dev: &Dev, lib: &Lib, core: &ExpertsCore, reps: usize) -> Result<()> {
         let mut r = Rng(0x2026_1223_0F2A_0001);
-        let mut seen = 0usize;
+        let (mut seen, mut layers) = (0usize, 0usize);
         for (experts, h, i, k, act) in CHECKS {
+            let before = seen;
             let (up, down) = (stack(dev, experts, 2 * i, h, Some(&mut r))?, stack(dev, experts, h, i, Some(&mut r))?);
             let many = h % MANY_ROWS == 0;
-            let rows: &[usize] = if many { &[1, 2, 3, 4, 8, 9, 16, 17, 100, 700, 2048] } else { &[1, 2, 3, 4, 8, 9, 16] };
-            for &t in rows {
+            // (between 16 rows and a prompt's the form is the class's: a layer the kernel of many rows does not take is held there where the one of few rows does)
+            let mut rows = vec![1, 2, 3, 4, 8, 9, 16];
+            for t in [17, 24, 33, 64] {
+                if many || ExpertsCore::form(&up.pack, &down.pack, experts, act, (t, k))? == Some(Form::Few) {
+                    rows.push(t);
+                }
+            }
+            if many {
+                rows.extend([100, 700, 2048]);
+            }
+            for &t in &rows {
                 for how in [Choice::Even, Choice::Same, Choice::Holes] {
                     let n = if how != Choice::Even {
                         1
@@ -390,7 +473,16 @@ mod bench {
                     seen += held(dev, lib, core, &mut r, (&up.pack, &down.pack), (experts, h, i, k, act), choices_of(how), t, n)?;
                 }
             }
-            println!("ok   {experts} experts of {h} by {i}, {k} a token, activation {act}: 1 to {} rows, the step products' bits", rows[rows.len() - 1]);
+            let layer = format!("{experts} experts of {h} by {i}, {k} a token, activation {act}");
+            if seen == before {
+                println!("open {layer}: the step products split this layer's K over blocks on this GPU, so the launch leaves it to them and nothing was held");
+            } else {
+                layers += 1;
+                println!("ok   {layer}: 1 to {} rows, the step products' bits", rows[rows.len() - 1]);
+            }
+        }
+        if 2 * layers <= CHECKS.len() {
+            return err(format!("{layers} of the {} layers were held: too few to say that the launch gives the step products' bits on this GPU", CHECKS.len()));
         }
         // (the layers timed, at the most rows a pass has, their choices uneven)
         for (name, experts, h, i, k) in SHAPES {
@@ -420,8 +512,11 @@ mod bench {
                 let by = |many: bool| -> Result<Vec<u32>> {
                     out.fill_async(0xFF, dev.stream)?;
                     force(Some(many));
+                    // (Hopper's own for many tokens has bits of its own: `hoppercheck` holds it)
+                    crate::experts_hopper::force(Some(false));
                     // SAFETY: live device buffers of the sizes the kernel reads and writes.
                     let ran = unsafe { kern.logits(dev.stream, x.ptr, h, w.ptr, out.ptr, t, e, h) };
+                    crate::experts_hopper::force(None);
                     force(None);
                     ran?;
                     dev.sync()?;
@@ -480,7 +575,11 @@ mod bench {
             y: o.y.ptr,
         };
         let what = format!("{experts} experts of {h} by {i}, {k} a token, activation {act}, {t} rows");
-        let Some(form) = ExpertsCore::form(up, down, experts, act, t, k)? else {
+        let Some(form) = ExpertsCore::form(up, down, experts, act, (t, k))? else {
+            // (few experts of few rows: with as many blocks at once as an HBM part holds, the step products split K there, and the launch leaves such a layer to them)
+            if !(crate::fold::moe_whole_k(experts, i / 64, h)? && crate::fold::moe_whole_k(experts, h / 64, i)?) {
+                return Ok(0);
+            }
             return err(format!("{what}: a call the launch does not take, so nothing was held"));
         };
         old.blank(dev.stream)?;
@@ -719,10 +818,10 @@ mod bench {
         if a.need(1, "").is_ok_and(|what| what == "launches") {
             return launches(&dev, &lib, &core, a);
         }
-        let blocks = (ExpertsCore::blocks(Form::Few, 1)?, ExpertsCore::blocks(Form::Many, 1)?);
+        let blocks = (ExpertsCore::blocks(Form::Few, 1, 1)?, ExpertsCore::blocks(Form::Few, ROWS + 1, 1)?, ExpertsCore::blocks(Form::Many, ROWS + 1, 1)?);
         println!(
-            "{} (sm_{}{}): a layer's experts in one launch, up to {} blocks at once for few rows and {} for many",
-            dev.name, dev.cc.0, dev.cc.1, blocks.0, blocks.1
+            "{} (sm_{}{}): a layer's experts in one launch, up to {} blocks at once for few rows, {} for a step of many users where they take the same form, and {} for many",
+            dev.name, dev.cc.0, dev.cc.1, blocks.0, blocks.1, blocks.2
         );
         check(&dev, &lib, &core, a.num("reps", 200usize)?)?;
         if a.has("no-speed") {
@@ -794,6 +893,29 @@ mod tests {
         let own = 8 * 64 * 8 * 4 + 256 * 4;
         assert!(2 * (own + core_shared(PAIRS)) <= 100 << 10, "{}", core_shared(PAIRS));
         assert!(plan_shared(512, PAIRS) <= PLAIN_SHARED, "{}", plan_shared(512, PAIRS));
+        // (four in the 227 KB that Hopper gives)
+        assert!(4 * (own + core_shared(PAIRS)) <= 227 << 10, "{}", core_shared(PAIRS));
+    }
+
+    #[test]
+    fn a_step_of_many_users_is_one_of_few_rows_on_hopper_alone() {
+        use crate::fold::gpu_code;
+        let on = |cc, name, sms| move |experts, t, k| few(gpu_code(cc, name), sms, experts, (t, k));
+        let hopper = on((9, 0), "NVIDIA H100 PCIe", 114);
+        assert!(hopper(256, 16, 8) && hopper(256, 17, 8) && hopper(256, 64, 8));
+        assert!(!hopper(256, 65, 8), "past the rows that were timed");
+        // (with more than six pairs an expert the others have the call, at however few rows past 16)
+        assert!(hopper(64, 48, 8) && !hopper(64, 49, 8) && !hopper(64, 64, 8) && hopper(48, 64, 4) && hopper(8, 16, 8) && !hopper(8, 17, 8));
+        for (cc, name, sms) in [
+            ((8, 9), "NVIDIA L40S", 142),
+            ((8, 9), "NVIDIA L4", 58),
+            ((8, 9), "NVIDIA GeForce RTX 4080 SUPER", 80),
+            ((10, 0), "NVIDIA B200", 148),
+            ((9, 0), "NVIDIA H100 PCIe MIG 3g.40gb", 46),
+        ] {
+            let other = on(cc, name, sms);
+            assert!(other(256, 16, 8) && !other(256, 17, 8), "{name}");
+        }
     }
 
     #[test]
@@ -806,16 +928,20 @@ mod tests {
     fn a_class_that_was_not_measured_keeps_the_step_products() {
         use crate::fold::{gpu_code, A10, GEFORCE, H100, L4, L40S};
         for (name, most) in [
-            ("NVIDIA GeForce RTX 4080 SUPER", Some(172)),
-            ("NVIDIA L40S", Some(172)),
-            ("NVIDIA L4", Some(96)),
+            ("NVIDIA GeForce RTX 4080 SUPER", Some(0..172)),
+            ("NVIDIA L40S", Some(0..172)),
+            ("NVIDIA L4", Some(0..96)),
             ("NVIDIA L40", None),
             ("NVIDIA RTX 6000 Ada Generation", None),
         ] {
-            assert_eq!(pairs_an_expert(gpu_code((8, 9), name)), most, "{name}");
+            assert_eq!(pairs_an_expert(gpu_code((8, 9), name), 80), most, "{name}");
         }
-        for (cc, name) in [((8, 6), "NVIDIA GeForce RTX 3090"), ((8, 6), "NVIDIA A10G"), ((9, 0), "NVIDIA H100"), ((12, 0), "NVIDIA GeForce RTX 5090")] {
-            assert_eq!(pairs_an_expert(gpu_code(cc, name)), None, "{name}");
+        for (cc, name) in [((8, 6), "NVIDIA GeForce RTX 3090"), ((8, 6), "NVIDIA A10G"), ((10, 0), "NVIDIA B200"), ((12, 0), "NVIDIA GeForce RTX 5090")] {
+            assert_eq!(pairs_an_expert(gpu_code(cc, name), 148), None, "{name}");
+        }
+        for name in ["NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA H200"] {
+            assert_eq!(pairs_an_expert(gpu_code((9, 0), name), 114), Some(12..96), "{name}");
+            assert_eq!(pairs_an_expert(gpu_code((9, 0), name), 113), None, "a slice of {name}");
         }
         assert!([GEFORCE, L4, L40S, A10, H100].iter().all(|c| c % 1000 == 0), "a class and a generation are told apart by their digits");
     }

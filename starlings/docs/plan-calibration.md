@@ -4,12 +4,12 @@ GLY-181's `plan calibrate INPUT_JSON` compares the existing planner's estimates
 with supplied observations. It reads files only: no benchmark, model, process,
 device, network, reservation or native admission runs. It is separate from
 [client benchmark inspection](benchmark-inspection.md) and the
-[Exo scoreboard](scoreboard.md); it does not infer missing server measurements
+[scoreboard](scoreboard.md); it does not infer missing server measurements
 from client durations, token counts or SSE chunks.
 
 The report always has `qualification: not_assessed` and `admission: false`.
 Predictions remain estimates even when file hashes and record bindings validate.
-Nothing is refitted, approved, admitted or classified as an Exo win. Actual native
+Nothing is refitted, approved, admitted or classified as a win. Actual native
 collection, review of prediction thresholds and measured calibration remain open.
 
 ## Input and identity

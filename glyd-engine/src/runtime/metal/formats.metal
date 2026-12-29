@@ -348,6 +348,21 @@ kernel void gq_rows_product(device const float* x [[buffer(0)]], device const uc
     y[(ulong)g.y * C + 32 * g.x + l] = a;
 }
 
+// The experts' gather of a row layout: y[j, o] = sum_r x[j / each, r] P[e R + r, o] for each pair j (e = ids[j]), P [E R, C] the packs of E experts one after
+// another, each [R, C] (an expert's matrix turned: its R inputs by its C outputs). x [pairs / each, R] f32, y [pairs, C] f32. Groups (C / 32, pairs): lane l
+// the output 32 g.x + l, summed over r in order; an input of 0 reads no weight. An expert past the last gives zeros and reads no weight.
+kernel void gq_rows_gather(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const ushort* blocks [[buffer(2)]],
+                           device float* y [[buffer(3)]], device const uint* ids [[buffer(4)]], constant uint& R [[buffer(5)]], constant uint& C [[buffer(6)]],
+                           constant uint& bits [[buffer(7)]], constant uint& stride [[buffer(8)]], constant uint& E [[buffer(9)]],
+                           constant uint& each [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    uint e = ids[g.y];
+    device const float* xr = x + (ulong)(g.y / each) * R;
+    float a = 0.0f;
+    for (uint r = 0; e < E && r < R; r++)
+        if (xr[r] != 0.0f) a = fma(xr[r], gq_bf(gq_row_value(data, blocks, bits, C, stride, e * R + r, g.x, l)), a);
+    y[(ulong)g.y * C + 32 * g.x + l] = a;
+}
+
 // Hummingbird's codebook row layouts (glyd-gpu/src/codebook.rs: c3r, c2r): a matrix of neuron rows [N, C], row n's codes `bits` (3 or 2) bits each
 // in a little-endian bitstream (cstride = C bits / 8 bytes a row), a bf16 scale a run of 32 (C / 32 a row), and 2^bits bf16 codebook entries of the
 // row's own. Weight (n, j) = scale[n][j / 32] codebook[n][code], the product of two bf16 exact in f32: what the kernels multiply by.

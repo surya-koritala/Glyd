@@ -9,7 +9,7 @@ use crate::conn::Conn;
 use crate::constrain::{Hold, Spec};
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
-use crate::sampler::{fresh_seed, Dry, Lp, Params};
+use crate::sampler::{Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod adapters;
+/// The front end for a model that runs on a cluster (src/server/afar.rs).
+pub mod afar;
 mod anthropic;
 /// A request's body sent in chunks (src/server/chunked.rs), which the service reads too.
 pub(crate) mod chunked;
@@ -92,6 +94,39 @@ pub mod tls {
 }
 
 pub(crate) const PAGE: &str = include_str!("../data/chat.html");
+/// The page's line about where the model runs, as `page_for` finds it.
+const WHERE: &str = "<p id=\"where\"></p>";
+
+/// The chat page for a reader who asked for it at the address `host` (the request's Host). Under its box it says where the model runs, so far as that is known to
+/// be so: on the reader's own computer, which nothing typed leaves, or on the computer of that name. The first is `data-here` alone, which the page's script shows
+/// where the browser has the page open at this computer's own address. It says neither at that address where the server was started over SSH (`far`): that reader
+/// may be at the other end of a tunnel.
+pub(crate) fn page_for(host: &str, far: bool) -> String {
+    let name = hostname(host);
+    let plain = !name.is_empty() && name.len() <= 253 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b));
+    let line = match is_loopback_addr(&name) {
+        true if far => return PAGE.to_string(),
+        true => "<p id=\"where\" data-here=\"The model runs on this computer. Nothing you type leaves it.\"></p>".to_string(),
+        false if plain => format!("<p id=\"where\">The model runs on {}. What you type goes to that computer.</p>", name.trim_matches(['[', ']'])),
+        false => return PAGE.to_string(),
+    };
+    PAGE.replacen(WHERE, &line, 1)
+}
+
+/// Whether this server was started from an SSH session.
+pub(crate) fn over_ssh() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+}
+
+/// The page's letters, those of Glyd Code's page (Inter 4 and OpenMono, their Latin parts; both under the SIL Open Font License, NOTICE): the file at the address
+/// `path`, for the page of a server and of the service.
+pub(crate) fn font(path: &str) -> Option<&'static [u8]> {
+    match path {
+        "/fonts/inter.woff2" => Some(include_bytes!("../data/fonts/inter.woff2")),
+        "/fonts/openmono.woff2" => Some(include_bytes!("../data/fonts/openmono.woff2")),
+        _ => None,
+    }
+}
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
 
@@ -236,6 +271,8 @@ pub enum Job {
     Term { messages: Vec<Message>, request: Request, out: Sender<Piece>, abort: Arc<AtomicBool> },
     /// A sequence for the scheduler (what a request's thread sends: `Remote`).
     Seq(Submit),
+    /// A sequence for the cluster the model runs on, with its request's bearer token (src/server/afar.rs).
+    Afar(Submit, Arc<str>),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
     Embed(crate::sched::Embed),
     /// A page's route picked by the model's router on the engine's thread, between the scheduler's rounds (`Sched::look_page`), before its prompt is made.
@@ -262,7 +299,7 @@ pub enum Endpoint {
 }
 
 pub enum Piece {
-    Text(String),
+    Text(crate::conv::Part, String),
     End(std::result::Result<Outcome, String>),
 }
 
@@ -1022,7 +1059,7 @@ fn key_digest(key: &str) -> [u8; 32] {
 }
 
 /// The page's own headers: what a script in it may load and be framed by (itself only), no sniffing, no referrer.
-pub(crate) const PAGE_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
+pub(crate) const PAGE_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; font-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
 
 /// A JSON string literal.
 pub fn jstr(s: &str) -> String {
@@ -1058,6 +1095,7 @@ fn error_body(msg: &str, code: u16) -> String {
         _ if msg.contains("maximum context length") => "context_length_exceeded",
         _ => "",
     };
+    let slug = afar::code_of(msg).unwrap_or(slug);
     let slug = if slug.is_empty() { "null".to_string() } else { jstr(slug) };
     format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{slug}}}}}", jstr(msg))
 }
@@ -1082,7 +1120,7 @@ pub(crate) fn retry_headers(cors: &str, code: u16, msg: &str) -> String {
         return cors.to_string();
     }
     let memory = msg == crate::sched::MEMORY_TAKEN || msg.contains("out of memory");
-    format!("{cors}Retry-After: {}\r\n", if memory { 5 } else { 1 })
+    format!("{cors}Retry-After: {}\r\n", afar::after_of(msg).unwrap_or(if memory { 5 } else { 1 }))
 }
 
 /// The server runs alone (qwenserve, and `glyd serve` of a mode of the same model's published packs): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
@@ -1393,10 +1431,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     if let Some(x) = num(v, "repetition_penalty") {
         p.repetition_penalty = x as f32;
     }
-    p.seed = fresh_seed();
-    if let Some(x) = num(v, "seed").filter(|&x| x != -1.0) {
-        p.seed = x as i64 as u64;
-    }
+    p.seeded(num(v, "seed").filter(|&x| x != -1.0).map(|x| x as i64 as u64));
     p.logit_bias = logit_bias_of(v, usize::MAX).unwrap_or_default();
     if let Some(b) = v.get("ignore_eos").and_then(Value::as_bool) {
         r.ignore_eos = b;
@@ -1760,12 +1795,15 @@ fn routed(sh: &Shared, images: &[Arc<crate::vision::Image>], said: Option<bool>)
     Ok(())
 }
 
-/// The model as OpenAI's list has it, and as Anthropic's does (`type`, `display_name`, `created_at`): the one object serves the clients of both.
+/// The model as OpenAI's list has it, and as Anthropic's does (`type`, `display_name`, `created_at`): the one object serves the clients of both. The name to
+/// display is the catalog's, where it has one.
 fn model_json(name: &str, window: usize) -> String {
+    static CATALOG: std::sync::OnceLock<crate::models::Manifest> = std::sync::OnceLock::new();
     let created = now();
     format!(
-        "{{\"id\":{0},\"object\":\"model\",\"created\":{created},\"owned_by\":\"glyd\",\"max_model_len\":{window},\"type\":\"model\",\"display_name\":{0},\"created_at\":\"{1}\"}}",
+        "{{\"id\":{},\"object\":\"model\",\"created\":{created},\"owned_by\":\"glyd\",\"max_model_len\":{window},\"type\":\"model\",\"display_name\":{},\"created_at\":\"{}\"}}",
         jstr(name),
+        jstr(&crate::models::shown(name, CATALOG.get_or_init(crate::models::Manifest::load))),
         rfc3339(created)
     )
 }
@@ -2506,7 +2544,9 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         }
         let mut ids = match segmented {
             Some(ids) => ids,
-            None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
+            // (the turns of the conversation that were read for a request before it are not read again)
+            None if !api.add_special.unwrap_or(false) => sh.tok.encode_turns(&text, salt_of(v))?,
+            None => sh.tok.encode_with(&text, true)?,
         };
         // (the images and clips read here, on the request's thread, each within the budget of memory for decoding media (`media::read`): each one's place
         // made as long as its tokens; the media in the order of their places)
@@ -2648,6 +2688,8 @@ fn messages_for_place(
     keep_last: bool,
     place: &str,
 ) -> std::result::Result<Vec<Value>, String> {
+    let own = tools::without_client_line(v);
+    let v = own.as_ref().unwrap_or(v);
     // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image; a clip likewise)
     let with_images = media.as_ref().is_some_and(|m| m.sees) && c.is_some_and(|c| c.writes_image_as(place));
     // (a template that writes every part as a turn of its own, Inkling 2's, writes a tool's message's images so too: a place inside its text would open
@@ -2856,7 +2898,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         }
     }
     text.push_str(&prefix);
-    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o));
+    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o, salt_of(v)));
     Ok((text, in_thinking, prefix, urls, ids))
 }
 
@@ -3958,7 +4000,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if let Some(msg) = failure {
         eprintln!("glyd: a request failed: {msg}");
         return if started {
-            let _ = sse(s, &format!("{{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}", jstr(&msg)));
+            let code = afar::code_of(&msg).map_or(String::new(), |c| format!(",\"code\":{}", jstr(c)));
+            let _ = sse(s, &format!("{{\"error\":{{\"message\":{},\"type\":\"server_error\"{code}}}}}", jstr(&msg)));
             let _ = sse(s, "[DONE]");
             let _ = s.write_all(b"0\r\n\r\n");
         } else if fault != 400 {
@@ -5230,16 +5273,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/") | ("GET" | "HEAD", "/index.html") => {
             // (a page given with the server, read for each request: its own headers, since it loads its files from /web/)
             let (page, headers) = match PAGE_DIR.get() {
-                Some(d) => {
-                    (std::fs::read(d.join("chat.html")).unwrap_or_else(|e| format!("<p>{}: {e}</p>", d.join("chat.html").display()).into_bytes()).into(), "")
-                }
-                None => (std::borrow::Cow::Borrowed(PAGE.as_bytes()), PAGE_HEADERS),
+                Some(d) => (std::fs::read(d.join("chat.html")).unwrap_or_else(|e| format!("<p>{}: {e}</p>", d.join("chat.html").display()).into_bytes()), ""),
+                None => (page_for(&req.host, over_ssh()).into_bytes(), PAGE_HEADERS),
             };
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{headers}{cors}Connection: close\r\n\r\n", page.len());
             if s.write_all(head.as_bytes()).is_ok() && req.method == "GET" {
                 s.write_all(&page).ok();
             }
         }
+        ("GET", p) if font(p).is_some() => respond_with(&mut *s, 200, "font/woff2", &cors, font(p).unwrap_or_default()),
         ("GET", p) if p.starts_with("/web/") && PAGE_DIR.get().is_some() => {
             // (a file of the page's: a plain name, no path)
             let f = &p[5..];
@@ -5418,6 +5460,16 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") if life.leaving() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         // (the step watchdog fired: the server is ending, for its supervisor to start it again)
         ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
+        ("GET", afar::CLUSTER_PATH) if ctx.rt.afar.get().is_some() => {
+            if let Some(front) = ctx.rt.afar.get() {
+                afar::cluster(front, &mut *s, &cors, req.auth.as_deref())
+            }
+        }
+        ("GET" | "HEAD", "/ready") if ctx.rt.afar.get().is_some() => {
+            if let Some(front) = ctx.rt.afar.get() {
+                afar::ready(front, &mut *s, &cors)
+            }
+        }
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
@@ -5602,6 +5654,18 @@ fn takes_system(c: &Chat) -> bool {
     c.render(&messages, true, None).is_ok_and(|t| t.contains(MARK))
 }
 
+/// What the template does with a request's `enable_thinking`. None: nothing, it has no such switch. Else what a request that does not give it gets: `on`, `off`, or
+/// `model`, where the template writes neither and the model decides. Found by rendering a conversation all three ways.
+fn thinking_switch(c: &Chat) -> Option<&'static str> {
+    let with = |t: Option<bool>| c.render(&[crate::chat::Message::new("user", "hi")], true, t).ok();
+    let (on, off, unasked) = (with(Some(true))?, with(Some(false))?, with(None)?);
+    (on != off).then_some(match unasked {
+        u if u == on => "on",
+        u if u == off => "off",
+        _ => "model",
+    })
+}
+
 /// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): its row's name, None where the template has no tools
 /// or its calls are refused (no row of the table fits, and none could be derived from it).
 fn call_reader(c: &Chat) -> Option<&str> {
@@ -5639,6 +5703,7 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
             ("eos_token", token("eos_token")),
             ("tools", Value::Bool(caps.contains(&"tools"))),
             ("thinking", Value::Bool(caps.contains(&"thinking"))),
+            ("enable_thinking", thinking_switch(c).map_or(Value::Null, Value::from)),
             ("system_role", Value::Bool(takes_system(c))),
         ])
     });
@@ -6134,6 +6199,9 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("sleep", rt.rest.json()),
         ]),
     ));
+    // (the host tier of KV pages: what it may hold, and where callers are told what was found in the cache, the rates its copies are priced at and how many copies back were declined for their
+    // price: src/kv_host.rs)
+    o.push(("kv_host", json::parse(&rt.figures.kv_host.info(rt.tell_cached.load(Ordering::Relaxed)).to_string()).unwrap_or(Value::Null)));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
     o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
     json::to_compact(&obj(o))
@@ -6215,9 +6283,9 @@ impl Remote {
         self.start_in(prompt, images, o, (0, 0, 0))
     }
 
-    /// `start_with` in the cache scope `salt` (`sched::Submit::salt`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
+    /// `start_with` in the cache scope `scope` (`sched::Submit::scope`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
     /// (`sched::Submit::priority`; 0: none named).
-    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (salt, pin, priority): (u64, u32, i32)) -> Result<Handle> {
+    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (scope, pin, priority): (u64, u32, i32)) -> Result<Handle> {
         if prompt.is_empty() {
             return err("an empty prompt");
         }
@@ -6230,7 +6298,7 @@ impl Remote {
         crate::otel::adopt(&abort);
         let no_images = images.is_empty();
         self.tx
-            .send(Job::Seq(Submit {
+            .send(afar::job(Submit {
                 prompt: prompt.to_vec(),
                 reply: o.clone(),
                 out,
@@ -6238,7 +6306,7 @@ impl Remote {
                 resumed: Default::default(),
                 cached: cached.clone(),
                 created: created.clone(),
-                salt,
+                scope,
                 pin,
                 priority,
                 key: caller(),
@@ -6332,7 +6400,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     match job {
         Job::Http { s, req, chat, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
-                as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
+                afar::as_client(&sh, &req, || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
                     Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p),
@@ -6366,11 +6434,11 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
             })
         }),
         Job::Messages { s, req, count, id } => spawn_handler(s, media_client(&req), move |s| {
-            crate::otel::with_caller(Some(traced(&req, id)), || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count)))
+            crate::otel::with_caller(Some(traced(&req, id)), || afar::as_client(&sh, &req, || anthropic::handle(&sh, &tx, s, &req, count)))
         }),
         Job::Api { s, req, kind, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
-                as_caller(req.auth.as_deref(), || match kind {
+                afar::as_client(&sh, &req, || match kind {
                     Endpoint::Responses => responses::handle(&sh, &tx, s, &req),
                     Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
                 })
@@ -6381,7 +6449,8 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 let mut remote = Remote { tx, window: sh.window };
                 let mut talk = Talk { e: &mut remote, tok: &sh.tok, chat: sh.chat.as_ref() };
                 let sink = out.clone();
-                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r =
+                    talk.reply_parts(&messages, &request, &mut |part, t| sink.send(Piece::Text(part, t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             });
         }
@@ -6530,8 +6599,8 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     Job::Kv(k) => {
                         let _timed = rt.watch.round();
                         match k {
-                            kvfile::KvJob::Save { tokens, salt, out } => {
-                                let _ = out.send(sched.kv_save(&tokens, salt));
+                            kvfile::KvJob::Save { tokens, scope, out } => {
+                                let _ = out.send(sched.kv_save(&tokens, scope));
                             }
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));
@@ -8579,11 +8648,93 @@ pub(crate) mod tests {
         let (st, head, body) = ask(addr, "GET", "/", &[("Host", &host)]);
         assert_eq!(st, 200);
         assert!(body.contains("<html") || body.contains("<!DOCTYPE") || body.contains("<!doctype"));
-        for want in ["content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", "x-content-type-options: nosniff", "referrer-policy: no-referrer"] {
+        assert_eq!(body, page_for(&host, over_ssh()));
+        for want in ["content-security-policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; font-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", "x-content-type-options: nosniff", "referrer-policy: no-referrer"] {
             assert!(head.contains(want), "{want} in {head}");
         }
         let (st, head, body) = ask(addr, "HEAD", "/", &[("Host", &host)]);
         assert_eq!((st, body.as_str(), head.contains("content-length")), (200, "", true));
+        // (its letters: each file that the page names is this server's own, and no address of another computer is in the page's style)
+        let style = &PAGE[PAGE.find("<style>").unwrap()..PAGE.find("</style>").unwrap()];
+        let named: Vec<&str> = style.split("url(").skip(1).filter_map(|s| s.split(')').next()).collect();
+        assert_eq!(named, ["/fonts/inter.woff2", "/fonts/openmono.woff2"]);
+        assert!(!style.contains("http"));
+        for f in named {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(format!("GET {f} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            let head = String::from_utf8_lossy(&got[..got.len().min(400)]).to_lowercase();
+            assert!(head.starts_with("http/1.1 200") && head.contains("content-type: font/woff2") && got.ends_with(font(f).unwrap()), "{f}: {head}");
+            assert!(font(f).unwrap().starts_with(b"wOF2"), "{f}");
+        }
+        assert_eq!(ask(addr, "GET", "/fonts/another.woff2", &[("Host", &host)]).0, 404);
+        // (their owners are named where the licence asks for it, with its text)
+        let notice = include_str!("../../NOTICE");
+        for of in ["The Inter Project Authors", "Renzhi Li", "Ahmed Hatem", "2026, Anomaly", "SIL OPEN FONT LICENSE Version 1.1", "PERMISSION AND CONDITIONS"] {
+            assert!(notice.contains(of), "{of}");
+        }
+    }
+
+    /// The page says where the model runs, and that nothing typed leaves the reader's computer only to one who asked at that computer's own address: a reader on
+    /// another computer is told which one has the model, and one who may be at the end of an SSH tunnel is told nothing. A name that is not one is not repeated.
+    #[test]
+    fn the_page_says_where_the_model_runs_to_whoever_reads_it() {
+        let line = |host: &str, far: bool| {
+            let page = page_for(host, far);
+            assert_eq!(page.matches("id=\"where\"").count(), 1);
+            page.split_once("<p id=\"where\"").unwrap().1.split_once("</p>").unwrap().0.to_string()
+        };
+        // (nothing stands there for a reader at this computer until the script has looked at the address in the browser)
+        for here in ["localhost:8000", "127.0.0.1:8000", "[::1]:8000", "localhost"] {
+            assert_eq!(line(here, false), " data-here=\"The model runs on this computer. Nothing you type leaves it.\">", "{here}");
+            assert_eq!(line(here, true), ">", "{here}");
+        }
+        let script = PAGE.split_once("const where = ").unwrap().1;
+        assert!(
+            script.starts_with(
+                "$('#where'), at = location.hostname, here = /^(localhost|.+\\.localhost|127(\\.\\d{1,3}){3}|\\[::1\\])$/.test(at);\n\
+                 if (where.dataset.here) where.textContent = here ? where.dataset.here : 'The model runs on ' + at + '. What you type goes to that computer.';\n"
+            ),
+            "the promise is shown without a look at the address"
+        );
+        assert_eq!(PAGE.matches("dataset.here").count(), 2);
+        for (there, name) in
+            [("gpu-box.lan:8000", "gpu-box.lan"), ("192.168.1.5:8000", "192.168.1.5"), ("[fd00::5]:8000", "fd00::5"), ("glyd.example.com", "glyd.example.com")]
+        {
+            for far in [false, true] {
+                assert_eq!(line(there, far), format!(">The model runs on {name}. What you type goes to that computer."), "{there}");
+            }
+        }
+        for none in ["", "<script>alert(1)</script>", "a b", "x\"y"] {
+            assert_eq!(line(none, false), ">", "{none}");
+        }
+        // (and over the wire, from a server that is open to the network)
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let addr = listen("127.0.0.1:0", "m", 4096, None, false, tx).unwrap();
+        let page = ask(addr, "GET", "/", &[("Host", "192.168.1.5:8000")]).2;
+        assert!(page.contains("The model runs on 192.168.1.5. What") && !page.contains("Nothing you type leaves"));
+    }
+
+    /// The list of models has the catalog's name of the one that is served, for a program and for the page to show; its id is as it was.
+    #[test]
+    fn a_model_is_shown_by_the_catalogs_name() {
+        let shown = |name: &str| {
+            let v = json::parse(&model_json(name, 4096)).unwrap();
+            assert_eq!(v.get("id").and_then(Value::as_str), Some(name));
+            v.get("display_name").and_then(Value::as_str).unwrap().to_string()
+        };
+        for (name, short) in [
+            ("ibm-granite/granite-4.2-3b", "granite4.2:3b"),
+            ("ibm-granite/granite-4.2-3b:wren", "granite4.2:3b:wren"),
+            ("ibm-granite/granite-4.2-3b:penguin", "granite4.2:3b"),
+            ("glyd/granite-4.2-3b-linnet", "granite4.2:3b:linnet"),
+            ("org/another", "org/another"),
+            ("org/another:kestrel", "org/another:kestrel"),
+            ("my-own-name", "my-own-name"),
+        ] {
+            assert_eq!(shown(name), short, "{name}");
+        }
     }
 
     /// A server that is open to the network (a bound address that is not this computer's own, which it needs a key or `--insecure-no-auth` to start on): the Host is any name the computer has, but CORS is off, there is
@@ -13514,6 +13665,7 @@ pub(crate) mod tests {
         let t = at(&d, &["chat_template"]);
         assert_eq!((at(t, &["text"]).as_str(), at(t, &["source"]).as_str()), (Some(template.as_str()), Some("model")));
         assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(true)));
+        assert_eq!(at(t, &["enable_thinking"]).as_str(), Some("on"));
         assert_eq!(strs(at(&d, &["capabilities"])), ["completion", "tools", "thinking"]);
         assert_eq!((strs(at(&d, &["modalities", "input"])), strs(at(&d, &["modalities", "output"]))), (vec!["text"], vec!["text"]));
         // (how a clip is read: null for a model that reads no audio)
@@ -13540,7 +13692,7 @@ pub(crate) mod tests {
         // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
         let load = at(&d, &["load"]);
         assert!(at(load, &["mode"]).as_str().is_some_and(|m| crate::load_mode::Mode::parse(m).is_some()), "{load:?}");
-        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "lock_limit", "warnings"] {
+        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "host_weights_bytes", "lock_limit", "warnings"] {
             assert!(!matches!(at(load, &[k]), Value::Null), "load.{k}: {load:?}");
         }
         // a client's own render of the template the info gave is the server's rendered prompt
@@ -13572,6 +13724,24 @@ pub(crate) mod tests {
         assert_eq!(at(&show, &["model_info", "tokenizer.chat_template"]).as_str(), Some(template.as_str()));
         let params = at(&show, &["parameters"]).as_str().unwrap();
         assert!(params.contains(&format!("{:<30} {window}", "num_ctx")) && params.contains(&format!("{:<30} 1", "temperature")), "{params}");
+    }
+
+    /// What a template does with `enable_thinking`, by the templates recorded from the families' releases.
+    #[test]
+    fn a_template_says_whether_it_thinks_unasked() {
+        let of = |t: &str| thinking_switch(&Chat::from_template(t).unwrap());
+        for (template, want) in [
+            (include_str!("../tests/fixtures/chat_gemma4_tools.jinja"), Some("off")),
+            (include_str!("../tests/fixtures/chat_qwen35_tools.jinja"), Some("off")),
+            (include_str!("../tests/fixtures/chat_minicpm_v.jinja"), Some("off")),
+            (include_str!("../tests/fixtures/chat_qwen38_tools.jinja"), Some("on")),
+            (include_str!("../tests/fixtures/chat_lfm3_vl.jinja"), Some("on")),
+            (include_str!("../tests/fixtures/chat_minicpm5.jinja"), Some("model")),
+            (include_str!("../tests/fixtures/chat_mellum2.jinja"), None),
+            ("{% for m in messages %}{{ m.content }}{% endfor %}", None),
+        ] {
+            assert_eq!(of(template), want, "{}", &template[..60.min(template.len())]);
+        }
     }
 
     /// #574: a model with no thinking and no tools says so, in the info, in `/props` and in `/api/show` alike; so does one whose template refuses a system message,

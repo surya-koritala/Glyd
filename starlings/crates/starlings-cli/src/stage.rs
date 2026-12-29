@@ -2,6 +2,7 @@
 //! route's `sessions` at once (GLY-190).
 use crate::cluster::{Result, security};
 use crate::{pipeline, routes::StageRoute};
+use starlings_protocol::Digest;
 use starlings_security::{
     Identity, Invitation, ListenerBudget, NodeStatus, PeerListener, PrivateDir, RegistryFence,
 };
@@ -78,11 +79,12 @@ impl Owner {
             .map(|s| s.clone())
             .map_err(|_| "STAGE_STATE_FAILED".into())
     }
-    pub fn announcement(&self) -> Arc<Mutex<Status>> {
-        self.status.clone()
-    }
     pub fn drain(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+    /// Its engine is gone and its ports are free.
+    fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
     pub fn join(&mut self) -> Result<()> {
         self.drain();
@@ -95,6 +97,127 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.join();
+    }
+}
+/// The stages of one machine's daemon, each of another model (#200). They come and go while the
+/// daemon runs, and none is loaded again for another's sake.
+#[derive(Default)]
+pub struct Stages(Mutex<Vec<Held>>);
+struct Held {
+    route: StageRoute,
+    owner: Owner,
+    /// It was taken away, and holds its engine's memory and its ports until it has ended.
+    leaves: bool,
+}
+impl Held {
+    fn model(&self) -> &Digest {
+        &self.route.model_files_sha256
+    }
+    fn ports(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+        ports(&self.route)
+    }
+}
+fn ports(route: &StageRoute) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+    [route.listen, route.data_listen]
+        .into_iter()
+        .chain(route.more_data_listen.iter().copied())
+}
+/// One stage as `Stages::status` gives it.
+#[derive(serde::Serialize)]
+pub struct Standing {
+    pub model: Digest,
+    #[serde(flatten)]
+    pub status: Status,
+    /// It was taken away, and has not ended yet.
+    pub leaves: bool,
+}
+impl Stages {
+    /// One stage more. Its model is none of the others', and its ports are its own: the same
+    /// model's next stage, of another plan, waits until the one before it has ended.
+    pub fn put(&self, route: StageRoute, state: PathBuf, fence: RegistryFence) -> Result<()> {
+        let mut held = self.0.lock().map_err(|_| "STAGE_STATE_FAILED")?;
+        held.retain(|h| !h.leaves || !h.owner.ended());
+        if let Some(there) = held.iter().find(|h| h.model() == &route.model_files_sha256) {
+            return Err(match there.leaves {
+                true => "STAGE_ENDING: the stage of this model has not ended yet; ask again",
+                false => "STAGE_HELD: this model has a stage here already",
+            }
+            .into());
+        }
+        if held.len() >= starlings_security::MOST_STAGES {
+            return Err(format!(
+                "STAGES_FULL: {} models are here, the most a machine takes",
+                held.len()
+            ));
+        }
+        if let Some(port) = ports(&route).find(|p| held.iter().any(|h| h.ports().any(|q| q == *p)))
+        {
+            return Err(format!("STAGE_PORT: {port} is another model's here"));
+        }
+        let owner = Owner::start(route.clone(), state, fence)?;
+        held.push(Held {
+            route,
+            owner,
+            leaves: false,
+        });
+        Ok(())
+    }
+    /// The stage of `model` ends, its requests with it: whether there was one. Its thread is
+    /// waited for by whoever asks next, never here.
+    pub fn take(&self, model: &Digest) -> Result<bool> {
+        let mut held = self.0.lock().map_err(|_| "STAGE_STATE_FAILED")?;
+        let found = held.iter_mut().find(|h| h.model() == model);
+        if let Some(stage) = found {
+            stage.owner.drain();
+            stage.leaves = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub fn none(&self) -> bool {
+        self.0.lock().is_ok_and(|held| held.is_empty())
+    }
+    pub fn status(&self) -> Result<Vec<Standing>> {
+        let mut held = self.0.lock().map_err(|_| "STAGE_STATE_FAILED")?;
+        held.retain(|h| !h.leaves || !h.owner.ended());
+        held.iter()
+            .map(|h| {
+                Ok(Standing {
+                    model: h.model().clone(),
+                    status: h.owner.status()?,
+                    leaves: h.leaves,
+                })
+            })
+            .collect()
+    }
+    /// What the registry would hear of them now, to tell a change by.
+    pub fn advertised(&self) -> Vec<(Digest, bool)> {
+        let Ok(held) = self.0.lock() else {
+            return Vec::new();
+        };
+        held.iter()
+            .map(|h| (h.model().clone(), !h.leaves && advertised(&h.owner.status)))
+            .collect()
+    }
+    /// Every stage that can take a request, in the machine's sample.
+    pub fn qualify_sample(&self, sample: &mut starlings_protocol::NodeCapabilities) {
+        let Ok(held) = self.0.lock() else { return };
+        for stage in held.iter().filter(|h| !h.leaves) {
+            qualify_sample(&stage.owner.status, &stage.route, sample);
+        }
+    }
+    pub fn drain(&self) {
+        if let Ok(held) = self.0.lock() {
+            held.iter().for_each(|h| h.owner.drain());
+        }
+    }
+    pub fn join(&self) -> Result<()> {
+        self.drain();
+        let mut held = match self.0.lock() {
+            Ok(mut held) => std::mem::take(&mut *held),
+            Err(_) => return Err("STAGE_STATE_FAILED".into()),
+        };
+        held.iter_mut().try_for_each(|h| h.owner.join())
     }
 }
 fn set(status: &Mutex<Status>, state: &'static str) {
@@ -133,7 +256,8 @@ fn supervise(
     set(status, "loading");
     // A load the daemon's stop ended is not a failure of the launch: `None`, and nothing logged
     // (#1316: a stop during a restart's load read as `STAGE_LAUNCH: Expired`).
-    let launch = || match pipeline::Warm::launch(route, &state.join("engine"), state, stop) {
+    let sealed = crate::model_files::sealed_at(state, &route.model_files_sha256);
+    let launch = || match pipeline::Warm::launch(route, &state.join("engine"), &sealed, stop) {
         Ok(warm) => Ok(Some(Arc::new(warm))),
         Err(_) if stop.load(Ordering::Relaxed) => Ok(None),
         Err(e) => {
@@ -145,7 +269,11 @@ fn supervise(
     // #1316: the stage's ports are taken before its engine loads (minutes for a release), so a
     // port another program holds is said at once, and the first machine can try its path to this
     // one meanwhile. Nothing connected is served before the engine is ready.
-    let control = PeerListener::bind(route.listen, ListenerBudget::default())
+    // (every request comes from the coordinator, one address: its share is every session's, and
+    // those of requests that have just ended)
+    let share = 2 * pipeline::MAX_SESSIONS;
+    let budget = ListenerBudget::with_share(share).for_approved(1, route.sessions as usize);
+    let control = PeerListener::bind(route.listen, budget)
         .map_err(security)
         .inspect_err(|e| eprintln!("STAGE_PORT: {} ({e})", route.listen))?;
     // One data listener for each session slot (GLY-190).
@@ -164,9 +292,7 @@ fn supervise(
     };
     // (what connected while the engine loaded was for nobody: no request is sent to a stage
     // before its sample says ready)
-    while let Ok(Some(early)) = control.try_accept() {
-        drop(early);
-    }
+    control.turn_away().map_err(security)?;
     // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     {
@@ -212,6 +338,7 @@ fn supervise(
         let mut reloading: Option<
             thread::ScopedJoinHandle<'_, Result<Option<Arc<pipeline::Warm>>>>,
         > = None;
+        let mut looked = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             // Offline, the warm stage takes no connection; it stays loaded for the coordinator's
             // return.
@@ -242,13 +369,9 @@ fn supervise(
                 // connection is closed at once, so that the coordinator's request is refused
                 // now as not ready rather than failing when its handshake gives up (10 s).
                 // Nothing is read from it; the listeners stay bound.
-                while let Ok(Some(early)) = control.try_accept() {
-                    drop(early);
-                }
+                control.turn_away().map_err(security)?;
                 for (_, listener, _) in &data {
-                    while let Ok(Some(stale)) = listener.try_accept() {
-                        drop(stale);
-                    }
+                    listener.turn_away().map_err(security)?;
                 }
                 thread::sleep(Duration::from_millis(20));
                 continue;
@@ -284,35 +407,36 @@ fn supervise(
                 continue;
             }
             set(status, if busy == 0 { "ready" } else { "serving" });
+            // What the runs of another authority left goes (`Warm::leave_others`), beside this
+            // loop: the engine may be in a pass.
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = std::time::Instant::now();
+                let epoch = fence.status().map_err(security)?.0.number.0;
+                if warm.keeps_another(epoch) {
+                    let warm = warm.clone();
+                    threads.spawn(move || warm.leave_others(epoch, stop));
+                }
+            }
             // A data connection outside a request belongs to nobody. Only while none is in
             // flight: a request's peer may connect before this stage has read its Start.
             if busy == 0 {
                 for (_, listener, _) in &data {
-                    while let Ok(Some(stale)) = listener.try_accept() {
-                        drop(stale);
-                    }
+                    listener.turn_away().map_err(security)?;
                 }
             }
+            // Only the coordinator (an address this machine asks it at, a standby's too (#582), or
+            // this host) opens a request; anyone else on the network is dropped before the
+            // handshake, one that says nothing gets none, and a handshake gets 2 s (GLY-366).
             // With every slot serving, a new connection waits in the backlog until one frees.
             let accepted = if busy < route.sessions {
-                control.try_accept()
+                let mut coordinators = fence.coordinators().map_err(security)?;
+                coordinators.push(pin.endpoint().ip());
+                control.try_accept_of(|ip| may_ask(ip, &coordinators))
             } else {
                 Ok(None)
             };
             match accepted {
                 Ok(Some(incoming)) => {
-                    // Only the coordinator (an address this machine asks it at, a standby's too
-                    // (#582), or this host) opens a request; anyone else on the network is
-                    // dropped before the handshake, and a handshake gets 2 s, so silent
-                    // connections cannot hold this one accept loop (GLY-366).
-                    let mut coordinators = fence.coordinators().map_err(security)?;
-                    coordinators.push(pin.endpoint().ip());
-                    if !incoming
-                        .peer_ip()
-                        .is_some_and(|ip| may_ask(ip, &coordinators))
-                    {
-                        continue;
-                    }
                     let incoming = incoming.within(Duration::from_secs(2));
                     // Reload the atomically refreshed leaf for each connection.
                     let identity = Identity::load(&directory, "identity.json").map_err(security)?;
@@ -338,7 +462,8 @@ fn supervise(
                             .map_err(|_| "STAGE_PLACEMENT_FAILED")?;
                         // The last epoch's runtime may outlive its requests for a moment: this
                         // connection is then dropped and the coordinator's next one finds it gone.
-                        let Ok(made) = starlings_security::StageRuntime::new(
+                        let Ok(made) = starlings_security::StageRuntime::of(
+                            route.model_files_sha256.as_str(),
                             worker,
                             fence.clone(),
                             route.sessions as usize,
@@ -373,7 +498,7 @@ fn supervise(
                             channel,
                         );
                         if let Ok(mut report) = status.lock() {
-                            report.requests += 1;
+                            report.requests += u64::from(!matches!(served, Ok(None)));
                             if let Err(error) = served {
                                 report.failed_requests += 1;
                                 report.error = Some(format!("LAST_REQUEST: {error:?}"));
@@ -401,13 +526,24 @@ fn supervise(
     Ok(())
 }
 
-/// How a stage's sample says the places of its `StageRoute::reach` it has not reached (#1310).
+/// What one execution profile of a sample holds (`Backend` in `spec/control.schema.json`). A sample
+/// with a longer one is no sample, and the heartbeat it is in does not count.
+const PROFILE_MOST: usize = 128;
+/// How a stage's sample says the places of its `StageRoute::reach` it has not reached (#1310): the
+/// first of them, as many as a profile holds. There is one for each session.
 pub fn reach_profile(unreached: &[std::net::SocketAddr]) -> String {
-    if unreached.is_empty() {
+    let Some((first, more)) = unreached.split_first() else {
         return crate::routes::REACH_PROFILE.into();
+    };
+    let mut said = format!("{}{first}", crate::routes::UNREACHED_PROFILE);
+    for place in more {
+        let place = format!(",{place}");
+        if said.len() + place.len() > PROFILE_MOST {
+            break;
+        }
+        said += &place;
     }
-    let places: Vec<String> = unreached.iter().map(ToString::to_string).collect();
-    format!("{}{}", crate::routes::UNREACHED_PROFILE, places.join(","))
+    said
 }
 /// How a stage's sample names the plan it serves (`StageRoute::plan`) and what it loaded: its
 /// layers, layout and whether FP8 matrices are held coded (#1297), and the places of a layer's
@@ -462,17 +598,24 @@ pub fn qualify_sample(
     ) else {
         return;
     };
-    sample.state = NodeCapabilitiesState::Ready;
-    sample.control_endpoint = format!("tls://{}", route.listen);
-    sample.tensor_endpoint = format!("tls://{}", route.data_listen);
-    sample.memory_pools.push(MemoryPool {
-        pool_id: route.device_id.clone(),
-        kind: MemoryPoolKind::Device,
-        total_bytes: Decimal(*total),
-        available_bytes: Decimal(*free),
-        reserved_bytes: Decimal(0),
-        device_ids: vec![route.device_id.clone()],
-    });
+    // (the first stage's; the coordinator reaches each at its route's own)
+    if sample.backends.is_empty() {
+        sample.state = NodeCapabilitiesState::Ready;
+        sample.control_endpoint = format!("tls://{}", route.listen);
+        sample.tensor_endpoint = format!("tls://{}", route.data_listen);
+    }
+    match (sample.memory_pools.iter_mut()).find(|pool| pool.pool_id == route.device_id) {
+        // (the engine that was started last saw what the others had left)
+        Some(pool) => pool.available_bytes = Decimal(pool.available_bytes.0.min(*free)),
+        None => sample.memory_pools.push(MemoryPool {
+            pool_id: route.device_id.clone(),
+            kind: MemoryPoolKind::Device,
+            total_bytes: Decimal(*total),
+            available_bytes: Decimal(*free),
+            reserved_bytes: Decimal(0),
+            device_ids: vec![route.device_id.clone()],
+        }),
+    }
     // (#1297: and the plan it serves, and what it loaded, for the first machine to compare)
     let mut profiles = vec![route.execution_profile.clone()];
     // (#1310: and whether it reached where its requests connect)
@@ -488,8 +631,12 @@ pub fn qualify_sample(
             route.kept,
         ));
     }
-    sample.backends = vec![Backend {
-        backend_id: route.backend_id.clone(),
+    let backend_id = match sample.backends.len() {
+        0 => route.backend_id.clone(),
+        n => format!("{}-{}", route.backend_id, n + 1),
+    };
+    sample.backends.push(Backend {
+        backend_id,
         build_digest: route.executable_sha256.clone(),
         architectures: vec![family.clone()],
         execution_profiles: profiles,
@@ -500,7 +647,7 @@ pub fn qualify_sample(
         max_sessions: sessions,
         device_id: route.device_id.clone(),
         memory_pool_ids: vec![route.device_id.clone()],
-    }];
+    });
 }
 
 /// Whether a machine at `ip` may open a request on this stage: one where the cluster's coordinator
@@ -511,6 +658,41 @@ fn may_ask(ip: std::net::IpAddr, coordinators: &[std::net::IpAddr]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// #1310: a stage of the most sessions, whose next stage is not there yet, has a sample that
+    /// the coordinator takes, whatever the addresses are.
+    #[test]
+    fn a_stage_that_reached_no_place_yet_has_a_sample() {
+        use starlings_protocol::{FixtureMode, NodeCapabilities, byte_digest, decode, encode};
+        let example = include_bytes!("../../../examples/node-capabilities.json");
+        let mut node: NodeCapabilities = decode(example, FixtureMode::Simulation).unwrap();
+        node.fixture = false;
+        let digest = byte_digest(b"a test's record, not evidence");
+        node.backends[0].build_digest = digest.clone();
+        let kept = crate::cluster_plan::Kept {
+            places: u32::MAX,
+            host_bytes: 0,
+        };
+        let loaded = super::plan_profiles(&digest, [u32::MAX; 2], "mma12", true, Some(kept));
+        let mut takes = |profile: String| {
+            node.backends[0].execution_profiles = vec![profile];
+            node.backends[0].execution_profiles.extend(loaded.clone());
+            encode(&node, FixtureMode::Reject).is_ok()
+        };
+        let longest = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:6";
+        for at in ["10.0.0.4:1", "192.168.100.100:2", longest] {
+            for sessions in 1..=crate::pipeline::MAX_SESSIONS {
+                let places: Vec<std::net::SocketAddr> = (0..sessions)
+                    .map(|k| format!("{at}{:04}", 5000 + k).parse().unwrap())
+                    .collect();
+                let said = super::reach_profile(&places);
+                let named = format!("{}{}", crate::routes::UNREACHED_PROFILE, places[0]);
+                assert!(said.starts_with(&named), "{said}");
+                assert!(takes(said.clone()), "{sessions} sessions: {said}");
+            }
+        }
+        assert!(takes("x".repeat(super::PROFILE_MOST)));
+        assert!(!takes("x".repeat(super::PROFILE_MOST + 1)));
+    }
     /// #582: the first machine and the standby open requests on a stage, and no other machine.
     /// (Every machine of the daemon tests is at 127.0.0.1, which always may.)
     #[test]

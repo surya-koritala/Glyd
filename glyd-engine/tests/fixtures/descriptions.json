@@ -26,7 +26,7 @@
   "gemma4_12b_config.json": {
     "blocks": 96,
     "tensors": 666,
-    "kinds": "18b9a0917d274a73",
+    "kinds": "a36a790cca87297e",
     "weights": "3c9abac351475bc3",
     "plan": "554563afe378e6b5",
     "family": "Gemma4"
@@ -615,6 +615,14 @@
     "plan": "b5b110dd47de47f5",
     "family": "MistralLarge"
   },
+  "headers/Muse-Glimmer-1.5-30B.json": {
+    "blocks": 104,
+    "tensors": 627,
+    "kinds": "fc09e98e170c89e7",
+    "weights": "efd3c9653534f7cc",
+    "plan": "2f2c2c8a72a480a3",
+    "family": "Layers"
+  },
   "headers/Muse-Glimmer-30B.json": {
     "blocks": 104,
     "tensors": 1436,
@@ -826,7 +834,7 @@
   "headers/gemma-4-12B-it.json": {
     "blocks": 96,
     "tensors": 666,
-    "kinds": "18b9a0917d274a73",
+    "kinds": "a36a790cca87297e",
     "weights": "3c9abac351475bc3",
     "plan": "554563afe378e6b5",
     "family": "Gemma4"
@@ -962,7 +970,7 @@
   "runtime/gemma4_model.json": {
     "blocks": 4,
     "tensors": 29,
-    "kinds": "b06e080b87b2b7e3",
+    "kinds": "e7500f1568bfd2a8",
     "weights": "fefa98c6cfe451b2",
     "plan": "08600e1c0bf15f27",
     "family": "Gemma4"
