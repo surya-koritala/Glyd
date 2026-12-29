@@ -10,6 +10,7 @@ use std::path::Path;
 
 /// The case's model with exact replies on: the model in `--dir` (a real one, at `--ctx` and `--chunk`: 4,096 and 512 where none), else the case's random model
 /// (1,024 and 64 where none).
+/// With `--kv12`, its keys and values in 12-bit pages.
 /// With `--refuse`, the load and the step are expected to be refused in words: `Ok(None)` then, the words printed.
 fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
     let case = a.need(1, "CASE")?;
@@ -37,6 +38,13 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
         Err(x) => return refused(&x.msg),
     };
     use crate::conv::Gen;
+    // (--kv12: the keys and values in 12-bit lossless pages, of tables made on prompts of the model's tokens, as a server's that takes them)
+    if a.has("kv12") {
+        let vocab = e.desc().vocab as u32;
+        let prompts: Vec<Vec<u32>> = (0..4).map(|i| user_prompt(i, 320, vocab)).collect();
+        let t = crate::dynamic::kv12::calibrate(&mut e, &prompts, tag)?;
+        e.set_kv12(Some(t));
+    }
     match e.as_step(users) {
         Err(x) => return refused(&x.msg),
         Ok(None) => return refused(&crate::dynamic::exact_refused("it runs one sequence a step")),
@@ -44,6 +52,13 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
     }
     if a.has("refuse") {
         return err(format!("{case} at {level}: expected to be refused with exact replies, and it was taken"));
+    }
+    if a.has("kv12") {
+        let held = Gen::held(&e).map_or("", |h| h.kv_type);
+        if held != crate::plan::kv_format_of(true) {
+            return err(format!("{case} at {level} --kv12: its keys and values are in {held:?}, not in 12-bit pages"));
+        }
+        println!("{case} at {level}: keys and values in 12-bit pages");
     }
     match e.exact_way() {
         Ok(crate::dynamic::ExactWay::Batched) => {
@@ -336,7 +351,7 @@ struct Got {
     cached: u32,
 }
 
-/// `usercheck CASE --exact [--users N] [--tokens T] [--level L] [--dir MODEL --ctx N --chunk N] [--refuse]`: with exact replies, whole replies through the
+/// `usercheck CASE --exact [--users N] [--tokens T] [--level L] [--dir MODEL --ctx N --chunk N] [--kv12] [--refuse]`: with exact replies, whole replies through the
 /// scheduler as a server runs them (batching, the one-step round and kept sequences on), each against the reply alone: its tokens and every logit of every row a
 /// token was chosen from. Prompts of mixed lengths (some longer than a chunk where the context holds them); greedy, and drawn at temperature 0.8 with a seed.
 ///   - at once, and arriving one, two and five rounds apart (a prompt's chunks then run beside rows that decode);

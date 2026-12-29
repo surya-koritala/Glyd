@@ -3728,13 +3728,6 @@ impl Dyn {
             return Ok(());
         }
         match images::Images::open(dir, m, &self.big.d, self.chunk.max(VERIFY_ROWS), &self.dev, self.stage.first) {
-            // (exact replies: a prompt's image and clip rows are not held to the bit beside other requests', so the towers are left off and the model is
-            // served for text, exactly; a request with an image or a clip is refused 400 in words, `rows::media_off_note`)
-            Ok(Some(v)) if rows::exact() => {
-                drop(v);
-                rows::set_media_off(rows::MEDIA_OFF_EXACT.to_string());
-                eprintln!("images: off with --exact-replies (a prompt's image and audio rows are not held to the bit): text is served, a request with an image or a clip is refused");
-            }
             Ok(Some(v)) => {
                 eprintln!("images: {}", v.prep.said());
                 let _ = crate::vision::PREP.set(v.prep.clone());

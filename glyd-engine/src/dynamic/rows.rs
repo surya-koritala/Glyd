@@ -779,9 +779,6 @@ pub fn set_exact(on: bool) {
 /// Why this process's model reads no images or clips although its config says it could (`set_media_off`), in the words a refusal of one adds.
 static MEDIA_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Its words where the towers are left off for exact replies (`Dyn::see_with`, `metal::MetalModel`): the model is served for text.
-pub(crate) const MEDIA_OFF_EXACT: &str = " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)";
-
 /// This process's model is served for text alone, for the reason `why`: a request with an image or a clip is refused with it after the text-only words
 /// (`media_off_note`). The first reason said stands.
 pub(crate) fn set_media_off(why: String) {
@@ -838,9 +835,13 @@ impl Dyn {
     /// Why exact replies (`exact`) are held for this model by neither way (`ExactWay`), in words; None where one way holds them. Refused: a draft model (its rounds
     /// verify several tokens in one pass, and a sequence sent back runs again a step each), an expert
     /// cache that has the computer compute some pairs (the host sums a pair in another order than the GPU, and which pairs it takes turns on the copies' timing:
-    /// `logits::host_experts`), layers in the computer's memory, 12-bit pages (a step they cannot store is taken back and run again another way, by what else is in
-    /// the pools), and a vision tower made (a prompt's image rows were never held to the bit beside other requests'; with the mode on at load the towers are
-    /// left off and the model is served for text, `Dyn::see_with`, so this is said only of a tower made another way).
+    /// `logits::host_experts`), and layers in the computer's memory.
+    ///
+    /// Held, whichever way the layers take:
+    ///   - images and clips: a tower reads one at a time, cut by its shape alone, and its rows are copied to their tokens' places in the pass
+    ///     (`Dyn::stage_images`); from there they are a prompt's rows as any other, each turned by its own position (`Dyn::rope3`);
+    ///   - 12-bit pages: whatever form a page took by what the pools held, each reader makes the bf16 values of it before it adds, and a step whose page found no
+    ///     room is discarded and its sequence run again as it first ran (`Sched::replays`). A prompt's rows read the pages unpacked (`Dyn::attn_read`).
     pub(crate) fn exact_refusal(&self) -> Option<String> {
         if self.draft.is_some() {
             return Some("it runs with a draft model, whose rounds verify several tokens in one pass (--no-draft serves it without)".into());
@@ -853,12 +854,6 @@ impl Dyn {
         }
         if self.big.ram.is_some() {
             return Some("some of its layers are kept in the computer's memory".into());
-        }
-        if self.lossless.is_some() {
-            return Some("its keys and values are in 12-bit pages (GLYD_KV=lossless)".into());
-        }
-        if self.vis.is_some() {
-            return Some("it reads images".into());
         }
         if self.big.d.blocks.is_some() {
             return Some("it is a text diffusion model, which writes a block of tokens at a time".into());
@@ -941,7 +936,7 @@ impl Dyn {
     /// Why this model's replies cannot be held exact the batched way (`ExactWay::Batched`), in words; None where they can. Held: a model (a stage of one: its own
     /// layers; a matrix sliced across GPUs as a whole one is) with no
     /// draft model, whose layers are products of packed matrices, norms, activations and sums that act on each row alone and dense attention that reads every key
-    /// (no window, no picked or masked keys), its keys and values in bf16 pages. Everything else takes the one-a-pass way (or is refused, `exact_refusal`) until it
+    /// (no window, no picked or masked keys), its keys and values in bf16 or 12-bit pages. Everything else takes the one-a-pass way (or is refused, `exact_refusal`) until it
     /// is shown to hold batched: experts (a product over the experts groups the pass's rows by expert), recurrent layers, latent and compressed attention, sliding
     /// windows, matrices held as released in FP8 or dense.
     pub(crate) fn batched_refusal(&self) -> Option<String> {

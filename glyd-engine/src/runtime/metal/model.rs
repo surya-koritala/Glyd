@@ -400,12 +400,6 @@ impl MetalModel {
         }
         match Sight::open(&self.gpu, dir, d, &|n, _| src(n)) {
             Ok(None) => {}
-            Ok(Some(_)) if self.exact => {
-                eprintln!(
-                    "images: off with --exact-replies (a prompt's image rows are not held to the bit): text is served, a request with an image is refused"
-                );
-                crate::dynamic::set_media_off(crate::dynamic::MEDIA_OFF_EXACT.to_string());
-            }
             Ok(Some(s)) => {
                 eprintln!("images: {}", s.prep.said());
                 let _ = crate::vision::PREP.set(s.prep.clone());

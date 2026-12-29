@@ -16,7 +16,9 @@ URL, so nothing is fetched.
                                     carrying a clip, and what is not read (MP3, bytes that are no WAV, a clip past 60 s, a system message's) refused in words
     image_check.py see URL DIR deaf  the same on a device that reads no clips: one is refused in words
     image_check.py text URL         a served model that reads text alone: an image and a clip are refused in words on every API
-    image_check.py text URL exact   a model that reads images served with --exact-replies, its towers left off: the same, and the refusal says why
+    image_check.py exact URL DIR [deaf]   a model that reads images served with --exact-replies: requests with an image, two images, an image in a later turn, a
+                                    clip where it reads them, and text alone, each the same tokens and log-probabilities by itself, beside all the
+                                    others, arriving while others are answered, and asked again
 
 The standard library alone. Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -820,19 +822,95 @@ def hear(url, directory):
         assert ask(one)["usage"]["prompt_tokens"] == len(prompt_of(one))
 
 
-def text(url, exact=False):
-    plain = [{"role": "user", "content": "abc abc"}]
+def exact(url, clips):
+    """Exact replies (docs/serve-api.md): a request's reply is the same tokens and log-probabilities whatever the server is doing, with images and clips too."""
+    import threading
+    import time
 
-    if exact:
-        @check
-        def the_refusal_says_exact_replies_read_text_alone():
-            # (docs/serve-api.md, Exact replies: a model with an image tower served with --exact-replies reads text alone, and says why)
-            for path, body in [
-                ("/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), image_part("wide")]}])),
-                ("/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), {"type": "input_audio", "input_audio": {"data": wav_b64("low"), "format": "wav"}}]}])),
-            ]:
-                status, d = post(url, path, body)
-                assert status == 400 and "--exact-replies" in d["error"]["message"], (path, status, d)
+    turn = [{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}, {"role": "assistant", "content": "A red disc."}]
+    asked = {
+        "an image": [{"role": "user", "content": [image_part("wide"), text_part("What is in the picture?")]}],
+        "another of its size": [{"role": "user", "content": [image_part("other"), text_part("What is in the picture?")]}],
+        "two images": [{"role": "user", "content": [image_part("wide"), image_part("tall"), text_part("Which is taller?")]}],
+        "an image in a turn before": [*turn, {"role": "user", "content": "And beside it?"}],
+        "text alone": [{"role": "user", "content": "Name a colour, then a shape, then a number. " * 6}],
+    }
+    if clips:
+        clip = {"type": "input_audio", "input_audio": {"data": wav_b64("tone"), "format": "wav"}}
+        asked["a clip"] = [{"role": "user", "content": [clip, text_part("What is said in the clip?")]}]
+        asked["a clip and an image"] = [{"role": "user", "content": [clip, image_part("wide"), text_part("Which is louder?")]}]
+
+    def said(what, salt):
+        """The reply's tokens, each with its log-probability and those of the three likeliest there."""
+        more = {"max_tokens": 24, "logprobs": True, "top_logprobs": 3, "ignore_eos": True, "cache_salt": f"{what} {salt}"}
+        status, d = post(url, "/v1/chat/completions", chat(asked[what], **more))
+        assert status == 200, (what, status, d)
+        written = d["choices"][0]["logprobs"]["content"]
+        assert len(written) == 24, (what, len(written))
+        return [(t["token"], t["logprob"], [(o["token"], o["logprob"]) for o in t["top_logprobs"]]) for t in written]
+
+    def together(salt, order, apart=0.0):
+        """Every request of `order` at once, or `apart` seconds after the one before it, each from a client of its own."""
+        got = {}
+
+        def one(what):
+            try:
+                got[what] = said(what, salt)
+            except Exception as e:  # noqa: BLE001 (compared below: it is not the reply)
+                got[what] = repr(e)
+
+        users = [threading.Thread(target=one, args=(what,)) for what in order]
+        for user in users:
+            user.start()
+            time.sleep(apart)
+        for user in users:
+            user.join()
+        return got
+
+    def same(how, got):
+        other = [what for what in got if got[what] != alone[what]]
+        for what in other:
+            n = next((i for i, (a, b) in enumerate(zip(alone[what], got[what])) if a != b), 0)
+            print(f"  {what}, {how}: from token {n} on: alone {alone[what][n]}, then {got[what][n] if isinstance(got[what], list) else got[what]}")
+        assert not other and len(got) == len(asked), f"{how}: the replies to {other} are not those they get alone"
+
+    with urllib.request.urlopen(url + "/v1/glyd/info", timeout=30) as r:
+        info = json.loads(r.read())
+    names = list(asked)
+    alone = {what: said(what, "alone") for what in names}
+
+    @check
+    def the_server_reads_images_and_holds_exact_replies():
+        assert info["defaults"]["exact_replies"] is True, info["defaults"]
+        status, d = post(url, "/api/show", {"model": served(url)})
+        assert status == 200 and "vision" in d["capabilities"], (status, d)
+
+    @check
+    def the_pictures_reach_the_text():
+        # (two pictures of one size: other replies, so that the replies held below are to what was sent)
+        assert alone["an image"] != alone["another of its size"]
+
+    @check
+    def each_alone_a_second_time():
+        # (read whole again, nothing of it in the cache)
+        same("alone again", {what: said(what, "again") for what in names})
+
+    @check
+    def all_at_once():
+        same("all at once", together("at once", names))
+
+    @check
+    def arriving_while_others_are_answered():
+        same("arriving apart", together("apart", names[::-1], 0.03))
+
+    @check
+    def asked_again_from_the_cache():
+        # (where the model's way keeps prompts, each goes on from its own; where nothing is kept, it is read whole)
+        same("from the cache, at once", together("alone", names))
+
+
+def text(url):
+    plain = [{"role": "user", "content": "abc abc"}]
 
     def ask(messages):
         status, d = post(url, "/v1/chat/completions", chat(messages))
@@ -914,8 +992,11 @@ def main():
         # (a model whose family reads audio too: its clips, or on a device that reads none their refusal)
         if json.load(open(f"{args[1]}/config.json")).get("audio_config"):
             (deaf if args[2:] else hear)(args[0].rstrip("/"), args[1])
-    elif mode == "text" and len(args) in (1, 2) and args[1:] in ([], ["exact"]):
-        text(args[0].rstrip("/"), exact=args[1:] == ["exact"])
+    elif mode == "exact" and len(args) in (2, 3) and args[2:] in ([], ["deaf"]):
+        reads_clips = bool(json.load(open(f"{args[1]}/config.json")).get("audio_config")) and not args[2:]
+        exact(args[0].rstrip("/"), reads_clips)
+    elif mode == "text" and len(args) == 1:
+        text(args[0].rstrip("/"))
     else:
         print(__doc__)
         return 2

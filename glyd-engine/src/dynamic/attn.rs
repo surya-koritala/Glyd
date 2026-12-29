@@ -1910,7 +1910,10 @@ impl Dyn {
         // (on whole Hopper GPUs alone: another class whose bf16 caches take the tiles keeps the library's prompt attention over the pages. A development build's GLYD_ENGINE_PAGES_IN_TILES=0: that for every class)
         let whole = crate::kern::step_attn::class_takes(self.dev.cc, self.dev.sms) && crate::tune!("GLYD_ENGINE_PAGES_IN_TILES").is_none_or(|v| v != "0");
         let tiles = twelve && whole && self.ka.prompt_tiles(&x, self.prompt_sums()).is_some();
-        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) && !tiles {
+        // (exact replies held batched: the library's kernel over the pages begins its tiles of keys at the chunk's first row, so its sums go by where a prompt is cut;
+        // the pages unpacked below are read by the bf16 cache's kernels, whose rows' sums are those of their positions: `PromptSums::Exact`)
+        let by_cut = self.prompt_sums() != PromptSums::Exact;
+        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) && !tiles && by_cut {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
             // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits. Where a bf16 cache's rows take the tiles (`KernAttn::prompt_tiles`) on a whole Hopper GPU, these do
             // too, below, from the pages unpacked: the unpacking is a small part of the attention's own time)
