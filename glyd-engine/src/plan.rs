@@ -10570,7 +10570,9 @@ pub mod sizing {
         let on_one = matches!(&cut, Some((c, d)) if c.is_empty() && d.len() == 1);
         // (every layer across the GPUs, src/dynamic/tp.rs: by default on datacenter GPUs that reach each other directly, where no split is asked for and no
         // one GPU holds the model; a development build's GLYD_TP=1 or 0 says so itself, GLYD_TP_GPUS which GPUs)
-        let nccl = crate::nccl::wanted(a)?;
+        // (over several machines (src/dynamic/span/) every layer goes across all their GPUs, also where one of them would hold the model)
+        let (nccl, group) = (crate::nccl::wanted(a)?, crate::dynamic::span::wanted(a));
+        let on_one = on_one && !group;
         let tp_room: Vec<(i32, u64)> = match crate::tune!("GLYD_TP_GPUS") {
             Some(v) => room.iter().copied().filter(|r| v.split(',').any(|x| x.trim().parse::<i32>().ok() == Some(r.0))).collect(),
             // (what NCCL's communicators take of each GPU is not the model's)
@@ -10627,7 +10629,10 @@ pub mod sizing {
                     true => "--collectives nccl puts every layer across the GPUs, and --split cuts the layers over them".to_string(),
                     false => format!("{name} ({family}) at {level} is not put across GPUs a layer at a time, so there is nothing for NCCL to gather"),
                 },
-                "Leave out --collectives: the plan spreads the model over the GPUs",
+                match group {
+                    true => "Leave out the --group options: one machine runs it, where its GPUs hold it",
+                    false => "Leave out --collectives: the plan spreads the model over the GPUs",
+                },
             ));
         }
         // (looped depth (`kinds::Looped`): its loader runs the whole model on one GPU, every expert there; a plan that cuts its layers over GPUs or puts every

@@ -117,6 +117,7 @@ mod rows;
 mod score;
 mod shared;
 pub(crate) mod snaps;
+pub(crate) mod span;
 pub mod split;
 mod swap;
 pub mod tables;

@@ -36,6 +36,8 @@ pub fn asked() -> bool {
 /// Whether a command line's `--collectives own|nccl` says NCCL: what the plan goes by, on this computer or for another.
 pub fn wanted(a: &Args) -> std::result::Result<bool, Refusal> {
     match a.flag("collectives") {
+        // (a group over several machines gathers with NCCL alone: src/dynamic/span/)
+        None if crate::dynamic::span::wanted(a) => Ok(true),
         None | Some("own") => Ok(false),
         Some("nccl") => Ok(true),
         Some(v) => Err(Refusal::new(format!("--collectives {v}: own or nccl"), "")),
@@ -46,12 +48,16 @@ pub fn wanted(a: &Args) -> std::result::Result<bool, Refusal> {
 pub fn ask(a: &Args) -> std::result::Result<(), Refusal> {
     let nccl = wanted(a)?;
     if let (true, Err(e)) = (nccl, lib()) {
+        let (name, package) = (crate::vendor::here().nccl_name, crate::vendor::here().nccl_package);
+        if crate::dynamic::span::wanted(a) {
+            return Err(Refusal::new(
+                format!("a group of machines gathers with {name}, which is not on this computer ({})", e.msg),
+                format!("Install it where the loader finds it ({package}), the same version on every machine"),
+            ));
+        }
         return Err(Refusal::new(
-            format!("--collectives nccl: {} is not on this computer ({})", crate::vendor::here().nccl_name, e.msg),
-            format!(
-                "Install it where the loader finds it ({}), or leave --collectives out: glyd's own gathers need nothing installed",
-                crate::vendor::here().nccl_package
-            ),
+            format!("--collectives nccl: {name} is not on this computer ({})", e.msg),
+            format!("Install it where the loader finds it ({package}), or leave --collectives out: glyd's own gathers need nothing installed"),
         ));
     }
     ASKED.store(nccl, Ordering::Relaxed);

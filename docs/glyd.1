@@ -162,6 +162,16 @@ Flags:
 .br
 \-\-goal WORD
 .br
+\-\-group\-interface NAME
+.br
+\-\-group\-leader HOST:PORT
+.br
+\-\-group\-rank N
+.br
+\-\-group\-secret FILE
+.br
+\-\-group\-size N
+.br
 \-\-grpc\-port N
 .br
 \-\-host ADDRESS
@@ -1327,6 +1337,21 @@ the default frequency_penalty of a request that names none
 .TP
 .B \-\-goal WORD
 what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max\-context (the longest context)
+.TP
+.B \-\-group\-interface NAME
+with \-\-group\-leader, the network interface NCCL sends the GPUs' slices over, not encrypted: one on a private network
+.TP
+.B \-\-group\-leader HOST:PORT
+experimental: every layer across the GPUs of several machines (Linux, NCCL), each running this command; the address of the one that leads and has the server
+.TP
+.B \-\-group\-rank N
+with \-\-group\-leader, which of the machines this one is: 0 leads
+.TP
+.B \-\-group\-secret FILE
+with \-\-group\-leader, the file every machine of the group holds the same copy of (32 characters or more, this account's alone to read): the keys of the machines' encrypted channel are made of it
+.TP
+.B \-\-group\-size N
+with \-\-group\-leader, how many machines the group has: 2 to 16
 .TP
 .B \-\-grpc\-port N
 also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate
