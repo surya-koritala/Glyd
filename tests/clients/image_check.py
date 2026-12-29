@@ -434,13 +434,24 @@ class Settings:
         return self.per * self.per + rows * (cols + 1)
 
 
+# (more ways to ask of the same picture or clip, for `twice`)
+OTHER_WORDS = ("Say what this is.", "What do you make of it?", "Tell me more about this.", "Is there anything in it?", "Name one thing here.", "What comes first?")
+
+
 def twice(said_of):
     """What `said_of(salt)` says (its tokens first, their log-probabilities last) of one request read whole twice, each time under a cache salt of its own: the same reply, the log-probabilities apart.
-    Asked once more under the second salt, most of the prompt comes from the prefix cache and its last tokens are read by themselves, by the kernels for few rows: these small random models hold every token about as
-    likely as the next, so the words may be others there, but the first token has to be as likely as it was."""
-    said = [said_of("first"), said_of("second"), said_of("second")]
+    Asked once more under the second salt, most of the prompt comes from the prefix cache and its last tokens are read by themselves, by the kernels for few rows, whose sums are added in another order. These
+    small random models hold every token about as likely as the next, so the words may be others there, but the first token has to be as likely as it was. Of a model with experts not for every prompt: where two
+    experts of a router score the same but for the last bits, the other one is taken and the token's chance moves by a tenth or two (15 of 400 prompts of plain text did so on an RTX 4080 SUPER, and none of 400 of
+    a model without experts). So the question is put in `OTHER_WORDS` too, and two of the seven may be such; rows that came back wrong would move them all."""
+    said = [said_of("first"), said_of("second")]
     assert said[0][:-1] == said[1][:-1], said
-    assert abs(said[2][-1][0] - said[1][-1][0]) < 0.05, said
+    said.append(said_of("second"))
+    off = [abs(said[2][-1][0] - said[1][-1][0])]
+    for words in OTHER_WORDS:
+        whole, kept = said_of(words, words), said_of(words, words)  # (a salt of its own: read whole, then from the cache)
+        off.append(abs(kept[-1][0] - whole[-1][0]))
+    assert sum(x >= 0.05 for x in off) <= 2, (off, said)
     return said
 
 
@@ -540,13 +551,13 @@ def see(url, directory):
     @check
     def the_same_request_twice_is_the_same_reply():
         # (the tokens themselves: their log-probabilities name each one written)
-        def said_of(name, salt):
-            d = ask([{"role": "user", "content": [image_part(name), text_part("What is in the picture?")]}], logprobs=True, ignore_eos=True, cache_salt=salt)
+        def said_of(name, salt, words="What is in the picture?"):
+            d = ask([{"role": "user", "content": [image_part(name), text_part(words)]}], logprobs=True, ignore_eos=True, cache_salt=salt)
             written = d["choices"][0]["logprobs"]["content"]
             assert len(written) == 8, d
             return [t["token"] for t in written], d["choices"][0]["message"]["content"], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
 
-        said = twice(lambda salt: said_of("wide", salt))
+        said = twice(lambda *of: said_of("wide", *of))
         # (a picture of the same size and other colours is the same count of tokens and another prompt to the model: its rows reach the text)
         other = said_of("other", "other")
         assert other[2] - said[0][2] == count["other"] - count["wide"] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
@@ -734,13 +745,13 @@ def hear(url, directory):
 
     @check
     def the_same_clip_twice_is_the_same_reply_and_another_clip_another():
-        def said_of(name, salt):
-            d = ask([{"role": "user", "content": [clip_part(name), text_part("What is said in the clip?")]}], logprobs=True, ignore_eos=True, cache_salt=salt)
+        def said_of(name, salt, words="What is said in the clip?"):
+            d = ask([{"role": "user", "content": [clip_part(name), text_part(words)]}], logprobs=True, ignore_eos=True, cache_salt=salt)
             written = d["choices"][0]["logprobs"]["content"]
             assert len(written) == 8, d
             return [t["token"] for t in written], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
 
-        said = twice(lambda salt: said_of("tone", salt))
+        said = twice(lambda *of: said_of("tone", *of))
         # (a clip of the same length and another sound: the same count of tokens and another prompt to the model: its rows reach the text)
         other = said_of("hum", "other")
         assert other[1] == said[0][1] and (other[0], other[2]) != (said[0][0], said[0][2]), (other, said[0])
