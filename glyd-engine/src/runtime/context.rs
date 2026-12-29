@@ -87,6 +87,8 @@ pub struct Context {
     pub users: Arc<std::sync::atomic::AtomicUsize>,
     /// Where the replies' tokens are made, for a server whose model runs on a cluster (src/server/afar.rs); unset: the scheduler's.
     pub afar: OnceLock<crate::server::afar::Front>,
+    /// The tool servers whose tools this server offers the model and runs itself (the config file's `[mcp]`, src/mcp.rs); unset: none.
+    pub tools: OnceLock<Arc<crate::mcp::Set>>,
 }
 
 /// A page's route picked by the model's router (`sched::ModelStep::look`), asked from a request's thread: done when it returns.
@@ -319,6 +321,7 @@ impl Context {
             watch: Default::default(),
             users: Default::default(),
             afar: OnceLock::new(),
+            tools: OnceLock::new(),
         })
     }
 

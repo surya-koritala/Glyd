@@ -7387,6 +7387,9 @@ pub(crate) mod tests {
         pub decoded: Arc<std::sync::atomic::AtomicUsize>,
         /// A model that says these tokens after any prompt (then the end token 0), for the tests of what is made of a reply's text; `script_from` is the length of the prompt it was begun after.
         pub script: Option<Vec<u32>>,
+        /// A model that says the first of these scripts, the second after a prompt that has the token here once, the third where it has it twice, and so on: a
+        /// chat whose tool results each begin with that token.
+        pub rounds: Option<(u32, Vec<Vec<u32>>)>,
         pub script_from: usize,
         /// A model that goes on to its answer once its thinking is closed: after the reply's first of these tokens (the closing mark's last), it says the tokens
         /// that follow here, then the end token 0, whatever the script holds for those places.
@@ -7514,6 +7517,7 @@ pub(crate) mod tests {
                 prefilled: Default::default(),
                 decoded: Default::default(),
                 script: None,
+                rounds: None,
                 script_from: 0,
                 answer: None,
                 batch: 1,
@@ -7541,6 +7545,10 @@ pub(crate) mod tests {
                 if let Some(at) = toks[self.script_from.min(n)..n].iter().position(|t| t == mark) {
                     return answer.get(n - self.script_from - at - 1).copied().unwrap_or(0);
                 }
+            }
+            if let Some((result, rounds)) = &self.rounds {
+                let k = toks[..self.script_from.min(n)].iter().filter(|t| *t == result).count();
+                return rounds.get(k).and_then(|s| s.get(n - self.script_from)).copied().unwrap_or(0);
             }
             match &self.script {
                 Some(s) => s.get(n - self.script_from).copied().unwrap_or(0),

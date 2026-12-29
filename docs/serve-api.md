@@ -647,7 +647,7 @@ The request is read as the chat request it is the same as and run as any chat re
 of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function`, alone or in a `namespace`, below),
 `tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`, `background`.
 The functions of a `namespace` tool (Codex sends its own so) are told to the model by the namespace's name and theirs, joined with two underscores (`geo__get_weather`), and a call of one comes back with its own `name` and its `namespace`; the namespace's description is not told to the model.
-`conversation`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
+`conversation`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason, and so is a tool of type `mcp` where the operator has listed no tool server (Tools the server runs, below). The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
 `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `.done`, `response.reasoning_text.delta`, `.done`, `response.function_call_arguments.delta`, `.done`,
 `response.output_item.done`, then `response.completed` (or `response.incomplete`, `response.failed`), each numbered by `sequence_number`.
@@ -1038,6 +1038,42 @@ vLLM's `--tool-strict-level` has three levels, `auto`, `function` and `parameter
 
 `--tool-strict function` is vLLM's name and level. vLLM's `auto` and `parameter` are not read as `forced` and `all`: they would hold some calls otherwise than vLLM
 does, so a server given them refuses to start and says why and which level is nearest.
+
+## Tools the server runs
+
+New, and off by default: the server runs a model's tool calls itself only where the config file lists tool servers ([the config file](config.md), `[mcp]`; [how to set
+it up](guide/src/server-tools.md)). Without them every request is read and answered as the rest of this page says.
+
+With them, a request to `/v1/chat/completions` or `/v1/responses` offers the model the allowed tools of the connected servers beside its own `tools`, each as
+`SERVER__TOOL` (a tool of the request under the same name is the request's). Where the reply calls one, the server runs the call, puts the result after the
+reply as a tool's message, and the model goes on in the same request, until a reply calls none of them. A reply that calls a tool of the client's own ends the
+request with `tool_calls`, as always; calls of the server's tools in that same reply are not run. The tools are not offered to a request with `tool_choice: "none"`,
+`n` above 1, a form for the reply (`response_format`, `structured_outputs`, a grammar), to a managed platform's routes, or to a model whose template takes no tools.
+`tool_choice` holds for the first reply; those after it choose freely.
+
+**Bounds.** Each request has `max_calls`, `max_seconds` and `max_bytes` (`[mcp]`), and each call its server's `timeout`. A call that fails or takes too long is told
+to the model as an error, and the model goes on. A bound that is reached ends the request with what there is, `finish_reason` `length`, and a status that names it:
+
+| status | what ended the calls |
+| :--- | :--- |
+| `completed` | nothing: the model answered |
+| `max_tool_calls` | `max_calls`, or the request's own `max_tool_calls` (`/v1/responses`), which may ask for fewer |
+| `max_tool_seconds` | `max_seconds` since the request began |
+| `max_tool_bytes` | the results together are past `max_bytes`; the one that went past is not kept |
+| `max_tokens` | the tokens the request allows are used: `max_tokens` counts all its replies together |
+| `max_context` | the conversation with the results no longer fits the context |
+
+**`/v1/chat/completions`.** The message has the text of all the replies, a blank line between them, and the usage counts every one, the prompt of each with it. Where calls were made the
+answer has `server_tools`: `status`, `run` (how many were run) and `calls`, each with `id`, `server`, `name`, `arguments`, `status` (`completed`, `failed`, `not_run`) and `output`. A stream
+has a chunk with `server_tool_call`, the same fields and an empty delta, as each call begins (`in_progress`) and ends, and `server_tools` without `calls` in the chunk that has the `finish_reason`.
+
+**`/v1/responses`.** Each call is an output item `mcp_call` (`server_label`, `name`, `arguments`, `output` or `error`), streamed as `response.output_item.added`,
+`response.mcp_call.in_progress`, `response.mcp_call_arguments.delta` and `.done`, `response.mcp_call.completed` or `.failed`, `response.output_item.done`. A bound makes the response
+`incomplete` with the status above as `incomplete_details.reason` (`max_output_tokens` for the tokens). A tool `{"type": "mcp", "server_label": "NAME", "allowed_tools": [...]}` in the request
+offers that server's tools alone, or those of them it names; it names a server the operator has listed, and one with `server_url`, `connector_id`, `headers`, `authorization` or an approval is 400.
+
+**What a tool gives back** is text to the model: its text parts, and a name in brackets for a picture or another kind of part. A special token of the model's written in it is broken up
+by a space, so it cannot end the message it is in. A tool server that ends is started or asked again after 5 seconds, then at longer waits; its tools are not offered meanwhile, and a call is never sent twice.
 
 ## Fill in the middle
 

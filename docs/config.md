@@ -2,8 +2,8 @@
 
 # The config file
 
-`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it can also be given as a flag or as an
-environment variable, and the file is never needed: with none, the commands start as they always have.
+`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it but the tool
+servers (`[mcp]`, below) can also be given as a flag or as an environment variable, and the file is never needed: with none, the commands start as they always have.
 
 ```toml
 [global]
@@ -276,6 +276,42 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | an integer | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | an integer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+
+## Tool servers: `[mcp]`
+
+New, and off unless this section is there. It lists tool servers (the Model Context Protocol) whose tools the server offers the model and runs itself:
+[Tools the server runs](guide/src/server-tools.md) says how. The keys are the file's alone, with no flag and no variable.
+
+```toml
+[mcp]
+max_calls = 8
+
+[mcp.servers.files]                 # its tools are told to the model as files__NAME
+command = "mcp-files"
+args = ["--read-only", "/srv/docs"]
+tools = ["search", "read"]
+
+[mcp.servers.tickets]
+url = "https://tickets.example.com/mcp"
+token_env = "TICKETS_TOKEN"
+tools = ["find"]
+```
+
+| Key | Holds | Where nothing sets it | What |
+| :--- | :--- | :--- | :--- |
+| `max_calls` | an integer | 16 | The most calls run for one request, 1 to 1000 |
+| `max_seconds` | an integer | 300 | The seconds from a request's start in which its calls are run, 1 to 86400 |
+| `max_bytes` | an integer | 262144 | The most bytes of results one request's calls may bring, 1024 to 67108864 |
+| `servers.NAME.command` | a string | none | The program to start, which speaks the protocol on its standard input and output. A name is looked for in PATH; no shell reads it |
+| `servers.NAME.args` | a list of strings | none | The program's arguments, each as it is |
+| `servers.NAME.env` | a table of strings | none | Variables the program is given beside the few it always has (PATH, HOME, the language, the folder for temporary files) |
+| `servers.NAME.pass_env` | a list of strings | none | Names of variables of Glyd's own environment that the program is given too; none that begins with GLYD_ |
+| `servers.NAME.cwd` | a string | Glyd's | The directory the program is started in |
+| `servers.NAME.url` | a string | none | In place of a command: the address of a server that speaks the protocol over HTTP. A redirect is not followed |
+| `servers.NAME.headers` | a table of strings | none | Headers sent to that address with each message |
+| `servers.NAME.token_env` | a string | none | The variable of Glyd's environment that holds the token sent to that address (`Authorization: Bearer`) |
+| `servers.NAME.tools` | a list of strings | no tool | The names of the tools the model may call; `["*"]` is every tool the server has |
+| `servers.NAME.timeout` | an integer | 30 | The seconds one call may take, 1 to 3600 |
 
 ## Flags that the file does not set
 
