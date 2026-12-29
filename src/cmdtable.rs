@@ -1065,6 +1065,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("mirostat"),
     DevFlag::value("misses"),
     DevFlag::switch("mla"),
+    DevFlag::value("mlx"),
     DevFlag::value("mode"),
     DevFlag::value("models"),
     DevFlag::value("modes"),

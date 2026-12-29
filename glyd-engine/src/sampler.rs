@@ -1332,7 +1332,7 @@ impl Sampler {
                 let Some((t, answer)) = self.window.pop_front() else { break };
                 for (m, on) in [(&mut self.seen, rep), (&mut self.said, answer)] {
                     if let (true, Some(c)) = (on, m.get_mut(&t)) {
-                        *c -= 1;
+                        *c = c.saturating_sub(1);
                         if *c == 0 {
                             m.remove(&t);
                         }
@@ -1353,8 +1353,8 @@ impl Sampler {
         }
         if let Some(d) = &self.p.dry {
             self.history.push(tok);
-            if let Some(n) = d.last_n.filter(|&n| self.history.len() > 2 * n.max(1)) {
-                self.history.drain(..self.history.len() - n);
+            if let Some(n) = d.last_n.filter(|&n| self.history.len() > n.max(1).saturating_mul(2)) {
+                self.history.drain(..self.history.len().saturating_sub(n));
             }
         }
     }
@@ -3183,6 +3183,12 @@ mod tests {
         assert_eq!(halved(&mut s), [9]);
         let r = s.proc().unwrap().resolve(12);
         assert_eq!(r.entries.iter().filter(|e| e.seen).map(|e| e.token).collect::<Vec<_>>(), [9], "the GPU's changes are the window's too");
+
+        // (bounds as wide as a number holds: all of the tokens, in both)
+        let dry = Dry { multiplier: 0.8, base: 1.75, allowed_length: usize::MAX, last_n: Some(usize::MAX), breakers: Default::default() };
+        let mut s = Sampler::new(Params { repetition_penalty: 2.0, repeat_last_n: Some(usize::MAX), dry: Some(dry), ..Params::default() }, &[4, 6, 7]);
+        s.forced(9);
+        assert_eq!(halved(&mut s), [4, 6, 7, 9]);
     }
 
     /// #571: a request's order runs the samplers in that order: min-p before the temperature cuts on the probabilities at 1, after it at the temperature; top-p before

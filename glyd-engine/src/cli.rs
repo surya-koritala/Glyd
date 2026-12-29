@@ -4965,7 +4965,8 @@ pub fn pack_cmd(a: &Args) -> i32 {
     }
 }
 
-/// MODEL's files downloaded into the Hub cache, no GPU needed (what `run` does first).
+/// MODEL's files downloaded into the Hub cache, no GPU needed (what `run` does first). `--revision R` (a commit, a branch or a tag): as they are there, which the cache then holds
+/// beside the newest one (`glyd cluster fetch`: every machine brings the same files).
 pub fn fetch(a: &Args) -> i32 {
     let ui = RefCell::new(Ui::new());
     let Ok(tagged) = a.need(1, "MODEL") else { return 1 };
@@ -4981,14 +4982,15 @@ pub fn fetch(a: &Args) -> i32 {
         }
         let packed = if dynamic.is_some() { None } else { layout.map(|l| packed_repo(rest, level_name(layout_for(rest, l)))) };
         let model = packed.as_deref().unwrap_or(rest);
-        // (offline, a model that is here whole has nothing to fetch)
-        let here = if hub::offline() { store::held(model)? } else { None };
+        let revision = a.flag("revision").unwrap_or("main");
+        // (offline, a model that is here whole has nothing to fetch; which revision that is nobody can say)
+        let here = if hub::offline() && revision == "main" { store::held(model)? } else { None };
         if let Some(s) = here {
             ui.borrow_mut().line(&format!("{model} is on this computer already ({}); offline, the Hub was not asked for a newer one.", s.dir.display()));
             return Ok(());
         }
-        let (hub, remote, wanted) = store::hub_plan_as(model, &ui, dynamic.is_some())?;
-        let text = hub.text(model, "main", "config.json").map_err(|e| match e {
+        let (hub, remote, wanted) = store::hub_plan_at(model, revision, &ui, dynamic.is_some())?;
+        let text = hub.text(model, revision, "config.json").map_err(|e| match e {
             hub::HubError::Denied(_) => store::refused(&hub, model, Some(&remote)),
             e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"),
         })?;

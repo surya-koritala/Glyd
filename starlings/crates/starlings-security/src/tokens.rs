@@ -150,10 +150,13 @@ pub(crate) fn failed(fault: &Fault) -> Result<(&'static str, Vec<u8>)> {
         Why::Forbidden => "403 Forbidden",
         Why::Invalid => "400 Bad Request",
         Why::NoModel => "404 Not Found",
-        Why::Busy | Why::NotReady | Why::Failed | Why::Unreachable | Why::Differs => {
-            "503 Service Unavailable"
-        }
-        Why::Lost | Why::Stopped => "500 Internal Server Error",
+        Why::Busy
+        | Why::NotReady
+        | Why::Failed
+        | Why::Unreachable
+        | Why::Stopped
+        | Why::Differs => "503 Service Unavailable",
+        Why::Lost => "500 Internal Server Error",
     };
     let fault = fault.clone();
     Ok((status, serde_json::to_vec(&Failed { fault })?))

@@ -2737,7 +2737,8 @@ pub struct Spread {
     pub dense: usize,
     pub dense_bytes: u64,
     /// Each of `devices`' bytes of the plan: its stage's weights, its share of the sequences' keys, values and states and its places of the experts (where
-    /// `across`, each GPU's share: an estimate); empty where the plan does not count them a GPU. What `fit` prints a GPU (`placement_text`).
+    /// `across`, each GPU's share: an estimate); empty where the plan does not count them a GPU. What `fit` prints a GPU (`placement_text`). The small tensors that
+    /// are neither embedding nor head are in the first's and the last's, and once in the plan's weights (`sizing::Ends`).
     pub stage_bytes: Vec<u64>,
 }
 
@@ -4374,6 +4375,18 @@ pub struct Planned {
     pub recognised: bool,
 }
 
+impl Planned {
+    /// What the chosen plan's load commits of Windows' memory for programs, and that memory as it is (`room::of_a_plan`): of this computer's own plan alone.
+    pub(crate) fn programs(&self, a: &crate::args::Args) -> Option<(u64, crate::room::Programs)> {
+        if a.has("machine") || a.has("cluster") {
+            return None;
+        }
+        let load = self.plan.chosen.as_ref()?.load.as_ref()?;
+        let main = sizing_inputs(a, &self.machine, true).map(|(main, ..)| (main as i32, self.machine.devices[main].free));
+        crate::room::of_a_plan(load, main)
+    }
+}
+
 // ---- a release given by its files ------------------------------------------------------------------------------------------------------------------------------------------
 
 /// A release given to the planner by its files rather than looked for on this computer or the Hub: its name as `fit` takes it (ORG/NAME), its config.json,
@@ -5207,6 +5220,10 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         s += &l.text();
     }
     s += &host_text(p, &f.machine, f.margin);
+    if let Some((need, programs)) = f.programs(a) {
+        v["windows_memory"] = programs.json(need);
+        s += &programs.line(need);
+    }
     if let Some(l) = &load {
         s += &format!("Load mode {}: {}.\n", mode.name(), l.text());
     }
@@ -5743,7 +5760,17 @@ pub mod sizing {
         hbm: bool,
         twelve: bool,
     ) -> crate::ffi::Result<((Vec<u64>, u64), Option<(Vec<usize>, Vec<i32>)>, bool, bool)> {
-        Ok(fit_table_with(&crate::sizes::Table::from_dir(dir).map_err(crate::ffi::Error)?, nl, room, &[], hbm, twelve, &split::hb_layer_bytes(dir, nl)?, &[]))
+        Ok(fit_table_with(
+            &crate::sizes::Table::from_dir(dir).map_err(crate::ffi::Error)?,
+            nl,
+            room,
+            &[],
+            hbm,
+            twelve,
+            &split::hb_layer_bytes(dir, nl)?,
+            &[],
+            None,
+        ))
     }
 
     /// `fit` of a table of tensors (src/sizes.rs).
@@ -5755,11 +5782,64 @@ pub mod sizing {
         hbm: bool,
         twelve: bool,
     ) -> ((Vec<u64>, u64), Option<(Vec<usize>, Vec<i32>)>, bool, bool) {
-        fit_table_with(table, nl, room, &[], hbm, twelve, &[], &[])
+        fit_table_with(table, nl, room, &[], hbm, twelve, &[], &[], None)
+    }
+
+    /// What a model cut over GPUs holds beside its layers, by the stage that holds it (`ModelDesc::wanted`): the first one the token embedding, the last one the head,
+    /// which is the embedding again where the two are one matrix. What is neither (the final norm, a model's own small matrices) is counted with both: the
+    /// tables of tensors do not say which has it. One of the two holds it, so a plan's sum over its GPUs has it once (`once`: its bytes, taken off that sum).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Ends {
+        pub first: u64,
+        pub last: u64,
+        pub once: u64,
+    }
+
+    impl Ends {
+        /// Of the bytes `rest` beside the layers, `embed` of them the token embedding's and `head` the head's (None: the embedding is the head too).
+        pub(crate) fn of(rest: u64, embed: u64, head: Option<u64>) -> Ends {
+            let other = rest.saturating_sub(embed + head.unwrap_or(0));
+            Ends { first: embed + other, last: head.unwrap_or(embed) + other, once: other }
+        }
+
+        /// `of` the tensors of `table`, by the `names` of the embedding and the head, as `split::layer_bytes_table` counts them.
+        fn in_table(table: &crate::sizes::Table, nl: usize, f8: u64, bf16: u64, names: (&str, Option<&str>), rest: u64) -> Ends {
+            let bytes = |name: &str| split::layer_bytes_table(table, nl, f8, bf16, &|n| n == name).1;
+            Ends::of(rest, bytes(names.0), names.1.map(bytes))
+        }
+
+        /// The layers' bytes `per` with them, on the first layer and the last.
+        pub(crate) fn on(self, per: &[u64]) -> Vec<u64> {
+            let mut per = per.to_vec();
+            if let Some(b) = per.first_mut() {
+                *b += self.first;
+            }
+            if let Some(b) = per.last_mut() {
+                *b += self.last;
+            }
+            per
+        }
+    }
+
+    /// What of an engine's work and rooms only one GPU of a model cut over several has, by the layer it goes with: each layer's own (`StepRoom::kept_by_layer`), and with
+    /// the first the vision tower's room (`tower`), which the first stage keeps.
+    pub(crate) fn on_one_gpu(steps: &crate::dynamic::StepRoom, layers: usize, tower: u64) -> Vec<u64> {
+        let mut each = steps.kept_by_layer(layers);
+        if let Some(b) = each.first_mut() {
+            *b += tower;
+        }
+        each
+    }
+
+    /// The sums of two lists of bytes by layer.
+    pub(crate) fn both(a: &[u64], b: &[u64]) -> Vec<u64> {
+        a.iter().zip(b).map(|(a, b)| a + b).collect()
     }
 
     /// `fit_table`, each layer's bytes more by `extra`'s (a hummingbird directory's experts, which no table lists: `split::hb_layer_bytes`), a stage beginning
-    /// only at a layer `starts` keeps (`plan_cuts_at`; every layer where it is empty), the GPUs' `rates` weighed (`plan_cuts_rated`; empty: not known).
+    /// only at a layer `starts` keeps (`plan_cuts_at`; every layer where it is empty), the GPUs' `rates` weighed (`plan_cuts_rated`; empty: not known). `ends`: the
+    /// names of the token embedding and the head (None: the embedding is the head too), for a model that is cut: what is no layer's is then counted with the
+    /// first and the last layer, whose stages hold it (`Ends`), and nothing is left beside the layers.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn fit_table_with(
         table: &crate::sizes::Table,
@@ -5770,11 +5850,15 @@ pub mod sizing {
         twelve: bool,
         extra: &[u64],
         starts: &[bool],
+        ends: Option<(&str, Option<&str>)>,
     ) -> ((Vec<u64>, u64), Option<(Vec<usize>, Vec<i32>)>, bool, bool) {
         let bytes = |f8: u64, bf16: u64| {
             let (mut per, base) = split::layer_bytes_table(table, nl, f8, bf16, &|_| true);
             per.iter_mut().zip(extra).for_each(|(p, e)| *p += e);
-            (per, base)
+            match ends.filter(|_| nl > 0) {
+                Some(names) => (Ends::in_table(table, nl, f8, bf16, names, base).on(&per), 0),
+                None => (per, base),
+            }
         };
         if hbm {
             for (f8, twelve) in [(split::PLAIN_PCT, twelve), (split::PLAIN_PCT, false), (split::CODED_PCT, twelve)] {
@@ -7310,6 +7394,9 @@ pub mod sizing {
         /// again (`Looped::RAM_NOT_RUN`); a lossless level of matrices released in FP8, which the GPU holds as released and a layer there would hold
         /// packed from the bf16 they dequantise to (src/dense_ram.rs `refuse_released_f8`).
         pub ram_refused: Option<&'static str>,
+        /// The bytes of the token embedding on the GPU at this level (0: it is read on the host) and of the head (None: the embedding is the head too): `Ends`.
+        pub embed: u64,
+        pub head: Option<u64>,
         pub low: crate::dynamic::ModelDesc,
     }
 
@@ -7325,9 +7412,10 @@ pub mod sizing {
             super::work_with(LOSSY_WORK, &self.steps.0, users, drafts && self.steps.2, ctx, twelve)
         }
 
-        /// `work` of each GPU's stage of the layers, for `seqs` sequences in bf16.
-        fn staged_work(&self, seqs: usize) -> u64 {
-            self.work(seqs, seqs > 1, self.steps.1, false)
+        /// `work` of each GPU's stage of the layers, for `seqs` sequences in bf16: what every stage has whatever its layers, and what goes with a layer (`on_one_gpu`).
+        fn staged_work(&self, seqs: usize, layers: usize) -> (u64, Vec<u64>) {
+            let kept: u64 = self.steps.0.kept_by_layer(layers).iter().sum();
+            (self.work(seqs, seqs > 1, self.steps.1, false) - kept, on_one_gpu(&self.steps.0, layers, self.tower))
         }
 
         /// The one-GPU rule's needs (`one_gpu`) of this level for `users` sequences, served (`served`: the scheduler's pools) or not, its keys and values in 12-bit
@@ -7649,6 +7737,8 @@ pub mod sizing {
                 *w = dense[l] + coded;
             }
         }
+        let bytes_of = |name: &String| items.iter().filter(|x| x.0 == *name).map(|x| x.1).sum::<u64>();
+        let (embedding, head_bytes) = (bytes_of(&d.embed), d.head.as_ref().map(bytes_of));
         let packs_alone: Vec<(String, u64, u64)> = items.iter().zip(&packable).filter(|(_, p)| **p).map(|(x, _)| x.clone()).collect();
         let ram = layer_items(&packs_alone, low.layers.len(), &Default::default()).1;
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
@@ -7785,7 +7875,7 @@ pub mod sizing {
             steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk).of_server(served(a)), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
             longer: if layout == Layout::Hummingbird { None } else { pass_more(&d, &low, lossy.chunk, longer_head) },
             wider: 0,
-            layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
+            layers: Some(LayerBytes { whole, dense, ram, ram_refused, embed: embedding, head: head_bytes, low }),
             tables,
             tower: tower_gpu,
             embed,
@@ -8337,8 +8427,8 @@ pub mod sizing {
 
     /// A lossy level's layers cut into stages over the GPUs `devs` by the dynamic route's rule (`size_dynamic_held`'s): each GPU's room its free memory less the
     /// reserve and the lossy engine's work (each stage is one engine); each layer its bytes at the level and its share of one sequence's keys, values and states
-    /// at the context (`rows::layer_rooms`: stages hold one sequence, as the dynamic route's do), the rest (the embedding, the head) half with the first stage
-    /// and half with the last, a stage beginning only where one may (`stage_starts`); every expert on the GPUs where they hold them (`plan_cuts_at`), else the
+    /// at the context (`rows::layer_rooms`: stages hold one sequence, as the dynamic route's do), and what of an engine's work goes with it (`on_one_gpu`); the
+    /// rest (the embedding, the head) with the stage that holds it (`Ends`), a stage beginning only where one may (`stage_starts`); every expert on the GPUs where they hold them (`plan_cuts_at`), else the
     /// experts in the computer's memory (`host` free, `asked_host` given) and each stage's places of them by the one expert-cache rule (`expert_cache_with` over
     /// the GPUs' rooms), at least a step's choices and as many again a layer. The context the one asked, else LOSSY_CTX (the model's longest where shorter) and
     /// its halves down to LOSSY_MIN_CTX: the longest that fits. The plan, or why not in words with the figures.
@@ -8355,9 +8445,9 @@ pub mod sizing {
         seqs: usize,
     ) -> Result<LoadPlan, String> {
         let nl = cut.whole.len();
-        // (each GPU's room less its engine's work; and less the vision tower's room, which the GPU of the first stage keeps: any of them may be that one)
-        let work = lv.staged_work(seqs);
-        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(work + lv.tower + reserve_of(t.free)))).collect();
+        // (each GPU's room less what every stage's engine works in; what goes with a layer, and the vision tower's room with the first, is planned with the layers)
+        let (work, lone) = lv.staged_work(seqs, nl);
+        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(work + reserve_of(t.free)))).collect();
         let rates: Vec<f64> = devs.iter().map(|t| t.rate).collect();
         let (starts, rest) = (stage_starts(c, nl), lv.weights.saturating_sub(cut.whole.iter().sum()));
         let top = LOSSY_CTX.min(lv.max_pos.max(LOSSY_MIN_CTX));
@@ -8365,23 +8455,28 @@ pub mod sizing {
             Some(x) => vec![x],
             None => std::iter::successors(Some(top), |&x| (x / 2 >= LOSSY_MIN_CTX).then_some(x / 2)).collect(),
         };
-        let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), lv.tower + devs.iter().map(|t| work + reserve_of(t.free)).sum::<u64>());
+        let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), lone.iter().sum::<u64>() + devs.iter().map(|t| work + reserve_of(t.free)).sum::<u64>());
+        // (the whole model on the GPU with the most room where that holds it; else cut, each end's matrices with the stage that holds them)
+        let ends = Ends::of(rest, cut.embed, cut.head);
+        let over = |kv: &[u64]| {
+            let per = both(&both(&cut.whole, kv), &lone);
+            let whole = plan_cuts_rated(&per, rest, &room, &rates, &starts).filter(|(cuts, _)| cuts.is_empty());
+            whole.or_else(|| plan_cuts_rated(&ends.on(&per), 0, &room, &rates, &starts))
+        };
         let mut why = String::new();
         // (a server's users each a sequence of its own in every stage, each user's keys, values and states of its layers at the context (`Dyn::add_seqs`, #614), as
         // the dynamic route's stages hold them: at the longest context where they fit so, every expert on the GPUs; else one sequence, as before)
         if seqs > 1 {
             for &ctx in &tries {
                 let kv: Vec<u64> = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk).iter().map(|k| k * seqs as u64).collect();
-                let per: Vec<u64> = cut.whole.iter().zip(&kv).map(|(w, k)| w + k).collect();
-                if let Some((cuts, devices)) = plan_cuts_rated(&per, rest, &room, &rates, &starts) {
+                if let Some((cuts, devices)) = over(&kv) {
                     return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, seqs));
                 }
             }
         }
         for ctx in tries {
             let kv = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
-            let per: Vec<u64> = cut.whole.iter().zip(&kv).map(|(w, k)| w + k).collect();
-            if let Some((cuts, devices)) = plan_cuts_rated(&per, rest, &room, &rates, &starts) {
+            if let Some((cuts, devices)) = over(&kv) {
                 return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, 1));
             }
             let seq = kv.iter().sum::<u64>();
@@ -8393,8 +8488,8 @@ pub mod sizing {
             let src = &CacheOf { apart: apart(devs), ..src.as_ref().map_err(String::clone)?.clone() };
             let least = 2 * src.top_k;
             let ask = CacheAsk { least: Some(least), ram_least: Some(least), host_memory: asked_host };
-            match expert_cache_with(src, ask, &room, &kv, host) {
-                Ok(k) => return Ok(staged(lv, cut, layout, ctx, &kv, devs, k.cuts.clone(), k.devices.clone(), Some((src, k)), 1)),
+            match cached_or_cut(src, &src.cut(cut.embed, cut.head), &room, &kv, &lone, &|src, kv| expert_cache_with(src, ask, &room, kv, host)) {
+                Ok((src, k)) => return Ok(staged(lv, cut, layout, ctx, &kv, devs, k.cuts.clone(), k.devices.clone(), Some((&src, k)), 1)),
                 Err(CacheShort::Memory { free: h }) => {
                     why =
                         format!("with its experts in the computer's memory it needs {}, and this computer has {} free", super::host_need_words(src.all), gib(h))
@@ -8464,23 +8559,18 @@ pub mod sizing {
         let one = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
         let rest = lv.weights.saturating_sub(cut.whole.iter().sum());
         let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(nl)).collect();
-        // (each GPU's stages: their layers' bytes and their share of the sequences, the rest half with the first and half with the last; the first GPU whose
-        // stages take more than its room, with what they take and what it has)
+        // (each GPU's stages: their layers' bytes and their share of the sequences, with what is no layer's by the stage that holds it (`Ends`) and what of the
+        // engine's work goes with a layer; the first GPU whose stages take more than its room, with what they take and what it has)
+        let (work, lone) = lv.staged_work(seqs, nl);
+        let whole = Ends { first: rest, last: 0, once: 0 };
+        let ends = if cuts.is_empty() { whole } else { Ends::of(rest, cut.embed, cut.head) };
         let over = |kv: &[u64]| -> Option<(i32, u64, u64)> {
+            let per = ends.on(&both(&both(&cut.whole, kv), &lone));
             devs.iter().filter(|t| devices.contains(&t.ordinal)).find_map(|t| {
                 let on = devices.iter().filter(|&&d| d == t.ordinal).count() as u64;
-                let held: u64 = (0..devices.len())
-                    .filter(|&k| devices[k] == t.ordinal)
-                    .map(|k| {
-                        let (from, to) = (bounds[k], bounds[k + 1]);
-                        (from..to).map(|l| cut.whole[l] + kv[l]).sum::<u64>()
-                            + if k == 0 { rest / 2 } else { 0 }
-                            + if k + 1 == devices.len() { rest - rest / 2 } else { 0 }
-                    })
-                    .sum();
-                // (each stage its own engine's work: a GPU named twice holds two; the first stage's GPU the vision tower's room too)
-                let tower = if devices.first() == Some(&t.ordinal) { lv.tower } else { 0 };
-                let room = t.free.saturating_sub(on * lv.staged_work(seqs) + tower + reserve_of(t.free));
+                let held: u64 = (0..devices.len()).filter(|&k| devices[k] == t.ordinal).map(|k| per[bounds[k]..bounds[k + 1]].iter().sum::<u64>()).sum();
+                // (each stage its own engine's work: a GPU named twice holds two)
+                let room = t.free.saturating_sub(on * work + reserve_of(t.free));
                 (held > room).then_some((t.ordinal, held, room))
             })
         };
@@ -8522,14 +8612,19 @@ pub mod sizing {
     ) -> LoadPlan {
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
         let seq = kv.iter().sum::<u64>();
+        let (work, lone) = lv.staged_work(seqs, cut.whole.len());
+        // (what is no layer's: on the one GPU, or with the stages that hold it (`Ends`), the embedding with two of them where it is the head too)
+        let rest = lv.weights.saturating_sub(cut.whole.iter().sum());
+        let ends = Ends::of(rest, cut.embed, cut.head);
+        let weights = if cuts.is_empty() { lv.weights } else { lv.weights + (ends.first + ends.last).saturating_sub(rest + ends.once) };
         let routed: Vec<u64> = cut.whole.iter().zip(&cut.dense).map(|(w, d)| w.saturating_sub(*d)).collect();
         let (gpu_bytes, experts, places, per_layer, host_bytes) = match &cached {
             Some((src, k)) => {
                 (k.on_gpus.saturating_sub(seq), Some(src.plan(k.places.iter().min().copied().unwrap_or(0), false, k.ram)), k.places.clone(), k.experts, k.all)
             }
-            None => (lv.weights, None, Vec::new(), 0, 0),
+            None => (weights, None, Vec::new(), 0, 0),
         };
-        // (each stage's bytes: its layers' at the level with their share of the sequence, the rest half with the first and half with the last; where the
+        // (each stage's bytes: its layers' at the level with their share of the sequence, the rest with the stages that hold it; where the
         // experts are in the computer's memory, its layers' weights besides them and its places of them)
         let stage_bytes = match &cached {
             Some((src, k)) => {
@@ -8542,8 +8637,11 @@ pub mod sizing {
                 b
             }
             None => {
-                let per: Vec<u64> = cut.whole.iter().zip(kv).map(|(w, s)| w + s).collect();
-                crate::plan::stage_bytes_of(&per, lv.weights.saturating_sub(cut.whole.iter().sum()), &cuts, devices.len())
+                let per = both(&cut.whole, kv);
+                match cuts.is_empty() {
+                    true => crate::plan::stage_bytes_of(&per, rest, &cuts, devices.len()),
+                    false => crate::plan::stage_bytes_of(&ends.on(&per), 0, &cuts, devices.len()),
+                }
             }
         };
         LoadPlan {
@@ -8555,13 +8653,13 @@ pub mod sizing {
             users: seqs,
             chunk: lv.chunk,
             pass: 0,
-            weights: lv.weights,
+            weights,
             bf16: lv.bf16,
             kv: seq,
             kv12: false,
             notes: 0,
-            // (each stage its engine's work: a GPU named twice works for two; the first stage's the vision tower's room too, `LevelOf::tower`)
-            work: devices.len() as u64 * lv.staged_work(seqs) + lv.tower,
+            // (each stage its engine's work: a GPU named twice works for two; what goes with a layer once, the vision tower's room with the first, `on_one_gpu`)
+            work: devices.len() as u64 * work + lone.iter().sum::<u64>(),
             draft: 0,
             head: Head::None,
             guesses: 0,
@@ -8930,6 +9028,13 @@ pub mod sizing {
     }
 
     impl CacheOf {
+        /// The source of a model that is cut over GPUs: what is no layer's with the first layer and the last (`Ends`: `embed` and `head` as `Ends::of` takes them).
+        /// And `Ends::once` of it, for `cached_or_cut`.
+        pub(crate) fn cut(&self, embed: u64, head: Option<u64>) -> (CacheOf, u64) {
+            let ends = Ends::of(self.base, embed, head);
+            (CacheOf { dense: ends.on(&self.dense), base: 0, ..self.clone() }, ends.once)
+        }
+
         /// A token's experts in every layer of experts: the least the places of a layer hold.
         pub(crate) fn token_bytes(&self) -> u64 {
             self.places_bytes(0..self.moe.len(), self.top_k.max(1))
@@ -9060,6 +9165,26 @@ pub mod sizing {
             });
         }
         Ok(Cached { cuts, devices, places, on_gpus, all: c.all, experts: c.experts, ram, dense: (held, ram_held(&c.ram, &dense, held)) })
+    }
+
+    /// The expert cache of `src` by `plan` (the one rule on the GPUs of `room`, given a source and each layer's other bytes), with the bytes `lone` that go with a layer (`on_one_gpu`)
+    /// planned beside its sequences' `kv`, and left out of what the plan says is on the GPUs: a plan's work has them. Where no one GPU holds it, planned as `apart`, the source
+    /// as a model that is cut holds it (`CacheOf::cut`). The source that was planned, and its plan.
+    pub(crate) fn cached_or_cut<E>(
+        src: &CacheOf,
+        (apart, once): &(CacheOf, u64),
+        room: &[(i32, u64)],
+        kv: &[u64],
+        lone: &[u64],
+        plan: &dyn Fn(&CacheOf, &[u64]) -> Result<Cached, E>,
+    ) -> Result<(CacheOf, Cached), E> {
+        let kv = both(kv, lone);
+        let less = |k: Cached, more: u64| Cached { on_gpus: k.on_gpus - lone.iter().sum::<u64>() - more, ..k };
+        match plan(src, &kv) {
+            Ok(k) if k.cuts.is_empty() => Ok((src.clone(), less(k, 0))),
+            Err(e) if room.len() == 1 => Err(e),
+            _ => plan(apart, &kv).map(|k| (apart.clone(), less(k, *once))),
+        }
     }
 
     /// `CacheShort::Apart` in words: every expert's bytes, and what the computers' memories hold of them.
@@ -9527,33 +9652,44 @@ pub mod sizing {
         if used.is_empty() {
             return Err(Refusal::unsupported(format!("{name}: no GPU to plan it on"), ""));
         }
-        // (each part's room: its GPU's free memory less the floor, shared by the parts named on it, less a part's scratch and the vision tower's room for an
-        // image, which the first part's GPU keeps (#996): any of them may be that one)
+        // (each part's room: its GPU's free memory less the floor, shared by the parts named on it, less a part's scratch; the vision tower's room for an image,
+        // which the first part's GPU keeps (#996), goes with the first layer)
         let tower = crate::runtime::describe::describe_config(c).map_or(0, |d| tower_room(&d, c));
         let room: Vec<(i32, u64)> = used
             .iter()
             .map(|t| {
                 let on = used.iter().filter(|x| x.ordinal == t.ordinal).count().max(1) as u64;
-                (t.ordinal, (t.free.saturating_sub(floor) / on).saturating_sub(work + tower))
+                (t.ordinal, (t.free.saturating_sub(floor) / on).saturating_sub(work))
             })
             .collect();
         let ask = CacheAsk { least: Some(k.places.unwrap_or(1)), ram_least: None, host_memory: k.host_memory };
         let first = |kv: u64| -> Vec<u64> { std::iter::once(kv).chain(std::iter::repeat_n(0, nl.saturating_sub(1))).collect() };
+        let lone = first(tower);
+        // (as a model that is cut holds what is no layer's: the embedding in the first part, the head in the last, each at its own layout)
+        let apart = {
+            let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
+            let bytes = |name: &str| {
+                let at = hi.as_ref().filter(|(_, names)| names.contains(name)).map_or(layout_pct(k.layout), |h| h.0);
+                crate::dynamic::split::layer_bytes_table(&on_gpu, nl, 100, at, &|n| n == name).1
+            };
+            src.cut(bytes(&d.embed), d.head.as_ref().map(|h| bytes(h)))
+        };
         let seq = crate::dynamic::SeqRoom::of(&low, ctx, chunk);
         let served_kv = if k.served { seq.plan(k.users, u64::MAX).unwrap_or((k.users, 0)) } else { (1, one.iter().sum()) };
         // (the most users one GPU holds beside a place a layer, where the users asked do not fit: the way out a refusal names)
         let fewer = || {
             (1..k.users).rev().find(|&u| {
                 let kv = seq.plan(u, u64::MAX).map_or(0, |p| p.1);
-                k.served && !k.cut && expert_cache_with(&src, ask, &room, &first(kv), host).is_ok()
+                k.served && !k.cut && expert_cache_with(&src, ask, &room, &first(kv + tower), host).is_ok()
             })
         };
         let planned = match &k.split {
-            Some(cuts) => codes_stages(&src, cuts, &room, &one, ask, host).map(|c| ((1, one.iter().sum::<u64>()), c)),
-            None => match expert_cache_with(&src, ask, &room, &first(served_kv.1), host) {
+            Some(cuts) => codes_stages(&apart.0, cuts, &room, &both(&one, &lone), ask, host).map(|c| ((1, one.iter().sum::<u64>()), c)),
+            None => match expert_cache_with(&src, ask, &room, &first(served_kv.1 + tower), host) {
                 Ok(c) if c.cuts.is_empty() => Ok((served_kv, c)),
                 // (more than one GPU's layers: each part holds its share of one sequence)
-                Ok(_) => expert_cache_with(&src, ask, &room, &one, host).map(|c| ((1, one.iter().sum()), c)),
+                Ok(_) => cached_or_cut(&src, &apart, &room, &one, &lone, &|src, kv| expert_cache_with(src, ask, &room, kv, host))
+                    .map(|(_, c)| ((1, one.iter().sum()), c)),
                 Err(e) => Err(e),
             },
         };
@@ -9598,7 +9734,9 @@ pub mod sizing {
             cache.places.iter_mut().for_each(|x| *x = (*x).min(p));
         }
         let bounds: Vec<usize> = std::iter::once(0).chain(cache.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
-        let gpu_bytes = always
+        // (what the parts hold besides the experts: a tied embedding is in two of them)
+        let held = if cache.cuts.is_empty() { always } else { apart.0.dense.iter().sum::<u64>() + apart.0.base - apart.1 };
+        let gpu_bytes = held
             + bounds.windows(2).zip(&cache.places).map(|(w, &p)| src.moe[w[0]..w[1]].iter().filter(|&&m| m).count() as u64 * p as u64 * src.place).sum::<u64>();
         let gpus: Vec<&Target> = cache
             .devices
@@ -9617,7 +9755,7 @@ pub mod sizing {
             users,
             chunk,
             pass: 0,
-            weights: always + src.all + tables,
+            weights: held + src.all + tables,
             bf16: 0,
             kv,
             kv12: false,
@@ -10302,6 +10440,15 @@ pub mod sizing {
         let twelve_faster = hbm || (no_f8 && !devs.is_empty() && devs.iter().all(|t| !crate::weights::smallest_is_fastest(t.cc)));
         // (a stage begins at a layer that takes nothing from the one before it: `stage_starts`)
         let starts = stage_starts(c, nl);
+        // (where the layers are cut over the GPUs, each GPU's room without what goes with one layer, which is planned with that layer: `on_one_gpu`)
+        let kept = steps.kept_by_layer(nl).iter().sum::<u64>();
+        let lone = on_one_gpu(&steps, nl, tower);
+        let stage_work = work_for(work_users) - kept;
+        let stage_room: Vec<(i32, u64)> = room
+            .iter()
+            .map(|&(o, r)| (o, devs.iter().find(|t| t.ordinal == o).map_or(r, |t| crate::plan::room_of(t.free).saturating_sub(stage_work))))
+            .collect();
+        let ends = crate::runtime::describe::describe_config(c).ok().map(|d| (d.embed, d.head));
         // (each layer's bytes with its share of the sequences': one sequence's, each layer its own (`layer_rooms`), and `more` beside them with the first layer)
         let by_layer = |rooms: &[u64]| -> Vec<u64> {
             let all = rooms.iter().sum::<u64>();
@@ -10318,16 +10465,34 @@ pub mod sizing {
             }
             kv
         };
+        // (the whole model on the GPU with the most room where that holds it; else, and where a cut is given by hand, its layers with each end's matrices on the stage
+        // that holds them (`Ends`))
         let place = |kv: &[u64]| {
-            let extra: Vec<u64> = (0..nl).map(|l| kv[l] + hb_experts.get(l).copied().unwrap_or(0)).collect();
-            crate::dynamic::split::fit_table_with(table, nl, &room, &rates, twelve_faster, takes_twelve, &extra, &starts)
+            let extra: Vec<u64> = (0..nl).map(|l| kv[l] + lone[l] + hb_experts.get(l).copied().unwrap_or(0)).collect();
+            let with = |ends| crate::dynamic::split::fit_table_with(table, nl, &stage_room, &rates, twelve_faster, takes_twelve, &extra, &starts, ends);
+            let (mut fitted, mut twice) = (with(None), (0, 0));
+            let whole = matches!(&fitted.1, Some((c, _)) if c.is_empty());
+            if let Some((embed, head)) = ends.as_ref().filter(|_| a.has("split") || (!whole && stage_room.len() > 1)) {
+                let cut = with(Some((embed, head.as_deref())));
+                // (nothing holds them: the refusal says what the model takes, each matrix once)
+                if a.has("split") || cut.1.is_some() || fitted.1.is_some() {
+                    // (the ends at the bytes the cut was made at: `fit_table_with`)
+                    let f8 = if twelve_faster && cut.1.is_some() && !cut.2 { crate::dynamic::split::PLAIN_PCT } else { crate::dynamic::split::CODED_PCT };
+                    let bf16 = if cut.3 { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
+                    let rest = crate::dynamic::split::layer_bytes_table(table, nl, f8, bf16, &|_| true).1;
+                    let e = Ends::in_table(table, nl, f8, bf16, (embed, head.as_deref()), rest);
+                    (fitted, twice) = (cut, ((e.first + e.last).saturating_sub(rest), e.once));
+                }
+            }
+            fitted.0 .0.iter_mut().zip(&lone).for_each(|(b, l)| *b -= l);
+            (fitted, twice)
         };
         // (a server's users are held where one GPU holds the whole model beside their least (`SeqRoom::least_bytes`: one sequence's context and every user's states
         // beside); where it does not, the layers cut over GPUs hold one sequence, as a run's)
         let serving = served(a) && seq.is_some();
         let mut served = serving;
         let mut kv_layers = with(seq.as_ref().filter(|_| serving).map_or(0, |s| s.least_bytes(users).saturating_sub(one_seq)));
-        let mut fitted = place(&kv_layers);
+        let (mut fitted, mut twice) = place(&kv_layers);
         // (where no one GPU holds them, the layers cut into stages that hold every user's sequence, each stage each user's keys, values and states of its
         // layers at the context (`Dyn::add_seqs`, #614): where they fit so, and the stages can hold several (no operation that keeps a sequence's data
         // outside its rings and states, no draft of the model's own); else one sequence, as a run's)
@@ -10337,11 +10502,11 @@ pub mod sizing {
             let many = users > 1 && !row.drafts && crate::dynamic::one_sequence_op(low).is_none();
             let each: Vec<u64> = with(0).iter().map(|b| b * users as u64).collect();
             let staged = if many { Some(place(&each)) } else { None };
-            match staged.filter(|f| matches!(&f.1, Some((c, d)) if !c.is_empty() && d.len() > 1)) {
-                Some(f) => (staged_users, kv_layers, fitted) = (true, each, f),
+            match staged.filter(|f| matches!(&f.0 .1, Some((c, d)) if !c.is_empty() && d.len() > 1)) {
+                Some((f, t)) => (staged_users, kv_layers, fitted, twice) = (true, each, f, t),
                 None => {
                     kv_layers = with(0);
-                    fitted = place(&kv_layers);
+                    (fitted, twice) = place(&kv_layers);
                 }
             }
         }
@@ -10484,18 +10649,34 @@ pub mod sizing {
                 _ => {}
             }
         }
+        let mut planned_of = None;
         let cache = match (cache, &source) {
             (Some(c), _) => Some(c),
-            (None, Some(src)) => Some(expert_cache(src, &room, name, &kv_layers, host, hb)?),
+            (None, Some(src)) => {
+                let bf16 = if hbm { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
+                let bytes = |name: &str| crate::dynamic::split::layer_bytes_table(table, nl, crate::dynamic::split::CODED_PCT, bf16, &|n| n == name).1;
+                let apart = match &ends {
+                    Some((embed, head)) => src.cut(bytes(embed), head.as_deref().map(bytes)),
+                    None => (src.clone(), 0),
+                };
+                let rule = |src: &CacheOf, kv: &[u64]| expert_cache(src, &stage_room, name, kv, host, hb);
+                let (planned, k) = cached_or_cut(src, &apart, &stage_room, &kv_layers, &lone, &rule)?;
+                planned_of = Some(planned);
+                Some(k)
+            }
             // (every layer across the GPUs: each its slice of the big matrices, its part of the sequence's bytes, and a slice of each place)
             (None, None) => match packed.filter(|_| across) {
                 Some(tags) => Some(expert_cache(&packed_experts(table, c, nl, hbm, tp_room.len(), tags)?, &tp_room, name, &by_layer(&tp_rooms), host, hb)?),
                 None => None,
             },
         };
+        // (the source as it was planned: one GPU's, or that of a model that is cut)
+        let source = planned_of.or(source);
         let held = kv_layers.iter().sum::<u64>();
         // (the weights alone: the sequences' bytes held with them where the layers were cut are counted apart)
         let mut total = (per.iter().sum::<u64>() + base).saturating_sub(held);
+        // (`twice`: what the first and the last stage's rooms both count of the ends, and what of it one of the two holds: `Ends::once`)
+        total -= if across { twice.0 } else { twice.1 };
         // (the last layers' dense matrices in the computer's memory where a token's experts do not fit beside them on one GPU: how many, their bytes)
         let dense_ram = cache.as_ref().map_or((0, 0), |k| k.dense);
         if let Some(k) = &cache {
@@ -10595,13 +10776,13 @@ pub mod sizing {
         // before, a hand-made cut served one user at a time whatever --users said, seen on four A10Gs)
         let chosen_holds = chosen && {
             let mut on: Vec<(i32, u64)> = Vec::new();
-            for (d, b) in devices.iter().zip(crate::plan::stage_bytes_of(&per, base, &cuts, devices.len())) {
+            for (d, b) in devices.iter().zip(crate::plan::stage_bytes_of(&both(&per, &lone), base, &cuts, devices.len())) {
                 match on.iter_mut().find(|o| o.0 == *d) {
                     Some(o) => o.1 += b,
                     None => on.push((*d, b)),
                 }
             }
-            on.iter().all(|&(d, b)| room.iter().any(|r| r.0 == d && b <= r.1))
+            on.iter().all(|&(d, b)| stage_room.iter().any(|r| r.0 == d && b <= r.1))
         };
         let staged_users = staged_users && cache.is_none() && !across && (!chosen || chosen_holds) && !whole;
         // (every layer across the GPUs holds a server's users, as many as every GPU holds beside its share of the weights (#614: each GPU
@@ -10641,7 +10822,8 @@ pub mod sizing {
             (1, if across { tp_seq * devices.len() as u64 } else { one_seq })
         };
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
-        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), tower + used.len() as u64 * work_for(work_users));
+        let (free, work) =
+            (used.iter().map(|t| t.free).sum::<u64>(), tower + used.len() as u64 * stage_work + if across { used.len() as u64 * kept } else { kept });
         let host_bytes = cache.as_ref().map_or(0, |k| k.all);
         // (the expert cache: its places, the experts' bytes at their mean, the memory and the disk they take)
         let experts = cache.as_ref().map(|k| {
@@ -11504,6 +11686,8 @@ mod tests {
     /// Written anew 2026-12-26 for the room of a row's parts, 33 places for each of up to 16 rows (`StepRoom::parts`), for the lists of all of a draft head's passes,
     /// and for the mixes of gated residual streams that are held as plain matrices (`StepRoom::mixes`); and for gemma-4-12B's plans on an H100 for 4 users and for 16, whose passes
     /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
+    /// Written anew 2026-12-29 for the plans cut over GPUs: the mixes' plain matrices are with the GPU of their layer, the tower's room is the first GPU's, and each end's
+    /// matrices are with the stage that holds them (`sizing::Ends`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

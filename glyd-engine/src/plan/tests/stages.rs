@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// Each stage of a lossy plan in stages within its GPU's room: its layers' bytes besides the experts (each layer's own `dense`, the rest `base` half with the
-/// first stage and half with the last), its places of the experts and its share of the sequence, against the GPU's free memory less the reserve and the
+/// Each stage of a lossy plan in stages within its GPU's room: its layers' bytes besides the experts (each layer's own `dense`, the rest `base` with the stages that
+/// hold it, `sizing::Ends`), its places of the experts and its share of the sequence, against the GPU's free memory less the reserve and the
 /// lossy engine's work; the cuts ascending inside the layers, each where a stage may begin (`stage_starts`), the GPUs the machine's, one a stage.
 fn stages_within_rooms(lp: &LoadPlan, c: &ModelConfig, devs: &[Target], layout: crate::weights::Layout) {
     let a = args(&["run", "m"]);
@@ -21,6 +21,7 @@ fn stages_within_rooms(lp: &LoadPlan, c: &ModelConfig, devs: &[Target], layout: 
         (Some(s), Some(_)) => (s.dense.clone(), s.base),
         _ => (cut.whole.clone(), lv.weights - cut.whole.iter().sum::<u64>()),
     };
+    let own = sizing::Ends::of(base, cut.embed, cut.head).on(&own);
     let bounds: Vec<usize> = std::iter::once(0).chain(sp.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
     for (k, w) in bounds.windows(2).enumerate() {
         let t = devs.iter().find(|t| t.ordinal == sp.devices[k]).expect("a GPU of the machine");
@@ -28,15 +29,78 @@ fn stages_within_rooms(lp: &LoadPlan, c: &ModelConfig, devs: &[Target], layout: 
             (Some(s), Some(&p)) => (w[0]..w[1]).filter(|&l| s.moe[l]).count() as u64 * p as u64 * s.place,
             _ => 0,
         };
-        let held = (w[0]..w[1]).map(|l| own[l] + kv[l]).sum::<u64>()
-            + places
-            + if k == 0 { base / 2 } else { 0 }
-            + if k + 1 == sp.devices.len() { base - base / 2 } else { 0 };
+        let held = (w[0]..w[1]).map(|l| own[l] + kv[l]).sum::<u64>() + places;
         let room = t.free - LOSSY_WORK - reserve_of(t.free);
         assert!(held <= room, "stage {k} on GPU {}: {} of {}", t.ordinal, crate::ui::gib(held), crate::ui::gib(room));
     }
     let distinct: std::collections::BTreeSet<i32> = sp.devices.iter().copied().collect();
     assert_eq!(distinct.len(), sp.devices.len(), "a GPU a stage");
+}
+
+/// What lies on one GPU of a model that is cut is counted there alone: the vision tower's room and the embedding with the first stage, the head with the last (the embedding again
+/// where the two are one matrix, as the loader's stages hold it, `ModelDesc::wanted`). So two GPUs with the bytes of a cut and none to spare hold it, at a lossy level and at penguin,
+/// and with 16 MiB less on either they do not.
+#[test]
+fn stages_take_what_lies_on_them_and_no_more() {
+    use sizing::Ends;
+    assert_eq!(Ends::of(100, 60, Some(30)), Ends { first: 70, last: 40, once: 10 });
+    assert_eq!(Ends::of(100, 90, None), Ends { first: 100, last: 100, once: 10 });
+    // (an embedding read on the host is on no GPU)
+    assert_eq!(Ends::of(40, 0, Some(30)), Ends { first: 10, last: 40, once: 10 });
+    assert_eq!(Ends { first: 5, last: 7, once: 0 }.on(&[1, 2, 3]), [6, 2, 10]);
+    let t = |i: i32, free: u64| Target {
+        ordinal: i,
+        name: "NVIDIA GeForce RTX 4070".into(),
+        cc: (8, 9),
+        total: free + (1 << 30),
+        free,
+        host: Some(64 << 30),
+        cublas: None,
+        rate: 0.0,
+        own_host: None,
+    };
+    let (step, big) = (16u64 << 20, 60u64 << 30);
+    // (the free memory that leaves `need` bytes beside the reserve)
+    let free_for = |need: u64| (0..8).fold(need, |f, _| need + reserve_of(f));
+    let (mut tied, mut seeing) = (0, 0);
+    let small = json::parse(&fixture("qwen35_configs.json")).unwrap();
+    for name in ["MiniCPM-V-4.7-35B-A3B", "MiniCPM-V-4.7-1B", "Qwen/Qwen3.5-2B"] {
+        let c = mc(&small.get(name).map_or_else(|| recorded_release(name).0, json::to_compact));
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let tower = sizing::tower_room(&d, &c);
+        (tied, seeing) = (tied + d.head.is_none() as usize, seeing + (tower > 1 << 30) as usize);
+        let plan = |w: &[&str], devs: &[Target]| {
+            sizing::lossy_plan_over(&args(w), "q", crate::weights::Layout::Int6, &c, None, devs[0].free, &devs[0].name, None, Some(0), devs)
+        };
+        let nl = c.layers().unwrap();
+        let cut = (nl / 2).to_string();
+        let run = ["run", "q", "--context", "4096"];
+        let hand = [&run[..], &["--split", &cut, "--devices", "0,1"]].concat();
+        let lp = plan(&hand, &[t(0, big), t(1, big)]).unwrap_or_else(|r| panic!("{name}: {r}"));
+        let on = lp.spread.as_ref().unwrap().stage_bytes.clone();
+        let lv = sizing::level_of(&args(&run), "q", "q", crate::weights::Layout::Int6, &c, None, None, Some(4096)).unwrap();
+        let l = lv.layers.as_ref().unwrap();
+        let rest = lv.weights - l.whole.iter().sum::<u64>();
+        let head = l.head.unwrap_or(l.embed);
+        // (each stage an engine's work, the tower's room once; what is neither embedding nor head in both stages' rooms and once in the weights)
+        let once = Ends::of(rest, l.embed, l.head).once;
+        assert_eq!((lp.work, on.iter().sum::<u64>()), (2 * LOSSY_WORK + tower, lp.weights + lp.kv + once), "{name}: {}", lp.text());
+        assert!(l.embed > 0 && head > 0 && rest >= l.embed + l.head.unwrap_or(0) && rest < l.embed + l.head.unwrap_or(0) + (1 << 20), "{name}: {rest}");
+        assert_eq!(lp.weights - lv.weights, if d.head.is_none() { l.embed } else { 0 }, "{name}: a tied embedding is on both");
+        let exact = [free_for(on[0] + LOSSY_WORK + tower), free_for(on[1] + LOSSY_WORK)];
+        // (by the plan's own rule, and by hand: the same cut)
+        for w in [&run[..], &hand] {
+            let held = plan(w, &[t(0, exact[0]), t(1, exact[1])]).unwrap_or_else(|r| panic!("{name} {w:?}: {r}"));
+            let sp = held.spread.as_ref().unwrap();
+            assert!(sp.cuts == [nl / 2] && sp.stage_bytes == on && held.experts.is_none(), "{name}: {}", held.text());
+            for k in 0..2 {
+                let mut less = exact;
+                less[k] -= step;
+                assert!(plan(w, &[t(0, less[0]), t(1, less[1])]).is_err(), "{name} {w:?}: GPU {k} with less");
+            }
+        }
+    }
+    assert_eq!((tied, seeing), (1, 2), "one has its embedding for a head, two have a tower that takes over a GiB");
 }
 
 /// #333: Qwen3.8-2.4T-A95B on its reference hardware, eight H100s. At penguin the machine is the limit (its experts held lossless take more than its 1,800 GiB
@@ -221,7 +285,9 @@ fn a_lossy_level_in_stages_holds_a_servers_users() {
     let within = |lp: &LoadPlan| {
         let sp = lp.spread.as_ref().expect("in stages");
         assert!(sp.experts_per_layer == 0 && sp.places.is_empty() && sp.cuts.len() == 1 && sp.devices == [0, 1], "{}", lp.text());
-        assert_eq!(sp.stage_bytes.iter().sum::<u64>(), lp.weights + lp.kv, "{}", lp.text());
+        // (the final norm in the bytes of both ends' stages, once in the weights: `sizing::Ends::once`)
+        let more = sp.stage_bytes.iter().sum::<u64>() - (lp.weights + lp.kv);
+        assert!(more > 0 && more < 64 << 10, "{more}: {}", lp.text());
         for b in &sp.stage_bytes {
             assert!(*b <= (20 << 30) - LOSSY_WORK - reserve_of(20 << 30), "{}", lp.text());
         }
@@ -418,7 +484,7 @@ fn glm53_stages_begin_where_an_indexer_picks() {
     let firsts: Vec<usize> = (0..78).filter(|&l| starts[l]).collect();
     assert_eq!(firsts, [0, 1, 2].into_iter().chain((6..78).step_by(4)).collect::<Vec<usize>>());
     let room: Vec<(i32, u64)> = (0..8).map(|g| (g, 136_000_000_000)).collect();
-    let (_, cut, _, _) = crate::dynamic::split::fit_table_with(&table, 78, &room, &[], true, false, &[], &starts);
+    let (_, cut, _, _) = crate::dynamic::split::fit_table_with(&table, 78, &room, &[], true, false, &[], &starts, None);
     let (cuts, devices) = cut.expect("eight GPUs of 136 GB hold it");
     assert!(devices.len() > 1 && cuts.iter().all(|&c| starts[c]), "{cuts:?}");
     // (R12, #232: where its GPUs do not hold it, eight of 80 GB (its 704 GiB with its draft layer, 684 of them its experts), its experts in the expert cache as released (its
@@ -650,14 +716,16 @@ fn a_machine_of_several_gpus_is_one_placement() {
     let whole_on_one = |parts: &[GpuPart]| {
         parts.iter().filter(|p| p.holds == Holds::Whole).count() == 1 && parts.iter().all(|p| matches!(p.holds, Holds::Whole | Holds::Nothing))
     };
-    // (each stage within its GPU's room, and the stages' bytes the plan's: its GPUs' weights and the sequence's bytes)
+    // (each stage within its GPU's room, and the stages' bytes the plan's: its GPUs' weights and the sequence's bytes, the small tensors that are neither
+    // embedding nor head with both ends' stages: `sizing::Ends::once`)
     let stages_fit = |lp: &LoadPlan, m: &Machine| {
         let sp = lp.spread.as_ref().unwrap();
         assert_eq!(sp.stage_bytes.len(), sp.devices.len());
         for (k, &d) in sp.devices.iter().enumerate() {
             assert!(sp.stage_bytes[k] <= dynamic_room_of(m.devices[d as usize].free), "stage {k} on GPU {d}: {} bytes", sp.stage_bytes[k]);
         }
-        assert_eq!(sp.stage_bytes.iter().sum::<u64>(), sp.gpu_bytes + lp.kv);
+        let more = sp.stage_bytes.iter().sum::<u64>() - (sp.gpu_bytes + lp.kv);
+        assert!(more < 1 << 20, "{more}: {}", lp.text());
     };
     let q9 = model("Qwen3.5-9B");
     // (12 GiB of weights at penguin and the engine's work beside them: one 24 GB card holds it, the other nothing; on two 16 GB cards it is cut, both stages

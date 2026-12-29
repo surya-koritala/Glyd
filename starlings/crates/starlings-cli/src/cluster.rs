@@ -278,6 +278,10 @@ pub enum Command {
     RevokeToken {
         input: PathBuf,
     },
+    /// #200: this key is for every model of the cluster from now on.
+    WidenToken {
+        input: PathBuf,
+    },
     TokenStatus {
         input: PathBuf,
     },
@@ -293,7 +297,48 @@ pub enum Command {
     Pipeline {
         config: Box<crate::routes::PipelineRoute>,
         approved: starlings_protocol::Digest,
+        /// Of another model, beside those it serves.
+        #[serde(default)]
+        beside: bool,
     },
+    /// The pipeline of this model ends, by its files' digest: no request is taken for it.
+    PipelineEnd {
+        model: starlings_protocol::Digest,
+    },
+    /// Every pipeline of this coordinator, and what it has to do.
+    Pipelines,
+    /// #200: what an operator asks the cluster to run or to end, or what `up` made of it.
+    Model {
+        word: Box<crate::asks::Word>,
+    },
+    /// The models asked for, from the `from`th on (`asks::Page`).
+    Models {
+        from: usize,
+    },
+    /// What is to be downloaded or deleted, the `from`th of it (`brings::Page`).
+    Brings {
+        from: usize,
+    },
+    /// #200: what each worker runs beside the cluster's plan from now on, in a private file: all
+    /// of it is more than one word to a daemon holds.
+    Orders {
+        input: PathBuf,
+    },
+    /// What the workers said of themselves last, from the `from`th on (`Reports`).
+    Reports {
+        from: usize,
+    },
+    /// #200: one stage more on this machine, of another model, beside those it serves.
+    Stage {
+        config: Box<crate::routes::StageRoute>,
+        approved: starlings_protocol::Digest,
+    },
+    /// The stage of this model, by its files' digest, ends.
+    StageEnd {
+        model: starlings_protocol::Digest,
+    },
+    /// Every stage of this machine and how it stands.
+    Stages,
 }
 pub use crate::AdminReply as Reply;
 fn node(arg: &OsString) -> Result<NodeId> {
@@ -512,6 +557,13 @@ pub fn run(args: &[OsString]) -> Result<()> {
     if prefix != "cluster" {
         return Err(USAGE.into());
     }
+    let here = answers(&paths.state);
+    let asked = crate::asks::command(&here, rest)
+        .or_else(|| crate::brings::command(&here, rest))
+        .or_else(|| crate::up::key_command(&here, rest));
+    if let Some(said) = asked {
+        return said;
+    }
     let command = match rest {
         // (a daemon's own directory, or one that a daemon answers in, is marked below)
         [cmd]
@@ -627,6 +679,12 @@ pub fn run(args: &[OsString]) -> Result<()> {
             }
         }
         [cmd] if cmd == "standing" => Command::Standing,
+        [cmd] if cmd == "stages" => Command::Stages,
+        [cmd, input] if cmd == "orders" => Command::Orders {
+            input: PathBuf::from(input),
+        },
+        [cmd] if cmd == "reports" => Command::Reports { from: 0 },
+        [cmd] if cmd == "pipelines" => Command::Pipelines,
         [cmd, file, listen] if cmd == "stand-by" => {
             return stand_by(
                 paths,
@@ -693,7 +751,20 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 .try_into()
                 .map_err(|_| USAGE)?,
         },
+        [cmd, model] if cmd == "stage-end" => Command::StageEnd {
+            model: (model.to_str().ok_or(USAGE)?.to_owned())
+                .try_into()
+                .map_err(|_| USAGE)?,
+        },
+        [cmd, model] if cmd == "pipeline-end" => Command::PipelineEnd {
+            model: (model.to_str().ok_or(USAGE)?.to_owned())
+                .try_into()
+                .map_err(|_| USAGE)?,
+        },
         [cmd, input] if cmd == "revoke-token" => Command::RevokeToken {
+            input: PathBuf::from(input),
+        },
+        [cmd, input] if cmd == "widen-token" => Command::WidenToken {
             input: PathBuf::from(input),
         },
         [cmd, input] if cmd == "token-status" => Command::TokenStatus {
@@ -703,8 +774,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             input: PathBuf::from(input),
             lifetime: lifetime.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?,
         },
-        [cmd, file, flag, digest]
-            if (cmd == "route" || cmd == "pipeline") && flag == "--approve" =>
+        [cmd, file, flag, digest, beside @ ..]
+            if (cmd == "route" || cmd == "pipeline" || cmd == "stage")
+                && flag == "--approve"
+                && (beside.is_empty() || (cmd == "pipeline" && beside == ["--beside"])) =>
         {
             let (files, name) = private_parent(Path::new(file))?;
             let approved = digest
@@ -718,10 +791,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
                     config: Box::new(read(&files, &name)?),
                     approved,
                 }
+            } else if cmd == "stage" {
+                Command::Stage {
+                    config: Box::new(read(&files, &name)?),
+                    approved,
+                }
             } else {
                 Command::Pipeline {
                     config: Box::new(read(&files, &name)?),
                     approved,
+                    beside: !beside.is_empty(),
                 }
             }
         }
@@ -731,8 +810,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Command::Status | Command::Nodes | Command::Revoke { .. } => answers(&paths.state),
         _ => paths.state.clone(),
     };
-    let reply: Reply = match admin_call(&asked, &command) {
-        Ok(reply) => reply,
+    let reply = match admin_call::<_, Reply>(&asked, &command) {
+        Ok(reply) => Reply {
+            message: printed(&reply.message),
+            ..reply
+        },
         Err(starlings_security::Error::AdminOutcomeUnknown) => {
             return Err("REFUSED: CONTROL_UNAVAILABLE: outcome unknown; check status".into());
         }
@@ -768,6 +850,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+/// A daemon's answer as it goes on the screen: a character that a terminal obeys is written as
+/// JSON writes it, so that a list in the answer stays the same list.
+fn printed(message: &str) -> String {
+    let mut out = String::new();
+    for c in message.chars() {
+        match crate::cluster_plan::is_obeyed(c) {
+            true => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            false => out.push(c),
+        }
+    }
+    out
 }
 /// `cluster nodes`' list with whether machines may ask to join now (`joining`), the same in every
 /// entry. Programs read this list, `up` among them: what is new in it is a field, never a line
@@ -1119,14 +1213,34 @@ pub fn coordinator_copy(file: &Path) -> Result<starlings_security::CoordinatorCo
 }
 pub fn copy_bytes(file: &Path) -> Result<Vec<u8>> {
     let (directory, name) = private_parent(file)?;
+    bytes_of(&directory, &name, 2 << 20)
+}
+/// The first `most` bytes of a private file.
+pub fn bytes_of(directory: &PrivateDir, name: &str, most: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     directory
-        .open_file(&name)
+        .open_file(name)
         .map_err(security_fs)?
-        .take(2 << 20)
+        .take(most)
         .read_to_end(&mut bytes)
         .map_err(storage)?;
     Ok(bytes)
+}
+/// #200: what a worker's machine is asked to run beside the cluster's plan, as its daemon heard it
+/// last, and what the program that acts on it says of the machine: both in the worker's directory,
+/// and neither is there before this daemon has heard it, or that program has said it.
+pub const ORDERS_FILE: &str = "orders.json";
+pub const SAID_FILE: &str = "said.txt";
+/// The bytes of all workers' orders in one file: 63 of them could have more, a cluster's eight
+/// machines have a tenth of it.
+pub const MOST_ORDERS_FILE: u64 = 4 << 20;
+/// One answer to `Command::Reports`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reports {
+    pub said: Vec<starlings_security::Said>,
+    /// How many there are in all.
+    pub all: usize,
 }
 fn routes(paths: Paths, args: &[OsString]) -> Result<()> {
     let mut routes = Vec::new();
@@ -1199,6 +1313,19 @@ pub fn mark_left(directory: &PrivateDir, config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A machine's own words in a list are printed as a list, and write nothing to the terminal.
+    #[test]
+    fn an_answer_writes_nothing_to_the_terminal() {
+        let said = serde_json::json!([{"device": "a\u{1b}[2J\u{9b}2J\u{7f}é\u{202e}\n"}]);
+        let answer = super::printed(&said.to_string());
+        assert!(
+            !answer.contains(crate::cluster_plan::is_obeyed),
+            "{answer:?}"
+        );
+        let read: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(read, said);
+    }
+
     /// Scripts read `cluster nodes` as v0.43.0 printed it: the answer of today still reads so,
     /// one JSON list on one line, and what is new is a field of its entries.
     #[test]

@@ -237,7 +237,8 @@ How another machine joins:
   other machine and its stage's data ports, one a session, from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its data ports
   from machine k. Machine k+1's data ports start at 9841 + 16k (with one or two sessions they are the ports after its stage's:
   9761 + 10k). Two machines with 8 sessions: 9741-9742 and 9841-9848 from the second to the first, 9770 and 9857-9864 the
-  other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
+  other way. `up` and `join` print this table for the machines at hand. The ports of further models are in
+  [A cluster's API](cluster.md#more-models-on-the-same-machines). Before it says READY, `up` tries every path a
   request takes, both ways, and a closed one stops it, naming the machine, the address and the port.
 - Each machine reads in full only the weight files of its own layers, once the plan is known, where the model came from the
   Hugging Face cache (`glyd-engine fetch`, or a Hub name) and that cache's `blobs` folder and files only your account (or

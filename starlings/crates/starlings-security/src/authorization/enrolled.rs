@@ -44,7 +44,7 @@ impl EnrolledWorker {
             worker,
             owners: BTreeMap::new(),
         }));
-        fence.register(&inner, identity.node_id, identity.cluster_id)?;
+        fence.register("", &inner, identity.node_id, identity.cluster_id)?;
         Ok(Self { inner, profile })
     }
     /// Only new accepted StartRequest operations may invoke the backend. `true` is
