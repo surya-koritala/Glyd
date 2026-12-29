@@ -1,1 +1,0 @@
-- On an H100 a long prompt's products read each matrix from the GPU's memory once, where every group of rows read it again, and the blocks that share a tile finish it together. The last bits of a prompt's scores can differ from the release before, so a greedy reply can be worded differently; `--exact-replies` keeps today's sums.
