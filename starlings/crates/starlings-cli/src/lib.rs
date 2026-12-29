@@ -19,12 +19,14 @@ pub mod scoreboard;
 pub mod ui;
 
 // The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
+mod asks;
 mod cluster;
 mod cluster_plan;
 mod console;
 mod daemon;
 mod discovery;
 mod guests;
+mod keeper;
 mod links;
 mod models;
 mod nearby;

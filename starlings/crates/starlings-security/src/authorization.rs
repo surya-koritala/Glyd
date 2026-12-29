@@ -31,6 +31,18 @@ pub struct Scope {
     pub model: Digest,
     pub action: Action,
 }
+/// A request to any model that this cluster runs, now or later: what a client may be permitted and
+/// its key be made for, and never what one of them gets by itself (#200). A name of its own among
+/// the models' digests, which no model's files have.
+pub fn every_model() -> Scope {
+    Scope {
+        model: starlings_protocol::byte_digest(b"glyd cluster: every model of this cluster"),
+        action: Action::Infer,
+    }
+}
+fn covers_every(scopes: &[Scope], action: Action) -> bool {
+    action == Action::Infer && scopes.contains(&every_model())
+}
 
 /// Bearer secret. Persist only in a protected file; never log or put in arguments.
 #[derive(Serialize, Deserialize)]
@@ -559,10 +571,9 @@ impl State {
             return Err(Error::Denied);
         }
         let scopes = self.grants_row(node)?.ok_or(Error::Denied)?;
-        if scopes
-            .iter()
-            .any(|s| s.action == action && s.model == *model)
-        {
+        // (what a machine holds and serves is named to it model by model; a client may have all)
+        let every = member.role == Role::Controller && covers_every(&scopes, action);
+        if every || (scopes.iter()).any(|s| s.action == action && s.model == *model) {
             Ok(())
         } else {
             Err(Error::Denied)
@@ -597,10 +608,12 @@ impl State {
         }
         self.allows_memo(node, model, action)?;
         let scopes: Vec<Scope> = decode(&bytes)?;
-        if scopes.contains(&Scope {
-            model: model.clone(),
-            action,
-        }) {
+        if covers_every(&scopes, action)
+            || scopes.contains(&Scope {
+                model: model.clone(),
+                action,
+            })
+        {
             let dates = self.dates(&member.certificate)?;
             Ok((node, expires.min(dates.not_after.timestamp())))
         } else {
@@ -940,6 +953,48 @@ impl ClientTokenIssuer {
     }
 }
 impl Authority {
+    /// `token` is for every model of this cluster from now on, and its client with it: only by the
+    /// operator's word at the coordinator itself. One that has ended or was revoked is not, and no
+    /// other token gains anything.
+    pub fn widen_client_token(&self, token: &ClientToken) -> Result<()> {
+        if !self.client_token_active(token)? {
+            return Err(Error::Denied);
+        }
+        let token = hash(&token.secret);
+        let mut state = self.access.lock()?;
+        state.refresh()?;
+        let (node, scopes, _) = state.token_row(&token)?.ok_or(Error::Denied)?;
+        let client = node.parse().map_err(|_| Error::Invalid)?;
+        let granted = state.grants_row(client)?.ok_or(Error::Denied)?;
+        let wider = |mut scopes: Vec<Scope>| -> Result<Vec<u8>> {
+            let every = every_model();
+            if !scopes.contains(&every) {
+                scopes.push(every);
+            }
+            match scopes.len() > MAX_SCOPES {
+                true => Err(Error::Capacity),
+                false => Ok(serde_json::to_vec(&scopes)?),
+            }
+        };
+        let (scopes, granted) = (wider(decode(&scopes)?)?, wider(granted.to_vec())?);
+        let transaction = state
+            .database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE grants SET scopes=?2 WHERE node=?1",
+            (&node, granted),
+        )?;
+        // (one revoked since the look above has no row any more)
+        if transaction.execute(
+            "UPDATE tokens SET scopes=?2 WHERE hash=?1",
+            (&token, scopes),
+        )? != 1
+        {
+            return Err(Error::Denied);
+        }
+        transaction.commit()?;
+        state.reconcile()
+    }
     /// Lets `token` be good for `lifetime_seconds` from now, with the rights it has. Only one that
     /// is good now: one that has ended or was revoked is not brought back, and none ends sooner.
     pub fn renew_client_token(&self, token: &ClientToken, lifetime_seconds: u32) -> Result<()> {
@@ -1140,7 +1195,7 @@ impl SecuredWorker {
                 return Err(Error::Denied);
             }
             let identity = runtime.worker.recovery();
-            fence.register(&self.inner, identity.node_id, identity.cluster_id)?;
+            fence.register("", &self.inner, identity.node_id, identity.cluster_id)?;
             runtime.registry = Some(fence);
         }
         Ok(self)
@@ -1350,6 +1405,87 @@ mod review_regressions {
             state.allows(worker.node(), &model, Action::Infer),
             Err(Error::Denied)
         );
+    }
+    /// No key does more tomorrow than it said when it was handed out: one for a model never reaches
+    /// another by itself, one for every model reaches each from its first day, and an old one is
+    /// widened by the operator's word alone, once it is good.
+    #[test]
+    fn a_key_reaches_the_models_it_was_made_for() {
+        use crate::enrollment::tests::enrolled;
+        let (_temp, _path, mut authority, files) = crate::enrollment::tests::setup();
+        let client = enrolled(&mut authority, &files, Role::Controller, "client").node();
+        let guest = enrolled(&mut authority, &files, Role::Controller, "guest").node();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "worker").node();
+        let scope = |name: &[u8], action| Scope {
+            model: starlings_protocol::byte_digest(name),
+            action,
+        };
+        let [first, second] = [&b"first"[..], b"second"].map(|m| scope(m, Action::Infer));
+        let reaches = |token: &ClientToken, scope: &Scope| {
+            (authority.client_admission()).with_access(token, scope, || ()) == Ok(())
+        };
+        let issue = |node, scope: &Scope| {
+            authority.issue_client_token(node, std::slice::from_ref(scope), 60)
+        };
+        // A cluster of one model, saved before there could be more.
+        for node in [client, guest, worker] {
+            authority
+                .set_permissions(node, std::slice::from_ref(&first))
+                .unwrap();
+        }
+        let old = issue(client, &first).unwrap();
+        let handed_out = issue(client, &first).unwrap();
+        let guests = issue(guest, &first).unwrap();
+        assert!(matches!(issue(client, &every_model()), Err(Error::Denied)));
+        // Its second model: each member that serves it is permitted it, and no key reaches it.
+        for node in [client, guest, worker] {
+            authority
+                .set_permissions(node, &[first.clone(), second.clone()])
+                .unwrap();
+        }
+        for token in [&old, &handed_out, &guests] {
+            assert!(reaches(token, &first) && !reaches(token, &second));
+        }
+        // The operator's word: that key does, and no other.
+        authority.widen_client_token(&old).unwrap();
+        authority.widen_client_token(&old).unwrap();
+        for token in [&handed_out, &guests] {
+            assert!(reaches(token, &first) && !reaches(token, &second));
+        }
+        let later = scope(b"one that starts next year", Action::Infer);
+        assert!([&first, &second, &later].map(|m| reaches(&old, m)) == [true; 3]);
+        assert!(authority.client_token_active(&old).unwrap());
+        // (a request, and never a model's files)
+        assert!(!reaches(&old, &scope(b"first", Action::Artifact)));
+        // It stays good where its first model was stopped; one made for that model does not.
+        let of = |node| authority.permissions(node).unwrap();
+        assert_eq!(of(client).len(), 3);
+        authority
+            .set_permissions(client, &[second.clone(), every_model()])
+            .unwrap();
+        assert!(authority.client_token_active(&old).unwrap() && reaches(&old, &second));
+        // A key of a new cluster is for every model from the start.
+        let new = issue(client, &every_model()).unwrap();
+        assert!([&first, &second, &later].map(|m| reaches(&new, m)) == [true; 3]);
+        // A machine that serves is permitted model by model, whatever its list says.
+        authority.set_permissions(worker, &[every_model()]).unwrap();
+        let state = authority.access.lock().unwrap();
+        assert_eq!(
+            state.allows(worker, &first.model, Action::Infer),
+            Err(Error::Denied)
+        );
+        drop(state);
+        // One that was taken back, or that nobody was given, is not widened.
+        authority.revoke_client_token(&guests).unwrap();
+        let unknown = ClientToken {
+            version: Version,
+            secret: [7; 32],
+        };
+        for token in [&guests, &unknown] {
+            assert_eq!(authority.widen_client_token(token), Err(Error::Denied));
+            assert!(!reaches(token, &first));
+        }
+        assert_eq!(of(guest), [first, second]);
     }
     /// A key that is renewed is good past its first end; one that ended, was revoked, was never
     /// issued or whose rights were taken is not brought back, and a renewal never ends one sooner.

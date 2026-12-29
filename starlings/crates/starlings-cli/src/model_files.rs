@@ -1,6 +1,10 @@
 //! Content identity for the beta's local checkpoint, independent of its absolute path.
 use starlings_protocol::Digest;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Every file of a model directory that is hashed, by its name there: its bytes and digest.
 pub type Assets = BTreeMap<String, (u64, Digest)>;
@@ -608,6 +612,16 @@ fn count(model: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Where a machine's daemon in `state` keeps the seal of the model whose files are `digest`: a
+/// directory of the model's own where one was made for it (a machine that serves several), else
+/// `state`.
+pub fn sealed_at(state: &Path, digest: &Digest) -> PathBuf {
+    let own = state.join("models").join(&digest.as_str()[..16]);
+    match own.is_dir() {
+        true => own,
+        false => state.to_path_buf(),
+    }
+}
 /// The seal kept in `directory` for the model at `model` (canonical) whose files are `digest`
 /// (where it is known): its files, or None where there is none, it is of another model path or
 /// digest, it cannot be read, or anything in it is odd (then every file is hashed in full). The

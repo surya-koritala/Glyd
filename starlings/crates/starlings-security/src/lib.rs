@@ -21,6 +21,7 @@ pub use listener::{IncomingPeer, ListenerBudget, ListenerUsage, PeerListener, cl
 pub use passed::{Begun, PassedChat, is_passed};
 mod enrollment;
 pub mod network;
+mod orders;
 pub mod pairing;
 mod presence;
 pub mod probes;
@@ -31,6 +32,7 @@ mod runtime;
 mod standby;
 pub mod tokens;
 mod votes;
+pub use orders::{MOST_ORDER, MOST_ORDERS, MOST_SAID, Said};
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
     Refused, RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView,
@@ -45,7 +47,7 @@ pub use runtime::StateLock;
 pub use authorization::{
     Action, ClientAdmission, ClientToken, ClientTokenIssuer, DataAdmission, EnrolledWorker, Scope,
     SecuredWorker, StageBackend, StageChunk, StageGrant, StageIssuer, StageRuntime, StageWorker,
-    step_invocation,
+    every_model, step_invocation,
 };
 pub use enrollment::{
     ApprovedEnrollment, Authority, EnrollmentReader, Identity, Invitation, InvitationIssuer,
@@ -61,6 +63,10 @@ use std::{
 pub use transport::{Channel, PeerStream};
 
 const MAX_RECORD: usize = 16 * 1024;
+/// The most stages one machine's daemon holds at once, each of another model.
+pub const MOST_STAGES: usize = 4;
+/// The most models that one cluster serves at once.
+pub const MOST_MODELS: usize = 16;
 type Result<T> = std::result::Result<T, Error>;
 
 /// Errors intentionally contain no input, credential, path or library diagnostic.

@@ -733,6 +733,8 @@ fn sessions_held(
     }
 }
 
+/// How the words of the engine's planner begin where it has no plan.
+pub const REFUSES: &str = "the engine's planner refuses it: ";
 /// The engine's words for a plan it does not give (`said`: its standard error, else its JSON's
 /// notes), escaped and cut short.
 fn refusal(answer: &serde_json::Value, said: &str) -> String {
@@ -750,7 +752,7 @@ fn refusal(answer: &serde_json::Value, said: &str) -> String {
     };
     match words.chars().take(400).collect::<String>() {
         w if w.is_empty() => "the engine's planner gave no plan".into(),
-        w => format!("the engine's planner refuses it: {}", w.escape_debug()),
+        w => format!("{REFUSES}{}", w.escape_debug()),
     }
 }
 

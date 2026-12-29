@@ -60,6 +60,14 @@ pub(crate) fn host() -> Host {
     HOST.get().copied().unwrap_or(Host::STARLINGS)
 }
 
+/// A command on the cluster's models or keys as it is typed here.
+pub(crate) fn typed(words: &str) -> String {
+    match host().prefix.is_empty() {
+        true => format!("{} cluster {words}", host().name),
+        false => format!("{} {words}", host().name),
+    }
+}
+
 /// This program started again with the host's prefix: the words of a command follow.
 pub(crate) fn this_program() -> Result<Command, String> {
     let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
@@ -406,6 +414,12 @@ pub(crate) fn help() {
     );
     println!(
         "Cluster plan: cluster publish-plan PRIVATE_FILE | pipeline PRIVATE_CONFIG --approve DIGEST (coordinator; the plan of the pipeline it serves) | await-plan REVISION_HELD (a joined worker, before its daemon runs)"
+    );
+    println!(
+        "Several models: cluster stage PRIVATE_CONFIG --approve DIGEST | stage-end MODEL_DIGEST | stages (a worker's running daemon; one stage of each model) | pipeline PRIVATE_CONFIG --approve DIGEST --beside | pipeline-end MODEL_DIGEST | pipelines (the coordinator's)"
+    );
+    println!(
+        "Models that come and go (the machine that coordinates): run MODEL[:LEVEL] [--ctx N] [--sessions N] [--drafts N] [--on 2,3] | stop MODEL|ID | resume MODEL|ID | ps [--json] | key MODEL|ID (a key for that model alone) | widen-key [--yes]"
     );
     println!("Advisory placement: plan preview INPUT_JSON (no reservations or execution)");
     println!(
