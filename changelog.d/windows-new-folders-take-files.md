@@ -1,1 +1,0 @@
-- On some Windows systems `glyd cluster` could not save a file in a folder it had just made: commands ended with "SECURITY_Storage: operation refused". Seen on Windows Server 2022, not on Windows Server 2025. Its files are saved there too, readable by their owner alone as before.

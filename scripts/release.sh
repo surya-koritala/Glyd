@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # The steps of a Glyd release that are done by hand (RELEASING.md); the release itself is one run of .github/workflows/release.yml, which the tag starts.
 #
-#     scripts/release.sh tag VERSION NOTES [COMMIT]   tag COMMIT (default origin/main) as vVERSION, once scripts/release_ready.sh says READY; push the tag;
-#                                                     the release page as a draft with NOTES as its notes (the pipeline publishes it when its files are there)
+#     scripts/release.sh candidate VERSION [BRANCH]   start, side by side, the two runs a release needs on the head of BRANCH (default release-VERSION; or main): the
+#                                                     candidate (release.yml: the release's files built, signed and tried) and CI's full run. What passed or is still going is
+#                                                     not started again
+#     scripts/release.sh tag VERSION NOTES [COMMIT]   tag COMMIT (default origin/main) as vVERSION, once scripts/release_ready.sh says READY and its candidate has passed;
+#                                                     push the tag; the release page as a draft with NOTES as its notes (the pipeline publishes it when its files are
+#                                                     there: the candidate's). --build-again: without a candidate, the tag's run then builds the files itself
 #     scripts/release.sh files VERSION                the pull request of Formula/glyd.rb and the winget manifests, from the tag run's artifact release-files
 #                                                     (signed off by you, auto-merge on)
 #     scripts/release.sh tap VERSION                  Formula/glyd.rb of that artifact into the tap, surya-koritala/homebrew-glyd, committed as this clone's own git
@@ -16,11 +20,11 @@ cd "$(dirname "$0")/.."
 REPO=surya-koritala/Glyd
 TAP=surya-koritala/homebrew-glyd
 die() { echo "release.sh: $*" >&2; exit 1; }
-usage() { sed -n '2,13p' "$0"; exit 2; }
-DRY=false
+usage() { sed -n '2,17p' "$0"; exit 2; }
+DRY=false AGAIN=false
 POLL=180 # seconds between two questions to the API about a run (check): never less than 3 minutes
 args=()
-for a in "$@"; do if [ "$a" = --dry-run ]; then DRY=true; else args+=("$a"); fi; done
+for a in "$@"; do case "$a" in --dry-run) DRY=true ;; --build-again) AGAIN=true ;; *) args+=("$a") ;; esac; done
 set -- "${args[@]+"${args[@]}"}"
 [ $# -ge 2 ] || usage
 step=$1 V=${2#v}
@@ -43,12 +47,29 @@ release_files() {
 }
 
 case "$step" in
+  candidate)
+    br=${3:-release-$V}
+    run git fetch -q origin "$br"
+    sha=$(git ls-remote origin "refs/heads/$br" | cut -f 1); [ -n "$sha" ] || die "no branch $br on origin"
+    echo "$T is to be ${sha:0:12}, the head of $br"
+    # (each says "success" or a run's id where one passed, and otherwise the newest and where it stands)
+    if said=$(bash .github/scripts/candidate.sh find "$sha" "$REPO"); then echo "  its candidate has passed: run $said"
+    elif [[ "$said" == *in_progress* || "$said" == *queued* ]]; then echo "  a candidate is on its way: $said"
+    else run gh workflow run release.yml -R "$REPO" --ref "$br" -f task=candidate; fi
+    if said=$(bash .github/scripts/ci-passed.sh "$sha" "$REPO"); then echo "  CI's full run has passed"
+    elif [[ "$said" == *in_progress* || "$said" == *queued* ]]; then echo "  CI is on its way: $said"
+    else run gh workflow run ci.yml -R "$REPO" --ref "$br"; fi
+    echo "when both have passed: scripts/release.sh tag $V NOTES $sha (scripts/release_ready.sh $V $sha says where they stand)"
+    ;;
   tag)
     [ $# -ge 3 ] || usage
     notes=$3; [ -s "$notes" ] || die "no notes in $notes"
     run git fetch -q origin main --tags
     sha=$(git rev-parse --verify "${4:-origin/main}^{commit}")
     scripts/release_ready.sh "$V" "$sha" || die "not ready to tag $T at $sha (above)"
+    if ! $AGAIN && ! said=$(bash .github/scripts/candidate.sh find "$sha" "$REPO"); then
+      die "$said: the tag's run would build every file again. scripts/release.sh candidate $V starts one; --build-again tags without it"
+    fi
     run git tag -a "$T" "$sha" -m "$T"
     run git push origin "refs/tags/$T"
     run gh release create "$T" -R "$REPO" --draft --verify-tag --title "$T" --notes-file "$notes"

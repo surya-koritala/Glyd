@@ -1,1 +1,0 @@
-- A request that `glyd service` passes on to its model no longer waits for the other side's acknowledgement before the reply starts.

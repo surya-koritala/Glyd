@@ -86,6 +86,21 @@ pub fn shown(url: &str) -> String {
     format!("{head}{}{}", authority.rsplit_once('@').map_or(authority, |(_, h)| h), &rest[end..])
 }
 
+/// The folder an address names, where it names one: `file:///DIR`, and on Windows also a folder as it is written there (`C:\dir`, `\\server\share`).
+pub fn folder(address: &str) -> Option<PathBuf> {
+    folder_on(address, cfg!(windows))
+}
+
+/// `folder` on Windows, or on another system.
+fn folder_on(address: &str, windows: bool) -> Option<PathBuf> {
+    let drive = |p: &str| matches!(p.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+    if let Some(p) = address.strip_prefix("file://") {
+        // (file:///C:/dir on Windows is the folder C:/dir)
+        return Some(PathBuf::from(p.strip_prefix('/').filter(|p| windows && drive(p)).unwrap_or(p)));
+    }
+    (windows && (drive(address) || address.starts_with(r"\\"))).then(|| PathBuf::from(address))
+}
+
 /// This computer itself by name or address: never asked of a proxy.
 fn loopback(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
@@ -472,6 +487,20 @@ mod tests {
         assert_eq!(shown("https://tok@mirror.corp/hf?x=1"), "https://mirror.corp/hf?x=1");
         assert_eq!(shown("user:pw@proxy:8080"), "proxy:8080");
         assert_eq!(shown("https://huggingface.co"), "https://huggingface.co");
+    }
+
+    /// A folder by its file address on every system, and as Windows writes one on Windows alone; no web address, name or relative path is one.
+    #[test]
+    fn an_address_that_names_a_folder() {
+        let of = |a: &str, windows: bool| folder_on(a, windows).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(of("file:///media/usb/glyd", false).as_deref(), Some("/media/usb/glyd"));
+        assert_eq!(of("file:///C:/glyd", true).as_deref(), Some("C:/glyd"));
+        for p in [r"C:\glyd files", "e:/glyd", r"C:\", r"\\server\share\glyd"] {
+            assert_eq!((of(p, true).as_deref(), of(p, false)), (Some(p), None));
+        }
+        for no in ["https://mirror.corp/glyd", "http://C:80/x", "C:glyd", "glyd", r"..\glyd", "/glyd", "ftp://x", "", "1:\\x"] {
+            assert_eq!((of(no, true), of(no, false)), (None, None), "{no}");
+        }
     }
 
     #[test]

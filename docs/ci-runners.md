@@ -123,7 +123,7 @@ breaks after a merge, fixing it comes first. GitHub's merge queue needs an organ
 | `changes`, `check`, `site`, `tree`, `signoff`, `gate`, `full`, `result`, `main-state`, `site-deploy` | the PC's two light runners (`ci-light`; 4 cores and 8 GiB each) | none |
 | `kernels`, `starlings`; `starlings-ci.yml`'s Linux jobs; `release.yml`'s rehearsal of the Linux x86_64 builds | the PC's CPU runners (`CI_RUNNER`) | `kernels`: CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
 
-A release's own builds run on GitHub's machines only (`release.yml`).
+A release's own builds (its candidate's) run on GitHub's machines only (`release.yml`).
 
 ## Rules for a job that can run there
 

@@ -9,10 +9,11 @@
 # a tag whose commit CI has not passed so; .github/scripts/ci-passed.sh), whether its version files say the version (the check of `cargo xtask bump-version
 # --check`, xtask/src/bump_version.rs, read here in shell from COMMIT's own files so that nothing is built: release.yml's first job and ci.yml still run
 # the tool itself), whether the tag exists already elsewhere, and says whether glyd VERSION is on PyPI already (release.yml publishes the wheels of the
-# glyd program on the tag; no other package is published, and nothing goes to crates.io). scripts/release.sh tag runs it before it tags.
+# glyd program on the tag; no other package is published, and nothing goes to crates.io), and whether the commit has a candidate whose files the tag publishes
+# (.github/scripts/candidate.sh). scripts/release.sh tag runs it before it tags.
 # Exit 0: ready to tag.
 set -euo pipefail
-[ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,12p' "$0"; exit 2; }
+[ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,13p' "$0"; exit 2; }
 cd "$(dirname "$0")/.."
 sha=$(git rev-parse --verify "${2:-HEAD}^{commit}")
 here=surya-koritala/Glyd
@@ -88,6 +89,8 @@ spell "$1"
 echo "$here at ${sha:0:12} ($(git log -1 --format=%s "$sha")), release v$py:"
 c=$(ci "$sha"); echo "  CI: $c"
 [ "$c" = success ] || no "CI with its slow tier has not succeeded on this commit (a newer push to main stops an older run's slow jobs): run it in full by hand, which no push stops (gh workflow run ci.yml --ref main -f commit=$sha), and check again when it has passed"
+# (not asked for: without one the tag's run builds the files itself)
+if c=$(bash .github/scripts/candidate.sh find "$sha" "$here"); then echo "  candidate: run $c passed, whose files the tag's run publishes"; else echo "  candidate: ${c:-the runs of release.yml could not be read}; the tag's run would build the files itself"; fi
 bad=$(problems)
 if [ -z "$bad" ]; then
   echo "  version files agree: Cargo $cargo, Python $py$($pre || echo '; the docs name it')"

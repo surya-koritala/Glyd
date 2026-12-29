@@ -1,6 +1,0 @@
-- The model that `glyd code` offers where none is here is the largest recent one of the catalog that runs well on this computer and is downloaded within an hour at 100 Mbit/s. A larger one that takes longer is named beside it.
-- `glyd code` loads a model with part of its experts in the computer's memory without a question where the plan keeps a working pace, and says the speed that is planned. It gives a model the 32,768 tokens of context that an agent needs where there is room for them.
-- The list of models in Glyd Code ends with those that this computer runs and that are not here yet, each with the size of its download. One that you choose is downloaded after a yes, with how far it is on the screen, and then loaded; a download that you stop goes on from there the next time.
-- Where another model of yours holds the memory that a model for `glyd code` needs, it says which one, how much it holds and what lets go of it, and offers to work on that one.
-- The panel in Glyd Code says when the model's engine has stopped, and that the next message loads it again.
-- `GET /v1/models` of the background service lists a model that is loaded at a level packed on this computer by its name with the level, as in `qwen3.8:27b:linnet`.
