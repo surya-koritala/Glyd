@@ -339,6 +339,8 @@ type Waiting = Arc<Mutex<Option<HashMap<u64, Sender<Answer>>>>>;
 struct Program {
     child: Mutex<std::process::Child>,
     to: SyncSender<String>,
+    /// Since when the message being written waits for the program to read it; none between two messages.
+    writes: Arc<Mutex<Option<Instant>>>,
     waiting: Waiting,
     /// The end of what it wrote on its standard error, for the log where it ends.
     said: Arc<Mutex<Vec<u8>>>,
@@ -401,11 +403,15 @@ impl Program {
         let (to, lines_out) = std::sync::mpsc::sync_channel::<String>(64);
         let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
         let said = Arc::new(Mutex::new(Vec::new()));
+        let writes: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let since = writes.clone();
         std::thread::spawn(move || {
             for l in lines_out {
+                *held(&since) = Some(Instant::now());
                 if input.write_all(l.as_bytes()).and_then(|_| input.write_all(b"\n")).and_then(|_| input.flush()).is_err() {
                     return;
                 }
+                *held(&since) = None;
             }
         });
         let (w, back) = (waiting.clone(), to.clone());
@@ -424,7 +430,7 @@ impl Program {
                 t.drain(..over);
             })
         });
-        Ok(Program { child: Mutex::new(child), to, waiting, said })
+        Ok(Program { child: Mutex::new(child), to, writes, waiting, said })
     }
 
     /// A line of the program's output: an answer goes to who waits for it; a request of the program's is answered (`ping`, and nothing else is done here); a
@@ -466,8 +472,15 @@ impl Program {
             None => return Err(Fault::Down("it ended".to_string())),
         };
         if self.to.try_send(message(Some(id), method, params)).is_err() {
-            held(&self.waiting).as_mut().map(|w| w.remove(&id));
-            return Err(Fault::Down("it does not read its input".to_string()));
+            // (a full input fails this call alone; a program that has not read one message for READY_MOST counts as ended, so that `keep` starts it anew)
+            let stuck = held(&self.writes).is_some_and(|t| t.elapsed() > READY_MOST);
+            let mut w = held(&self.waiting);
+            if stuck {
+                *w = None;
+                return Err(Fault::Down("it does not read its input".to_string()));
+            }
+            w.as_mut().map(|w| w.remove(&id));
+            return Err(Fault::Said("it has too many calls waiting: try again".to_string()));
         }
         let r = wait(&rx, until, tick);
         if matches!(r, Err(Fault::Late | Fault::Stopped)) {
