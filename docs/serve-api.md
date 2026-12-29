@@ -446,6 +446,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
 | `POST /v1/responses/ID/cancel` | yes | stops one that runs in the background and answers it `cancelled`; 400 `Cannot cancel a synchronous response.` for one that does not run (vLLM's answer); any running request is cancelled at `/v1/glyd/requests/ID/cancel` too |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | yes | the text of a file of speech, in its language or in English, by a model that reads audio (see Speech to text); a model that reads none refuses them, 400 in words |
 | `POST /v1/embeddings`, `/v2/embed`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's, Cohere's (as vLLM serves it) and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking` | yes | a reranker's scores of documents against a query, highest first: Jina's and Cohere's form (`documents`) or TEI's (`texts`), as llama.cpp tells them apart (see Rerankers); an embedding model's are the cosines of its vectors |
 | `POST /pooling`, `/encode` | yes | an embedding model's vectors under vLLM's pooling answer and SGLang's own (see Rerankers) |
@@ -484,7 +485,7 @@ A method an API path does not take is 405 (the health, readiness, metrics, stats
 
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
 `glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling and generative scoring
-(`/embeddings`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
+(`/embeddings`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); speech and realtime (`/v1/audio/speech` and what else is under `/v1/audio/` but the two routes of Speech to text, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
 given as tensors in a request (SGLang's `/load_lora_adapter_from_tensors`: an adapter is loaded by name from `--lora-dir`, see LoRA adapters), weight
 updates (`/update_weights...`, `/checkpoint/...`; for the memory, see The server's sleep: `/release_memory` and `/resume_memory` are not among its names); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
@@ -1769,7 +1770,7 @@ of audio in a user's message; the server says so at its start (`audio: clips of 
   25 MB). Ollama's `images` carry a clip the same way (a WAV file's base64). Anthropic's Messages API has no audio block. A system message carries none
   (`System message cannot contain audio.`).
 - A clip is a WAV file: PCM of 8, 16, 24 or 32 bits or float of 32 or 64 bits, the extensible format too, any number of channels (averaged into one,
-  as librosa's `to_mono`). `format` is not needed: the bytes say what they are. MP3 is refused in words (no decoder here yet), and so is any other file.
+  as librosa's `to_mono`). `format` is not needed: the bytes say what they are. Any other file is refused in words (Speech to text, below, reads more kinds).
 - A clip at another rate than the tower's is resampled in the engine's own code: band-limited interpolation by a windowed sinc (a Hann window over 6
   zero crossings, the cut-off at 0.99 of the lower rate's half), which is torchaudio's `resample` with its defaults, the resampler vLLM gives a clip.
   A rate whose ratio to 24,000 reduces to large numbers is refused (8,000, 11,025, 16,000, 22,050, 32,000, 44,100 and 48,000 all resample).
@@ -1783,7 +1784,36 @@ of audio in a user's message; the server says so at its start (`audio: clips of 
   tower's room on the GPU for a clip of 60 seconds is kept beside the sequences' memory from the start.
 - A model that reads no audio refuses an `input_audio` or `audio_url` part, 400 (`a message part of type "input_audio": this model reads text only`,
   or `... text and image_url parts` for a model that reads images).
-- Not here: `/v1/audio/transcriptions` and `/v1/audio/translations` (multipart uploads), `/v1/realtime`, audio in a reply, video.
+- Not here: `/v1/realtime`, audio in a reply, video.
+
+### Speech to text
+
+`POST /v1/audio/transcriptions` writes down the speech of a file, and `POST /v1/audio/translations` writes it in English: OpenAI's routes, for a model that
+reads audio (Audio in a chat, above). A model that reads none answers 400 and says what to serve.
+
+```
+curl http://127.0.0.1:8000/v1/audio/transcriptions -F file=@talk.mp3 -F model=MODEL -F language=en
+{"text":"...","usage":{"type":"duration","seconds":42}}
+```
+
+- The request is a form (`multipart/form-data`), its file in the field `file`. WAV, FLAC, MP3, Ogg (Vorbis, or Opus of one or two channels), M4A and AAC
+  are read, told by the file's bytes and not by its name; any other is refused in words. The file is sent, not fetched: there is no field for an address.
+- The audio is cut into pieces of at most 30 seconds, each at the quietest tenth of a second of its last second. Each piece is a chat of one turn with the
+  model served, its clip and one line that asks for its text, so its tokens are counted and its prompt read as a clip's in a chat are. The pieces run one
+  after another, and the answer is their texts joined.
+- `language` is a code of ISO 639-1 (or the language's name in English), told to the model; `prompt` is the text before the audio, or names and terms for
+  their spelling, told to the model too. `temperature` is 0 where it is not given; `top_p` and `seed` are taken.
+- `response_format`: `json` (as above; a translation has no `usage`), `text`, or `verbose_json`: `task`, `language` (what the request said, `null` where it
+  said none), `duration`, `text`, and `segments`, one a piece with the times it was cut at and its text. The model gives no times of its own, so `srt`, `vtt`
+  and `timestamp_granularities[]=word` are refused, and so are `diarized_json` and `include[]=logprobs`. A field that is not known is refused by its name.
+- `stream=true` (a transcription in `json` or `text`): OpenAI's events, `transcript.text.delta` with each `delta`, then `transcript.text.done` with the whole
+  `text` and the tokens as `usage`. A failure after the stream began is an event with an `error`.
+- Bounds: a file of 25 MB and of 600 seconds (vLLM's bounds of an upload), at 8,000 to 192,000 samples a second and of 8 channels at most, each looked at
+  before the audio is decoded where the file says it; the request's body is within `--max-body-bytes` like any other, 16 MiB unless it is set. The decoding
+  takes its share of `--media-memory`. A piece's text is at most 1,024 tokens and 15 for each second of it.
+- `glyd service` passes the request to the model that the form's `model` names.
+- The routes have not been run with a release on a GPU yet; their parts are held by the tests of `glyd-engine/src/listen.rs` and
+  `glyd-engine/src/server/speech.rs`.
 
 ### Counting a prompt, its ids and its text
 

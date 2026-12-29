@@ -177,6 +177,8 @@ pub mod levels;
 pub mod library;
 /// A model's license as the Hub states it, and the release's license files beside what Glyd makes of it (#243).
 pub mod license;
+/// A file of speech read as a waveform and cut into pieces, for the transcription routes (src/server/speech.rs).
+pub mod listen;
 pub mod load_mode;
 pub mod load_watch;
 #[cfg(feature = "dev")]

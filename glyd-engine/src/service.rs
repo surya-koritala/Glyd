@@ -3938,6 +3938,11 @@ impl Server {
                 };
                 // (`/api/show` names its model as `model`, or as `name`, the field Ollama's earlier clients send: `glyd serve` reads both)
                 let name = model_of(&req.body).filter(|m| !m.is_empty()).or_else(|| (p == "/api/show").then(|| name_of(&req.body)).flatten());
+                // (a transcription's form names it in its field `model`)
+                let name = name.or_else(|| {
+                    let of = || crate::server::speech::model_of(req.header("content-type").unwrap_or(""), &req.body);
+                    crate::server::speech::PATHS.contains(&p).then(of).flatten().filter(|m| !m.is_empty())
+                });
                 // (a request that names none is the default model's, where the config file has one)
                 let name = name.or_else(|| self.models.file.default_model.clone()).unwrap_or_default();
                 let local = (self.local)();

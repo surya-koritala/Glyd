@@ -70,6 +70,8 @@ pub mod logs;
 mod overflow;
 pub(crate) mod platforms;
 mod responses;
+/// Speech to text over OpenAI's routes (src/server/speech.rs), which the service passes to the model that the form names.
+pub(crate) mod speech;
 pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
@@ -4900,7 +4902,9 @@ pub(crate) const POOLED_PATHS: [&str; 2] = ["/pooling", "/encode"];
 const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and vLLM's /pooling, SGLang's /encode, Cohere's /v2/embed and \
      Ollama's /api/embed), a reranker's scores at POST /v1/rerank, /score and /classify, and a text model's label-token scores at POST /v1/score \
      with label_token_ids: it has no generative scoring route of this name.";
-const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
+const AUDIO: &str =
+    "Glyd writes text and makes no speech: POST /v1/audio/transcriptions and /v1/audio/translations take a file of speech, where the model served \
+     reads audio, and a chat takes a clip as an input_audio part. It has no speech or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads a LoRA adapter while it runs from its own adapter directory by name (POST /v1/load_lora_adapter with lora_name, glyd serve MODEL --lora-dir DIR), not from tensors in a request.";
 const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
@@ -4981,6 +4985,9 @@ pub(crate) fn sleep_of_others(path: &str) -> bool {
 
 /// Why Glyd has not `path`, a route of another server's (`NOT_HERE`): None where it is none of them.
 pub(crate) fn not_here(path: &str) -> Option<&'static str> {
+    if speech::PATHS.contains(&path) {
+        return None;
+    }
     NOT_HERE.iter().find(|(p, _)| if p.ends_with('/') { path.starts_with(p) } else { path == *p }).map(|x| x.1)
 }
 
@@ -5001,7 +5008,8 @@ fn counted(method: &str, path: &str) -> bool {
                 | "/pooling"
                 | "/encode"
                 | GENERATE
-        ) || RANK_PATHS.contains(&path)))
+        ) || RANK_PATHS.contains(&path)
+            || speech::PATHS.contains(&path)))
         || path.starts_with("/api/")
 }
 
@@ -5047,7 +5055,8 @@ fn decodes(path: &str) -> bool {
 fn generates(method: &str, path: &str, platform: Option<&platforms::Route>) -> bool {
     platform.is_some_and(platforms::Route::generates)
         || method == "POST"
-            && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
+            && (matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
+                || speech::PATHS.contains(&path))
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
@@ -5520,7 +5529,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 || counts(p)
                 || renders(p)
                 || decodes(p)
-                || RANK_PATHS.contains(&p) =>
+                || RANK_PATHS.contains(&p)
+                || speech::PATHS.contains(&p) =>
         {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
@@ -5576,7 +5586,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         | (_, COHERE_EMBED)
         | (_, "/pooling")
         | (_, "/encode") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
-        (_, p) if RANK_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        (_, p) if RANK_PATHS.contains(&p) || speech::PATHS.contains(&p) => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         (_, p) if INFO_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         // (the server's properties as llama.cpp's clients ask for them: the template is the model's thread's to read)
         ("GET", "/props") => {
@@ -6408,6 +6420,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some("/pooling") => embeddings::pooling(&sh, &tx, s, &req),
                     Some("/encode") => embeddings::encode(&sh, &tx, s, &req),
+                    Some(p) if speech::PATHS.contains(&p) => speech::handle(&sh, &tx, s, &req, p == speech::PATHS[1]),
                     Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
                     Some(p) if sh.rt.platforms.get().and_then(|x| x.route("POST", p)).is_some() => match sh.rt.platforms.get().and_then(|x| x.route("POST", p))
                     {
@@ -9984,7 +9997,8 @@ pub(crate) mod tests {
     fn every_route_but_the_open_ones_wants_the_key() {
         let addr = serve_fake_as(Fake::new(64, 32), None, Operator::default(), 2, false, Some("k3y"), &[], crate::runtime::context::Context::new());
         let posts = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", GENERATE, COHERE_EMBED];
-        let groups = [&generate::RENDERS[..], &TOKEN_PATHS, &OTHER_GUARDED, &RANK_PATHS, &POOLED_PATHS, &sleep::SLEEP_PATHS, &sleep::WAKE_PATHS];
+        let groups =
+            [&generate::RENDERS[..], &TOKEN_PATHS, &OTHER_GUARDED, &RANK_PATHS, &POOLED_PATHS, &sleep::SLEEP_PATHS, &sleep::WAKE_PATHS, &speech::PATHS];
         for path in posts.into_iter().chain(groups.into_iter().flatten().copied()) {
             for with in [&[][..], &[("Authorization", "Bearer wrong")]] {
                 assert_eq!(ask(addr, "POST", path, with).0, 401, "POST {path} {with:?}");
@@ -13057,7 +13071,7 @@ pub(crate) mod tests {
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
         // another server's route that Glyd has not: 501 with what to use, behind the key as the API is
-        for p in ["/generative_scoring", "/generate", "/v2/models/m/infer", "/release_memory", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
+        for p in ["/generative_scoring", "/generate", "/v2/models/m/infer", "/release_memory", "/v1/audio/speech", "/cohere/v2/chat"] {
             assert_eq!(post(p, "{}", false).0, 401, "{p}");
             let (st, b) = post(p, "{}", true);
             assert!(st == 501 && at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().is_some_and(|m| m.starts_with("Glyd")), "{p}: {st} {b}");
