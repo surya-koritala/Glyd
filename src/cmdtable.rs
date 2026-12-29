@@ -384,7 +384,7 @@ pub const CMDS: &[Cmd] = &[
         name: "run",
         args: "[MODEL[:LEVEL]]",
         summary: "chat with a model in the terminal and at one URL",
-        detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
+        detail: "MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory, a GGUF file or a model of Ollama's (ollama:NAME). LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, \
                  said in a line where it is a lossy one. \
                  With no MODEL it opens the one of the last time, or one of those on this computer; where none runs here it offers one, with its size and how long the \
                  download takes, and downloads it only after a yes. At a terminal the same model has a page in the browser too, for this computer alone: http://localhost:8000, \
@@ -467,7 +467,9 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
-                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. --license adds each model's license as its \
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. Models that Ollama, LM Studio \
+                 and llama.cpp keep on this computer come last, read where they are and never changed: each with what to type for it (ollama:NAME, or a path), or the \
+                 reason glyd does not run it. --license adds each model's license as its \
                  downloaded model card states it (- where no card of it is here: glyd pull fetches it); --json gives it always.",
         flags: &[],
         own: &[],

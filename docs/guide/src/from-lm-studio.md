@@ -1,0 +1,50 @@
+# Coming from LM Studio
+
+Glyd is a command: `glyd run` opens a chat in the terminal and the same chat as a page in the browser, and `glyd serve` answers OpenAI's and Anthropic's APIs.
+
+## The models you have
+
+`glyd ls` lists the models in LM Studio's folder (`~/.lmstudio/models`) with the path to type for each, and says why for one it does not run:
+
+```bash
+glyd ls
+glyd run ~/.lmstudio/models/PUBLISHER/MODEL/FILE.gguf
+glyd run ~/.lmstudio/models/PUBLISHER/MODEL             # an MLX model is a folder
+```
+
+- The files are read where they are. Glyd never changes, moves or deletes them, and nothing is downloaded.
+- The first run decodes a quantized model into a 16-bit copy in Glyd's own cache, 2 bytes a weight, so it takes more disk and memory than the file
+  ([Quantized GGUF files](first-run.md#quantized-gguf-files)).
+- A GGUF's vision part (`mmproj`) is not read, so such a model reads no images.
+- If you moved LM Studio's models folder, `glyd ls` does not find it; the path of a file or folder works from anywhere.
+
+## Commands
+
+| LM Studio | Glyd | |
+| :--- | :--- | :--- |
+| `lms chat MODEL` | `glyd run MODEL` | |
+| `lms chat MODEL -p "a question"` | `glyd run MODEL -p "a question"` | |
+| `lms get MODEL` | `glyd pull MODEL` | A name of Glyd's catalog (`glyd names`) or a Hub id |
+| `lms ls` | `glyd ls` | |
+| `lms ps` | `glyd ps` | |
+| `lms load MODEL --estimate-only` | `glyd fit MODEL` | |
+| `lms unload MODEL`, `lms unload --all` | `glyd stop MODEL`, `glyd stop --all` | |
+| `lms server start` | `glyd serve MODEL`, or `glyd service` for several models | |
+| `lms server status`, `lms server stop` | `glyd service status`, `glyd service stop` | |
+| `lms import FILE` | none needed | A command takes the file's path |
+
+## Settings
+
+| LM Studio | Glyd |
+| :--- | :--- |
+| `--context-length N` | `glyd serve MODEL --context N` |
+| `--ttl SECONDS` | `glyd service --keep-alive 10m` |
+| `--identifier NAME` | `glyd serve MODEL --served-model-name NAME` |
+| `--gpu off` | `glyd serve MODEL --device cpu` |
+| `--gpu 0.5` | none: `glyd fit MODEL` shows what is placed where |
+| `--port 1234` | `glyd serve MODEL --port 1234`; not given, 8000 (the service 11434) |
+| `--bind ADDRESS` | `glyd serve MODEL --host ADDRESS` |
+| `--cors` | `glyd serve MODEL --allowed-origins LIST` |
+
+A program set to `http://localhost:1234/v1` goes on with `glyd serve MODEL --port 1234`. LM Studio's own REST API is not served. For editors and agents see
+[Connecting tools](tools.md).
