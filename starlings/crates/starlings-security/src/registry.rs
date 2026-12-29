@@ -15,6 +15,7 @@ use starlings_protocol::{
     SnapshotId, Version,
 };
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     net::{IpAddr, SocketAddr, TcpStream},
     path::Path,
@@ -29,6 +30,22 @@ use uuid::Uuid;
 pub(crate) const ALPN: &[u8] = b"starlings-registry/1";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 pub const REGISTRY_TTL: Duration = Duration::from_secs(6);
+/// How long after its last answer a program counts itself as online, as the coordinator reckons it.
+/// The program counts `REGISTRY_TTL` from before it asked (`RegistryClient::heartbeat`: `started`),
+/// the coordinator from when it had read the question (`PendingHeartbeat::received`), which is
+/// later: so the program is done first, however long the answer is on its way. The rest is for two
+/// clocks of which one runs a little faster.
+const FORMER: Duration = REGISTRY_TTL.saturating_add(Duration::from_millis(100));
+/// What a coordinator gives a machine that ends with the epoch it was given in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Given {
+    /// A stage's part of a request (`StageIssuer`).
+    Lease(Decimal),
+    /// A connection over which a machine is told what to do (`GenerationStream`).
+    Control(AuthorityEpoch),
+    /// A measurement of the way between it and the coordinator (`probes`).
+    Measurement(AuthorityEpoch),
+}
 const EXCHANGE_TIME: Duration = Duration::from_secs(3);
 const SAMPLE_WINDOW: u64 = 256;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS registry_boots (node TEXT PRIMARY KEY REFERENCES members(node), counter TEXT NOT NULL, incarnation TEXT NOT NULL, sample_counter TEXT NOT NULL);";
@@ -371,6 +388,10 @@ pub(crate) struct Registry {
     last_worker_restart: Option<Instant>,
     /// Why the latest heartbeat was refused, where it was.
     refuses: Refused,
+    /// Whether anything was given in this epoch (`gives`).
+    given: Cell<bool>,
+    /// Until when a machine that started again in this epoch is given nothing (`FORMER`).
+    former: BTreeMap<NodeId, Instant>,
     pub notice: Option<Notice>,
     /// #582: the machines that hold what this coordinator is, with its own among them; the
     /// machines enrolled, their words while this one waits, and whether one of them named a later
@@ -428,6 +449,8 @@ impl Registry {
             nodes: BTreeMap::new(),
             last_worker_restart: None,
             refuses: Refused::Other,
+            given: Cell::new(false),
+            former: BTreeMap::new(),
             notice: None,
             holders: crate::standby::holders(database)?,
             machines: 0,
@@ -461,6 +484,8 @@ impl Registry {
             nodes: BTreeMap::new(),
             last_worker_restart: None,
             refuses: Refused::Other,
+            given: Cell::new(false),
+            former: BTreeMap::new(),
             notice: Notice::load(directory)?,
             holders: crate::standby::holders(database)?,
             machines: 0,
@@ -575,8 +600,13 @@ impl Registry {
                 ..HeartbeatReply::new(request, self.epoch, NodeStatus::Offline)
             });
         }
-        if previous.is_some_and(|(counter, _)| request.boot.0 > counter)
-            && member.role == Role::Worker
+        // (what was given in this epoch may be with the machine's former program, and ends with the
+        // epoch. Where nothing was, the machine comes into this one, and so do all that start
+        // again together: none waits for another)
+        let again = member.role == Role::Worker
+            && previous.is_some_and(|(counter, _)| request.boot.0 > counter);
+        let opens = again && self.given.get();
+        if opens
             && self
                 .last_worker_restart
                 .is_some_and(|at| now.saturating_duration_since(at) < REGISTRY_TTL)
@@ -587,8 +617,17 @@ impl Registry {
         if previous.is_none_or(|(counter, _)| request.boot.0 > counter) {
             // ponytail: a worker restart fences the whole 64-node cluster; use per-worker
             // plan incarnations only if measured restart churn warrants a protocol change.
+            if again
+                && !opens
+                && let Some(former) = self.nodes.remove(&member.node)
+                && former.epoch == self.epoch
+                && !former.draining
+            {
+                let until = former.received.monotonic + FORMER;
+                self.former.insert(member.node, until);
+            }
             let transaction = database.unchecked_transaction()?;
-            let epoch = if previous.is_some() && member.role == Role::Worker {
+            let epoch = if opens {
                 // Invalidate before attempting durable publication: storage failure stays closed.
                 for observation in self.nodes.values_mut() {
                     observation.epoch = AuthorityEpoch::initial();
@@ -601,6 +640,8 @@ impl Registry {
             transaction.commit()?;
             if epoch != self.epoch {
                 self.last_worker_restart = Some(now);
+                self.given.set(false);
+                self.former.clear();
             }
             self.epoch = epoch;
         }
@@ -707,15 +748,39 @@ impl Registry {
             ..HeartbeatReply::new(request, self.epoch, status)
         })
     }
-    pub(crate) fn online(&self, node: NodeId, epoch: AuthorityEpoch) -> bool {
-        epoch == self.epoch
-            && self.nodes.get(&node).is_some_and(|o| {
-                o.epoch == epoch && !o.draining && fresh(Instant::now(), o.received, 0)
-            })
+    /// The one way to give `node` something that ends with the epoch, and to go on with it: all of
+    /// it counts for whether a machine that starts again may come into the same epoch. A later kind
+    /// of grant is a line of `Given`; `online` and `eligible` are for this module alone.
+    pub(crate) fn gives(&self, given: Given, node: NodeId, now: Instant) -> bool {
+        let gives = match given {
+            Given::Lease(epoch) => self.eligible(node, epoch, now),
+            Given::Control(epoch) | Given::Measurement(epoch) => self.online(node, epoch, now),
+        };
+        if gives {
+            self.given.set(true);
+        }
+        gives
     }
-    pub fn eligible(&self, node: NodeId, epoch: Decimal, now: Instant) -> bool {
+    /// Whether a report of `node` from `epoch` still stands. Nothing is given by it.
+    pub(crate) fn stands(&self, node: NodeId, epoch: AuthorityEpoch) -> bool {
+        self.online(node, epoch, Instant::now())
+    }
+    /// Whether the program that `node` ran before this one may still count itself as online.
+    fn outlived(&self, node: NodeId, now: Instant) -> bool {
+        self.former.get(&node).is_some_and(|until| now < *until)
+    }
+    fn online(&self, node: NodeId, epoch: AuthorityEpoch, now: Instant) -> bool {
+        epoch == self.epoch
+            && !self.outlived(node, now)
+            && self
+                .nodes
+                .get(&node)
+                .is_some_and(|o| o.epoch == epoch && !o.draining && fresh(now, o.received, 0))
+    }
+    fn eligible(&self, node: NodeId, epoch: Decimal, now: Instant) -> bool {
         epoch == self.epoch.number
             && self.places(now)
+            && !self.outlived(node, now)
             && self.nodes.get(&node).is_some_and(|o| {
                 o.epoch == self.epoch
                     && o.sample_enabled
@@ -2045,6 +2110,15 @@ impl RegistryFence {
 }
 
 #[cfg(test)]
+impl Authority {
+    /// Whether something was given in this epoch.
+    pub(crate) fn test_given(&self) -> bool {
+        let state = self.access.lock().unwrap();
+        state.registry.as_ref().unwrap().given.get()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -2376,6 +2450,245 @@ mod tests {
         client.configure_routes(vec![at], None).unwrap();
         assert!(asks(&mut client));
     }
+    /// What `member` says next: as a program started for the `boot`th time.
+    fn says(registry: &mut Registry, database: &Connection, member: &Member, said: &Heartbeat) {
+        let reply = registry.heartbeat(database, member, said, Instant::now());
+        let (boot, sequence) = (said.boot.0, said.sequence.0);
+        assert!(reply.unwrap().reconciled, "start {boot}, word {sequence}");
+    }
+    fn started_again(said: &Heartbeat, epoch: AuthorityEpoch) -> Heartbeat {
+        Heartbeat {
+            boot: Decimal(said.boot.0 + 1),
+            boot_id: Uuid::new_v4(),
+            epoch,
+            ..said.clone()
+        }
+    }
+    /// All machines get a plan at one moment and start again with it: none waits for another, and
+    /// no machine's standing is taken from it.
+    #[test]
+    fn machines_that_start_again_together_are_in_within_one_epoch() {
+        let (_temp, _path, mut authority, files) = setup();
+        let members: Vec<Member> = (0..5)
+            .map(|k| {
+                enrolled(&mut authority, &files, Role::Worker, &format!("m{k}"))
+                    .member
+                    .clone()
+            })
+            .collect();
+        let epoch = authority.start_registry().unwrap();
+        let mut state = authority.access.lock().unwrap();
+        let crate::authorization::State {
+            database, registry, ..
+        } = &mut *state;
+        let registry = registry.as_mut().unwrap();
+        let mut said: Vec<Heartbeat> = members.iter().map(|_| request(epoch)).collect();
+        for again in 0..3 {
+            for (member, said) in members.iter().zip(&said) {
+                says(registry, database, member, said);
+            }
+            for member in &members {
+                let there = registry.nodes[&member.node].epoch;
+                assert_eq!((there, registry.epoch), (epoch, epoch), "{again}");
+            }
+            let former = std::mem::take(&mut said);
+            said = former.iter().map(|s| started_again(s, epoch)).collect();
+            if again > 0 {
+                continue;
+            }
+            // (and what a former program says from then on counts for nothing)
+            says(registry, database, &members[0], &said[0]);
+            let mut late = former[0].clone();
+            late.sequence.0 += 1;
+            let reply = registry.heartbeat(database, &members[0], &late, Instant::now());
+            assert!(reply.unwrap().reenrollment_required);
+            assert_eq!(registry.nodes[&members[0].node].boot, 2);
+            said[0].sequence.0 += 1;
+        }
+    }
+    /// What was given in an epoch may be with a machine's former program: where it starts again,
+    /// that epoch ends. What was refused, or only looked at, does not count.
+    #[test]
+    fn a_machine_that_starts_again_after_something_was_given_opens_a_new_epoch() {
+        for kind in 0..3 {
+            let (_temp, _path, mut authority, files) = setup();
+            let worker = enrolled(&mut authority, &files, Role::Worker, "worker")
+                .member
+                .clone();
+            let other = enrolled(&mut authority, &files, Role::Worker, "other")
+                .member
+                .clone();
+            let first = authority.start_registry().unwrap();
+            let coordinator = authority.identity.node();
+            let mut state = authority.access.lock().unwrap();
+            let crate::authorization::State {
+                database, registry, ..
+            } = &mut *state;
+            let registry = registry.as_mut().unwrap();
+            let given = |epoch: AuthorityEpoch| match kind {
+                0 => Given::Lease(epoch.number),
+                1 => Given::Control(epoch),
+                _ => Given::Measurement(epoch),
+            };
+            let mut said = request(first);
+            said.sample = Some(sample(&worker, coordinator));
+            says(registry, database, &worker, &said);
+            let mut others = request(first);
+            says(registry, database, &other, &others);
+            // (another epoch, a machine that is not there; and a look)
+            let now = Instant::now();
+            let later = AuthorityEpoch {
+                number: Decimal(first.number.0 + 1),
+                ..first
+            };
+            assert!(!registry.gives(given(later), worker.node, now));
+            assert!(!registry.gives(given(first), coordinator, now));
+            assert!(registry.stands(worker.node, first));
+            assert!(registry.eligible_saying(worker.node, first.number, now, &[]));
+            assert!(!registry.given.get(), "{kind}");
+
+            assert!(registry.gives(given(first), worker.node, Instant::now()));
+            said = started_again(&said, first);
+            let reply = registry.heartbeat(database, &worker, &said, Instant::now());
+            let reply = reply.unwrap();
+            assert!(!reply.reconciled, "{kind}: it came into the epoch given in");
+            assert_eq!(reply.epoch.number.0, first.number.0 + 1);
+            for node in [worker.node, other.node] {
+                assert!(
+                    !registry.gives(given(first), node, Instant::now()),
+                    "{kind}"
+                );
+                let next = given(reply.epoch);
+                assert!(!registry.gives(next, node, Instant::now()), "{kind}");
+            }
+            // The next one has given nothing yet: the other machine comes into it without a wait.
+            others = started_again(&others, reply.epoch);
+            says(registry, database, &other, &others);
+            assert_eq!(registry.epoch, reply.epoch);
+            // It has now: a third start waits its turn.
+            (said.epoch, said.sequence) = (reply.epoch, Decimal(said.sequence.0 + 1));
+            says(registry, database, &worker, &said);
+            assert!(registry.gives(given(reply.epoch), worker.node, Instant::now()));
+            others = started_again(&others, reply.epoch);
+            let waits = registry.heartbeat(database, &other, &others, Instant::now());
+            assert!(matches!(waits, Err(Error::Capacity)), "{kind}");
+            assert_eq!(registry.refuses, Refused::Turn);
+        }
+    }
+    /// A program that was answered counts itself as online for `REGISTRY_TTL`, and may still be
+    /// there when its machine starts another. Nothing is given to that machine before the first
+    /// one is over: here the real client, and what each side makes of the time.
+    #[test]
+    fn a_former_program_is_over_before_its_machine_is_given_anything() {
+        for drained in [false, true] {
+            let (_temp, path, mut authority, files) = setup();
+            let worker = enrolled(&mut authority, &files, Role::Worker, "member");
+            worker.save(&files, "worker.json").unwrap();
+            let listener =
+                PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default())
+                    .unwrap();
+            let address = listener.local_addr().unwrap();
+            authority
+                .invite(&files, "pin.json", address, Role::Worker)
+                .unwrap();
+            let epoch = authority.start_registry().unwrap();
+            let pin = || Invitation::load(&files, "pin.json").unwrap();
+            let device = path.parent().unwrap().join("device");
+            let identity = Identity::load(&files, "worker.json").unwrap();
+            let mut former = RegistryClient::open(&device, identity, pin()).unwrap();
+            let fence = former.fence();
+            let asks = |former: &mut RegistryClient| {
+                let reader = authority.enrollment_reader().unwrap();
+                thread::scope(|s| {
+                    s.spawn(|| match asks_at(&listener).registry(reader) {
+                        Ok(RegistryRequest::Heartbeat(pending)) => pending.respond().unwrap(),
+                        _ => panic!("no heartbeat"),
+                    });
+                    former.heartbeat(None)
+                })
+            };
+            // (the first one tells it the epoch)
+            for _ in 0..2 {
+                asks(&mut former).unwrap();
+            }
+            assert_eq!(fence.status().unwrap(), (epoch, NodeStatus::Online));
+            if drained {
+                fence.restart().unwrap();
+                asks(&mut former).unwrap();
+            }
+            let mut said = request(epoch);
+            said.boot = Decimal(former.saved.boot.0 + 1);
+            said.sample = Some(sample(&worker.member, authority.identity.node()));
+            {
+                let mut state = authority.access.lock().unwrap();
+                let crate::authorization::State {
+                    database, registry, ..
+                } = &mut *state;
+                says(registry.as_mut().unwrap(), database, &worker.member, &said);
+            }
+            // Whether its machine is given each kind, and whether the former program takes work.
+            let binding = crate::GenerationBinding {
+                version: Version,
+                epoch,
+                model: starlings_protocol::byte_digest(b"model"),
+                profile: "profile".into(),
+            };
+            let now = |what: &str| {
+                let state = authority.access.lock().unwrap();
+                let registry = state.registry.as_ref().unwrap();
+                let gives = [
+                    Given::Lease(epoch.number),
+                    Given::Control(epoch),
+                    Given::Measurement(epoch),
+                ]
+                .map(|given| registry.gives(given, worker.node(), Instant::now()));
+                let port = TcpListener::bind("127.0.0.1:0").unwrap();
+                let stranger = TcpStream::connect(port.local_addr().unwrap()).unwrap();
+                drop(stranger);
+                let takes = crate::GenerationStream::accept(
+                    port.accept().unwrap().0,
+                    &worker,
+                    &pin(),
+                    fence.clone(),
+                    binding.clone(),
+                    Instant::now() + Duration::from_secs(1),
+                );
+                // (past its own standing it looks at who asks, and finds nobody)
+                let takes = !matches!(takes, Err(Error::Denied));
+                assert_eq!(gives, [gives[0]; 3], "{what}");
+                assert!(!(gives[0] && takes), "{what}: both programs at once");
+                (gives[0], takes)
+            };
+            if drained {
+                assert_eq!(now("it said that it stops"), (true, false));
+                continue;
+            }
+            let ages = |by: Duration| {
+                let mut state = authority.access.lock().unwrap();
+                let registry = state.registry.as_mut().unwrap();
+                *registry.former.get_mut(&worker.node()).unwrap() -= by;
+                let mut fence = fence.0.lock().unwrap();
+                fence.observed.as_mut().unwrap().monotonic -= by;
+            };
+            let (until, asked) = {
+                let state = authority.access.lock().unwrap();
+                let until = state.registry.as_ref().unwrap().former[&worker.node()];
+                (until, fence.0.lock().unwrap().observed.unwrap().monotonic)
+            };
+            assert!(
+                asked + REGISTRY_TTL < until,
+                "the former program's time ends first"
+            );
+            assert_eq!(now("at once"), (false, true));
+            ages(Duration::from_secs(1));
+            assert_eq!(now("after a second"), (false, true));
+            ages(FORMER - Duration::from_secs(1));
+            assert_eq!(now("after its time"), (true, false));
+            // It asks again, and is not there again.
+            assert_eq!(asks(&mut former), Err(Error::ReenrollmentRequired));
+            assert_eq!(now("at the end"), (true, false));
+        }
+    }
     /// A machine that starts again right after another one did is not taken in for a while. It is
     /// told that it waits, however often it asks, and is taken in when its turn comes.
     #[test]
@@ -2413,6 +2726,8 @@ mod tests {
         };
         for start in 1..=2 {
             assert_eq!(asks(&mut started()), (Ok(()), Ok(()), None), "{start}");
+            let state = authority.access.lock().unwrap();
+            state.registry.as_ref().unwrap().given.set(true);
         }
         let mut third = started();
         third.say(MachineFacts::default());
@@ -2797,7 +3112,7 @@ mod tests {
         registry
             .heartbeat(database, &worker.member, &beat, Instant::now())
             .unwrap();
-        assert!(registry.eligible(worker.node(), epoch.number, Instant::now()));
+        assert!(registry.gives(Given::Lease(epoch.number), worker.node(), Instant::now()));
         database.execute_batch("CREATE TEMP TRIGGER fail_epoch BEFORE UPDATE ON settings WHEN NEW.name='registry_epoch' BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
         beat.boot.0 += 1;
         beat.boot_id = Uuid::new_v4();
@@ -3291,6 +3606,11 @@ mod tests {
                 .is_err()
         );
         let old_boot = beat.clone();
+        assert!(registry.gives(
+            Given::Lease(first.number),
+            worker.node(),
+            now + REGISTRY_TTL
+        ));
         beat.boot.0 += 1;
         beat.boot_id = Uuid::new_v4();
         let next = registry

@@ -193,6 +193,7 @@ impl Fixture {
                 heartbeat(&authority, &listener, client, sample);
             }
         }
+        assert!(!authority.test_given());
         let issuers = leases
             .iter()
             .map(|lease| {
@@ -203,6 +204,7 @@ impl Fixture {
                     .unwrap()
             })
             .collect();
+        assert!(authority.test_given(), "a lease counts");
         Self {
             temp,
             listener,

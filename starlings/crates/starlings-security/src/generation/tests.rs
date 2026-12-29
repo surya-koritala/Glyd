@@ -242,7 +242,9 @@ fn enrolled_generation_uses_only_worker_identity_and_preserves_record_boundaries
     let files = PrivateDir::open(f._temp.path().join("device")).unwrap();
     assert!(files.open_file("authority.json").is_err());
     assert!(files.open_file("enrollment.sqlite").is_err());
+    assert!(!f.authority.test_given());
     let (mut coordinator, mut worker) = f.pair();
+    assert!(f.authority.test_given(), "a control stream counts");
     let record = serde_json::json!({"payload":"a".repeat(100_000)});
     thread::scope(|threads| {
         let sender = threads.spawn(|| coordinator.send_record(&record));

@@ -3228,15 +3228,16 @@ fn registry_process_restart_partition_drain_and_revocation() {
     worker.child.wait().unwrap();
     let mut worker = Daemon::start(&device);
     let restarted = wait_status(&worker, "registry=online");
-    assert_eq!(value(&restarted, "epoch="), "2");
-    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=2"));
+    // (nothing was given in the first epoch: the worker's new program comes into it)
+    assert_eq!(value(&restarted, "epoch="), "1");
+    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=1"));
     mutation_once(&daemon.state, &["cluster", "stop"]);
     daemon.wait();
     wait_status(&worker, "registry=offline");
     let mut daemon = Daemon::start(&coordinator);
-    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=3"));
+    assert!(daemon.admin(&["cluster", "status"]).contains("epoch=2"));
     let rejoined = wait_status(&worker, "registry=online");
-    assert_eq!(value(&rejoined, "epoch="), "3");
+    assert_eq!(value(&rejoined, "epoch="), "2");
     wait_node(&daemon, &node, "online");
     drain_once(&worker);
     wait_node(&daemon, &node, "draining");
@@ -8193,6 +8194,16 @@ fn stand_in_turns<P>(
         let duties = all.duties(machine);
         duties.iter().filter(|d| **d == duty).count()
     };
+    // How often a machine's worker started, and how often it was given another plan.
+    let starts = |machine: usize| {
+        let worker = log_text(states[machine].join("stage/daemon.log"));
+        assert!(!worker.contains("waits its turn"), "{}", all.told());
+        let own = log_text(&logs[machine]);
+        (
+            worker.matches("DAEMON_READY").count(),
+            own.matches("The cluster is planned again.").count(),
+        )
+    };
     let mut left: Vec<usize> = (0..states.len()).collect();
     let (mut leads, mut epoch) = (0, 0);
     for lost in 1..=2 {
@@ -8206,6 +8217,12 @@ fn stand_in_turns<P>(
             (count(leads, "coordinator"), count(leads, "standby")),
             (1, 4)
         );
+        let before: Vec<_> = (0..states.len())
+            .map(|k| match k {
+                0 => (0, 0),
+                _ => starts(k),
+            })
+            .collect();
         kill_all_of(&states[leads]);
         let since = Instant::now();
         left.retain(|k| *k != leads);
@@ -8218,6 +8235,11 @@ fn stand_in_turns<P>(
         all.said(leads, "READY: open ", 1);
         left.iter().for_each(|&k| all.served(fronts[k]));
         eprintln!("served again after {:?}", since.elapsed());
+        for &k in left.iter().filter(|k| **k != leads) {
+            let now = starts(k);
+            let (started, plans) = (now.0 - before[k].0, now.1 - before[k].1);
+            assert!(plans > 0 && started == plans, "{k}: {started} {plans}");
+        }
         let took = |k: &&usize| log_text(&logs[**k]).contains("TAKING OVER: ");
         assert_eq!(left.iter().filter(took).count(), 1, "{}", all.told());
         let log = log_text(states[leads].join("coordinator/daemon.log"));
