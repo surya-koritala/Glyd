@@ -188,7 +188,16 @@ pub fn room(d: &Described, patches: usize) -> u64 {
         (None, Some(v)) => vit_room(v),
         (None, None) => 0,
     };
-    (each * patches) as u64
+    (each * (patches + d.tower.as_ref().map_or(0, ahead))) as u64
+}
+
+/// The learned rows the layers of the tower `t` read before a picture's patches.
+fn ahead(t: &TowerDesc) -> usize {
+    match t.embed {
+        PatchEmbed::LinearCropTable { prefix, .. } => prefix,
+        PatchEmbed::LinearEdgeTable { class, .. } => class as usize,
+        _ => 0,
+    }
 }
 
 /// The bytes a patch of the tower `t` takes on its way.
@@ -338,11 +347,10 @@ pub mod tests {
 
         /// The room a plan keeps for `patches` of its patches.
         pub fn room(&self, patches: usize) -> usize {
-            patches
-                * match self {
-                    Small::Stages(t) => patch_room(t),
-                    Small::Vit(v) => vit_room(v),
-                }
+            match self {
+                Small::Stages(t) => patch_room(t) * (patches + ahead(t)),
+                Small::Vit(v) => vit_room(v) * patches,
+            }
         }
 
         fn said(&self) -> String {
@@ -358,7 +366,8 @@ pub mod tests {
     const MID: usize = 80;
     const INTER: usize = 96;
 
-    /// `t` made small: a layer of each mixer it has and its last, two heads of the release's own size, a table of eight places a side (a tile's as many as two
+    /// `t` made small: a layer of each mixer it has and its last, two heads of the release's own size (four over two key heads where
+    /// they share them), a table of eight places a side (a tile's as many as two
     /// blocks of its largest take), windows of two blocks. Every kind and every number that is not a size is the release's.
     fn stages(mut t: TowerDesc, roles: &VisionRoles) -> (TowerDesc, VisionRoles) {
         let mut keep: Vec<usize> = Vec::new();
@@ -386,11 +395,14 @@ pub mod tests {
             TowerMixer::GatedConv { .. } => None,
         });
         let head = head.unwrap_or(32);
-        t.hidden = 2 * head;
+        // (four query heads over two key heads where they share them: over one, each would have the right key head whatever the grouping)
+        let shared = t.layers.iter().any(|l| matches!(l.mixer, TowerMixer::Attention { heads, kv_heads, .. } if kv_heads < heads));
+        let many = if shared { 4 } else { 2 };
+        t.hidden = many * head;
         for l in &mut t.layers {
             l.inter = INTER;
             match &mut l.mixer {
-                TowerMixer::Attention { heads, kv_heads, .. } => (*heads, *kv_heads) = (2, if kv_heads < heads { 1 } else { 2 }),
+                TowerMixer::Attention { heads, kv_heads, .. } => (*heads, *kv_heads) = (many, if kv_heads < heads { 2 } else { many }),
                 TowerMixer::Plain { heads, .. }
                 | TowerMixer::Axial { heads, .. }
                 | TowerMixer::Clamped { heads, .. }

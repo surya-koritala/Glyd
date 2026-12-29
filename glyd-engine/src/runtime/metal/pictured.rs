@@ -18,7 +18,7 @@ const STAGE: f32 = 5e-5;
 /// The same of the rows for the text of the whole tower, whose stages each read rows that far off already.
 const WHOLE: f32 = 5e-4;
 /// The rows for the text as the text reads them, bf16: a rounding of eight bits more.
-const ROUNDED: f32 = 5e-3;
+pub const ROUNDED: f32 = 5e-3;
 
 /// Numbers from a seed, the same on every computer.
 struct Dice(u64);
@@ -38,7 +38,7 @@ fn bf16(x: f32) -> f32 {
 }
 
 /// The largest distance of `got` from `want` over `want`'s largest value; a count that differs, or a value that is no number, is as far as can be.
-fn far(got: &[f32], want: &[f32]) -> f32 {
+pub fn far(got: &[f32], want: &[f32]) -> f32 {
     let top = want.iter().fold(0f32, |m, x| m.max(x.abs()));
     if got.len() != want.len() || !(top > 0.0 && top.is_finite()) || got.iter().any(|x| !x.is_finite()) {
         return f32::INFINITY;
@@ -244,6 +244,8 @@ fn held(gpu: &Gpu, t: &Small, roles: &VisionRoles) -> Result<(f32, f32)> {
         let rows = on.run_seen(gpu, &img, Some(&mut look)).map_err(|e| e.context(&what))?;
         let stem: Vec<(usize, Vec<f32>)>;
         (stem, seen) = seen.into_iter().partition(|s| s.0 >= STEM);
+        // (a set tapped after an earlier layer is shown before the main one)
+        seen.sort_by_key(|s| s.0);
         // (and in the room a plan keeps for its patches)
         let (took, patches) = (on.most.swap(0, std::sync::atomic::Ordering::Relaxed), img.patches.len() / t.dim());
         let room = t.room(patches);
@@ -348,7 +350,7 @@ fn every_small_tower_gives_the_references_rows() {
 #[test]
 fn a_wrong_kernel_of_a_picture_is_seen() {
     let plants = [
-        ("rows shuffled to blocks", "a block's rows by the first one's", "k = p.woven != 0 ? i % p.each : i / p.wide", "k = p.woven != 0 ? i % p.each : 0"),
+        ("rows by a page's route", "a block's rows by the first one's", "k = p.woven != 0 ? i % p.each : i / p.wide", "k = p.woven != 0 ? i % p.each : 0"),
         ("rows through an adapter", "channels woven as rows are set", "c = p.woven != 0 ? i / p.each : i % p.wide", "c = i % p.wide"),
         ("rows through two convolutions", "past the edge the first row", "from == NO_ROW ? 0.0f : x[", "from == NO_ROW ? x[c] : x["),
         (
