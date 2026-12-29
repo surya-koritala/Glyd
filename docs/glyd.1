@@ -973,7 +973,7 @@ The GPU's memory, the link to it, the main memory and the disk under DIR.
 .B glyd bench MODEL[:LEVEL] [\-\-suite gate|bar|full]
 The benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON.
 .br
-docs/bench.md. \-\-compare BASE CAND is the regression gate; \-\-bar is the speed bar of a GPU.
+docs/bench.md. \-\-compare BASE CAND is the regression gate; \-\-bar is the speed bar of a GPU. \-\-ttft\-ms and \-\-itl\-ms count the requests a second that met those targets (goodput); \-\-rate sends the requests at a rate, waiting for no reply, and of several rates finds the highest at which enough of them met the targets.
 .br
 Flags:
 .br
@@ -997,6 +997,8 @@ Flags:
 .br
 \-\-bits B: the bits a weight of the level, for the record
 .br
+\-\-burstiness X: with \-\-rate, how the requests come: 1, at random (a Poisson process); less, in bursts; more, evenly; inf, all one gap apart (1)
+.br
 \-\-cc M.m: with \-\-bar, the GPU's compute capability where the result does not say it
 .br
 \-\-compare: BASE CAND: the regression gate, CAND's results against BASE's
@@ -1015,15 +1017,19 @@ Flags:
 .br
 \-\-floor X: with \-\-compare, the least share of a change that is not noise (0.003)
 .br
+\-\-good\-share X: with a target, the share of the requests that must meet it for a rate to pass (0.9)
+.br
 \-\-gpu\-name NAME: with \-\-bar, the GPU's name where the result does not say it
 .br
 \-\-history DIR: with \-\-compare, earlier results on the same GPU and model, for the spread from one session to another
+.br
+\-\-itl\-ms X: the target for the mean time between a reply's tokens, in milliseconds: the result says how many requests met it (goodput)
 .br
 \-\-kl\-max X: with \-\-compare and \-\-quality, the largest mean KL that passes (0.005)
 .br
 \-\-label TEXT: a label kept in the result
 .br
-\-\-loads LIST: the loads by hand: KIND:USERS, as short:1,4k:8
+\-\-loads LIST: the loads by hand: KIND:USERS, as short:1,4k:8, or KIND+RATErps:REQUESTS, as talk+4rps:200
 .br
 \-\-max\-tokens N: the tokens of each reply (128)
 .br
@@ -1043,11 +1049,17 @@ Flags:
 .br
 \-\-quiet: no line for each round
 .br
+\-\-rate LIST: the requests sent at this many a second, waiting for no reply: 4; 1,2,4, each; or 1..32, a search for the highest that passes
+.br
 \-\-released DATE: with \-\-bar, the model's release date where the result does not say it
 .br
 \-\-report DIR: the results in DIR as one table
 .br
-\-\-runs N: the rounds of each load (5)
+\-\-requests N: with \-\-rate, the requests of each load at each rate (100, or what \-\-loads says)
+.br
+\-\-runs N: the rounds of each load (5; 1 with \-\-rate)
+.br
+\-\-seed N: what the prompts, their lengths and the times they come at are made from (1000)
 .br
 \-\-source REPO: the model the weights came from, for the record
 .br
@@ -1058,6 +1070,8 @@ Flags:
 \-\-synthetic X: with \-\-compare, CAND's speeds scaled by X first: the gate's own check
 .br
 \-\-title TEXT: the title of \-\-report's table
+.br
+\-\-ttft\-ms X: the target for the time to a first token, in milliseconds: the result says how many requests met it (goodput)
 .br
 \-\-warmup N: the rounds run first and not counted (1)
 .br
