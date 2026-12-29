@@ -2578,6 +2578,7 @@ fn resolve_model(a: &mut Args, plan: bool) -> Option<i32> {
 }
 
 /// Whether a release's tensor is none of its text model's (`model.language_model.`, `lm_head`).
+#[cfg(feature = "dev")]
 fn beside_text(name: &str) -> bool {
     !name.starts_with("model.language_model.") && !name.starts_with("lm_head.")
 }
@@ -2586,6 +2587,7 @@ fn beside_text(name: &str) -> bool {
 /// the text model's products at 4 bits in groups of 64, each scale a power of two, so that a code's value is one of 16 bits. The tower's tensors `keep` takes
 /// alone. False where the release does not name its text model `model.language_model`: mlx-vlm's names of it are not known here.
 /// What the checks of an MLX checkpoint's images run on (`logitsmodel CASE DIR --servable --mlx OUT`): no release is converted by it.
+#[cfg(feature = "dev")]
 pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> crate::ffi::Result<bool> {
     use crate::ffi::Error;
     let io = |e: std::io::Error| Error(format!("{}: {e}", dir.display()));
@@ -3383,13 +3385,20 @@ mod tests {
             let c = crate::runtime::config::ModelConfig::load(&dir).unwrap();
             let d = crate::runtime::describe::describe_config(&c).unwrap();
             let sh = crate::plan::shape_of(&dir.to_string_lossy(), &c).unwrap();
-            let (weights, _) = crate::plan::cpu_bytes(&crate::plan::metal_shape(&sh, &c, Some(&dir)), 1024);
+            let on = crate::plan::metal_shape(&sh, &c, Some(&dir));
+            let (weights, _) = crate::plan::cpu_bytes(&on, 1024);
             let c = json::parse(config).unwrap();
             let s = scheme_of(&c, None, name).unwrap().unwrap();
             let (_, tensors, own, layout) = viewed(&s, &c, &t, name).unwrap();
             let outs = outs_viewed(&s, &tensors, name, &own, layout.as_ref()).unwrap().unwrap();
-            let read: std::collections::BTreeSet<String> = d.names();
+            // (its vision tower is planned beside its weights, with a picture's room: `metal_shape`)
+            let tower: std::collections::BTreeSet<String> =
+                d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
+            let read: std::collections::BTreeSet<String> = d.names().difference(&tower).cloned().collect();
             let table = table_of(&outs);
+            let eyes: u64 = table.rows.iter().filter(|r| tower.contains(&r.name)).map(|r| r.bytes).sum();
+            assert_eq!(eyes > 0, name.starts_with("MiniCPM-V"), "{name}: {eyes} bytes of a tower");
+            assert!(on.own.unwrap() >= crate::plan::METAL_OWN + eyes, "{name}: {:?} planned beside its weights, {eyes} of its tower", on.own);
             let unpacked: u64 = table.rows.iter().filter(|r| read.contains(&r.name)).map(|r| r.bytes).sum();
             let stored = held_as_stored(&outs, &tensors, &d);
             let coded: u64 =
@@ -4109,6 +4118,7 @@ mod tests {
     /// The small models that read images, as mlx-vlm converts them (`mlx_form`), made 16-bit directories: the tower's tensors are the release's, by name, shape
     /// and byte, its config is kept, and nothing is said of a tower left unread. Without one of its tensors, or with a convolution whose shape fits both ways,
     /// the tower is left whole and said.
+    #[cfg(feature = "dev")]
     #[test]
     fn an_mlx_vlm_directory_keeps_the_releases_tower() {
         let root = std::env::temp_dir().join(format!("glyd-quantized-mlxtower-{}", std::process::id()));
