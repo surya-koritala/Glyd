@@ -126,6 +126,7 @@ pub mod tp_cache;
 mod two;
 #[cfg(test)]
 mod whole_hopper;
+pub mod wide;
 
 use self::choice::{Ask, Way};
 use self::logit_rows::LogitRows;
@@ -3937,6 +3938,18 @@ impl Dyn {
             let keys: Vec<_> = all.iter().map(|l| l.scratch_key()).collect();
             let layers: Vec<&crate::moe::MoeLayer> = crate::moe::first_of_each(&keys).into_iter().map(|i| all[i]).collect();
             let _ = moe_sc.set(crate::moe::MoeScratch::new(&dev, &lib, &layers, ch)?);
+        }
+        // (a group whose GPUs hold whole experts: every block of the model's so, or a refusal in words before anything runs)
+        let mut moe_sc = moe_sc;
+        if let Some(c) = tp::comm().filter(|c| c.wide().is_some()) {
+            let layers: Vec<&crate::moe::MoeLayer> = big.moe.iter().filter_map(|b| b.core()).filter(|l| l.wide.is_some()).collect();
+            if let Some(why) = wide::refused_ops(d) {
+                return err(format!("--wide-experts: {why}"));
+            }
+            match moe_sc.get_mut() {
+                Some(sc) if !layers.is_empty() && layers.len() == big.moe.len() => sc.widen(&layers, c.n)?,
+                _ => return err("--wide-experts: this family's loader does not spread its experts whole over GPUs yet"),
+            }
         }
         // the decoded-then-dense way, as Qwen3.5's engine chooses it: the library's dense product off Ada, our own on Ampere and Ada; made where a matrix takes it at a
         // chunk's rows (`decodes`: the most rows a product has; past its first row count a matrix keeps that way)

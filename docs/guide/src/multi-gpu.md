@@ -62,6 +62,23 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   What NCCL sends between the GPUs is not encrypted: name the interface of a private network with `--group-interface`. NCCL is held to that interface and
   to sockets, so InfiniBand is not used yet. A machine that ends, or is silent for ten seconds, ends the group: requests end with an error and every
   process ends. Start all of them again for a new group. It has not been run on two machines yet.
+- New and experimental, off by default: in such a group, a mixture of experts can keep its experts whole. With `--wide-experts` each GPU holds some of a
+  layer's experts, still packed, in place of a slice of every expert. Every GPU runs the pairs of token and expert that are its own, and the GPUs then
+  give each other those rows and add them as one GPU does.
+
+  ```
+  glyd serve MODEL --group-leader 10.0.0.1:29600 --group-size 2 --group-rank 0 --group-secret group.secret --group-interface eth1 \
+    --wide-experts --expert-copies 4 --expert-counts counts.json
+  ```
+
+  `--expert-copies N` gives each GPU room for N more experts of every layer, and the busiest experts get the copies. `--expert-counts FILE` is where the leader
+  keeps how often each expert is chosen: it places the experts by the file at the start and adds this run's counts when it ends, so the first start with a new
+  file places every expert alike. The placement stays as it is while the server runs. The options count on the leader, as `--context` does.
+  `fit MODEL --collectives nccl --wide-experts --expert-copies 4` counts the copies and the buffers of the exchange, and gives no speed.
+
+  It takes the penguin level, and models whose experts' outputs are weighed and added as they are; a model released with FP8 experts and one whose layers
+  share a bank of experts are refused, with the reason. A lost machine ends the group, also where every expert has a copy on another machine. It has not
+  been run on two GPUs or two machines yet.
 - What has run where: every layer across GPUs over both paths, and for the families whose loaders slice their matrices
   (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, the described layers, Hunyuan, Inkling 2 and Muse Spark), is held on one GPU with
   virtual devices (two places of the group on GPU 0, each its own thread), every logit the one-GPU run's to the bit. On

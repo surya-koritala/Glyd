@@ -26,6 +26,7 @@
 //! one's are read.
 
 use super::span::{msg, Joined, Machine, Machines, Ties};
+use super::wide::{Ask, Wide};
 use super::{Opts, Stage};
 use crate::dev::{Buf, Dev};
 use crate::ffi::NcclId;
@@ -84,6 +85,8 @@ pub struct Group {
     failed: Mutex<Option<(Instant, String)>>,
     /// What the GPUs' engines share beyond the gathers, made by the first that asks (`Comm::shared`): the expert cache's host tier and plans.
     extra: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Each GPU holds whole experts (`--wide-experts`), and not a slice of the rows of every one.
+    wide: Option<Arc<Wide>>,
 }
 
 /// A group over several machines, as one of their processes holds it: what ties them together, and each machine's GPUs, the leader's first.
@@ -94,11 +97,12 @@ struct Span {
 
 impl Group {
     pub fn new(devices: &[i32]) -> Arc<Group> {
-        Group::over(devices, None)
+        Group::over(devices, None, None)
     }
 
     /// The group whose GPUs on this computer are `devices`; `span`: this machine's place among the machines it is over, and the ids of its NCCL communicators.
-    fn over(devices: &[i32], span: Option<(Span, usize, [NcclId; CHANNELS])>) -> Arc<Group> {
+    /// `wide`: how the GPUs hold whole experts, where they do.
+    fn over(devices: &[i32], span: Option<(Span, usize, [NcclId; CHANNELS])>, wide: Option<Ask>) -> Arc<Group> {
         let (span, first, n, nccl) = match span {
             Some((s, machine, ids)) => {
                 let (first, n) = (s.counts[..machine].iter().sum(), s.counts.iter().sum());
@@ -122,6 +126,7 @@ impl Group {
             joined: Mutex::new(Vec::new()),
             failed: Mutex::new(None),
             extra: Mutex::new(None),
+            wide: wide.map(Wide::new),
         })
     }
 
@@ -150,7 +155,10 @@ impl Group {
     /// An error where the group is over machines and has ended: one after which this process serves nothing more.
     fn lost(&self) -> Result<()> {
         match self.span.as_ref().and_then(|s| s.ties.lost()) {
-            Some(why) => Err(Error::of(Kind::Device { status: 719, sticky: true }, format!("the group of machines ended: {why} (719)"))),
+            Some(why) => {
+                let experts = self.wide.as_ref().map_or(String::new(), |w| w.lost_words());
+                Err(Error::of(Kind::Device { status: 719, sticky: true }, format!("the group of machines ended: {why}{experts} (719)")))
+            }
             None => Ok(()),
         }
     }
@@ -301,6 +309,7 @@ pub struct Comm {
     gather: crate::kt::tp_gather,
     gather_ll: Option<crate::kt::tp_gather_ll>,
     spread: crate::kt::tp_spread,
+    rows: crate::kt::tp_rows,
     /// This GPU in the group's NCCL communicators, a channel each (none: the group gathers with its own kernels).
     nccl: Vec<Communicator>,
     ch: Vec<Chan>,
@@ -388,6 +397,7 @@ impl Comm {
             gather: dev.typed()?,
             gather_ll,
             spread: dev.typed()?,
+            rows: dev.typed()?,
             nccl,
             ch,
             streams: RefCell::new(Vec::new()),
@@ -480,6 +490,31 @@ impl Comm {
     pub(super) fn places_here(&self) -> u64 {
         let here = self.group.devices.get(self.rank - self.group.first);
         self.group.devices.iter().filter(|&d| Some(d) == here).count().max(1) as u64
+    }
+
+    /// How the group's GPUs hold whole experts, where they do.
+    pub(super) fn wide(&self) -> Option<Arc<Wide>> {
+        self.group.wide.clone()
+    }
+
+    /// The machine each of the group's GPUs is in.
+    pub(super) fn machines(&self) -> Vec<usize> {
+        match &self.group.span {
+            Some(s) => s.counts.iter().enumerate().flat_map(|(m, &n)| std::iter::repeat_n(m, n)).collect(),
+            None => vec![0; self.n],
+        }
+    }
+
+    /// `rows` rows of `bytes` bytes copied on this GPU on stream `s`: from a buffer and a list of its rows to a buffer and a list of its rows (int32 on the device; 0: in order).
+    ///
+    /// # Safety
+    /// The buffers are live device buffers on this GPU that hold the rows the lists name, 16-byte aligned, and do not overlap.
+    pub(super) unsafe fn copy_rows(&self, s: Stream, src: (u64, u64), dst: (u64, u64), rows: usize, bytes: usize) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let blocks = (rows * bytes / 16).div_ceil(256).clamp(1, 4096) as u32;
+        launch!(self.rows, [blocks, 1, 1], [256, 1, 1], s; src.0, src.1, dst.0, dst.1, rows as i32, (bytes / 16) as i32)
     }
 
     /// The same answers as plain data, for a loader's other threads.
@@ -1052,7 +1087,7 @@ pub(super) fn follow(
     if load.counts.get(machine) != Some(&devices.len()) {
         return err(format!("the leader counts {:?} GPUs a machine, and machine {machine} has {}", load.counts, devices.len()));
     }
-    let g = Group::over(devices, Some((Span { ties: ties.clone(), counts: load.counts.clone() }, machine, load.ids)));
+    let g = Group::over(devices, Some((Span { ties: ties.clone(), counts: load.counts.clone() }, machine, load.ids)), load.wide.clone());
     let mut w = threads(nl, devices, o, &make, &g)?;
     let bounds = msg::Bounds { ctx: o.ctx.div_ceil(16) * 16, vocab, seqs: 1 };
     let r = steps(&w, &g, conn, &ties, bounds);
@@ -1108,7 +1143,9 @@ impl Tp {
         if devices.len() < 2 {
             return err("the layers across GPUs need two GPUs at least");
         }
-        let g = Group::new(devices);
+        // (a development build's GLYD_TP_WIDE=N: whole experts, N beside each GPU's share: what `tpcheck` holds to one GPU's logits, on one card or on two)
+        let wide = crate::tune!("GLYD_TP_WIDE").and_then(|v| v.parse().ok()).map(|copies| Ask { copies, ..Ask::default() });
+        let g = Group::over(devices, None, wide);
         let mut w = threads(nl, devices, o, &make, &g)?;
         loaded(&mut w)?;
         let mut tp = Tp::of(w, o.chunk.max(1), o.ctx.div_ceil(16) * 16, eos, g);
@@ -1128,7 +1165,7 @@ impl Tp {
         load: &msg::Load,
     ) -> Result<Tp> {
         let (bytes, ties) = (load.bytes()?, machines.ties.clone());
-        let g = Group::over(devices, Some((Span { ties: ties.clone(), counts: load.counts.clone() }, 0, load.ids)));
+        let g = Group::over(devices, Some((Span { ties: ties.clone(), counts: load.counts.clone() }, 0, load.ids)), load.wide.clone());
         let mut far = Vec::new();
         for m in std::mem::take(&mut machines.all) {
             far.push(remote(m, &g, &ties, bytes.clone())?);
@@ -1411,7 +1448,8 @@ impl Tp {
             _ => String::new(),
         };
         let of = self.group.span.as_ref().map_or(String::new(), |s| format!(" of {} machines", s.counts.len()));
-        format!("{} GPUs{of}, every layer sliced across them, gathered {}{steps}; GPU 0: {first}", self.group.n, self.group.gathers())
+        let experts = if self.group.wide.is_some() { ", each its own whole experts" } else { "" };
+        format!("{} GPUs{of}, every layer sliced across them{experts}, gathered {}{steps}; GPU 0: {first}", self.group.n, self.group.gathers())
     }
 
     pub fn capacity(&self) -> usize {
@@ -1477,6 +1515,9 @@ impl Drop for Tp {
                 s.ties.finish();
                 leave(&mut self.w);
             }
+        }
+        if let Some(said) = self.group.wide.as_ref().and_then(|w| w.save()) {
+            eprintln!("glyd: {said}");
         }
     }
 }
@@ -2138,10 +2179,11 @@ mod tests {
         twelve: false,
         coded: false,
         exact: false,
+        wide: None,
     };
 
     fn part(ties: &Arc<Ties>, machine: usize) -> Arc<Group> {
-        Group::over(&[0], Some((Span { ties: ties.clone(), counts: vec![1, 1] }, machine, LOAD.ids)))
+        Group::over(&[0], Some((Span { ties: ties.clone(), counts: vec![1, 1] }, machine, LOAD.ids)), None)
     }
 
     /// The leader's group of a stand-in here and the machine of `m`, loaded.

@@ -821,6 +821,20 @@ impl ExpertStack {
         })
     }
 
+    /// The places of `placed` filled with `p`'s experts, place by place: as many, of this stack's shape and tiers.
+    pub(crate) fn filled(self, p: &crate::tiering::TieredPlaces) -> Result<ExpertStack> {
+        let same = matches!(self.pack.words, Words::Tiered { tiers, .. } if tiers == p.tiers);
+        match &self._bufs {
+            Keep::Placed([data, blocks, entries]) if same && [data.bytes, blocks.bytes, entries.bytes] == [p.data.len(), p.blocks.len(), p.entries.len()] => {
+                data.write(0, &p.data)?;
+                blocks.write(0, &p.blocks)?;
+                entries.write(0, &p.entries)?;
+            }
+            _ => return err(format!("{} experts of {} x {} for {} places of {} x {}", p.experts, p.rows, p.cols, self.slots, self.rows, self.cols)),
+        }
+        Ok(self)
+    }
+
     /// The expert cache's places of the stack made again for `slots` experts, empty: a block layout's (`pooled`) or a tiered pack's (`placed`), the same layout
     /// and shape (#247: `MoeLayer::resize_places`). A stack that is not a cache's places is refused.
     pub fn places_remade(&self, slots: usize) -> Result<ExpertStack> {
@@ -1401,6 +1415,8 @@ pub struct MoeLayer {
     /// The experts' outputs are each normed by a weight of their own before they are weighed (`kinds::Moe::out_norm`, Ergo's: `forward_out_normed`): the scratch
     /// holds each pair's activation and second product's row (`Shape::out_norm`).
     pub out_norm: bool,
+    /// The stacks hold some of the layer's experts whole, the others other GPUs of the group (src/dynamic/wide.rs, `with_wide`).
+    pub wide: Option<crate::dynamic::wide::Layer>,
 }
 
 impl MoeLayer {
@@ -1463,7 +1479,17 @@ impl MoeLayer {
                 }
             }
         }
-        Ok(MoeLayer { cfg, w, shared, f8: None, shared8: None, hb: None, hb_cache: None, cache: None, out_norm: false })
+        Ok(MoeLayer { cfg, w, shared, f8: None, shared8: None, hb: None, hb_cache: None, cache: None, out_norm: false, wide: None })
+    }
+
+    /// The layer whose stacks (`ExpertStack::placed`) hold this GPU's experts of a group's, a place each in `wide`'s order.
+    pub fn with_wide(mut self, wide: crate::dynamic::wide::Layer) -> Result<MoeLayer> {
+        let held = |st: &ExpertStack| st.placed > 0 && st.slots == wide.mine().len();
+        if !held(&self.w.up) || !matches!(&self.w.down, Down::Block(d) if held(d)) || self.cfg.router.zero > 0 || !self.cfg.hidden.is_multiple_of(4) {
+            return err("experts spread whole over a group's GPUs: two lossless matrices an expert, in as many places as the GPU holds");
+        }
+        self.wide = Some(wide);
+        Ok(self)
     }
 
     /// The layer whose experts' outputs are each normed by a weight of their own (`out_norm`, `forward_out_normed`): relu(x)^2 experts with no shared expert of
@@ -1624,9 +1650,9 @@ impl MoeLayer {
         self.cache.as_ref().map(|c| &c.store).or(self.hb_cache.as_ref().map(|c| &c.store))
     }
 
-    /// Whether a call reads the router's choices on the host (the experts in the expert cache): no graph captures it.
+    /// Whether a call reads the router's choices on the host (the experts in the expert cache, or whole over a group's GPUs): no graph captures it.
     pub fn reads_host(&self) -> bool {
-        self.hb_cache.is_some() || self.cache.as_ref().is_some_and(|c| !c.store.device_on(c.layer))
+        self.wide.is_some() || self.hb_cache.is_some() || self.cache.as_ref().is_some_and(|c| !c.store.device_on(c.layer))
     }
 
     /// The layer's places in the expert cache where they can be made another number (`resize_places`, #247): a block layout's places (`ExpertStack::pooled`,
@@ -2205,6 +2231,18 @@ impl MoeLayer {
                 return self.f8_cached(lib, sc, s, f, x, t, y);
             }
             return self.cached(sc, s, x, t, y, &mut |waves| self.experts_products(lib, sc, s, x, t, y, Some(sc.way.ptr), waves));
+        }
+        if let Some(w) = &self.wide {
+            if way.is_some() || calls > 1 {
+                return err("experts spread whole over a group's GPUs in a call of the expert cache's places");
+            }
+            // (this GPU's pairs, the other GPUs' rows of theirs beside them, and the sum of them all as one GPU's second product adds it)
+            self.check_tokens(sc, t)?;
+            let (width, k) = self.rows_shape(sc, t)?;
+            let room = sc.wide.as_ref().ok_or_else(|| crate::ffi::Error("the scratch was made without room for a group's experts".into()))?;
+            let call = crate::dynamic::wide::Call { t, k, width, ids: &sc.ids, way: &sc.way, rows: &sc.ws };
+            w.run(room, s, &call, &mut || self.experts_products(lib, sc, s, x, t, y, Some(sc.way.ptr), 1))?;
+            return self.rows_sum(sc, s, t, y, 0);
         }
         self.experts_products(lib, sc, s, x, t, y, way, calls)?;
         self.experts_sum(sc, s, t, y, 0, 0)?;
@@ -3333,6 +3371,8 @@ pub struct MoeScratch {
     /// The first products' workspace where a layer's experts are in the expert cache (`MoeLayer::cache`, a second matrix in a block layout): a call computed in waves keeps the sums of its earlier waves in `ws` (the
     /// weighted second product's rows, fp32), where a first product whose K is split over blocks (a call of few pairs: a decode step's) would write its parts.
     ws1: Option<Buf>,
+    /// The exchange of the pairs' rows between a group's GPUs, where they hold the experts whole (`widen`).
+    wide: Option<crate::dynamic::wide::Room>,
     // the sparse second product (`moe_rows`): its kernels and the partial sums of its blocks
     rk: RowsKern,
     pub part: Buf,
@@ -3615,6 +3655,17 @@ impl MoeScratch {
         MoeScratch::sized(dev, lib, shapes, max_tokens, 0)
     }
 
+    /// The scratch with room for the exchange of `layers`' pairs' rows across `n` GPUs, where a group holds their experts whole.
+    pub(crate) fn widen(&mut self, layers: &[&MoeLayer], n: usize) -> Result<()> {
+        let of = || layers.iter().filter(|l| l.wide.is_some());
+        let Some(k) = of().map(|l| l.cfg.router.top_k).max() else { return Ok(()) };
+        for l in of() {
+            l.rows_shape(self, self.max_tokens)?;
+        }
+        self.wide = Some(crate::dynamic::wide::Room::new(self.max_tokens * k, n)?);
+        Ok(())
+    }
+
     /// `for_shapes` with at least `ws` bytes of workspace (the FP8 experts' products').
     fn sized(dev: &Dev, lib: &Lib, shapes: &[Shape], max_tokens: usize, ws: usize) -> Result<MoeScratch> {
         if shapes.is_empty() || max_tokens == 0 {
@@ -3639,7 +3690,8 @@ impl MoeScratch {
             k: MoeKern::load(dev)?,
             max_tokens,
             logits: Buf::new(z.logits)?,
-            ids: Buf::new(z.pairs * 8)?,
+            // (whole vectors of 16 bytes: a group's GPUs show each other their choices by such)
+            ids: Buf::new((z.pairs * 8).next_multiple_of(16))?,
             wts: Buf::new(z.pairs * 4)?,
             plan: Buf::new(z.plan)?,
             way: Buf::new(z.pairs * 8)?,
@@ -3667,6 +3719,7 @@ impl MoeScratch {
             gate: Buf::new(max_tokens * 4)?,
             beside: None,
             ws1: None,
+            wide: None,
         })
     }
 
@@ -3709,6 +3762,7 @@ impl MoeScratch {
             gate: Buf::new(max_tokens * 4)?,
             beside: None,
             ws1: None,
+            wide: None,
         })
     }
 
@@ -3739,6 +3793,7 @@ impl MoeScratch {
         .iter()
         .map(|b| b.bytes)
         .sum::<usize>()
+            + self.wide.as_ref().map_or(0, crate::dynamic::wide::Room::bytes)
             + self.beside.as_ref().map_or(0, |b| b.ws.bytes + b.done.bytes)
     }
 }

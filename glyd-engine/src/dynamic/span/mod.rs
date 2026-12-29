@@ -71,8 +71,13 @@ pub fn wanted(a: &Args) -> bool {
 /// The place the options give this process; None where none is given.
 pub fn asked(a: &Args) -> Done<Option<Place>> {
     if !wanted(a) {
+        // (whole experts on each GPU are a group's alone)
+        if let Some(f) = super::wide::FLAGS.iter().find(|f| a.has(f)) {
+            return Err(Refusal::new(format!("--{f} is of a group of machines, and none is given"), "Give it with --group-leader and its options"));
+        }
         return Ok(None);
     }
+    super::wide::asked(a)?;
     let all = "All five go together: --group-leader HOST:PORT --group-size MACHINES --group-rank THIS_ONE --group-secret FILE --group-interface NAME";
     let given = |f: &str| a.flag(f).map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| Refusal::new(format!("a group of machines needs --{f}"), all));
     let (leader, size, rank) = (given("group-leader")?, given("group-size")?, given("group-rank")?);

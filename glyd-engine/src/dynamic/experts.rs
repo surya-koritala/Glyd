@@ -1616,6 +1616,27 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
             return with8(MoeLayer::new(c, MoeWeights { router, bias, escale: None, up, down: Down::Block(down) }, shared)?, shared8)?.with_cache(cache);
         }
     }
+    // (a group whose GPUs hold whole experts, `--wide-experts`: this one's, each in a place of its own in the tiered layout of the whole stack's tiers, as the expert cache's
+    // places hold them; the products over them are the whole stack's, row for row)
+    if let (Some((ix, _)), Some((g, w))) = (at, super::tp::comm().and_then(|g| g.wide().map(|w| (g, w)))) {
+        let why = super::wide::refused_kind(m)
+            .or(f8x.is_some().then_some(super::wide::FP8))
+            .or((!lossless || v7.is_some()).then_some("they run at the lossless level"));
+        if let Some(why) = why {
+            return err(format!("experts spread whole over a group's GPUs: {why}"));
+        }
+        let mine = w.layer(&g, ix.moe, e)?;
+        let stack = |s: &Stacked| -> Result<ExpertStack> {
+            let (rows, cols) = s.dims(ck, v7, e)?;
+            let h = s.histogram(ck, e, (rows, cols))?;
+            let t = glyd_gpu::pack::pack_tiered_parts_checked(mine.mine().len(), rows, cols, &h, &mut |i| s.expert(ck, mine.mine()[i], rows, cols))?
+                .ok_or_else(|| Error(format!("{}: decoded to other bits than its weights", s.name())))?;
+            let p = crate::tiering::TieredPlaces::of(t, mine.mine().len())?;
+            ExpertStack::placed(p.tiers, e, p.experts, p.rows, p.cols, p.stride as u64)?.filled(&p)
+        };
+        let (up, down) = (stack(&up)?, Down::Block(stack(&down)?));
+        return with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)?.with_wide(mine);
+    }
     // (FP8 as released, every expert on the GPU: each of the two matrices of all of them stacked and packed as one, this GPU's rows of each expert's)
     if let Some((f, u, d, (ur, uc), (dr, dc))) = &f8x {
         if escale.is_some() {
@@ -2053,7 +2074,8 @@ impl MoeBlock for LatentMoe {
 
     /// Its core layer, its router's choices in the scratch after a call (`forward` routes first), where every expert is on the GPU.
     fn core(&self) -> Option<&MoeLayer> {
-        (!self.layer.reads_host()).then_some(&self.layer)
+        // (experts whole over a group's GPUs read the choices on the host too, and leave them in the scratch as a layer on one GPU does)
+        (!self.layer.reads_host() || self.layer.wide.is_some()).then_some(&self.layer)
     }
 
     fn pack_shapes(&self) -> Vec<(i64, i64, bool)> {

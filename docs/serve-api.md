@@ -44,6 +44,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   machines yet) puts every layer across the GPUs of several Linux machines, gathered with NCCL. The machine of rank 0 has the server; the others run its steps and
   answer no requests. When a machine of the group is lost, the requests end with an error and every process of the group ends, the leader's with status 4, as after a
   GPU error. A sleeping server keeps its weights on the GPUs. See the guide, Several GPUs.
+- `--wide-experts` (experimental, off by default, in such a group only, not run on two GPUs or two machines yet) has each GPU hold some of a layer's experts whole
+  in place of a slice of every one, `--expert-copies N` more of them on each GPU, placed by the counts in `--expert-counts FILE`, which the leader adds to at its end.
 - `--with MODEL2` serves a second model from the same process, on the same GPU: MODEL on its port and MODEL2 on `--with-port N`, else the next
   free port after MODEL's. Each is a server of its own (its scheduler, its `/v1/glyd/info`, `/metrics` and requests); the first loads as it would alone and takes
   up to half of the memory left for its keys and values, then the second loads in what is left and takes the rest. Both are models the description executor serves (each loads as `serve` would load it alone, as MODEL:wren).

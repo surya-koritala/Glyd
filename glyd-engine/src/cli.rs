@@ -4494,6 +4494,11 @@ fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &s
     let c = dir_config(dir, &name)?;
     let (gpus, first) = dynamic_gpus(a)?;
     let line = |l: &str| ui.borrow_mut().line(l);
+    // (whole experts a GPU, and the file of their counts: read before the other machines are waited for)
+    let wide = match crate::dynamic::wide::asked(a)? {
+        Some(_) => crate::dynamic::wide::Ask::of(a, &crate::runtime::describe::describe_dir_of(dir, &c).map_err(cannot)?.0, &name)?,
+        None => None,
+    };
     let me = crate::dynamic::span::hello(p, "penguin", dir, &gpus).map_err(cannot)?;
     let machines = crate::dynamic::span::gather(p, &me, &line).map_err(cannot)?;
     let mut targets: Vec<Target> = gpus.iter().map(target).collect();
@@ -4525,6 +4530,9 @@ fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &s
         dynamic_level_words(Layout::Tiered),
         p.interface
     ));
+    if let Some(w) = &wide {
+        line(&format!("Experimental: {}.", crate::dynamic::wide::counts_words(w)));
+    }
     if plan.spread.as_ref().is_some_and(|s| s.coded) {
         crate::ffi::Lib::find().and_then(|l| l.f8h_plain(Some(false))).map_err(cannot)?;
     }
@@ -4534,7 +4542,7 @@ fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &s
     }
     ui.borrow_mut().moving(&format!("Reading {name} and loading it onto the GPUs of every machine"));
     crate::load_watch::expect_gpu((total + plan.kv) / all as u64 * devices.len() as u64);
-    let opened = crate::dynamic::split::open_group(dir, &c, &plan, machines, &devices);
+    let opened = crate::dynamic::split::open_group(dir, &c, &plan, machines, &devices, wide);
     crate::load_mode::finish(dir);
     let e = opened.map_err(cannot)?;
     dynamic_ready(a, e, &Ready { name: &name, family, served, dir, c: &c, hb: false, on, gpu: &first, weights: total, t0, started })
@@ -4552,9 +4560,16 @@ fn group_holds(name: &str, plan: &LoadPlan, on: &[Target]) -> Done<()> {
     for t in on {
         let share = sp.devices.iter().position(|&d| d == t.ordinal).and_then(|k| sp.stage_bytes.get(k)).copied().ok_or_else(|| not_across(name))?;
         if share > t.free {
+            let (copies, fix) = match sp.wide.filter(|w| w.copies > 0) {
+                Some(w) => (
+                    format!(", {} copies of a layer's experts on each", w.copies),
+                    "Ask for fewer copies (--expert-copies), or add a machine or GPUs with more memory free",
+                ),
+                None => (String::new(), "Add a machine or GPUs with more memory free, or ask for less context (--context 4096)"),
+            };
             return Err(Refusal::unsupported(
-                format!("{name} takes about {} of each GPU across these {}, and a {} of them has {} free", gib(share), on.len(), t.name, gib(t.free)),
-                "Add a machine or GPUs with more memory free, or ask for less context (--context 4096)",
+                format!("{name} takes about {} of each GPU across these {}{copies}, and a {} of them has {} free", gib(share), on.len(), t.name, gib(t.free)),
+                fix,
             ));
         }
     }

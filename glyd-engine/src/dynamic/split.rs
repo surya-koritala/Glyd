@@ -1451,8 +1451,15 @@ pub fn open_tp_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32]) -> Res
 }
 
 /// The model of `dir` a plan puts across the GPUs of several machines (src/dynamic/span/), as the leader opens it: on this machine's `devices` and, by a message to each,
-/// on the others' (`machines`). A refused plan never comes here: every expert is on the GPUs (`cli::load_group`).
-pub fn open_group(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, machines: super::span::Machines, devices: &[i32]) -> Result<Run> {
+/// on the others' (`machines`). A refused plan never comes here: every expert is on the GPUs (`cli::load_group`). `wide`: how the GPUs hold whole experts, where they do.
+pub fn open_group(
+    dir: &Path,
+    m: &ModelConfig,
+    plan: &crate::plan::LoadPlan,
+    machines: super::span::Machines,
+    devices: &[i32],
+    wide: Option<super::wide::Ask>,
+) -> Result<Run> {
     let sp = plan.spread.as_ref().ok_or_else(|| Error("a plan of the dynamic route spreads the model (Spread)".into()))?;
     let o = plan_opts(plan)?;
     let nccl = crate::nccl::lib()?;
@@ -1466,6 +1473,7 @@ pub fn open_group(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, mac
         twelve: plan.layout == crate::weights::Layout::Twelve,
         coded: sp.coded,
         exact: super::exact(),
+        wide,
     };
     let (nl, eos, make) = maker(dir, m)?;
     let mut run = Run::Tp(super::tp::Tp::over_machines(nl, eos, devices, &o, make, machines, &load)?);

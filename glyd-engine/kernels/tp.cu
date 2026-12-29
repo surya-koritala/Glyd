@@ -142,3 +142,14 @@ extern "C" __global__ void __launch_bounds__(256) tp_spread(const uint4* src, in
         dst[i / sl8 * ld8 + q * sl8 + i % sl8] = src[v];
     }
 }
+
+// tp_rows: rows of w16 vectors copied by lists: row i of the call is src's row from[i] (no list: i) into dst's row to[i] (no list: i). The experts a group's GPUs hold
+// whole (src/dynamic/wide.rs): a GPU's own pairs' rows put together to be sent, and the rows that came put at their pairs' places.
+extern "C" __global__ void __launch_bounds__(256) tp_rows(const uint4* src, const int* from, uint4* dst, const int* to, int rows, int w16) {
+    waits_first();
+    const long long total = (long long)rows * w16;
+    for (long long v = (long long)blockIdx.x * blockDim.x + threadIdx.x; v < total; v += (long long)gridDim.x * blockDim.x) {
+        const long long i = v / w16, c = v % w16;
+        dst[(to ? to[i] : i) * w16 + c] = src[(from ? from[i] : i) * w16 + c];
+    }
+}

@@ -5,6 +5,7 @@
 //! to what the engine holds (`Bounds`), and bytes left over are an error, as missing ones are.
 
 use crate::dynamic::tp::{Batch, Cmd, Out, Shape};
+use crate::dynamic::wide::{Ask, EXPERTS, LAYERS};
 use crate::ffi::{err, Error, Kind, NcclId, Result};
 use std::sync::Arc;
 
@@ -21,6 +22,8 @@ pub(in crate::dynamic) const END: u8 = 8;
 /// The most bytes of a step (a prompt of four million tokens), and of every other message.
 pub(in crate::dynamic) const MOST_STEP: usize = 16 << 20;
 pub(in crate::dynamic) const MOST: usize = 64 << 10;
+/// The most bytes of a load, which may name how often each expert of each layer is chosen.
+pub(in crate::dynamic) const MOST_LOAD: usize = 4 << 20;
 /// The most bytes of a text, and GPUs of a machine.
 const TEXT: usize = 2048;
 pub(in crate::dynamic) const GPUS: usize = 64;
@@ -235,6 +238,8 @@ pub(in crate::dynamic) struct Load {
     /// The release's FP8 matrices are held coded.
     pub coded: bool,
     pub exact: bool,
+    /// Each GPU holds whole experts: the copies, and the counts they are placed by.
+    pub wide: Option<Ask>,
 }
 
 impl Load {
@@ -250,6 +255,14 @@ impl Load {
         w.u32(self.ctx)?.u32(self.chunk)?.u32(self.part)?;
         for f in [self.graph, self.twelve, self.coded, self.exact] {
             w.u8(f as u8);
+        }
+        w.u8(self.wide.is_some() as u8);
+        if let Some(x) = &self.wide {
+            w.u32(x.copies)?.u32(x.counts.len())?;
+            for (&layer, c) in &x.counts {
+                w.u32(layer)?.u32(c.len())?;
+                c.iter().for_each(|c| w.0.extend(c.to_le_bytes()));
+            }
         }
         Ok(w.0)
     }
@@ -269,7 +282,23 @@ impl Load {
         if ctx == 0 || chunk == 0 || part > chunk {
             return err(format!("a load of {ctx} tokens of context, {chunk} a pass and {part} a chunk"));
         }
-        let l = Load { ids, counts, ctx, chunk, part, graph: r.flag()?, twelve: r.flag()?, coded: r.flag()?, exact: r.flag()? };
+        let (graph, twelve, coded, exact) = (r.flag()?, r.flag()?, r.flag()?, r.flag()?);
+        let wide = match r.flag()? {
+            false => None,
+            true => {
+                let mut x = Ask { copies: r.upto(EXPERTS, "copies of experts")?, ..Ask::default() };
+                for _ in 0..r.upto(LAYERS, "layers of experts")? {
+                    let layer = r.upto(LAYERS, "layers")?;
+                    let n = r.upto(EXPERTS, "experts")?;
+                    let c = r.take(2 * n)?.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                    if x.counts.insert(layer, c).is_some() {
+                        return err(format!("a load counts the experts of layer {layer} twice"));
+                    }
+                }
+                Some(x)
+            }
+        };
+        let l = Load { ids, counts, ctx, chunk, part, graph, twelve, coded, exact, wide };
         r.end()?;
         Ok(l)
     }
@@ -560,11 +589,19 @@ mod tests {
         assert_eq!(Hello::read(&b).unwrap(), h);
         assert!((0..b.len()).all(|n| Hello::read(&b[..n]).is_err()));
         let ids = [NcclId([1; 128]), NcclId([2; 128])];
-        let l = Load { ids, counts: vec![2, 1], ctx: 4096, chunk: 256, part: 0, graph: true, twelve: true, coded: false, exact: false };
+        let l = Load { ids, counts: vec![2, 1], ctx: 4096, chunk: 256, part: 0, graph: true, twelve: true, coded: false, exact: false, wide: None };
         let b = l.bytes().unwrap();
         let got = Load::read(&b).unwrap();
         assert_eq!((got.bytes().unwrap(), got.counts, got.ids[1].0), (b.clone(), vec![2, 1], [2; 128]));
         assert!((0..b.len()).all(|n| Load::read(&b[..n]).is_err()));
+        // (and the experts' copies and counts, of layers of different sizes)
+        let wide = Some(Ask { copies: 3, counts: [(4, vec![9, 0, 65535]), (7, vec![1; 60])].into(), keep: None });
+        let b = Load { wide, ..l.clone() }.bytes().unwrap();
+        let got = Load::read(&b).unwrap().wide.unwrap();
+        assert_eq!((got.copies, got.counts[&4].clone(), got.counts[&7].len()), (3, vec![9, 0, 65535], 60));
+        assert!((0..b.len()).all(|n| Load::read(&b[..n]).is_err()));
+        let far = Some(Ask { copies: EXPERTS + 1, ..Ask::default() });
+        assert!(Load::read(&Load { wide: far, ..l.clone() }.bytes().unwrap()).is_err());
         assert!(Load::read(&Load { counts: vec![2], ..l.clone() }.bytes().unwrap()).is_err());
         assert!(Load::read(&Load { counts: vec![2, 0], ..l }.bytes().unwrap()).is_err());
     }

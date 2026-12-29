@@ -97,6 +97,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `enable_log_outputs` | `--enable-log-outputs` | `GLYD_ENABLE_LOG_OUTPUTS` | true or false | off | A line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag) |
 | `enable_log_requests` | `--enable-log-requests` | `GLYD_ENABLE_LOG_REQUESTS` | true or false | off | A line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag) |
 | `exact_replies` | `--exact-replies` | `GLYD_EXACT_REPLIES` | true or false | off | A request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md) |
+| `expert_copies` | `--expert-copies N` | `GLYD_EXPERT_COPIES` | an integer | 0 | Experimental, with --wide-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU |
 | `fingerprint_mode` | `--fingerprint-mode MODE` | `GLYD_FINGERPRINT_MODE` | a string | full | What a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null) |
 | `fingerprint_value` | `--fingerprint-value TEXT` | `GLYD_FINGERPRINT_VALUE` | a string | none | The system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag) |
 | `first_token_target` | `--first-token-target X` | `GLYD_FIRST_TOKEN_TARGET` | a number | none | A time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503 |
@@ -186,6 +187,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | `--wait-cap SECS` | `GLYD_WAIT_CAP` | an integer | none | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | `--waiting-timeout SECS` | `GLYD_WAITING_TIMEOUT` | an integer | 0 (none) | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | `--watchdog-timeout SECS` | `GLYD_WATCHDOG_TIMEOUT` | an integer | 300, or 20 times the plan's predicted step where that is longer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+| `wide_experts` | `--wide-experts` | `GLYD_WIDE_EXPERTS` | true or false | off | Experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level |
 | `write_deadline_max` | `--write-deadline-max SECS` | `GLYD_WRITE_DEADLINE_MAX` | an integer | 0 | The most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
 | `default_model` | none | none | a string | true | The model of a request to the service that names none, and the one its chat page (/chat) opens with |
@@ -212,6 +214,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `embed_batch_wait` | a string | The longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once |
 | `enable_force_include_usage` | true or false | Every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag) |
 | `exact_replies` | true or false | A request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md) |
+| `expert_copies` | an integer | Experimental, with --wide-experts: the copies of a layer's experts each GPU holds beside its share, the busiest experts' first; more memory on each GPU |
 | `fingerprint_mode` | a string | What a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null) |
 | `fingerprint_value` | a string | The system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag) |
 | `first_token_target` | a number | A time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503 |
@@ -276,6 +279,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `wait_cap` | an integer | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `watchdog_timeout` | an integer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
+| `wide_experts` | true or false | Experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level |
 
 ## Flags that the file does not set
 
@@ -286,6 +290,7 @@ These are a command line's or the environment's alone.
 | `--api-key KEY` | `GLYD_API_KEY` | The API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps) |
 | `--config FILE` | `GLYD_CONFIG` | The config file to read in place of the default one (docs/config.md); none reads no file |
 | `--device WHERE` | `GLYD_DEVICE` | Where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU |
+| `--expert-counts FILE` | `GLYD_EXPERT_COUNTS` | Experimental, with --wide-experts: the file of how often each expert is chosen: the experts and their copies are placed by it at the start, and the leader adds this run's counts to it at its end (it is made where it is not there; not given, every expert counts alike) |
 | `--group-interface NAME` | `GLYD_GROUP_INTERFACE` | With --group-leader, the network interface NCCL sends the GPUs' slices over, not encrypted: one on a private network |
 | `--group-leader HOST:PORT` | `GLYD_GROUP_LEADER` | Experimental: every layer across the GPUs of several machines (Linux, NCCL), each running this command; the address of the one that leads and has the server |
 | `--group-rank N` | `GLYD_GROUP_RANK` | With --group-leader, which of the machines this one is: 0 leads |
