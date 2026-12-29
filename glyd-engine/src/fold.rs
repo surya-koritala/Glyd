@@ -436,6 +436,8 @@ const INT3_TAG: u32 = 7;
 const INT4H_TAG: u32 = 13;
 const FP4_TAG: u32 = 14;
 const FP4R_TAG: u32 = 15;
+/// A GGUF file's blocks held at their own size (src/gguf_held.rs; gpu/glyd_gpu_kernels.h's Gguf): the engine's own kernels' alone, the library reads none.
+pub(crate) const GGUF_TAG: u32 = 16;
 
 /// A pack's layout as the library's unpack reads its words (glyd_gpu_mma_unpack: TieredV1's number first, then int6_words ... tiered_words in that
 /// order; glyd_gpu_mma12_unpack: nib12), with what the engine's kernel of it takes besides the pointers.
@@ -453,6 +455,12 @@ pub enum Unpacker {
         mg: u32,
         sh: u32,
     },
+    /// A GGUF file's blocks, the division as Fp4R's.
+    Gguf {
+        ks: u32,
+        mg: u32,
+        sh: u32,
+    },
     Int3,
     Compact,
     Tiered,
@@ -463,15 +471,25 @@ pub enum Unpacker {
     },
 }
 
-/// Fp4R's division by the steps of a row block as a multiply-high (glyd_gpu.cu fp4r_fmt): l = ceil(log2 ks) (1 at least), mg = 2^32 (2^l - ks) / ks + 1,
-/// sh = l - 1.
-fn fp4r(k: i64) -> Unpacker {
+/// The division by the steps of a row block of K columns as a multiply-high (glyd_gpu.cu fp4r_fmt): (ks, mg, sh) with l = ceil(log2 ks) (1 at least),
+/// mg = 2^32 (2^l - ks) / ks + 1, sh = l - 1.
+fn by_steps(k: i64) -> (u32, u32, u32) {
     let ks = (k / 16) as u64;
     let mut l = 1u32;
     while (1u64 << l) < ks {
         l += 1;
     }
-    Unpacker::Fp4R { ks: ks as u32, mg: ((((1u64 << l) - ks) << 32) / ks + 1) as u32, sh: l - 1 }
+    (ks as u32, ((((1u64 << l) - ks) << 32) / ks + 1) as u32, l - 1)
+}
+
+fn fp4r(k: i64) -> Unpacker {
+    let (ks, mg, sh) = by_steps(k);
+    Unpacker::Fp4R { ks, mg, sh }
+}
+
+fn gguf(k: i64) -> Unpacker {
+    let (ks, mg, sh) = by_steps(k);
+    Unpacker::Gguf { ks, mg, sh }
 }
 
 /// The words of a pack as the library reads them for its unpack; refused where it refuses them (a block layout whose K is not a multiple of 32 or whose
@@ -490,6 +508,7 @@ pub fn unpacker(w: &Pack) -> Result<Unpacker> {
                 INT4H_TAG => block(d16 && s16 && (1..=239).contains(&tiers[1]), Unpacker::Int4H(tiers[1])),
                 FP4_TAG => block(d16 && blocks % 8 == 0, Unpacker::Fp4),
                 FP4R_TAG => block(d16 && s16 && k / 16 <= 0x7FFF_FFFF, fp4r(k)),
+                GGUF_TAG => block(d16 && s16 && k / 16 <= 0x7FFF_FFFF, gguf(k)),
                 INT3_TAG => block(d16 && s16, Unpacker::Int3),
                 COMPACT_TAG => Ok(Unpacker::Compact),
                 TIERED_TAG => Ok(Unpacker::Tiered),
@@ -550,6 +569,9 @@ pub unsafe fn unpack(u: Unpacker, w: &Pack, row0: i64, rows: i64, out: u64, cs: 
         (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
             launch!(here::<kt::fold_unpack_fp4r>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, row0, rows, out)
         }
+        (Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
+            launch!(here::<kt::fold_unpack_gguf>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, row0, rows, out)
+        }
         (Unpacker::Int3, Words::Tiered { blocks, .. }) => launch!(here::<kt::fold_unpack_int3>()?, g, b, cs; w.data, blocks, k, row0, rows, out),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => {
             launch!(here::<kt::fold_unpack_twelve>()?, g, b, cs; w.data, exc, exc_base, hb4, xmax, k, row0, rows, out)
@@ -595,6 +617,9 @@ pub unsafe fn rows(w: &Pack, ids: u64, n: i64, out: u64, cs: Stream) -> Result<b
         (Unpacker::Fp4, Words::Tiered { blocks, .. }) => launch!(here::<kt::fold_rows_fp4>()?, g, b, cs; w.data, blocks, k, r, ids, n, out),
         (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
             launch!(here::<kt::fold_rows_fp4r>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, r, ids, n, out)
+        }
+        (Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
+            launch!(here::<kt::fold_rows_gguf>()?, g, b, cs; w.data, blocks, ks, mg, sh, k, r, ids, n, out)
         }
         (Unpacker::Int3, Words::Tiered { blocks, .. }) => launch!(here::<kt::fold_rows_int3>()?, g, b, cs; w.data, blocks, k, r, ids, n, out),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => {
@@ -690,6 +715,7 @@ fn step_kernel(u: Unpacker, p: StepK) -> Option<(&'static str, u32, u32)> {
                 Unpacker::Int4H(_) => ["fold_gemm_int4h_1", "fold_gemm_int4h_2", "fold_gemm_int4h_4"],
                 Unpacker::Fp4 => ["fold_gemm_fp4_1", "fold_gemm_fp4_2", "fold_gemm_fp4_4"],
                 Unpacker::Fp4R { .. } => ["fold_gemm_fp4r_1", "fold_gemm_fp4r_2", "fold_gemm_fp4r_4"],
+                Unpacker::Gguf { .. } => ["fold_gemm_gguf_1", "fold_gemm_gguf_2", "fold_gemm_gguf_4"],
                 Unpacker::Int3 => ["fold_gemm_int3_1", "fold_gemm_int3_2", "fold_gemm_int3_4"],
                 Unpacker::Twelve { .. } => ["fold_gemm_twelve_1", "fold_gemm_twelve_2", "fold_gemm_twelve_4"],
                 Unpacker::V1 => return None,
@@ -890,6 +916,10 @@ pub fn linear_workspace(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<u
         let Some(bytes) = product_need(u, r, o, k, m)? else { return Ok(None) };
         most = most.max(bytes);
     }
+    // (a GGUF file's blocks, where this process holds some: a shape no product of theirs takes is none's)
+    if !twelve && k % 32 == 0 && crate::gguf_held::any() {
+        most = most.max(product_need(gguf(k), r, o, k, m)?.unwrap_or(0));
+    }
     Ok(Some(most))
 }
 
@@ -1089,6 +1119,9 @@ unsafe fn step_launch(
         (Unpacker::Fp4, Words::Tiered { blocks, .. }) => mt!(kt::fold_gemm_fp4_1, kt::fold_gemm_fp4_2, kt::fold_gemm_fp4_4; w.data, blocks),
         (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
             mt!(kt::fold_gemm_fp4r_1, kt::fold_gemm_fp4r_2, kt::fold_gemm_fp4r_4; w.data, blocks, ks, mg, sh)
+        }
+        (Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => {
+            mt!(kt::fold_gemm_gguf_1, kt::fold_gemm_gguf_2, kt::fold_gemm_gguf_4; w.data, blocks, ks, mg, sh)
         }
         (Unpacker::Int3, Words::Tiered { blocks, .. }) => mt!(kt::fold_gemm_int3_1, kt::fold_gemm_int3_2, kt::fold_gemm_int3_4; w.data, blocks),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => {
@@ -2751,6 +2784,7 @@ fn moe_name(u: Unpacker) -> Option<&'static str> {
         Unpacker::Int4H(_) => "int4h",
         Unpacker::Fp4 => "fp4",
         Unpacker::Fp4R { .. } => "fp4r",
+        Unpacker::Gguf { .. } => "gguf",
         Unpacker::Twelve { .. } => "twelve",
         _ => return None,
     })
@@ -2770,7 +2804,7 @@ fn layout_args(u: Unpacker, w: &Pack, placed: Option<(i64, i64)>) -> Option<Slot
         (Unpacker::Compact, Words::Tiered { blocks, block_base, tiers: t }) => s.p(blocks).p(block_base).u32(t[0]).u32(t[1]).u32(t[2]),
         (Unpacker::Int6 | Unpacker::Int5 | Unpacker::Int4 | Unpacker::Fp4 | Unpacker::Int3, Words::Tiered { blocks, .. }) => s.p(blocks),
         (Unpacker::Int4H(base), Words::Tiered { blocks, .. }) => s.p(blocks).u32(base),
-        (Unpacker::Fp4R { ks, mg, sh }, Words::Tiered { blocks, .. }) => s.p(blocks).u32(ks).u32(mg).u32(sh),
+        (Unpacker::Fp4R { ks, mg, sh } | Unpacker::Gguf { ks, mg, sh }, Words::Tiered { blocks, .. }) => s.p(blocks).u32(ks).u32(mg).u32(sh),
         (Unpacker::Twelve { hb4, xmax }, Words::Twelve { exc, exc_base, .. }) => s.p(exc).p(exc_base).u32(hb4).i32(xmax),
         _ => return None,
     })
@@ -2996,7 +3030,7 @@ pub unsafe fn moe(
     let skip = tuned(crate::tune!("GLYD_GPU_NA"), (h100 || a100) as i64) != 0;
     let stages = tuned(crate::tune!("GLYD_GPU_STAGES"), 0);
     let table = !twelve;
-    let depth = tuned(crate::tune!("GLYD_GPU_DEPTH"), if hbm && !matches!(u, Unpacker::Fp4R { .. }) { 2 } else { 1 });
+    let depth = tuned(crate::tune!("GLYD_GPU_DEPTH"), if hbm && !matches!(u, Unpacker::Fp4R { .. } | Unpacker::Gguf { .. }) { 2 } else { 1 });
     if pf > 0 || (!table && patch_b) || stages == 4 || stages == 8 {
         return Ok(false);
     }
@@ -3691,7 +3725,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
     }
     say("the KV cache's sizes, a page's image and the decode's workspace", n, bad);
     type Check = fn(&crate::dev::Dev, &crate::ffi::Lib) -> Result<(usize, Vec<String>)>;
-    let checks: [(&str, Check); 11] = [
+    let checks: [(&str, Check); 12] = [
         ("the experts' plan (moe_way), the engine's kernels against the library's (one warp and one block, ids out of range among them)", route_check),
         (
             "the 12-bit pages' write, unpack and gather, and the decode and prompt attention over them and over a bf16 cache: the engine's kernels against the library's",
@@ -3715,6 +3749,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
         ),
         ("the mma layouts' unpacking and rows by id, the engine's kernels against the library's (every bf16 of each layout, whole and a row block)", unpack_check),
         ("an embedding's rows for a prompt's tokens, read by id, against the matrix unpacked in blocks (rows of each layout)", lookup_check),
+        ("a GGUF file's blocks held at their own size (Q4_0, Q8_0, Q4_K, Q6_K in turn): unpacked, read by row and multiplied by, against the values the file decodes to", gguf_check),
     ];
     // (a census of the launches: which of kernels/fold.cu's kernels these checks ran on this GPU)
     crate::dev::kprof_start();
@@ -3926,6 +3961,87 @@ fn linear_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, 
         }
     }
     println!("  (the packed products: {folded} products by the engine's kernels, the rest the library's route on this GPU)");
+    Ok((n, bad))
+}
+
+/// `foldcheck`'s packs of a GGUF file's blocks (src/gguf_held.rs), a row block of each type in turn: every bf16 of the matrix unpacked and of rows read by id is
+/// the decoded path's, and Y = X W^T at 1 to 1,000 tokens is the product of those values, computed on the host in f64, within a bf16's rounding and the
+/// kernels' fp32 sums (the library has no kernel of the layout to compare with). (compared, differences)
+#[cfg(feature = "dev")]
+fn gguf_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    let of = |w: u16| f32::from_bits((w as u32) << 16) as f64;
+    let plain = crate::gguf_held::plain;
+    let (mut n, mut bad, mut seed) = (0, Vec::new(), 0x5EEDu64);
+    for (rows, cols) in [(256usize, 1024usize), (320, 256), (128, 4096)] {
+        let (p, w) = crate::gguf_held::random(rows, cols, &mut seed);
+        let pb = crate::weights::upload_packed(p)?;
+        let mut got = vec![0u16; rows * cols];
+        let out = Buf::new(rows * cols * 2)?;
+        // SAFETY: the pack, all of its rows, and `out` [rows, cols].
+        unsafe { unpack(unpacker(&pb.pack)?, &pb.pack, 0, rows as i64, out.ptr, dev.stream)? };
+        synced(dev, || format!("a GGUF pack of {rows} x {cols} unpacked"))?;
+        out.read(0, &mut got)?;
+        let differ = got.iter().zip(&w).filter(|(a, b)| plain(**a) != **b).count();
+        if differ > 0 {
+            bad.push(format!("{rows} x {cols} unpacked: {differ} of {} bf16 differ", w.len()));
+        }
+        let ids: Vec<i64> = (0..rows as i64).rev().step_by(3).collect();
+        let at = Buf::new(ids.len() * 8)?;
+        at.write(0, &ids)?;
+        // SAFETY: the pack, `ids` of its rows, and `out`, which holds as many rows.
+        let ran = unsafe { self::rows(&pb.pack, at.ptr, ids.len() as i64, out.ptr, dev.stream)? };
+        synced(dev, || format!("rows of a GGUF pack of {rows} x {cols}"))?;
+        got.truncate(ids.len() * cols);
+        out.read(0, &mut got)?;
+        let same = ids.iter().zip(got.chunks_exact(cols)).all(|(&r, g)| g.iter().zip(&w[r as usize * cols..]).all(|(a, b)| plain(*a) == *b));
+        if !ran || !same {
+            bad.push(format!("{rows} x {cols}: rows by id {}", if ran { "differ" } else { "have no kernel here" }));
+        }
+        n += 2;
+        // (inputs a fixed sequence of bf16 in -0.5 to 0.5)
+        let x: Vec<u16> = (0..1000 * cols).map(|i| (((i * 7919 % 10007) as f32 / 10007.0 - 0.5).to_bits() >> 16) as u16).collect();
+        let xb = Buf::new(x.len() * 2)?;
+        xb.write(0, &x)?;
+        for m in [1i64, 2, 7, 16, 17, 33, 64, 65, 128, 300, 1000] {
+            n += 1;
+            let what = format!("{rows} x {cols}, {m} tokens");
+            let need = match this_route(false, rows as i64, cols as i64, m)? {
+                Some(r) => product_need(gguf(cols as i64), r, rows as i64, cols as i64, m)?,
+                None => None,
+            };
+            let Some(need) = need.map(|b| b.max(16)) else {
+                bad.push(format!("{what}: no product here"));
+                continue;
+            };
+            let (ws, done, y) = (Buf::new(need)?, Buf::zeroed(4 * rows / 64 + 64)?, Buf::new(m as usize * rows * 2)?);
+            // SAFETY: the pack, X [1000, cols], the workspace of the product's own size, zeroed counters and Y [m, rows]; one stream.
+            let ran = unsafe { linear(&pb.pack, xb.ptr, m, y.ptr, ws.ptr, need, done.ptr, dev.stream)? };
+            synced(dev, || format!("a GGUF pack's product, {what}"))?;
+            if !ran {
+                bad.push(format!("{what}: no product here"));
+                continue;
+            }
+            let mut v = vec![0u16; m as usize * rows];
+            y.read(0, &mut v)?;
+            // (the first, the middle and the last token: each row of a row block, each type)
+            let mut differ = 0;
+            for t in [0, m as usize / 2, m as usize - 1] {
+                for r in 0..rows {
+                    let (sum, size) = x[t * cols..][..cols].iter().zip(&w[r * cols..][..cols]).fold((0f64, 0f64), |(s, a), (x, w)| {
+                        let p = of(*x) * of(*w);
+                        (s + p, a + p.abs())
+                    });
+                    // (a value that is no number is a difference too)
+                    let near = (of(v[t * rows + r]) - sum).abs() <= sum.abs() / 256.0 + size / 16384.0;
+                    differ += !near as usize;
+                }
+            }
+            if differ > 0 && bad.len() < 12 {
+                bad.push(format!("{what}: {differ} of {} sums are not the values' product", 3 * rows));
+            }
+        }
+    }
     Ok((n, bad))
 }
 
@@ -5750,6 +5866,7 @@ mod tests {
         assert_eq!(built(full(lead(Unpacker::Int6, tiers, None))), args_of::<kt::fold_moe_int6_2_2_0>());
         assert_eq!(built(full(lead(Unpacker::Int4H(110), tiers, None))), args_of::<kt::fold_moe_int4h_1_0_10>());
         assert_eq!(built(full(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moe_fp4r_1_1_8>());
+        assert_eq!(built(full(lead(Unpacker::Gguf { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moe_gguf_1_1_8>());
         let twelve = Words::Twelve { exc: 0, exc_base: 0, sym: [0; 4] };
         assert_eq!(built(full(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moe_twelve_4_2_2>());
         // (the prompt kernel's: the layout's words and the common arguments)
@@ -5757,6 +5874,7 @@ mod tests {
         assert_eq!(built(common(lead(Unpacker::Int5, tiers, None))), args_of::<kt::fold_moep_int5_2>());
         assert_eq!(built(common(lead(Unpacker::Int4H(110), tiers, None))), args_of::<kt::fold_moep_int4h_0>());
         assert_eq!(built(common(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moep_fp4r_1>());
+        assert_eq!(built(common(lead(Unpacker::Gguf { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moep_gguf_1>());
         assert_eq!(built(common(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moep_twelve_0>());
     }
 
@@ -5853,6 +5971,7 @@ mod tests {
             Unpacker::Int4H(0),
             Unpacker::Fp4,
             Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 },
+            Unpacker::Gguf { ks: 4, mg: 1, sh: 1 },
             Unpacker::Int3,
             Unpacker::Twelve { hb4: 0, xmax: 4 },
         ];

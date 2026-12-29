@@ -1168,12 +1168,34 @@ impl Stacked<'_> {
             .ok_or_else(|| Error(format!("{}: decoded to other bits than its weights", self.name())))
     }
 
+    /// The tensors (or rows of one) every expert's matrix is stacked of, in order, each expert's of `rows` rows; None where some are stored in another order.
+    fn members(&self, ck: &Checkpoint, experts: usize, rows: usize) -> Option<Vec<String>> {
+        let part = |n: &str, e: usize, r: usize| crate::weights::rows_member(n, e * r, (e + 1) * r);
+        Some(match self {
+            Stacked::Each(v, _) => v.concat(),
+            Stacked::One(n, _) => vec![part(n, 0, experts * rows)],
+            Stacked::Parts(p, _) if p.iter().all(|x| !x.2) => p.iter().map(|x| part(x.0, 0, x.1 * rows)).collect(),
+            Stacked::Beside(v, st) => {
+                let each = v.iter().map(|n| Some((n, self.part_dims(ck, n, st).ok()?.0))).collect::<Option<Vec<_>>>()?;
+                (0..experts).flat_map(|e| each.iter().map(move |&(n, r)| crate::weights::rows_member(n, e * r, (e + 1) * r))).collect()
+            }
+            Stacked::Then(a, n, b) => [a.members(ck, *n, rows)?, b.members(ck, experts.checked_sub(*n)?, rows)?].concat(),
+            Stacked::Parts(..) | Stacked::Turned(_) => return None,
+        })
+    }
+
     /// The lossless level's one pack of every expert's matrix stacked, as `pack_words` makes it at `level` of the stack read whole (the smaller of the
     /// tiered and 12-bit layouts at penguin): the tiered pack made an expert at a time (`tiered`) where it is the one `pack_words` keeps, else the stack
     /// read, an expert at a time, and packed whole.
     fn lossless(&self, ck: &Checkpoint, experts: usize, level: Layout) -> Result<Packed> {
         use glyd_gpu::pack::{cold_steps, tiered_bytes, twelve_bytes, COLD_SHARE, STEP};
         let (rows, cols) = self.dims(ck, None, experts)?;
+        // (a GGUF file's blocks held at their own size, where the run asks for it: src/gguf_held.rs)
+        if let Some(m) = self.members(ck, experts, rows).filter(|_| crate::gguf_held::any()) {
+            if let Some(p) = crate::gguf_held::packed(&ck.dir, &m, experts * rows, cols, level)? {
+                return Ok(p);
+            }
+        }
         if level == Layout::Tiered {
             let h = self.histogram(ck, experts, (rows, cols))?;
             let t = self.tiered(ck, experts, &h)?;
@@ -1633,6 +1655,9 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
             let (rows, _) = s.dims(ck, v7, e)?;
             Ok(across.is_some_and(|t| rows.is_multiple_of(if pairs { 128 } else { 64 } * t.n)))
         };
+        if across.is_some() {
+            crate::gguf_held::whole_only(&ck.dir)?;
+        }
         let sliced = across.is_some() && unit(&up, paired)? && unit(&down, false)?;
         let stack = |s: &Stacked, pairs: bool| -> Result<ExpertStack> {
             let (rows, cols) = s.dims(ck, v7, e)?;

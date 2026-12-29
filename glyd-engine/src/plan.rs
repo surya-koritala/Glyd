@@ -5407,7 +5407,7 @@ pub mod sizing {
     pub fn weights(cfg: &Config, layout: Layout) -> u64 {
         let (n, mlp, table) = (cfg.layers as u64, cfg.mlp_bytes(), 2 * cfg.vocab as u64 * cfg.hidden as u64);
         let head = cfg.matrix_bytes() - n * cfg.layer_matrix_bytes() - table;
-        dense_packs(layout, [n * mlp, n * (cfg.layer_matrix_bytes() - mlp), table, head])
+        held_for(layout, dense_packs(layout, [n * mlp, n * (cfg.layer_matrix_bytes() - mlp), table, head]), cfg.held.as_ref().map(|h| h.all))
             + (cfg.layers * cfg.hidden * 4 * 2) as u64
             + (cfg.max_pos * cfg.head_dim * 4) as u64
     }
@@ -5415,7 +5415,26 @@ pub mod sizing {
     /// Each layer's packed matrices in `layout`, as `weights` counts them: what the dense loader keeps in the computer's memory of a layer there
     /// (src/dense_ram.rs; the norms stay on the GPU).
     pub fn dense_layer_ram(cfg: &Config, layout: Layout) -> Vec<u64> {
-        vec![dense_packs(layout, [cfg.mlp_bytes(), cfg.layer_matrix_bytes() - cfg.mlp_bytes(), 0, 0]); cfg.layers]
+        let layer = dense_packs(layout, [cfg.mlp_bytes(), cfg.layer_matrix_bytes() - cfg.mlp_bytes(), 0, 0]);
+        (0..cfg.layers).map(|l| held_for(layout, layer, cfg.held.as_ref().and_then(|h| h.layers.get(l).copied()))).collect()
+    }
+
+    /// `packed` bytes of matrices in `layout`, those of `held` (their bytes in bf16, and on the GPU) at a GGUF file's own size in the place of the layout's
+    /// (src/gguf_held.rs: at a lossless level).
+    fn held_for(layout: Layout, packed: u64, held: Option<(u64, u64)>) -> u64 {
+        match held.filter(|_| crate::gguf_held::lossless(layout)) {
+            Some((bf16, bytes)) => packed.saturating_sub((bf16 as f64 * bits(layout) / 16.0) as u64) + bytes,
+            None => packed,
+        }
+    }
+
+    /// What of the plain dense model `model` (its config.json `c`) is held at its GGUF file's own size, for `Config::held`.
+    pub(crate) fn dense_held(model: &str, c: &ModelConfig) -> Option<crate::gguf_held::Sizes> {
+        let held = crate::gguf_held::of(Path::new(levels::split_tag(model).0))?;
+        let d = crate::runtime::describe::describe_config(c).ok()?;
+        let nl = c.layers().unwrap_or(0);
+        let low = crate::dynamic::split::lowered_described(&d, nl, c.shared.max_position_embeddings?).ok()?;
+        Some(held.sizes(&crate::pack::described(&d, &low).ok()?.0, nl))
     }
 
     /// A token's keys and values in the executor's cache, all layers: bf16, or in its 12-bit lossless pages (`twelve`) where they take the layers' heads
@@ -6914,7 +6933,7 @@ pub mod sizing {
         match row.route.sizing {
             Sizing::Dense => {
                 supported_in(&name, c)?;
-                let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
+                let cfg = Config { held: dense_held(model, c), ..Config::of(c, "config.json", None).map_err(cannot)? };
                 // (penguin at the layout the GPU is fastest in, a lossy level at its own)
                 let (_, _, p) = dense_plan(a, &cfg, row, &name, t, levels::layout_of(level).filter(|l| *l != Layout::Tiered), users)?;
                 shape_checks(&name, &cfg)?;
@@ -7587,7 +7606,12 @@ pub mod sizing {
         };
         // (experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix, which penguin holds as released (`dynamic::experts::F8`):
         // each expert's matrix the FP8 format's share of its bytes as stored, a byte a weight, and its scales, an fp32 a block; not a bf16 matrix's)
-        let as_stored = stored_f8_stacks(&d, &packs);
+        let mut as_stored = stored_f8_stacks(&d, &packs);
+        // (and the matrices held at a GGUF file's own size: src/gguf_held.rs)
+        let gguf = crate::gguf_held::of(Path::new(levels::split_tag(model).0)).filter(|_| packed.is_none() && crate::gguf_held::lossless(layout));
+        if let Some(h) = &gguf {
+            as_stored.extend(h.packs(&packs));
+        }
         // (the matrices the packer packs, which come first in the items: a layer in the computer's memory keeps those there)
         let packable: Vec<bool> = packs.iter().map(Pack35::packable).collect();
         // (none there at a lossless level of a layer's matrices released in FP8, read from the release: the loader refuses them, src/dense_ram.rs
@@ -7719,7 +7743,9 @@ pub mod sizing {
             }
             Some(h) => {
                 let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
-                let items = packed_items(packs, kept, packed, &part_at)?;
+                let held = gguf.as_ref().map(|h| h.packs(&packs)).unwrap_or_default();
+                let mut items = packed_items(packs, kept, packed, &part_at)?;
+                items.iter_mut().for_each(|x| x.1 = held.get(&x.0).copied().unwrap_or(x.1));
                 let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk);
                 let (per_token, last, zero) = keys(&h);
                 Some(Ok(HeadOf {
@@ -10267,6 +10293,10 @@ pub mod sizing {
         let (family, route) = (row.name, row.route);
         // (the tables its description reads on the host take none of the GPUs' memory: their bytes are the computer's, the checkpoint's files mapped)
         let (table, tables) = crate::dynamic::tables::off_gpu(table, c);
+        // (the matrices held at a GGUF file's own size, at it: src/gguf_held.rs; `cached`: where the expert cache holds the experts, which it holds decoded)
+        let gguf = dir.and_then(crate::gguf_held::of);
+        let cached = gguf.as_ref().map_or_else(|| table.clone(), |h| h.table(&table, false));
+        let table = gguf.as_ref().map_or(table, |h| h.table(&cached, true));
         let table = &table;
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
@@ -10390,6 +10420,9 @@ pub mod sizing {
             _ => None,
         };
         let across = across && !hb && !release_cached;
+        if let Some(d) = dir.filter(|_| across) {
+            crate::gguf_held::whole_only(d).map_err(cannot)?;
+        }
         // (one sequence's bytes on each GPU of a group: its heads' part of an attention's cache where the heads share out among them, the rest whole, as the
         // loader makes them (`heads::by_heads`))
         let tp_rooms = if across {
@@ -10431,9 +10464,9 @@ pub mod sizing {
         let source = if let Some(dir) = hb_dir.filter(|_| cut.is_none() && !chosen) {
             Some(hb_dir_experts(dir, c, nl, hbm)?)
         } else if release_cached {
-            Some(release_experts(table, c, nl, hbm)?)
+            Some(release_experts(&cached, c, nl, hbm)?)
         } else if let Some(tags) = packed.filter(|_| !across) {
-            Some(packed_experts(table, c, nl, hbm, 1, tags)?)
+            Some(packed_experts(&cached, c, nl, hbm, 1, tags)?)
         } else {
             None
         }
@@ -10750,6 +10783,7 @@ pub mod sizing {
                 max_pos: 40960,
                 tie: false,
                 eos: vec![],
+                held: None,
             }
         }
 

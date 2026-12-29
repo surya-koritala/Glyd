@@ -1766,6 +1766,7 @@ mod tests {
             max_pos: 131072,
             tie: false,
             eos: vec![2],
+            held: None,
         };
         let plan = crate::plan::sizing::kv_per_token(&cfg, false) as f64;
         let per = cfg.kv_heads * cfg.head_dim * 2 * BLOCK;

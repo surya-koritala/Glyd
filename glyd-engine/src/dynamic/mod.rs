@@ -2124,6 +2124,9 @@ fn load_part(
     };
     // (every layer across a group of GPUs: this GPU's slice of the rows of a matrix a product multiplies by, packed here; the embedding, read by row, whole)
     let sl = if placing.across && v7.is_none() { tp::slicer() } else { None };
+    if sl.is_some() {
+        crate::gguf_held::whole_only(dir)?;
+    }
     if sl.is_some() && placing.ram.count() > 0 {
         return err(format!("{}: dense layers in the computer's memory: a stage on one GPU, not sliced across GPUs", d.family));
     }
