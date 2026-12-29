@@ -240,7 +240,7 @@ fn an_mlx_checkpoint_reads_pictures_as_its_release_does() {
     for case in crate::logits::SEEING {
         let Ok(release) = eyed(case) else { continue };
         let src = root.join(case);
-        if !mlx_form(&release.dir, &src, &|_| true) {
+        if !mlx_form(&release.dir, &src, &|_| true).unwrap() {
             continue;
         }
         let quiet = |_: &str| ();

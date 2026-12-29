@@ -2578,7 +2578,6 @@ fn resolve_model(a: &mut Args, plan: bool) -> Option<i32> {
 }
 
 /// Whether a release's tensor is none of its text model's (`model.language_model.`, `lm_head`).
-#[cfg(test)]
 fn beside_text(name: &str) -> bool {
     !name.starts_with("model.language_model.") && !name.starts_with("lm_head.")
 }
@@ -2586,18 +2585,23 @@ fn beside_text(name: &str) -> bool {
 /// The release in `dir` as mlx-vlm converts it, in `out`: its names (`mlx_layout`), its convolutions' channels last, the norms of `MLX_ONE_PLUS` with their one, and
 /// the text model's products at 4 bits in groups of 64, each scale a power of two, so that a code's value is one of 16 bits. The tower's tensors `keep` takes
 /// alone. False where the release does not name its text model `model.language_model`: mlx-vlm's names of it are not known here.
-#[cfg(test)]
-pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> bool {
-    let ck = Checkpoint::open(dir).unwrap();
+/// What the checks of an MLX checkpoint's images run on (`logitsmodel CASE DIR --servable --mlx OUT`): no release is converted by it.
+pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> crate::ffi::Result<bool> {
+    use crate::ffi::Error;
+    let io = |e: std::io::Error| Error(format!("{}: {e}", dir.display()));
+    let ck = Checkpoint::open(dir).map_err(io)?;
     if !ck.names().any(|n| n.starts_with("model.language_model.layers.")) {
-        return false;
+        return Ok(false);
     }
-    let mut c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let mut c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(io)?).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
     let text = c["text_config"]["model_type"].as_str().or(c["model_type"].as_str()).unwrap_or("").to_string();
     let mut files: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
     for n in ck.names() {
-        let (t, bytes) = (ck.get(n).unwrap().1, ck.read(n).unwrap());
-        let dtype = ["BF16", "F32", "F16"].into_iter().find(|d| *d == t.dtype).unwrap_or_else(|| panic!("{n}: {}", t.dtype));
+        let Some((_, t)) = ck.get(n) else { continue };
+        let bytes = ck.read(n).map_err(io)?;
+        let other = || Error(format!("{n}: stored as {}, where the form holds floats", t.dtype));
+        let dtype = ["BF16", "F32", "F16"].into_iter().find(|d| *d == t.dtype).ok_or_else(other)?;
         if beside_text(n) {
             if !keep(n) {
                 continue;
@@ -2617,7 +2621,7 @@ pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> b
             continue;
         }
         let to = n.strip_prefix("model.language_model.").map_or_else(|| format!("language_model.{n}"), |r| format!("language_model.model.{r}"));
-        let v = floats(dtype, &bytes).unwrap();
+        let v = floats(dtype, &bytes).ok_or_else(other)?;
         let one = MLX_ONE_PLUS.contains(&text.as_str()) && MLX_ONE_PLUS_NORMS.iter().any(|s| n.ends_with(s));
         match &t.shape[..] {
             [rows, cols] if n.ends_with("_proj.weight") && cols % 64 == 0 => {
@@ -2633,7 +2637,7 @@ pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> b
                         q(p[0]) | q(p[1]) << 4
                     }));
                 }
-                let x = to.strip_suffix(".weight").unwrap();
+                let x = to.trim_end_matches(".weight");
                 let (rows, groups) = (rows as u64, cols as u64 / 64);
                 files.push((format!("{x}.scales"), "BF16", vec![rows, groups], scales));
                 files.push((format!("{x}.biases"), "BF16", vec![rows, groups], biases));
@@ -2644,19 +2648,19 @@ pub(crate) fn mlx_form(dir: &Path, out: &Path, keep: &dyn Fn(&str) -> bool) -> b
             shape => files.push((to, dtype, shape.to_vec(), bytes)),
         }
     }
-    std::fs::create_dir_all(out).unwrap();
+    std::fs::create_dir_all(out).map_err(io)?;
     let list: Vec<_> = files.iter().map(|(n, t, s, b)| (n.as_str(), *t, s.clone(), &b[..])).collect();
-    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "mlx".to_string())], &list).unwrap();
+    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "mlx".to_string())], &list)?;
     c["quantization"] = serde_json::json!({"group_size": 64, "bits": 4, "mode": "affine"});
     c["quantization_config"] = c["quantization"].clone();
-    std::fs::write(out.join("config.json"), c.to_string()).unwrap();
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
+    std::fs::write(out.join("config.json"), c.to_string()).map_err(io)?;
+    for e in std::fs::read_dir(dir).map_err(io)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if kept(&name, 0) {
-            std::fs::copy(e.path(), out.join(&name)).unwrap();
+            std::fs::copy(e.path(), out.join(&name)).map_err(io)?;
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -4113,7 +4117,7 @@ mod tests {
         for case in crate::logits::SEEING {
             let (dir, src) = (root.join(case), root.join(format!("{case}-mlx")));
             crate::logits::seeing(case, &dir).unwrap();
-            if !mlx_form(&dir, &src, &|_| true) {
+            if !mlx_form(&dir, &src, &|_| true).unwrap() {
                 std::fs::remove_dir_all(&dir).unwrap();
                 continue;
             }
@@ -4141,7 +4145,7 @@ mod tests {
         assert!(ran.contains(&"minicpm-v") && ran.len() > 3, "{ran:?}");
         let (dir, src) = (root.join("one"), root.join("less"));
         crate::logits::seeing("minicpm-v", &dir).unwrap();
-        assert!(mlx_form(&dir, &src, &|n| !n.ends_with("position_embedding.weight")));
+        assert!(mlx_form(&dir, &src, &|n| !n.ends_with("position_embedding.weight")).unwrap());
         let l = read_dir(&src, "less").unwrap().unwrap().layout.unwrap();
         assert!(l.towers.contains(&"vision_tower".to_string()) && l.turned.is_empty(), "{:?}", l.towers);
         assert_eq!(channels_first(&[8, 14, 14, 3]), Some(vec![8, 3, 14, 14]));
