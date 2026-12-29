@@ -287,6 +287,27 @@ pub(crate) fn clip(h: &crate::audio::Hearing, s: &crate::tools::Sound, m: &Media
     read(&BUDGET, (kind, key), bytes, cost, |b| h.clip(b))
 }
 
+/// Room in the server's budget for a file that is decoded outside an item of a prompt (a transcription's upload: `listen::decode`).
+pub(crate) struct Room(Permit);
+
+/// Room for `bytes`, as an item of the request this thread answers.
+pub(crate) fn room(bytes: usize) -> Result<Room> {
+    let (client, mine) = SCOPE.with(|s| s.borrow().as_ref().map_or((0, 0), |s| (s.client, s.held.iter().map(|p| p.bytes).sum::<usize>())));
+    BUDGET.take(client, bytes, mine, Instant::now() + WAIT, &stop_asked).map(Room)
+}
+
+impl Room {
+    /// The file is decoded, and `kept` bytes of it are held until the request has been answered.
+    pub(crate) fn keep(mut self, kept: usize) {
+        self.0.decoded(kept);
+        SCOPE.with(|s| {
+            if let Some(s) = s.borrow_mut().as_mut() {
+                s.held.push(self.0);
+            }
+        });
+    }
+}
+
 /// A media item read once for its request: the one its request read already where it has (the same kind and URL or data), else its bytes from
 /// `bytes`, its room in `budget` for what `cost` says its decoding holds, and `decode`d; what it keeps is held until the request's scope ends (at once
 /// outside one).

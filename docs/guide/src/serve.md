@@ -94,6 +94,7 @@ change, with no restart and no reply cut. A certificate that has expired, or a k
 | `POST /v1/completions` | A plain completion; `suffix` makes it fill in the middle for a model that has the tokens. |
 | `POST /v1/responses` | OpenAI's Responses API. Finished responses are kept in memory (bounded: `--responses-store`), so `previous_response_id` goes on from one and `GET`, `DELETE /v1/responses/ID` read and drop it. |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's Messages API, for the Anthropic SDKs and Claude Code: thinking blocks, tools, streaming. |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | The text of a file of speech, for a model that reads audio (below). |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version` | Ollama's API, for programs that talk to Ollama. `--ollama-port N` listens on Ollama's port too, where it is free. |
 | `GET /v1/models`, `/v1/models/ID` | The one model. `id` is the name you started it with. |
 | `POST /v1/glyd/tokenize`, `/v1/glyd/detokenize` | A request's prompt counted and, with `"return_tokens": true`, its token ids and a chat's rendered text; ids back to text. Nothing runs. Also at `/tokenize`, `/detokenize` and `/apply-template`. |
@@ -120,6 +121,17 @@ request that does not ask for it. To bound it, send `"thinking_token_budget": 25
 
 Errors are OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`. A prompt past the context is 400 with the code
 `context_length_exceeded`; a wrong key is 401 `invalid_api_key`.
+
+### Speech to text
+
+A model that reads audio (the Muse Spark family) writes down a file of speech of up to ten minutes, where an OpenAI client asks for it:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/audio/transcriptions -F file=@talk.mp3 -F language=en
+```
+
+WAV, FLAC, MP3, Ogg, M4A and AAC files are read. `/v1/audio/translations` writes the same in English. A model that reads no audio refuses the request and says
+what to serve. These routes have not been run with a release on a GPU yet; [the API reference](api.md) has their fields and bounds (Speech to text).
 
 ## The full reference
 
