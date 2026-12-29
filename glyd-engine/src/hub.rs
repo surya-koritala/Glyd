@@ -317,6 +317,12 @@ pub fn disk_free(_path: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 pub fn disk_free(path: &Path) -> Option<u64> {
+    drive(path).map(|(free, _)| free)
+}
+
+/// The free bytes and the size of the drive that holds `path`.
+#[cfg(windows)]
+pub fn drive(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -325,7 +331,7 @@ pub fn disk_free(path: &Path) -> Option<u64> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
     // SAFETY: a NUL-ended UTF-16 path and three u64s the call writes (ULARGE_INTEGER is a u64).
-    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0).then_some(free)
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0).then_some((free, total))
 }
 
 #[cfg(target_os = "linux")]

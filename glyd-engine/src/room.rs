@@ -178,6 +178,96 @@ pub fn reach(ram: u64, limit: u64, file: PageFile) -> Option<u64> {
     }
 }
 
+/// Windows' memory for programs as a plan is held against it before anything is downloaded or loaded (`glyd fit`, the model that is offered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Programs {
+    /// The computer's RAM, the bound on what programs commit now, and what is free of it.
+    pub ram: u64,
+    pub limit: u64,
+    pub left: u64,
+    /// How the page file is set; None: not read.
+    pub file: Option<PageFile>,
+    /// The free bytes and the size of the drive the page file is on; None: not read.
+    pub drive: Option<(u64, u64)>,
+}
+
+/// What Windows leaves free of a drive as its page file grows.
+const DRIVE_KEEPS: u64 = 1 << 30;
+
+impl Programs {
+    /// The most that can be free for one more program, with the page file as large as it can become. Where Windows sets the size that is, as Microsoft documents it,
+    /// three times the RAM or 4 GiB, whichever is more, and no more than an eighth of the drive; what is not read counts as no growth.
+    pub fn most(&self) -> u64 {
+        let now = self.limit.saturating_sub(self.ram);
+        let grows = match (self.file, self.drive) {
+            (Some(PageFile::Managed), Some((free, all))) => {
+                self.ram.saturating_mul(3).max(4 << 30).min(all / 8).saturating_sub(now).min(free.saturating_sub(DRIVE_KEEPS))
+            }
+            (Some(PageFile::Managed), None) | (None, _) => 0,
+            (Some(file), _) => reach(self.ram, self.limit, file).map_or(0, |most| most - self.limit),
+        };
+        self.left.saturating_add(grows)
+    }
+
+    /// `need` bytes against it, as `glyd fit --json` has them: what is free, the most there can be, what the page file has to grow by for them, and what is
+    /// missing even then (0: nothing).
+    pub fn json(&self, need: u64) -> serde_json::Value {
+        let most = self.most();
+        serde_json::json!({
+            "needs_bytes": need, "free_bytes": self.left, "most_bytes": most,
+            "grows_bytes": need.min(most).saturating_sub(self.left), "missing_bytes": need.saturating_sub(most),
+        })
+    }
+
+    /// `glyd fit`'s line of a load that takes `need` bytes of it.
+    pub fn line(&self, need: u64) -> String {
+        let most = self.most();
+        let then = match () {
+            _ if need <= self.left => "free now".to_string(),
+            _ if need <= most => format!("free now; Windows has to make its page file larger by {} first, which a load waits for", gb(need - self.left)),
+            _ => format!(
+                "free now and {} at the most, {} too little: the load is refused where no more comes. {PAGE_FILE_FIX}",
+                gb(most),
+                gb((need - most).max(STEP))
+            ),
+        };
+        format!("Windows' memory for programs (RAM and page file together; what is on the graphics card counts there too): the load takes about {}, with {} {then}.\n", gb(need), gb(self.left))
+    }
+}
+
+/// What the load of `plan` commits on this computer, and Windows' memory for programs as it is now. `main`: the GPU of a plan that is on one, with the bytes the plan
+/// takes to be free there: what they are more than what is free now (a model that is unloaded first) counts as free here too. None: no GPU of the plan is under
+/// WDDM, or the system does not say.
+pub fn of_a_plan(plan: &LoadPlan, main: Option<(i32, u64)>) -> Option<(u64, Programs)> {
+    #[cfg(windows)]
+    {
+        let one: Vec<i32> = main.iter().map(|m| m.0).collect();
+        let devices = plan.spread.as_ref().map_or(&one, |s| &s.devices);
+        let wddm: Vec<bool> = devices.iter().map(|&d| crate::dev::Dev::wddm(d)).collect();
+        let need = needs(plan, &wddm);
+        if need == 0 {
+            return None;
+        }
+        let (limit, left) = crate::os::commit()?;
+        let first = std::env::var_os(crate::service::PLAN_ROOM).and(main);
+        let unloaded = first.and_then(|(d, free)| Some(free.saturating_sub(crate::dev::Dev::probe(d).ok()?.free))).unwrap_or(0);
+        let drive = format!("{}\\", std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
+        let programs = Programs {
+            ram: crate::os::win::memory()?.0,
+            limit,
+            left: left.saturating_add(unloaded).min(limit),
+            file: crate::os::page_files().map(|l| page_file(&l)),
+            drive: crate::hub::drive(std::path::Path::new(&drive)),
+        };
+        Some((need, programs))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (plan, main);
+        None
+    }
+}
+
 /// `glyd doctor`'s words on Windows: the bound, what is free of it and how the page file is set (`file`; None: not read); and whether the page file is too
 /// small for a model that fills the graphics card of `card` bytes (0: none is under WDDM).
 pub fn words(ram: u64, (limit, left): (u64, u64), file: Option<PageFile>, card: u64) -> (String, bool) {
@@ -375,6 +465,40 @@ mod tests {
         assert_eq!((of(&[]), of(&[""])), (PageFile::None, PageFile::None));
         assert_eq!(reach(16 * GIB, 18 * GIB, PageFile::Fixed(4 * GIB)), Some(20 * GIB));
         assert_eq!(reach(16 * GIB, 18 * GIB, PageFile::Managed), None);
+    }
+
+    /// A model is held against what Windows can give before it is loaded: what is free, what the page file can grow by, and what is missing even so.
+    #[test]
+    fn a_plan_is_held_against_the_most_there_can_be() {
+        // 16 GiB of RAM with a page file of 2 GiB, 14 free of the 18
+        let of = |file, drive| Programs { ram: 16 * GIB, limit: 18 * GIB, left: 14 * GIB, file, drive };
+        let managed = |free: u64, all: u64| of(Some(PageFile::Managed), Some((free * GIB, all * GIB))).most() / GIB;
+        // (three times the RAM on a large drive; an eighth of a smaller one; what the drive has free, less what is kept of it; a page file at its most already)
+        assert_eq!((managed(400, 1000), managed(200, 240), managed(11, 1000), managed(5, 8), managed(0, 1000)), (60, 42, 24, 14, 14));
+        assert_eq!(of(Some(PageFile::Fixed(4 * GIB)), None).most(), 16 * GIB);
+        // (one set smaller than it is now, none, and what is not read: no growth is counted on)
+        for (file, drive) in [(Some(PageFile::Fixed(GIB)), None), (Some(PageFile::None), None), (Some(PageFile::Managed), None), (None, Some((GIB, GIB)))] {
+            assert_eq!(of(file, drive).most(), 14 * GIB, "{file:?}");
+        }
+        let fixed = of(Some(PageFile::Fixed(4 * GIB)), None);
+        let said = |need: u64| {
+            let (v, line) = (fixed.json(need), fixed.line(need));
+            assert!(line.ends_with(".\n") && line.lines().count() == 1 && !line.contains("  "), "{line}");
+            assert_eq!([&v["needs_bytes"], &v["free_bytes"], &v["most_bytes"]].map(|b| b.as_u64().unwrap()), [need, 14 * GIB, 16 * GIB]);
+            (v["grows_bytes"].as_u64().unwrap() / GIB, v["missing_bytes"].as_u64().unwrap() / GIB, line)
+        };
+        let (there, grows, short) = (said(14 * GIB), said(16 * GIB), said(19 * GIB));
+        assert_eq!([(there.0, there.1), (grows.0, grows.1), (short.0, short.1)], [(0, 0), (2, 0), (2, 3)]);
+        assert!(!there.2.contains("page file larger") && !there.2.contains("refused"), "{}", there.2);
+        assert!(grows.2.contains("larger by 2.1 GB") && !grows.2.contains("refused"), "{}", grows.2);
+        assert!(short.2.contains("3.2 GB too little") && short.2.contains("refused") && short.2.contains(PAGE_FILE_FIX), "{}", short.2);
+    }
+
+    /// A GPU that is not under WDDM, and another system than Windows: nothing is said of a plan.
+    #[cfg(not(windows))]
+    #[test]
+    fn nothing_is_said_of_a_plan_off_windows() {
+        assert_eq!(of_a_plan(&plan(), Some((0, 24 * GIB))), None);
     }
 
     /// The doctor's words: too small only where the most is known and a model that fills the card is past it.

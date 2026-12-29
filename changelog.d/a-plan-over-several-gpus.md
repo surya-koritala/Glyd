@@ -1,0 +1,2 @@
+- `glyd fit`, `glyd run` and `glyd serve` plan a model cut over several GPUs with what each GPU holds: the room an image takes is kept on the first GPU alone, and matrices that go with a layer on the GPU
+  of that layer. The embedding is counted with the first GPU and the head with the last, an embedding that is the head too with both. A model that reads images, or one with gated mixes, has more room on the GPUs after the first.
