@@ -5082,6 +5082,10 @@ pub struct FitReport {
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
+    fleet::flags_check(a)?;
+    if a.has("fleet") {
+        return fleet::fleet(a);
+    }
     let r = fit_report(a)?;
     if a.has("json") {
         println!("{}", r.json);
@@ -5408,6 +5412,8 @@ fn index_total(model: &str) -> Option<f64> {
 
 /// The loaders' sizing (P2f): the plan `run`, `serve`, `preflight` and `fit` load and print.
 pub mod metal_cluster;
+
+mod fleet;
 
 pub mod sizing {
     use super::{reserve_of, Head, HeadPlan, Kind, LoadPlan, Target, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};

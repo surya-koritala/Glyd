@@ -357,7 +357,7 @@ room first. A sliding window's count is a floor, never more than can run. `/metr
 same as `glyd_capacity_sequences{tokens}`.
 
 `capacity.profile` is what a step costs on this server and model, fitted from its own steps (Dynamo's planner fits a forward pass's time to its load the
-same way), for a planner that sizes a fleet (#599) or a token-level front end (#260):
+same way), for a planner that sizes a fleet (`glyd fit --fleet --measured NAME=http://HOST:PORT` reads it) or a token-level front end (#260):
 
 ```json
 "profile": {"decode_steps": 812, "decode_step_ms": {"base": 9.8, "per_row": 0.41, "per_1k_kv_tokens": 0.07},

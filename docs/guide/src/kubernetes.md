@@ -128,6 +128,9 @@ helm upgrade granite deploy/helm/glyd -n llm --reuse-values \
   needs Kubernetes with the HPA's configurable tolerance).
 - The targets are a replica's load you will carry before adding one; they depend on the model and the GPU: raise the load on one replica and read the
   dashboard's queue and time to a first token to find where a replica stops keeping up.
+- `glyd fit MODEL --fleet ... --write-values FILE` works the count out from a workload and targets, from a replica you measured or from what the planner's runs cover, and writes
+  `replicas`, `minReplicas: 1`, `maxReplicas` and the targets `requestsInFlight` and `ttftP90Seconds` for `helm -f FILE`
+  ([How many replicas a workload needs](first-run.md#how-many-replicas-a-workload-needs)). `autoscaling.enabled` stays yours to set.
 
 ### Scale to zero
 
