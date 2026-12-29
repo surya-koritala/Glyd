@@ -5436,8 +5436,8 @@ pub mod sizing {
         (0..cfg.layers).map(|l| held_for(layout, layer, cfg.held.as_ref().and_then(|h| h.layers.get(l).copied()))).collect()
     }
 
-    /// `packed` bytes of matrices in `layout`, those of `held` (their bytes in bf16, and on the GPU) at a GGUF file's own size in the place of the layout's
-    /// (src/gguf_held.rs: at a lossless level).
+    /// `packed` bytes of matrices in `layout`, those of `held` (their bytes in bf16, and on the GPU) at a GGUF file's or an FP4 release's own size in the place of
+    /// the layout's (src/gguf_held.rs, src/fp4_held.rs: at a lossless level).
     fn held_for(layout: Layout, packed: u64, held: Option<(u64, u64)>) -> u64 {
         match held.filter(|_| crate::gguf_held::lossless(layout)) {
             Some((bf16, bytes)) => packed.saturating_sub((bf16 as f64 * bits(layout) / 16.0) as u64) + bytes,
@@ -5445,13 +5445,18 @@ pub mod sizing {
         }
     }
 
-    /// What of the plain dense model `model` (its config.json `c`) is held at its GGUF file's own size, for `Config::held`.
+    /// What of the plain dense model `model` (its config.json `c`) is held at its GGUF file's or its FP4 release's own size, for `Config::held`.
     pub(crate) fn dense_held(model: &str, c: &ModelConfig) -> Option<crate::gguf_held::Sizes> {
-        let held = crate::gguf_held::of(Path::new(levels::split_tag(model).0))?;
+        let dir = Path::new(levels::split_tag(model).0);
+        let (gguf, fp4) = (crate::gguf_held::of(dir), crate::fp4_held::of(dir));
+        if gguf.is_none() && fp4.is_none() {
+            return None;
+        }
         let d = crate::runtime::describe::describe_config(c).ok()?;
         let nl = c.layers().unwrap_or(0);
         let low = crate::dynamic::split::lowered_described(&d, nl, c.shared.max_position_embeddings?).ok()?;
-        Some(held.sizes(&crate::pack::described(&d, &low).ok()?.0, nl))
+        let packs = crate::pack::described(&d, &low).ok()?.0;
+        gguf.map(|h| h.sizes(&packs, nl)).or_else(|| fp4.map(|h| h.sizes(&packs, nl)))
     }
 
     /// A token's keys and values in the executor's cache, all layers: bf16, or in its 12-bit lossless pages (`twelve`) where they take the layers' heads
@@ -7700,6 +7705,11 @@ pub mod sizing {
         if let Some(h) = &gguf {
             as_stored.extend(h.packs(&packs));
         }
+        // (and the matrices held at the release's own size, FP4: src/fp4_held.rs)
+        let fp4 = crate::fp4_held::of(Path::new(levels::split_tag(model).0)).filter(|_| packed.is_none() && crate::fp4_held::lossless(layout));
+        if let Some(h) = &fp4 {
+            as_stored.extend(h.packs(&packs));
+        }
         // (the matrices the packer packs, which come first in the items: a layer in the computer's memory keeps those there)
         let packable: Vec<bool> = packs.iter().map(Pack35::packable).collect();
         // (none there at a lossless level of a layer's matrices released in FP8, read from the release: the loader refuses them, src/dense_ram.rs
@@ -7833,7 +7843,7 @@ pub mod sizing {
             }
             Some(h) => {
                 let (packs, kept) = crate::pack::described_head(&d).map_err(refuse)?;
-                let held = gguf.as_ref().map(|h| h.packs(&packs)).unwrap_or_default();
+                let held = gguf.as_ref().map(|h| h.packs(&packs)).or_else(|| fp4.as_ref().map(|h| h.packs(&packs))).unwrap_or_default();
                 let mut items = packed_items(packs, kept, packed, &part_at)?;
                 items.iter_mut().for_each(|x| x.1 = held.get(&x.0).copied().unwrap_or(x.1));
                 let room = crate::dynamic::HeadRoom::of(&h, &low, lossy.chunk);
@@ -10431,10 +10441,22 @@ pub mod sizing {
         let (family, route) = (row.name, row.route);
         // (the tables its description reads on the host take none of the GPUs' memory: their bytes are the computer's, the checkpoint's files mapped)
         let (table, tables) = crate::dynamic::tables::off_gpu(table, c);
-        // (the matrices held at a GGUF file's own size, at it: src/gguf_held.rs; `cached`: where the expert cache holds the experts, which it holds decoded)
-        let gguf = dir.and_then(crate::gguf_held::of);
-        let cached = gguf.as_ref().map_or_else(|| table.clone(), |h| h.table(&table, false));
-        let table = gguf.as_ref().map_or(table, |h| h.table(&cached, true));
+        // (the matrices held at a GGUF file's own size or an FP4 release's, at it: src/gguf_held.rs, src/fp4_held.rs; `cached`: where the expert cache holds the
+        // experts, which it holds decoded)
+        let (gguf, fp4) = (dir.and_then(crate::gguf_held::of), dir.and_then(crate::fp4_held::of));
+        let (cached, table) = match (&gguf, &fp4) {
+            (Some(h), _) => {
+                let cached = h.table(&table, false);
+                let whole = h.table(&cached, true);
+                (cached, whole)
+            }
+            (None, Some(h)) => {
+                let cached = h.table(&table, false);
+                let whole = h.table(&cached, true);
+                (cached, whole)
+            }
+            (None, None) => (table.clone(), table),
+        };
         let table = &table;
         let nl = c.layers().unwrap_or(0);
         // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
@@ -10587,6 +10609,7 @@ pub mod sizing {
         let across = across && !hb && !release_cached;
         if let Some(d) = dir.filter(|_| across) {
             crate::gguf_held::whole_only(d).map_err(cannot)?;
+            crate::fp4_held::whole_only(d).map_err(cannot)?;
         }
         // (one sequence's bytes on each GPU of a group: its heads' part of an attention's cache where the heads share out among them, the rest whole, as the
         // loader makes them (`heads::by_heads`))

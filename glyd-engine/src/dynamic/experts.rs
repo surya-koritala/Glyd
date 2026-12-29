@@ -1196,6 +1196,12 @@ impl Stacked<'_> {
                 return Ok(p);
             }
         }
+        // (NVFP4 and MXFP4 matrices held as released, where the run asks for it: src/fp4_held.rs)
+        if let Some(m) = self.members(ck, experts, rows).filter(|_| crate::fp4_held::any()) {
+            if let Some(p) = crate::fp4_held::packed(&ck.dir, &m, experts * rows, cols, level)? {
+                return Ok(p);
+            }
+        }
         if level == Layout::Tiered {
             let h = self.histogram(ck, experts, (rows, cols))?;
             let t = self.tiered(ck, experts, &h)?;
@@ -1657,6 +1663,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         };
         if across.is_some() {
             crate::gguf_held::whole_only(&ck.dir)?;
+            crate::fp4_held::whole_only(&ck.dir)?;
         }
         let sliced = across.is_some() && unit(&up, paired)? && unit(&down, false)?;
         let stack = |s: &Stacked, pairs: bool| -> Result<ExpertStack> {

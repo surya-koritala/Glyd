@@ -1772,6 +1772,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "mix_many.cu"  // the same mix for a pass of many rows, its inject product in the launch of the up product (after mix_parts.cu: its tiles)
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows
 #include "fold.cu"  // R17: the GPU library's kernels the engine runs from its own fatbin (gpu/glyd_gpu_kernels.h, the library's own source)
+#include "fp4_blocks.cu"  // a release's NVFP4 and MXFP4 matrices as released, on consumer Blackwell alone (after fold.cu: the library's activations)
 #include "tile.cu"  // the same layouts' products for 17 to 64 rows, cut over all processors (after fold.cu: the library's layouts and its tensor-core instructions)
 #include "few_rows.cu"  // the products of 1 to 16 rows by the large matrices on Hopper, by 128 columns a stage (after tile.cu: its unpacking of the weights)
 #include "whole_rows.cu"  // the same layouts' products for 1 to 16 rows by the smaller matrices, a block a few outputs and all their columns (after tile.cu: its unpacking)

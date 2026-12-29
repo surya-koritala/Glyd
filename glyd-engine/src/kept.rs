@@ -81,6 +81,10 @@ pub(crate) fn name(dir: &Path, what: impl FnOnce() -> String) -> String {
     if !what.is_empty() && crate::gguf_held::of(dir).is_some() {
         what.push_str(" gguf");
     }
+    // (a matrix held at its release's own size, FP4, is another pack than the decoded one)
+    if !what.is_empty() && crate::fp4_held::of(dir).is_some() {
+        what.push_str(" fp4");
+    }
     // (a stack of experts by all its tensors' names is long)
     match what.len() {
         0..=200 => what,

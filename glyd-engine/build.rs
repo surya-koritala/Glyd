@@ -267,6 +267,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(no_kernels)");
     println!("cargo::rustc-check-cfg=cfg(kernels12)");
     println!("cargo::rustc-check-cfg=cfg(tensor_map_128)");
+    println!("cargo::rustc-check-cfg=cfg(fp4_blocks)");
     println!("cargo:rerun-if-env-changed=NVCC12");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_FATBIN_CACHE");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_NVCC_THREADS");
@@ -467,7 +468,7 @@ fn main() {
         let wanted12: Vec<&str> = archs.split_whitespace().filter(|a| !CUDA13_ONLY.contains(&a.trim_end_matches(|c| c == 'a' || c == 'f'))).collect();
         // (Blackwell's code needs CUDA 12.8: the build refuses an older one, as the CUDA 13 build refuses an nvcc without it)
         let archs12: Vec<&str> =
-            wanted12.iter().copied().filter(|a| known12.lines().any(|l| l.trim() == format!("compute_{}", a.trim_end_matches('a')))).collect(); // (nvcc lists compute_90, and takes 90a)
+            wanted12.iter().copied().filter(|a| known12.lines().any(|l| l.trim() == format!("compute_{}", a.trim_end_matches(['a', 'f'])))).collect(); // (nvcc lists compute_90, and takes 90a)
         if release && archs12.len() != wanted12.len() {
             panic!(
                 "GLYD_ENGINE_RELEASE=1: NVCC12 has no compute_{{{}}}: a release build needs CUDA 12.8 or newer",
@@ -486,6 +487,11 @@ fn main() {
         println!("cargo:rustc-cfg=kernels12");
     }
     packages.extend(amd);
+    // (the block-scaled FP4 instruction is the consumer Blackwell family's own target's, not sm_120's: kernels/fp4_blocks.cu. In every package of that generation, or in none)
+    let mut twelve = packages.iter().filter(|b| !b.amd).flat_map(|b| &b.archs).filter(|a| matches!(number(a), 120 | 121)).peekable();
+    if twelve.peek().is_some() && twelve.all(|a| a.ends_with('f')) {
+        println!("cargo:rustc-cfg=fp4_blocks");
+    }
     write_packages(&out_dir, &packages, core);
     // the machine code the binary carries, which the refusal of a GPU it has no code for says
     println!("cargo:rustc-env=GLYD_ENGINE_SASS={}", archs.split_whitespace().map(|a| format!("sm_{a}")).collect::<Vec<_>>().join(" "));

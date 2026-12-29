@@ -32,7 +32,7 @@ pub struct Config {
     pub max_pos: usize,
     pub tie: bool,
     pub eos: Vec<i64>,
-    /// What of its matrices is held at a GGUF file's own size (src/gguf_held.rs), which its sizes count.
+    /// What of its matrices is held at a GGUF file's own size (src/gguf_held.rs) or at the release's own, FP4 (src/fp4_held.rs), which its sizes count.
     pub(crate) held: Option<crate::gguf_held::Sizes>,
 }
 
@@ -404,6 +404,10 @@ pub(crate) fn pack_item_map(ck: &Checkpoint, it: &Item, layout: Layout, transfor
 pub(crate) fn pack_item_as(ck: &Checkpoint, it: &Item, layout: Layout, stored: &crate::formats::Stored) -> Result<Packed> {
     // (a GGUF file's blocks held at their own size, where the run asks for it: src/gguf_held.rs)
     if let Some(p) = crate::gguf_held::packed(&ck.dir, &it.members, it.rows, it.cols, layout)? {
+        return Ok(p);
+    }
+    // (NVFP4 and MXFP4 matrices held as released, where the run asks for it: src/fp4_held.rs)
+    if let Some(p) = crate::fp4_held::packed(&ck.dir, &it.members, it.rows, it.cols, layout)? {
         return Ok(p);
     }
     pack_words(&item_words_as(ck, it, stored)?, it.rows, it.cols, layout, &it.members.join(" + "))
@@ -1084,6 +1088,7 @@ impl PackBuf {
                 unpack_tiered(&Tiered { rows, cols, data, blocks: b1, block_base: i32s(&b2), tiers }, &mut out)
             }
             Words::Tiered { tiers, .. } if tiers[0] >> 24 == crate::fold::GGUF_TAG => crate::gguf_held::unpack(&data, &b1, rows, cols, &mut out),
+            Words::Tiered { tiers, .. } if tiers[0] >> 24 == crate::fold::FP4B_TAG => crate::fp4_held::unpack(tiers[1], (&data, &b1), (rows, cols), &mut out),
             Words::Tiered { tiers, .. } => return err(format!("a pack of layout tag {}: not a lossless layout's", tiers[0] >> 24)),
             Words::Twelve { sym, .. } => unpack_twelve(&Twelve { rows, cols, data, exc: i32s(&b1), exc_base: i32s(&b2), sym }, &mut out),
         };
