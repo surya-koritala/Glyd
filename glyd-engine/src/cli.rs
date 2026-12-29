@@ -3018,7 +3018,7 @@ fn plan_level(a: &Args, model: &str, layout: Layout, c: &ModelConfig, gen: Optio
     }
     let name = said_name(model);
     supported_in(&name, c)?;
-    let cfg = Config::of(c, "config.json", gen).map_err(cannot)?;
+    let cfg = Config { held: crate::plan::sizing::dense_held(model, c), ..Config::of(c, "config.json", gen).map_err(cannot)? };
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     let (_, _, p) = qwen3_plan(a, &cfg, &name, gpu, Some(layout).filter(|l| *l != Layout::Tiered), users)?;
     shape_checks(&name, &cfg)?;

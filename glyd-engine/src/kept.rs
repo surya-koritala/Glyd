@@ -76,7 +76,11 @@ pub(crate) fn name(dir: &Path, what: impl FnOnce() -> String) -> String {
     if model.is_none() || dir.canonicalize().ok() != *model {
         return String::new();
     }
-    let what = what();
+    let mut what = what();
+    // (a matrix held at its GGUF file's own size is another pack than the decoded one)
+    if !what.is_empty() && crate::gguf_held::of(dir).is_some() {
+        what.push_str(" gguf");
+    }
     // (a stack of experts by all its tensors' names is long)
     match what.len() {
         0..=200 => what,

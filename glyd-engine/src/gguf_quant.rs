@@ -98,7 +98,7 @@ fn half(b: &[u8], at: usize) -> f32 {
 }
 
 /// Value `i`'s four bits of a 32-value block's 16 bytes `q`: byte `i`'s low bits for the first 16 values, byte `i - 16`'s high bits for the others.
-fn nibble(q: &[u8], i: usize) -> u8 {
+pub(crate) fn nibble(q: &[u8], i: usize) -> u8 {
     if i < 16 {
         q[i] & 15
     } else {
@@ -180,7 +180,7 @@ fn q3_k(b: &[u8], out: &mut [f32]) {
 /// The 6-bit scale and offset of the 32 values `j` (of eight) of a Q4_K or Q5_K block, from its 12 bytes `s`: the first four have theirs whole in bytes
 /// `j` and `j + 4`; the others have their low four bits in byte `j + 4` (the scale's low, the offset's high) and their high two in the two bits bytes
 /// `j - 4` and `j` have left.
-fn scale_offset(s: &[u8], j: usize) -> (u8, u8) {
+pub(crate) fn scale_offset(s: &[u8], j: usize) -> (u8, u8) {
     if j < 4 {
         (s[j] & 63, s[j + 4] & 63)
     } else {
@@ -190,7 +190,7 @@ fn scale_offset(s: &[u8], j: usize) -> (u8, u8) {
 
 /// The four bits of value `i` in the 128 bytes `q` of a Q4_K or Q5_K block: each 64 values are 32 bytes, the first 32 values their low bits and the next
 /// 32 their high bits.
-fn paired(q: &[u8], i: usize) -> u8 {
+pub(crate) fn paired(q: &[u8], i: usize) -> u8 {
     let byte = q[i / 64 * 32 + i % 32];
     if i / 32 % 2 == 0 {
         byte & 15
@@ -217,19 +217,23 @@ fn q5_k(b: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Q6_K: each half of 128 values has 64 bytes of low bits (values 0..32 and 64..96 in the low and high bits of the first 32 bytes, 32..64 and 96..128
-/// in those of the next 32) and 32 bytes of high bits (value `32 * k + l` of the half in bits `2k` and `2k + 1` of byte `l`); scale `i / 16` is value
-/// `i`'s.
+/// The six bits of value `i` of a Q6_K block `b`: each half of 128 values has 64 bytes of low bits (values 0..32 and 64..96 in the low and high bits of the
+/// first 32 bytes, 32..64 and 96..128 in those of the next 32) and 32 bytes of high bits (value `32 * k + l` of the half in bits `2k` and `2k + 1` of byte
+/// `l`).
+pub(crate) fn six(b: &[u8], i: usize) -> u8 {
+    let (h, r) = (i / 128, i % 128);
+    let (k, l) = (r / 32, r % 32);
+    let byte = b[h * 64 + (k % 2) * 32 + l];
+    let low = if k < 2 { byte & 15 } else { byte >> 4 };
+    low | ((b[128 + h * 32 + l] >> (2 * k)) & 3) << 4
+}
+
+/// Q6_K: scale `i / 16` is value `i`'s, its code `six`.
 fn q6_k(b: &[u8], out: &mut [f32]) {
     let d = half(b, 208);
     for (i, o) in out.iter_mut().enumerate() {
-        let (h, r) = (i / 128, i % 128);
-        let (k, l) = (r / 32, r % 32);
-        let byte = b[h * 64 + (k % 2) * 32 + l];
-        let low = if k < 2 { byte & 15 } else { byte >> 4 };
-        let high = (b[128 + h * 32 + l] >> (2 * k)) & 3;
         let scale = b[192 + i / 16] as i8;
-        *o = (d * scale as f32) * ((low | high << 4) as i32 - 32) as f32;
+        *o = (d * scale as f32) * (six(b, i) as i32 - 32) as f32;
     }
 }
 
