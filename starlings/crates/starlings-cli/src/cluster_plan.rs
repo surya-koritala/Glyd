@@ -426,6 +426,98 @@ pub fn level_tag(model: &str) -> Result<(&str, Option<&str>)> {
     }
 }
 
+/// The engine's `fit` of `model` at `level` for the machine described in `file`.
+fn fit(
+    engine: &Path,
+    model: &Path,
+    level: Option<&str>,
+    file: &Path,
+    context: u32,
+    users: u32,
+) -> Command {
+    let mut tagged = model.as_os_str().to_owned();
+    if let Some(level) = level {
+        tagged.push(format!(":{level}"));
+    }
+    let mut command = Command::new(engine);
+    command
+        .arg("fit")
+        .arg(tagged)
+        .arg("--machine")
+        .arg(file)
+        .args(["--json", "--context", &context.to_string()])
+        .args(["--users", &users.to_string()]);
+    command
+}
+/// A `fit`'s answer, and the words on its standard error.
+fn answer(mut command: Command) -> Result<(serde_json::Value, String)> {
+    let out = command
+        .env("GLYD_NO_PROBE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{} fit: {e}", command.get_program().display()))?;
+    if out.stdout.len() > MAX_ANSWER {
+        return Err("the engine's plan is too long to read".into());
+    }
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    // (a refusal's words are on its standard error: its first lines)
+    let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
+    Ok((answer, said))
+}
+/// Why no cluster is made for a model that one of the GPUs `gpus` holds.
+pub fn fits_one(gpus: &str) -> String {
+    format!(
+        "the model fits one of these GPUs whole ({gpus}): serve it there with `glyd serve`; a \
+         cluster is for a model no one machine holds"
+    )
+}
+/// Whether the engine's answer puts the whole model on one GPU.
+fn whole(answer: &serde_json::Value) -> bool {
+    let spread = &answer["spread"];
+    match spread.is_null() {
+        true => !answer["placement_gpus"].is_null(),
+        false => {
+            spread["cuts"].as_array().is_some_and(Vec::is_empty)
+                && spread["devices"].as_array().is_some_and(|d| d.len() == 1)
+        }
+    }
+}
+/// Whether the engine puts `model` whole on a GPU like `member`'s, asked as `plan` asks it, of
+/// `machines` such machines. `model` may be a Hub name whose files are not here yet: the engine
+/// then reads its description, with the user's own environment. Where it gives no answer, no.
+#[allow(clippy::too_many_arguments)]
+pub fn holds_whole(
+    engine: &Path,
+    environment: &std::collections::BTreeMap<String, String>,
+    model: &Path,
+    level: Option<&str>,
+    member: &Member,
+    machines: u32,
+    context: u32,
+    sessions: Sessions,
+    dir: &Path,
+) -> bool {
+    let users = match sessions {
+        Sessions::Exactly(sessions) => sessions,
+        Sessions::UpTo(_) => 1,
+    };
+    let Ok(description) = machine(&vec![member.clone(); machines as usize]) else {
+        return false;
+    };
+    let wrote = serde_json::to_vec_pretty(&description).is_ok_and(|bytes| {
+        starlings_security::PrivateDir::open(dir)
+            .and_then(|d| d.write_atomic_durable("one.json", &bytes))
+            .is_ok()
+    });
+    let mut command = fit(engine, model, level, &dir.join("one.json"), context, users);
+    // (offline is for the engine's stages: a name's description is asked of the Hub)
+    let given = environment
+        .iter()
+        .filter(|(name, _)| *name != "GLYD_OFFLINE");
+    command.envs(given);
+    wrote && answer(command).is_ok_and(|(answer, _)| whole(&answer))
+}
+
 /// Asks the engine for the plan of `model` (of `layers` layers) at `level` (None: the best that
 /// fits) over `members` (`context` tokens, as many `sessions` at once), writing the machine
 /// description in `dir` (private).
@@ -447,45 +539,16 @@ pub fn plan(
         .and_then(|d| d.write_atomic_durable("machine.json", &bytes))
         .map_err(|e| format!("{}: {e:?}", dir.display()))?;
     let file = dir.join("machine.json");
-    let tagged = |level: Option<&str>| {
-        let mut tagged = model.as_os_str().to_owned();
-        if let Some(level) = level {
-            tagged.push(format!(":{level}"));
+    let ask = |level: Option<&str>, context: u32, users: u32| {
+        let mut command = fit(engine, model, level, &file, context, users);
+        command.env_clear().envs(environment);
+        for kept in ["PATH", "HOME"] {
+            if let Some(value) = std::env::var_os(kept) {
+                command.env(kept, value);
+            }
         }
-        tagged
+        answer(command)
     };
-    let ask =
-        |level: Option<&str>, context: u32, users: u32| -> Result<(serde_json::Value, String)> {
-            let mut command = Command::new(engine);
-            command
-                .arg("fit")
-                .arg(tagged(level))
-                .arg("--machine")
-                .arg(&file)
-                .args(["--json", "--context", &context.to_string()])
-                .args(["--users", &users.to_string()])
-                .env_clear()
-                .envs(environment)
-                .env("GLYD_NO_PROBE", "1")
-                .stdin(Stdio::null());
-            if let Some(path) = std::env::var_os("PATH") {
-                command.env("PATH", path);
-            }
-            if let Some(home) = std::env::var_os("HOME") {
-                command.env("HOME", home);
-            }
-            let out = command
-                .output()
-                .map_err(|e| format!("{} fit: {e}", engine.display()))?;
-            if out.stdout.len() > MAX_ANSWER {
-                return Err("the engine's plan is too long to read".into());
-            }
-            let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-            // (a refusal's words are on its standard error: its first lines)
-            let said =
-                String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
-            Ok((answer, said))
-        };
     plan_with(ask, level, members, context, sessions, layers)
 }
 
@@ -711,18 +774,9 @@ pub fn read(
         ))
     };
     let spread = &p["spread"];
-    let whole = spread["cuts"].as_array().is_some_and(Vec::is_empty)
-        && spread["devices"].as_array().is_some_and(|d| d.len() == 1);
-    if spread.is_null() || whole {
-        return Err(format!(
-            "the model fits one of these GPUs whole ({}): serve it there with `glyd serve`; \
-             a cluster is for a model no one machine holds",
-            members
-                .iter()
-                .map(|m| m.gpu.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    if whole(answer) {
+        let gpus: Vec<&str> = members.iter().map(|m| m.gpu.as_str()).collect();
+        return Err(fits_one(&gpus.join(", ")));
     }
     if spread["across"] == true {
         return not_yet("every layer split across the GPUs");

@@ -603,7 +603,7 @@ impl Runtime {
                 self.stopping = true;
                 self.draining = true;
                 if let Some(fence) = &self.fence {
-                    fence.drain().map_err(security)?;
+                    fence.leave().map_err(security)?;
                 }
                 self.approvals.clear();
                 Reply::ok("LEFT_LOCAL", "Local membership disabled; identity and cache retained. Revoke this node on the coordinator.".into())

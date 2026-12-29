@@ -17,7 +17,7 @@ use crate::runtime::kinds::{Attn, AttnRounding, Dash, GateFrom, IndexForm, Index
 /// With the block-max indexer, where a check asks: `take`, a list a KV head of the picks of the queries to come, each query's in turn, in the place of
 /// that index head's own (another engine's: the entries the head's queries attend to; an empty list, or none left: the head's own); and `picked`, a
 /// list a KV head of each query's record in turn (`mla::Picked`: the entries taken, the head's own, its blocks' scores).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct KvCache {
     pub pos: Vec<u32>,
     pub k: Vec<Vec<f32>>,
@@ -44,6 +44,10 @@ pub struct KvCache {
     /// token's key and value as the reference made them, before any rounding, which the check holds the other engine's to (`testing::rounds_to`).
     pub kept: std::collections::VecDeque<(Vec<f32>, Vec<f32>)>,
     pub made: Option<Vec<(Vec<f32>, Vec<f32>)>>,
+    /// The same of the regions indexer's key and gate: `ikept`, those another engine kept of each token to come, in the place of the reference's own; and
+    /// `imade`, what the reference made of each token's (`RegionMade`), which the check holds the other engine's to.
+    pub ikept: std::collections::VecDeque<(Vec<f32>, Vec<f32>)>,
+    pub imade: Option<Vec<RegionMade>>,
     /// The input is read both ways (an embedding model's pass, `model::RefModel::hidden_rows`): a query reads every key of the cache, those at positions
     /// after its own too, within its window on either side where the window is two-sided (`Attn::two_sided`). False: a key at or before the query alone.
     pub both: bool,
@@ -207,6 +211,115 @@ pub fn region_key_norm(n: &Norm, x: &[f32], w: Option<&[f32]>, b: &[f32]) -> Vec
             w.map_or(y, |w| y * if n.weight == NormWeight::Plain { w[i] } else { 1.0 + w[i] }) + b[i]
         })
         .collect()
+}
+
+/// How the regions indexer makes a token's key of its product: the norm with its weight and bias, and the rotary of its first channels.
+#[derive(Clone)]
+pub struct RegionKey {
+    norm: Norm,
+    w: Option<Vec<f32>>,
+    b: Vec<f32>,
+    rope: Rope,
+    inv: Vec<f32>,
+    af: f32,
+}
+
+impl RegionKey {
+    /// The product's values `raw` normed, before any rounding.
+    fn normed(&self, raw: &[f32]) -> Vec<f32> {
+        match self.norm.kind {
+            NormKind::Layer => region_key_norm(&self.norm, raw, self.w.as_deref(), &self.b),
+            _ => norm(&self.norm, raw, self.w.as_deref(), None),
+        }
+    }
+
+    /// The normed values `x` (bf16) turned at position `pos`, before the last rounding.
+    fn turned(&self, x: &[f32], pos: u32) -> Vec<f32> {
+        let mut x = x.to_vec();
+        rope::apply_bf16_table(&self.rope, &self.inv, self.af, &mut x, pos);
+        x
+    }
+
+    /// The key of the product's values `raw` (bf16) at position `pos`: normed, rounded, turned and rounded again.
+    fn key(&self, raw: &[f32], pos: u32) -> Vec<f32> {
+        let y: Vec<f32> = self.normed(raw).into_iter().map(bf16).collect();
+        self.turned(&y, pos).into_iter().map(bf16).collect()
+    }
+}
+
+/// What the reference made of a token's key and gate for the regions indexer, before any rounding: the two products, and how the key goes on from its.
+#[derive(Clone)]
+#[cfg_attr(not(any(test, feature = "dev")), allow(dead_code))]
+pub struct RegionMade {
+    pub key: Vec<f32>,
+    pub gate: Vec<f32>,
+    how: RegionKey,
+    pos: u32,
+}
+
+impl RegionMade {
+    /// The key where value `i` of the product is rounded to the bf16 on the other side of it.
+    #[cfg(test)]
+    pub fn other(&self, i: usize) -> Vec<f32> {
+        let mut raw: Vec<f32> = self.key.iter().map(|&x| bf16(x)).collect();
+        let away = if (raw[i] < self.key[i]) == (raw[i] > 0.0) { 0x1_0000 } else { -0x1_0000 };
+        raw[i] = f32::from_bits((raw[i].to_bits() as i32 + away) as u32);
+        self.how.key(&raw, self.pos)
+    }
+
+    /// Whether `kept`, a key another engine keeps, is one that right roundings make of this product, where the two engines' products lie within `near` of
+    /// each other. The key is rounded three times (the product, the normed values, the turned ones), and the norm reads all of a row: one value of the
+    /// product that lies at the middle of two bf16 and goes the other way moves every channel a little, and those near a middle of their own by a step
+    /// or, turned with a larger one, by several. So each value of the product within `near` of a middle is taken both ways, each choice of them all is
+    /// normed, and `kept` has to be, whole, what one of them gives: every channel, and every pair that turns, by `testing::rounds_to`. A value so close to 0
+    /// that bf16's own steps are smaller than what the two engines differ by is any value within that. A row with more than sixteen values at a middle
+    /// is refused, untried.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn makes(&self, kept: &[f32], near: f32) -> bool {
+        use super::testing::{f32_sums_apart, rounds_to};
+        let dim = self.key.len();
+        let two = |x: f32, near: f32| (bf16(x - near), bf16(x + near));
+        let most = |x: &[f32]| x.iter().fold(0f32, |a, v| a.max(v.abs()));
+        // (how far apart the two ends are where they lie close to 0, and not at a middle)
+        let loose = |(a, b): (f32, f32), near: f32| if b - a <= 4.0 * near { b - a } else { 0.0 };
+        let raw: Vec<(f32, f32)> = self.key.iter().map(|&x| two(x, near)).collect();
+        let open: Vec<usize> = (0..dim).filter(|&i| raw[i].0 != raw[i].1 && loose(raw[i], near) == 0.0).collect();
+        // (how far the values close to 0 move each channel of the norm, whose mean and variance read them too: each one's own move, all of them added)
+        let low: Vec<f32> = raw.iter().map(|r| r.0).collect();
+        let from = self.how.normed(&low);
+        let mut moved = vec![0f32; dim];
+        for j in (0..dim).filter(|&j| loose(raw[j], near) > 0.0) {
+            let mut x = low.clone();
+            x[j] = raw[j].1;
+            moved.iter_mut().zip(self.how.normed(&x).iter().zip(&from)).for_each(|(m, (a, b))| *m += (a - b).abs());
+        }
+        if kept.len() != dim || open.len() > 16 {
+            return false;
+        }
+        let half = self.how.rope.freqs;
+        (0..1usize << open.len()).any(|way| {
+            let mut x = low.clone();
+            open.iter().enumerate().filter(|(b, _)| way >> b & 1 == 1).for_each(|(_, &i)| x[i] = raw[i].1);
+            let y = self.how.normed(&x);
+            // (the norm's two sums over the row, the mean's and the variance's)
+            let sums = f32_sums_apart(2, dim, most(&y));
+            let by = |i: usize| sums + moved[i];
+            // (the first and the second channel of each pair rounded either way: four rows)
+            let rows: Vec<Vec<f32>> = (0..4)
+                .map(|w| {
+                    let side = |i: usize| if i < half { w & 1 } else { w >> 1 };
+                    let x: Vec<f32> = y.iter().enumerate().map(|(i, &v)| if side(i) == 0 { two(v, by(i)).0 } else { two(v, by(i)).1 }).collect();
+                    self.how.turned(&x, self.pos)
+                })
+                .collect();
+            // (a turn is two products and their sum)
+            let turn = f32_sums_apart(1, 2, most(&y));
+            let own = |i: usize| loose(two(y[i], by(i)), by(i));
+            let slack = |i: usize| own(i) + if i < 2 * half { own((i + half) % (2 * half)) } else { 0.0 };
+            let is = |row: &[f32], i: usize| rounds_to(kept[i], row[i], turn + slack(i));
+            (0..half).all(|i| rows.iter().any(|r| is(r, i) && is(r, i + half))) && (2 * half..dim).all(|i| rows.iter().any(|r| is(r, i)))
+        })
+    }
 }
 
 /// The regions indexer's FP8: a bf16 value as the E4M3 value nearest it (no scale; a tie to the value whose last fraction bit is 0; 448 and more
@@ -412,7 +525,7 @@ pub fn dash_route_taking(
 /// each token's normed and turned router key, `cls` the role `index_cls`): the cache entries, in order, each with the bias its score takes (a remote
 /// block's; 0 in the local window); the blocks read as `dash_route` gives them; and how near the choice was to another. `prompt`: the length of the
 /// sequence's prompt where the attention's window keeps it (the keys from it on are no remote keys); None: every key at or before the query may be one.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DashRead {
     pub picks: Vec<usize>,
     pub bias: Vec<f32>,
@@ -881,7 +994,9 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
             let ir = Rope { dim: ix.rope, freqs: ix.rope / 2, freq_dim: ix.rope, style: RopeStyle::Half, mrope: None, ..ar.clone() };
             let (inv, af) = rope::inv_freq_at(&ir, pos + 1);
             let prod = |role: &str| -> Result<Vec<f32>> { Ok(p.prod(role, h)?.into_iter().map(bf16).collect()) };
-            let (mut q, key_raw, gate, w) = (prod("index_q")?, prod("index_k")?, prod("index_z")?, prod("index_w")?);
+            let (mut q, key_made, gate_made, w) = (prod("index_q")?, p.prod("index_k", h)?, p.prod("index_z", h)?, prod("index_w")?);
+            let round = |x: &[f32]| x.iter().map(|&v| bf16(v)).collect::<Vec<f32>>();
+            let (key_raw, gate) = (round(&key_made), round(&gate_made));
             if q.len() != ix.heads * dim || key_raw.len() != dim || gate.len() != dim || w.len() != ix.heads {
                 return err(format!(
                     "attention: a regions indexer's products of {}, {}, {} and {} values for {} heads of {dim}, one key, its gate and a weight a head",
@@ -904,13 +1019,13 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
             for head in q.chunks_mut(dim) {
                 turned(norm(query, head, qw.as_deref(), None), head);
             }
-            let kw = weight(key, "index_k_norm")?;
-            let mut k = key_raw.clone();
-            let normed = match key.kind {
-                NormKind::Layer => region_key_norm(key, &key_raw, kw.as_deref(), &held("index_k_norm_bias")?),
-                _ => norm(key, &key_raw, kw.as_deref(), None),
-            };
-            turned(normed, &mut k);
+            let b = if key.kind == NormKind::Layer { held("index_k_norm_bias")? } else { Vec::new() };
+            let how = RegionKey { norm: *key, w: weight(key, "index_k_norm")?, b, rope: ir.clone(), inv: inv.clone(), af };
+            // (another engine's, where a check gives them: `KvCache::ikept`)
+            let (k, gate) = c.ikept.pop_front().unwrap_or_else(|| (how.key(&key_raw, pos), gate));
+            if let Some(made) = c.imade.as_mut() {
+                made.push(RegionMade { key: key_made, gate: gate_made, how, pos });
+            }
             c.ikey.push(k);
             c.igate.push(gate);
             Some((ix, q, w))
@@ -2574,6 +2689,95 @@ mod tests {
         assert_eq!(Indexer { top_k: 2, ..regions(4, 2, 2, 4, 3) }.regions_whole(), None);
     }
 
+    /// A regions indexer's key that another engine keeps is taken where right roundings of the reference's product make it, and no other (`RegionMade::makes`):
+    /// 200 keys of 64 channels, 16 of them turned, one value of each product at the middle of two bf16. The key made from it rounded either way is taken,
+    /// and it is another in channels the value is not in; one made from a value a step off that lies at no middle, a channel a step off, half of the one way's
+    /// channels beside half of the other's, and a key not rounded before its turn are not.
+    #[test]
+    fn a_regions_key_is_one_that_right_roundings_make_or_it_is_refused() {
+        let (dim, near) = (64usize, 1e-5f32);
+        let key = Norm { kind: NormKind::Layer, ..Norm::rms(1e-5) };
+        let rope = Rope::plain(1e4, 16);
+        let (inv, af) = rope::inv_freq(&rope);
+        let bfs = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<f32>>();
+        let step = |x: f32| f32::from_bits(x.to_bits() + 0x1_0000);
+        let (mut spread, mut stepped, mut mixed, mut once) = (0, 0, 0, 0);
+        for n in 0..200u32 {
+            let mut raw = fill(&format!("regions.middle.{n}"), dim, 0.25, 2.0);
+            raw.iter_mut().enumerate().for_each(|(i, x)| *x = bf16(*x) * if i % 3 == 0 { -1.0 } else { 1.0 });
+            let at = n as usize % dim;
+            raw[at] = (raw[at].abs() + step(raw[at].abs())) / 2.0 + 0.3 * near;
+            let (w, b) = (bfs(fill("regions.middle.w", dim, 0.5, 1.5)), bfs(fill("regions.middle.b", dim, -0.1, 0.1)));
+            let how = RegionKey { norm: key, w: Some(w), b, rope: rope.clone(), inv: inv.clone(), af };
+            let made = RegionMade { key: raw.clone(), gate: Vec::new(), how, pos: n };
+            let (own, other) = (made.how.key(&bfs(raw.clone()), n), made.other(at));
+            assert!(made.makes(&own, near) && made.makes(&other, near), "key {n}, its product's value {at} either way");
+            let apart: Vec<usize> = (0..dim).filter(|&i| own[i] != other[i]).collect();
+            spread += apart.iter().filter(|&&i| i != at).count();
+            // (a value that lies at no middle, rounded the wrong way, where that moves the key at all; and one channel of the key a step off)
+            let wrong = made.other((at + 1) % dim);
+            if wrong != own && wrong != other {
+                assert!(!made.makes(&wrong, near), "key {n}: a value of the product a step off");
+                stepped += 1;
+            }
+            let mut off = own.clone();
+            off[(at + 30) % dim] = step(off[(at + 30) % dim]);
+            assert!(!made.makes(&off, near) || off == other, "key {n}: a channel a step off");
+            // (half of the channels by one rounding of the value, half by the other: no one key)
+            if apart.len() > 1 {
+                let cut = apart[apart.len() / 2];
+                let halves: Vec<f32> = (0..dim).map(|i| if i < cut { own[i] } else { other[i] }).collect();
+                mixed += usize::from(!made.makes(&halves, near));
+            }
+            let late = bfs(made.how.turned(&made.how.normed(&bfs(raw.clone())), n));
+            once += usize::from(late != own && !made.makes(&late, near));
+        }
+        println!("{spread} other channels moved; refused: {stepped} keys of a wrong step, {mixed} mixed, {once} rounded once");
+        assert!(spread >= 200 && stepped >= 100 && mixed >= 50 && once >= 150, "{spread}, {stepped}, {mixed}, {once}");
+    }
+
+    /// Every key that right roundings make is taken, of 3,000 products each made four times more in f32 values moved by up to half of what two engines' may
+    /// differ by, normed with the mean taken away before the squares and not after them; a value close to 0 moves the mean and the variance, and so each of the
+    /// other channels. Every third product has one value some four times the others: what the engines may differ by is by the largest, so more of its values lie
+    /// at a middle, in some rows more than ten. The same keys with one channel a step off are refused.
+    #[test]
+    fn every_key_that_right_roundings_make_is_taken() {
+        let dim = 64usize;
+        let key = Norm { kind: NormKind::Layer, ..Norm::rms(1e-5) };
+        let rope = Rope::plain(1e4, 16);
+        let (inv, af) = rope::inv_freq(&rope);
+        let bfs = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<f32>>();
+        let (w, b) = (bfs(fill("regions.right.w", dim, 0.5, 1.5)), bfs(fill("regions.right.b", dim, -0.1, 0.1)));
+        let (mut refused, mut stepped, mut many) = (0, 0, 0);
+        for n in 0..3000u32 {
+            let two = ["x", "y"].map(|k| fill(&format!("regions.right.{k}.{n}"), dim, -1.3, 1.3));
+            let mut raw: Vec<f32> = two[0].iter().zip(&two[1]).map(|(x, y)| x + y).collect();
+            if n % 3 == 0 {
+                raw.iter_mut().for_each(|x| *x *= 0.4);
+                raw[n as usize % dim] = 4.5;
+            }
+            let near = crate::runtime::reference::testing::f32_sums_apart(16, 256, raw.iter().fold(0f32, |m, x| m.max(x.abs())));
+            let middle = |x: &&f32| bf16(**x - near) != bf16(**x + near) && bf16(**x + near) - bf16(**x - near) > 4.0 * near;
+            many += usize::from(raw.iter().filter(middle).count() > 10);
+            let how = RegionKey { norm: key, w: Some(w.clone()), b: b.clone(), rope: rope.clone(), inv: inv.clone(), af };
+            let made = RegionMade { key: raw.clone(), gate: Vec::new(), how, pos: n % 40 };
+            for k in 0..4 {
+                let off = fill(&format!("regions.right.off.{n}.{k}"), dim, -0.5, 0.5);
+                let x: Vec<f32> = raw.iter().zip(&off).map(|(r, e)| bf16(r + e * near)).collect();
+                let mean = x.iter().sum::<f32>() / dim as f32;
+                let r = 1.0 / (x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32 + key.eps).sqrt();
+                let y: Vec<f32> = x.iter().enumerate().map(|(i, v)| (v - mean) * r * w[i] + b[i]).collect();
+                let mut kept = bfs(made.how.turned(&bfs(y), made.pos));
+                refused += usize::from(!made.makes(&kept, near));
+                let at = (4 * n as usize + k) % dim;
+                kept[at] = f32::from_bits(kept[at].to_bits() + 0x1_0000);
+                stepped += usize::from(!made.makes(&kept, near));
+            }
+        }
+        println!("of 12,000 keys {refused} refused; with a channel a step off {stepped}; {many} products of more than ten values at a middle");
+        assert!(refused == 0 && stepped > 11_000 && many > 10, "{refused}, {stepped}, {many}");
+    }
+
     /// A layer with the regions indexer against its parts. Four heads of 8 over two key-value heads, a gate a head, the output product the identity
     /// (so a row's output is its heads' outputs side by side); four index heads of 8, two a key-value head, their first 4 channels turned, regions of 2
     /// positions, the best one kept beside the query's own. Each row's index queries, key, gate and weights are made here from the products, the
@@ -2683,6 +2887,17 @@ mod tests {
         }
         assert!(left_out >= 12, "{left_out} choices leave a region out");
         assert_eq!((c.k, c.v, c.ikey.len(), c.igate.len()), (all.k, all.v, tokens, tokens));
+        // (another engine's keys and gates in the place of its own, here those of the tokens in the opposite order: held and chosen by; and what it made of
+        // each token itself, which makes the token's own key and not another token's)
+        let theirs: Vec<(Vec<f32>, Vec<f32>)> = keys.iter().cloned().zip(gates.iter().cloned()).rev().collect();
+        let mut on = KvCache { ikept: theirs.iter().cloned().collect(), imade: Some(Vec::new()), picked: Some(vec![Vec::new(); nk]), ..KvCache::default() };
+        for t in 0..tokens {
+            step(&a, &p, &mut on, row(t), t as u32).unwrap();
+            assert_eq!((&on.ikey[t], &on.igate[t]), (&theirs[t].0, &theirs[t].1), "row {t}: the key and gate given");
+            let made = &on.imade.as_ref().unwrap()[t];
+            assert!(made.makes(&keys[t], 1e-7) && !made.makes(&keys[(t + 1) % tokens], 1e-7), "row {t}: the key it made");
+        }
+        assert!(on.ikept.is_empty() && (0..nk).any(|g| (0..tokens).any(|t| on.picked.as_ref().unwrap()[g][t].own != chosen(t, g))));
         // (a check's picks in the place of a group's own: taken for that key-value head, the other's its own)
         let mut given = KvCache { take: vec![Default::default(); nk], picked: Some(vec![Vec::new(); nk]), ..KvCache::default() };
         for t in 0..6 {

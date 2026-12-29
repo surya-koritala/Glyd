@@ -73,6 +73,21 @@ A number a machine does not know (the power of a card whose driver does not say 
 each machine sends its own with the sign of life it gives the one that coordinates. They stay in the cluster: nothing of it is sent anywhere
 else.
 
+## Leave a cluster
+
+`glyd cluster leave`, on a machine that joined, takes it out of its cluster: its `join` ends there, and `leave` prints the command for the
+next step. The machine that coordinates says that the other left, and there
+
+```bash
+glyd cluster revoke NODE
+```
+
+takes it off the cluster's list, with the `NODE` that both screens print. (A machine whose `join` did not run as it left could not tell:
+only its own screen says so.) The model's files it took stay in the folder `leave` names, with their size, until you remove them. The next
+`glyd cluster join` there starts anew: a new key, which the first machine lets in as it lets in any other. The machine that coordinates does not
+leave: Ctrl-C where `up` runs stops the cluster. Of two machines, the one left does not serve the model alone: for another cluster give
+`up` a new `--state-dir`.
+
 ## What a cluster does not do yet
 
 A request that asks for one of these is refused (400, or 501 for the routes) with the field's name, and nothing runs:

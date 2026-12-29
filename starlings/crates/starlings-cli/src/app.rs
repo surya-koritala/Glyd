@@ -386,6 +386,9 @@ pub(crate) fn help() {
         "  starlings status                                          on any of them: the machines, what each holds and does (--json)"
     );
     println!(
+        "  starlings leave                                           on a machine that joined: it leaves the cluster"
+    );
+    println!(
         "  (options: --cluster NAME --no-announce --ctx N --sessions 1-16 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();

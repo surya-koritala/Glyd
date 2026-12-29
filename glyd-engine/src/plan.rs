@@ -2302,7 +2302,10 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
     let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
     // (its recurrent states at the positions it keeps at once: the last pass's two and the marked one's)
     let state = sh.state * crate::runtime::metal::STATE_SETS as f64;
-    Shape { release_bits, head, own: Some(METAL_OWN), held: dir.and_then(crate::quantized::native_held), kv_bf16: true, state, ..sh.clone() }
+    // (what its sparse attentions choose by, a position at a time, and the matrices it holds in 16 bits at every level)
+    let (index, dense) = crate::runtime::metal::beside(c);
+    let (own, kv_full) = (Some(METAL_OWN + dense), sh.kv_full + index);
+    Shape { release_bits, head, own, held: dir.and_then(crate::quantized::native_held), kv_bf16: true, state, kv_full, ..sh.clone() }
 }
 
 /// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an

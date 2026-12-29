@@ -8390,6 +8390,8 @@ enum Tamper {
     /// #200: a saved cluster starts again, and its last machine does so later than the others and
     /// loads for longer.
     Later,
+    /// The other machine leaves the cluster while it serves, and joins a new one.
+    Leaves,
 }
 
 /// The check words a program shows last, and how many times it showed any.
@@ -8716,7 +8718,34 @@ fn between_the_two(
     other.args(["--at", &at, "--cluster", "lab"]);
     let said = refused(other);
     assert!(said.contains("another cluster than lab"), "{said}");
-    // (neither was a question here)
+    // (one whose GPU holds the model whole needs no cluster)
+    let programs = tempfile::tempdir_in("/tmp").unwrap();
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '#!/bin/sh\necho "Big GPU, 8.9, 1048576, 1048000, 580.0"\n' > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(programs.path().join("nvidia-smi"))
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    let path = std::env::join_paths(
+        std::iter::once(programs.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut other = join();
+    other.env("PATH", path).args(["--at", &at]);
+    let said = refused(other);
+    assert!(
+        said.contains("this machine's GPU holds the model whole"),
+        "{said}"
+    );
+    let words = log_text(up_log);
+    assert!(
+        words.contains("is not let in: the model fits one of these GPUs whole (Big GPU)"),
+        "{words}"
+    );
+    // (none was a question here)
     assert_eq!(check_words(up_log).1, 0);
 
     // The same check, first with nothing between the two, then with a machine there: only then
@@ -8838,6 +8867,122 @@ fn begin_together(
         unanswered.join("\n"),
         logs()
     );
+}
+
+/// `glyd cluster leave` on a machine that joined needs no option, ends its `join`, and is told to the
+/// machine that coordinates, whose words name the command that takes it out; `join` afterwards makes a
+/// new key, which is approved anew, with the model's files that stayed.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; two interactive processes, twice"]
+fn pipeline_fake_engine_a_machine_leaves_and_joins_a_new_cluster() {
+    onboarding_with(2, Tamper::Leaves);
+}
+
+/// `Tamper::Leaves`'s part once two machines serve: `up` and `join` start a new first machine and the
+/// one that left, each at a state directory with its output in a file.
+#[cfg(all(feature = "test-backend", unix))]
+fn leave_and_join_again<P: std::ops::DerefMut<Target = Child>>(
+    (first, first_log, state): (P, &Path, &Path),
+    ((mut second, second_log), second_state): ((P, PathBuf), &Path),
+    root: &Path,
+    up: impl Fn(&Path, &Path) -> P,
+    join: impl Fn(&Path, &Path) -> P,
+) {
+    use std::io::Write;
+    let run = |state: &Path, words: &[&str]| {
+        let out = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(state)
+            .args(words)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].map(|o| String::from_utf8(o).unwrap());
+        (out.status.success(), text.concat())
+    };
+    let node = |state: &Path| {
+        let config = fs::read(state.join("stage/config.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        config["node"].as_str().unwrap().to_owned()
+    };
+    let until = |what: &str, seconds: u64, ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {}\n== the other\n{}",
+                log_text(first_log),
+                log_text(&second_log)
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let (done, said) = run(state, &["cluster", "leave"]);
+    assert!(!done && said.contains("this machine coordinates"), "{said}");
+    let (done, said) = run(&root.join("nowhere"), &["cluster", "leave"]);
+    assert!(!done && said.contains("has joined no cluster"), "{said}");
+
+    let old = node(second_state);
+    let revoke = format!("starlings cluster revoke {old}");
+    let (done, said) = run(second_state, &["cluster", "leave"]);
+    assert!(done, "{said}");
+    assert!(
+        said.contains("This machine has left the cluster."),
+        "{said}"
+    );
+    assert!(said.contains(&revoke), "{said}");
+    assert!(said.contains("The model's files stay here, "), "{said}");
+    assert!(!said.contains("is not told"), "{said}");
+    until("the join did not end", 30, &mut || {
+        second.try_wait().unwrap().is_some()
+    });
+    let words = log_text(&second_log);
+    assert!(second.wait().unwrap().success(), "{words}");
+    assert!(
+        words.ends_with("This machine has left the cluster.\n"),
+        "{words}"
+    );
+    assert!(!words.contains("starting it again"), "{words}");
+    let told = "LEFT: machine 2 (127.0.0.1) left the cluster.";
+    until("the first machine says nothing", 30, &mut || {
+        log_text(first_log).contains(&format!("{revoke} --state-dir '"))
+    });
+    let words = log_text(first_log);
+    assert_eq!(words.matches(told).count(), 1, "{words}");
+    let (done, said) = run(second_state, &["cluster", "leave"]);
+    assert!(done && said.contains("left the cluster before"), "{said}");
+    let (done, said) = run(state, &["cluster", "revoke", &old]);
+    assert!(done, "{said}");
+    drop(first);
+
+    let (new_state, new_log) = (root.join("new/state"), root.join("new.log"));
+    let again_log = root.join("again.log");
+    let mut new = up(&new_state, &new_log);
+    let code_file = new_state.join("join-code-1.json");
+    let logs = || format!("{}\n== {}", log_text(&new_log), log_text(&again_log));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let wait = |ready: &mut dyn FnMut() -> bool| {
+        while !ready() {
+            assert!(Instant::now() < deadline, "{}", logs());
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait(&mut || code_file.exists());
+    let code: String = serde_json::from_slice(&fs::read(&code_file).unwrap()).unwrap();
+    let mut again = join(second_state, &again_log);
+    writeln!(again.stdin.as_mut().unwrap(), "{code}").unwrap();
+    let shown = "It then asks for this check; type it there: ";
+    wait(&mut || log_text(&again_log).contains(shown));
+    let text = log_text(&again_log);
+    let check = text.lines().find_map(|l| l.strip_prefix(shown)).unwrap();
+    let pasted = text.split("Paste this on the first machine:").nth(1);
+    let approval = pasted.unwrap().split_whitespace().next().unwrap();
+    writeln!(new.stdin.as_mut().unwrap(), "{approval}\n{check}").unwrap();
+    wait(&mut || log_text(&new_log).contains("READY: open "));
+    let text = log_text(&again_log);
+    assert!(text.contains("it begins anew, with a new key"), "{text}");
+    assert!(!text.contains("Serve the saved stage again"), "{text}");
+    assert_ne!(node(second_state), old);
 }
 
 #[cfg(all(feature = "test-backend", unix))]
@@ -9065,7 +9210,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 | Tamper::Between
                 | Tamper::Takes
                 | Tamper::Together
-                | Tamper::Later => None,
+                | Tamper::Later
+                | Tamper::Leaves => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
                 }
@@ -9086,7 +9232,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
             }
-            let takes = tamper == Tamper::Takes && k == 1;
+            let takes = matches!(tamper, Tamper::Takes | Tamper::Leaves) && k == 1;
             let (hub, model): (_, &[&str]) = match takes {
                 true => (root.join("no-hub"), &["join", "--from-first"]),
                 false if finds && fresh => (cache.clone(), &["join", "--cluster", &cluster]),
@@ -9588,6 +9734,41 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             );
             return;
         }
+        if tamper == Tamper::Leaves {
+            let again = |mut cmd: Command, state: &Path, log: &Path, words: &[&str]| {
+                let out = fs::File::create(log).unwrap();
+                Up(cmd
+                    .env("PATH", &path)
+                    .env("STARLINGS_TEST_PORT_BASE", &base)
+                    .env("STARLINGS_TEST_ANNOUNCE_ON", "none")
+                    .arg("--state-dir")
+                    .arg(state)
+                    .args(words)
+                    .args(["--engine", BIN, "--host", "127.0.0.1", "--yes"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(out.try_clone().unwrap())
+                    .stderr(out)
+                    .spawn()
+                    .unwrap())
+            };
+            let up_words = ["up", "--model", named, "--machines", "2", "--ctx", "128"];
+            leave_and_join_again(
+                (up, &log_path, &state),
+                (peers.remove(0), &peer_state(1)),
+                &root,
+                |state, log| {
+                    let mut cmd = Command::new(BIN);
+                    cmd.env("HF_HUB_CACHE", &cache);
+                    again(cmd, state, log, &up_words)
+                },
+                |state, log| {
+                    let mut cmd = Command::new(BIN);
+                    cmd.env("HF_HUB_CACHE", root.join("no-hub"));
+                    again(cmd, state, log, &["join"])
+                },
+            );
+            return;
+        }
         if tamper == Tamper::LoneRestart {
             lone_restart(
                 &mut peers,
@@ -9759,6 +9940,75 @@ fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
             !root.join(format!("s{k}/state/coordinator")).exists(),
             "{k}"
         );
+    }
+}
+
+/// `up` of several machines for a model that one of its GPUs holds ends before it asks for a
+/// download (a name on the Hub) or starts a cluster (files that are here).
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn up_makes_no_cluster_of_machines_for_a_model_one_gpu_holds() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let hub = root.join("hub");
+    let snapshot = hub
+        .join("models--here--model/snapshots")
+        .join("a".repeat(40));
+    fs::create_dir_all(&snapshot).unwrap();
+    let refs = hub.join("models--here--model/refs");
+    fs::create_dir(&refs).unwrap();
+    fs::write(refs.join("main"), "a".repeat(40)).unwrap();
+    fs::write(snapshot.join("config.json"), br#"{"num_hidden_layers":4}"#).unwrap();
+    fs::write(snapshot.join("tokenizer.json"), b"{}").unwrap();
+    let header =
+        br#"{"model.embed_tokens.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend(header);
+    weights.push(0);
+    fs::write(snapshot.join("model.safetensors"), weights).unwrap();
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '#!/bin/sh\necho "Fake GPU, 8.9, 1048576, 1048000, 580.0"\n' > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(root.join("nvidia-smi"))
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    let path = std::env::join_paths(
+        std::iter::once(root.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for model in ["away/model", "here/model"] {
+        let state = root.join(model).join("state");
+        let out = Command::new(BIN)
+            .env("PATH", &path)
+            .env("HF_HUB_CACHE", &hub)
+            .env("STARLINGS_TEST_PORT_BASE", test_ports(UP_PORTS).to_string())
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "up",
+                "--model",
+                model,
+                "--machines",
+                "2",
+                "--host",
+                "127.0.0.1",
+            ])
+            .args(["--engine", BIN, "--ctx", "128", "--drafts", "0"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].map(|o| String::from_utf8(o).unwrap());
+        let said = said.concat();
+        assert!(!out.status.success(), "{said}");
+        assert!(
+            said.contains("fits one of these GPUs whole (Fake GPU)"),
+            "{said}"
+        );
+        assert!(!said.contains("[y/N]"), "{said}");
+        assert!(!state.join("coordinator").exists(), "{said}");
     }
 }
 

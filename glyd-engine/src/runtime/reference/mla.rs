@@ -38,7 +38,7 @@ use crate::runtime::kinds::{IndexForm, Indexer, Mla, NormKind, Rope};
 /// `ikey` are then the normed keys as they are, and `igate` holds nothing). Of an attention that keeps bf16 over f32 sums (`Mla::kept`), where a check asks:
 /// `kept`, the latents another engine kept of the tokens to come, which stand in the place of the rounding of the reference's own (none left: its own), and
 /// `made_f32`, each token's before any rounding (as `attention::KvCache`'s `kept` and `made`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LatentCache {
     pub pos: Vec<u32>,
     pub lat: Vec<Vec<f32>>,
