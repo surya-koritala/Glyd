@@ -124,6 +124,7 @@ How another machine joins:
 - `join` lists the clusters that wait for machines on its networks, with each one's name, address and release; Enter asks the
   only one, a number one of several. `--cluster NAME` picks one by its name (`up --cluster NAME` gives it, else it is the first
   machine's own name). A cluster of another release is listed with what to do, and not joined: a cluster runs one release.
+  Update Glyd on all its machines together: one that is left on another release is refused, and the first machine's screen says so. A machine whose coordinator gives it no answer says that on its own screen: the coordinator is probably the one that was left on an older release.
 - Both screens then show the same four check words, and both operators are asked. Say yes only where the words are the same:
   other words mean that another machine stands between the two. Without the yes on the first machine nothing joins, and being
   seen on the network gives a machine nothing. The first machine asks about one machine at a time. A machine it said no to is
@@ -202,12 +203,16 @@ How another machine joins:
   ADDRESS` again on each of the others, with the address the first machine shows.
 - `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
   no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
-  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the
-  cluster's keys, so name a machine you trust as the first ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)).
+  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by.
+  `--standby 2,3` names several, and `--standby any` every machine: one of them goes on, and the next where that one is lost
+  too, as long as more than half of the machines are left. Three machines go on after one loss, five after two in turn.
+  A standby holds a copy of the cluster's keys, so name only machines you trust as the first
+  ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)). More may be named when `up`
+  is started again; none can be left out again.
   Without `--standby` the first machine is the one the cluster cannot lose.
 - Every machine of the cluster answers the API at its own 127.0.0.1:9750 with the cluster's token: one that does not
   coordinate passes the request to the one that does. A client on any of them asks its own machine and changes nothing where
-  the standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
+  a standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
 - The chat listener of `starlings` on 127.0.0.1 takes 32 connections at once from all local callers together (what the sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
