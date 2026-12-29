@@ -7327,7 +7327,7 @@ pub fn level_check(a: &crate::args::Args) -> Result<()> {
     }
 }
 
-/// `logitsmodel CASE DIR [--servable] [--real [--layers L] [--experts E] [--widths FILE]] [--stacked]`: the case's random model made in DIR (`--real`: the Qwen3.5 layout with experts at its release's width, another release's with `--widths`; `--stacked`: its experts stacked, `qwen35moe_stacked`) (a model to run the other checks on: `kvtest DIR`, `run DIR`); `qwen4x-rel` the
+/// `logitsmodel CASE DIR [--servable [--mlx OUT]] [--real [--layers L] [--experts E] [--widths FILE]] [--stacked]`: the case's random model made in DIR (`--real`: the Qwen3.5 layout with experts at its release's width, another release's with `--widths`; `--stacked`: its experts stacked, `qwen35moe_stacked`) (a model to run the other checks on: `kvtest DIR`, `run DIR`); `qwen4x-rel` the
 /// family's release's form (`qwen4x_release_random`); `CASE+q4` with its tables on the host stored at 4 bits.
 pub fn make_model(a: &crate::args::Args) -> Result<()> {
     let id = a.need(1, "CASE")?;
@@ -7399,7 +7399,14 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             // settings of the small tower)
             "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "step5-vl" | "dots-vl" | "kimi-vl" | "minimax-vl" | "unlimited-vl" | "unlimited2-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl"
             | "retrieval-vl" => {
-                return write_seeing_files(dir, base)
+                write_seeing_files(dir, base)?;
+                // (`--mlx OUT`: the same model as mlx-vlm converts it, in OUT)
+                if let Some(out) = a.flag("mlx") {
+                    if !crate::quantized::mlx_form(dir, Path::new(out), &|_| true)? {
+                        return err(format!("--mlx: {base} does not name its text model as the MLX form is read (model.language_model)"));
+                    }
+                }
+                return Ok(());
             }
             id => {
                 return err(format!(

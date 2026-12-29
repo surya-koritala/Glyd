@@ -182,7 +182,7 @@ together). What a model takes of a graphics card under WDDM counts there too, so
 file is set. Before a model loads, glyd checks that the room is there and gives Windows time to make the page file larger; where the room does not come, the load is
 refused with what is missing. A note (not counted) when the page file is set by hand, or there is none, and a model that fills the card would not fit. Fix: let
 Windows set the page file's size, or give it a larger one, and restart Windows. Where Windows sets the size, the most it lets the file reach depends on the drive
-and is not known here.
+and is not known here. `glyd fit` holds one model's plan against the same memory, and a model that is offered for a download is one that it has room for.
 
 ## shared memory (`shared-memory`)
 

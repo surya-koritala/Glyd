@@ -3,6 +3,7 @@ use crate::{
     Authority, EnrollmentReader, Error, Identity, Invitation, PendingEnrollment, PrivateDir,
     Result, Role, Trust, decode,
     enrollment::{Member, read_record},
+    orders::{Asks, Held, Orders, Said, Told},
     presence::{End, Presences, Word},
     receive, send,
     transport::{self, Turn},
@@ -169,6 +170,10 @@ struct Heartbeat {
     /// The release of the program that says this (none: one from before they said it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release: Option<String>,
+    /// What a worker that runs models beside the cluster's plan holds and says; absent where it
+    /// asks for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orders: Option<Asks>,
     /// What this machine says of itself for the people who run the cluster (`MachineFacts`), now
     /// and then. Read apart from the rest: facts that cannot be read are no reason to take the
     /// machine for gone.
@@ -206,6 +211,7 @@ impl From<FromRemoved> for Heartbeat {
             vote: None,
             at: None,
             release: None,
+            orders: None,
             facts: None,
         }
     }
@@ -305,6 +311,8 @@ struct HeartbeatReply {
     /// A standby's answer, which is no coordinator's: nothing else in it counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offer: Option<Offer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orders: Option<Told>,
     /// The heartbeat does not count, and nothing else in the answer does either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<Refused>,
@@ -345,6 +353,7 @@ impl HeartbeatReply {
             newest: None,
             proof: None,
             offer: None,
+            orders: None,
             refused: None,
         }
     }
@@ -415,6 +424,8 @@ pub(crate) struct Registry {
     pub passed: Instant,
     /// The one release of the programs in this cluster (None: it is not looked at).
     pub release: Option<String>,
+    /// What each worker is asked to run beside the plan, and what it says of itself.
+    pub orders: Orders,
 }
 fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     let previous: Option<String> = database
@@ -465,6 +476,7 @@ impl Registry {
             presences: Presences::default(),
             passed: Instant::now(),
             release: None,
+            orders: Orders::default(),
         })
     }
     /// The registry of a standby (#582): the epoch it was given, and no authority yet.
@@ -500,6 +512,7 @@ impl Registry {
             presences: Presences::default(),
             passed: Instant::now(),
             release: None,
+            orders: Orders::default(),
         })
     }
     /// Whether another machine can go on as the coordinator.
@@ -734,17 +747,22 @@ impl Registry {
             true => NodeStatus::Draining,
             false => NodeStatus::Online,
         };
+        let notice = (self.notice.as_ref()).filter(|n| {
+            member.role == Role::Worker && request.notice.is_some_and(|held| n.revision.0 > held.0)
+        });
+        // (one long text goes with an answer)
+        let orders = match &request.orders {
+            Some(asks) if member.role == Role::Worker => {
+                self.orders
+                    .answer(member.node, asks, notice.is_none(), now)?
+            }
+            _ => None,
+        };
         Ok(HeartbeatReply {
             reconciled,
             sample_sequence_floor,
-            notice: self
-                .notice
-                .as_ref()
-                .filter(|n| {
-                    member.role == Role::Worker
-                        && request.notice.is_some_and(|held| n.revision.0 > held.0)
-                })
-                .cloned(),
+            notice: notice.cloned(),
+            orders,
             ..HeartbeatReply::new(request, self.epoch, status)
         })
     }
@@ -894,6 +912,23 @@ impl Authority {
         notice.save(&state.directory)?;
         state.registry.as_mut().ok_or(Error::Denied)?.notice = Some(notice);
         Ok(())
+    }
+    /// What each worker runs from now on beside the cluster's plan, each whole list with its next
+    /// heartbeats' answers. A coordinator that has not been told says nothing of it, and every
+    /// worker goes on with what it has.
+    pub fn give_orders(&self, orders: BTreeMap<NodeId, Vec<String>>) -> Result<()> {
+        let mut state = self.access.lock()?;
+        let registry = state.registry.as_mut().ok_or(Error::Denied)?;
+        registry.orders.set(orders)
+    }
+    /// What the workers said of themselves in their latest heartbeats; none from longer ago than a
+    /// machine's silence may last.
+    pub fn workers_said(&self) -> Result<Vec<Said>> {
+        let mut state = self.access.lock()?;
+        let registry = state.registry.as_mut().ok_or(Error::Denied)?;
+        let now = Instant::now();
+        registry.orders.forget(now, crate::Patience::default().busy);
+        Ok(registry.orders.said(now))
     }
     pub fn registry_epoch(&self) -> Result<AuthorityEpoch> {
         Ok(self.registry_status()?.0)
@@ -1405,7 +1440,8 @@ pub struct RegistryFence(Arc<Mutex<FenceState>>);
 pub(crate) struct FenceState {
     node: NodeId,
     cluster: ClusterId,
-    worker: Option<std::sync::Weak<Mutex<crate::authorization::RuntimeWorker>>>,
+    /// The runtimes of this machine's work, by what each serves (`StageRuntime::of`).
+    workers: BTreeMap<String, std::sync::Weak<Mutex<crate::authorization::RuntimeWorker>>>,
     epoch: AuthorityEpoch,
     observed: Option<Observed>,
     status: NodeStatus,
@@ -1446,8 +1482,10 @@ impl RegistryFence {
         }
         Ok(())
     }
+    /// One runtime at a time for each thing served, `MOST_STAGES` in all.
     pub(crate) fn register(
         &self,
+        of: &str,
         worker: &Arc<Mutex<crate::authorization::RuntimeWorker>>,
         node: NodeId,
         cluster: ClusterId,
@@ -1456,10 +1494,14 @@ impl RegistryFence {
         if state.node != node || state.cluster != cluster {
             return Err(Error::Denied);
         }
-        if state.worker.as_ref().is_some_and(|w| w.strong_count() > 0) {
+        state.workers.retain(|_, w| w.strong_count() > 0);
+        if state.workers.contains_key(of) {
             return Err(Error::Denied);
         }
-        state.worker = Some(Arc::downgrade(worker));
+        if state.workers.len() >= crate::MOST_STAGES {
+            return Err(Error::Capacity);
+        }
+        state.workers.insert(of.to_owned(), Arc::downgrade(worker));
         Ok(())
     }
     /// Drive even during a blocked/disconnected heartbeat; in-flight memory remains owned
@@ -1467,17 +1509,18 @@ impl RegistryFence {
     /// EnrolledWorker samples its own clock after acquiring the runtime lock; this
     /// injected timestamp remains for the existing coordinator-local worker interface.
     pub fn maintain(&self, monotonic_ms: u64) -> Result<u64> {
-        let worker = self
-            .lock()?
-            .worker
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        if let Some(worker) = worker {
+        // (the fence's lock is not held while a runtime's is taken)
+        let workers: Vec<_> = {
+            let state = self.lock()?;
+            (state.workers.values())
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        workers.iter().try_fold(0u64, |held, worker| {
             let mut runtime = worker.lock().map_err(|_| Error::Denied)?;
             runtime.reconcile_registry(monotonic_ms)?;
-            return Ok(runtime.reserved_bytes());
-        }
-        Ok(0)
+            Ok(held.saturating_add(runtime.reserved_bytes()))
+        })
     }
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, FenceState>> {
         self.0.lock().map_err(|_| Error::Denied)
@@ -1574,6 +1617,8 @@ pub struct RegistryClient {
     copy: Option<Vec<u8>>,
     at: Option<IpAddr>,
     release: Option<String>,
+    /// None: this worker asks for no orders.
+    orders: Option<Held>,
     /// What to say of this machine with the next heartbeat (`say`), whether the last ones that
     /// said it got no answer, and how often one that said nothing then got one.
     facts: Option<serde_json::Value>,
@@ -1629,7 +1674,7 @@ impl RegistryClient {
         let fence = RegistryFence(Arc::new(Mutex::new(FenceState {
             node: identity.node(),
             cluster: identity.cluster(),
-            worker: None,
+            workers: BTreeMap::new(),
             epoch: saved.epoch,
             observed: None,
             status: NodeStatus::Offline,
@@ -1653,6 +1698,7 @@ impl RegistryClient {
             copy: None,
             at: None,
             release: None,
+            orders: None,
             facts: None,
             unanswered: false,
             facts_refused: 0,
@@ -1706,6 +1752,15 @@ impl RegistryClient {
     /// coordinator's keys are in it.
     pub fn take_copy(&mut self) -> Option<Vec<u8>> {
         self.copy.take()
+    }
+    /// Says `said` of this machine with each heartbeat from now on, and asks what it is to run
+    /// beside the cluster's plan.
+    pub fn ask_orders(&mut self, said: Option<String>) -> Result<()> {
+        self.orders.get_or_insert_default().says(said)
+    }
+    /// All that this machine is to run, where that is another list than the one given out before.
+    pub fn take_orders(&mut self) -> Option<Vec<String>> {
+        self.orders.as_mut()?.news()
     }
     pub fn fence(&self) -> RegistryFence {
         self.fence.clone()
@@ -1818,6 +1873,7 @@ impl RegistryClient {
             vote,
             at: self.at,
             release: self.release.clone(),
+            orders: self.orders.as_ref().map(Held::asks),
             facts: self.facts.take(),
         };
         // (a sample is worth more than facts: where a record cannot hold both, the facts wait)
@@ -1964,6 +2020,10 @@ impl RegistryClient {
                 return Err(Error::Replay);
             }
         }
+        if let Some(told) = reply.orders {
+            let held = self.orders.as_mut().ok_or(Error::Invalid)?;
+            held.take(told)?;
+        }
         let sampling_floor = sample_floor(
             reply.sample_sequence_floor,
             self.sent_sample,
@@ -2081,7 +2141,7 @@ impl RegistryFence {
         Self(Arc::new(Mutex::new(FenceState {
             node,
             cluster,
-            worker: None,
+            workers: BTreeMap::new(),
             epoch,
             observed: Some(Observed::at(Instant::now())),
             status: NodeStatus::Online,
@@ -2146,8 +2206,96 @@ mod tests {
             proof: None,
             release: None,
             at: None,
+            orders: None,
             facts: None,
         }
+    }
+    /// One heartbeat of `client`, answered by `authority`.
+    fn exchange(authority: &Authority, listener: &PeerListener, client: &mut RegistryClient) {
+        thread::scope(|s| {
+            let reader = authority.enrollment_reader().unwrap();
+            let server = s.spawn(
+                || match listener.accept().unwrap().registry(reader).unwrap() {
+                    RegistryRequest::Heartbeat(pending) => pending.respond().unwrap(),
+                    _ => panic!("wrong ALPN"),
+                },
+            );
+            client.heartbeat(None).unwrap();
+            server.join().unwrap();
+        });
+    }
+    /// #200: a worker says what it has and is told what to run, over its own connection; the orders
+    /// of another are not in its answer, a later list takes the place of the one before, and a
+    /// client is told nothing. The longest order waits for the answer after a notice's.
+    #[test]
+    fn a_workers_orders_and_what_it_says_go_with_its_heartbeats() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "orders-worker");
+        let (node, other) = (
+            worker.node(),
+            enrolled(&mut authority, &files, Role::Worker, "orders-other").node(),
+        );
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let address = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "orders-pin", address, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "orders-pin").unwrap();
+        let mut client =
+            RegistryClient::open(&path.parent().unwrap().join("device"), worker, invite).unwrap();
+        authority.start_registry().unwrap();
+        let long = "x".repeat(crate::MOST_ORDER);
+        let give = |mine: &[&str]| {
+            let mine: Vec<String> = mine.iter().map(|s| (*s).to_owned()).collect();
+            authority
+                .give_orders([(node, mine), (other, vec!["theirs".into()])].into())
+                .unwrap();
+        };
+        // (one that does not ask is told nothing, and says nothing)
+        give(&["one"]);
+        exchange(&authority, &listener, &mut client);
+        assert_eq!(client.take_orders(), None);
+        assert!(authority.workers_said().unwrap().is_empty());
+        client.ask_orders(Some("ready".into())).unwrap();
+        exchange(&authority, &listener, &mut client);
+        assert_eq!(client.take_orders(), Some(vec!["one".into()]));
+        let said = authority.workers_said().unwrap();
+        assert_eq!((said.len(), said[0].node), (1, node));
+        assert_eq!(said[0].text, "ready");
+        exchange(&authority, &listener, &mut client);
+        assert_eq!(client.take_orders(), None, "the same list is no news");
+        client.ask_notice(0);
+        authority
+            .publish_notice(Notice {
+                revision: Decimal(1),
+                text: long.clone(),
+            })
+            .unwrap();
+        give(&["one", &long]);
+        exchange(&authority, &listener, &mut client);
+        assert!(client.take_notice().is_some());
+        assert_eq!(client.take_orders(), None, "its text comes next");
+        exchange(&authority, &listener, &mut client);
+        assert_eq!(client.take_orders(), Some(vec!["one".into(), long]));
+        give(&[]);
+        exchange(&authority, &listener, &mut client);
+        assert_eq!(client.take_orders(), Some(Vec::new()));
+        // (a client's heartbeat)
+        let mut as_client = client.identity.member.clone();
+        as_client.role = Role::Controller;
+        let mut asked = request(authority.registry_epoch().unwrap());
+        (asked.boot, asked.orders) = (Decimal(9), Some(Asks::default()));
+        let mut state = authority.access.lock().unwrap();
+        let crate::authorization::State {
+            database, registry, ..
+        } = &mut *state;
+        let answered = registry
+            .as_mut()
+            .unwrap()
+            .heartbeat(database, &as_client, &asked, Instant::now())
+            .unwrap();
+        assert!(answered.orders.is_none());
     }
     /// #582: a worker that asks gets the coordinator's notice once, a later one when there is one,
     /// and the same after the coordinator restarts; one that asks for none gets none; an earlier
@@ -2167,18 +2315,7 @@ mod tests {
         let mut client =
             RegistryClient::open(&path.parent().unwrap().join("device"), worker, invite).unwrap();
         let exchange = |authority: &Authority, client: &mut RegistryClient| {
-            thread::scope(|s| {
-                let reader = authority.enrollment_reader().unwrap();
-                let server =
-                    s.spawn(
-                        || match listener.accept().unwrap().registry(reader).unwrap() {
-                            RegistryRequest::Heartbeat(pending) => pending.respond().unwrap(),
-                            _ => panic!("wrong ALPN"),
-                        },
-                    );
-                client.heartbeat(None).unwrap();
-                server.join().unwrap();
-            });
+            exchange(authority, &listener, client);
             client.take_notice()
         };
         let notice = |revision, text: &str| Notice {
@@ -4239,6 +4376,7 @@ mod tests {
             newest: None,
             proof: None,
             offer: None,
+            orders: None,
             refused: None,
         };
         let boot_id = client.boot_id;
@@ -4259,6 +4397,7 @@ mod tests {
             newest: None,
             proof: None,
             offer: None,
+            orders: None,
             refused: None,
         };
         assert!(

@@ -208,8 +208,10 @@ An MLX checkpoint is read under its release's names, by the rules mlx-lm and mlx
 (`language_model.model.`) and head (`language_model.lm_head`) are the release's `model.language_model.` and `lm_head`; a stack of experts in
 mlx-lm's switch layers (`switch_mlp`, one tensor of every expert) is the release's experts one by one; a depthwise convolution stored with
 MLX's channels last is read at the release's shape; and the norms that the Qwen3.5 layout's MLX conversions store as one plus the release's
-value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
-mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
+value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower and the
+projector of an mlx-vlm checkpoint are the release's too, each tensor by the end of its name and a convolution stored with MLX's channels last at
+the release's shape, where they are the tensors of the tower its config describes, one for one, and are stored as floats. Any other tower is
+not read: the text model runs, and `run` says so.
 
 On a Mac, a dense model or a plain mixture of experts is not decoded: its GPU multiplies by the codes, scales and
 biases as the files store them, each matrix at its own bits. The model takes the memory its files take, `glyd fit` counts the same bytes, and no copy is

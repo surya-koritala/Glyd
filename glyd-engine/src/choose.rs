@@ -147,13 +147,19 @@ fn words(model: &str, a: &Args) -> Vec<String> {
 }
 
 fn row_of(e: &Entry, words: &[String], machine: &mut String) -> Result<Row, String> {
-    let planned = crate::plan::planned(&Args::from(words.iter().cloned())).map_err(|r| r.what)?;
+    let a = &Args::from(words.iter().cloned());
+    let planned = crate::plan::planned(a).map_err(|r| r.what)?;
     if machine.is_empty() {
         *machine = planned.machine.devices.first().map_or_else(|| "this computer".to_string(), |d| d.name.clone());
     }
     // (the refusal `run` would give, the machine's first: a size `run` would refuse is no size here)
     if let Some(r) = planned.refusal {
         return Err(r.what);
+    }
+    // (and one that Windows has no memory for: src/room.rs refuses its load)
+    if let Some((need, programs)) = planned.programs(a).filter(|(need, p)| *need > p.most()) {
+        let level = planned.plan.chosen.as_ref().map_or("", |c| c.level);
+        return Err(crate::room::refusal(level, need, need - programs.most()).what);
     }
     match planned.plan.chosen {
         Some(c) => Ok(Row {
