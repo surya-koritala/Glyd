@@ -1,1 +1,0 @@
-- A Mac's GPU runs attention over the keys an indexer picks, residual streams, n-gram memories, relative-position attention with convolutions of its keys and values, and the other kinds that the newest Qwen, Mistral, GLM, Kimi, MiniMax and Hunyuan models are made of. Models that need them ran on the processor before.

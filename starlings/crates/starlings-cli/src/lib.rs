@@ -26,6 +26,7 @@ mod cluster_plan;
 mod console;
 mod daemon;
 mod discovery;
+mod disk;
 mod fetches;
 mod guests;
 mod keeper;

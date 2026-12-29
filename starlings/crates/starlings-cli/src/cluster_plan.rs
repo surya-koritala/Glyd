@@ -528,7 +528,7 @@ pub fn holds_whole(
     };
     let wrote = serde_json::to_vec_pretty(&description).is_ok_and(|bytes| {
         starlings_security::PrivateDir::open(dir)
-            .and_then(|d| d.write_atomic_durable("one.json", &bytes))
+            .and_then(|d| d.write_atomic("one.json", &bytes))
             .is_ok()
     });
     let mut command = fit(engine, model, level, &dir.join("one.json"), context, users);
