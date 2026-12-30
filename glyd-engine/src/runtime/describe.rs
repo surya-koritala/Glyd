@@ -507,7 +507,7 @@ fn stored(have: &BTreeSet<String>, n: &str, all: bool) -> bool {
 }
 
 /// The text model's prefix under a multimodal wrapper, which a save of the causal model's names drops (`describe_dir_of`).
-const SAVED_WRAPPER: &str = "model.language_model.";
+const SAVED_WRAPPER: &str = super::config::WRAPPED;
 
 /// The description of the model in `dir`, from its config.json alone, and the file's path for the words of an error. A directory in the Hub's format (its
 /// safetensors, no glyd.json) is held to its index: a tensor the description reads and the checkpoint lacks is named here, with all of its kind.
@@ -1003,6 +1003,9 @@ pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
 /// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives. A draft head that the config counts and the
 /// checkpoint does not hold (a release's text model saved without it) is left out: the model is described all the same.
 pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    // (a config of the text model alone whose checkpoint names it as its wrapper does: the names say so)
+    let named = have.filter(|_| !c.nested && !c.wrapped).map(|h| c.clone().with_names(h.iter().map(String::as_str))).filter(|n| n.wrapped);
+    let c = named.as_ref().unwrap_or(c);
     let mut d = described_as(c, have).or_else(|refusal| text_alone(c, have, refusal))?;
     if have.is_some_and(|h| d.own_head() && !d.holds_head(h)) {
         d.leave_heads();

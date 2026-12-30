@@ -107,7 +107,7 @@ impl Config35 {
             | "MiniCPMOcrForConditionalGeneration" => {
                 (v.get("text_config").and_then(Value::as_object).ok_or_else(|| Error(format!("{label}: no text_config")))?, "model.language_model.", true)
             }
-            "Qwen3_5ForCausalLM" => (v, "model.", false),
+            "Qwen3_5ForCausalLM" => (v, c.prefix(), false),
             "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5MoeForCausalLM" => {
                 return err(format!(
                     "{label}: {arch}: a mixture of experts, whose tensors this list of the dense layout's does not hold (it loads by its description: src/dynamic/qwen35.rs)"
