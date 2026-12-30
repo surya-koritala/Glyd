@@ -191,6 +191,8 @@ directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold 
 | AWQ, 4 bits, GEMM layout (AutoAWQ, GPTQModel) | `awq` | `qweight`, `qzeros`, `scales` |
 | GPTQ, 2, 4 or 8 bits (AutoGPTQ, GPTQModel; `gptq` and `gptq_v2`) | `gptq` | `qweight`, `qzeros`, `scales`, `g_idx` where there is one |
 | ModelOpt NVFP4 | `modelopt` (`quant_algo` NVFP4) | `weight` (codes), `weight_scale`, `weight_scale_2` |
+| ModelOpt NVFP4 with other matrices in MXFP8 | `modelopt` (`quant_algo` MIXED_PRECISION, each module's own in `quantized_layers`: NVFP4, W4A16_NVFP4 or MXFP8) | as NVFP4; for MXFP8 `weight` (8-bit values), `weight_scale_inv` |
+| ModelOpt FP8, a scale a tensor | `modelopt` (`quant_algo` FP8) | `weight` (8-bit values), `weight_scale` |
 | compressed-tensors integer weights, `pack-quantized`, 2, 4 or 8 bits | `compressed-tensors` | `weight_packed`, `weight_scale`, `weight_zero_point`, `weight_g_idx` |
 | compressed-tensors FP8 (`float-quantized`; a scale a tensor, a channel, a group or a block), 8-bit integers (`int-quantized`), MXFP8 (`mxfp8-quantized`) | `compressed-tensors` | `weight` (8-bit values), `weight_scale`, `weight_zero_point` where there is one |
 | compressed-tensors NVFP4 (`nvfp4-pack-quantized`) and MXFP4 (`mxfp4-pack-quantized`) | `compressed-tensors` | `weight_packed` (two codes a byte), `weight_scale`, `weight_global_scale` (NVFP4) |
@@ -243,7 +245,7 @@ read from their recorded headers to what the family's description reads (not run
 | Granite | runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
 | Mellum | runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
 | Aion | no MLX release checked |
-| LFM | its MLX releases decode to what its description reads (not run yet) |
+| LFM | loads; run on an NVIDIA GPU, decoded to 16 bits (its logits not compared with MLX's own) |
 | MiMo | no MLX release checked |
 | MiniMax | no MLX release checked |
 | ERNIE | no MLX release checked |
@@ -282,6 +284,10 @@ As with a GGUF file:
   layout; compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
   `nvfp4`); bitsandbytes' 4-bit codes stored in another type than bytes. Other float forms (a release's own FP8 with block scales, MXFP4 under
   its own names) are the engine's other readers' to load or refuse.
+- Checked by unit tests only, with no published checkpoint of the form run yet: `gptq_v2`, GPTQ at 2 and 8 bits, bitsandbytes 8-bit and FP4, and ModelOpt
+  FP8 (its published header is read). The other forms of the table have each been run from a published checkpoint: GPTQ at 4 bits, NVFP4 with other
+  matrices in MXFP8 (those a vision tower's, decoded but not used: the model ran on text), and MLX at 4 and 8 bits on an NVIDIA GPU too
+  ([the record of 2026-12-30](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/rtx6000ada-quantized-checkpoints-2026-12-30)).
 
 ## doctor
 

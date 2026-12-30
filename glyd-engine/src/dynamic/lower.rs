@@ -61,7 +61,7 @@ fn bf16_round(x: f32) -> f32 {
 }
 
 /// Gemma 4 (dense): pairs of blocks, sliding or global attention with sandwich norms, then the gated MLP with its sandwich norms and the per-layer scalar; the
-/// embedding scaled and normed into the first layer, the tied and soft-capped head. `eos` and `max_pos` are the generation config's and the config's.
+/// embedding scaled and normed into the first layer, the soft-capped head, tied or its own. `eos` and `max_pos` are the generation config's and the config's.
 ///
 /// Per-layer inputs of the projection alone (`PerLayerIn::own` false: EmbeddingGemma 2's text encoder) make each layer three blocks, the third the
 /// per-layer branch, whose residual takes the layer scalar (the MLP's then a plain sandwich add). The embedding's scaled rows are kept (`Op::EmbedKeep`, in
@@ -232,6 +232,15 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
     // (the executor's description holds the sliding table first, then the global one; a model of one kind of layer has the one)
     let embed = mats.len();
     mats.push(item(vec![d.embed.clone()], shape)?);
+    // (the release ties its head to the embedding; a checkpoint whose head was quantized apart from it holds a head of its own)
+    let lm = match (&d.head, m.head.tied) {
+        (None, true) => embed,
+        (Some(h), false) => {
+            mats.push(item(vec![h.clone()], shape)?);
+            embed + 1
+        }
+        (h, tied) => return err(format!("Gemma 4: a head of {h:?} where tied is {tied}")),
+    };
     let mut widths = [0usize; SLOTS];
     for (s, w) in [
         (Slot::X, m.hidden),
@@ -248,9 +257,6 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         (Slot::Mid, ple.map_or(0, |p| p.dim)),
     ] {
         widths[s as usize] = w;
-    }
-    if d.head.is_some() || !m.head.tied {
-        return err("Gemma 4: a head of its own, where the executor's Gemma 4 ties it to the embedding");
     }
     let eps = m.blocks.first().map_or(1e-6, |b| b.norm_in.eps);
     pack_ends(ModelDesc {
@@ -281,7 +287,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         decoded: false,
         few_rows_as_before: true,
         embed,
-        lm: embed,
+        lm,
         softcap: m.head.softcap.unwrap_or(0.0),
         eos,
         post: None,
@@ -8827,6 +8833,26 @@ mod tests {
 
     /// The executor's Gemma 4 head is the product's output through its soft cap, unscaled: a description whose head is scaled is refused, named; one that
     /// rounds elsewhere than the release is not, the executor's logits being floats throughout.
+    /// A Gemma 4 checkpoint whose head was quantized apart from the embedding says it is not tied: its head is the matrix after the embedding's, and
+    /// everything else is the tied model's.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_gemma4_with_a_head_of_its_own_reads_it() {
+        let mut c: serde_json::Value = serde_json::from_str(crate::logits::GEMMA4_RANDOM_CONFIG).unwrap();
+        let low = |c: &serde_json::Value| {
+            let d = crate::runtime::describe::describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+            gemma4(&d, &|n: &str| d.shapes.get(n).cloned(), vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg))
+        };
+        let tied = low(&c);
+        c["tie_word_embeddings"] = serde_json::json!(false);
+        if let Some(t) = c.get_mut("text_config").and_then(|t| t.as_object_mut()) {
+            t.insert("tie_word_embeddings".into(), serde_json::json!(false));
+        }
+        let own = low(&c);
+        assert_eq!((tied.lm, own.embed, own.lm, own.mats.len()), (tied.embed, tied.embed, tied.embed + 1, tied.mats.len() + 1));
+        assert_eq!((own.mats[own.lm].members[0].as_str(), own.mats[own.lm].rows, own.softcap), ("lm_head.weight", own.vocab, tied.softcap));
+    }
+
     #[cfg(feature = "dev")]
     #[test]
     fn a_scaled_gemma4_head_is_refused_and_one_that_rounds_otherwise_is_not() {
