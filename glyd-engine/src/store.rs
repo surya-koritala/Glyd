@@ -701,10 +701,14 @@ fn save_experts_in(
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}'s experts"), expect);
+    // (the layers packed, of how many, and when the last was: a layer may take longer than a pause in a download that is held to stand)
+    let layers = std::sync::Mutex::new(None);
+    let said = |done: usize, of: usize, _: u64| *layers.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, of, std::time::Instant::now()));
     let result = std::thread::scope(|s| {
-        let work =
-            s.spawn(|| crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &|_, _, _| {}));
+        let work = s.spawn(|| crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &said));
         while !work.is_finished() {
+            let at = *layers.lock().unwrap_or_else(|e| e.into_inner());
+            bar.left = Some(at.and_then(|(done, of, when)| crate::ui::left_of(done, of, when.duration_since(t0).as_secs_f64(), when.elapsed().as_secs_f64())));
             bar.update(&mut ui.borrow_mut(), dir_bytes(&tmp), false);
             std::thread::sleep(std::time::Duration::from_millis(250));
         }

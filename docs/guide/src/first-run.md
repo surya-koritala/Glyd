@@ -170,7 +170,8 @@ rounded to the nearest. What that means:
   they read the file, `fit`'s quality lines and `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless`) say it again, and `glyd ls` lists a
   repo of GGUF files as `gguf` with its files' quantizations.
 - Memory and speed go by the level it runs at, not by the file's size: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
-  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. An n-gram table in the computer's memory is the file's size, its rows
+  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further; a mixture of
+  experts has them packed at the first start, once, which can take minutes. An n-gram table in the computer's memory is the file's size, its rows
   decoded as they are used.
 - No copy of the weights is written: they are decoded from the file as they are loaded, on every start, and the file has to stay where it is. A
   folder of the cache (`$GLYD_CACHE/gguf/`) has the model's config and tokenizer, a few megabytes. `glyd pull REPO:Q4_K_M` (or `glyd pull REPO`,
