@@ -69,7 +69,8 @@ beside Glyd's.
 A GGUF file runs where it holds 16-bit weights (BF16, or F16 and F32 where every value is a bf16 value) or quantized ones of the types below.
 The model can be the file, any part of a split file, a directory of GGUF files or a Hub repo of them. Of several files the BF16 one is taken,
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
-llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
+llama.cpp and Ollama do, with the words its name has before it where a repo puts some there (`MODEL:UD-Q4_K_XL`), in whatever folder of the repo it lies.
+An n-gram table that a repo keeps once for all its files comes with the file: the Q8_0 table with a quantized one, the BF16 one with a 16-bit one. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Mistral Large, Gemma 4, EmbeddingGemma 2, Nemotron 3.5 Embed, ModernBERT's encoders and rerankers, Apertus 1.5, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
 Flint, Bienenelfe, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
 Qwen 4 (Qwen3.8-Flash-Next and Qwen4), Inkling 2 (both sizes, Inkling 2 Loop's looped layers included) and AliceAI. The
@@ -159,7 +160,7 @@ form mapped (such a file is refused as an architecture of no family).
 
 A quantized file (Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0, IQ4_XS ...) of those families runs too. Each tensor is read by its own type (a Q4_K_M file
 mixes Q4_K and Q6_K, and keeps some tensors in F32): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and every IQ type (IQ4_NL,
-IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M) are decoded, to the values llama.cpp computes from the same blocks, and held as bf16,
+IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), Q2_0 and Q1_0 are decoded, to the values llama.cpp computes from the same blocks, and held as bf16,
 rounded to the nearest. What that means:
 
 - The weights are the file's quantized ones: the model is as lossy as the file is. Glyd's penguin level then keeps those values exactly; it

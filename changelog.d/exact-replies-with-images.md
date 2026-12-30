@@ -1,1 +1,0 @@
-- `serve --exact-replies` reads images, and clips of audio where the model does: a request with a picture gets the same reply, tokens and log-probabilities, alone and beside other requests, on an NVIDIA GPU and on a Mac's. It also serves a model whose keys and values are in 12-bit pages (`GLYD_KV=lossless`).

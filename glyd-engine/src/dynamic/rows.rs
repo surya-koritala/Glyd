@@ -1565,7 +1565,7 @@ impl HeadRoom {
         let blocks = super::block::front(head).is_some();
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
         let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
-        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES };
+        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::head_guesses() };
         // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
         let row = |each: usize| super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each);
         HeadRoom {
@@ -3783,18 +3783,20 @@ impl Dyn {
     }
 
     /// The states of the sequence in `t`, in `place` (`states_after`), kept under `key`, the name of its block `b`, which ends at the token they are after (a boundary):
-    /// where that block is the one the name finds and no copy of this run's is kept yet.
-    fn keep_states_at(&mut self, t: usize, b: usize, key: u128, place: super::places::Place) -> Result<()> {
+    /// where that block is the one the name finds and no copy of this run's is kept yet. `end`: they are a question's end (`snaps::Lru::ends`).
+    fn keep_states_at(&mut self, t: usize, b: usize, key: u128, place: super::places::Place, end: bool) -> Result<()> {
         let pg = self.paged.as_ref().expect("paged");
         let blk = pg.pages.table(t, 0)[b];
         if blk == 0 || pg.pages.named(0, key) != Some(blk) {
             return Ok(());
         }
         let from = self.states_in(t, place)?;
-        if self.named.lru.find(key, blk).is_none() {
-            self.host_states_leave(key)?;
+        match self.named.lru.find(key, blk) {
+            Some(i) if end => self.named.lru.ends(i),
+            Some(_) => {}
+            None => self.host_states_leave(key, end)?,
         }
-        let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
+        let Some(i) = self.named.lru.place(key, blk, end) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
             if e.held.on() {
                 let to: Vec<u64> = e.named.bufs[i].iter().map(|b| b.ptr).collect();
@@ -5294,6 +5296,15 @@ impl ModelStep for Dyn {
     fn follow_lost(&mut self) -> u64 {
         self.rows_lost()
     }
+    fn head_halts(&self) -> bool {
+        let on = crate::tune!("GLYD_ENGINE_HEAD_HALT").as_deref() == Some("1");
+        on && !self.follows_behind() && self.follows.as_ref().is_some_and(|f| f.says()) && !self.head_in_blocks()
+    }
+    fn follow_until(&mut self, halt: Option<crate::draft::Halt>) {
+        if let Some(f) = &mut self.follows {
+            f.until = halt;
+        }
+    }
     fn follow_deep(&self) -> Option<usize> {
         self.behind_deep()
     }
@@ -5668,7 +5679,15 @@ impl ModelStep for Dyn {
         let end = (first + keys.len()) * BLOCK;
         if let Some(&key) = keys.last().filter(|_| !self.cuts() && self.pooled() && end % self.named.every == 0) {
             if let Some(place) = self.states_after(t, end) {
-                self.keep_states_at(t, end / BLOCK - 1, key, place)?;
+                self.keep_states_at(t, end / BLOCK - 1, key, place, false)?;
+            }
+        }
+        Ok(())
+    }
+    fn keep_question(&mut self, slot: i32, upto: usize, key: u128) -> Result<()> {
+        if self.shares_starts() && !self.cuts() {
+            if let Some(place) = self.states_after(slot as usize, upto) {
+                self.keep_states_at(slot as usize, upto / BLOCK - 1, key, place, true)?;
             }
         }
         Ok(())

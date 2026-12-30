@@ -1,1 +1,0 @@
-- `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a model that reads audio (the Muse Spark family) writes down the speech of a WAV, FLAC, MP3, Ogg, M4A or AAC file of up to ten minutes, whole or streamed, as OpenAI's clients ask for it. Not run with a release on a GPU yet.

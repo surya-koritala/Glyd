@@ -1944,6 +1944,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A text model saved from its wrapper: a config of the text model alone over tensors the wrapper names (`model.language_model.*`). Every reader takes the
+    /// prefix from the tensors: the loader's config and description, the packer's plan and the save it makes, and the command's one parse, which another
+    /// checkpoint of the same config.json under `model.` does not share.
+    #[test]
+    fn a_text_config_over_a_wrappers_names_is_read_and_saved() {
+        let dir = std::env::temp_dir().join(format!("glyd-engine-q35-text-{}", std::process::id()));
+        let _ = tiny_qwen35(&dir);
+        let (src, plain) = (dir.join("src"), dir.join("plain"));
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
+        let mut text = whole["text_config"].clone();
+        text["architectures"] = serde_json::json!(["Qwen3_5ForCausalLM"]);
+        text["tie_word_embeddings"] = false.into();
+        std::fs::write(src.join("config.json"), text.to_string()).unwrap();
+        let of = |d: &Path| crate::cli::model_config(d.to_str().unwrap()).unwrap_or_else(|e| panic!("{}", e.what));
+        let c = ModelConfig::load(&src).unwrap();
+        assert_eq!((c.nested, c.prefix(), of(&src).prefix()), (false, "model.language_model.", "model.language_model."));
+        assert_eq!(Config35::load(&src).unwrap().prefix, "model.language_model.");
+        let d = crate::runtime::describe::describe_dir(&src).unwrap_or_else(|e| panic!("{}", e.msg)).0;
+        assert_eq!((d.embed.as_str(), d.head.as_deref()), ("model.language_model.embed_tokens.weight", Some("lm_head.weight")));
+        for level in [Layout::Int6, Layout::Int5] {
+            let out = dir.join(level.name());
+            run_with(src.to_str().unwrap(), &out, 2, level, true).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!(crate::weights::v7_manifest(&out).unwrap().unwrap().0, level);
+            assert_eq!((Config35::load(&out).unwrap().prefix, of(&out).prefix()), ("model.language_model.", "model.language_model."));
+            assert_eq!(crate::runtime::describe::describe_dir(&out).unwrap_or_else(|e| panic!("{}", e.msg)).0.embed, d.embed);
+        }
+        // (the same config.json over the text model's own names)
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::copy(src.join("config.json"), plain.join("config.json")).unwrap();
+        let map: serde_json::Map<String, serde_json::Value> =
+            d.renamed("model.language_model.", "model.").names().into_iter().map(|n| (n, "model-00001.safetensors".into())).collect();
+        std::fs::write(plain.join("model.safetensors.index.json"), serde_json::json!({ "weight_map": map }).to_string()).unwrap();
+        assert_eq!((of(&plain).prefix(), of(&src).prefix()), ("model.", "model.language_model."));
+        assert!(crate::runtime::describe::describe_dir(&plain).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The same tiny checkpoint saved, in each block layout, from calibrated codes and scales (spreads no fit makes) for every pack but the embedding's: glyd.json records the calibration, the loader's checks accept
     /// every pack and `read_v7` reads each coded pack, whose saved bytes are exactly what glyd-gpu's packer makes of its codes and scales.
     #[test]

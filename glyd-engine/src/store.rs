@@ -272,7 +272,12 @@ fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Rem
 /// tensors beside it, which are downloaded with them (a shard is fetched whole); its vision encoder's shard holds the tower alone and is left. A model no
 /// description builder takes (or no config) takes every shard its index names.
 pub fn folder_shards<'a>(remote: &'a Remote, index: &str, config: Option<&str>) -> std::result::Result<Vec<&'a Entry>, HubError> {
-    let reads = config.and_then(|c| serde_json::from_str(c).ok()).and_then(|c| crate::runtime::describe::describe(&c).ok()).map(|d| d.names());
+    let named = |c: &str| {
+        let v: serde_json::Value = serde_json::from_str(index).ok()?;
+        let names = v.get("weight_map")?.as_object()?;
+        Some(crate::runtime::config::ModelConfig::parse(c).ok()?.with_names(names.keys().map(String::as_str)))
+    };
+    let reads = config.and_then(named).and_then(|c| crate::runtime::describe::describe_config(&c).ok()).map(|d| d.names());
     let keep = |tensors: &[String]| reads.as_ref().is_none_or(|r| tensors.iter().any(|t| r.contains(t)));
     Ok(hub::shards(remote, Some(index), &keep)?.into_iter().filter(|e| e.path.contains('/')).collect())
 }

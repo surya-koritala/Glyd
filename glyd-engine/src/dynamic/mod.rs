@@ -5086,7 +5086,7 @@ impl Dyn {
     }
 
     /// `embed` for a pass of a draft head (`h`) that follows a server's sequences: without the rows the host stages from the tokens for the model's own operations, where none of the head's reads them
-    /// (`head::reads_staged`) and all of its passes are queued behind the steps (`follow::queues_behind`).
+    /// (`head::reads_staged`; `Follows::bare`).
     unsafe fn embed_head(&self, h: &ModelDesc, tokens: &[u32]) -> Result<()> {
         let bare = !head::reads_staged(h) && self.follows.as_ref().is_some_and(|f| f.bare);
         self.embed_for(tokens, if bare { Gather::Never } else { Gather::First })
@@ -6443,20 +6443,23 @@ impl Dyn {
         let hl = self.head_rows_in(p, from, head)?;
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
+        // (one sequence's guesses may be chosen among its first rows)
+        let short = if std::ptr::eq(p, &self.big) { None } else { self.short_now() };
+        let (lm, vocab) = short.map_or((lm, p.d.vocab), |x| (&x.mat, x.turn.rows));
         self.lin_wide(lm, hl, head, logits, !std::ptr::eq(p, &self.big))?;
         let steps = self.head_steps(p);
         if !steps.none() {
-            self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;
+            self.kern.logits_steps(s, logits, head, vocab, 0, &steps)?;
         }
         // (a draft head that chooses among pairs finds its rows' largest logits itself, writes its tokens where this one's would go, and says how sure it is of them: `Dyn::block_pairs`)
         let pairs = !std::ptr::eq(p, &self.big) && block::front(&p.d).is_some_and(|f| f.3.is_some());
         if pairs && self.kblock.as_ref().is_some_and(|b| b.best) {
             return Ok(());
         }
-        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)?;
+        self.kern.argmax_rows(s, logits, vocab as i32, head as u32, tok, val)?;
         // (a draft head that follows a server's sequences says how sure it is of each token, where it chooses the largest logit)
         match self.sums_at(0, head) {
-            sums if sums != 0 && !std::ptr::eq(p, &self.big) && !pairs => self.kern.exp_sum_rows(s, logits, p.d.vocab as i32, head as u32, val, 1.0, sums),
+            sums if sums != 0 && !std::ptr::eq(p, &self.big) && !pairs => self.kern.exp_sum_rows(s, logits, vocab as i32, head as u32, val, 1.0, sums),
             _ => Ok(()),
         }
     }

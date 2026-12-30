@@ -55,7 +55,8 @@ glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollam
 | `OLLAMA_MODELS` | Read to find Ollama's models. Glyd's downloads go to the Hugging Face cache (`HF_HOME`) |
 | `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `num_gpu` | none: `glyd fit MODEL` shows what Glyd plans |
 
-The service's settings can be kept in [the config file](config.md) (`glyd config set keep_alive 10m`, then `glyd service restart`).
+The service's settings can be kept in [the config file](config.md) (`glyd config set keep_alive 10m`, then
+`glyd service restart` where `glyd service install` set it up).
 
 A program that talks to Ollama goes on with the same address and the names `glyd ls` gives. An Ollama client that pulls or deletes models needs
 `glyd service --allow-pull --allow-unsigned-local`; [the service's page](service.md) says what each allows. For editors and agents see

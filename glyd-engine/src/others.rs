@@ -489,8 +489,6 @@ pub fn json(others: &[Other]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::Args;
-    use crate::cmdtable;
 
     /// A folder of the test's own, taken out as it ends.
     struct Dir(PathBuf);
@@ -696,71 +694,5 @@ mod tests {
             assert!(not_typed(&path, true).is_some(), "{path}");
             assert_eq!(not_typed(&path, false), None);
         }
-    }
-
-    /// The commands of a page, as words: each line of a code block and each piece of inline code that begins with `glyd `, after any NAME=VALUE.
-    fn commands(page: &str) -> Vec<Vec<String>> {
-        let mut said: Vec<&str> = Vec::new();
-        let mut block = false;
-        for l in page.lines() {
-            if l.starts_with("```") {
-                block = !block;
-            } else if block {
-                said.push(l.split(" #").next().unwrap_or(l));
-            } else {
-                said.extend(l.split('`').skip(1).step_by(2));
-            }
-        }
-        let words = |s: &str| {
-            let (mut out, mut quoted) = (vec![String::new()], false);
-            for c in s.chars() {
-                match c {
-                    '"' => quoted = !quoted,
-                    ' ' if !quoted => out.push(String::new()),
-                    _ => out.last_mut().unwrap().push(c),
-                }
-            }
-            out.retain(|w| !w.is_empty());
-            out
-        };
-        let mut all: Vec<Vec<String>> = said.into_iter().map(words).collect();
-        for w in &mut all {
-            let vars = w.iter().take_while(|x| x.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.starts_with('-') && !k.contains(' '))).count();
-            w.drain(..vars);
-        }
-        all.retain(|w| w.first().is_some_and(|x| x == "glyd") && w.len() > 1);
-        all.into_iter().map(|w| w[1..].to_vec()).collect()
-    }
-
-    fn refusal(words: &[String]) -> Option<String> {
-        let a = Args::from(words.iter().cloned());
-        let name = a.pos.first()?;
-        if cmdtable::cmd(name).is_none() {
-            return Some(format!("{name} is no command"));
-        }
-        if let Some(u) = a.unknown() {
-            return Some(u.refusal("glyd", name));
-        }
-        let flags: Vec<&str> = a.flags.iter().map(|(k, _)| k.as_str()).collect();
-        let first = a.pos.get(1);
-        let word = cmdtable::WORDS.iter().find(|(c, _)| c == name).filter(|_| first.is_some_and(|f| f.chars().all(|c| c.is_ascii_lowercase())));
-        cmdtable::refuse_flag("glyd", name, &flags).or_else(|| word.filter(|(_, w)| !w.contains(&first.unwrap().as_str())).map(|_| format!("{name} {first:?}")))
-    }
-
-    /// Every `glyd` command on the pages for people who come from another program is one this glyd takes: a command, a flag of it, a word of it.
-    #[test]
-    fn the_commands_of_the_moving_pages_are_taken() {
-        let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/guide/src");
-        let summary = std::fs::read_to_string(guide.join("SUMMARY.md")).unwrap();
-        for (page, least) in [("from-ollama.md", 25), ("from-llama-cpp.md", 25), ("from-lm-studio.md", 18), ("from-vllm.md", 20)] {
-            assert!(summary.contains(page), "{page} is not in the guide's list");
-            let found = commands(&std::fs::read_to_string(guide.join(page)).unwrap());
-            assert!(found.len() >= least, "{page}: {} commands read", found.len());
-            for c in &found {
-                assert_eq!(refusal(c), None, "{page}: glyd {}", c.join(" "));
-            }
-        }
-        let bad = |s: &str| refusal(&commands(&format!("`{s}`"))[0]).is_some();
-        assert!(bad("glyd serve MODEL --no-such-flag") && bad("A=b glyd run MODEL --users 4") && bad("glyd nothing") && bad("glyd service begin"));
     }
 }

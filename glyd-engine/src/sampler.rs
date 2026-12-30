@@ -199,6 +199,8 @@ pub struct Params {
     pub calls: Option<std::sync::Arc<crate::constrain::Calls>>,
     /// The reply's thinking as the scheduler follows it (`sched::Thinking`: its marks, its budget, its count); None for a reply with no thinking to follow.
     pub thinking: Option<crate::sched::Thinking>,
+    /// The prompt ends with a person's message, and not with a tool's answer: a place that the conversation's next question goes on from (`sched::question_end`).
+    pub question: bool,
     pub seed: u64,
     /// The tokens the repetition, presence and frequency penalties look back over (llama.cpp's `repeat_last_n`; None: all of them, the prompt's too for the repetition
     /// penalty; 0: none, the penalties do nothing).
@@ -258,6 +260,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Params {
         Params {
+            question: false,
             no_draft: false,
             any_seed: false,
             prompt_logprobs: None,

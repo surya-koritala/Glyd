@@ -67,6 +67,8 @@ const TYPES: &[(u32, &str, u64, u64)] = &[
     (34, "TQ1_0", 256, 54),
     (35, "TQ2_0", 256, 66),
     (39, "MXFP4", 32, 17),
+    (41, "Q1_0", 128, 18),
+    (42, "Q2_0", 64, 18),
 ];
 
 pub const F32: u32 = 0;
@@ -521,7 +523,17 @@ impl File {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let dir = path.parent().unwrap_or(Path::new("."));
         let paths: Vec<PathBuf> = match split_of(&name) {
-            Some((prefix, _, m)) => (1..=m).map(|n| dir.join(split_name(prefix, n, m))).collect(),
+            Some((prefix, _, m)) => {
+                let mut paths: Vec<PathBuf> = (1..=m).map(|n| dir.join(split_name(prefix, n, m))).collect();
+                // (the last part under the name its repo keeps it by for every quantization)
+                if let Some(last) = paths.last_mut().filter(|p| !p.is_file()) {
+                    let names = ggufs_in(dir);
+                    if let Some(x) = shared_part(&names.iter().map(String::as_str).collect::<Vec<_>>(), &split_name(prefix, 1, m)) {
+                        *last = dir.join(x);
+                    }
+                }
+                paths
+            }
             None => vec![path.to_path_buf()],
         };
         let mut parts = Vec::new();
@@ -1468,15 +1480,41 @@ fn parts_of<'a>(names: &[&'a str], first: &'a str) -> Done<Vec<&'a str>> {
         let want = format!("{dir}{}", split_name(prefix, n, m));
         match names.iter().find(|x| **x == want) {
             Some(x) => out.push(*x),
-            None => {
-                return Err(Refusal::new(
-                    format!("part {n} of {m} of the split GGUF {first} is missing ({want})"),
-                    "Download every part of the split, into one directory",
-                ))
-            }
+            None if n == m => match shared_part(names, first) {
+                Some(x) => out.push(x),
+                None => return Err(missing_part(first, n, m, &want)),
+            },
+            None => return Err(missing_part(first, n, m, &want)),
         }
     }
     Ok(out)
+}
+
+fn missing_part(first: &str, n: u32, m: u32, want: &str) -> Refusal {
+    Refusal::new(format!("part {n} of {m} of the split GGUF {first} is missing ({want})"), "Download every part of the split, into one directory")
+}
+
+/// The last part of the split whose first part is `first`, where a repo keeps it once for all its quantizations: an n-gram table under a name of its own
+/// (`ngram/MODEL-ngram-Q8_0.gguf`), MODEL what the split's name begins with. The BF16 one for a 16-bit file, else the Q8_0 one, else the first there is.
+fn shared_part<'a>(names: &[&'a str], first: &str) -> Option<&'a str> {
+    let model = base(first).to_ascii_lowercase();
+    let tables: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| {
+            let low = base(n).to_ascii_lowercase();
+            low.ends_with(".gguf") && split_of(base(n)).is_none() && low.split_once("-ngram-").is_some_and(|(m, _)| model.starts_with(&format!("{m}-")))
+        })
+        .collect();
+    let want = if matches!(quant_of(first).as_deref(), Some("bf16" | "f16" | "f32")) { "bf16" } else { "q8_0" };
+    tables.iter().find(|n| quant_of(n).as_deref() == Some(want)).or(tables.first()).copied()
+}
+
+/// Whether the GGUF file `name` is something beside a model and no model: a picture reader (`mmproj`), a draft head (`mtp-`, `dflash-`), an importance
+/// matrix, or the n-gram table the quantizations of a model share (`shared_part`).
+pub(crate) fn beside_a_model(name: &str) -> bool {
+    let low = base(name).to_ascii_lowercase();
+    ["mmproj", "mtp-", "dflash-", "imatrix"].iter().any(|p| low.starts_with(p)) || (low.contains("-ngram-") && split_of(base(name)).is_none())
 }
 
 /// The quantization a GGUF file's name ends with, lowercased (`m-Q4_K_M.gguf`, a split's `m-Q4_K_M-00001-of-00002.gguf`: `q4_k_m`; `m.BF16.gguf`: `bf16`): the
@@ -1486,6 +1524,17 @@ pub fn quant_of(file: &str) -> Option<String> {
     let stem = split_of(stem).map_or(stem.strip_suffix(".gguf").or_else(|| stem.strip_suffix(".GGUF")).unwrap_or(stem), |(prefix, _, _)| prefix);
     let low = stem.to_ascii_lowercase();
     low.char_indices().filter(|(_, c)| matches!(c, '-' | '.' | '_')).map(|(i, _)| &low[i + 1..]).find(|q| is_quant(q)).map(str::to_string)
+}
+
+/// Whether the GGUF file `file` is the one asked for by `want` (any case): its quantization (`Q3_K_XXS`), or that with the words before it in the file's name
+/// (`UD-IQ3_XXS`, `GSQ-RCO-Q3_K_XXS`).
+pub(crate) fn is_of(file: &str, want: &str) -> bool {
+    let want = want.to_ascii_lowercase();
+    let Some(q) = quant_of(file) else { return false };
+    let name = base(file).to_ascii_lowercase();
+    let stem = name.strip_suffix(".gguf").unwrap_or(&name);
+    let stem = split_of(&name).map_or(stem, |(prefix, _, _)| prefix);
+    q == want || (want.ends_with(&q) && stem.strip_suffix(&want).is_some_and(|before| before.ends_with(['-', '.', '_'])))
 }
 
 /// Whether `q` (lowercase) is a quantization's name as llama.cpp's files carry one: bf16, f16, f32, or q or iq, a digit, and letters, digits and `_`.
@@ -1498,28 +1547,29 @@ fn is_quant(q: &str) -> bool {
 /// The quantizations a model's file is looked for by where none is asked for, the first there is: the 16-bit ones (the release's weights, where every
 /// value is a bf16 value), then the quantized ones from the nearest to the release to the farthest (each is held as bf16 once decoded, so a smaller
 /// file saves a download and no memory).
-const ORDER: [&str; 29] = [
-    "bf16", "f32", "f16", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s", "q4_1", "q4_0", "iq4_nl", "iq4_xs", "q3_k_l", "q3_k_m",
-    "iq3_m", "q3_k_s", "iq3_s", "iq3_xs", "iq3_xxs", "q2_k", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s",
+const ORDER: [&str; 41] = [
+    "bf16", "f32", "f16", "q8_k_xl", "q8_k_l", "q8_0", "q6_k_xl", "q6_k_l", "q6_k_m", "q6_k", "q5_k_xl", "q5_k_l", "q5_k_m", "q5_k_s", "q5_1", "q5_0",
+    "q4_k_xl", "q4_k_m", "q4_k_s", "q4_k", "q4_1", "q4_0", "iq4_nl", "iq4_xs", "q3_k_xl", "q3_k_l", "q3_k_m", "iq3_m", "q3_k_s", "iq3_s", "iq3_xs", "iq3_xxs",
+    "q3_k_xxs", "q2_k_xl", "q2_k", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s",
 ];
 
 /// Which of the GGUF files `names` (a directory's or a repo's) to run: the one whose name ends with the quantization `want` (`Q4_K_M`, any case) where
 /// one is asked for; else the BF16 one, else F32, else F16, else the quantized one nearest the release (`ORDER`; as the names say: the file's own header
 /// decides what it is), else the only one; a split model is its first part (`parts_of` has the rest). An error, with the names said, where there is none.
 fn choose<'a>(names: &[&'a str], want: Option<&str>) -> Done<&'a str> {
-    let ggufs: Vec<&str> = names.iter().copied().filter(|n| n.ends_with(".gguf") && !base(n).starts_with("mmproj")).collect();
+    let ggufs: Vec<&str> = names.iter().copied().filter(|n| n.ends_with(".gguf")).collect();
     // one candidate for a model: its file, or its split's first part (a model in one file before the same in parts)
-    let mut cands: Vec<&str> = ggufs.iter().copied().filter(|n| split_of(base(n)).is_none_or(|(_, k, _)| k == 1)).collect();
+    let mut cands: Vec<&str> = ggufs.iter().copied().filter(|n| !beside_a_model(n) && split_of(base(n)).is_none_or(|(_, k, _)| k == 1)).collect();
     cands.sort_by_key(|n| split_of(base(n)).is_some());
     let asked = want.map(str::to_ascii_lowercase);
     let wanted: Vec<&str> = asked.as_deref().map_or_else(|| ORDER.to_vec(), |w| vec![w]);
     for want in wanted {
-        if let Some(n) = cands.iter().find(|n| quant_of(n).is_some_and(|q| q == want)) {
+        if let Some(n) = cands.iter().find(|n| is_of(n, want)) {
             parts_of(&ggufs, n)?;
             return Ok(n);
         }
     }
-    let shown: Vec<&str> = ggufs.iter().copied().take(8).collect();
+    let shown: Vec<&str> = cands.iter().copied().take(8).collect();
     if let Some(w) = want {
         return Err(Refusal::new(
             format!("none of the GGUF files here is {w} ({})", shown.join(", ")),
@@ -1540,7 +1590,8 @@ fn choose<'a>(names: &[&'a str], want: Option<&str>) -> Done<&'a str> {
 /// apart; a model with none is itself.
 pub(crate) fn split_quant(model: &str) -> (&str, Option<&str>) {
     match model.rsplit_once(':') {
-        Some((m, q)) if !m.is_empty() && is_quant(&q.to_ascii_lowercase()) => (m, Some(q)),
+        // (the words a repo puts before it too, `UD-Q4_K_XL`: a name, never a path's end)
+        Some((m, q)) if !m.is_empty() && !q.contains(['/', '\\']) && quant_of(&format!("-{q}")).is_some() => (m, Some(q)),
         _ => (model, None),
     }
 }
@@ -1786,7 +1837,14 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
         let data = |t: &Tensor| -> Option<Vec<f32>> {
             let start = g.data_offset.checked_add(t.offset)?;
             let end = start.checked_add(t.bytes?)?;
-            (t.part == 0 && end <= bytes.len() as u64).then(|| floats(t.ty, &bytes[start as usize..end as usize])).flatten()
+            if t.part != 0 {
+                return None;
+            }
+            if end <= bytes.len() as u64 {
+                return floats(t.ty, &bytes[start as usize..end as usize]);
+            }
+            // (one further on: asked for alone, where it is small)
+            (end - start <= 1 << 20).then(|| hub.range(&remote, &wanted[0], start, end).ok()).flatten().and_then(|b| floats(t.ty, &b))
         };
         let dir = plan_dir_of(&g, &label, Some(path), &cache.join("gguf-plan"), &data)?;
         if let Some(types) = quantized(&g) {
@@ -1876,93 +1934,13 @@ pub fn resolve_args(a: &mut Args) -> Option<i32> {
     }
 }
 
+#[cfg(any(test, feature = "dev"))]
+pub mod made;
+
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::made::{sized_model, Build};
     use super::*;
-
-    /// A GGUF file's bytes: `meta` the key-value pairs (already encoded), `tensors` (name, ne, type, data) with their data after the header.
-    struct Build {
-        version: u32,
-        meta: Vec<u8>,
-        n_meta: u64,
-        infos: Vec<u8>,
-        n_tensors: u64,
-        data: Vec<u8>,
-        alignment: u64,
-    }
-
-    fn string(out: &mut Vec<u8>, s: &str) {
-        out.extend((s.len() as u64).to_le_bytes());
-        out.extend(s.as_bytes());
-    }
-
-    impl Build {
-        fn new() -> Build {
-            Build { version: 3, meta: Vec::new(), n_meta: 0, infos: Vec::new(), n_tensors: 0, data: Vec::new(), alignment: 32 }
-        }
-        fn kv(&mut self, key: &str, ty: u32, value: Vec<u8>) -> &mut Build {
-            string(&mut self.meta, key);
-            self.meta.extend(ty.to_le_bytes());
-            self.meta.extend(value);
-            self.n_meta += 1;
-            self
-        }
-        fn s(&mut self, key: &str, v: &str) -> &mut Build {
-            let mut b = Vec::new();
-            string(&mut b, v);
-            self.kv(key, 8, b)
-        }
-        fn u32(&mut self, key: &str, v: u32) -> &mut Build {
-            self.kv(key, 4, v.to_le_bytes().to_vec())
-        }
-        fn f32(&mut self, key: &str, v: f32) -> &mut Build {
-            self.kv(key, 6, v.to_le_bytes().to_vec())
-        }
-        fn strings(&mut self, key: &str, v: &[&str]) -> &mut Build {
-            let mut b = 8u32.to_le_bytes().to_vec();
-            b.extend((v.len() as u64).to_le_bytes());
-            for s in v {
-                string(&mut b, s);
-            }
-            self.kv(key, 9, b)
-        }
-        fn ints(&mut self, key: &str, v: &[i32]) -> &mut Build {
-            let mut b = 5u32.to_le_bytes().to_vec();
-            b.extend((v.len() as u64).to_le_bytes());
-            for x in v {
-                b.extend(x.to_le_bytes());
-            }
-            self.kv(key, 9, b)
-        }
-        fn tensor(&mut self, name: &str, ne: &[u64], ty: u32, data: &[u8]) -> &mut Build {
-            while self.data.len() as u64 % self.alignment != 0 {
-                self.data.push(0);
-            }
-            string(&mut self.infos, name);
-            self.infos.extend((ne.len() as u32).to_le_bytes());
-            for d in ne {
-                self.infos.extend(d.to_le_bytes());
-            }
-            self.infos.extend(ty.to_le_bytes());
-            self.infos.extend((self.data.len() as u64).to_le_bytes());
-            self.data.extend(data);
-            self.n_tensors += 1;
-            self
-        }
-        fn bytes(&self) -> Vec<u8> {
-            let mut b = b"GGUF".to_vec();
-            b.extend(self.version.to_le_bytes());
-            b.extend(self.n_tensors.to_le_bytes());
-            b.extend(self.n_meta.to_le_bytes());
-            b.extend(&self.meta);
-            b.extend(&self.infos);
-            while b.len() as u64 % self.alignment != 0 {
-                b.push(0);
-            }
-            b.extend(&self.data);
-            b
-        }
-    }
 
     fn bf16s(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
@@ -1990,91 +1968,7 @@ pub(crate) mod tests {
 
     /// `tiny_parts` of `hidden` channels, each tensor stored as `stored(its name, its values)` says: its type and its bytes.
     fn tiny_model(parts: usize, hidden: u64, stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>)) -> Vec<Vec<u8>> {
-        sized_model(parts, hidden, [2, 1, 2, 8, 0], stored)
-    }
-
-    /// `tiny_model` of `[heads, key and value heads, a head's channels, the feed-forward's width, more tokens of the vocabulary]`.
-    fn sized_model(parts: usize, hidden: u64, [heads, kv, head, inter, more]: [u64; 5], stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>)) -> Vec<Vec<u8>> {
-        let mut vocab: Vec<String> = Vec::new();
-        // the printable ASCII is its own token; the rest are not used here
-        for b in 0u8..=255 {
-            let c = match b {
-                b'!'..=b'~' => b as char,
-                _ => char::from_u32(256 + b as u32).unwrap(),
-            };
-            vocab.push(c.to_string());
-        }
-        // (the merges' results)
-        vocab.extend(["he", "hel"].map(String::from));
-        vocab.extend((0..more).map(|i| format!("more{i}")));
-        let n_plain = vocab.len();
-        vocab.extend(["<|im_start|>", "<|im_end|>", "<think>"].map(String::from));
-        let v: Vec<&str> = vocab.iter().map(String::as_str).collect();
-        let mut types = vec![1i32; n_plain];
-        types.extend([3, 3, 4]);
-        let mut b = Build::new();
-        let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
-        b.s("general.architecture", "qwen3")
-            .s("general.name", "Tiny")
-            .u32("qwen3.context_length", 128)
-            .u32("qwen3.embedding_length", hidden as u32)
-            .u32("qwen3.block_count", 1)
-            .u32("qwen3.feed_forward_length", inter as u32)
-            .u32("qwen3.attention.head_count", heads as u32)
-            .u32("qwen3.attention.head_count_kv", kv as u32)
-            .u32("qwen3.attention.key_length", head as u32)
-            .f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
-            .f32("qwen3.rope.freq_base", 1_000_000.0)
-            .s("tokenizer.ggml.model", "gpt2")
-            .s("tokenizer.ggml.pre", "qwen2")
-            .strings("tokenizer.ggml.tokens", &v)
-            .ints("tokenizer.ggml.token_type", &types)
-            .strings("tokenizer.ggml.merges", &["h e", "he l"])
-            .u32("tokenizer.ggml.eos_token_id", n_plain as u32 + 1)
-            .s("tokenizer.chat_template", "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}");
-        let n = vocab.len() as u64;
-        // (values that are bf16 values, as a BF16 model's weights are)
-        let w = |count: usize, scale: f32| -> Vec<f32> { (0..count).map(|i| f32::from_bits(((i as f32 + 1.0) * scale).to_bits() >> 16 << 16)).collect() };
-        let h = hidden as usize;
-        let mut push = |name: &str, ne: Vec<u64>, x: &[f32]| {
-            let (ty, bytes) = stored(name, x);
-            tensors.push((name.to_string(), ne, ty, bytes));
-        };
-        push("token_embd.weight", vec![hidden, n], &w(h * n as usize, 0.125));
-        let mut norm = vec![1.0f32; h];
-        norm[..4].copy_from_slice(&[1.0, 2.0, 0.5, 4.0]);
-        push("output_norm.weight", vec![hidden], &norm);
-        push("blk.0.attn_norm.weight", vec![hidden], &vec![1.0; h]);
-        push("blk.0.ffn_norm.weight", vec![hidden], &vec![1.0; h]);
-        let (q, k, ff) = (heads * head, kv * head, inter);
-        let of = |rows: u64, scale: f32| w(rows as usize * h, scale);
-        push("blk.0.attn_q_norm.weight", vec![head], &vec![1.0; head as usize]);
-        push("blk.0.attn_k_norm.weight", vec![head], &vec![1.0; head as usize]);
-        push("blk.0.attn_q.weight", vec![hidden, q], &of(q, 0.25));
-        push("blk.0.attn_k.weight", vec![hidden, k], &of(k, 0.25));
-        push("blk.0.attn_v.weight", vec![hidden, k], &of(k, 0.5));
-        push("blk.0.attn_output.weight", vec![q, hidden], &of(q, 0.5));
-        push("blk.0.ffn_gate.weight", vec![hidden, ff], &of(ff, 0.25));
-        push("blk.0.ffn_up.weight", vec![hidden, ff], &of(ff, 0.5));
-        push("blk.0.ffn_down.weight", vec![ff, hidden], &of(ff, 0.125));
-        let total = tensors.len();
-        let mut out: Vec<Build> = (0..parts).map(|_| Build::new()).collect();
-        for (i, o) in out.iter_mut().enumerate() {
-            if i == 0 {
-                o.meta = b.meta.clone();
-                o.n_meta = b.n_meta;
-            } else {
-                o.s("general.architecture", "qwen3");
-            }
-            if parts > 1 {
-                o.u32("split.no", i as u32).u32("split.count", parts as u32).u32("split.tensors.count", total as u32);
-            }
-        }
-        for (k, (name, ne, ty, data)) in tensors.into_iter().enumerate() {
-            let at = if parts == 1 { 0 } else { 1 + k % (parts - 1) };
-            out[at].tensor(&name, &ne, ty, &data);
-        }
-        out.iter().map(Build::bytes).collect()
+        sized_model(parts, hidden, [2, 1, 2, 8, 0, 128], stored)
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -2652,6 +2546,25 @@ pub(crate) mod tests {
             (split_quant("org/m-GGUF"), split_quant("qwen3:8b"), split_quant("m:kestrel")),
             (("org/m-GGUF", None), ("qwen3:8b", None), ("m:kestrel", None))
         );
+        // the words a repo puts before a quantization name the file too
+        assert_eq!(split_quant("org/m-GGUF:UD-Q4_K_XL"), ("org/m-GGUF", Some("UD-Q4_K_XL")));
+        assert_eq!((split_quant("m:some-8b"), split_quant("dir:a/m-Q4_0")), (("m:some-8b", None), ("dir:a/m-Q4_0", None)));
+        let names = ["m-UD-Q4_K_M.gguf", "m-Q4_K_M.gguf", "m-UD-Q4_K_XL.gguf", "INT4/m-INT4-Q4_K.gguf"];
+        let named = |w: &'static str| super::choose(&names, Some(w)).unwrap();
+        assert_eq!((named("UD-Q4_K_M"), named("ud-q4_k_xl"), named("Q4_K_XL")), ("m-UD-Q4_K_M.gguf", "m-UD-Q4_K_XL.gguf", "m-UD-Q4_K_XL.gguf"));
+        assert_eq!(named("INT4-Q4_K"), "INT4/m-INT4-Q4_K.gguf");
+        assert!(super::choose(&["m-Q4_K_M.gguf"], Some("UD-Q4_K_M")).is_err());
+        assert!(super::choose(&["mud-Q4_K_M.gguf"], Some("UD-Q4_K_M")).is_err());
+        // a draft head, a picture reader or an importance matrix beside a model is not the model
+        assert_eq!(choose(&["MTP/mtp-m-BF16.gguf", "dflash-m-BF16.gguf", "imatrix-BF16.gguf", "m-UD-Q4_K_XL.gguf"]).unwrap(), "m-UD-Q4_K_XL.gguf");
+        assert_eq!(choose(&["dflash-m-INT4-Q4_K.gguf", "m-INT4-Q4_K.gguf"]).unwrap(), "m-INT4-Q4_K.gguf");
+        // a split's last part kept once for all the quantizations
+        let table = ["m-A-Q3_K-00001-of-00002.gguf", "ngram/m-ngram-BF16.gguf", "ngram/m-ngram-Q8_0.gguf", "ngram/other-ngram-Q8_0.gguf"];
+        assert_eq!(choose(&table).unwrap(), table[0]);
+        assert_eq!(parts_of(&table, table[0]).unwrap(), vec![table[0], table[2]]);
+        assert_eq!(parts_of(&["m-BF16-00001-of-00002.gguf", table[1], table[2]], "m-BF16-00001-of-00002.gguf").unwrap()[1], table[1]);
+        assert!(parts_of(&["m-Q3_K-00001-of-00003.gguf", table[2]], "m-Q3_K-00001-of-00003.gguf").is_err());
+        assert!(parts_of(&["m-Q3_K-00001-of-00002.gguf", table[3]], "m-Q3_K-00001-of-00002.gguf").is_err());
         // a split is its first part, and every part must be there
         let split = ["BF16/m-BF16-00002-of-00002.gguf", "BF16/m-BF16-00001-of-00002.gguf", "m-Q4_K_M.gguf"];
         assert_eq!(choose(&split).unwrap(), "BF16/m-BF16-00001-of-00002.gguf");
@@ -2940,7 +2853,7 @@ pub(crate) mod tests {
         let dir = temp("held");
         // (four heads of 64 channels, a feed-forward of 512, 320 tokens: every matrix of 256 rows and columns or more)
         let file = |ffn_down: u32| {
-            sized_model(1, 256, [4, 4, 64, 512, 59], &|name, x| {
+            sized_model(1, 256, [4, 4, 64, 512, 59, 128], &|name, x| {
                 let ty = match name {
                     n if n.contains("norm") => return (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
                     "token_embd.weight" | "blk.0.attn_v.weight" => q::Q6_K,

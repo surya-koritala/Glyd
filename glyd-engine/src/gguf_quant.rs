@@ -1,7 +1,7 @@
 //! llama.cpp's quantized tensor types, decoded: a tensor's blocks to the f32 values llama.cpp computes from them (its dequantization, operation for
 //! operation in f32, so the values are its bit for bit). `gguf::materialize` stores them as bf16; nothing here runs on the GPU.
 //!
-//! A block holds 32 values (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL) or 256 (the k-quants and the other IQ types), every value an integer code times a
+//! A block holds 32 values (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL), 64 (Q2_0), 128 (Q1_0) or 256 (the k-quants and the other IQ types), every value an integer code times a
 //! scale, some less an offset, or a level of a point of a grid times a scale:
 //!
 //! | type | bytes | a block, in the file's order | value `i` |
@@ -16,6 +16,8 @@
 //! | Q4_K | 144 | f16 `d`, f16 `dmin`, 12 bytes of eight 6-bit scales and eight 6-bit offsets (one a 32 values), 128 bytes | `(d * scale) * c - dmin * offset` |
 //! | Q5_K | 176 | as Q4_K, with 32 bytes of fifth bits before the 128 | the same, c of 5 bits |
 //! | Q6_K | 210 | 128 bytes of low 4 bits, 64 bytes of high 2 bits, 16 signed scales (one a 16 values), f16 `d` | `(d * scale) * (c - 32)` |
+//! | Q1_0 | 18 | f16 `d`, 16 bytes of 1-bit codes (128 values) | `d`, or `-d` where the bit is 0 |
+//! | Q2_0 | 18 | f16 `d`, 16 bytes of 2-bit codes (64 values) | `(c - 1) * d` |
 //! | IQ4_NL | 18 | f16 `d`, 16 bytes of codes | `d * LEVELS[c]` |
 //! | IQ4_XS | 136 | f16 `d`, 2 bytes of high scale bits, 4 bytes of low ones (eight 6-bit scales, one a 32 values), 128 bytes of codes | `(d * (scale - 32)) * LEVELS[c]` |
 //! | IQ3_XXS | 98 | f16 `d`, 64 bytes of point indexes (two a group of 8 values), eight 32-bit numbers (one a 32 values: a 4-bit scale and four 7-bit sign fields) | `((d * (0.5 + scale)) * 0.5) * level * sign` |
@@ -57,10 +59,12 @@ pub const IQ2_S: u32 = 22;
 pub const IQ4_XS: u32 = 23;
 pub const IQ1_M: u32 = 29;
 pub const MXFP4: u32 = 39;
+pub const Q1_0: u32 = 41;
+pub const Q2_0: u32 = 42;
 
 /// The names of the types decoded, as a refusal lists them.
 pub const NAMES: &str =
-    "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M and MXFP4";
+    "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, MXFP4, Q1_0 and Q2_0";
 
 /// The 16 levels an IQ4_NL or IQ4_XS code stands for, each times the block's or the run's scale: the format's, the same in every file (llama.cpp's
 /// `kvalues_iq4nl`, ggml/src/ggml-common.h).
@@ -89,6 +93,8 @@ pub fn block(ty: u32) -> Option<(usize, usize)> {
         IQ1_S => (256, 50),
         IQ1_M => (256, 56),
         MXFP4 => (32, 17),
+        Q1_0 => (128, 18),
+        Q2_0 => (64, 18),
         _ => return None,
     })
 }
@@ -143,6 +149,22 @@ fn q8_0(b: &[u8], out: &mut [f32]) {
     let d = half(b, 0);
     for (i, o) in out.iter_mut().enumerate() {
         *o = (b[2 + i] as i8) as f32 * d;
+    }
+}
+
+/// Q1_0: value `i`'s bit is bit `i % 8` of byte `i / 8`.
+fn q1_0(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = if (b[2 + i / 8] >> (i % 8)) & 1 == 1 { d } else { -d };
+    }
+}
+
+/// Q2_0: value `i`'s code is two bits of byte `i / 4`, from the low ones.
+fn q2_0(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = (((b[2 + i / 4] >> (2 * (i % 4))) & 3) as i32 - 1) as f32 * d;
     }
 }
 
@@ -457,6 +479,8 @@ pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
         IQ2_S => iq2_s,
         IQ1_S => iq1_s,
         MXFP4 => mxfp4,
+        Q1_0 => q1_0,
+        Q2_0 => q2_0,
         _ => iq1_m,
     };
     let start = out.len();
@@ -470,6 +494,21 @@ pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q1_0's and Q2_0's codes from the low bits up: a bit's two signs, and the four levels -1, 0, 1 and 2, times the block's scale 0.5.
+    #[test]
+    fn the_one_and_two_bit_blocks_are_their_codes_times_the_scale() {
+        let made = |ty: u32, first: u8| {
+            let mut b = vec![0u8; 18];
+            (b[1], b[2]) = (0x38, first);
+            let mut out = Vec::new();
+            assert!(dequantize(ty, &b, &mut out));
+            out
+        };
+        let (one, two) = (made(Q1_0, 0b0000_0101), made(Q2_0, 0b11_10_01_00));
+        assert_eq!((one.len(), &one[..4], one[127]), (128, &[0.5, -0.5, 0.5, -0.5][..], -0.5));
+        assert_eq!((two.len(), &two[..5], two[63]), (64, &[-0.5, 0.0, 0.5, 1.0, -0.5][..], -0.5));
+    }
 
     /// Numbers for a test's codes and scales: a fixed sequence.
     struct Seq(u64);
