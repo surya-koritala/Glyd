@@ -15,6 +15,8 @@ pub(crate) fn residual_op(op: &Op) -> bool {
         Op::AddNorm { .. } | Op::NormAdd { .. } | Op::EmbedNorm { .. } | Op::EmbedKeep { .. } | Op::GatedResidual { .. } | Op::Nop => true,
         // (an image's rows added to the residual at its tokens)
         Op::Deep { .. } => true,
+        // (a layer's per-layer input is normed in place too, within its branch)
+        Op::RmsNorm { x: Slot::Mid, y: Slot::Mid, .. } => false,
         Op::RmsNorm { x, y, .. } | Op::LayerNorm { x, y, .. } => x == Slot::X || x == y,
         // (a gated norm's gate of the block's normed input, in place)
         Op::NormGate { .. } => true,

@@ -3125,6 +3125,7 @@ fn draft_model(
         experts: None,
         saved: None,
         embed: false,
+        layered: false,
         rest: None,
     };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
@@ -3397,7 +3398,10 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     };
     // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
     let split = crate::parts::said(Some(&dir), &c, layout, plan.rest).map(|s| format!("not lossless: {s}"));
-    let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
+    // (nor with a table the plan has on the GPU, lossless whatever the level: its bytes in bf16 beside `bf16`)
+    let tables = plan.embed + plan.layered;
+    let whole = plan.bf16 + (tables as f64 * 16.0 / bits(Layout::Tiered)) as u64;
+    let bits = if split.is_some() { (plan.weights - plan.tables - tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(&model));
@@ -3427,7 +3431,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         "{name}: about {} on the GPU at the {} level (about {bits:.1} bits per weight, {exact}), in place of {} of bf16.",
         gib(on_gpu),
         level_name(layout),
-        gib(plan.bf16)
+        gib(whole)
     ));
     if c.recognised() {
         ui.borrow_mut().note(&format!("{name}: {}.", crate::runtime::generic::LABEL));
@@ -4162,6 +4166,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         experts,
         saved: saved.as_ref(),
         embed: plan.embed > 0,
+        layered: plan.layered > 0,
         rest: plan.rest,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;

@@ -583,6 +583,7 @@ ROW_EACH(e2b8, 0)                   // XIELU
 ROW_EACH(210, 0)                    // SILU
 ROW_EACH(2100109, 0)                // MEAN_SILU
 ROW_EACH(22240112, 0)               // SIGMOID_GATE
+ROW_EACH(e22801230108, 0)           // LAYER_INPUT
 ROW_ONE(223, 0, 0)                  // ADD
 ROW_ONE(223, 0, 2)                  // ADD, of an fp32 slot
 ROW_ONE(24724, 0, 6)                // GATED_ADD, its factors fp32
@@ -593,3 +594,4 @@ ROW_ONE(e215, 0, 0)                 // RELU2
 ROW_ONE(e2b8, 0, 0)                 // XIELU
 ROW_ONE(210, 0, 0)                  // SILU
 ROW_ONE(2100109, 0, 0)              // MEAN_SILU
+ROW_ONE(e22801230108, 0, 0)         // LAYER_INPUT

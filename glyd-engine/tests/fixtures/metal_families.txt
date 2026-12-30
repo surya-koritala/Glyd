@@ -1,6 +1,8 @@
 Gemma | gemma4_12b_config | runs
 Gemma | gemma-4-12B-it-GPTQ-INT4 | runs
 Gemma | gemma-4-12B-it | runs
+Gemma | gemma-4-E2B-it | lacks inputs a layer made at the embedding; a layer's inputs from a table by token; keys and values of another layer
+Gemma | gemma-4-E4B-it | lacks inputs a layer made at the embedding; a layer's inputs from a table by token; keys and values of another layer
 Gemma | runtime/gemma4_model | runs
 Qwen | qwen35_configs.json:Qwen/Qwen3.5-0.8B | runs
 Qwen | qwen35_configs.json:Qwen/Qwen3.5-2B | runs
@@ -135,8 +137,11 @@ Apertus | apertus1p5_config | runs
 ModernBERT | multilingual-reranker-small | lacks a window on both sides
 
 # A kind the Mac's GPU lacks, and the README's families with a release of it
+1 | a layer's inputs from a table by token | Gemma
 1 | a window on both sides | ModernBERT
 1 | an indexer by the entmax of its blocks | Unlimited OCR
 1 | an indexer within a window, over another layer's keys or of another layer's choice | Unlimited OCR
+1 | inputs a layer made at the embedding | Gemma
+1 | keys and values of another layer | Gemma
 1 | looped depth of several residual rows | Inkling
 1 | looped depth whose passes read the pass before | Inkling

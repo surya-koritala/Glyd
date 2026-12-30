@@ -33,7 +33,7 @@ pub enum Family {
     /// in the "4x" mode with no window merge): they read images. MiniCPM-V 4.6's are left by name: it reads no images.
     Qwen35,
     NemotronH,
-    /// Gemma 4 dense (12B, 31B); the 26B-A4B mixture of experts and the E models are refused.
+    /// Gemma 4 dense (E2B, E4B, 12B, 31B); the 26B-A4B mixture of experts is refused.
     Gemma4,
     /// Kimi-K3 and K3.1 (`kimi_k3`, `kimi_k31`): the vision encoder and its projector are read (`describe::kimi_tower`): they read images.
     Kimi,
@@ -1039,7 +1039,7 @@ pub fn family(cfg_text: &str, name: &str) -> Result<Family, Refusal> {
 /// `family` of a config.json parsed once: the family by its names, `runtime::config`'s one rule.
 pub fn family_in(c: &ModelConfig, name: &str) -> Result<Family, Refusal> {
     if c.family() == Some(Family::Gemma4) {
-        // (the 26B-A4B mixture of experts and the E models are refused whatever the level)
+        // (the 26B-A4B mixture of experts is refused whatever the level)
         if let Err(e) = crate::gemma4::ConfigG4::of(c, None, false) {
             if e.msg.contains("not in this engine yet") {
                 return Err(Refusal::unsupported(format!("{name}: {}", e.msg), "Run Gemma 4 12B or 31B: glyd run google/gemma-4-12B-it"));

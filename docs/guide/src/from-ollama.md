@@ -17,7 +17,7 @@ glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollam
 - It is decoded as it is loaded, with no second copy of it on the disk, and it takes more GPU memory than the file
   ([Quantized GGUF files](first-run.md#quantized-gguf-files) has the details). `glyd rm ollama:MODEL` takes out what Glyd keeps of it, and leaves Ollama's file.
 - The chat template and the sampling defaults are the ones in the model's file. Ollama's own template, system prompt and parameters for it are not read.
-- Not run: Gemma 4 E2B and E4B (`gemma4:latest` is E4B), whose per-layer embeddings the engine does not have yet; Gemma 4 12B and 31B run.
+- Gemma 4 E2B and E4B (`gemma4:latest` is E4B) run for text, on one NVIDIA GPU.
 - Not run: a cloud model, a model Ollama keeps as one file a tensor or in several files, and one with an adapter in Ollama's form. Images
   are not read by a model from Ollama's folder; the model's own release on the Hub reads them where its family does.
 - The folders looked in are `$OLLAMA_MODELS`, `~/.ollama/models`, and on Linux that of the service Ollama's installer sets up

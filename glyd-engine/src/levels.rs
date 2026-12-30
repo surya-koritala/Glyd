@@ -152,10 +152,12 @@ pub fn short_name(model: &str) -> String {
 
 /// The draft model published beside MODEL, by the name its publisher gives it (google/gemma-4-12B-it: google/gemma-4-12B-it-assistant), else None. The
 /// one rule for which downloads bring a draft model: `ship` packs it into the model's pre-packed repos, and the planner keeps room for it (src/plan.rs
-/// `draft_to_come`) where the model is still to come.
+/// `draft_to_come`) where the model is still to come. Not of Gemma 4's smallest sizes (E2B, E4B): the head of their draft models scores groups of tokens first, which the
+/// engine does not run.
 pub fn draft_repo(model: &str) -> Option<String> {
     let name = short_name(model);
-    name.to_ascii_lowercase().starts_with("gemma-4-").then(|| format!("google/{name}-assistant"))
+    let low = name.to_ascii_lowercase();
+    (low.starts_with("gemma-4-") && !low.starts_with("gemma-4-e")).then(|| format!("google/{name}-assistant"))
 }
 
 /// A model's Hub name and the shorter one its pre-packed repos have.

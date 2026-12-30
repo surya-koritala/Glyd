@@ -1699,7 +1699,7 @@ pub(crate) fn engine_at(case: &str, dir: &Path, level: &str, layout: Layout) -> 
     }
     let o = dyn_opts(Some(layout));
     match case_of_form(case) {
-        "gemma4" | "gemma4-kv" => gemma4_at(dir, Some(layout)),
+        "gemma4" | "gemma4-kv" | "gemma4-e" | "gemma4-e4" => gemma4_at(dir, Some(layout)),
         "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
         "dense" => boxed(crate::dynamic::dense::load(dir, &o)),
         "nemotron-h" => nemotron_at(dir, Some(layout)),
@@ -1968,6 +1968,61 @@ pub fn gemma4_kv_random(out: &Path) -> Result<()> {
         "enable_moe_block": false, "hidden_size_per_layer_input": 0, "hidden_activation": "gelu_pytorch_tanh",
         "rope_parameters": {"sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}, "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}}}}"#;
     gemma4_shaped_random(out, text, 0x2026_1123_0000_00e2)
+}
+
+/// A small Gemma 4 whole as its two smallest sizes are: eight layers of which the last four read earlier layers' keys and values, per-layer inputs of 256 values from a
+/// table by token of their own, no K = V. `wide`: one key-value head and the double-wide MLP in the sharing layers (E2B's); else two key-value heads and one width (E4B's).
+fn gemma4_e_text(wide: bool) -> String {
+    let kinds: Vec<&str> = (0..8).map(|l| if l % 4 == 3 { "full_attention" } else { "sliding_attention" }).collect();
+    serde_json::json!({"architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4", "eos_token_id": [1, 106],
+        "text_config": {"model_type": "gemma4_text", "hidden_size": 512, "num_hidden_layers": 8, "num_attention_heads": 4, "num_key_value_heads": if wide { 1 } else { 2 },
+        "attention_k_eq_v": false, "head_dim": 256, "global_head_dim": 512, "intermediate_size": 512, "vocab_size": 4096, "rms_norm_eps": 1e-6, "sliding_window": 32,
+        "layer_types": kinds, "num_kv_shared_layers": 4, "use_double_wide_mlp": wide, "final_logit_softcapping": 30.0, "max_position_embeddings": 4096,
+        "enable_moe_block": false, "hidden_size_per_layer_input": 256, "vocab_size_per_layer_input": 4096, "hidden_activation": "gelu_pytorch_tanh",
+        "rope_parameters": {"sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}, "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}}}})
+    .to_string()
+}
+
+pub fn gemma4_e2b_random(out: &Path) -> Result<()> {
+    gemma4_drawn(out, &gemma4_e_text(true), 0x2026_1230_0000_00e2, (0.1, 0.3), None, GEMMA4_HEAD)
+}
+
+pub fn gemma4_e4b_random(out: &Path) -> Result<()> {
+    gemma4_drawn(out, &gemma4_e_text(false), 0x2026_1230_0000_00e4, (0.1, 0.3), None, GEMMA4_HEAD)
+}
+
+/// The second part of the cases with a table by token: the same passes with the table on the GPU, lossless, in the host's place (`Placing::layered`): every row the same
+/// bits; and that the engine with the table on the host stages rows there and the other does not.
+fn gemma4_e_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<bool> {
+    use crate::dynamic::tables::LAYERED_HERE;
+    let c = crate::gemma4::ConfigG4::load(dir)?;
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let run = |here: bool| -> Result<(Vec<Vec<f32>>, bool)> {
+        LAYERED_HERE.set(here);
+        let e = Dyn::new(dir, &m, crate::dynamic::gemma4::lowered(dir, &c)?, None, &dyn_opts(level_layout(&lb.level)?));
+        LAYERED_HERE.set(false);
+        let mut e = e?;
+        let mut rows = Vec::new();
+        for (prompt, steps) in [(&fx.prompt, &fx.decode[..]), (&fx.long, &fx.decode[..])] {
+            e.reset()?;
+            e.prefill(prompt)?;
+            rows.push(e.logits()?);
+            for &t in steps {
+                e.step(t)?;
+                rows.push(e.logits()?);
+            }
+        }
+        Ok((rows, e.table_on_host()))
+    };
+    let ((host, there), (gpu, here)) = (run(false)?, run(true)?);
+    let differ = host.iter().zip(&gpu).filter(|(a, b)| a.iter().map(|x| x.to_bits()).ne(b.iter().map(|x| x.to_bits()))).count();
+    let ok = differ == 0 && host.len() == gpu.len() && there && !here;
+    println!(
+        "     {} the per-layer table on the GPU against the host's: {differ} of {} rows not the same bits (on the host: {there}, then {here})",
+        if ok { "ok  " } else { "FAIL" },
+        host.len()
+    );
+    Ok(ok)
 }
 
 /// Qwen3.8-Flash-Next on the description executor (src/dynamic/qwen4x.rs) at every level, as the other cases' engines: the matrices at the level (penguin's lossless
@@ -4344,7 +4399,7 @@ fn load_beside(dir: &Path, beside: Option<&Path>, o: &DynOpts, k: usize) -> Resu
     let one = crate::dynamic::split::one_gpu(&crate::runtime::describe::describe_dir_of(dir, &m)?.0)?;
     let level = o.layout.unwrap_or(Layout::Tiered);
     let (draft, head) = (beside.map(|d| (d, k)), beside.is_none().then_some(k));
-    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft, head, experts: None, saved: None, embed: false, rest: None };
+    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft, head, experts: None, saved: None, embed: false, layered: false, rest: None };
     (one.load)(dir, &m, &load)
 }
 
@@ -6297,6 +6352,26 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             on_choices: None,
             also: None,
+        },
+        Case {
+            id: "gemma4-e",
+            family: "Gemma 4 E2B layers (per-layer inputs from a table by token, KV sharing, the double-wide MLP)",
+            weights: Weights::Random(gemma4_e2b_random),
+            engine: gemma4_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: Some(gemma4_e_also),
+        },
+        Case {
+            id: "gemma4-e4",
+            family: "Gemma 4 E4B layers (per-layer inputs from a table by token, KV sharing, two key-value heads)",
+            weights: Weights::Random(gemma4_e4b_random),
+            engine: gemma4_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: Some(gemma4_e_also),
         },
         Case {
             id: "qwen4x",
@@ -11425,7 +11500,7 @@ mod tests {
 /// The case's model in `dir` on the description executor.
 pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Result<Dyn> {
     Ok(match case_of_form(q4_case(case).0) {
-        "gemma4" | "gemma4-kv" => {
+        "gemma4" | "gemma4-kv" | "gemma4-e" | "gemma4-e4" => {
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
@@ -11557,6 +11632,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
     match case {
         "gemma4" => gemma4_random(dir),
         "gemma4-kv" => gemma4_kv_random(dir),
+        "gemma4-e" => gemma4_e2b_random(dir),
+        "gemma4-e4" => gemma4_e4b_random(dir),
         "qwen35" => qwen35_random(dir),
         "qwen35-wide" => qwen35_wide_random(dir),
         "minicpm" => minicpm_random(dir),

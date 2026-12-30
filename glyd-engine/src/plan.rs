@@ -2917,6 +2917,8 @@ pub struct LoadPlan {
     /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
     /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
     pub embed: u64,
+    /// The bytes of the per-layer inputs' table by token on the GPU (`kinds::PerLayerIn::own`, Gemma 4's smallest sizes), as `embed`'s are: a step then need not wait for the token before it.
+    pub layered: u64,
     /// The table of the parts the plan has the model by, where that is not the family's own for want of room (`parts::steps`, `sizing::rest_is_short`).
     pub rest: Option<crate::parts::Parts>,
     /// The other tables the same GPU holds the whole model by, for as many users, each with its longest context: longer than the plan's in fewer bits, shorter in more.
@@ -3048,6 +3050,9 @@ impl LoadPlan {
         if self.embed > 0 {
             plan["embedding_on_gpu_bytes"] = self.embed.into();
         }
+        if self.layered > 0 {
+            plan["layer_table_on_gpu_bytes"] = self.layered.into();
+        }
         // (the copies of the smaller matrices, where there are any: as above)
         if let Some(ctx) = self.whole_at {
             plan["whole_on_gpu_context"] = ctx.into();
@@ -3152,6 +3157,9 @@ impl LoadPlan {
         }
         if self.embed > 0 {
             s += &format!("; its token embedding ({}, lossless) on the GPU, where there is room for it", gb(self.embed));
+        }
+        if self.layered > 0 {
+            s += &format!("; its per-layer table ({}, lossless) on the GPU, where there is room for it", gb(self.layered));
         }
         if self.copies > 0 {
             s += &format!("; its smaller matrices once more in 16 bits ({}), where there is room for them", gb(self.copies));
@@ -6725,11 +6733,25 @@ pub mod sizing {
     /// no level is given up for it. There a prompt's rows are read on the GPU and not gathered by the host. Not
     /// where the experts or layers are in the computer's memory, whose places on the GPU are worth more, nor across GPUs; and not where the development switch keeps every table on the host.
     pub(crate) fn with_embedding(p: LoadPlan, e: Option<Embedding>) -> LoadPlan {
-        let Some(e) = e.filter(|e| p.tables >= e.stored && p.free >= p.gpu_total() + e.held) else { return p };
-        if p.experts.is_some() || p.spread.is_some() || crate::dynamic::tables::forced() == Some(crate::runtime::kinds::TableAt::Host) {
-            return p;
+        match e.filter(|e| table_fits(&p, e)) {
+            Some(e) => LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p },
+            None => p,
         }
-        LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
+    }
+
+    /// The plan `p` with the per-layer inputs' table by token `e` on the GPU, by the rule of the token embedding (`with_embedding`): the last thing to be given room, once every user has its context.
+    /// There a step's rows are read by the ids the GPU has, and the step is launched before the host has the token; from the host each step waits for the one before it.
+    pub(crate) fn with_layered(p: LoadPlan, e: Option<Embedding>) -> LoadPlan {
+        match e.filter(|e| table_fits(&p, e)) {
+            Some(e) => LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, layered: e.held, ..p },
+            None => p,
+        }
+    }
+
+    /// Whether the table `e`, which the plan `p` has on the host, can be on the GPU in what is left of it: one GPU that holds the whole model, and no switch that keeps every table on the host.
+    fn table_fits(p: &LoadPlan, e: &Embedding) -> bool {
+        let whole = p.experts.is_none() && p.spread.is_none();
+        whole && p.tables >= e.stored && p.free >= p.gpu_total() + e.held && crate::dynamic::tables::forced() != Some(crate::runtime::kinds::TableAt::Host)
     }
 
     /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`), and before a draft head has its room (`head_first`): what a coding agent's first message takes, its tools and rules among it.
@@ -6899,6 +6921,7 @@ pub mod sizing {
                 spread: None,
                 tables: 0,
                 embed: 0,
+                layered: 0,
                 rest: None,
                 rest_else: Vec::new(),
                 rest_plain: None,
@@ -7478,6 +7501,8 @@ pub mod sizing {
         /// The token embedding, where it is one of those tables and its loader can hold it on the GPU instead (`split::OneGpu::embeds`): its bytes as stored, among `tables`, and what the GPU
         /// takes for it (`with_embedding`).
         pub embed: Option<Embedding>,
+        /// The per-layer inputs' table by token, likewise (`with_layered`).
+        pub layered: Option<Embedding>,
         /// The bytes that its smaller matrices take once more in bf16 (`with_copies`): those of its layers, without its routed experts, whose shape has the products that read such a copy (`skinny::whole::shape`).
         pub copies: u64,
         /// What passes of each of `PASSES` rows take more of the GPU than those of a chunk: the model, and beside it a draft head whose guesses ride in a server's steps. None: its description has an operation whose
@@ -7487,7 +7512,7 @@ pub mod sizing {
         pub wider: u64,
     }
 
-    /// The token embedding a description reads by rows on the host: its bytes as stored there, and on the GPU, where it is lossless at every level, for the host reads the release's own values.
+    /// The token embedding, or the per-layer inputs' table by token, that a description reads by rows on the host: its bytes as stored there, and on the GPU, where it is lossless at every level, for the host reads the release's own values.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct Embedding {
         pub stored: u64,
@@ -7881,11 +7906,16 @@ pub mod sizing {
         let (stored, tower_gpu) = (host_tables(model, packed, &host, &d), tower_room(&d, c));
         let tables = stored.values().sum::<u64>();
         // (its token embedding, where it is one of them and the level's loader can hold it on the GPU instead: `with_embedding`)
-        let embed =
-            stored.get(&d.embed).filter(|_| crate::dynamic::split::one_gpu(&d).is_ok_and(|g| g.embeds)).zip(d.shapes.get(&d.embed)).map(|(&stored, s)| {
+        let on_gpu = |name: &String| {
+            stored.get(name).zip(d.shapes.get(name)).map(|(&stored, s)| {
                 let bf16 = 2 * s.iter().product::<usize>() as u64;
                 Embedding { stored, held: (bf16 as f64 * bits(Layout::Tiered) / 16.0) as u64 }
-            });
+            })
+        };
+        let one = crate::dynamic::split::one_gpu(&d);
+        let embed = on_gpu(&d.embed).filter(|_| one.as_ref().is_ok_and(|g| g.embeds));
+        // (and its per-layer inputs' table by token: `with_layered`)
+        let layered = crate::dynamic::tables::layer_names(&d).first().and_then(on_gpu).filter(|_| one.as_ref().is_ok_and(|g| g.layered));
         let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name) && !host.contains(&t.name)).collect();
         let packs: Vec<_> = packs.into_iter().filter(|p| !p.parts.iter().all(|(n, _)| host.contains(n))).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
@@ -8124,6 +8154,7 @@ pub mod sizing {
             tables,
             tower: tower_gpu,
             embed,
+            layered,
             copies,
         })
     }
@@ -8289,6 +8320,7 @@ pub mod sizing {
         let (lv, p) = if steps.is_empty() { planned(None)? } else { step_of(steps.into_iter().map(|t| (t, planned(Some(t)))).collect())? };
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
+        let p = with_layered(p, lv.layered);
         let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
         tables_locked(a, &name, &p, host)?;
         Ok(p)
@@ -8942,6 +8974,7 @@ pub mod sizing {
             }),
             tables: 0,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -10057,6 +10090,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -11317,6 +11351,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -11842,6 +11877,7 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -11922,6 +11958,9 @@ mod tests {
 
     // (#970, #996: Qwen4's tables on the host and its tower's room, a file of their own)
     mod qwen4_host;
+
+    // (Gemma 4's smallest sizes: their per-layer table by token)
+    mod gemma;
 
     /// A release's config.json and its tensors as its recorded headers give them (tests/fixtures/headers: the Hub's safetensors headers, read by ranges, no weights).
     fn recorded_release(name: &str) -> (String, crate::sizes::Table) {

@@ -50,7 +50,8 @@ same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--e
 lossless level (penguin) from the release's own weights, and at kestrel, linnet and wren, where the family has those levels, from the model's packs, which take
 a half to a third of the memory (`glyd run MODEL:kestrel`; the first run packs the model, once).
 
-The families whose text models run whole on it: Gemma, Qwen, Llama, Mistral, Nemotron, Kimi, GLM, DeepSeek, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, MiniMax, ERNIE, Hunyuan, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, A.X, AliceAI, Ricursive, Nanbeige, Dory, LongCat, dots, MiniCPM, Alpamayo, Ergo, Intern, Step, Apertus.
+The families whose text models run whole on it: Qwen, Llama, Mistral, Nemotron, Kimi, GLM, DeepSeek, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, MiMo, MiniMax, ERNIE, Hunyuan, Ling, Flint, Cosmos, Cohere, Bienenelfe, Beam, A.X, AliceAI, Ricursive, Nanbeige, Dory, LongCat, dots, MiniCPM, Alpamayo, Ergo, Intern, Step, Apertus.
+Gemma 4 12B and 31B run whole on it too; E2B and E4B do not run on a Mac's GPU yet.
 
 Each kind of layer is held to the engine's reference arithmetic on small models, at each of the four levels. Of the releases themselves, ones of Granite,
 Mellum, Nanbeige, MiniCPM and Cohere have been run on a Mac's GPU so far.
