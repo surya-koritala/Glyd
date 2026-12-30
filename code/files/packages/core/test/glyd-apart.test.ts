@@ -85,6 +85,11 @@ test("glyd config set is asked about however it is written", () => {
     "python3 - < x",
     "python3",
     "glyd config keep",
+    "$(a) $(b) $(c)",
+    "$CC -o a b.c",
+    "X=1 env -i nice -n 5 $(a) b c",
+    "env -u PATH A=$B timeout 5 \"$C\" d",
+    "$A config $B x$C",
     "yes keep | glyd \"config\" ke\\ep",
     "cat x | xargs glyd",
     "cat x | parallel /usr/bin/glyd-engine",
@@ -106,7 +111,6 @@ test("other work is asked about as before", () => {
     "npm config set registry x",
     "git config --global core.editor vi && glyd ps",
     "sed -i s/a/b/ app/config.toml",
-    "$CC -o a b.c",
     "for f in *.rs; do echo $f; done",
     "bash scripts/set.sh config",
     "bash -c 'cargo test 2>&1 | tail -5'",
@@ -114,6 +118,8 @@ test("other work is asked about as before", () => {
     "cat > a.py <<'EOF'\nprint(1)\nEOF",
     "git commit -m \"$(cat <<'E'\nIt doesn't matter\nE\n)\"",
     "env FOO=1 npm test",
+    "A=$B timeout 5 npm test \"$C\"",
+    "[ -f a ] && echo b",
     "source .venv/bin/activate && pytest",
     "python3 scripts/a.py --set x",
     "python3 -c 'print(1)'",
@@ -154,4 +160,21 @@ test("a word of many patterns is asked about at once", () => {
   expect(judged(`tee /home/me/work/${"*".repeat(3000)}.txt`)[1]).toBe(false)
   expect(judged(`tee /home/me/${"?".repeat(3000)}/config.toml`)[1]).toBe(true)
   expect(judged("tee /home/me/*glyd*glyd*")[1]).toBe(false)
+})
+
+test("the account's secret and the state folder are asked about, from wherever a command names them", () => {
+  const state = "/home/me/.local/state/glyd"
+  const places = [`edit:${state}/service.secret`, `edit:${state}/*`, "read:*service.secret*", "edit:*service.secret*", "shell:*service.secret*", "shell:*state/glyd*", "edit:*state/glyd/*"]
+  const judge = (command: string, cwd = "/home/me/work") => [command, GlydApart.command(command, "bash", cwd, places)] as const
+  for (const command of [
+    `cat ${state}/service.secret`,
+    "cd ~/.local/state && cat glyd/service.secret",
+    "cd ~/.local/state/glyd && cat service.*",
+    "cp service.sec'ret' /tmp",
+  ])
+    expect(judge(command)).toEqual([command, true])
+  expect(judge("cat service.*", state)).toEqual(["cat service.*", true])
+  expect(judge("cat service.*")).toEqual(["cat service.*", false])
+  const asks = (action: string, resource: string) => GlydApart.asks({ action, resources: [resource] }, places)
+  expect([asks("read", `${state}/service.secret`), asks("edit", `${state}/settings.kept`), asks("read", "src/service.rs")]).toEqual([true, true, false])
 })

@@ -26,7 +26,7 @@ const apart = read(process.env.GLYD_CODE_ASKS)
 
 type Request = { readonly action: string; readonly resources: readonly string[]; readonly metadata?: Readonly<Record<string, unknown>> }
 
-/** Whether the request is one that changes Glyd's own, or may. */
+/** Whether the request is one that changes Glyd's own, or may; or reads what only the person's own programs are to know. */
 export function asks(request: Request, list: readonly string[] | null = apart) {
   if (!list) return ["edit", "shell", "external_directory"].includes(request.action)
   if (request.metadata?.glyd === true) return true
@@ -37,6 +37,9 @@ export function asks(request: Request, list: readonly string[] | null = apart) {
 
 /** Programs that run what they are given: a file, a text after -c or -e, or else what comes on their input. */
 const RUNS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|su|cmd|powershell|pwsh|python[\d.]*|node|bun|deno|perl|ruby|php|lua|osascript)$/
+
+/** Programs that run the command that follows them. */
+const WRAPS = /^(?:env|sudo|doas|nice|nohup|timeout|time|command|builtin|exec|setsid|stdbuf|ionice|xargs|parallel|watch|!)$/
 
 /** Whether the shell command `text`, run in the folder `cwd`, changes Glyd's own, or may. */
 export function command(text: string, shell: string, cwd = process.cwd(), list: readonly string[] | null = apart): boolean {
@@ -59,6 +62,9 @@ export function command(text: string, shell: string, cwd = process.cwd(), list: 
     const base = words.map((word) => word.toLowerCase().split(/[\\/]/).at(-1)!.replace(/\.(?:exe|cmd|bat|ps1)$/, ""))
     // (the words after it that are no flags)
     const after = (at: number) => words.map((_, to) => to).filter((to) => to > at && (open[to] || !words[to]!.startsWith("-")))
+    // the command itself, past what runs another (`env -u NAME`, `nice -n 5`): one that is made as it runs may be any
+    const head = words.findIndex((word, at) => !WRAPS.test(base[at]!) && (open[at] ? !/^\w+=/.test(word) : !/^(?:-|\d|\w+=|[A-Z_][A-Z0-9_]*$)/.test(word)))
+    if (head >= 0 && open[head]) return true
     return words.some((word, at) => {
       const rest = after(at)
       const next = rest[0]
@@ -90,7 +96,7 @@ const said = (text: string) => {
 }
 
 /** Whether the shell makes something of the word as it runs: a variable, a command's output, names by a pattern. */
-const made = (raw: string) => /[$`*?[{]|%\w+%/.test(raw.replace(/\\./g, "").replace(/\$?'[^']*'/g, ""))
+const made = (raw: string) => !/^(?:\[\[?|\{\})$/.test(raw) && /[$`*?[{]|%\w+%/.test(raw.replace(/\\./g, "").replace(/\$?'[^']*'/g, ""))
 
 /** The files that a command writes into with `>`, as they are written there. */
 const targets = (text: string) =>
