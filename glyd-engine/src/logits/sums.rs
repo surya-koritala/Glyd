@@ -202,7 +202,7 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize),
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
         // (the tall ones have 128 outputs a block: `manyrows256p`, two blocks side by side. A head's, `manyrows128wl6`: begun anew more often)
         let form = kernel["manyrows".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
-        let (cluster, outputs) = (if by == 176 || form.starts_with('p') { 2 } else { 1 }, if by == 256 { 128 } else { 256 });
+        let (cluster, outputs) = (if by == 176 || form.starts_with('p') { 2 } else { 1 }, if by == 256 || by == 192 { 128 } else { 256 });
         let head = form.starts_with('w');
         return Some((64 * run(outputs * cluster, by, blocks / cluster)).min(if head { 64 * crate::dense_hopper::HEAD_RUN as usize } else { ANEW }));
     }
@@ -799,6 +799,10 @@ mod tests {
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
         assert_eq!(["manyrows256l4h", "manyrows256pl4h"].map(|k| in_a_row(k, 114, (3840, 4096, 256))), [Some(64 * 17); 2]);
+        assert_eq!(
+            ["manyrows192l4", "manyrows192pl4"].map(|k| in_a_row(k, 114, (3840, 4096, 192))),
+            ["manyrows256l4", "manyrows256pl4"].map(|k| in_a_row(k, 114, (3840, 4096, 256)))
+        );
         assert_eq!(["manyrows128wl6", "manyrows128l6"].map(|k| in_a_row(k, 114, (30_720, 3840, 128))), [Some(512), Some(2048)]);
         let of = |v: &[Option<usize>]| longest(&v.iter().copied().collect());
         assert_eq!((of(&[Some(480)]), of(&[Some(1920), Some(480)]), of(&[None, Some(480)])), ("480".into(), "480 to 1920".into(), "an unknown number".into()));

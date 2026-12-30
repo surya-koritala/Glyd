@@ -73,6 +73,9 @@ DH_WGMMA(64, DH_RA, DH_DA, "%32", "%33", "%34", "%35", "%36", "%37")
 DH_WGMMA(128, DH_RA ", " DH_RB, DH_DA DH_COMMA DH_DB, "%64", "%65", "%66", "%67", "%68", "%69")
 DH_WGMMA(160, DH_RA ", " DH_RB ", " DH_RC, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC, "%80", "%81", "%82", "%83", "%84", "%85")
 DH_WGMMA(176, DH_RA ", " DH_RB ", " DH_RC ", " DH_RD, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC DH_COMMA DH_DD, "%88", "%89", "%90", "%91", "%92", "%93")
+#define DH_RE "%88, %89, %90, %91, %92, %93, %94, %95"
+#define DH_DE "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95])
+DH_WGMMA(192, DH_RA ", " DH_RB ", " DH_RC ", " DH_RD ", " DH_RE, DH_DA DH_COMMA DH_DB DH_COMMA DH_DC DH_COMMA DH_DD DH_COMMA DH_DE, "%96", "%97", "%98", "%99", "%100", "%101")
 DH_WGMMA(256, DH_RA ", " DH_RB ", " DH_RH, DH_DA DH_COMMA DH_DB DH_COMMA DH_DH, "%128", "%129", "%130", "%131", "%132", "%133")
 
 typedef __nv_bfloat162 bf2;
@@ -590,22 +593,30 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 MANY_ROWS(128l4, false, 4, 128, 1, 5, false, 194816)
 MANY_ROWS(160l4, false, 4, 160, 1, 4, false, 201984)
 MANY_ROWS(176l4, false, 4, 176, 2, 4, false, 218368)
-// (tall ones, 256 rows by 128 outputs a block, and by two blocks that read the rows together)
-#define TALL_ROWS(NAME, EXACT, BITS, CL, SHARED_BYTES) \
+// (tall ones, 256 or 192 rows by 128 outputs a block, and by two blocks that read the rows together: a tile costs its whole time however few rows it holds, so 192 rows have one of their own)
+#define TALL_ROWS(NAME, EXACT, BITS, ROWS, CL, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
         unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
-        using Tall = dh::Form<EXACT, BITS, 128, CL, 4, false, false, true>; \
+        using Tall = dh::Form<EXACT, BITS, ROWS / 2, CL, 4, false, false, true>; \
         static_assert(Tall::SHARED == SHARED_BYTES && Tall::THREADS == 384 && Tall::NS == 4, "src/dense_hopper.rs `SHARED`"); \
         dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
     }
-TALL_ROWS(256l4, false, 4, 1, 218368)
-TALL_ROWS(256l5, false, 5, 1, 222464)
-TALL_ROWS(256l6, false, 6, 1, 226560)
-TALL_ROWS(256l4h, true, 4, 1, 218368)
-TALL_ROWS(256pl4, false, 4, 2, 218368)
-TALL_ROWS(256pl5, false, 5, 2, 222464)
-TALL_ROWS(256pl6, false, 6, 2, 226560)
-TALL_ROWS(256pl4h, true, 4, 2, 218368)
+TALL_ROWS(256l4, false, 4, 256, 1, 218368)
+TALL_ROWS(192l4, false, 4, 192, 1, 169216)
+TALL_ROWS(256l5, false, 5, 256, 1, 222464)
+TALL_ROWS(192l5, false, 5, 192, 1, 173312)
+TALL_ROWS(256l6, false, 6, 256, 1, 226560)
+TALL_ROWS(192l6, false, 6, 192, 1, 177408)
+TALL_ROWS(256l4h, true, 4, 256, 1, 218368)
+TALL_ROWS(192l4h, true, 4, 192, 1, 169216)
+TALL_ROWS(256pl4, false, 4, 256, 2, 218368)
+TALL_ROWS(192pl4, false, 4, 192, 2, 169216)
+TALL_ROWS(256pl5, false, 5, 256, 2, 222464)
+TALL_ROWS(192pl5, false, 5, 192, 2, 173312)
+TALL_ROWS(256pl6, false, 6, 256, 2, 226560)
+TALL_ROWS(192pl6, false, 6, 192, 2, 177408)
+TALL_ROWS(256pl4h, true, 4, 256, 2, 218368)
+TALL_ROWS(192pl4h, true, 4, 192, 2, 169216)
 MANY_ROWS(128l5, false, 5, 128, 1, 5, false, 205056)
 MANY_ROWS(160l5, false, 5, 160, 1, 4, false, 210176)
 MANY_ROWS(176l5, false, 5, 176, 2, 4, false, 226560)
