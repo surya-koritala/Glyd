@@ -19,6 +19,15 @@ impl DenseBy for Dyn {
         &self.lib
     }
 
+    fn may_join(&self) -> bool {
+        #[cfg(feature = "dev")]
+        if self.products_held() || self.products.named() || self.other_order.get().is_some() {
+            return false;
+        }
+        // (a calibration reads every product's input)
+        !crate::calibrate::reading()
+    }
+
     fn aside_for(&self, packs: &[&PackBuf], t: usize) -> Option<&Aside> {
         self.aside_of(Place::SharedExpert, packs, t)
     }

@@ -1020,7 +1020,7 @@ fn joined_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) ->
 fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let t = &f.gguf.tensors[o.src];
     let data = f.data(t)?;
-    let cols = o.cols as usize;
+    let cols = o.wide as usize;
     let bad = |what: &str| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
     let (values, size) = gguf_quant::block(t.ty).ok_or_else(|| bad("is of a type not decoded"))?;
     if cols % values != 0 {
@@ -1135,7 +1135,7 @@ pub(crate) fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u
     }
     let data = f.data(t)?;
     let width = if t.ty == F32 { 4 } else { 2 };
-    let cols = o.cols as usize;
+    let cols = o.wide as usize;
     let raw = t.ty == BF16 && o.values == Values::Stored;
     let mut vals: Vec<f32> = Vec::with_capacity(cols);
     let mut bytes: Vec<u8> = Vec::with_capacity(cols * 2);
@@ -1369,6 +1369,10 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
     h.update(gguf_arch::VERSION.as_bytes());
     h.update(f.header_bytes());
+    // (a directory made of such a file before its draft layer was read lacks it: made again, and no other file's)
+    if outs.iter().any(|o| o.name.starts_with("mtp.")) {
+        h.update(b"mtp");
+    }
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let stem = split_of(&first).map_or(first.strip_suffix(".gguf").unwrap_or(&first), |(prefix, _, _)| prefix);
     let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();

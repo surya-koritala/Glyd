@@ -1,0 +1,1 @@
+- The draft layer in a Qwen 4 GGUF is read, and guesses as the release's own draft head does. A copy already made of such a file is made again once.
