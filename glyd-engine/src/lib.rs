@@ -244,6 +244,7 @@ pub mod qwen_tools;
 #[cfg(feature = "dev")]
 pub mod qx_trellis;
 pub mod reader;
+pub(crate) mod records;
 #[cfg(feature = "dev")]
 pub mod report;
 /// Room for a model on Windows before it loads.
