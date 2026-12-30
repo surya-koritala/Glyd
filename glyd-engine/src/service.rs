@@ -3182,6 +3182,8 @@ struct Server {
     models: std::sync::RwLock<Arc<Models>>,
     /// Held while a setting is changed.
     saving: Mutex<()>,
+    /// `glyd tune` at work for a screen (`trying`).
+    trying: Mutex<Option<trying::Trying>>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -3205,6 +3207,7 @@ struct Server {
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
 mod settings;
+mod trying;
 pub(crate) use settings::PATH as SETTINGS;
 
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
@@ -5071,6 +5074,7 @@ fn serve_with(
         key,
         models: std::sync::RwLock::new(Arc::new(models)),
         saving: Mutex::default(),
+        trying: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),

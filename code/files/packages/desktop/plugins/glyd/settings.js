@@ -27,6 +27,8 @@ exports.add = (ctx, current, moved) => {
     let closed = "";
     let found = null;
     let listed = "";
+    let stopped = false;
+    let ended = false;
 
     async function ask(method, input) {
         const answer = await Server.RpcAsync(RPC, method, input, { timeout: 200 });
@@ -48,7 +50,8 @@ exports.add = (ctx, current, moved) => {
         }
         [now, trouble] = answer.trouble ? [null, answer.trouble] : [answer.said, ""];
         if (now != null) {
-            entries(now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key}` }))));
+            const first = now.try ? [{ id: "glyd-try", title: now.try.title, description: now.try.text, keywords: "glyd best fastest speed tune" }] : [];
+            entries(first.concat(now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key}` })))));
         }
         changed.Fire();
         if (now == null || model === "") {
@@ -107,6 +110,58 @@ exports.add = (ctx, current, moved) => {
             }
         }
         await read();
+    }
+
+    // Other settings are tried by Glyd, its words shown as they come; then the person chooses.
+    async function best() {
+        const model = name();
+        busy = "try";
+        doing = I18n.T("settings.tries");
+        changed.Fire();
+        let state = await ask("try", { model, begin: true });
+        while (!ended && state.said && state.said.running) {
+            const words = state.said.words;
+            if (words.length > 0) {
+                doing = words[words.length - 1];
+                changed.Fire();
+            }
+            await task.wait(1);
+            if (stopped) {
+                break;
+            }
+            state = await ask("try", { model });
+        }
+        const title = now != null && now.try ? now.try.title : "";
+        let done = null;
+        if (state.trouble && !stopped) {
+            await Dialog.AlertAsync({ title, body: state.trouble });
+        } else if (!ended && !stopped && !state.trouble) {
+            const body = state.said.words.join("\n");
+            const options = state.said.choices.map((one) => ({ value: one.when, label: one.label }));
+            const way = options.length > 0 ? await Dialog.SelectAsync({ title, body, options, value: options[0].value }) : (await Dialog.AlertAsync({ title, body }), null);
+            done = await ask("try", { model, answer: way || "stop" });
+            if (way) {
+                if (done.trouble) {
+                    await Dialog.AlertAsync({ title, body: done.trouble });
+                } else {
+                    Toast.Success(title, done.said.words);
+                }
+            }
+        }
+        stopped = false;
+        if (!state.trouble || stopped) {
+            // (the model made way for the ones that were tried)
+            doing = I18n.T("settings.loads");
+            changed.Fire();
+            await ask("load", { model });
+        }
+        [busy, doing] = ["", ""];
+        await read();
+    }
+
+    async function stop() {
+        stopped = true;
+        await ask("try", { model: name(), answer: "stop" });
     }
 
     async function type(row) {
@@ -183,6 +238,19 @@ exports.add = (ctx, current, moved) => {
             return ui.col({ key: "glyd-settings", w: "full" }, [trouble ? ui.text(trouble, TEXT) : ui.loader({})]);
         }
         const rows = [];
+        if (now.try) {
+            const working = busy === "try";
+            rows.push(
+                ui.settingsList({ key: "glyd-try" }, [
+                    ui.settingsRow(
+                        { key: "try", id: "glyd-try", title: now.try.title, description: working ? doing : now.try.text },
+                        working
+                            ? ui.button({ key: "try-stop", text: I18n.T("settings.stop"), variant: "ghost", size: "small", onPress: () => task.spawn(stop) })
+                            : ui.button({ key: "try-start", text: now.try.label, variant: "neutral", size: "small", disabled: busy !== "", onPress: () => task.spawn(best) }),
+                    ),
+                ]),
+            );
+        }
         for (const part of now.parts) {
             if (part.id !== "more") {
                 rows.push(list(part));
@@ -222,7 +290,6 @@ exports.add = (ctx, current, moved) => {
 
     // Another program changed Glyd's settings file (a tool of the agent's, a script that it ran): the person is told, and asked whether to keep it, once for each
     // state of the file. Until they answer, no setting can be changed.
-    let ended = false;
     let shown = "";
     async function look() {
         while (!ended) {

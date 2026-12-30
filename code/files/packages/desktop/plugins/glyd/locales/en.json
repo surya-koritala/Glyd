@@ -31,5 +31,7 @@
   "settings.source": "{{source}}. The default: {{usual}}.",
   "settings.over": "This conversation asks for \"{{variant}}\" (/variants), and that holds for it.",
   "settings.looks": "Looks whether it fits",
+  "settings.tries": "Glyd tries the settings",
+  "settings.stop": "Stop",
   "settings.loads": "Glyd loads the model again"
 }

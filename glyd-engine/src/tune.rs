@@ -42,6 +42,8 @@ pub struct Setup {
     pub context: Option<usize>,
     pub users: Option<usize>,
     pub no_draft: bool,
+    /// The keys and values of the chats in 12 bits (`--kv lossless`): the same answers, and nothing is guessed ahead.
+    pub kv: bool,
 }
 
 /// What the plan of a setup holds, of the loader's own plan (`LoadPlan`).
@@ -54,6 +56,8 @@ pub struct Held {
     pub users: usize,
     /// Its replies are guessed ahead, where the model has something to guess by (which its server says, `Bench::drafts`).
     pub drafts: bool,
+    /// The plan has the chats' memory in 12 bits, which it takes where that saves some.
+    pub compressed: bool,
     /// Every weight is on the graphics card.
     pub whole: bool,
     /// The context at which the card holds the whole model, where the plan took a longer one (`LoadPlan::whole_at`).
@@ -95,14 +99,23 @@ pub fn setups(now: &Setup, to: For, plan: &dyn Fn(&Setup) -> Result<Held, String
     for context in held.whole_at.into_iter().chain(held.other_forms.iter().copied()) {
         asked.extend([at(Some(context), now.no_draft), at(Some(context), !now.no_draft)]);
     }
+    // (the chats' memory in 12 bits, or as it is where they are in use)
+    let other = Setup { kv: !now.kv, ..now.clone() };
+    asked.push(other.clone());
+    asked.extend(now.kv.then(|| Setup { context: Some(held.context), ..other }));
     if let For::Many(n) = to {
         asked.extend((n > 1).then(|| Setup { users: Some(n.div_ceil(2)), ..now.clone() }));
     }
+    let (length, whole) = (held.context, held.whole);
     let mut out = vec![Candidate { setup: now.clone(), held }];
     for setup in asked {
         let Ok(held) = plan(&setup) else { continue };
+        // (compressed, it is worth a try for what the memory gives: a longer chat, or all of the model on the card)
+        if setup.kv && !now.kv && !(held.compressed && (held.context > length || held.whole && !whole)) {
+            continue;
+        }
         let known = |c: &Candidate| {
-            let key = |h: &Held| (h.level.clone(), h.form.clone(), h.context, h.users, h.drafts, h.whole);
+            let key = |h: &Held| (h.level.clone(), h.form.clone(), h.context, h.users, h.drafts, h.whole, h.compressed);
             key(&c.held) == key(&held)
         };
         if out.len() < MOST && !out.iter().any(known) {
@@ -120,7 +133,8 @@ impl Held {
             form: lp.rest.as_ref().map(|t| t.words(true).unwrap_or_else(|| t.to_string())),
             context: lp.context,
             users: lp.users,
-            drafts: !no_draft,
+            drafts: !no_draft && !lp.kv12,
+            compressed: lp.kv12,
             whole: lp.experts.is_none() && lp.spread.as_ref().is_none_or(|s| s.host_bytes == 0 && s.dense == 0),
             whole_at: lp.whole_at,
             other_forms: lp.rest_else.iter().map(|(_, context)| *context).collect(),
@@ -142,17 +156,19 @@ pub fn planned(model: &str, base: &crate::args::Args, s: &Setup) -> Result<Held,
 fn asked(model: &str, base: &crate::args::Args, s: &Setup) -> crate::args::Args {
     let mut a = base.clone();
     a.pos = vec!["fit".into(), model.into()];
-    a.flags.retain(|(k, _)| !matches!(k.as_str(), "context" | "ctx" | "users" | "no-draft"));
+    a.flags.retain(|(k, _)| !matches!(k.as_str(), "context" | "ctx" | "users" | "no-draft" | "kv"));
     let number = |n: usize| Some(n.to_string());
     a.flags.extend(s.context.map(|n| ("context".to_string(), number(n))));
     a.flags.extend(s.users.map(|n| ("users".to_string(), number(n))));
     a.flags.extend(s.no_draft.then(|| ("no-draft".to_string(), None)));
+    // (said either way: the variable is not asked)
+    a.flags.push(("kv".to_string(), Some(if s.kv { "lossless" } else { "bf16" }.to_string())));
     a
 }
 
 /// Whether `b` can be timed on the server of `a`: it holds the same, and `a`'s guesses ahead or as `b` does. A request can say that its reply is not guessed.
 fn serves(a: &Candidate, b: &Candidate) -> bool {
-    let key = |h: &Held| (h.level.clone(), h.form.clone(), h.context, h.users, h.whole);
+    let key = |h: &Held| (h.level.clone(), h.form.clone(), h.context, h.users, h.whole, h.compressed);
     key(&a.held) == key(&b.held) && (a.held.drafts || !b.held.drafts)
 }
 
@@ -435,6 +451,9 @@ fn named(i: usize, all: &[Candidate]) -> String {
     if h.whole != now.whole {
         of.push(if h.whole { "all of it on the graphics card" } else { "a part of it in the computer's memory" }.into());
     }
+    if h.compressed != now.compressed || i == 0 && differs(&|h| h.compressed.to_string()) {
+        of.push(if h.compressed { "chat memory compressed" } else { "chat memory not compressed" }.into());
+    }
     if differs(&|h| format!("{}{:?}", h.level, h.form)) {
         of.push(match &h.form {
             Some(f) => format!("{} ({f})", h.level),
@@ -651,7 +670,7 @@ fn had(file: &crate::config::File, model: &str, key: &str) -> Option<String> {
 }
 
 /// The keys of a model's section that `keys` writes, and so the ones that `--undo` takes back.
-const WRITES: [&str; 4] = ["level", "context", "no_draft", "users"];
+const WRITES: [&str; 5] = ["level", "context", "no_draft", "users", "kv"];
 
 /// What `--undo` takes back of the record `text`, for `model` in the config file at `path`: each key and its value before. The record is a file that other programs can write to: a
 /// key that `glyd tune` does not write is left out, and a section that is not the model's, or another file, is refused.
@@ -788,6 +807,7 @@ impl Bench for Servers {
         flags.push(("context".into(), Some(c.held.context.to_string())));
         flags.push(("users".into(), Some(c.held.users.to_string())));
         flags.extend(c.setup.no_draft.then(|| ("no-draft".to_string(), None)));
+        flags.extend(c.setup.kv.then(|| ("kv".to_string(), Some("lossless".to_string()))));
         // (what the server said last is why)
         let up = crate::bench::Tried::start(&self.model, &flags).map_err(|e| last_words(&e.msg))?;
         if c.held.drafts && !up.drafts() {
@@ -845,6 +865,9 @@ fn keys(c: &Candidate, now: &Candidate, alone: Option<&Held>) -> Keys {
     if c.held.users != now.held.users {
         of.push(("users", c.held.users.to_string()));
     }
+    if c.setup.kv != now.setup.kv {
+        of.push(("kv", if c.setup.kv { "lossless" } else { "bf16" }.to_string()));
+    }
     of
 }
 
@@ -875,6 +898,10 @@ fn write_down(
     keep()?;
     mine.iter().try_for_each(|(key, value)| crate::config::set_in(path, Some(section), key, Some(value), by))
 }
+
+/// Set where the background service runs it for a screen (src/service/trying.rs): with `--json`, the person's choice then comes as a line on the input, after the choices went out. Its
+/// value: the chat length and the places which that service loads the model with where nothing sets them, `{"context": N, "users": N}`.
+pub(crate) const ASKED: &str = "GLYD_TUNE_ASKED";
 
 /// `glyd tune MODEL [--for chat|code|many] [--users N] [--minutes N] [--yes] [--json]`. The exit status.
 pub fn cmd(a: &crate::args::Args) -> i32 {
@@ -924,7 +951,11 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let merged = crate::config::resolve_with(&serve, file.clone(), &env, &crate::config::ident).map_err(bad)?.args;
     let number = |f: &str| merged.flag(f).and_then(|v| v.trim().parse::<usize>().ok());
     let set = number("context").or(number("ctx"));
-    let now = Setup { context: set, users: Some(number("users").unwrap_or(PLACES)), no_draft: merged.has("no-draft") };
+    let screen: Option<serde_json::Value> = env(ASKED).filter(|_| a.has("json")).map(|t| serde_json::from_str(&t).unwrap_or_default());
+    let usual = |k: &str| screen.as_ref().and_then(|v| v[k].as_u64()).map(|n| n as usize);
+    let length = set.or(usual("context"));
+    let places = number("users").or(usual("users")).unwrap_or(PLACES);
+    let now = Setup { context: length, users: Some(places), no_draft: merged.has("no-draft"), kv: merged.flag("kv") == Some("lossless") };
     if merged.has("offline") {
         crate::net::set_offline();
     }
@@ -947,7 +978,11 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
         println!("{given} has one setup on this computer ({}): there is nothing to try against it.", named(0, &all));
         return Ok(0);
     }
-    let freed = Freed(crate::service::make_way(a), a);
+    let mut freed = Freed(crate::service::make_way(a), a);
+    if screen.is_some() {
+        // (the service has it loaded again once it has read what was chosen)
+        freed.0.clear();
+    }
     let others = crate::bench::others_now();
     if let Some(why) = disturbs(&others, others.used_mib) {
         return Err(Refusal::new(format!("{why}, so nothing measured now would be a fair answer"), "Close it, or wait until it is done, then try again"));
@@ -978,32 +1013,37 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
         }
     }
     let choice = choose(all, &came, set, busy);
-    if a.has("json") {
-        println!("{}", json(&given, all, &came, set, &choice));
-    } else {
-        print!("{}", text(all, &came, to, &choice));
-    }
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
     // (what each choice writes, worked out once: what is shown is what is written)
     let lists: Vec<(usize, Keys)> = (choice.takes().into_iter())
         .map(|i| {
-            let alone = planned(&fit.pos[1], &base, &Setup { context: set, ..all[i].setup.clone() }).ok();
+            let alone = planned(&fit.pos[1], &base, &Setup { context: length, ..all[i].setup.clone() }).ok();
             (i, keys(&all[i], &all[0], alone.as_ref()))
         })
         .collect();
+    let words = text(all, &came, to, &choice);
+    if a.has("json") {
+        println!("{}", json(&given, all, &came, set, &choice, &lists, &words));
+    } else {
+        print!("{words}");
+    }
+    let typed = || {
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line).unwrap_or(0);
+        if read == 0 {
+            "n".to_string()
+        } else {
+            line
+        }
+    };
     let took = match question(&choice) {
         None => None,
+        Some(_) if screen.is_some() => answer(&typed(), &choice),
         Some(_) if a.has("yes") => answer("", &choice),
         Some(_) if a.has("json") || !terminal => None,
         Some(q) => ask(&q, &choice, &lists, &mut |words| {
             eprint!("{words}");
-            let mut line = String::new();
-            let read = std::io::stdin().read_line(&mut line).unwrap_or(0);
-            if read == 0 {
-                "n".into()
-            } else {
-                line
-            }
+            typed()
         }),
     };
     let Some((i, mine)) = took.and_then(|i| lists.iter().find(|l| l.0 == i)) else { return Ok(0) };
@@ -1032,7 +1072,14 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
 }
 
 /// `--json`: every setup with what it holds, its rounds and what it gives up, and what is offered.
-fn json(model: &str, all: &[Candidate], came: &[Came], set: Option<usize>, choice: &Choice) -> serde_json::Value {
+/// `lists`: what each choice sets. `words`: what came of it for a person (`text`).
+fn json(model: &str, all: &[Candidate], came: &[Came], set: Option<usize>, choice: &Choice, lists: &[(usize, Keys)], words: &str) -> serde_json::Value {
+    let choices: Vec<serde_json::Value> = (lists.iter().enumerate())
+        .map(|(n, (i, l))| {
+            let sets = l.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
+            serde_json::json!({"n": n + 1, "setup": i, "label": format!("Use {}: {} (sets {sets})", n + 1, named(*i, all)), "sets": l})
+        })
+        .collect();
     let rows: Vec<serde_json::Value> = all
         .iter()
         .zip(came)
@@ -1043,13 +1090,13 @@ fn json(model: &str, all: &[Candidate], came: &[Came], set: Option<usize>, choic
                 Came::Failed(why) => (Vec::new(), Some(why)),
             };
             serde_json::json!({
-                "level": c.held.level, "form": c.held.form, "context": c.held.context, "users": c.held.users, "drafts": c.held.drafts, "whole_on_gpu": c.held.whole,
+                "level": c.held.level, "form": c.held.form, "context": c.held.context, "users": c.held.users, "drafts": c.held.drafts, "compressed": c.held.compressed, "whole_on_gpu": c.held.whole,
                 "in_use": i == 0, "tokens_per_second": rounds, "failed": failed, "same_weights": c.same_weights(&all[0]),
                 "gives_up": gives_up(c, &all[0], set).map(|g| if g == GivesUp::Chat { "chat" } else { "users" }),
             })
         })
         .collect();
-    serde_json::json!({"schema": "glyd-tune/1", "model": model, "setups": rows, "best": choice.best, "longer": choice.longer, "faster_but": choice.faster_but, "busy": choice.busy, "changes": choice.changes()})
+    serde_json::json!({"schema": "glyd-tune/1", "model": model, "text": words, "choices": choices, "setups": rows, "best": choice.best, "longer": choice.longer, "faster_but": choice.faster_but, "busy": choice.busy, "changes": choice.changes()})
 }
 
 #[cfg(test)]
@@ -1057,11 +1104,11 @@ mod tests {
     use super::*;
 
     fn held(context: usize, drafts: bool) -> Held {
-        Held { level: "wren".into(), form: None, context, users: 1, drafts, whole: true, whole_at: None, other_forms: vec![] }
+        Held { level: "wren".into(), form: None, context, users: 1, drafts, compressed: false, whole: true, whole_at: None, other_forms: vec![] }
     }
 
     fn cand(h: Held) -> Candidate {
-        Candidate { setup: Setup { context: Some(h.context), users: None, no_draft: !h.drafts }, held: h }
+        Candidate { setup: Setup { context: Some(h.context), users: None, no_draft: !h.drafts && !h.compressed, kv: h.compressed }, held: h }
     }
 
     fn speeds(of: &[f64]) -> Vec<Came> {
@@ -1099,6 +1146,23 @@ mod tests {
         let one = setups(&Setup { users: Some(1), no_draft: true, ..Setup::default() }, For::Code, &plan).unwrap();
         assert!(one[0].held.users == 1 && one.iter().any(|c| c.held.users == 4 && c.held.drafts && !c.setup.no_draft), "{one:?}");
         assert!(all.iter().all(|c| c.held.users == 4));
+        // (the chats' memory in 12 bits: where the plan has it so and the chat is longer for it, and nothing is guessed ahead there)
+        let packs = |s: &Setup| {
+            let h = plan(&Setup { no_draft: s.no_draft || s.kv, ..s.clone() })?;
+            Ok(if s.kv { Held { context: s.context.unwrap_or(37_000), compressed: true, drafts: false, ..h } } else { h })
+        };
+        let with = |now: &Setup, plan: &dyn Fn(&Setup) -> Result<Held, String>| setups(now, For::Chat, plan).unwrap();
+        let mine = with(&Setup::default(), &packs);
+        let at = mine.iter().position(|c| c.held.compressed).unwrap();
+        assert!(mine.iter().filter(|c| c.held.compressed).count() == 1 && mine[at].setup.kv && !mine[at].held.drafts, "{mine:?}");
+        assert_eq!(named(at, &mine), "drafting off, longer chat (37,000), chat memory compressed");
+        assert_eq!(keys(&mine[at], &mine[0], Some(&mine[at].held)), [("kv", "lossless".to_string())]);
+        assert_eq!(asked("a/x", &crate::args::Args { pos: vec![], flags: vec![] }, &mine[at].setup).flag("kv"), Some("lossless"));
+        // (not where the plan leaves it as it is, nor where the chat is no longer for it; and the other way where it is in use)
+        assert!(with(&Setup::default(), &|s| plan(&Setup { kv: false, ..s.clone() })).iter().all(|c| !c.setup.kv));
+        assert!(with(&Setup { context: Some(17_280), ..Setup::default() }, &packs).iter().all(|c| !c.setup.kv));
+        let used = with(&Setup { kv: true, ..Setup::default() }, &packs);
+        assert!(used[0].held.compressed && used.iter().any(|c| !c.held.compressed && c.held.drafts), "{used:?}");
         // (many at once: places for all, and for half of them)
         let many = setups(&Setup::default(), For::Many(9), &plan).unwrap();
         assert!(many.len() <= MOST && many[0].held.users == 9 && many.iter().any(|c| c.held.users == 5), "{many:?}");
@@ -1122,7 +1186,11 @@ mod tests {
         // (what loads by itself is not written, and so is not held there from then on)
         assert_eq!(keys(&all[1], &all[0], Some(&all[1].held)), std::slice::from_ref(&no_draft));
         assert_eq!(keys(&all[1], &all[0], Some(&held(9_216, true))), [("context", "17280".into()), no_draft]);
-        let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c);
+        let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c, &[(1, vec![("no_draft", "false".into())])], "words");
+        assert!(
+            j["text"] == "words" && j["choices"][0]["label"] == "Use 1: drafting on (sets no_draft = false)" && j["choices"][0]["sets"][0][0] == "no_draft",
+            "{j}"
+        );
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
         // (what is in use is the fastest: nothing to change)
         let slower = choose(&all, &speeds(&[118.0, 96.0, 97.0]), None, false);
@@ -1375,7 +1443,7 @@ mod tests {
         assert!(taken_back(&note("/etc/other.toml", "a/x"), "a/x", path).unwrap_err().contains("another config file"));
         assert!(taken_back("{}", "a/x", path).is_err());
         // (it takes back every key that is written)
-        let all = [cand(held(17_280, false)), cand(Held { users: 8, ..held(17_280, true) })];
+        let all = [cand(held(17_280, false)), cand(Held { users: 8, compressed: true, ..held(17_280, true) })];
         assert_eq!(super::keys(&all[1], &all[0], None).iter().map(|k| k.0).collect::<Vec<_>>(), WRITES);
     }
 

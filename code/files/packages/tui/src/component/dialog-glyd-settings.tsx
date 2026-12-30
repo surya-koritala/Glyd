@@ -10,7 +10,7 @@ import { DialogPrompt } from "../ui/dialog-prompt"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { where } from "../util/glyd"
-import { answer, changed, fits, look, over, save, show, type Changed, type Row, type Settings, type Way } from "../util/glyd-settings"
+import { answer, changed, fits, look, over, save, show, tried, trying, type Changed, type Row, type Settings, type Try, type Way } from "../util/glyd-settings"
 import { DialogGlydLoad } from "./dialog-glyd-load"
 import { Spinner } from "./spinner"
 
@@ -49,6 +49,7 @@ export function DialogGlydSettings(props: { current?: string; more?: boolean }) 
     return now && !("trouble" in now) ? now : undefined
   }
   const options = (now: Settings) => [
+    ...(now.try ? [{ title: now.try.title, value: "try", category: "Glyd", searchText: "best fastest speed tune try", footer: "open", detail: now.try.text }] : []),
     ...now.parts.flatMap((part) => {
       const folded = part.id === "more" && !more() && looked() === ""
       if (folded) return [{ title: "More settings", value: "more", category: part.title, footer: "closed", detail: "For several people at once, and for long conversations. Most people never need them." }]
@@ -65,6 +66,7 @@ export function DialogGlydSettings(props: { current?: string; more?: boolean }) 
   ]
   const open = (now: Settings, value: string) => {
     if (value === "more") return setMore(true)
+    if (value === "try" && now.try) return dialog.replace(() => <DialogGlydTryAsk model={model} title={now.try!.title} words={now.try!.text} />)
     const row = now.parts.flatMap((part) => part.rows).find((row) => `${row.part}.${row.key}` === value)
     if (row) dialog.replace(() => <DialogGlydSetting model={model} row={row} />)
   }
@@ -187,6 +189,87 @@ function DialogGlydSetting(props: { model: Model; row: Row; typed?: string; trou
       onWay={(way) => void (way.when === row.value ? back() : change(way.when === DEFAULT ? null : way.when))}
       onNo={back}
     />
+  )
+}
+
+/** Before Glyd tries other settings: the person says so. */
+function DialogGlydTryAsk(props: { model: Model; title: string; words: string }) {
+  const dialog = useDialog()
+  return (
+    <DialogGlydWays
+      title={props.title}
+      words={props.words}
+      ways={[{ when: "try", label: "Try them" }]}
+      onWay={() => dialog.replace(() => <DialogGlydTry model={props.model} title={props.title} />)}
+      onNo={() => dialog.replace(() => <DialogGlydSettings current="try" />)}
+    />
+  )
+}
+
+/** Glyd at work on it: its words as they come, then what it found with the choices. Closed before the end, Glyd stops and changes nothing. */
+function DialogGlydTry(props: { model: Model; title: string }) {
+  const dialog = useDialog()
+  const toast = useToast()
+  const theme = useTheme().surface("dialog")
+  const [state, setState] = createSignal<Try>()
+  const [trouble, setTrouble] = createSignal<string>()
+  let there = true
+  let settled = false
+  onMount(() => dialog.setSize("large"))
+  onCleanup(() => {
+    there = false
+    if (!settled) void tried(props.model.name, "stop")
+  })
+  const back = () => dialog.replace(() => <DialogGlydSettings current="try" />)
+  // (the model made way for the ones that were tried)
+  const again = () => {
+    const at = props.model.at
+    if (!at) return back()
+    dialog.replace(() => <DialogGlydLoad at={at} listed={props.model.listed()} window={props.model.window()} onReady={back} />)
+  }
+  const look = async (begin: boolean) => {
+    if (!there) return
+    const now = await trying(props.model.name, begin)
+    if (!there) return
+    if ("trouble" in now) {
+      settled = true
+      return setTrouble(now.trouble)
+    }
+    setState(now)
+    if (now.running) setTimeout(look, 1_000, false)
+  }
+  void look(true)
+  const end = async (when: string) => {
+    settled = true
+    const done = await tried(props.model.name, when)
+    if (when !== "stop") toast.show("trouble" in done ? { variant: "error", message: done.trouble } : { variant: "success", message: String(done.words) })
+    if (there) again()
+  }
+  const said = () => (
+    <text fg={theme.text.base} wrapMode="word">
+      {(state()?.words ?? []).join("\n").trimEnd()}
+    </text>
+  )
+  return (
+    <Show
+      when={trouble() === undefined && (state()?.running ?? true)}
+      fallback={
+        <DialogGlydWays
+          title={props.title}
+          words={trouble()}
+          body={trouble() === undefined ? said : undefined}
+          ways={state()?.choices ?? []}
+          onWay={(way) => void end(way.when)}
+          onNo={() => (trouble() === undefined ? void end("stop") : back())}
+        />
+      }
+    >
+      <DialogLayout header={<DialogHeader title={props.title} />}>
+        <Spinner>Glyd tries the settings</Spinner>
+        {said()}
+        <text fg={theme.text.muted}>esc: stop, and change nothing</text>
+      </DialogLayout>
+    </Show>
   )
 }
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { answer, changed, fits, look, over, save, show, type Row } from "../src/util/glyd-settings"
+import { answer, changed, fits, look, over, save, show, tried, trying, type Row } from "../src/util/glyd-settings"
 
 const row = (more: Partial<Row> = {}): Row => ({
   key: "context",
@@ -52,4 +52,15 @@ test("a change of the settings file by another program is told, and answered for
   expect(await answer("back", change, async (body) => (asked.push(body), { said: { words: "as it was" } }))).toEqual({ words: "as it was" })
   expect(await answer("keep", change, async () => ({ trouble: "it has changed again" }))).toEqual({ trouble: "it has changed again" })
   expect(asked).toEqual([{ do: "back", sum: "ab" }])
+})
+
+test("other settings are tried once the person says so, and end with their word", async () => {
+  const asked: unknown[] = []
+  const state = { running: true, found: false, words: ["1 of 4"], choices: [] }
+  const ask = async (body: unknown) => (asked.push(body), { said: state })
+  expect(await trying("m", true, ask)).toEqual(state)
+  await trying("m", false, ask)
+  await tried("m", "1", ask)
+  expect(asked).toEqual([{ do: "try", model: "m", begin: true }, { do: "try", model: "m" }, { do: "try", model: "m", answer: "1" }])
+  expect(await trying("m", false, async () => ({ said: {} }))).toHaveProperty("trouble")
 })

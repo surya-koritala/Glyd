@@ -8,7 +8,7 @@ use crate::cmdtable::{self, Flag, Kind, Scope};
 use crate::config::{ident, Source};
 use serde_json::{json, Value};
 
-/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load", "model": NAME}`, and for a change `"key"`, `"value"` (null: back to the default) and, to
+/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "try", "model": NAME}`, and for a change `"key"`, `"value"` (null: back to the default) and, to
 /// save, `"when"` (`Moment`).
 pub(crate) const PATH: &str = "/v1/glyd/settings";
 
@@ -365,10 +365,16 @@ pub enum Moment {
 }
 
 /// Why a change is not taken: the status, the words, and the nearest value that would be.
-struct No {
+pub(super) struct No {
     code: u16,
     why: String,
     nearest: Option<String>,
+}
+
+impl No {
+    pub(super) fn new(code: u16, why: &str) -> No {
+        No { code, why: why.into(), nearest: None }
+    }
 }
 
 impl std::convert::From<String> for No {
@@ -448,7 +454,8 @@ impl Server {
             Some("check") => self.look_at(&v).map(|c| self.asked_of(&c, v["model"].as_str().unwrap_or(""))),
             Some("save") => self.save_setting(&v),
             Some("load") => self.load_again(&v),
-            _ => Err(No { code: 400, why: "\"do\": show, fits, check, save or load".into(), nearest: None }),
+            Some("try") => self.try_settings(&v),
+            _ => Err(No { code: 400, why: "\"do\": show, fits, check, save, load or try".into(), nearest: None }),
         };
         match answer {
             Ok(v) => respond(s, 200, "application/json", &v.to_string()),
@@ -456,7 +463,7 @@ impl Server {
         }
     }
 
-    fn spec_now(&self, models: &Models, name: &str) -> Result<Spec, (u16, String)> {
+    pub(super) fn spec_now(&self, models: &Models, name: &str) -> Result<Spec, (u16, String)> {
         models.spec(name, &self.manifest, &(self.local)(), &ident)
     }
 
@@ -546,6 +553,11 @@ impl Server {
             "object": "glyd.settings", "model": name, "level": level, "loaded": spec.as_ref().is_some_and(|s| self.pool.is_loaded(&s.arg)), "file": file,
             "parts": spec.iter().map(|_| part(Part::Model, format!("This model: {name}")))
                 .chain([part(Part::All, "All models".into()), part(Part::More, "More".into())]).collect::<Vec<_>>(),
+            // (`trying`: on a Mac it was not tried yet; several copies of a model share one section of the file)
+            "try": spec.as_ref().filter(|s| models.place.is_some() && !copies(Some(s)) && !cfg!(target_os = "macos")).map(|_| json!({
+                "title": "Find the best for this computer", "label": "Try them",
+                "text": "Glyd tries the model with other settings, times each, and asks before it changes any. It takes a few minutes, and the model answers nobody meanwhile.",
+            })),
             "last": file.map(|f| format!("All other settings are in {f}. glyd config page lists them, glyd config set changes one.")),
         }))
     }
@@ -757,21 +769,45 @@ impl Server {
         Ok(json!({"object": "glyd.settings.loaded", "words": format!("{} is loaded.", spec.name)}))
     }
 
+    /// That the settings file is as the screen's window knows it (`known`).
+    pub(super) fn the_file_is_known(&self, v: &Value) -> Result<(), No> {
+        let models = self.models();
+        let text = models.place.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        known(v, &models, &text).map(|_| ())
+    }
+
+    /// The chat length and the requests at once that `spec`'s model is loaded with here, where nothing sets them.
+    pub(super) fn usual(&self, spec: &Spec) -> Value {
+        let agent = self.models().agent;
+        let context = self.plan_of(spec).and_then(|v| planned(&v, agent).ok());
+        let users = flag_of(spec, "users").and_then(|n| n.parse::<usize>().ok()).or_else(|| crate::code::USERS.parse().ok().filter(|_| agent));
+        json!({"context": context, "users": users})
+    }
+
+    /// The settings file read again after `glyd tune` wrote to it at the person's word, whose words are `words`: it holds from the next load on.
+    pub(super) fn read_again(&self, v: &Value, words: &str) -> Result<Value, No> {
+        let old = self.models();
+        let place = old.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
+        let text = std::fs::read_to_string(&place).map_err(|e| format!("{}: {e}", crate::os::tilde(&place)))?;
+        let mut new = old.with_file(crate::config::File::parse(&text, &place)?);
+        if new.agent {
+            new.for_an_agent();
+        }
+        new.check(&ident)?;
+        let models = Arc::new(new);
+        *self.models.write().unwrap_or_else(|e| e.into_inner()) = models.clone();
+        self.pool.take_settings(&|key| models.own(key, &ident), None);
+        let name = v["model"].as_str().unwrap_or("");
+        self.pool.events.emit("settings", "tune", name, json!({}));
+        let held = v["of"].is_string();
+        Ok(json!({"object": "glyd.settings.saved", "file": held.then_some(text), "again": true, "words": words}))
+    }
+
     fn save_setting(&self, v: &Value) -> Result<Value, No> {
         // (one at a time: each is a change of the file as the one before left it)
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let c = self.look_at(v)?;
-        // (the screen's window says which state of the file it knows: a change by another program is not taken along with the person's)
-        // (`of`: the file that it holds; a service that was started with another file has no part in that)
-        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let held = v["of"].as_str().is_some_and(|of| c.models.place.as_deref().is_some_and(|p| real(p) == real(Path::new(of))));
-        if held && v["known"] != crate::own_settings::sum_of(c.file.texts().0) {
-            return Err(No {
-                code: 409,
-                why: "The settings file has a change that you have not answered for: say first whether to keep it.".into(),
-                nearest: None,
-            });
-        }
+        let held = known(v, &c.models, c.file.texts().0)?;
         // (the window of the screen that asked knows it from its answer)
         c.file.write(crate::config::By::Asked)?;
         let moment = if v["when"] == "now" { Moment::Now } else { Moment::After };
@@ -790,6 +826,17 @@ impl Server {
             json!({"object": "glyd.settings.saved", "file": held.then(|| c.file.texts().1), "again": c.again.is_some(), "words": format!("Saved in {file}.{}", if c.again.is_some() { String::new() } else { format!(" {}", c.holds()) })}),
         )
     }
+}
+
+/// Whether the screen's window holds the settings file of `models`, whose text is `text`: it says which state of the file it knows, and a change by another program is not taken along
+/// with the person's (Err). (`of`: the file that it holds; a service that was started with another file has no part in that)
+fn known(v: &Value, models: &Models, text: &str) -> Result<bool, No> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let held = v["of"].as_str().is_some_and(|of| models.place.as_deref().is_some_and(|p| real(p) == real(Path::new(of))));
+    if held && v["known"] != crate::own_settings::sum_of(text) {
+        return Err(No::new(409, "The settings file has a change that you have not answered for: say first whether to keep it."));
+    }
+    Ok(held)
 }
 
 /// Whether several copies of the model run, which share one section of the file and are not loaded again as one.
@@ -1177,6 +1224,52 @@ mod tests {
         assert_eq!(kept.text(), "[global]\nkeep_alive = \"1h\"\nmax_loaded = 7\n\n[model.\"a/x\"]\nkeep_alive = \"2h\"\npin = true\n");
         save("all", "max_loaded", Value::Null);
         assert_eq!(status()["max_loaded"], 2);
+    }
+
+    /// What `glyd tune` wrote at the person's word holds in the service from the next load on, and the window that asked is told of the file; nothing begins unasked, beside a reply, or
+    /// where the file has a change that the person does not know of.
+    #[test]
+    #[cfg(unix)]
+    fn what_was_tried_and_chosen_holds() {
+        let kept = Kept::new("[model.\"a/x\"]\nno_draft = true\n");
+        let (addr, sv) = live_with(&Fakes::new(), Some(Duration::from_secs(300)), None, true, kept.models());
+        let told = |v: Value| ask(addr, v);
+        let (code, v) = told(json!({"do": "try", "model": "a/x"}));
+        assert!(code == 409 && why(&v).contains("nothing is being tried"), "{v}");
+        let spec = sv.spec_now(&sv.models(), "a/x").unwrap();
+        let reply = sv.pool.acquire(&spec).unwrap();
+        let (code, v) = told(json!({"do": "try", "model": "a/x", "begin": true}));
+        assert!(code == 409 && why(&v).contains("at work"), "{v}");
+        sv.pool.release(reply);
+        let stand_in = || {
+            let mut c = std::process::Command::new("sh");
+            let run = r#"echo '{"text": "found", "choices": [{"n": 1, "label": "drafting on"}]}'; read n; printf '[model."a/x"]\nno_draft = false\n' > "$1"; echo "Written for a/x""#;
+            c.args(["-c", run, "sh"]).arg(kept.file());
+            *sv.trying.lock().unwrap() = Some(super::super::trying::Trying::start("a/x", c).unwrap());
+            (0..200).find(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                told(json!({"do": "try", "model": "a/x"})).1["found"] == true
+            })
+        };
+        assert!(stand_in().is_some());
+        let of = kept.file().display().to_string();
+        let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": "another"}));
+        assert!(code == 409 && why(&v).contains("not answered for"), "{v}");
+        assert!(kept.text().contains("true"));
+        let known = crate::own_settings::sum_of(&kept.text());
+        let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": known}));
+        assert_eq!(
+            (code, v["object"].as_str(), v["words"].as_str(), v["file"].as_str()),
+            (200, Some("glyd.settings.saved"), Some("Written for a/x"), Some(kept.text().as_str())),
+            "{v}"
+        );
+        assert!(kept.text().contains("false"));
+        let (value, _) = stands(&sv.models(), "a/x", ROWS.iter().find(|r| r.key == "no_draft").unwrap(), None);
+        assert_eq!(value.as_deref(), Some("false"));
+        // (stopped, nothing is there to answer)
+        assert!(stand_in().is_some());
+        assert_eq!(told(json!({"do": "try", "model": "a/x", "answer": "stop"})).1["stopped"], true);
+        assert_eq!(told(json!({"do": "try", "model": "a/x", "answer": "1"})).0, 409);
     }
 
     /// `glyd code`'s service: two requests at once and no end to a model's stay, where the person has said nothing.

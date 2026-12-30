@@ -20,7 +20,9 @@ export type Row = {
   /** it is set where this screen sets it, so there is a default to go back to */
   readonly changed: boolean
 }
-export type Settings = { readonly parts: readonly { readonly id: string; readonly title: string; readonly rows: readonly Row[] }[]; readonly last?: string | null }
+export type Settings = { readonly parts: readonly { readonly id: string; readonly title: string; readonly rows: readonly Row[] }[]; readonly last?: string | null; readonly try?: { readonly title: string; readonly text: string } | null }
+/** How far Glyd is with trying other settings: its words, and what there is to choose once it is done. */
+export type Try = { readonly running: boolean; readonly found: boolean; readonly words: readonly string[]; readonly choices: readonly Way[] }
 export type Way = { readonly when: string; readonly label: string }
 export type Asked = { readonly ask: boolean; readonly again: boolean; readonly words: string; readonly ways: readonly Way[] }
 export type Trouble = { readonly trouble: string; readonly nearest?: string }
@@ -47,6 +49,14 @@ export const look = async (model: string, row: Row, value: string | null, ask: A
 
 export const save = async (model: string, row: Row, value: string | null, when: string, ask: Ask = GlydScreen.settings) =>
   read<{ again: boolean; words: string }>(await ask({ do: "save", model, key: row.key, part: row.part, value, when }), (said) => typeof said?.words === "string")
+
+/** Has Glyd try other settings for `model`, or says how far it is. */
+export const trying = async (model: string, begin: boolean, ask: Ask = GlydScreen.settings) =>
+  read<Try>(await ask({ do: "try", model, ...(begin && { begin }) }), (said) => Array.isArray(said?.words) && Array.isArray(said.choices))
+
+/** Ends it: with the choice `when`, which Glyd then writes, or with none (`stop`). */
+export const tried = async (model: string, when: string, ask: Ask = GlydScreen.settings) =>
+  read<{ words: string | readonly string[] }>(await ask({ do: "try", model, answer: when }), (said) => said?.words !== undefined)
 
 /** What the conversation itself asks for, which goes over the setting: the choice under /variants, sent with every message. */
 export function over(row: Row, variant: string | undefined) {
