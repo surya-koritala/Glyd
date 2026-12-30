@@ -297,6 +297,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("min-read-rate", "BYTES", "the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer").global("65536 (64 KiB a second)").on(&["serve", "render"]),
     Flag::new("models-memory-margin", "N", "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)").global("768").on(&["service"]),
     Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
+    Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup").model("off: a model drafts where it can").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "bench"]),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
@@ -362,7 +363,6 @@ const DRAFT: Flag = Flag::new(
     "a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model",
 );
 const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
-const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup");
 const EXPERT_CACHE: Flag =
     Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
 const CPU_THREADS: Flag = Flag::new(
@@ -421,7 +421,6 @@ pub const CMDS: &[Cmd] = &[
             IMAGE_PIXELS,
             LOSSY,
             Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
-            NO_DRAFT,
             Flag::new("no-open", "", "with no MODEL: the page is not opened in the browser; its address is said"),
             OFFLOAD_MODE,
             OFFLOAD_PROMOTE,
@@ -449,7 +448,6 @@ pub const CMDS: &[Cmd] = &[
             HF_TOKEN,
             IMAGE_PIXELS,
             LOSSY,
-            NO_DRAFT,
             OFFLOAD_MODE,
             OFFLOAD_PROMOTE,
             OFFLOAD_WINDOW,
@@ -569,12 +567,12 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "config",
-        args: "show | set KEY VALUE | unset KEY | path | schema | page",
+        args: "show | set KEY VALUE [--model NAME] | unset KEY [--model NAME] | path | schema | page",
         summary: "the settings glyd serve and glyd service would start with, and where each comes from",
         detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
-                 command's own). set writes one key of the file's [global] section and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
+                 command's own). set writes one key of the file's [global] section, or of a model's own with --model NAME, and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
         flags: &[],
-        own: &[],
+        own: &[Flag::new("model", "NAME", "with set and unset: the key of this model's own section, which goes over [global]'s for it")],
     },
     Cmd {
         name: "completion",
@@ -603,7 +601,6 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("itl-ms", "X", "of --fleet: the target for the mean time between a reply's tokens, in milliseconds"),
             LOSSY,
             Flag::new("measured", "LIST", "of --fleet: NAME=WHERE for GPU types of --offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)"),
-            NO_DRAFT,
             Flag::new("offer", "LIST", "of --fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as --machine has them and the price yours, of one GPU an hour"),
             Flag::new("output-tokens", "N", "of --fleet: the tokens a reply has"),
             PACK,
@@ -750,7 +747,6 @@ pub const CMDS: &[Cmd] = &[
             COST_LOAD,
             LOSSY,
             COST_NEW,
-            NO_DRAFT,
             NO_GPU,
             PACK,
             COST_PLACEMENT,
@@ -767,7 +763,6 @@ pub const CMDS: &[Cmd] = &[
             EXPERT_CACHE,
             HF_TOKEN,
             LOSSY,
-            NO_DRAFT,
             PACK,
             SPLIT,
         ] },
@@ -825,7 +820,6 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8, or KIND+RATErps:REQUESTS, as talk+4rps:200"),
             Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
             Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
-            NO_DRAFT,
             Flag::new("noise", "X", "with --bar, the share of a speed that is noise (0.03)"),
             Flag::new("out", "FILE", "where the result is written (else the standard output)"),
             Flag::new("own-glyd", "", "with --against http://127.0.0.1:PORT: the key is sent to a program that has proved on that connection to be this account's own Glyd"),
@@ -885,7 +879,6 @@ pub const CMDS: &[Cmd] = &[
             IMAGE_PIXELS,
             Flag::new("in-flight", "N", "the requests sent at once (twice what the server runs at once, as it says; 16 where it does not)"),
             LOSSY,
-            NO_DRAFT,
             PACK,
             Flag::new("send-key-over-http", "", "send --against's key over plain http to a server that is not on this computer, where anyone on the way can read it"),
             SPLIT,

@@ -1317,6 +1317,12 @@ fn service_words(context: Option<usize>) -> Vec<String> {
     w
 }
 
+/// Why this process, where it runs in a shell of the agent's, does not change Glyd's settings: they are the person's. None: it is in no such shell.
+pub(crate) fn not_for_the_agent() -> Option<String> {
+    let there = std::env::var_os(WAY_KEY).is_some_and(|k| !k.is_empty());
+    there.then(|| "this is a shell of Glyd Code's agent, and Glyd's settings are the person's to change: in Glyd Code under /settings, Glyd, or in a terminal of their own".into())
+}
+
 /// How the models of `glyd code`'s own service are started: as every service starts them (`Processes`), each with the context an agent is given where nothing
 /// else names one (`given_by`), and ending with the service in whatever way that ends.
 pub(crate) struct ForAgent {

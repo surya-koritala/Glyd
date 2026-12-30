@@ -43,6 +43,8 @@ Flags:
 .br
 \-\-min\-p X
 .br
+\-\-no\-draft
+.br
 \-\-no\-think
 .br
 \-\-offline
@@ -88,8 +90,6 @@ Flags:
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
 \-\-max\-tokens N: the most tokens of that answer (2,048, and never more than the context has left after the prompt)
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-no\-open: with no MODEL: the page is not opened in the browser; its address is said
 .br
@@ -268,6 +268,8 @@ Flags:
 .br
 \-\-min\-read\-rate BYTES
 .br
+\-\-no\-draft
+.br
 \-\-no\-think
 .br
 \-\-offline
@@ -379,8 +381,6 @@ Flags:
 \-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -608,6 +608,8 @@ Flags:
 .br
 \-\-no\-models\-autoload
 .br
+\-\-no\-draft
+.br
 \-\-no\-think
 .br
 \-\-offline
@@ -680,16 +682,18 @@ Flags:
 .br
 Flags of development builds and scripts: \-\-background
 .TP
-.B glyd config show | set KEY VALUE | unset KEY | path | schema | page
+.B glyd config show | set KEY VALUE [\-\-model NAME] | unset KEY [\-\-model NAME] | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
 .br
-show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). set writes one key of the file's [global] section and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
+show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). set writes one key of the file's [global] section, or of a model's own with \-\-model NAME, and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
 .br
 Flags:
 .br
 \-\-config FILE
 .br
 \-\-json
+.br
+\-\-model NAME: with set and unset: the key of this model's own section, which goes over [global]'s for it
 .TP
 .B glyd completion bash | zsh | fish | powershell
 A shell's completion script for glyd, made from the table of commands and flags.
@@ -731,6 +735,8 @@ Flags:
 .br
 \-\-machine NAME|FILE
 .br
+\-\-no\-draft
+.br
 \-\-offline
 .br
 \-\-users N
@@ -752,8 +758,6 @@ Flags:
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
 \-\-measured LIST: of \-\-fleet: NAME=WHERE for GPU types of \-\-offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-offer LIST: of \-\-fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as \-\-machine has them and the price yours, of one GPU an hour
 .br
@@ -1014,6 +1018,8 @@ Flags:
 .br
 \-\-json
 .br
+\-\-no\-draft
+.br
 \-\-offline
 .br
 \-\-chunk N: the prompt's tokens read in one step (2,048)
@@ -1035,8 +1041,6 @@ Flags:
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
 \-\-new N: the tokens of the reply (256)
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
 .br
@@ -1073,6 +1077,8 @@ Flags:
 .br
 \-\-host\-memory GIB
 .br
+\-\-no\-draft
+.br
 \-\-offline
 .br
 \-\-yes
@@ -1084,8 +1090,6 @@ Flags:
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -1154,6 +1158,8 @@ Flags:
 .br
 \-\-machine NAME|FILE
 .br
+\-\-no\-draft
+.br
 \-\-port N
 .br
 \-\-users N
@@ -1205,8 +1211,6 @@ Flags:
 \-\-max\-tokens N: the tokens of each reply (128)
 .br
 \-\-model NAME: the model's name in the requests to \-\-against's server
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-noise X: with \-\-bar, the share of a speed that is noise (0.03)
 .br
@@ -1297,6 +1301,8 @@ Flags:
 .br
 \-\-min\-p X
 .br
+\-\-no\-draft
+.br
 \-\-no\-think
 .br
 \-\-offline
@@ -1346,8 +1352,6 @@ Flags:
 \-\-in\-flight N: the requests sent at once (twice what the server runs at once, as it says; 16 where it does not)
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -1718,6 +1722,9 @@ the MiB of the GPU's memory a load leaves free beside its model: idle models are
 .TP
 .B \-\-no\-models\-autoload
 a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
+.TP
+.B \-\-no\-draft
+no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .TP
 .B \-\-no\-think
 thinking off unless a request turns it on (the default argument enable_thinking false)
