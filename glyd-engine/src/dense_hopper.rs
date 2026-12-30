@@ -58,12 +58,24 @@ const TALL: usize = 3;
 /// The same tile by pairs of blocks that read their rows from memory together, half of them each.
 const PAIRS: usize = 4;
 
-/// Those two of 192 rows, in their place for a pass of no more (`cut`): a tile costs its whole time however few rows it holds, and a step of 129 to 192 rows is filled up to 192. Only where a development build asks for them
-/// (GLYD_ENGINE_TILE_192=1), for no time of theirs has been read. Such a pass has the bits it has in the tile of 256: as many blocks cut the matrix at the same columns.
+/// Those two of 192 rows, in their place for a pass of no more (`cut`): a tile costs its whole time however few rows it holds, and a step of 129 to 192 rows is filled up to 192. Such a pass has the bits it has in the tile of
+/// 256, for as many blocks cut the matrix at the same columns. A step of 192 rows of a model of 30 billion weights, at four and six bits, took 36.0 ms with them and 41.3 without (H100 PCIe, 2026-12-30).
 const TALL_192: usize = 5;
 const PAIRS_192: usize = 6;
 
-/// The tile that a pass of `m` rows takes in the place of tile `i`, where the ones of 192 rows are asked for.
+/// The layouts, as `SHARED`'s, whose passes take them: those that were timed. A development build's GLYD_ENGINE_TILE_192=1: all, 0: none.
+const TIMED_192: [bool; 4] = [true, false, true, false];
+
+/// `TIMED_192`, or what GLYD_ENGINE_TILE_192 names in its place.
+fn cuts(word: Option<&str>) -> [bool; 4] {
+    match word {
+        Some("0") => [false; 4],
+        Some("1") => [true; 4],
+        _ => TIMED_192,
+    }
+}
+
+/// The tile that a pass of `m` rows takes in the place of tile `i`, in a layout that has the ones of 192 rows.
 fn cut(i: usize, m: usize) -> usize {
     match i {
         TALL if m <= TILES[TALL_192].rows => TALL_192,
@@ -518,8 +530,8 @@ pub struct DenseHopper {
     blocks: [u32; TILES.len()],
     /// How many of the tiles a product is made of, the first of them: all, or without the pairs of tall ones (a development build's GLYD_ENGINE_MANY_ROWS=alone) or without any tall one (=wide).
     kinds: usize,
-    /// Whether a pass of up to 192 rows takes the tall tiles of so many (`cut`).
-    cuts: bool,
+    /// Whether a pass of up to 192 rows takes the tall tiles of so many (`cut`), by the layout, as `SHARED`'s.
+    cuts: [bool; 4],
     /// Where the scales lie, first byte and end, of the matrices in four, five and six bits that these kernels have room for (`read_scales`), in the order of their places.
     roomy: Vec<(u64, u64)>,
     /// The one tile that every product of the block layouts is made of (a development build's GLYD_ENGINE_MANY_ROWS=128, 160, 176, 192, 256, pairs or pairs-192), to time each beside the one `tile` picks.
@@ -855,7 +867,7 @@ impl DenseHopper {
             sms,
             blocks,
             kinds,
-            cuts: crate::tune!("GLYD_ENGINE_TILE_192").as_deref() == Some("1"),
+            cuts: cuts(crate::tune!("GLYD_ENGINE_TILE_192").as_deref()),
             roomy: Vec::new(),
             only,
         }))
@@ -907,7 +919,7 @@ impl DenseHopper {
     fn tile(&self, l: usize, w: &Pack, m: usize) -> usize {
         self.only.unwrap_or_else(|| {
             let i = tile_in(l, w.rows as usize, w.cols as usize, m, self.kinds);
-            if self.cuts {
+            if self.cuts[l] {
                 cut(i, m)
             } else {
                 i
@@ -1239,6 +1251,7 @@ mod tests {
                 assert!(!own || TILES[i + 2].cluster == TILES[i].cluster && TILES[i + 2].outputs == TILES[i].outputs);
             }
         }
+        assert_eq!([None, Some("0"), Some("1")].map(cuts), [[true, false, true, false], [false; 4], [true; 4]]);
         for (rows, cols) in [(39_936, 6_656), (6_656, 19_968)] {
             for l in 0..SHARED.len() {
                 assert_eq!([177, 192, 193, 256].map(|m| cut(tile_in(l, rows, cols, m, TILES.len()), m)), [PAIRS_192, PAIRS_192, PAIRS, PAIRS]);
