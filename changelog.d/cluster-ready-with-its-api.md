@@ -1,0 +1,1 @@
+- `glyd cluster up` says READY once its API answers on that machine too, so a program that waits for the word can ask at once.
