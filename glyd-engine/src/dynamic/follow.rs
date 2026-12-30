@@ -431,14 +431,14 @@ impl Dyn {
         self.kblock.as_ref().is_some_and(|b| b.is_cut())
     }
 
-    /// The most guesses that ride in a step of `users` sequences: as many as its steps have rows for (`plan::head_places`), and no more than the plan has places for (`take_guesses`; a development
+    /// The most guesses that ride in a step of `users` sequences: as many as its steps have rows for (`plan::guess_places`), and no more than the plan has places for (`take_guesses`; a development
     /// build's GLYD_ENGINE_GUESS_PLACES says how many) or the head makes.
     pub(crate) fn head_beside(&self, users: usize) -> usize {
         let planned = self.planned_guesses.map_or(usize::MAX, |p| p.0);
         let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(planned);
         // (a block drafter makes all its guesses in one pass: as many each as the step has rows for)
         let each = if self.head_in_blocks() { self.head_guesses_most() } else { crate::plan::head_guesses() };
-        places.min(crate::plan::head_places(users, self.guess_rows_most(), each)).min(users * self.head_guesses_most())
+        places.min(crate::plan::guess_places(users, self.guess_rows_most(), each)).min((users * self.head_guesses_most()).max(crate::plan::COPY_GUESSES))
     }
 
     /// The head's room to follow the scheduler's `users` sequences: its logits and guesses for as many rows as the model's own, and the states of a pass's rows. Before the pools of keys and values take

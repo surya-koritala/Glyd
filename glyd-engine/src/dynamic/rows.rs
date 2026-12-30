@@ -1614,7 +1614,7 @@ impl HeadRoom {
 
     /// The most guesses that ride in a step of a server of `users` sequences.
     pub(crate) fn places(&self, users: usize) -> usize {
-        crate::plan::head_places(users, self.most, self.each)
+        crate::plan::guess_places(users, self.most, self.each)
     }
 
     /// The rows of a pass of whole blocks behind a step of `rows`; 0 for a head of another form.

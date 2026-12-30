@@ -1,0 +1,1 @@
+- One user's reply that repeats its own text, such as a file given back with an edit, is copied up to 7 tokens a step beside a model's draft head, in place of 3. Each token is still checked by the model.

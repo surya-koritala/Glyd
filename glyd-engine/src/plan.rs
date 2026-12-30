@@ -1841,6 +1841,15 @@ pub fn head_places(users: usize, rows: usize, each: usize) -> usize {
     (1..=users.min(rows)).map(|n| (n * each).min(rows - n)).max().unwrap_or(0)
 }
 
+/// The most tokens copied from a sequence's own text that ride in a step beside a draft head: more than the head's own guesses, for the next token of a long match is nearly always the copy's, and there is no pass of the head to make
+/// it. As many as a sequence with recurrent states has rows held for (`dynamic::VERIFY_ROWS`).
+pub const COPY_GUESSES: usize = crate::dynamic::VERIFY_ROWS - 1;
+
+/// `head_places`, and never fewer than one sequence alone copies from its own text (`COPY_GUESSES`): the guesses of either kind that a step has rows for.
+pub fn guess_places(users: usize, rows: usize, each: usize) -> usize {
+    head_places(users, rows, each).max(COPY_GUESSES.min(rows.saturating_sub(1)))
+}
+
 /// The guesses a user whose places come before a context that nobody named grows (`sizing::places_first`), on a model with no experts. Between 1 and `HEAD_GUESSES`: each one more makes several users'
 /// replies faster and every user's context shorter, on a GPU the model just fits. One, for the first guess brings the most (measured on an L40S), and the further ones come of what the contexts leave.
 pub const HEAD_FIRST: usize = 1;
@@ -7412,7 +7421,7 @@ pub mod sizing {
 
         /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come as many as with it.
         pub(crate) fn places(&self, users: usize) -> usize {
-            self.room.as_ref().map_or_else(|| super::head_places(users, self.rows, super::HEAD_GUESSES), |r| r.places(users))
+            self.room.as_ref().map_or_else(|| super::guess_places(users, self.rows, super::HEAD_GUESSES), |r| r.places(users))
         }
 
         /// The same on a GPU that takes every guess of a head (`dynamic::takes_every_guess`), in steps of as many rows as a block draft model's.

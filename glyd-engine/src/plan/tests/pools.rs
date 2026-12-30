@@ -871,6 +871,9 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64, 3)), [3, 12, 24, 36, 48, 48, 48]);
     assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48, 3)), [3, 12, 24, 36, 36, 36]);
     assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16, 3)), [3, 12, 12, 12]);
+    // (one user's copies from its own text are more than the head's guesses, and never more than the step has rows for)
+    assert_eq!([1, 2, 4, 16].map(|u| guess_places(u, 16, 3)), [7, 7, 12, 12]);
+    assert_eq!([guess_places(1, 4, 3), guess_places(1, 1, 3), guess_places(1, 64, 15)], [3, 0, 15]);
     // (a block drafter's fifteen: one user's whole block, then the step's rows shared)
     assert_eq!([1, 2, 4, 8, 16, 64].map(|u| head_places(u, 64, 15)), [15, 30, 60, 60, 60, 60]);
     // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
@@ -1125,7 +1128,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     .unwrap();
     let h = lv.beside.expect("a draft model").expect("its bytes");
     assert_eq!((h.weights, h.bytes(16, 8192, 16), h.per_token), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0));
-    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS, HEAD_GUESSES));
+    assert_eq!(h.places(16), guess_places(16, crate::skinny::MOST_ROWS, HEAD_GUESSES));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
