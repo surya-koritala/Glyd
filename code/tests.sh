@@ -11,6 +11,8 @@ work=${GLYD_CODE_WORK:-$(dirname "$here")/target/glyd-code}
 bun=${BUN_PROGRAM:-bun}
 PATH=$(dirname "$(command -v "$bun")"):$PATH
 export CI=1
+# (what glyd code says of Glyd's own files, which the tools ask about: here there are none; where nothing is said, every change is asked about)
+export GLYD_CODE_ASKS="[]"
 [ $# -gt 0 ] || set -- tui cli core server util client
 bad=0
 for package in "$@"; do

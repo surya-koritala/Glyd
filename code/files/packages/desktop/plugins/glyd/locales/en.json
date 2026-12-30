@@ -18,5 +18,18 @@
   "line.loading": "Glyd is loading {{model}}.",
   "line.stopped": "{{model}} has stopped: the next message loads it again.",
   "line.failed": "{{model}} has stopped: start glyd code again.",
-  "line.silent": "Glyd does not answer: start glyd code again."
+  "line.silent": "Glyd does not answer: start glyd code again.",
+  "settings.title": "Glyd",
+  "settings.description": "How Glyd runs the models of this computer.",
+  "settings.command": "Glyd's settings: chat length, level, memory",
+  "settings.silent": "Glyd does not answer.",
+  "settings.save": "Save",
+  "settings.no": "Not now",
+  "settings.take": "Take {{value}}",
+  "settings.default": "Back to the default",
+  "settings.now": "Now: {{value}}. The default: {{usual}}. Leave it empty for the default.",
+  "settings.source": "{{source}}. The default: {{usual}}.",
+  "settings.over": "This conversation asks for \"{{variant}}\" (/variants), and that holds for it.",
+  "settings.looks": "Looks whether it fits",
+  "settings.loads": "Glyd loads the model again"
 }

@@ -127,7 +127,7 @@ const settings = {
 let screen = ""
 const env = {
   ...(process.platform === "win32" ? { ...process.env, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local") } : {}),
-  PATH: process.env.PATH!, HOME: home, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "C.UTF-8", OPENCODE_CONFIG_CONTENT: JSON.stringify(settings) }
+  PATH: process.env.PATH!, HOME: home, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "C.UTF-8", GLYD_CODE_ASKS: "[]", OPENCODE_CONFIG_CONTENT: JSON.stringify(settings) }
 const child = Bun.spawn([...here.command, "--standalone"], {
   cwd: project,
   env,

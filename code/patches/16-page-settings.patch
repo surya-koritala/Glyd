@@ -1,0 +1,82 @@
+The page: the same settings, which its own part of Glyd alone may ask for (15-settings.patch), and no plugin that a person adds.
+
+diff --git a/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs b/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs
+index 390ce8e7..c3fecf09 100644
+--- a/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs
++++ b/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs
+@@ -18,6 +18,7 @@ pub use super::fs_net_adapter::build_http as build;
+ pub(super) use super::fs_net_adapter::{attach_server_asyncs, pair_spec, rpc_spec};
+ use super::fs_net_adapter::{fs_net_env, with_host, with_host_opt};
+ use super::fs_net_host::{Caller, RequireCap};
++use opencode_plugin_runtime::sources::Tier;
+ use response::dispatch_server_response;
+ 
+ pub(super) fn build_http_host(ctx: &mut HostCtx<'_>, half: spec::Half, obj: Val) -> JsResult<()> {
+@@ -233,6 +234,10 @@ fn request(
+         require_cap(spec::Capability::ServerWrite, "Server.RequestAsync")?;
+     }
+     let path = arg_str(ctx, args, 1)?;
++    // (Glyd's own settings are for its own page alone, below)
++    if opencode_kit::glyd::is_apart(&path) {
++        return Err(JsError::runtime("Server.RequestAsync: not for a plugin"));
++    }
+     let body_val = arg_val(args, 2);
+     let options = arg_val(args, 3);
+     let (explicit_server, params) = decode_server_opts(ctx, options)?;
+@@ -330,7 +335,14 @@ pub(super) fn rpc_spec_host(
+         });
+         return Ok(());
+     }
+-    let (explicit_server, params) = server_opts_from_spec(options);
++    let (explicit_server, mut params) = server_opts_from_spec(options);
++    if opencode_kit::glyd::is_apart(rpc_id) {
++        // (its bundled part, and to the server that this page is of: the word goes to no other)
++        if !(&**caller.id == "glyd" && caller.tier == Tier::Bundled && explicit_server.is_none()) {
++            return Err(JsError::runtime("Server.RpcAsync: not for a plugin"));
++        }
++        params.headers = opencode_kit::glyd::word().map(|w| ("x-glyd-page".to_string(), w.to_string())).into_iter().collect();
++    }
+     // `packages/protocol/src/groups/rpc.ts:7-18`, `packages/server/src/handlers/rpc.ts:8-12`:
+     // RPC POST bodies wrap the argument under `{ "input": ... }` (or `{}` when omitted).
+     let body = Some(match input {
+diff --git a/packages/desktop/apps/web/Cargo.toml b/packages/desktop/apps/web/Cargo.toml
+index f8da924d..6b9b8061 100644
+--- a/packages/desktop/apps/web/Cargo.toml
++++ b/packages/desktop/apps/web/Cargo.toml
+@@ -38,7 +38,7 @@ rune-kit = { workspace = true, features = ["mermaid"] }
+ rune-text-raster = { workspace = true, features = ["web-color-icons"] }
+ rune-theme-opencode = { workspace = true, features = ["slim-web-icons"] }
+ wasm-bindgen = "0.2"
+-web-sys = { version = "0.3", features = ["Document", "History", "Location", "Navigator", "PopStateEvent", "UrlSearchParams", "Window", "console"] }
++web-sys = { version = "0.3", features = ["Document", "Element", "History", "Location", "Navigator", "PopStateEvent", "UrlSearchParams", "Window", "console"] }
+ 
+ [lints]
+ workspace = true
+diff --git a/packages/desktop/apps/web/src/web.rs b/packages/desktop/apps/web/src/web.rs
+index aff1bd68..2b0a2a44 100644
+--- a/packages/desktop/apps/web/src/web.rs
++++ b/packages/desktop/apps/web/src/web.rs
+@@ -125,6 +125,11 @@ pub fn playground_mode() -> bool {
+ /// microtask futures via `opencode_kit::async_task` without blocking the page.
+ #[wasm_bindgen]
+ pub fn start(server: Option<String>, password: Option<String>) {
++    // (before anything of a plugin's: the page then has it no more)
++    if let Some(Ok(Some(word))) = web_sys::window().and_then(|w| w.document()).map(|d| d.query_selector("meta[name=glyd-page]")) {
++        opencode_kit::glyd::keep(word.get_attribute("content").unwrap_or_default());
++        word.remove();
++    }
+     let pointer = initial_pointer();
+     opencode_ui::style::set_pointer(pointer & 1 != 0, pointer & 2 != 0);
+     let cpu_only = initial_cpu_canvas_only();
+diff --git a/packages/desktop/crates/opencode-kit/src/lib.rs b/packages/desktop/crates/opencode-kit/src/lib.rs
+index e8a3fda0..3ff4bf15 100644
+--- a/packages/desktop/crates/opencode-kit/src/lib.rs
++++ b/packages/desktop/crates/opencode-kit/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod client;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub use client::browser_rpc;
+ pub use client::mcp as client_mcp;
++pub mod glyd;
+ pub mod integration;
+ pub mod json;
+ pub mod local_service;
