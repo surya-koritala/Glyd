@@ -1,0 +1,1 @@
+- `glyd fit --cluster` says how many requests the cluster holds at once and with how much context each, as `glyd cluster up` does in its plan.

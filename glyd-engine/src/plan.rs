@@ -5046,6 +5046,14 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
     if cluster && used <= 1 {
         s += "  one machine holds the whole model: it needs no cluster\n";
     }
+    if cluster && used > 1 {
+        // (each with its keys and values, and its recurrent states twice where the model has them: `sizing::marked`)
+        s += &format!(
+            "  it holds {} at once, each with {} tokens of context\n",
+            if lp.users == 1 { "1 request".into() } else { format!("{} requests", lp.users) },
+            lp.context
+        );
+    }
     if let Some(sp) = lp.spread.as_ref().filter(|sp| sp.devices.len() > 1) {
         s += &if cluster {
             "  a machine hands its rows to the next over the network; the machines work at once on different chunks or users\n".to_string()

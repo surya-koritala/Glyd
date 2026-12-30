@@ -779,6 +779,8 @@ fn a_machine_of_several_gpus_is_one_placement() {
                 && words.contains(&format!("  machine 1 (12.0 GiB free on its GPU): layers 0-{}, the embedding: ", spc.cuts[0] - 1))
                 && words.contains(&format!("  machine 2 (12.0 GiB free on its GPU): layers {}-", spc.cuts[0]))
                 && words.contains("hands its rows to the next over the network")
+                && words.contains(&format!("  it holds {} request", lpc.users))
+                && words.contains(&format!(" at once, each with {} tokens of context\n", lpc.context))
                 && !words.contains("GPU 0"),
             "{words}"
         );
