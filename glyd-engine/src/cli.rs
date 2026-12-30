@@ -1939,7 +1939,7 @@ pub fn serve(a: &Args) -> i32 {
         return fail(&ui, &r);
     }
     // (and a load mode that is none, or a host tier of KV pages that is no size)
-    if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
+    if let Err(r) = crate::load_mode::of(a).and(crate::plan::sizing::kv_check(a)).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
         return fail(&ui, &r);
     }
     if let Some(p) = group.as_ref().filter(|p| !p.leads()) {

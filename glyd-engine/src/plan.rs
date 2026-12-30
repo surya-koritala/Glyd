@@ -4438,6 +4438,28 @@ pub struct Planned {
 }
 
 impl Planned {
+    /// Why the plan has its keys and values in bf16 where the 12-bit lossless pages are asked for (`--kv lossless`), in words. None: they are not asked for, the plan
+    /// has them, or there is no plan.
+    pub(crate) fn why_bf16(&self, a: &crate::args::Args) -> Option<String> {
+        if !sizing::twelve_pages(a) {
+            return None;
+        }
+        if self.machine.devices.is_empty() {
+            return Some("only an NVIDIA GPU keeps them so".into());
+        }
+        let lp = self.plan.chosen.as_ref()?.load.as_ref().filter(|lp| !lp.kv12)?;
+        Some(if self.shape.kv12_rings.is_empty() {
+            "the model's kind of attention has no such form".into()
+        } else if lp.draft > 0 {
+            "a draft model runs beside it (--no-draft leaves it out)".into()
+        } else if lp.spread.as_ref().is_some_and(|s| s.devices.len() > 1) {
+            "the model is spread over several GPUs".into()
+        } else {
+            let users = if lp.users == 1 { "one request at a time".to_string() } else { format!("{} requests at once", lp.users) };
+            format!("it would save no memory with {} tokens of context and {users}", lp.context)
+        })
+    }
+
     /// What the chosen plan's load commits of Windows' memory for programs, and that memory as it is (`room::of_a_plan`): of this computer's own plan alone.
     pub(crate) fn programs(&self, a: &crate::args::Args) -> Option<(u64, crate::room::Programs)> {
         if a.has("machine") || a.has("cluster") {
@@ -4619,6 +4641,7 @@ fn takes_twelve(a: &crate::args::Args, sh: &Shape) -> bool {
 pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     use crate::ui::Refusal;
     let given = a.need(1, "MODEL").map_err(|e| Refusal::new(e.msg, "glyd-engine fit MODEL[:LEVEL]"))?;
+    sizing::kv_check(a)?;
     let (model, layout) = levels::parse(given, a.has("lossy")).map_err(|e| Refusal::new(e.what, e.fix))?;
     let tagged = levels::split_tag(given).1.is_some() || a.has("lossy");
     // (a pack given by its own name, a glyd-v7 directory or a `glyd/NAME-LEVEL` repository: its level is its own and the plan is of that level alone,
@@ -4680,7 +4703,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         crate::support::check_in(&config, model, &name, "penguin")?;
     }
     let sh = shape_of(model, &config).map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""))?;
-    let mut sh = if takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
+    let mut sh = sh;
     // (a model a lowering runs only within the positions where its indexers keep every key, `dynamic::lower::whole_within`: its longest context here
     // is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
     let described = crate::runtime::describe::describe_config(&config).ok();
@@ -4704,6 +4727,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
     };
+    // (the CPU's backend and a Mac's GPU keep them as they are, whatever is asked)
+    let sh = if !machine.devices.is_empty() && takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
     let sh = if metal.is_some() { metal_shape(&sh, &config, Some(std::path::Path::new(model)).filter(|p| p.is_dir())) } else { sh };
     // (a pass bounded by construction: a model and context whose one-token pass is too long on the Apple GPU is refused, as `run` refuses it)
     if let (Some(_), Some(d)) = (&metal, &described) {
@@ -5201,17 +5226,15 @@ impl Launch {
             return Some(Launch { run: None, serve: None, cluster, helm: None });
         }
         let gpus = if m.devices.is_empty() { 0 } else { own.len() };
-        let extra = if in_pod.len() < 2 || place.is_empty() {
-            String::new()
-        } else {
-            let words: Vec<String> = place_on(&in_pod).split_whitespace().map(|w| format!("\"{w}\"")).collect();
-            format!(" --set-json 'server.extraArgs=[{}]'", words.join(","))
-        };
+        let kv = if lp.kv12 { " --kv lossless" } else { "" };
+        let in_pod = if in_pod.len() < 2 || place.is_empty() { String::new() } else { place_on(&in_pod) };
+        let words: Vec<String> = format!("{kv}{in_pod}").split_whitespace().map(|w| format!("\"{w}\"")).collect();
+        let extra = if words.is_empty() { String::new() } else { format!(" --set-json 'server.extraArgs=[{}]'", words.join(",")) };
         // (the container's image has no NCCL)
         let helm = (gpus > 0 && !place.contains("nccl")).then(|| {
             format!("helm install glyd deploy/helm/glyd --set model.name={quoted} --set model.context={} --set model.users={} --set gpu.count={gpus}{extra} --set apiKey.secretName=SECRET", lp.context, lp.users)
         });
-        Some(Launch { run: None, serve: Some(format!("glyd serve {base}{place}")), cluster: None, helm })
+        Some(Launch { run: None, serve: Some(format!("glyd serve {base}{kv}{place}")), cluster: None, helm })
     }
 
     /// The commands of a run's plan `c` (`fit` without `--users`), where a server of one user is planned as `server`: a server keeps more beside each user's
@@ -5276,6 +5299,11 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     v["positions"] = serde_json::json!(f.positions);
     // (the longest context the model reads, whatever fits: what a screen says beside the one that does)
     v["model_context"] = f.shape.max_ctx.into();
+    // (the 12-bit pages asked for: null where the plan has them, else why it has bf16's)
+    let bf16 = f.why_bf16(a);
+    if sizing::twelve_pages(a) {
+        v["kv_lossless"] = serde_json::json!({"taken": bf16.is_none(), "why": bf16});
+    }
     v["parameters"] = serde_json::json!(f.shape.params().round());
     v["pack_level"] = serde_json::json!(f.packed);
     v["host"] = serde_json::json!({
@@ -5316,6 +5344,9 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     if let Some((need, programs)) = f.programs(a) {
         v["windows_memory"] = programs.json(need);
         s += &programs.line(need);
+    }
+    if let Some(why) = &bf16 {
+        s += &format!("Keys and values in bf16, not in 12 bits: {why}.\n");
     }
     if let Some(l) = &load {
         s += &format!("Load mode {}: {}.\n", mode.name(), l.text());
@@ -7027,16 +7058,28 @@ pub mod sizing {
         dense_fit(cfg, dense_row(), name, gpu, free, layout, asked, users, cublas, false, false, false)
     }
 
-    /// Whether the plan of `a` may put its keys and values in the executor's 12-bit lossless pages (src/dynamic/kvpages.rs): GLYD_KV=lossless asks for them, and the
+    /// Whether the plan of `a` may put its keys and values in the executor's 12-bit lossless pages (src/dynamic/kvpages.rs): `--kv lossless` asks for them, and the
     /// plan is a server's (`served`: `serve`, or `fit --users`), whose scheduler holds its sequences in pools of blocks, which the pages are (`Dyn::page`); `run`
     /// answers one prompt by itself, in rings of its own. Each path's plan takes them where its description's rings take them and they reserve no more than bf16
     /// (`one_gpu_pages`, `size_dynamic_at`).
     pub(crate) fn twelve_pages(a: &Args) -> bool {
-        lossless_asked() && served(a)
+        lossless_asked(a) && served(a)
     }
 
-    /// Whether GLYD_KV=lossless asks for the executor's 12-bit lossless pages (a test's thread says so for itself alone: `asking_lossless`).
-    pub(crate) fn lossless_asked() -> bool {
+    /// `--kv` of `a`, refused where it is no format of the keys and values. The words the variable had before it was a flag's (auto, off) are bf16, as they were.
+    pub fn kv_check(a: &Args) -> Done<()> {
+        match a.flag("kv") {
+            None | Some("bf16" | "lossless" | "auto" | "off") => Ok(()),
+            Some(v) => Err(Refusal::new(format!("--kv {v}: not a format of the keys and values"), "Give bf16 (the default) or lossless (12 bits a value)")),
+        }
+    }
+
+    /// Whether `--kv lossless` asks for the executor's 12-bit lossless pages, or GLYD_KV does where no flag is given: `serve` and `service` have the variable as the
+    /// flag (src/config.rs), `fit` reads it here (a test's thread says so for itself alone: `asking_lossless`).
+    pub(crate) fn lossless_asked(a: &Args) -> bool {
+        if let Some(v) = a.flag("kv") {
+            return v == "lossless";
+        }
         #[cfg(test)]
         if let Some(on) = LOSSLESS.with(std::cell::Cell::get) {
             return on;
@@ -8463,7 +8506,7 @@ pub mod sizing {
                 w => LoadPlan { head: w.head, ..with_room(p) },
             },
             Some(Ok(_)) if served(a) && draft == 0 => {
-                LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..with_room(p) }
+                LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (--kv lossless)".into()), ..with_room(p) }
             }
             Some(Err(why)) if served(a) && draft == 0 => LoadPlan { head: Head::Left(why.clone()), ..with_room(p) },
             _ => with_room(p),
@@ -10364,7 +10407,7 @@ pub mod sizing {
             return left(format!("a server does not load it at the {} level yet", p.level), p);
         }
         if p.kv12 {
-            return left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into(), p);
+            return left("its guesses are not taken back from 12-bit pages (--kv lossless)".into(), p);
         }
         let whole = |s: &crate::plan::Spread| s.devices.len() == 1 && s.cuts.is_empty() && !s.across && !s.coded && s.host_bytes == 0 && s.dense == 0;
         let Some(gpu) = p.spread.as_ref().filter(|s| whole(s)).and_then(|s| devs.iter().find(|t| s.devices.first() == Some(&t.ordinal))) else {

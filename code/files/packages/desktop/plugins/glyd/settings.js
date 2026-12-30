@@ -8,7 +8,8 @@ const RPC = "glyd-settings";
 const LOOK = 3;
 const TEXT = { size: 13, lineHeight: 20, color: "text-muted", wrap: true };
 
-exports.add = (ctx, current) => {
+// `moved`: fires where the model may be another, or is known only now.
+exports.add = (ctx, current, moved) => {
     const I18n = ctx.GetService("I18n");
     const Server = ctx.GetService("Server");
     const Dialog = ctx.GetService("Dialog");
@@ -23,6 +24,9 @@ exports.add = (ctx, current) => {
     let doing = "";
     let asked = null;
     let turn = 0;
+    let closed = "";
+    let found = null;
+    let listed = "";
 
     async function ask(method, input) {
         const answer = await Server.RpcAsync(RPC, method, input, { timeout: 200 });
@@ -43,6 +47,9 @@ exports.add = (ctx, current) => {
             return;
         }
         [now, trouble] = answer.trouble ? [null, answer.trouble] : [answer.said, ""];
+        if (now != null) {
+            entries(now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key}` }))));
+        }
         changed.Fire();
         if (now == null || model === "") {
             return;
@@ -149,6 +156,8 @@ exports.add = (ctx, current) => {
         return ui.row({ key: `${id}-control`, gap: 8, align: "center" }, parts);
     }
 
+    const anchor = (part, row) => `glyd-${part.id}-${row.key}`;
+
     const list = (part) =>
         ui.settingsList(
             { key: `glyd-${part.id}`, title: part.title },
@@ -156,7 +165,7 @@ exports.add = (ctx, current) => {
                 ui.settingsRow(
                     {
                         key: `${part.id}.${row.key}`,
-                        id: `glyd-${part.id}-${row.key}`,
+                        id: anchor(part, row),
                         title: row.title,
                         description: [row.text, row.held || over(row), row.key === "context" ? fits : "", row.source === "default" ? "" : I18n.T("settings.source", { source: row.source, usual: row.default })].filter(Boolean).join(" "),
                     },
@@ -165,7 +174,8 @@ exports.add = (ctx, current) => {
             ),
         );
 
-    function page() {
+    // `target`: the row that a search shows; one under More opens that, until it is closed again.
+    function page(target) {
         if (asked !== name()) {
             task.spawn(read);
         }
@@ -178,20 +188,22 @@ exports.add = (ctx, current) => {
                 rows.push(list(part));
                 continue;
             }
+            const open = more || (target != null && target !== closed && part.rows.some((row) => anchor(part, row) === target));
             rows.push(
                 ui.collapsible(
                     {
                         key: "glyd-more",
                         title: part.title,
-                        open: more,
+                        open,
                         arrow: "after-title",
                         ghost: true,
                         onToggle: () => {
-                            more = !more;
+                            more = !open;
+                            closed = open ? target : "";
                             changed.Fire();
                         },
                     },
-                    more ? [list(Object.assign({}, part, { title: undefined }))] : [],
+                    open ? [list(Object.assign({}, part, { title: undefined }))] : [],
                 ),
             );
         }
@@ -202,6 +214,11 @@ exports.add = (ctx, current) => {
     }
 
     Composer.PickerChanged.Connect(() => changed.Fire());
+    moved.Connect(() => {
+        if (asked !== name()) {
+            task.spawn(read);
+        }
+    });
 
     // Another program changed Glyd's settings file (a tool of the agent's, a script that it ran): the person is told, and asked whether to keep it, once for each
     // state of the file. Until they answer, no setting can be changed.
@@ -236,14 +253,28 @@ exports.add = (ctx, current) => {
     });
     task.spawn(look);
 
-    ctx.AddSettingsPage({
-        id: "settings",
-        title: I18n.T("settings.title"),
-        description: I18n.T("settings.description"),
-        icon: "sliders",
-        entries: [{ id: "glyd-model-context", title: I18n.T("settings.title"), keywords: "glyd chat length context level users requests drafting keep alive pin thinking temperature memory" }],
-        render: () => page(),
-    });
+    // The page, with what a search of the settings finds of it: every row, once Glyd has said which there are.
+    function entries(rows) {
+        const said = JSON.stringify(rows);
+        if (said === listed) {
+            return;
+        }
+        listed = said;
+        if (found != null) {
+            found.Withdraw();
+        }
+        found = ctx.AddSettingsPage({
+            id: "settings",
+            title: I18n.T("settings.title"),
+            description: I18n.T("settings.description"),
+            icon: "sliders",
+            entries: rows,
+            render: (view, props) => page(props && props.target),
+        });
+    }
+    entries([]);
+    task.spawn(read);
+
     ctx.AddCommand({
         id: "settings",
         title: I18n.T("settings.command"),
