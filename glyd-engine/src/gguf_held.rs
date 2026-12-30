@@ -1009,14 +1009,7 @@ pub(crate) fn blocks(ty: u32, values: usize, seed: &mut u64) -> Vec<u8> {
     out
 }
 
-/// The bf16 words the decoded path holds of `bytes`, a zero's sign left out (`plain`).
-#[cfg(test)]
-pub(crate) fn decoded(ty: u32, bytes: &[u8]) -> Vec<u16> {
-    let mut v = Vec::new();
-    quant::dequantize(ty, bytes, &mut v);
-    v.into_iter().map(bf16_nearest).map(plain).collect()
-}
-
+/// A bf16 word, a zero's sign left out.
 #[cfg(any(test, feature = "dev"))]
 pub(crate) fn plain(w: u16) -> u16 {
     if w == 0x8000 {

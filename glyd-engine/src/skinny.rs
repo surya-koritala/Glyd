@@ -4,7 +4,7 @@
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--whole-rows] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--whole-rows] [--gguf] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
 //! card's L2: a card of 96 MB of it gives rates that are too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
