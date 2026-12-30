@@ -1,4 +1,4 @@
-// What of Glyd's own a tool never changes unasked: its settings file and the folder that has it, and `glyd config set`. `glyd code` names the places
+// What a tool never does unasked. Of Glyd's own: its settings file and the folder that has it, and `glyd config set`. `glyd code` names the places
 // (`kept_apart` in Glyd's code.rs); every request that names one is the person's to answer, each time, whatever was allowed before.
 //
 // A shell command is judged by its words, and in favour of asking: what cannot be judged is asked about. It is a question in good time and no lock, since a script says
@@ -24,10 +24,29 @@ export function read(text: string | undefined): readonly string[] | null {
 // (as the program starts: what it runs later changes nothing of it)
 const apart = read(process.env.GLYD_CODE_ASKS)
 
-type Request = { readonly action: string; readonly resources: readonly string[]; readonly metadata?: Readonly<Record<string, unknown>> }
+type Request = { readonly sessionID?: string; readonly action: string; readonly resources: readonly string[]; readonly metadata?: Readonly<Record<string, unknown>> }
 
-/** Whether the request is one that changes Glyd's own, or may; or reads what only the person's own programs are to know. */
+/** The program's own calls that a script may make unasked where the person's rules let it: what they answer holds no key, no header, no value of the environment and nothing of another
+ * conversation; or they wait, or have a model write something. (The providers have their keys in it, models and agents their headers, and the
+ * address of a reference or a plugin, or what a tool server failed with, may have one.) */
+const QUIET =
+  /^(?:(?:GET|HEAD) \/api\/(?:info|location|command|skill|worktree|vcs(?:\/(?:base|status|branch|diff))?)|POST \/api\/(?:experimental\/generate\/\w+|experimental\/blob|worktree\/refresh))$/
+
+/** The same of one conversation, which has to be the script's own. (Its forms have what the person typed into them.) */
+const OWN =
+  /^(?:(?:GET|HEAD) \/api\/session\/([^/]+)(?:\/(?:context|diff|inbox|message|message\/[^/]+|permission|permission\/[^/]+))?|POST \/api\/(?:experimental\/)?session\/([^/]+)\/(?:wait|compact|generate))$/
+
+const quiet = (call: string, sessionID: string | undefined) => {
+  if (QUIET.test(call)) return true
+  const of = OWN.exec(call)
+  return of !== null && sessionID !== undefined && (of[1] ?? of[2]) === sessionID
+}
+
+/** Whether the request is one that changes Glyd's own, or may; or reads what only the person's own programs are to know; or has this program do something for a script. */
 export function asks(request: Request, list: readonly string[] | null = apart) {
+  // (a script calls this program from inside, signed in as the person: a new conversation, words to another that may do more, an answer to a question, work for later, the
+  // providers with their keys. Each is asked about, whatever was allowed)
+  if (request.action === "opencode_api") return request.resources.length === 0 || !request.resources.every((one) => quiet(one, request.sessionID))
   if (!list) return ["edit", "shell", "external_directory"].includes(request.action)
   if (request.metadata?.glyd === true) return true
   if (request.resources.some((resource) => list.some((one) => Wildcard.match(`${request.action}:${resource}`, one, true)))) return true

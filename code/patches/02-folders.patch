@@ -68,7 +68,7 @@ index 9ef2662a..6e80788e 100644
            child.once("spawn", () => {
              child.unref()
 diff --git a/packages/core/src/plugin/plan.ts b/packages/core/src/plugin/plan.ts
-index da0559ee..8eae2e15 100644
+index a04068ce..b41f2f29 100644
 --- a/packages/core/src/plugin/plan.ts
 +++ b/packages/core/src/plugin/plan.ts
 @@ -23,7 +23,7 @@ export const Plugin = define({
@@ -80,8 +80,27 @@ index da0559ee..8eae2e15 100644
      yield* ctx.agent.transform((editor) => {
        editor.update(plan, (item) => {
          item.name = Agent.Name.make("Plan")
+diff --git a/packages/core/src/session/project-fallback.ts b/packages/core/src/session/project-fallback.ts
+index 05ac283a..ac75d049 100644
+--- a/packages/core/src/session/project-fallback.ts
++++ b/packages/core/src/session/project-fallback.ts
+@@ -376,10 +376,10 @@ export const make = Effect.gen(function* () {
+     if (isLocal) return localInternalRoots
+     if (!home) return []
+     return [
+-      rules.join(home, ".local/share/opencode"),
+-      rules.join(home, ".config/opencode"),
+-      rules.join(home, ".cache/opencode"),
+-      rules.join(home, ".local/state/opencode"),
++      rules.join(home, ".local/share/glyd/code"),
++      rules.join(home, ".config/glyd/code"),
++      rules.join(home, ".cache/glyd/code"),
++      rules.join(home, ".local/state/glyd/code"),
+     ].map(normalizeForCompare)
+   }
+ 
 diff --git a/packages/core/src/shell/capture.ts b/packages/core/src/shell/capture.ts
-index cf8b3759..6dd15cf5 100644
+index fb426473..588797f5 100644
 --- a/packages/core/src/shell/capture.ts
 +++ b/packages/core/src/shell/capture.ts
 @@ -45,13 +45,13 @@ export const remoteStoragePath = Effect.fnUntraced(function* (
@@ -102,6 +121,19 @@ index cf8b3759..6dd15cf5 100644
  })
  
  export const sweepRemoteOutputDir = (
+diff --git a/packages/core/test/session-project-fallback.test.ts b/packages/core/test/session-project-fallback.test.ts
+index 7fcef98b..c12f9aa1 100644
+--- a/packages/core/test/session-project-fallback.test.ts
++++ b/packages/core/test/session-project-fallback.test.ts
+@@ -445,7 +445,7 @@ describe("SessionModelRequest project header fallback", () => {
+         path.join(global.data, "scratch", "note.md"),
+         path.join(global.data, "repos", "some-repo", "README.md"),
+         path.join(global.config, "skills", "my-skill", "SKILL.md"),
+-        "~/.local/share/opencode/scratch/tilde-note.md",
++        "~/.local/share/glyd/code/scratch/tilde-note.md",
+         "~/.config/opencode/skills/tilde-skill/SKILL.md",
+         path.join(global.cache, "models.json"),
+         path.join(global.state, "kv.json"),
 diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
 index 16b75740..c372d56e 100644
 --- a/packages/tui/src/app.tsx

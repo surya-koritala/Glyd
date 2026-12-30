@@ -2,7 +2,7 @@ Settings: Glyd's own, under /settings and /glyd (files/): the screen takes the o
 tools would change is asked about each time, and the page's password is in no shell of the agent's.
 
 diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
-index f950a8f9..03434acb 100755
+index 1267aca8..9933c5ee 100755
 --- a/packages/cli/src/index.ts
 +++ b/packages/cli/src/index.ts
 @@ -1,6 +1,7 @@
@@ -23,7 +23,7 @@ index f950a8f9..03434acb 100755
  ensurePluginRuntime()
  
 diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
-index 8a66044d..4ea1819c 100644
+index de2ddba5..e54edbb2 100644
 --- a/packages/cli/src/server-process.ts
 +++ b/packages/cli/src/server-process.ts
 @@ -85,10 +85,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
@@ -66,7 +66,7 @@ index 27ca8c24..2d144a11 100644
    const headers = {
      "content-type": contentType(name),
 diff --git a/packages/core/src/managed-policy.ts b/packages/core/src/managed-policy.ts
-index 9a9571d4..78a84521 100644
+index e723caa5..b949f2fe 100644
 --- a/packages/core/src/managed-policy.ts
 +++ b/packages/core/src/managed-policy.ts
 @@ -2,6 +2,7 @@ export * as ManagedPolicy from "./managed-policy.js"
@@ -77,15 +77,24 @@ index 9a9571d4..78a84521 100644
  import { Wildcard } from "./util/wildcard.js"
  import { ConfigPolicy } from "@opencode/schema/config/policy"
  import type { Credential } from "./credential.js"
-@@ -63,6 +64,8 @@ export function toolPolicy<Policy extends ConfigPolicy.Info>(
-     )
+@@ -43,6 +44,8 @@ export function decision(policies: readonly ConfigPolicy.Info[], action: ConfigP
+ }
+ 
+ export interface ToolRequest {
++  /** Whose request it is (glyd-apart.ts). */
++  readonly sessionID?: string
+   readonly action: string
+   readonly resources: readonly string[]
+   readonly save?: readonly string[]
+@@ -77,6 +80,8 @@ export function toolPolicy<Policy extends ConfigPolicy.Info>(
+     .map((resource) => matchTool(policies, "tool.use", request.action, resource, options))
      .find((policy) => policy?.effect === "deny")
    if (denied) return denied
 +  // Glyd's own settings are the person's: each change of them is asked about, whatever the settings here say.
 +  if (GlydApart.asks(request)) return { effect: "ask" as const, message: undefined }
    const autoDenied = request.resources.some(
-     (resource) =>
-       match(policies, "experimental.tool.auto", `${request.action}:${resource}`, {
+     (resource) => matchTool(policies, "experimental.tool.auto", request.action, resource, options)?.effect === "deny",
+   )
 diff --git a/packages/core/src/shell/permissions.ts b/packages/core/src/shell/permissions.ts
 index fe1826f8..e7f0f551 100644
 --- a/packages/core/src/shell/permissions.ts

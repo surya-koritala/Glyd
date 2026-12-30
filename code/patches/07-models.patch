@@ -3,10 +3,10 @@ screen, and the context window it got is the one the history is kept to. Last co
 download, which begins when the person says so.
 
 diff --git a/packages/core/src/plugin/internal.ts b/packages/core/src/plugin/internal.ts
-index a1463dfa..ac2354fa 100644
+index 8acf6cff..d1d652e4 100644
 --- a/packages/core/src/plugin/internal.ts
 +++ b/packages/core/src/plugin/internal.ts
-@@ -125,6 +125,7 @@ import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
+@@ -127,6 +127,7 @@ import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
  import { ProviderPlugins } from "./provider.js"
  import { ProviderRefresh } from "./provider/refresh.js"
  import { GatewayDiscoveryPlugin } from "./provider/discovery.js"
@@ -14,7 +14,7 @@ index a1463dfa..ac2354fa 100644
  import { DynamicProviderPlugin } from "./provider/dynamic.js"
  import { OpencodePlugin } from "./provider/opencode.js"
  import { ClaudeWebSearch } from "./provider/claude-agent/claude/websearch.js"
-@@ -294,6 +295,8 @@ const post = [
+@@ -301,6 +302,8 @@ const post = [
    ConfigProviderPlugin.Plugin,
    // After config's plugin, so the providers it discovers for already carry their configured settings and headers.
    GatewayDiscoveryPlugin,

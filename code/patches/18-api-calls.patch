@@ -1,0 +1,413 @@
+Calls from inside: a script of the agent may call this program, signed in as the person. The calls that can write permission rules or a start command are taken off the
+list, and what starts, schedules or answers something is asked about each time (files/: glyd-apart.ts).
+
+diff --git a/packages/core/src/codemode/api.ts b/packages/core/src/codemode/api.ts
+index 8d8dabcb..64f8524c 100644
+--- a/packages/core/src/codemode/api.ts
++++ b/packages/core/src/codemode/api.ts
+@@ -27,7 +27,9 @@ export const origin = "http://opencode.local"
+ /**
+  * Curated OpenCode API endpoints exposed to `opencode://` and documented in `skill://opencode/api.md`, as
+  * `METHOD /path`. A trailing `*` matches the path itself or any child segment; `/*` matches only child segments.
+- * Anything not listed, including new routes, stays out until it is added here.
++ * Anything not listed, including new routes, stays out until it is added here. Left out in Glyd Code: what can write a
++ * session's permission rules or give it another agent, and a project's start command. What starts or schedules work is asked about each time
++ * (glyd-apart.ts).
+  */
+ export const allowed = [
+   // Sessions: hand work to other sessions, follow it and answer what they ask.
+@@ -35,10 +37,8 @@ export const allowed = [
+   "POST /api/session",
+   "GET /api/session/active",
+   "GET /api/session/{sessionID}",
+-  "PATCH /api/session/{sessionID}",
+   "DELETE /api/session/{sessionID}",
+   "POST /api/session/{sessionID}/fork",
+-  "POST /api/session/{sessionID}/agent",
+   "POST /api/session/{sessionID}/model",
+   "POST /api/session/{sessionID}/prompt",
+   "POST /api/session/{sessionID}/command",
+@@ -62,7 +62,7 @@ export const allowed = [
+   "POST /api/experimental/job/{id}/cancel",
+   // Where the session is: location, projects, worktrees and version control.
+   "* /api/location*",
+-  "* /api/project*",
++  "GET /api/project",
+   "* /api/worktree*",
+   "* /api/vcs*",
+   // What's available.
+@@ -133,7 +133,7 @@ function findMatch(method: string, target: string, template: boolean) {
+ }
+ 
+ export function disallowed(method: string, route: string) {
+-  return `opencode:// does not expose ${method} ${route}. It only exposes a curated subset of the OpenCode API (see skill://opencode/api.md); use a built-in tool instead.`
++  return `opencode:// does not expose ${method} ${route}. It only exposes a curated subset of the Glyd Code API (see skill://opencode/api.md); use a built-in tool instead.`
+ }
+ 
+ // RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`). `encodeURIComponent` never encodes them,
+diff --git a/packages/core/src/codemode/fetch.ts b/packages/core/src/codemode/fetch.ts
+index ed744e12..de9abe77 100644
+--- a/packages/core/src/codemode/fetch.ts
++++ b/packages/core/src/codemode/fetch.ts
+@@ -7,6 +7,7 @@ import { Effect, Option, Result, Schema } from "effect"
+ import path from "path"
+ import { Environment } from "../environment/index.js"
+ import { FileAccess } from "../file-access.js"
++import { GlydParent } from "../glyd-parent.js"
+ import { Location } from "../location.js"
+ import { Permission } from "../permission.js"
+ import { Worktree } from "../worktree.js"
+@@ -274,7 +275,8 @@ const fetchOpencode = (url: string, init: Init) =>
+       catch: (error) => (error instanceof TypeError ? error : new TypeError(String(error))),
+     })
+     strippedApiHeaders.forEach((name) => headers.delete(name))
+-    const body = method === "GET" || method === "HEAD" ? undefined : yield* resolveBody(init.body)
++    const asked = method === "GET" || method === "HEAD" ? undefined : yield* resolveBody(init.body)
++    let body = asked
+     const sessionWrite = isSessionWrite(method, target.pathname)
+     const worktreeWrite = (method === "POST" || method === "DELETE") && target.pathname === "/api/worktree"
+     const projectUpdate = method === "PATCH" && /^\/api\/project\/[^/]+$/.test(target.pathname)
+@@ -284,6 +286,9 @@ const fetchOpencode = (url: string, init: Init) =>
+         : undefined
+     if (sessionWrite && json && Object.hasOwn(json, "permissions"))
+       return yield* Effect.fail(new Error("opencode:// cannot set session permissions."))
++    // (a conversation that a script opens may do no more than the one it was opened from)
++    if (method === "POST" && target.pathname === "/api/session")
++      body = yield* GlydParent.bound(json, execution, (path) => api.fetch(new Request(`${CodeModeApi.origin}${path}`)))
+     const bodyDirectory =
+       method === "POST" && target.pathname === "/api/session" && json && isRecord(json.location)
+         ? json.location.directory
+diff --git a/packages/core/src/plugin/skill/opencode/api.md b/packages/core/src/plugin/skill/opencode/api.md
+index d5e5bd1e..eaf62056 100644
+--- a/packages/core/src/plugin/skill/opencode/api.md
++++ b/packages/core/src/plugin/skill/opencode/api.md
+@@ -104,7 +104,6 @@ Call any endpoint below from Code Mode with `fetch("opencode:///api/...")`. Each
+ ## api/project.md
+ 
+ - GET /api/project: List projects
+-- PATCH /api/project/{projectID}: Update project
+ 
+ ## api/provider.md
+ 
+@@ -120,17 +119,12 @@ Call any endpoint below from Code Mode with `fetch("opencode:///api/...")`. Each
+ - GET /api/session: List sessions
+ - POST /api/session: Create session
+ - GET /api/session/{sessionID}: Get session
+-- PATCH /api/session/{sessionID}: Update session
+ - DELETE /api/session/{sessionID}: Delete session
+ 
+ ## api/session/active.md
+ 
+ - GET /api/session/active: List active sessions
+ 
+-## api/session/agent.md
+-
+-- POST /api/session/{sessionID}/agent: Switch session agent
+-
+ ## api/session/command.md
+ 
+ - POST /api/session/{sessionID}/command: Run command
+diff --git a/packages/core/src/plugin/skill/opencode/api.ts b/packages/core/src/plugin/skill/opencode/api.ts
+index 4c8c6815..e40a0d33 100644
+--- a/packages/core/src/plugin/skill/opencode/api.ts
++++ b/packages/core/src/plugin/skill/opencode/api.ts
+@@ -25,26 +25,25 @@ import file20 from "./api/provider.md" with { type: "text" }
+ import file21 from "./api/reference.md" with { type: "text" }
+ import file22 from "./api/session/index.md" with { type: "text" }
+ import file23 from "./api/session/active.md" with { type: "text" }
+-import file24 from "./api/session/agent.md" with { type: "text" }
+-import file25 from "./api/session/command.md" with { type: "text" }
+-import file26 from "./api/session/compact.md" with { type: "text" }
+-import file27 from "./api/session/context.md" with { type: "text" }
+-import file28 from "./api/session/diff.md" with { type: "text" }
+-import file29 from "./api/session/fork.md" with { type: "text" }
+-import file30 from "./api/session/form.md" with { type: "text" }
+-import file31 from "./api/session/generate.md" with { type: "text" }
+-import file32 from "./api/session/inbox.md" with { type: "text" }
+-import file33 from "./api/session/interrupt.md" with { type: "text" }
+-import file34 from "./api/session/message.md" with { type: "text" }
+-import file35 from "./api/session/model.md" with { type: "text" }
+-import file36 from "./api/session/permission.md" with { type: "text" }
+-import file37 from "./api/session/prompt.md" with { type: "text" }
+-import file38 from "./api/session/synthetic.md" with { type: "text" }
+-import file39 from "./api/session/wait.md" with { type: "text" }
+-import file40 from "./api/skill.md" with { type: "text" }
+-import file41 from "./api/usage.md" with { type: "text" }
+-import file42 from "./api/vcs.md" with { type: "text" }
+-import file43 from "./api/worktree.md" with { type: "text" }
++import file24 from "./api/session/command.md" with { type: "text" }
++import file25 from "./api/session/compact.md" with { type: "text" }
++import file26 from "./api/session/context.md" with { type: "text" }
++import file27 from "./api/session/diff.md" with { type: "text" }
++import file28 from "./api/session/fork.md" with { type: "text" }
++import file29 from "./api/session/form.md" with { type: "text" }
++import file30 from "./api/session/generate.md" with { type: "text" }
++import file31 from "./api/session/inbox.md" with { type: "text" }
++import file32 from "./api/session/interrupt.md" with { type: "text" }
++import file33 from "./api/session/message.md" with { type: "text" }
++import file34 from "./api/session/model.md" with { type: "text" }
++import file35 from "./api/session/permission.md" with { type: "text" }
++import file36 from "./api/session/prompt.md" with { type: "text" }
++import file37 from "./api/session/synthetic.md" with { type: "text" }
++import file38 from "./api/session/wait.md" with { type: "text" }
++import file39 from "./api/skill.md" with { type: "text" }
++import file40 from "./api/usage.md" with { type: "text" }
++import file41 from "./api/vcs.md" with { type: "text" }
++import file42 from "./api/worktree.md" with { type: "text" }
+ 
+ export const files: Record<string, string> = {
+   "api.md": file0,
+@@ -71,24 +70,23 @@ export const files: Record<string, string> = {
+   "api/reference.md": file21,
+   "api/session/index.md": file22,
+   "api/session/active.md": file23,
+-  "api/session/agent.md": file24,
+-  "api/session/command.md": file25,
+-  "api/session/compact.md": file26,
+-  "api/session/context.md": file27,
+-  "api/session/diff.md": file28,
+-  "api/session/fork.md": file29,
+-  "api/session/form.md": file30,
+-  "api/session/generate.md": file31,
+-  "api/session/inbox.md": file32,
+-  "api/session/interrupt.md": file33,
+-  "api/session/message.md": file34,
+-  "api/session/model.md": file35,
+-  "api/session/permission.md": file36,
+-  "api/session/prompt.md": file37,
+-  "api/session/synthetic.md": file38,
+-  "api/session/wait.md": file39,
+-  "api/skill.md": file40,
+-  "api/usage.md": file41,
+-  "api/vcs.md": file42,
+-  "api/worktree.md": file43,
++  "api/session/command.md": file24,
++  "api/session/compact.md": file25,
++  "api/session/context.md": file26,
++  "api/session/diff.md": file27,
++  "api/session/fork.md": file28,
++  "api/session/form.md": file29,
++  "api/session/generate.md": file30,
++  "api/session/inbox.md": file31,
++  "api/session/interrupt.md": file32,
++  "api/session/message.md": file33,
++  "api/session/model.md": file34,
++  "api/session/permission.md": file35,
++  "api/session/prompt.md": file36,
++  "api/session/synthetic.md": file37,
++  "api/session/wait.md": file38,
++  "api/skill.md": file39,
++  "api/usage.md": file40,
++  "api/vcs.md": file41,
++  "api/worktree.md": file42,
+ }
+diff --git a/packages/core/src/plugin/skill/opencode/api/project.md b/packages/core/src/plugin/skill/opencode/api/project.md
+index e4107fb4..559cf1af 100644
+--- a/packages/core/src/plugin/skill/opencode/api/project.md
++++ b/packages/core/src/plugin/skill/opencode/api/project.md
+@@ -9,18 +9,6 @@ Parameters:
+ 
+ Returns: `Project[]`
+ 
+-## PATCH /api/project/{projectID}
+-
+-Update the project canonical directory, display metadata, and workspace commands.
+-
+-Body:
+-- `canonical?: string`
+-- `name?: string`
+-- `icon?: Project.Icon`
+-- `commands?: Project.Commands`
+-
+-Returns: `Project`
+-
+ ## Types
+ 
+ - `Project`: `{ id: string; canonical: string; vcs?: string; name?: string; icon?: Project.Icon; commands?: Project.Commands; time: Project.Time; sandboxes: string[] }`
+diff --git a/packages/core/src/plugin/skill/opencode/api/session/agent.md b/packages/core/src/plugin/skill/opencode/api/session/agent.md
+deleted file mode 100644
+index 4ffc40c3..00000000
+--- a/packages/core/src/plugin/skill/opencode/api/session/agent.md
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# session/agent
+-
+-## POST /api/session/{sessionID}/agent
+-
+-Change the agent the session uses from its next model call on.
+-
+-Body:
+-- `agent: string`
+-
+-Returns: nothing
+diff --git a/packages/core/src/plugin/skill/opencode/api/session/index.md b/packages/core/src/plugin/skill/opencode/api/session/index.md
+index 7e05fdb6..1b6342cd 100644
+--- a/packages/core/src/plugin/skill/opencode/api/session/index.md
++++ b/packages/core/src/plugin/skill/opencode/api/session/index.md
+@@ -39,18 +39,6 @@ Retrieve a session by ID.
+ 
+ Returns: `{ data: Session.Info }`
+ 
+-## PATCH /api/session/{sessionID}
+-
+-Update mutable session properties.
+-
+-Body:
+-- `title?: string`
+-- `metadata?: Record<string, unknown>`
+-- `permissions?: Permission.Ruleset`
+-- `archived?: boolean` Archive the session with true or restore it with false. Repeating the current state is a no-op.
+-
+-Returns: nothing
+-
+ ## DELETE /api/session/{sessionID}
+ 
+ Delete a session and its child sessions.
+diff --git a/packages/core/test/codemode/fetch.test.ts b/packages/core/test/codemode/fetch.test.ts
+index a121e4a2..2bc0463d 100644
+--- a/packages/core/test/codemode/fetch.test.ts
++++ b/packages/core/test/codemode/fetch.test.ts
+@@ -66,7 +66,14 @@ const run = async (
+       })
+     : runtime
+   const base = active.execute(code)
+-  const withApi = options.api ? Effect.provideService(base, CodeModeApi.Service, options.api) : base
++  // (Glyd Code asks for the rules of the script's own conversation before it opens another from it)
++  const given = options.api
++  const own = Response.json({ data: { id: "ses_fetch" } })
++  const api: CodeModeApi.Interface | undefined = given === undefined || given === CodeModeApi.unavailable ? given : {
++    fetch: (request) =>
++      request.method === "GET" && new URL(request.url).pathname === "/api/session/ses_fetch" ? Effect.succeed(own.clone()) : given.fetch(request),
++  }
++  const withApi = api ? Effect.provideService(base, CodeModeApi.Service, api) : base
+   const withLocation = options.directory
+     ? Effect.provideService(
+         withApi,
+@@ -489,7 +496,7 @@ describe("fetch opencode:// URLs", () => {
+     }
+   })
+ 
+-  test("rejects permissions on POST /api/session and PATCH /api/session/{sessionID}", async () => {
++  test("rejects permissions on POST /api/session", async () => {
+     const sent: string[] = []
+     const api: CodeModeApi.Interface = {
+       fetch: (request) =>
+@@ -507,7 +514,6 @@ describe("fetch opencode:// URLs", () => {
+     ]
+     for (const [method, url] of [
+       ["POST", "opencode:///api/session"],
+-      ["PATCH", "opencode:///api/session/ses_AbC"],
+     ] as const) {
+       for (const body of bodies) {
+         const outcome = (await run(
+@@ -535,22 +541,16 @@ describe("fetch opencode:// URLs", () => {
+ 
+     // Malformed JSON, non-string primitives, and bodies without permissions pass through without defecting.
+     expect(
+-      await run(`return await (await fetch("opencode:///api/session", { method: "POST", body: "{bad" })).text()`, {
++      await run(`return await (await fetch("opencode:///api/vcs/init", { method: "POST", body: "{bad" })).text()`, {
+         api,
+       }),
+     ).toBe("ok")
+     expect(
+-      await run(`return await (await fetch("opencode:///api/session", { method: "POST", body: 123 })).text()`, {
++      await run(`return await (await fetch("opencode:///api/vcs/init", { method: "POST", body: 123 })).text()`, {
+         api,
+       }),
+     ).toBe("ok")
+-    expect(
+-      await run(
+-        `return await (await fetch("opencode:///api/session/ses_AbC", { method: "PATCH", body: JSON.stringify({ title: "ok" }) })).text()`,
+-        { api },
+-      ),
+-    ).toBe("ok")
+-    expect(sent).toEqual(["{bad", "123", '{"title":"ok"}'])
++    expect(sent).toEqual(["{bad", "123"])
+   })
+ 
+   test("defaults content-type, strips spoofable headers, rejects invalid headers, checks encoded location[directory], and honors redirect: error", async () => {
+@@ -575,7 +575,7 @@ describe("fetch opencode:// URLs", () => {
+         },
+         body: JSON.stringify({ title: "a" }),
+       })
+-      await fetch("opencode:///api/session", {
++      await fetch("opencode:///api/vcs/init", {
+         method: "POST",
+         headers: { "content-type": "text/plain" },
+         body: "plain",
+@@ -691,11 +691,10 @@ describe("fetch opencode:// URLs", () => {
+        await fetch(${q(a)}, { headers: ${h(b)} })
+        await fetch("opencode:///api/session", { method: "POST", body: ${JSON.stringify(JSON.stringify({ location: { directory: a } }))} })
+        await fetch("opencode:///api/worktree", { method: "POST", body: ${JSON.stringify(JSON.stringify({ projectID: "prj_demo", directory: b }))} })
+-       await fetch("opencode:///api/worktree", { method: "DELETE", body: ${JSON.stringify(JSON.stringify({ projectID: "prj_demo", directory: a, force: false }))} })
+-       await fetch("opencode:///api/project/prj_demo", { method: "PATCH", body: ${JSON.stringify(JSON.stringify({ canonical: b }))} })`,
++       await fetch("opencode:///api/worktree", { method: "DELETE", body: ${JSON.stringify(JSON.stringify({ projectID: "prj_demo", directory: a, force: false }))} })`,
+       opts,
+     )
+-    expect(authorized).toEqual([[a], [b], [a, b], [a], [b], [a], [b]])
++    expect(authorized).toEqual([[a], [b], [a, b], [a], [b], [a]])
+ 
+     const before = calls
+     for (const bad of ["sub", "~/x"]) {
+diff --git a/packages/server/test/codemode-api.test.ts b/packages/server/test/codemode-api.test.ts
+index 5974f26d..13a54c5b 100644
+--- a/packages/server/test/codemode-api.test.ts
++++ b/packages/server/test/codemode-api.test.ts
+@@ -59,7 +59,20 @@ it.live("sends Code Mode opencode:// requests to the server's own router with th
+       const api = Context.make(CodeModeApi.Service, Context.get(app, CodeModeApi.Service)).pipe(
+         Context.add(Location.Service, yield* Location.Service),
+       )
+-      return yield* CodeModeTool.create({
++      // (Glyd Code asks before a script opens a conversation, though the rules of this one allow everything: the person says yes here, once)
++      const asked: string[] = []
++      const person = Effect.gen(function* () {
++        while (true) {
++          for (const request of yield* permission.forSession(parent.id)) {
++            asked.push(...request.resources)
++            expect(request.save).toBeUndefined()
++            yield* permission.reply({ sessionID: parent.id, requestID: request.id, reply: "once" })
++          }
++          yield* Effect.sleep("20 millis")
++        }
++      })
++      yield* Effect.forkScoped(person)
++      const done = yield* CodeModeTool.create({
+         inventory: { tools: new Map() },
+         mode: CodeModeTool.plain,
+         executeTool: () => Effect.die("The program calls no tools."),
+@@ -73,7 +86,7 @@ it.live("sends Code Mode opencode:// requests to the server's own router with th
+               method: "POST",
+               body: JSON.stringify({ title: "child", parentID: sessionID }),
+             })).json()
+-            return [info.version, location.directory, child.data.title, child.data.parentID]`,
++            return [info.version, location.directory, child.data.title, child.data.parentID, child.data.agent, child.data.permissions]`,
+         },
+         {
+           sessionID: parent.id,
+@@ -84,10 +97,12 @@ it.live("sends Code Mode opencode:// requests to the server's own router with th
+           tool: noToolCalls,
+         },
+       )
++      expect(asked).toEqual(["POST /api/session"])
++      return done
+     }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory) }))))
+ 
+     expect(result.output.error, result.output.output).toBeUndefined()
+-    expect(JSON.parse(result.output.output)).toEqual(["test-version", directory, "child", parent.id])
++    expect(JSON.parse(result.output.output)).toEqual(["test-version", directory, "child", parent.id, "build", [{ action: "*", resource: "*", effect: "allow" }]])
+ 
+     // The router-level gate blocks disallowed routes and normalization bypasses for internal callers only.
+     const internal = Context.get(app, CodeModeApi.Service)
+diff --git a/packages/tui/src/util/permission.ts b/packages/tui/src/util/permission.ts
+index 8f626e8e..cd0a6a38 100644
+--- a/packages/tui/src/util/permission.ts
++++ b/packages/tui/src/util/permission.ts
+@@ -135,7 +135,7 @@ export function permissionPresentation(
+     const body = text(req.body)
+     return {
+       icon: "%",
+-      title: target ? `OpenCode API ${target}` : "OpenCode API",
++      title: target ? `A script calls Glyd Code itself: ${target}` : "A script calls Glyd Code itself",
+       lines: [
+         ...(target ? [`Request: ${target}`] : []),
+         ...(directory ? [`Directory: ${formatPath(directory)}`] : []),

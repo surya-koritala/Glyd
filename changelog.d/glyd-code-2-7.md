@@ -1,0 +1,3 @@
+- Glyd Code is built on OpenCode 2.7.0: helpers wait for their background work before they report, a shortened conversation keeps its running jobs and helpers, long conversations are quicker, and *Revert (keep files)* takes a message back without touching your files. The model still reads a web page as clean text, a tool that OpenCode took out.
+- A script of Glyd Code's agent that wants to use the program itself, to open a conversation, to plan work or to read your providers, asks you each time, whatever your rules allow. A conversation that a script opens may do no more than the one it came from.
+- Before Glyd Code changes the file that your conversations are in, it makes a copy beside it, once, and says where.

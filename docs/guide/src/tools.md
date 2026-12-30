@@ -323,8 +323,13 @@ The releases up to v0.43.0 do not have it.
   *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
+- **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set for it, as before.
+- **Scripts of the agent** may use Glyd Code itself, for example to open another conversation or to plan work for later. You are asked each time a script wants to start,
+  change or answer something, or to read what may have a key or another conversation in it, whatever your rules allow. A conversation that a script opens may do no more than
+  the one it came from. Glyd's settings, an answer to such a question, new tool servers, plugins and sign-ins are out of its reach. Having a hosted model that you set up
+  write something follows your own rules alone, and costs what that model costs.
 - **Its settings** are in `~/.config/glyd/code`, its conversations in `~/.local/share/glyd/code`. An OpenCode that you have installed is not touched, and touches
-  nothing of it. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
+  nothing of it. Where a new version changes the file that the conversations are in, it is copied beside itself first, once, and the terminal says where. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
 - **Its own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen, `glyd code -- mcp list`. Words that would
   replace the model, the server or the folder are refused before anything is loaded.
 - **In the browser.** `glyd code MODEL --web` opens the same agent on a page in your browser, with the same folder, model and conversations. The page is on this

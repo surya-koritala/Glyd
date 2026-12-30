@@ -1,10 +1,10 @@
 The page: the same for its list of providers (12-services.patch), and no "Connect" beside the models.
 
 diff --git a/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs b/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
-index e84c47aa..241fd771 100644
+index 49a6525a..0cbb943a 100644
 --- a/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
 +++ b/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
-@@ -240,7 +240,8 @@ impl PickerHost for App {
+@@ -246,7 +246,8 @@ impl PickerHost for App {
      }
  
      fn picker_model_actions(&self) -> Vec<ModelAction> {

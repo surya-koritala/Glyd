@@ -28,7 +28,7 @@ index 490df395..30792fb4 100644
      60_000,
    )
 diff --git a/packages/cli/test/acp/session.test.ts b/packages/cli/test/acp/session.test.ts
-index 5bb19ce9..8f79f4da 100644
+index 5aa4851a..5f343db8 100644
 --- a/packages/cli/test/acp/session.test.ts
 +++ b/packages/cli/test/acp/session.test.ts
 @@ -33,20 +33,20 @@ describe("acp session lifecycle over the wire", () => {
@@ -207,7 +207,7 @@ index f143f908..0043fb9d 100644
        Object.entries(isolatedEnv(root, overrides)).filter((entry): entry is [string, string] => entry[1] !== undefined),
      ),
 diff --git a/packages/cli/test/service.test.ts b/packages/cli/test/service.test.ts
-index c4668750..6f638f4b 100644
+index a13159a3..808be9bc 100644
 --- a/packages/cli/test/service.test.ts
 +++ b/packages/cli/test/service.test.ts
 @@ -23,19 +23,19 @@ import { testEffect } from "../../core/test/lib/effect"
@@ -246,7 +246,7 @@ index c4668750..6f638f4b 100644
    const log = (
      await Promise.all((await fs.readdir(directory)).map((file) => Bun.file(path.join(directory, file)).text()))
    ).join("")
-@@ -328,10 +328,10 @@ test.skipIf(process.platform !== "win32")("port owner remedy names the OpenCode
+@@ -329,10 +329,10 @@ test.skipIf(process.platform !== "win32")("port owner remedy names the OpenCode
    expect(PortOwner.remedy("PID 20788")).toContain("taskkill /PID 20788 /F")
    expect(PortOwner.remedy(undefined)).toContain("opencode-cli.exe or bun.exe in Task Manager")
    expect(PortOwner.remedy("PID 4 (System)")).toBe(
@@ -259,7 +259,7 @@ index c4668750..6f638f4b 100644
  })
  
  test("port owner is unknown for a free port", async () => {
-@@ -466,10 +466,10 @@ test.concurrent("concurrent service processes elect one server", async () => {
+@@ -467,10 +467,10 @@ test.concurrent("concurrent service processes elect one server", async () => {
    const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-election-"))
    const env = serviceEnv(root)
    const command = [process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"]
@@ -273,7 +273,7 @@ index c4668750..6f638f4b 100644
    await fs.writeFile(config, JSON.stringify({ port }))
    const processes = Array.from({ length: 4 }, () => Bun.spawn(command, { env, stderr: "pipe", stdout: "pipe" }))
  
-@@ -501,7 +501,7 @@ test.concurrent("concurrent service processes elect one server", async () => {
+@@ -502,7 +502,7 @@ test.concurrent("concurrent service processes elect one server", async () => {
        hostname: os.hostname(),
        urls: [info.url],
        // The server reports the canonical tmp directory; Windows os.tmpdir() can be an 8.3 short name.
@@ -282,7 +282,7 @@ index c4668750..6f638f4b 100644
        capabilities: { persistentPty: true },
      })
      const contender = Bun.spawn(command, { env, stderr: "pipe", stdout: "ignore" })
-@@ -546,7 +546,7 @@ test.concurrent("a policy that turns off remote access refuses it before the CLI
+@@ -547,7 +547,7 @@ test.concurrent("a policy that turns off remote access refuses it before the CLI
        expect(stdout + stderr).toContain("Blocked by configuration policy: remote access is turned off")
      }
      const config = JSON.parse(
@@ -291,7 +291,7 @@ index c4668750..6f638f4b 100644
      )
      expect(config.remote).toBeUndefined()
      expect(config.remoteAccepted).toBeUndefined()
-@@ -559,9 +559,9 @@ test.concurrent("configured managed service port overrides the channel default",
+@@ -560,9 +560,9 @@ test.concurrent("configured managed service port overrides the channel default",
    const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-port-"))
    const port = await availablePort()
    const env = serviceEnv(root)
@@ -304,7 +304,7 @@ index c4668750..6f638f4b 100644
    await fs.writeFile(config, JSON.stringify({ port, password: "" }))
    const owner = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"], {
      env,
-@@ -593,7 +593,7 @@ test.concurrent.each([
+@@ -594,7 +594,7 @@ test.concurrent.each([
    async ({ args, origins }) => {
      const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-cors-"))
      const config = path.join(root, "config", ServiceConfig.filename())
@@ -313,7 +313,7 @@ index c4668750..6f638f4b 100644
      const cors = ["http://192.0.2.10:3001", "https://configured.example.com"]
      await fs.mkdir(path.dirname(config), { recursive: true })
      await fs.writeFile(config, JSON.stringify({ cors }))
-@@ -641,7 +641,7 @@ test("the original managed service contender binds when the occupied port is rel
+@@ -642,7 +642,7 @@ test("the original managed service contender binds when the occupied port is rel
    })
    const port = listener.port
    if (port === undefined) throw new Error("Server did not bind a port")
@@ -322,7 +322,7 @@ index c4668750..6f638f4b 100644
    await fs.mkdir(path.join(root, "config"), { recursive: true })
    await fs.mkdir(path.dirname(registration), { recursive: true })
    await fs.writeFile(path.join(root, "config", "service-local.json"), JSON.stringify({ port }))
-@@ -715,8 +715,8 @@ test("port contender recognizes an incumbent registered during the bind race", a
+@@ -716,8 +716,8 @@ test("port contender recognizes an incumbent registered during the bind race", a
        )
      },
    })
@@ -333,7 +333,7 @@ index c4668750..6f638f4b 100644
    await fs.mkdir(path.dirname(config), { recursive: true })
    await fs.writeFile(config, JSON.stringify({ port: listener.port }))
    await fs.mkdir(path.dirname(registration), { recursive: true })
-@@ -760,7 +760,7 @@ test("port contender recognizes an incumbent registered during the bind race", a
+@@ -761,7 +761,7 @@ test("port contender recognizes an incumbent registered during the bind race", a
  
  test.concurrent("service registration replaces a stale owner with the bound address", async () => {
    const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-stale-"))
@@ -342,7 +342,7 @@ index c4668750..6f638f4b 100644
    await fs.mkdir(path.dirname(registration), { recursive: true })
    await fs.writeFile(
      registration,
-@@ -795,11 +795,11 @@ test.concurrent("a failed service stays registered and owns the selected port un
+@@ -796,11 +796,11 @@ test.concurrent("a failed service stays registered and owns the selected port un
    const port = await availablePort()
    const database = path.join(root, "database")
    await fs.mkdir(database)
@@ -357,7 +357,7 @@ index c4668750..6f638f4b 100644
    const owner = Bun.spawn(command, { env, stderr: "pipe", stdout: "ignore" })
  
    try {
-@@ -937,10 +937,10 @@ function serviceEnv(root: string, content = "{}") {
+@@ -938,10 +938,10 @@ function serviceEnv(root: string, content = "{}") {
  async function startManagedService(prefix: string, failBoot = false, content = "{}") {
    const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
    const port = await availablePort()
@@ -372,7 +372,7 @@ index c4668750..6f638f4b 100644
      env: failBoot ? { ...serviceEnv(root), OPENCODE_DB: path.join(root, "database") } : serviceEnv(root, content),
      stderr: "pipe",
 diff --git a/packages/cli/test/stats.test.ts b/packages/cli/test/stats.test.ts
-index 1dc48a59..0df007f7 100644
+index cd25e1fe..5d40ef0a 100644
 --- a/packages/cli/test/stats.test.ts
 +++ b/packages/cli/test/stats.test.ts
 @@ -37,7 +37,7 @@ const stats: SessionStatsInfo = {
@@ -419,6 +419,24 @@ index ae609496..da607de0 100644
      return withEnv({ INTEGRATION_TEST_ACME_KEY: "secret", INTEGRATION_TEST_ACME_MISSING: undefined }, () =>
        Effect.gen(function* () {
          const integrations = yield* Integration.Service
+diff --git a/packages/server/test/fetch.test.ts b/packages/server/test/fetch.test.ts
+index b785c7e6..46527ee2 100644
+--- a/packages/server/test/fetch.test.ts
++++ b/packages/server/test/fetch.test.ts
+@@ -1,3 +1,4 @@
++import * as Glyd from "@opencode/core/integration"
+ import { expect } from "bun:test"
+ import fs from "node:fs/promises"
+ import { createServer } from "node:http"
+@@ -170,6 +171,8 @@ const isolated = Effect.gen(function* () {
+ 
+ const connectOpenAI = (handler: Handler) =>
+   Effect.gen(function* () {
++    // (in Glyd Code a service is listed once the settings name it)
++    Glyd.nameService("openai")
+     // Catalog endpoints no longer wait for plugin initialization.
+     yield* Effect.gen(function* () {
+       const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/integration")))
 diff --git a/packages/tui/test/app-lifecycle.test.tsx b/packages/tui/test/app-lifecycle.test.tsx
 index fa810663..5f74cb8b 100644
 --- a/packages/tui/test/app-lifecycle.test.tsx
@@ -512,6 +530,28 @@ index af26574e..1a49d400 100644
      await run(1000)
      const pictures = new Set<string>()
      let drawn = 0
+diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
+index ea3ed1c1..aa50cf51 100644
+--- a/packages/tui/test/config-v2.test.tsx
++++ b/packages/tui/test/config-v2.test.tsx
+@@ -72,7 +72,7 @@ test("resolves nested config and keybind defaults", () => {
+     indicators: "status",
+   })
+   expect(config.session.new_location).toBe("launch")
+-  expect(config.session.tps).toBe(true)
++  expect(config.session.tps).toBe(false)
+   expect(config.cursor).toEqual({ style: "block", blinking: true })
+   expect(resolve({ cursor: { style: "line" } }, { terminalSuspend: true }).cursor).toEqual({
+     style: "line",
+@@ -122,7 +122,7 @@ test("shows the new session location default in settings", () => {
+ test("shows the TPS default in session settings", () => {
+   const setting = settings.find((setting) => setting.path.join(".") === "session.tps")
+   expect(setting?.category).toBe("Session")
+-  expect(setting?.default).toBe(true)
++  expect(setting?.default).toBe(false)
+ })
+ 
+ test("shows transcript verbosity in session settings", () => {
 diff --git a/packages/tui/test/context/program-status.test.ts b/packages/tui/test/context/program-status.test.ts
 index ef6c875b..51748311 100644
 --- a/packages/tui/test/context/program-status.test.ts
@@ -582,10 +622,10 @@ index ef6c875b..51748311 100644
    } finally {
      status.dispose()
 diff --git a/packages/tui/test/context/session-tabs.test.tsx b/packages/tui/test/context/session-tabs.test.tsx
-index 6bb13d92..73195294 100644
+index be8e709c..c1d04041 100644
 --- a/packages/tui/test/context/session-tabs.test.tsx
 +++ b/packages/tui/test/context/session-tabs.test.tsx
-@@ -547,10 +547,10 @@ test.each([
+@@ -575,10 +575,10 @@ test.each([
      using send = spyOn(setup.renderer, "setProgramStatus").mockReturnValue(true)
      await setup.data.session.sync("first")
      setup.blur()
@@ -599,10 +639,10 @@ index 6bb13d92..73195294 100644
      await setup.destroy()
    }
 diff --git a/packages/tui/test/context/theme.test.tsx b/packages/tui/test/context/theme.test.tsx
-index 95b9a223..1b09a780 100644
+index c54e5803..23520a86 100644
 --- a/packages/tui/test/context/theme.test.tsx
 +++ b/packages/tui/test/context/theme.test.tsx
-@@ -6,6 +6,7 @@ import { resolveThemeDocument } from "@opencode/theme/tui"
+@@ -7,6 +7,7 @@ import { resolveThemeDocument } from "@opencode/theme/tui"
  import { ConfigProvider, useConfig, type Info } from "../../src/config"
  import { ThemeProvider, useTheme, useThemes } from "../../src/context/theme"
  import { getOpenCodeTheme, getOpenCodeClassicTheme } from "../../src/theme"
@@ -610,7 +650,7 @@ index 95b9a223..1b09a780 100644
  import { emptyThemeSource, tmpdir } from "../fixture/fixture"
  import { TestTuiContexts } from "../fixture/tui-environment"
  import { createTuiResolvedConfig } from "../fixture/tui-runtime"
-@@ -111,7 +112,7 @@ test("names the new theme opencode and the previous one opencode-classic", async
+@@ -112,7 +113,7 @@ test("names the new theme opencode and the previous one opencode-classic", async
    }
  })
  
@@ -619,7 +659,7 @@ index 95b9a223..1b09a780 100644
    await using temporary = await tmpdir()
    let settings: Info = { theme: { name: "gruvbox", mode: "light" } }
    let config!: ReturnType<typeof useConfig>
-@@ -149,34 +150,34 @@ test("removing theme or theme.name from config reverts to opencode", async () =>
+@@ -150,34 +151,34 @@ test("removing theme or theme.name from config reverts to opencode", async () =>
  
    try {
      await app.renderOnce()
@@ -913,7 +953,7 @@ index 5a4bbc7e..a214a3c3 100644
      const theme = await resolveRunTheme(renderer({ colors: terminalColors({}, mode), themeMode: mode, fail }), {
        mode: mode === "light" ? "dark" : "light",
 diff --git a/packages/tui/test/usage-limits.test.tsx b/packages/tui/test/usage-limits.test.tsx
-index a7901ae3..b28d5c55 100644
+index 2b1f2992..74557e50 100644
 --- a/packages/tui/test/usage-limits.test.tsx
 +++ b/packages/tui/test/usage-limits.test.tsx
 @@ -19,7 +19,8 @@ const model = (id: string, name: string, input: number) => ({
@@ -977,43 +1017,3 @@ index 0beedf8b..44bff106 100644
    })
  
    test("labels providers dynamically", () => {
-diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
-index ea3ed1c1..aa50cf51 100644
---- a/packages/tui/test/config-v2.test.tsx
-+++ b/packages/tui/test/config-v2.test.tsx
-@@ -72,7 +72,7 @@ test("resolves nested config and keybind defaults", () => {
-     indicators: "status",
-   })
-   expect(config.session.new_location).toBe("launch")
--  expect(config.session.tps).toBe(true)
-+  expect(config.session.tps).toBe(false)
-   expect(config.cursor).toEqual({ style: "block", blinking: true })
-   expect(resolve({ cursor: { style: "line" } }, { terminalSuspend: true }).cursor).toEqual({
-     style: "line",
-@@ -122,7 +122,7 @@ test("shows the new session location default in settings", () => {
- test("shows the TPS default in session settings", () => {
-   const setting = settings.find((setting) => setting.path.join(".") === "session.tps")
-   expect(setting?.category).toBe("Session")
--  expect(setting?.default).toBe(true)
-+  expect(setting?.default).toBe(false)
- })
- 
- test("shows transcript verbosity in session settings", () => {
-diff --git a/packages/server/test/fetch.test.ts b/packages/server/test/fetch.test.ts
-index 5da3685e..36d90137 100644
---- a/packages/server/test/fetch.test.ts
-+++ b/packages/server/test/fetch.test.ts
-@@ -1,3 +1,4 @@
-+import * as Glyd from "@opencode/core/integration"
- import { expect } from "bun:test"
- import fs from "node:fs/promises"
- import { createServer } from "node:http"
-@@ -170,6 +171,8 @@ const isolated = Effect.gen(function* () {
- 
- const connectOpenAI = (handler: Handler) =>
-   Effect.gen(function* () {
-+    // (in Glyd Code a service is listed once the settings name it)
-+    Glyd.nameService("openai")
-     // Catalog endpoints no longer wait for plugin initialization.
-     yield* Effect.gen(function* () {
-       const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/integration")))

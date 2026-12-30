@@ -1,0 +1,45 @@
+Chats: a copy of their database is made beside it, once, before a new version changes it, and the terminal says where (files/: glyd-copy.ts).
+
+diff --git a/packages/core/src/database/database.ts b/packages/core/src/database/database.ts
+index 026e267c..8e3e955c 100644
+--- a/packages/core/src/database/database.ts
++++ b/packages/core/src/database/database.ts
+@@ -8,7 +8,9 @@ import { Global } from "@opencode/util/global"
+ import { closeSync, existsSync, openSync } from "node:fs"
+ import { chmod } from "node:fs/promises"
+ import { isAbsolute, join } from "path"
++import { GlydCopy } from "@opencode/util/glyd-copy"
+ import { DatabaseMigration } from "./migration.js"
++import { migrations } from "./migration.gen.js"
+ import { makeGlobalNode } from "@opencode/util/effect/app-node"
+ 
+ const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
+@@ -75,6 +77,8 @@ export function layer(options: Options = { path: ":memory:" }) {
+       const filename = options.path ?? ":memory:"
+       if (filename === ":memory:") return provide(filename)
+       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
++      // (the chats as they are, before a new version changes the database they are in)
++      yield* Effect.promise(() => GlydCopy.before(file, migrations.map((one) => one.id)))
+       yield* Effect.promise(() => restrictToOwner(file))
+       return provide(file)
+     }),
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 6c577fa6..4cc9a09c 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -72,6 +72,7 @@ import { DialogMcp } from "./component/dialog-mcp"
+ import { DialogStatus } from "./component/dialog-status"
+ import { DialogConfig } from "./component/dialog-config"
+ import { DialogGlydSettings, useGlydFile } from "./component/dialog-glyd-settings"
++import { useGlydCopy } from "./component/glyd-copy"
+ import { DialogDebug } from "./component/dialog-debug"
+ import { DialogPair } from "./component/dialog-pair"
+ import { DialogHighlights } from "./component/dialog-highlights"
+@@ -513,6 +514,7 @@ function App() {
+   const toast = useToast()
+   const updater = useUpdateNotification()
+   useGlydFile()
++  useGlydCopy()
+   const theme = useTheme()
+   const { mode, supports, setMode, locked, lock, unlock, afterPaint } = useThemes()
+   const data = useData()
