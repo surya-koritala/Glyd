@@ -1954,7 +1954,6 @@ pub(crate) mod tests {
         tiny_parts(weights, norm, 1).remove(0)
     }
 
-    /// `tiny_qwen3` as the `parts` files of a split: the metadata in the first (which holds no tensors where there are more files), the tensors dealt out to the others.
     thread_local! {
         // (the values of stored rows and of whole stored tensors that this thread decoded)
         pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1969,6 +1968,7 @@ pub(crate) mod tests {
         .remove(0)
     }
 
+    /// `tiny_qwen3` as the `parts` files of a split: the metadata in the first (which holds no tensors where there are more files), the tensors dealt out to the others.
     fn tiny_parts(weights: u32, norm: u32, parts: usize) -> Vec<Vec<u8>> {
         let ty_bytes = |ty: u32, x: &[f32]| -> Vec<u8> {
             match ty {

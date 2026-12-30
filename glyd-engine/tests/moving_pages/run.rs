@@ -47,15 +47,18 @@ fn model() -> &'static Model {
         std::fs::write(&file, &gguf).unwrap();
         let dir = glyd_engine::gguf::materialize(&file, &at.join("cache"), &|_| {}).unwrap_or_else(|r| panic!("{}", r.what));
         let mut release = Files::new();
-        for name in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"] {
+        for name in ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json"] {
             release.push((name.into(), std::fs::read(dir.join(name)).unwrap()));
         }
         let weights = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
         let mut names: Vec<String> = weights.names().map(|n| n.to_string()).collect();
         names.sort();
-        let mut tensors = Vec::new();
+        // (a release's file has the weights themselves, which the folder made of a GGUF leaves in the GGUF)
+        let (mut whole, mut tensors) = (Vec::new(), Vec::new());
         for n in names {
             let (t, bytes) = (weights.get(&n).unwrap().1.clone(), weights.read(&n).unwrap());
+            let dtype = ["BF16", "F32"].into_iter().find(|d| *d == t.dtype).unwrap();
+            whole.push((n.clone(), dtype, t.shape.clone(), bytes.clone()));
             if let (Some(name), [rows, cols]) = (n.strip_suffix("_proj.weight"), &t.shape[..]) {
                 // (a code is 8 above its value, and a step 2^-7: bf16 0x3C00; the bias, -8 of them, 0xBD80)
                 let (codes, groups) = ((rows * cols / 2) as usize, (rows * cols / 64) as usize);
@@ -63,10 +66,10 @@ fn model() -> &'static Model {
                 tensors.push((format!("{name}_proj.scales"), "BF16", vec![*rows, cols / 64], 0x3C00u16.to_le_bytes().repeat(groups)));
                 tensors.push((format!("{name}_proj.biases"), "BF16", vec![*rows, cols / 64], 0xBD80u16.to_le_bytes().repeat(groups)));
             } else {
-                let dtype = ["BF16", "F32"].into_iter().find(|d| *d == t.dtype).unwrap();
                 tensors.push((n, dtype, t.shape.clone(), bytes));
             }
         }
+        release.push(("model.safetensors".into(), safetensors(&whole)));
         let mut mlx = release.clone();
         let mut config: Value = serde_json::from_slice(&mlx[0].1).unwrap();
         config["quantization"] = json!({"group_size": 64, "bits": 4, "mode": "affine"});
