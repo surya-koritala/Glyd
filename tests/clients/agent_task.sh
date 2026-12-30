@@ -107,7 +107,7 @@ for line in open("/w/asked"):
         part.append(x)
 work = parts["task"] + parts.get("go", [])
 told = [x for x in work[1:] if x[1] is not None]
-r = {"tool": name, "version": found.group(0) if found else version.strip()[:60], "glyd": glyd, "model": model, "context": int(window)}
+r = {"tool": name, "task": "long", "version": found.group(0) if found else version.strip()[:60], "glyd": glyd, "model": model, "context": int(window)}
 r["date"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 r.update({"turns": len(work), "times_told": int(goes), "test_runs": int(ran), "exit": int(code), "test_passes": passes == "1", "test_unchanged": same == "1"})
 # (the share of the prompts after the first that was found in the cache, and of the first prompt after the session was taken up again)

@@ -97,7 +97,8 @@ Then add its name to the list in `agents_check.sh` and run it alone:
 tests/clients/agents_check.sh http://127.0.0.1:8000 --glyd "$(command -v glyd)" --only NAME --out results
 ```
 
-`results/NAME.log` has all that the agent said, and `results/results.jsonl` the result.
+`results/NAME.log` has all that the agent said, and `results/results.jsonl` the result. The guide's [table](../../docs/guide/src/tools.md) is made from such lines and not by hand: put
+the file in a folder of its own under `benchmarks/gpu/`, with a README.md that says what it ran on, and run `cargo xtask tool-tables`.
 
 ## Send it
 

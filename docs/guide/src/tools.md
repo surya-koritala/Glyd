@@ -370,67 +370,73 @@ is `high`, `max` is `xhigh`). `--reasoning-effort-map` changes it effort by effo
 
 ## What works
 
-Each row is a real run on the day it names, against `glyd serve` with a context of 65,536 tokens; its record is linked below. A newer version of a tool may behave otherwise.
+Each row is the newest run of a tool at that task: its version, the day, and whether it passed. The tables are made from the lines that the checks wrote, and each day leads to
+them. All ran on Linux, against `glyd serve` with a context of 65,536 tokens. Another version of a tool, or another model, may behave otherwise.
 
 **Mends a project.** The agent is given a small project whose tests fail for two faults in two files. It has to run the tests, find the faults, mend them and run the
-tests again until they pass; a check then runs the tests itself and sees that the agent left them as they were.
+tests again until they pass; a check then runs the tests itself and sees that the agent left them as they were, and ran them itself.
 
-| Tool | Version | Ran on | Set up with |
-| :--- | :--- | :--- | :--- |
-| Codex CLI | 0.180.0 | 2026-12-29 | `glyd connect codex --write` |
-| Cline (command line) | 3.0.77 | 2026-12-29 | `glyd connect cline` |
-| Qwen Code | 0.34.0 | 2026-12-29 | `glyd connect qwen-code --write` |
-| Kilo Code (command line) | 7.11.3 | 2026-12-29 | `glyd connect kilo --write` |
-| OpenCode | 2.6.7 | 2026-12-29 | `glyd connect opencode --write` |
-| Pi | 1.12.0 | 2026-12-29 | `glyd connect pi --write` |
-| Goose | 1.64.0 | 2026-12-29 | `glyd connect goose --write` |
-| Hermes Agent | 0.19.0 | 2026-12-29 | `glyd connect hermes --write` |
-| aider | 0.86.2 | 2026-12-29 | `glyd connect aider` |
-| mini-swe-agent | 3.1.0 | 2026-12-29 | its own settings, for an OpenAI base URL |
-| gptme | 0.41.1 | 2026-12-29 | its own settings, for an OpenAI base URL |
-| Mistral Vibe | 3.2.9 | 2026-12-29 | its own settings, for an OpenAI base URL |
+<!-- made by cargo xtask tool-tables: agent -->
 
-**Reads a file and writes another.** A shorter task: a word is read from one file, written alone into a second one and said in the reply.
+| Tool | Version | Ran on | Set up with | Passed |
+| :--- | :--- | :--- | :--- | :--- |
+| Codex CLI | 0.180.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect codex --write` | yes |
+| Cline | 3.0.77 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect cline` | yes |
+| Qwen Code | 0.34.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect qwen-code --write` | yes |
+| Kilo Code | 7.11.3 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect kilo --write` | yes |
+| OpenCode | 2.6.7 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect opencode --write` | yes |
+| Pi | 1.12.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect pi --write` | yes |
+| Goose | 1.64.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect goose --write` | yes |
+| Hermes Agent | 0.19.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect hermes --write` | yes |
+| aider | 0.86.2 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect aider` | yes |
+| mini-swe-agent | 3.1.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| gptme | 0.41.1 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| Mistral Vibe | 3.2.9 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| Continue (cn) | 1.5.47 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect continue --write` | no |
+| OpenHands (command line) | 1.16.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | no |
 
-| Tool | Version | Ran on | Set up with |
-| :--- | :--- | :--- | :--- |
-| Claude Code | 2.1.337 | 2026-12-10 | `glyd connect claude` |
-| Continue's `cn` | 1.5.47 | 2026-12-10 | `glyd connect continue` |
+<!-- end -->
 
 **Chats.** Two turns, with streaming; the second asks for what the first one said.
 
-| Tool | Version | Ran on | Set up with |
-| :--- | :--- | :--- | :--- |
-| Open WebUI, through each of its two connections | 0.13.4 | 2026-12-29 | `glyd connect open-webui` |
-| AnythingLLM | 1.21.0 | 2026-12-29 | its Generic OpenAI provider |
-| `llm` (command line) | 0.38 | 2026-12-29 | an entry in its `extra-openai-models.yaml` |
+<!-- made by cargo xtask tool-tables: chat -->
 
-The records: [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) (a Nemotron model at wren on a 16 GB card) and
-[2026-12-10](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients) (a Qwen model at wren on a 24 GB card). All of them ran on Linux.
+| Tool | Version | Ran on | Set up with | Passed |
+| :--- | :--- | :--- | :--- | :--- |
+| Open WebUI, the Ollama connection | 0.13.4 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect open-webui` | yes |
+| Open WebUI, the OpenAI connection | 0.13.4 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect open-webui` | yes |
+| AnythingLLM | 1.21.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| llm | 0.38 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+
+<!-- end -->
 
 ## Coding agents at a longer task
 
-One task for every agent, against a server with a context of 65,536 tokens on a 16 GB card, on 2026-12-29: a project of eight small files whose test stops at the first of seven
-faults, each behind the last, and at a function that is still to be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be
-told twice to go on. A check then runs the test itself, and sees that the agent ran it and left it as it was.
+One task for every agent, on a card of 16 GB: a project of eight small files whose test stops at the first of seven faults, each behind the last, and at a function that is still to
+be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be told twice to go on. A check then runs the test itself, and sees
+that the agent ran it and left it as it was.
 
-The agents did it on a dense Nemotron model (penguin) and on a Nemotron mixture of experts (wren); Kilo Code and Pi have run on the second alone. A cell has the requests it took and the share of its prompts, after the first,
-that the server had in its cache; the last column is that share for one more question in the same session, taken up again by a new start of the agent.
+A cell has the requests it took and the share of its prompts, after the first, that the server had in its cache, on a dense model and on a mixture of experts; the last column is
+that share for one more question in the same session, taken up again by a new start of the agent.
 
-| Agent | Version | Dense | Mixture of experts | Taken up again (dense, experts) |
-| :--- | :--- | :--- | :--- | :--- |
-| OpenCode | 2.7.0 | 23, 96% | 27, 96% | 0%, 28% |
-| Cline (command line) | 3.0.77 | 40, 98% | 32, 97% | -, - |
-| OpenHands (command line) | 1.16.0 | 26, 98% | 34, 93% | 99%, 94% |
-| Goose | 1.64.0 | 30, 98% | 37, 99% | 0%, 24% |
-| Codex CLI | 0.180.0 | 24, 97% | 36, 92% | 99%, 92% |
-| aider | 0.86.2 | 14, 14% | 4, 0% | 22%, 0% |
-| Claude Code | 2.1.358 | 28, 98% | 27, 93% | 99%, 96% |
-| Continue's `cn` | 1.5.47 | 28, 86% | 36, 84% | 2%, 0% |
-| Hermes Agent | 0.19.0 | 32, 98% | 46, 95% | 78%, 87% |
-| Qwen Code | 0.34.0 | 26, 98% | 44, 95% | 0%, 68% |
-| Kilo Code (command line) | 7.11.3 | not run | 26, 99% | -, 60% |
-| Pi | 1.12.0 | not run | 46, 98% | -, 0% |
+<!-- made by cargo xtask tool-tables: long -->
+
+| Agent | Version | Ran on | Dense | Mixture of experts | Taken up again (dense, experts) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| OpenCode | 2.7.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 23, 96% | 27, 96% | 0%, 28% |
+| Cline | 3.0.77 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 40, 98% | 32, 97% | -, - |
+| OpenHands | 1.16.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 26, 98% | 34, 93% | 99%, 94% |
+| Goose | 1.64.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 30, 98% | 37, 99% | 0%, 24% |
+| Codex CLI | 0.180.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 24, 97% | 36, 92% | 99%, 92% |
+| aider | 0.86.2 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 14, 14% | 4, 0% | 22%, 0% |
+| Claude Code | 2.1.358 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 28, 98% | 27, 93% | 99%, 96% |
+| Continue (cn) | 1.5.47 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 28, 86% | 36, 84% | 2%, 0% |
+| Hermes Agent | 0.19.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 32, 98% | 46, 95% | 78%, 87% |
+| Qwen Code | 0.34.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 26, 98% | 44, 95% | 0%, 68% |
+| Kilo Code | 7.11.3 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | not run | 26, 99% | -, 60% |
+| Pi | 1.12.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | not run | 46, 98% | -, 0% |
+
+<!-- end -->
 
 Whether a session that is taken up again is found depends on the agent and the model. Some agents send the model's earlier thoughts back with each turn, and these models' templates
 leave them out once a new question comes, so the prompt changes from there on. aider sends its files anew in each request. Cline 3.0.77 takes a session up again in a terminal's
