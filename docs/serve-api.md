@@ -1911,8 +1911,8 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions -F file=@talk.mp3 -F model=MO
   before the audio is decoded where the file says it; the request's body is within `--max-body-bytes` like any other, 16 MiB unless it is set. The decoding
   takes its share of `--media-memory`. A piece's text is at most 1,024 tokens and 15 for each second of it.
 - `glyd service` passes the request to the model that the form's `model` names.
-- The routes have not been run with a release on a GPU yet; their parts are held by the tests of `glyd-engine/src/listen.rs` and
-  `glyd-engine/src/server/speech.rs`.
+- Every format above was read by a running server from one real speech, with a small random model behind it, so the routes, the lengths and the cuts are tried
+  and the text is not: no release has written down speech through them on a GPU yet.
 
 ### Counting a prompt, its ids and its text
 
@@ -2318,13 +2318,17 @@ different models together.
 
 A text diffusion model writes a block of tokens at a time: the block starts as masks, the model reads it whole, both ways, over several
 passes, and each pass settles the tokens it is sure of. The engine has the block step for one family, LLaDA2, in 16-bit (penguin) on one
-NVIDIA GPU, for `glyd run` and `glyd serve`. **It has not been run on a GPU yet**, so `glyd supports` does not list the family.
+NVIDIA GPU, for `glyd run` and `glyd serve`. LLaDA2.2-mini has been run on one 48 GB GPU, alone and with four requests at once; its replies
+were read and not compared with another engine's, so `glyd supports` does not list the family yet.
 
 - **What the next pass is fed** is a rule. A release whose config names `delete_token_id` and `split_token_id` takes `indel`, which also
   changes tokens it has settled and lets the model take a position out or put one in; every other takes `confidence`, which settles the
   tokens above 0.95 and at least one a pass. `GLYD_DENOISE=confidence`, `edit` or `indel` names one; one that the model cannot take is
   refused at the start.
 - **With a temperature** each masked position is drawn from its row (top_p, top_k and min_p as everywhere) and the rule is `confidence`.
+  Positions drawn in the same pass do not know of each other, so a high temperature breaks sentences. A request that names no temperature
+  gets 0, where the release's own files say no other.
+- **Tools** are not served with LLaDA2.2: its template writes a call in a way that is not read yet, and a request with tools is refused.
 - **Streaming** sends a block's tokens together, once the block is settled. An end token, a stop token, a stop string and `max_tokens` cut the
   reply inside a block, at the token they name.
 - **The context** ends on a whole block: a reply stops, with the finish reason `length`, where its next block would pass the context.
@@ -2787,7 +2791,8 @@ A server that slept at level 2 (The server's sleep, above) loads the weights it 
 they are not, it refuses requests with the reason until an update succeeds.
 The tokenizer, the chat template and the default sampling stay those the server started with, and `model` in `/v1/glyd/info` describes the directory it started from.
 
-These requests are the account's own, as a sleep is: from this computer's address, with the account's secret in `X-Glyd-Auth` ([how it is made](service.md)). A path is resolved with its links
+These requests are the account's own, as a sleep is: from this computer's address, with the account's secret in `X-Glyd-Auth` ([how it is made](service.md)).
+A server started with `--weights-dir` writes the secret where the account has none. A path is resolved with its links
 followed, and the directory and every file in it must be under DIR. Write each set of weights to a folder of its own, and ask for the update once it is whole.
 
 Where it is on, vLLM's `/pause` and `/resume` and SGLang's `/pause_generation`, `/continue_generation` and `/update_weights_from_disk` (`model_path`, `abort_all_requests`, `weight_version`, `keep_pause`) are the same;

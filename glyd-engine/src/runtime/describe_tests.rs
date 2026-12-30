@@ -12376,6 +12376,35 @@ fn llada2_blocks_are_the_model_written_out() {
     assert_eq!(m.forward(&toks, 0).unwrap_err().msg, super::kinds::Attn::BLOCK_NOT_RUN);
 }
 
+/// LLaDA2.2-mini's config as released.
+pub(crate) fn llada22_mini() -> serde_json::Value {
+    serde_json::from_str(
+        r#"{
+        "architectures": ["LLaDA2MoeModelLM"], "attention_dropout": 0.0, "auto_map": {"AutoModelForCausalLM": "modeling_llada2_moe.LLaDA2MoeModelLM"},
+        "num_hidden_layers": 20, "hidden_size": 2048, "intermediate_size": 5120, "first_k_dense_replace": 1, "hidden_act": "silu",
+        "max_position_embeddings": 131072, "model_type": "llada2_moe", "moe_intermediate_size": 512, "norm_topk_prob": true, "num_experts_per_tok": 8,
+        "expert_capacity": 48, "block_size": 32, "delete_token_id": 156930, "split_token_id": 156931, "norm_head": false, "num_attention_heads": 16,
+        "num_experts": 256, "num_key_value_heads": 4, "rope_theta": 3000000, "rope_scaling": null, "tie_word_embeddings": false, "torch_dtype": "bfloat16",
+        "transformers_version": "5.2.0", "use_bias": false, "use_rmsnorm": true, "rms_norm_eps": 1e-06, "head_dim": 128, "num_shared_experts": 1,
+        "use_cache": false, "use_qk_norm": true, "use_qkv_bias": false, "embedding_dropout": 0.0, "norm_softmax": false, "output_dropout": 0.0,
+        "vocab_size": 157184, "rotary_dim": 64, "using_split_qkv_in_self_attention": false, "router_dtype": "fp32", "moe_router_enable_expert_bias": true,
+        "routed_scaling_factor": 2.5, "n_group": 8, "topk_group": 4, "score_function": "sigmoid", "initializer_range": 0.02, "max_window_layers": 28,
+        "output_router_logits": false, "pad_token_id": 156892, "partial_rotary_factor": 0.5, "use_sliding_window": false
+    }"#,
+    )
+    .unwrap()
+}
+
+/// It is read whole: its blocks of 32 with the two tokens that change a block's length, 48 experts a block of 256.
+#[test]
+fn llada22_minis_config_is_read() {
+    let c = llada22_mini();
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.steps, Some(super::kinds::BlockSteps { size: 32, mask: 156_895, edits: Some(super::kinds::BlockEdits { delete: 156_930, split: 156_931 }) }));
+    let text = format!("{:?}", d.desc);
+    assert!(text.contains("capacity: (32, 48)") && !text.contains("groups: Some"), "{text}");
+}
+
 /// What LLaDA2's reader does not run is refused by the key that asks for it.
 #[test]
 fn llada2_refuses_what_its_reader_does_not_run() {
@@ -12395,6 +12424,16 @@ fn llada2_refuses_what_its_reader_does_not_run() {
     let mut c = llada2_config();
     (c["delete_token_id"], c["split_token_id"]) = (9.into(), 10.into());
     assert_eq!(describe(&c).unwrap_or_else(|e| panic!("{}", e.msg)).steps.unwrap().edits, Some(super::kinds::BlockEdits { delete: 9, split: 10 }));
+    // (a block's choice is among all the experts: a release that has both keys names groups its own reader does not use; without the block they count)
+    let mut c = llada2_config();
+    let plain = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    (c["n_group"], c["topk_group"]) = (3.into(), 2.into());
+    let grouped = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(format!("{:?}", grouped.desc), format!("{:?}", plain.desc));
+    c.as_object_mut().unwrap().remove("expert_capacity");
+    c["block_size"] = 32.into();
+    let alone = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(format!("{:?}", alone.desc).contains("groups: Some((3, 2))"));
 }
 
 /// LLaDA2 in the dense lowering: its blocks go with it, no 12-bit pages and no guesses, its router holds the block's capacity, and the lowerings that run a token at a time

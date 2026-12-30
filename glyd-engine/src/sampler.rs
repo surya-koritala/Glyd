@@ -890,15 +890,24 @@ pub fn select(v: &mut dyn View, q: &Query, target: Target) -> Option<Option<At>>
 }
 
 /// The model's own sampling defaults, from its generation_config.json (temperature, top_k, top_p, min_p, repetition_penalty), as vLLM takes them; the API's
-/// (temperature 1) where it has none. A directory made of a GGUF file has the file's `general.sampling.*` there (`gguf::sampling`): those five under the same
+/// (temperature 1) where it has none, and temperature 0 for a text diffusion model. A directory made of a GGUF file has the file's `general.sampling.*` there (`gguf::sampling`): those five under the same
 /// names, and under the request's names what a release's file has no key for: `repeat_last_n` (the tokens the penalties look back over; below 0: all of
 /// them), `xtc_probability` and `xtc_threshold`, `mirostat` with `mirostat_tau` and `mirostat_eta`, and `samplers` (the order, as `order_of` reads it).
 pub fn generation_defaults(dir: &std::path::Path) -> Params {
-    let p = Params { temperature: 1.0, ..Params::default() };
+    let p = Params { temperature: if writes_blocks(dir) { 0.0 } else { 1.0 }, ..Params::default() };
     match std::fs::read_to_string(dir.join("generation_config.json")) {
         Ok(text) => generation_defaults_of(&text, p),
         Err(_) => p,
     }
+}
+
+/// Whether the model of `dir` is a text diffusion model, by its config's architecture. One settles many positions in a pass, and drawn each by itself they
+/// do not make a sentence: the likeliest tokens are its default, as its release's card has them.
+fn writes_blocks(dir: &std::path::Path) -> bool {
+    let config = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok());
+    config.is_some_and(|c| {
+        c.get("architectures").and_then(glyd_gpu::json::Value::as_array).is_some_and(|a| a.iter().any(|x| x.as_str() == Some(crate::runtime::describe::LLADA2)))
+    })
 }
 
 /// `generation_defaults` of the file's text, over `p`.
@@ -2830,6 +2839,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-engine-gen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(generation_defaults(&dir).temperature, 1.0);
+        // (a text diffusion model's is 0 where its release says none; what the release says holds)
+        std::fs::write(dir.join("config.json"), r#"{"architectures": ["LLaDA2MoeModelLM"]}"#).unwrap();
+        assert_eq!(generation_defaults(&dir).temperature, 0.0);
         std::fs::write(dir.join("generation_config.json"), r#"{"do_sample": true, "temperature": 0.6, "top_k": 20, "top_p": 0.95}"#).unwrap();
         let p = generation_defaults(&dir);
         assert_eq!((p.temperature, p.top_k, p.top_p, p.repetition_penalty), (0.6, 20, 0.95, 1.0));

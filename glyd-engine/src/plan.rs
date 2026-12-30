@@ -7691,6 +7691,10 @@ pub mod sizing {
         if !matches!(layout, Layout::Tiered | Layout::Twelve) && crate::dynamic::lower::stacked_f8_blocks(&d) {
             return Err(refuse(crate::ffi::Error(crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY.into())));
         }
+        // (a text diffusion model, before its files are packed at a level its loader refuses)
+        if !matches!(layout, Layout::Tiered | Layout::Twelve) && d.steps.is_some() {
+            return Err(refuse(crate::ffi::Error(crate::denoise::PENGUIN_ONLY.into())));
+        }
         // (a lossy level is a save's: one of experts stacked in one tensor a layer, as stored, turned or with their gate and up rows interleaved (Granite
         // Swash's, Ergo's, Inkling's), holds them a pack an expert, `pack::walk`)
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;

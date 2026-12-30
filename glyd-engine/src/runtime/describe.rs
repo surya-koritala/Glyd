@@ -6221,7 +6221,8 @@ const LLADA2_BLOCK: usize = 32;
 ///    `num_experts_per_tok` a token, scored by a sigmoid with a choice bias or a softmax with none (`score_function`, `moe_router_enable_expert_bias`),
 ///    within the best `topk_group` of `n_group` groups where a config has them, divided by their sum (`norm_topk_prob`), times `routed_scaling_factor`;
 ///    beside them `num_shared_experts` shared experts as one MLP of that many times `moe_shared_expert_intermediate_size` (unsaid: `moe_intermediate_size`);
-///  - with `expert_capacity` the tokens of a block choose among the same experts of that many (`Router::capacity`), the chosen always divided by their sum;
+///  - with `expert_capacity` the tokens of a block choose among the same experts of that many (`Router::capacity`), the chosen always divided by their sum, and
+///    `n_group` and `topk_group` say nothing: the choice is among all the experts;
 ///  - pre-norm residuals, RMS norms with a weight at `rms_norm_eps`; the embedding under the name `word_embeddings`; a head of its own or tied.
 /// The router's product is of bf16 weights with fp32 sums whatever `router_dtype` says (`experts::router_bf16`). Refused by name: biases, a head normed by
 /// its columns (`norm_head`), a block size other than the reader's where `expert_capacity` does not fix it, one of the two edit tokens without the other.
@@ -6241,10 +6242,14 @@ fn llada2(tc: &Map<String, Value>, tied_top: Option<bool>, have: Option<&BTreeSe
     if heads == 0 || kv == 0 || heads % kv != 0 || hd == 0 {
         return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads: a whole number of heads a key head is wanted"));
     }
-    for key in ["use_bias", "use_qkv_bias", "norm_head"] {
+    for key in ["use_bias", "use_qkv_bias", "norm_head", "norm_softmax", "using_split_qkv_in_self_attention", "use_sliding_window"] {
         k.expect(key, &Value::Bool(false))?;
     }
-    k.raw("embedding_dropout");
+    k.expect("use_rmsnorm", &Value::Bool(true))?;
+    // (training's, and the first layer of a window that is off)
+    for key in ["embedding_dropout", "output_dropout", "max_window_layers"] {
+        k.raw(key);
+    }
     k.str("router_dtype")?;
     let qk = k.bool("use_qk_norm", true)?.then(|| Norm::rms(eps));
     let max_pos = k.opt_usize("max_position_embeddings")?;
@@ -6304,14 +6309,14 @@ fn llada2(tc: &Map<String, Value>, tied_top: Option<bool>, have: Option<&BTreeSe
             (g, keep) if g > 0 && keep > 0 && keep <= g && experts % g == 0 => Some((g, keep)),
             (g, keep) => return err(format!("{mt}: the best {keep} of {g} groups of {experts} experts")),
         };
-        // (one group of which one is kept is every expert)
-        let groups = groups.filter(|&g| g != (1, 1));
+        // (one group of which one is kept is every expert; a block's choice is among all the experts, and the release's reader leaves the groups out of it)
+        let groups = groups.filter(|&g| g != (1, 1) && capacity.is_none());
         if top_k == 0 || top_k > experts {
             return err(format!("{mt}: {top_k} experts a token of {experts}"));
         }
         if let Some(c) = capacity {
-            if c < top_k || c > experts || score != RouterScore::Sigmoid || groups.is_some() {
-                return err(format!("{mt}: expert_capacity {c} of {experts} experts, {top_k} a token, {score:?} scores, groups {groups:?}: sigmoid scores and no groups are wanted"));
+            if c < top_k || c > experts || score != RouterScore::Sigmoid {
+                return err(format!("{mt}: expert_capacity {c} of {experts} experts, {top_k} a token, {score:?} scores: sigmoid scores are wanted"));
             }
         }
         let shared = match k.opt_usize("num_shared_experts")?.unwrap_or(0) {

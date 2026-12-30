@@ -1,6 +1,6 @@
 # Glyd as a tool server
 
-This is new. It was tried with a stand-in client in Glyd's own tests, not yet with a published one.
+This is new. Its tools were called from the MCP Inspector on Linux; no picture has been sent through `ask` and no vectors made through `embed` with a real model yet.
 
 `glyd mcp` gives a coding agent or a desktop app the models of this computer as tools. The agent keeps its own model and calls yours for a part of the work:
 a summary of a long log, a second opinion, vectors for a search. It speaks the Model Context Protocol (MCP) on its standard input and output. The agent starts
@@ -32,6 +32,9 @@ A program that is not started from your shell may not find `glyd`: give the whol
 
 Where your server has an API key, `glyd mcp` needs it in `GLYD_API_KEY`, in the environment the agent starts it with (`claude mcp add -e GLYD_API_KEY=KEY glyd -- glyd mcp`,
 or an `"env"` object in the JSON entry).
+
+Most clients start a tool server with only a few of your variables. If you keep your models in another place with `HF_HOME`, give it there in the same way; without it
+`models` lists none of them and `plan` says that a model is not downloaded.
 
 ## The tools
 

@@ -1,0 +1,1 @@
+- `glyd serve --weights-dir` makes the account's secret where there is none. On a computer where `glyd service` had never run, no request for new weights could be made before.

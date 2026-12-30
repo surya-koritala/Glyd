@@ -28,5 +28,5 @@ The requests come at a rate, as users do, and wait for no earlier reply. Each is
 percentiles of both, the goodput (the requests a second that met the targets) and the highest rate at which 90% of the requests did (`--good-share`). `--burstiness 0.5` sends them in
 bursts. `--against URL` measures any OpenAI-compatible server in the same way.
 
-The loads are made from a seed, with nothing to download: `talk` (chats of ShareGPT-like lengths), `--suite long` (long prompts), `agent*8` (agents that begin with the same tools) and
+The loads are made from a seed, with nothing to download: `talk` (chats of ShareGPT-like lengths), `--suite long` (long prompts), `agent*8:4` (4 agents of 8 turns that begin with the same tools) and
 `--suite batch`. [docs/bench.md](https://github.com/surya-koritala/Glyd/blob/main/docs/bench.md) says how each figure is taken.
