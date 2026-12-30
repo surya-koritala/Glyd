@@ -36,7 +36,7 @@ pub(crate) struct Passed {
     pub(crate) method: String,
     pub(crate) path: String,
     /// The client's. None: the machine itself asks what the coordinator serves
-    /// (`tokens::FRONT_PATH`) and what its cluster is (`tokens::CLUSTER_PATH`), and nothing else.
+    /// (`tokens::FRONT_PATH`) and what the cluster is (`tokens::CLUSTER_PATH`), and nothing else.
     pub(crate) token: Option<ClientToken>,
     pub(crate) body: u32,
 }
@@ -1010,7 +1010,7 @@ mod tests {
     /// while it is one of the cluster's.
     #[test]
     fn a_machine_is_shown_its_own_cluster_and_nothing_else() {
-        use crate::tokens::{Coordinator, Fault, Why};
+        use crate::tokens::{CLUSTER_PATH, Coordinator, Fault, TRACES_PATH, Why};
         let cluster = Cluster::new();
         type Asked = std::result::Result<Vec<u8>, Fault>;
         // what the coordinator was asked for, what it did, and what the machine made of it
@@ -1035,7 +1035,7 @@ mod tests {
                 (path, did, said)
             })
         };
-        let view = |way: &Coordinator<'_>| way.view();
+        let view = |way: &Coordinator<'_>| way.record(CLUSTER_PATH, None);
         let long = vec![b' '; 200 * 1024];
         let (path, did, said) = ask(Some(long.clone()), &view);
         assert_eq!((path.as_deref(), did), (Some(CLUSTER_PATH), Ok(())));
@@ -1044,7 +1044,14 @@ mod tests {
         let (_, _, said) = ask(None, &view);
         assert_eq!(said.unwrap_err().why, Why::Unreachable);
         // (nothing but the paths that say something, and nothing of a client's)
-        for (method, path) in [("GET", "/v1/models"), ("POST", CLUSTER_PATH)] {
+        for (method, path) in [
+            ("GET", "/v1/models"),
+            ("POST", CLUSTER_PATH),
+            // (every request's trace is the coordinating machine's own to see)
+            ("GET", TRACES_PATH),
+            ("GET", "/v1/cluster/traces/chatcmpl-1f"),
+            ("GET", "/v1/cluster/traces/../front"),
+        ] {
             let other = |way: &Coordinator<'_>| {
                 let mut wire = coordinator(way.state, way.address, Channel::Api.alpn()).unwrap();
                 let asks = Passed {

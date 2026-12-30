@@ -31,6 +31,8 @@ struct Pretend {
     acts: Mutex<VecDeque<Act>>,
     /// The tokens each run came with, and how many more it was asked for.
     runs: Mutex<Vec<(usize, usize)>>,
+    /// What each run's reply is called.
+    ids: Mutex<Vec<String>>,
     /// The seed and the prompt of the last reply, as its first run came with them.
     began: Mutex<(u64, Vec<u32>)>,
     admits: Mutex<VecDeque<Fault>>,
@@ -53,6 +55,7 @@ impl Pretend {
             run,
             acts: Mutex::new(acts.into()),
             runs: Default::default(),
+            ids: Default::default(),
             began: Default::default(),
             admits: Default::default(),
             asked: Default::default(),
@@ -97,8 +100,13 @@ impl Afar for Pretend {
         self.acts.lock().unwrap().iter().find_map(|a| if let Act::Then(0, f) = a { Some(f.clone()) } else { None }).map_or(Ok(()), Err)
     }
 
-    fn view(&self) -> std::result::Result<Vec<u8>, Fault> {
-        self.ready().map(|()| b"{\"machines\":[]}".to_vec())
+    fn record(&self, path: &str, token: &str) -> std::result::Result<Option<Vec<u8>>, Fault> {
+        assert_eq!(token, TOKEN);
+        self.ready().map(|()| match path {
+            "/v1/cluster" => Some(b"{\"machines\":[]}".to_vec()),
+            "/v1/cluster/traces" => Some(b"[]".to_vec()),
+            path => path.ends_with("/chatcmpl-1").then(|| b"{\"runs\":[]}".to_vec()),
+        })
     }
 
     fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> std::result::Result<Finish, Fault> {
@@ -110,6 +118,7 @@ impl Afar for Pretend {
             return Err(f);
         }
         self.runs.lock().unwrap().push((ask.made.len(), ask.most));
+        self.ids.lock().unwrap().push(ask.id.to_string());
         if ask.made.is_empty() {
             *self.began.lock().unwrap() = (ask.seed, ask.prompt.to_vec());
         }
@@ -331,6 +340,29 @@ fn a_reply_goes_on_over_runs_and_lost_machines_in_every_api() {
             }
         }
     }
+}
+
+/// Every run of a reply has the id its client reads in it (a request's trace is found by that), and of several choices each has its own.
+#[test]
+fn a_reply_s_runs_have_the_id_its_client_reads() {
+    for (path, fields) in SHAPES {
+        let site = site("ids", drawn(30, 7, vec![]));
+        let (status, _, body) = post(&site, path, &asked(fields, 20, false));
+        assert_eq!(status, 200, "{path}: {body}");
+        let ids = site.cluster.ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3, "{path}: {ids:?}");
+        assert!(ids.iter().all(|id| *id == ids[0] && id.len() > 8), "{path}: {ids:?}");
+        // (Ollama's replies have none of their own)
+        let reply = json::parse(&body).unwrap();
+        let said = reply.get("id").and_then(Value::as_str);
+        assert!(said.is_none_or(|id| id == ids[0]) && said.is_none() == path.starts_with("/api/"), "{path}: {ids:?} {said:?}");
+    }
+    let site = site("ids-2", drawn(5, 100, vec![]));
+    let body = r#"{"model":"tiny","messages":[{"role":"user","content":"Hi"}],"n":3,"max_tokens":9,"request_id":"mine"}"#;
+    assert_eq!(post(&site, "/v1/chat/completions", body).0, 200);
+    let mut ids = site.cluster.ids.lock().unwrap().clone();
+    ids.sort();
+    assert_eq!(ids, ["chatcmpl-mine", "chatcmpl-mine-2", "chatcmpl-mine-3"]);
 }
 
 /// A request's `cache_salt` goes to the cluster with each of its runs as a digest, another for each, and the usage says what the first run found, only to a request that
@@ -729,6 +761,19 @@ fn the_cluster_is_shown_to_who_holds_a_token() {
     assert_eq!((status, body.as_str()), (200, "{\"machines\":[]}"));
     assert!(head.contains("application/json"), "{head}");
     assert_ne!(say(s.at, "POST", "/v1/cluster", &[("Authorization", &bearer)], "{}").0, 200);
+    // its last requests, and one of them; an id that none of them has, and what is no id
+    for (path, status, body) in [
+        ("/v1/cluster/traces", 200, "[]"),
+        ("/v1/cluster/traces/chatcmpl-1", 200, "{\"runs\":[]}"),
+        ("/v1/cluster/traces/chatcmpl-2", 404, "none of this key's last requests"),
+        ("/v1/cluster/traces/", 404, "Invalid URL"),
+        ("/v1/cluster/traces/a/b", 404, "Invalid URL"),
+        ("/v1/clusters", 404, "Invalid URL"),
+    ] {
+        let said = say(s.at, "GET", path, &[("Authorization", &bearer)], "");
+        assert!(said.0 == status && said.2.contains(body), "{path}: {said:?}");
+        assert_eq!(say(s.at, "GET", path, &[], "").0, 401, "{path}");
+    }
     // (its right has ended since: the yes kept for the body shows nothing)
     s.cluster.admits.lock().unwrap().push_back(Fault::new(Why::Denied, "this token has ended"));
     let (status, head, body) = say(s.at, "GET", "/v1/cluster", &[("Authorization", &bearer)], "");

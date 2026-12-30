@@ -643,8 +643,11 @@ pub(crate) mod tests {
         let key = b"qwen3.context_length";
         let i = bytes.windows(key.len()).position(|w| w == key).expect("a key of the header") + key.len() + 4;
         bytes[i] ^= 1;
-        std::fs::write(&file, &bytes).unwrap();
-        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        // (written over as it lies: Windows cuts no file short that is mapped)
+        let mut f = std::fs::File::options().write(true).open(&file).unwrap();
+        io::Write::write_all(&mut f, &bytes).unwrap();
+        f.set_modified(time).unwrap();
+        drop(f);
         assert!(find(&out.join(WEIGHTS)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

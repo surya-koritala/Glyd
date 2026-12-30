@@ -6,6 +6,11 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.46.2 — 2026-12-30
+
+- The record that Glyd keeps of a checkpoint it reads where it lies is read only in a folder that Glyd made in its cache, and names a whole path on this computer. Glyd's own records are not downloaded with a model or taken along by a packed copy.
+- The tray icon on Linux uses the D-Bus library's fixed release (RUSTSEC-2026-0740): before, a program of the same computer that may send to it could end its connection or make it use much memory.
+
 ## v0.46.1 — 2026-12-30
 
 (v0.46.0 was tagged and never published: the page of Glyd Code had no recorded checksum. This is the same release with it.)

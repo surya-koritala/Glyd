@@ -27,7 +27,9 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod cluster;
 mod goodput;
+mod tools;
 use goodput::{drawn, Answered, Arrivals, Of, Open, Point, Score, Tally};
 
 pub const SCHEMA: &str = "glyd-bench/1";
@@ -231,8 +233,11 @@ struct Req {
     done: Option<Instant>,
 }
 
+/// The longest a request of the bench may take.
+const LONGEST: Duration = Duration::from_secs(1800);
+
 pub(crate) fn agent() -> crate::net::Client {
-    crate::net::Client::new(|b| b.timeout_global(Some(Duration::from_secs(1800))))
+    crate::net::Client::new(|b| b.timeout_global(Some(LONGEST)))
 }
 
 /// One streamed chat completion of a prompt of the kind (`send`).
@@ -391,6 +396,8 @@ struct Round {
     errors: usize,
     prompt_tokens: Option<f64>,
     tally: Tally,
+    /// The tokens its replies have together.
+    tokens: u64,
 }
 
 /// The `n` requests of a round, in the order they are begun: at once, each `gap` after the one before, or by the schedule of their rate (`kind_parts`); and when the round began. A request
@@ -476,6 +483,7 @@ fn round(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usiz
         errors: reqs.len() - ok.len(),
         prompt_tokens: median(&ok.iter().filter_map(|r| r.prompt_tokens.map(|p| p as f64)).collect::<Vec<_>>()),
         tally,
+        tokens: ok.iter().map(|r| r.tokens).sum(),
     }
 }
 
@@ -800,8 +808,39 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
 }
 
 pub(crate) fn get_json(url: &str) -> Option<Value> {
-    let mut r = crate::net::get(url).and_then(|r| r.call()).ok()?;
+    get_json_by(&crate::net::Client::new(|b| b), url)
+}
+
+/// The same with the key of `agent`.
+fn get_json_by(agent: &crate::net::Client, url: &str) -> Option<Value> {
+    let mut r = agent.get(url).and_then(|r| r.call()).ok()?;
     serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What says how a running server is spoken to means nothing for one the bench starts: said, not passed over.
+fn only_against(a: &Args) -> Result<()> {
+    if a.has("against") {
+        return Ok(());
+    }
+    let one = [("--api-key-env", a.has("api-key-env")), ("--own-glyd", a.has("own-glyd")), ("--send-key-over-http", a.has("send-key-over-http"))];
+    match one.iter().find(|f| f.1) {
+        Some((name, _)) => err(format!("{name} is for a server that is running: give its address with --against URL")),
+        None => Ok(()),
+    }
+}
+
+/// `--own-glyd`: the Glyd of this account at `url`, on this computer. The key is sent to a program that has proved itself on that connection.
+fn own_glyd(url: &str) -> Result<std::sync::Arc<crate::service::OwnGlyd>> {
+    let at: std::net::SocketAddr = url
+        .strip_prefix("http://")
+        .and_then(|a| a.parse().ok())
+        .filter(|a: &std::net::SocketAddr| a.ip().is_loopback())
+        .ok_or_else(|| Error("--own-glyd: --against is then http://127.0.0.1:PORT, a Glyd on this computer".into()))?;
+    crate::service::OwnGlyd::at(at).map(std::sync::Arc::new).map_err(Error)
 }
 
 // ---- the measurement
@@ -902,6 +941,8 @@ fn measure_one(a: &Args) -> Result<Value> {
     if against.is_none() && model_arg.is_none() {
         return err("bench MODEL[:LEVEL] (this program's `serve` is measured), or bench --against URL (any OpenAI-compatible server)");
     }
+    only_against(a)?;
+    let evals = evals(a.flag("eval"))?;
     let mut loads = match a.flag("loads") {
         Some(l) => parse_loads(l)?,
         None => suite(a.flag("suite").unwrap_or("gate"))?,
@@ -934,7 +975,20 @@ fn measure_one(a: &Args) -> Result<Value> {
         None => Some(start_server(model_arg.unwrap_or(""), a, users)?),
     };
     let url = against.clone().unwrap_or_else(|| server.as_ref().map(|s| s.url.clone()).unwrap_or_default());
-    let models = get_json(&format!("{url}/v1/models")).ok_or_else(|| Error(format!("{url}/v1/models: no answer")))?;
+    // (the key of a server that asks for one, by the rules `glyd batch --against` has)
+    let key = against.as_ref().map(|u| crate::batch::key_for(u, a, &|name| std::env::var(name).ok())).transpose().map_err(Error)?.flatten();
+    let own = a.has("own-glyd").then(|| own_glyd(&url)).transpose()?;
+    let client = |most: Duration| match &own {
+        Some(own) => crate::net::Client::own(own.clone(), key.as_deref().unwrap_or(""), |b| b.timeout_global(Some(most))),
+        None => crate::net::Client::new(move |b| b.timeout_global(Some(most))).with_key(key.clone()),
+    };
+    // (a connection it did not prove itself on ends the bench)
+    let still_own = || own.as_ref().and_then(|o| o.refused()).map_or(Ok(()), |why| err(format!("the bench ends: {why}")));
+    let agent = client(LONGEST);
+    let get_json = |url: &str| get_json_by(&agent, url);
+    let models = get_json(&format!("{url}/v1/models"));
+    still_own()?;
+    let models = models.ok_or_else(|| Error(format!("{url}/v1/models: no answer")))?;
     let model = a
         .flag("model")
         .map(str::to_string)
@@ -952,7 +1006,7 @@ fn measure_one(a: &Args) -> Result<Value> {
         .and_then(num_of)
         .or_else(|| spec_bandwidth(machine["gpu"].as_str().unwrap_or(""), machine["memory_mib"].as_f64().unwrap_or(0.0)));
     let ceiling = weights.zip(bandwidth).map(|(w, b)| b * 1e9 / w);
-    let agent = agent();
+    let cluster = against.as_ref().and_then(|u| cluster::Watch::start(client(Duration::from_secs(5)), own.clone(), u));
     let quiet = a.has("quiet");
     // (what the server runs at once, as its plan holds it: fewer than a load sends, and the rest wait in its queue)
     let concurrency = info.as_ref().and_then(|i| i["limits"]["concurrency"].as_u64()).map(|c| c as usize);
@@ -988,10 +1042,12 @@ fn measure_one(a: &Args) -> Result<Value> {
         // (a glyd server's count of prompt tokens run and of those found in its cache, around the measured rounds)
         let counts = || get_json(&format!("{url}/stats")).and_then(|v| Some((v["prompt_tokens"].as_f64()?, v["prefix_hit_tokens"].as_f64()?)));
         let before = counts();
+        let from = unix_now();
         // (GLYD_PROF=1, a development build's: the server's GPU profile of the measured rounds alone, src/dynamic/prof.rs; its server's, which has the variable too)
         let prof = || crate::dynamic::prof::on().then(|| get_json(&format!("{url}/v1/glyd/prof?reset=1"))).flatten();
         prof();
         let rs: Vec<Round> = (0..runs).map(|_| round(&agent, &url, &model, kind, n, &mut seed, max_tokens)).collect();
+        let measured = [from, unix_now()];
         let score = Score::of(&rs.iter().map(|r| r.tally.clone()).collect::<Vec<_>>(), open.targets);
         let profile = prof();
         let hit_rate = before.zip(counts()).filter(|(b, a)| a.0 > b.0).map(|(b, a)| (a.1 - b.1) / (a.0 - b.0));
@@ -1022,7 +1078,7 @@ fn measure_one(a: &Args) -> Result<Value> {
             }
         }
         // (no one figure for the prompts of a load whose requests have lengths of their own: `requests` has their spread)
-        let mut cell = json!({"prompt": kind, "conc": n, "prompt_tokens": pt.filter(|_| !own_lengths), "errors": errors,
+        let mut cell = json!({"prompt": kind, "conc": n, "prompt_tokens": pt.filter(|_| !own_lengths), "errors": errors, "measured_unix": measured,
             "ttft_s": stats(&ttft), "decode_tps_per_user": stats(&decode), "itl_ms": stats(&itl), "itl_p99_ms": stats(&itl99), "agg_tps": stats(&agg), "prefill_tps": stats(&prefill)});
         score.put(&mut cell);
         if let Some(x) = arrivals {
@@ -1043,6 +1099,9 @@ fn measure_one(a: &Args) -> Result<Value> {
                 }
             }
         }
+        if let Some(w) = &cluster {
+            cell["cluster"] = w.of(measured, rs.iter().map(|r| r.tokens).sum());
+        }
         if let (Some(c), Some(p)) = (cell_ceiling, pct(&decode)) {
             cell["ceiling_tps_per_user"] = json!((c * 100.0).round() / 100.0);
             cell["pct_of_ceiling"] = json!((p * 10000.0).round() / 10000.0);
@@ -1059,11 +1118,13 @@ fn measure_one(a: &Args) -> Result<Value> {
     for (kind, n) in &loads {
         if !open.rated() {
             cells.push(measured(kind, *n, warmup).0);
+            still_own()?;
             continue;
         }
         let mut points: Vec<Point> = Vec::new();
         while let Some(rate) = open.next(&points) {
             let (cell, share) = measured(&Arrivals { rate, burstiness: open.burstiness }.name(kind), *n, if points.is_empty() { warmup } else { 0 });
+            still_own()?;
             cells.push(cell);
             points.push(Point { rate, share });
         }
@@ -1074,20 +1135,28 @@ fn measure_one(a: &Args) -> Result<Value> {
             sweeps.push(open.sweep(kind, *n, &points));
         }
     }
-    let mut quality = a.flag("eval").map(|e| match e.strip_prefix("gsm8k") {
-        Some(rest) => {
-            let n = rest.strip_prefix(':').and_then(|n| n.parse::<usize>().ok()).unwrap_or(30);
-            let r = gsm8k(&agent, &url, &model, n);
+    let asked = evals.iter().map(|e| match e {
+        Eval::Gsm8k(n) => {
+            let r = gsm8k(&agent, &url, &model, *n);
             if !quiet {
                 eprintln!("gsm8k: {} of {} correct", r["correct"], r["problems"]);
             }
-            json!({"gsm8k": r})
+            ("gsm8k".to_string(), r)
         }
-        None => json!({"error": format!("--eval {e}: gsm8k or gsm8k:N")}),
+        Eval::Tools => {
+            let r = tools::run(&agent, &url, &model);
+            if !quiet {
+                eprintln!("{}", tools::text(&r));
+            }
+            ("tools".to_string(), r)
+        }
     });
+    let mut quality = (!evals.is_empty()).then(|| Value::Object(asked.collect()));
+    still_own()?;
     if a.has("quality") {
         // (the next-token distribution after fixed prefixes of one text: what a reference server gave, and how far this one is from it)
         let rows = next_token_rows(&agent, &url, &model);
+        still_own()?;
         let mut q = json!({"next_token": rows});
         if let Some(rf) = a.flag("quality-ref") {
             let reference = load(rf)?;
@@ -1134,6 +1203,7 @@ fn measure_one(a: &Args) -> Result<Value> {
         "peak_mib": peak_mib,
         "quality": quality,
         "cells": cells,
+        "cluster": cluster.as_ref().map(|w| &w.setup),
     });
     if !sweeps.is_empty() {
         result["rate_sweep"] = Value::Array(sweeps);
@@ -1228,6 +1298,24 @@ pub(crate) fn ask(agent: &crate::net::Client, url: &str, model: &str, content: &
         .and_then(|mut r| r.body_mut().read_to_string().ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["choices"][0]["message"]["content"].as_str().map(str::to_string))
+}
+
+/// A suite of `--eval`: the first problems of GSM8K (30, or gsm8k:N), or the questions of `tools`.
+#[derive(Debug, PartialEq)]
+enum Eval {
+    Gsm8k(usize),
+    Tools,
+}
+
+/// The suites a `--eval` names, with commas between them: read before anything is measured.
+fn evals(flag: Option<&str>) -> Result<Vec<Eval>> {
+    let one = |e: &str| match (e, e.strip_prefix("gsm8k:").map(str::parse)) {
+        ("gsm8k", _) => Ok(Eval::Gsm8k(30)),
+        ("tools", _) => Ok(Eval::Tools),
+        (_, Some(Ok(n))) if n > 0 => Ok(Eval::Gsm8k(n)),
+        _ => err(format!("--eval {e}: the suites are gsm8k, gsm8k:N and tools (several with commas between them)")),
+    };
+    flag.map_or(Ok(Vec::new()), |f| f.split(',').map(one).collect())
 }
 
 // ---- quality: the next token after fixed prefixes of one text
@@ -1868,6 +1956,34 @@ mod tests {
         // (the edit prompt: a program to write out again, its own for each seed)
         let (a, b) = (prompt("edit", 1).unwrap(), prompt("edit", 2).unwrap());
         assert!(a.contains("fn original()") && a != b && suite("draft").unwrap() == [("short".to_string(), 1), ("edit".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_suite_that_is_none_is_refused_before_anything_runs() {
+        assert_eq!(evals(None).unwrap(), []);
+        assert_eq!(evals(Some("gsm8k")).unwrap(), [Eval::Gsm8k(30)]);
+        assert_eq!(evals(Some("tools,gsm8k:5")).unwrap(), [Eval::Tools, Eval::Gsm8k(5)]);
+        for bad in ["", "gsm8k:", "gsm8k:0", "gsm8k:x", "gsm8k5", "mmlu", "tools,"] {
+            let why = evals(Some(bad)).unwrap_err().to_string();
+            assert!(why.contains("gsm8k:N and tools"), "{bad}: {why}");
+        }
+    }
+
+    /// The flags of a running server's key are refused where the bench starts its own, and `--own-glyd` where the address is not a port of this computer:
+    /// before anything is measured or sent.
+    #[test]
+    fn a_key_goes_only_where_it_was_meant_to() {
+        let args = |extra: &[&str]| Args::from(["bench"].iter().chain(extra).map(|s| s.to_string()));
+        for flags in [&["--api-key-env", "KEY"][..], &["--own-glyd"], &["--send-key-over-http"]] {
+            let why = only_against(&args(flags)).unwrap_err().to_string();
+            assert!(why.contains(flags[0]) && why.contains("--against"), "{why}");
+            assert!(only_against(&args(&[flags, &["--against", "http://127.0.0.1:1"][..]].concat())).is_ok());
+        }
+        assert!(only_against(&args(&[])).is_ok());
+        for url in ["http://192.168.1.20:9750", "https://127.0.0.1:9750", "http://localhost:9750", "http://127.0.0.1:9750/v1", "http://0.0.0.0:9750"] {
+            let why = own_glyd(url).unwrap_err().to_string();
+            assert!(why.contains("--own-glyd"), "{url}: {why}");
+        }
     }
 
     /// A server this program starts finds the GPU as others left it: memory in use past a desktop's is another process. A server that was
