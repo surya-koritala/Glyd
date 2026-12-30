@@ -6608,9 +6608,9 @@ pub mod sizing {
     }
 
     /// The plan `p` (`with_head`'s others are its) at the most context at which the head has its places (`places_first`; where its guesses ride beside held rows, as many as can ride), or as many of
-    /// them as leave every user the context a level is chosen by (`PREFERRED_CTX`), one a user at the least. None: no such context below the plan's own.
-    fn head_room(p: &LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> Option<LoadPlan> {
-        let (users, least) = (n.users.max(1), super::PREFERRED_CTX);
+    /// them as leave every user `least` tokens, one a user at the least. None: no such context below the plan's own.
+    fn head_room(p: &LoadPlan, n: &Needs, h: &HeadOf, state: u64, least: usize) -> Option<LoadPlan> {
+        let users = n.users.max(1);
         let at = |ctx: usize| with_head(n.pooled_at(ctx, (p.chunk, p.work), p.free, &p.gpu), n, h, state);
         let has = |ctx: usize, places: usize| at(ctx).head.held().is_some_and(|x| state == 0 || has_places(x, places, users, h));
         if least >= p.context {
@@ -6632,7 +6632,8 @@ pub mod sizing {
     }
 
     /// `with_head` for a plan whose context was `asked`, or not. Asked: it is held first, and a head it leaves no room for is left out, the plan saying which context has one. Not asked: the head and its
-    /// places come before the context grows over the GPU (`head_room`): with a context that fills the card first, a card a model just fits would never guess, and nobody asked for the last tokens.
+    /// places come before the context grows over the GPU (`head_room`): with a context that fills the card first, a card a model just fits would never guess, and nobody asked for the last tokens. But every
+    /// user keeps `REST_CTX` tokens, or the head is left out: a GPU with a little more memory never has a clearly shorter context for it.
     pub(crate) fn head_first(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64, asked: bool) -> LoadPlan {
         let kept = with_head(p.clone(), n, h, state);
         let users = n.users.max(1);
@@ -6640,8 +6641,16 @@ pub mod sizing {
         if kept.head.held().is_some_and(|x| asked || state == 0 || x.places >= first(x)) {
             return kept;
         }
-        match (head_room(&p, n, h, state), kept.head) {
-            (Some(r), Head::Left(why)) if asked => LoadPlan { head: Head::Left(format!("{why} (--context {} makes room for it)", r.context)), ..p },
+        // (one it leaves out is had by asking for a shorter context: the longest that has it is said)
+        let said = |why: String| match head_room(&p, n, h, state, REST_CTX).or_else(|| head_room(&p, n, h, state, super::PREFERRED_CTX)) {
+            Some(r) => Head::Left(format!("{why} (--context {} makes room for it)", r.context)),
+            None => Head::Left(why),
+        };
+        match (head_room(&p, n, h, state, REST_CTX), kept.head) {
+            (room, Head::Left(why)) if asked || room.is_none() => {
+                let head = said(why);
+                LoadPlan { head, ..p }
+            }
             (Some(mut r), _) => {
                 if let Head::Held(x) = &mut r.head {
                     x.instead_of = Some(p.context);
@@ -6689,8 +6698,8 @@ pub mod sizing {
         LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
     }
 
-    /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`): what a coding agent's first message takes, its tools and rules among it.
-    const REST_CTX: usize = 16384;
+    /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`), and before a draft head has its room (`head_first`): what a coding agent's first message takes, its tools and rules among it.
+    pub(crate) const REST_CTX: usize = 16384;
 
     /// Whether the plan `short`, by the table of `parts::steps` that takes the least memory, is taken before the plan `full`, by one closer to the release: where one GPU holds the whole model at `short` and
     /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a context that is under the one a plan prefers to anything it could have for less, or under
