@@ -4410,8 +4410,16 @@ pub fn unmodelled_of(config: &ModelConfig) -> Option<&'static str> {
 fn unmodelled_in(d: &crate::runtime::describe::Described) -> Option<&'static str> {
     use crate::runtime::kinds::{Body, IndexForm, Mixer};
     let dash = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, IndexForm::Dash(_))));
+    // (a text diffusion model: the figures are of a pass that writes one token)
+    if d.steps.is_some() {
+        return Some(BLOCKS_UNMODELLED);
+    }
     d.desc.blocks.iter().any(dash).then_some(DASH_UNMODELLED)
 }
+
+/// `unmodelled_of`'s reason for a text diffusion model.
+pub const BLOCKS_UNMODELLED: &str =
+    "it writes a block of tokens at a time over several passes, as many as the text needs, and the planner's figures are of a token a pass";
 
 /// `unmodelled_of`'s reason for an attention with a DASH router.
 pub const DASH_UNMODELLED: &str = "its sparse attention's router picks the blocks it reads at every step, a time the planner has no measured figure for";
