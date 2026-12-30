@@ -147,8 +147,8 @@ impl Tally {
 }
 
 /// The most inputs a kernel of `blocks` blocks adds one after another into one running sum, before such sums are added to each other, for `m` rows by a matrix of `rows` by `cols`: as its source shares a row's columns out.
-/// None for a kernel that is not named here. `anew`: what GLYD_ENGINE_STEP_ANEW was to the process that ran it (`dense_hopper::fed_run`).
-fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize), anew: Option<&str>) -> Option<usize> {
+/// None for a kernel that is not named here. `anew`: what GLYD_ENGINE_STEP_ANEW, GLYD_ENGINE_MANY_ANEW and GLYD_ENGINE_MANY_NEWER were to the process that ran it (`dense_hopper::fed_run`, `many_run`, `many_newer`).
+fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize), [step, many, newer]: [Option<&str>; 3]) -> Option<usize> {
     // (the inputs after which a kernel that cuts its sums begins them anew)
     const ANEW: usize = 2048;
     let blocks = blocks.max(1);
@@ -196,15 +196,16 @@ fn in_a_row(kernel: &str, blocks: usize, (rows, cols, m): (usize, usize, usize),
     }
     // (kernels/fed_hopper.cu: tiles of 128 outputs; `fedtile64l4h`: of 64 rows, the exact layout)
     if let Some(by) = kernel.strip_prefix("fedtile").and_then(number) {
-        let anew = crate::dense_hopper::fed_run(anew, by, kernel.ends_with('h'))?;
+        let anew = crate::dense_hopper::fed_run(step, by, kernel.ends_with('h'))?;
         return Some((64 * run(128, 128, blocks)).min(if anew == 0 { usize::MAX } else { 64 * anew as usize }));
     }
     if let Some(by) = kernel.strip_prefix("manyrows").and_then(number) {
         // (the tall ones have 128 outputs a block: `manyrows256p`, two blocks side by side. A head's, `manyrows128wl6`: begun anew more often)
         let form = kernel["manyrows".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
         let (cluster, outputs) = (if by == 176 || form.starts_with('p') { 2 } else { 1 }, if by == 256 { 128 } else { 256 });
-        let head = form.starts_with('w');
-        return Some((64 * run(outputs * cluster, by, blocks / cluster)).min(if head { 64 * crate::dense_hopper::HEAD_RUN as usize } else { ANEW }));
+        let anew =
+            if form.starts_with('w') { crate::dense_hopper::HEAD_RUN } else { crate::dense_hopper::many_run(many, crate::dense_hopper::many_newer(newer))? };
+        return Some((64 * run(outputs * cluster, by, blocks / cluster)).min(64 * anew as usize));
     }
     // (the library's product of a step, gpu/glyd_gpu_kernels.h: steps of 16 columns shared out alike, a block's within a row block by its eight warps)
     if kernel.starts_with("fold_gemm") {
@@ -438,10 +439,10 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 told(way, &held);
             }
             // (as the process of each saw it: its own switches, over those of this one)
-            const ANEW: &str = "GLYD_ENGINE_STEP_ANEW";
-            let seen = |way: &str| -> Result<Option<String>> {
-                let own = switches(way)?.into_iter().rev().find(|(name, _)| name == ANEW);
-                Ok(own.map(|s| s.1).or_else(|| std::env::var(ANEW).ok()))
+            let seen = |way: &str| -> Result<[Option<String>; 3]> {
+                let own = switches(way)?;
+                Ok(["GLYD_ENGINE_STEP_ANEW", "GLYD_ENGINE_MANY_ANEW", "GLYD_ENGINE_MANY_NEWER"]
+                    .map(|name| own.iter().rev().find(|s| s.0 == name).map(|s| s.1.clone()).or_else(|| std::env::var(name).ok())))
             };
             let anew = [seen(way)?, seen(against.unwrap_or(ways[0]))?];
             let mut by: std::collections::BTreeMap<(bool, String, usize, usize), Tally> = Default::default();
@@ -457,7 +458,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
                 t.head = h.head();
                 t.rows.insert(h.m);
                 for ((n, h), anew) in t.in_a_row.iter_mut().zip([h, f]).zip(&anew) {
-                    n.extend(h.kernels.iter().map(|(k, blocks)| in_a_row(k, *blocks, (h.rows, h.cols, h.m), anew.as_deref())));
+                    n.extend(h.kernels.iter().map(|(k, blocks)| in_a_row(k, *blocks, (h.rows, h.cols, h.m), anew.each_ref().map(|a| a.as_deref()))));
                 }
                 t.add(&y, against.map(|_| values(f, &at)).as_deref(), sums);
             }
@@ -773,8 +774,11 @@ mod tests {
     fn a_kernels_inputs_in_a_row_are_its_sources() {
         // 30,720 outputs of 3,840 inputs and the other way about, on 114 processors: the library's blocks two a processor
         let (up, down) = ((30_720, 3840, 16), (3840, 15_360, 48));
-        assert_eq!([Some("512"), Some("1024"), Some("0")].map(|w| super::in_a_row("fedtile96l4h", 228, up, w)), [Some(512), Some(1024), Some(3840)]);
-        let in_a_row = |kernel: &str, blocks: usize, of: (usize, usize, usize)| super::in_a_row(kernel, blocks, of, None);
+        assert_eq!(
+            [Some("512"), Some("1024"), Some("0")].map(|w| super::in_a_row("fedtile96l4h", 228, up, [w, None, None])),
+            [Some(512), Some(1024), Some(3840)]
+        );
+        let in_a_row = |kernel: &str, blocks: usize, of: (usize, usize, usize)| super::in_a_row(kernel, blocks, of, [None; 3]);
         assert_eq!((in_a_row("fold_gemm_int4h_1", 228, up), in_a_row("fold_gemm_int4_4", 228, down)), (Some(480), Some(512)));
         assert_eq!((in_a_row("skinnyx4h", 480, up), in_a_row("skinnyt6o4", 60, down)), (Some(480), Some(1920)));
         assert_eq!((in_a_row("rowtile1wl4h", 114, up), in_a_row("rowtile3l4", 114, down)), (Some(1920), Some(32 * 64)));
@@ -798,6 +802,10 @@ mod tests {
         assert_eq!(["fedtile64l4h", "fedtile64l4", "fedtile32l6", "fedtile96l6"].map(|k| in_a_row(k, 228, up)), [2048, 1024, 1024, 2048].map(Some));
         assert_eq!((in_a_row("rowtile1wl4", 114, (26_624, 6656, 16)), in_a_row("skinnyx4", 416, (26_624, 6656, 16))), (Some(2048), Some(832)));
         assert_eq!((in_a_row("manyrows176l4", 114, (3840, 15_360, 176)), in_a_row("another", 1, up)), (Some(2048), None));
+        assert_eq!(
+            [None, Some("2048"), Some("0")].map(|w| super::in_a_row("manyrows176l4", 114, (3840, 15_360, 1024), [None, w, Some("1")])),
+            [Some(4096), Some(2048), Some(64 * 203)]
+        );
         assert_eq!(["manyrows256l4h", "manyrows256pl4h"].map(|k| in_a_row(k, 114, (3840, 4096, 256))), [Some(64 * 17); 2]);
         assert_eq!(["manyrows128wl6", "manyrows128l6"].map(|k| in_a_row(k, 114, (30_720, 3840, 128))), [Some(512), Some(2048)]);
         let of = |v: &[Option<usize>]| longest(&v.iter().copied().collect());

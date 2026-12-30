@@ -748,7 +748,7 @@ fn per_sm(name: &'static str, threads: u32, smem: u32) -> Result<(i64, i64)> {
 }
 
 /// `per_sm` with the kernel's shared memory allowed to `most` bytes first (the FP8 products: their 64 tokens' size, asked at each count's), asked once a
-/// context and size.
+/// context and size. The driver keeps one limit a kernel, so a smaller size that is asked for later leaves it where it is (`raised`): the launches of a larger one go on.
 pub(crate) fn per_sm_most(name: &'static str, threads: u32, smem: u32, most: u32) -> Result<(i64, i64)> {
     type Seen = std::sync::Mutex<std::collections::HashMap<(usize, &'static str, u32), (i64, i64)>>;
     static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
@@ -758,10 +758,21 @@ pub(crate) fn per_sm_most(name: &'static str, threads: u32, smem: u32, most: u32
         return Ok(v);
     }
     let k = crate::dev::here_named(name)?;
-    k.allow_smem(most.max(smem))?;
+    {
+        static ALLOWED: std::sync::Mutex<std::collections::BTreeMap<(usize, &'static str), u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let mut allowed = ALLOWED.lock().unwrap_or_else(|e| e.into_inner());
+        k.allow_smem(raised(&mut allowed, (ctx, name), most.max(smem)))?;
+    }
     let v = (k.blocks_per_sm_allowed(threads, smem)?, (D::attribute(D::current_device()?, Attr::Sms)? as i64).max(1));
     seen.lock().unwrap_or_else(|e| e.into_inner()).insert((ctx, name, smem), v);
     Ok(v)
+}
+
+/// The limit of `kernel`'s shared memory once `bytes` are asked for: the most that ever were.
+fn raised<K: Ord>(limits: &mut std::collections::BTreeMap<K, u32>, kernel: K, bytes: u32) -> u32 {
+    let limit = limits.entry(kernel).or_default();
+    *limit = bytes.max(*limit);
+    *limit
 }
 
 /// The current context's GPU's code (`current_gpu`), read once a device.
@@ -5794,6 +5805,14 @@ fn lookup_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kernel launched with several sizes of shared memory by turns keeps the largest one's limit; another kernel has its own.
+    #[test]
+    fn a_smaller_size_leaves_a_kernels_limit() {
+        let mut limits = std::collections::BTreeMap::new();
+        let seen: Vec<u32> = [43_520, 60_672, 16_640, 43_520].into_iter().map(|b| raised(&mut limits, (0, "tile"), b)).collect();
+        assert_eq!((seen, raised(&mut limits, (0, "other"), 512), raised(&mut limits, (1, "tile"), 512)), (vec![43_520, 60_672, 60_672, 60_672], 512, 512));
+    }
 
     /// Exact replies' cut of a sum over the columns: of the whole matrix's shape and the GPU's model, so the parts of a row block are the same for every GPU's rows
     /// of a matrix sliced across several of one model; bounded (32 steps a block of the step product or more, the blocks the workspace holds), and never slower on

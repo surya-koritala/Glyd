@@ -6,7 +6,7 @@
 mod cuda;
 mod rocm;
 
-use crate::device::TensorMap;
+use crate::device::{Boxes, TensorMap};
 use crate::ffi::{CuFunction, Driver, Result, Stream};
 use crate::plan::Vendor;
 use std::ffi::{c_int, c_void};
@@ -46,8 +46,8 @@ pub struct Side {
     pub init_words: fn(c_int) -> String,
     /// Whether the kernels are written for a GPU, by its name and number; the reason they are not.
     pub takes: fn(&str, i32) -> Result<()>,
-    /// `Device::tensor_map`, `max_clusters` and `launch_clusters`.
-    pub tensor_map: fn(u64, (u64, u64, u64), (u32, u32)) -> Result<TensorMap>,
+    /// `Device::tensor_map` and `tensor_map_out`, `max_clusters` and `launch_clusters`.
+    pub tensor_map: fn(u64, (u64, u64, u64), (u32, u32), Boxes) -> Result<TensorMap>,
     pub max_clusters: unsafe fn(CuFunction, u32, u32, u32, u32) -> Result<i32>,
     pub launch_clusters: unsafe fn(CuFunction, u32, u32, u32, u32, bool, Stream, &mut [*mut c_void]) -> Result<()>,
     /// `Device::launch_early`, after a kernel's launch.
