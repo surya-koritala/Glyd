@@ -23,3 +23,7 @@ inclusionAI/Ling-3.3-flash	2026-12-24	2026-12-26	refused
 inclusionAI/Uni-Merge-Qwen3.5-0.8B-DomainMix-16in1	2026-12-24	2026-12-25	builder
 inclusionAI/Uni-Merge-Qwen3.5-0.8B-General-10in1	2026-12-24	2026-12-25	builder
 inclusionAI/Uni-Merge-Qwen4-35B-A3B-General-10in1	2026-12-27	2026-12-27	builder
+inclusionAI/DT-OCR-1.0	2026-12-28	2026-12-30	builder
+openbmb/MiniCPM-o-5_5	2026-12-28	2026-12-30	refused
+openbmb/MiniCPM-o-5_5-VL-only-DSpark	2026-12-29	2026-12-30	refused
+openbmb/MiniCPM-o-5_5-int4	2026-12-29	2026-12-30	refused
