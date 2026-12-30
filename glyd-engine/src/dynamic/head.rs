@@ -197,13 +197,13 @@ pub(super) fn shift_rings(d: &mut ModelDesc, by: usize) -> Result<()> {
     Ok(())
 }
 
-/// The model `d`'s taps for its block draft head (`kinds::DSpark::targets` of the description `kinds`): at each target layer's input, the streams the layer's
-/// attention collapses (after an n-gram block before it, as the release's main_hidden), the k-th target's tap in its place of Blk (`Op::Tap`). A target past
-/// the model's layers, or a layer of no attention on the streams, is refused.
+/// The model `d`'s taps for its block draft head (`kinds::DSpark::targets` of the description `kinds`), the k-th target's in its place of Blk (`Op::Tap`): the
+/// mean of the streams the target layer leaves (`DSpark::after`: DeepSeek-V4's; `block::taps`), or of those its attention collapses, after an n-gram block
+/// before it (DeepSeek-V4.1's). A target past the model's layers, or a layer of no attention on the streams, is refused.
 pub(super) fn tap(d: &mut ModelDesc, kinds: &crate::runtime::describe::Described) -> Result<()> {
     let ds = kinds.desc.mtp.first().and_then(|h| h.dspark.as_ref()).ok_or_else(|| Error(format!("{}: taps for a draft head of no DSpark form", d.family)))?;
     if ds.after {
-        return err(format!("{}: {}", d.family, crate::runtime::kinds::DSpark::AFTER_NOT_RUN));
+        return super::block::taps(d, &ds.targets, false);
     }
     let of = ds.targets.len();
     for (at, &l) in ds.targets.iter().enumerate() {

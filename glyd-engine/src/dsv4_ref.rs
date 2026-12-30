@@ -680,7 +680,7 @@ pub fn random(out: &Path, real: Option<(usize, usize)>) -> Result<()> {
 }
 
 /// The DSpark drafter `random_dspark` gives the small model (`SMALL_CONFIG` with it): two draft layers (the model's with the window alone and its experts), main_x of
-/// the inputs of layers 2 to 4, a Markov head of rank 32, a block of 8 (its anchor and 7 drafts: a round's most).
+/// what layers 2 to 4 leave (the model's last among them, as in the releases), a Markov head of rank 32, a block of 8 (its anchor and 7 drafts: a round's most).
 const DSPARK_KEYS: &str = r#""num_nextn_predict_layers": 2, "n_mtp_layers": 2, "dspark_block_size": 8, "dspark_noise_token_id": 4095, "dspark_target_layer_ids": [2, 3, 4], "dspark_markov_rank": 32"#;
 
 /// `random`'s small model with a DSpark drafter (`DSPARK_KEYS`; the draftcheck case deepseek-v4): the model's tensors `random`'s to the bit, then its drafter's under

@@ -879,7 +879,7 @@ mod drafters {
     /// The head's own lowering: its front the block's, its context main_x of the taps (to FP8, main_proj, main_norm, to FP8) then each layer's own key product
     /// and key operation, each layer a compressed attention of the window alone and its experts, its collapse the model's into its own final norm; every
     /// matrix and small tensor an operation names is one of its plan's, every tensor of the plan one the description names, the model's embedding and LM head
-    /// not loaded again; the model's taps before each target layer's attention, after its n-gram block where it has one.
+    /// not loaded again; the model's taps before each target layer's attention, after its n-gram block where it has one, or (`DSpark::after`) after the layer.
     fn holds(d: &Described, layers: usize, block: usize, rank: usize, targets: &[usize]) {
         let (h, m) = lowered(d);
         let Op::MtpIn { front: MtpFront::Block { block: b, noise, markov, rank: r }, norm_embed, norm_hidden } = h.desc.first else {
@@ -927,11 +927,17 @@ mod drafters {
                 assert!(names.contains(t), "{t}");
             }
         }
-        // the model's taps: at each target layer's input, the k-th in its place
+        // the model's taps: at each target layer's input or after its last operation on the streams, the k-th in its place
+        let after = d.desc.mtp[0].dspark.as_ref().unwrap().after;
         assert_eq!(m.width(Slot::Blk), targets.len() * m.hidden);
         for (k, &l) in targets.iter().enumerate() {
             let at = m.layers[l].iter().position(|op| matches!(op, Op::Tap { .. })).unwrap();
             assert!(matches!(m.layers[l][at], Op::Tap { at: a, of, mixed: false } if a == k && of == targets.len()));
+            if after {
+                assert!(matches!(m.layers[l][at - 1], Op::StreamsPost { .. }), "layer {l}");
+                assert!(matches!(m.layers[l][at + 1..], [] | [Op::StreamsHead { .. }]), "layer {l}");
+                continue;
+            }
             assert!(matches!(m.layers[l][at + 1], Op::StreamsPre { .. }), "layer {l}");
             assert!(
                 m.layers[l][..at]
@@ -941,6 +947,16 @@ mod drafters {
             );
         }
         assert_eq!(m.layers.iter().flatten().filter(|op| matches!(op, Op::Tap { .. })).count(), targets.len());
+        // the taps are read beside the model and change nothing in it: without them its layers are the plain model's, operation for operation, so that a reply
+        // is the model's own wherever the drafter reads
+        let plain = Lowered::of(d, vec![1], 4096, &VO).unwrap_or_else(|e| panic!("{}", e.msg)).desc;
+        assert_eq!(m.layers.len(), plain.layers.len());
+        for (l, (tapped, plain)) in m.layers.iter().zip(&plain.layers).enumerate() {
+            let rest: Vec<String> = tapped.iter().filter(|op| !matches!(op, Op::Tap { .. })).map(|op| format!("{op:?}")).collect();
+            assert_eq!(rest, plain.iter().map(|op| format!("{op:?}")).collect::<Vec<_>>(), "layer {l}");
+        }
+        // (and a tap writes the drafter's slot alone, which no operation of the model reads)
+        assert!(!plain.layers.iter().flatten().any(|op| format!("{op:?}").contains("Blk")));
     }
 
     /// DeepSeek-V4.1's tiny config's drafter (one draft layer, a block of 5, Markov rank 32, targets 3 to 5: layer 4 with an n-gram block before it).
@@ -948,6 +964,7 @@ mod drafters {
     fn v41s_dspark_drafter_lowers_to_a_block_head() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deepseek_v41_tiny_config.json");
         let d = crate::runtime::describe::describe(&serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+        assert!(!d.desc.mtp[0].dspark.as_ref().unwrap().after, "the release reads its target layers' inputs");
         holds(&d, 1, 5, 32, &[3, 4, 5]);
         let (h, m) = lowered(&d);
         // (lagged mHC's: no hyper-head of its own; the n-gram block of layer 4 before its tap)
@@ -960,6 +977,7 @@ mod drafters {
     #[test]
     fn v4s_dspark_drafter_lowers_to_a_block_head() {
         let d = crate::runtime::describe::describe(&serde_json::from_str(&crate::dsv4_ref::dspark_config()).unwrap()).unwrap();
+        assert!(d.desc.mtp[0].dspark.as_ref().unwrap().after, "the release reads what its target layers leave");
         holds(&d, 2, 8, 32, &[2, 3, 4]);
         let (h, _) = lowered(&d);
         let Some(Op::StreamsHead { mix: HeadMix::Weighted(w), .. }) = h.desc.layers[1].last() else { panic!("{:?}", h.desc.layers[1].last()) };
