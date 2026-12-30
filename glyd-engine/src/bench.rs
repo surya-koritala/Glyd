@@ -2027,8 +2027,6 @@ mod tests {
         stats(&r)
     }
 
-    /// --draft-compare's speedup: each load's median decode tokens/s a user with drafting over the same load's without, a load measured only one way or
-    /// at no speed without left with none.
     /// The server a bench starts has a key of the run's own, in its environment and not in its words, and the bench's client sends it: a program that stands in for `serve`
     /// answers no one without it, and says what it was started with.
     #[cfg(unix)]
@@ -2071,6 +2069,8 @@ mod tests {
         assert!(!seen.lock().unwrap().concat().contains("the-persons"));
     }
 
+    /// --draft-compare's speedup: each load's median decode tokens/s a user with drafting over the same load's without, a load measured only one way or
+    /// at no speed without left with none.
     #[test]
     fn a_draft_comparison_is_each_loads_decode_with_over_without() {
         let cell = |p: &str, c: u64, d: f64| json!({"prompt": p, "conc": c, "decode_tps_per_user": {"median": d}});

@@ -505,16 +505,34 @@ fn had(file: &crate::config::File, model: &str, key: &str) -> Option<String> {
     })
 }
 
-/// `--undo`: the model's section as it was before `glyd tune` wrote to it.
-fn undo(model: &str) -> Result<(), String> {
-    let path = Record::path(model);
-    let Ok(text) = std::fs::read_to_string(&path) else { return Err(format!("glyd tune has written nothing for {model}: there is nothing to take back")) };
-    let r: Record = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", crate::os::tilde(&path)))?;
-    for (key, value) in &r.before {
-        crate::config::set_in(&r.file, Some(&r.section), key, value.as_deref())?;
+/// The keys of a model's section that `keys` writes, and so the ones that `--undo` takes back.
+const WRITES: [&str; 4] = ["level", "context", "no_draft", "users"];
+
+/// What `--undo` takes back of the record `text`, for `model` in the config file at `path`: each key and its value before. The record is a file that other programs can write to: a
+/// key that `glyd tune` does not write is left out, and a section that is not the model's, or another file, is refused.
+fn taken_back(text: &str, model: &str, path: &std::path::Path) -> Result<(String, Vec<(&'static str, Option<String>)>), String> {
+    let r: Record = serde_json::from_str(text).map_err(|e| format!("what glyd tune noted of {model} cannot be read: {e}"))?;
+    if r.file != path {
+        return Err(format!("glyd tune wrote for {model} to another config file: name it with --config"));
     }
-    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", crate::os::tilde(&path)))?;
-    println!("Taken back: {model} starts as it did before glyd tune ({}).", crate::os::tilde(&r.file));
+    if crate::config::ident(&r.section).0 != crate::config::ident(model).0 {
+        return Err(format!("what glyd tune noted of {model} names the section of another model: nothing is changed"));
+    }
+    let of = |k: &'static str| r.before.iter().find(|(name, _)| name == k).map(|(_, v)| (k, v.clone()));
+    Ok((r.section.clone(), WRITES.into_iter().filter_map(of).collect()))
+}
+
+/// `--undo`: the model's section of the config file at `path` as it was before `glyd tune` wrote to it.
+fn undo(model: &str, path: Option<&std::path::Path>) -> Result<(), String> {
+    let path = path.ok_or("the config file is none (--config, GLYD_CONFIG): there is nothing to take back")?;
+    let record = Record::path(model);
+    let Ok(text) = std::fs::read_to_string(&record) else { return Err(format!("glyd tune has written nothing for {model}: there is nothing to take back")) };
+    let (section, before) = taken_back(&text, model, path)?;
+    for (key, value) in &before {
+        crate::config::set_in(path, Some(&section), key, value.as_deref())?;
+    }
+    std::fs::remove_file(&record).map_err(|e| format!("{}: {e}", crate::os::tilde(&record)))?;
+    println!("Taken back: {model} starts as it did before glyd tune ({}).", crate::os::tilde(path));
     Ok(())
 }
 
@@ -649,7 +667,7 @@ fn keys(c: &Candidate, now: &Candidate) -> Vec<(&'static str, String)> {
 
 /// `glyd tune MODEL [--for chat|code|many] [--users N] [--minutes N] [--yes] [--json]`. The exit status.
 pub fn cmd(a: &crate::args::Args) -> i32 {
-    match tune(a) {
+    match tune(a, crate::code::not_for_the_agent()) {
         Ok(status) => status,
         Err(r) => {
             crate::ui::Ui::new().refuse(&r);
@@ -658,9 +676,14 @@ pub fn cmd(a: &crate::args::Args) -> i32 {
     }
 }
 
-fn tune(a: &crate::args::Args) -> Result<i32, crate::ui::Refusal> {
+/// `not_here`: why this shell may not change Glyd's settings, where it may not (a coding agent's: `code::not_for_the_agent`). It is looked at before anything else is: no model makes way,
+/// and nothing is written or taken back.
+fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::ui::Refusal> {
     use crate::args::Args;
     use crate::ui::Refusal;
+    if let Some(why) = not_here {
+        return Err(Refusal::new(why, ""));
+    }
     let bad = |e: String| Refusal::new(e, "glyd tune MODEL [--for chat|code|many] [--minutes N]");
     let given = a.need(1, "MODEL").map_err(|e| bad(e.msg))?.to_string();
     let users: usize = a.num("users", 0usize).map_err(|e| bad(e.msg))?;
@@ -671,7 +694,8 @@ fn tune(a: &crate::args::Args) -> Result<i32, crate::ui::Refusal> {
         (other, _) => return Err(bad(format!("--for {other}: chat, code or many (with --users N)"))),
     };
     if a.has("undo") {
-        return undo(&given).map(|()| 0).map_err(bad);
+        let path = crate::config::path_of(a.flag("config"));
+        return undo(&given, path.as_deref()).map(|()| 0).map_err(bad);
     }
     let minutes: f64 = a.num("minutes", 4.0).map_err(|e| bad(e.msg))?;
     if !(minutes > 0.0 && minutes <= 120.0) {
@@ -1001,6 +1025,34 @@ mod tests {
         let mut b = Two(vec![]);
         let (came, _) = run(&all[..2], 600.0, &mut b, &mut |_| {});
         assert_eq!((b.0, came), (vec![96, 200], vec![Came::Speeds(vec![96.0]), Came::Speeds(vec![200.0; 2])]));
+    }
+
+    /// In a coding agent's shell nothing is tried, written or taken back, whatever is asked: the reason comes before the model is looked for (there is none of this name).
+    #[test]
+    fn the_agents_shell_is_refused_first() {
+        for more in [&["--undo"][..], &["--yes"], &[], &["--minutes", "none"]] {
+            let words = ["tune", "no/such-model"].iter().chain(more).map(|w| w.to_string());
+            let r = tune(&crate::args::Args::from(words), Some("the person's to change".into())).unwrap_err();
+            assert_eq!(r.what, "the person's to change", "{more:?}");
+        }
+    }
+
+    /// `--undo` puts back the keys that `glyd tune` writes and no other that a record names, in the model's own section of the file that is read.
+    #[test]
+    fn a_record_takes_back_no_more_than_was_written() {
+        let path = std::path::Path::new("/c/config.toml");
+        let note = |file: &str, section: &str| {
+            let before = r#"[["context", "8192"], ["host", "0.0.0.0"], ["insecure_no_auth", "true"], ["level", null], ["no_draft", "true"]]"#;
+            format!(r#"{{"model": "a/x", "file": "{file}", "section": "{section}", "before": {before}}}"#)
+        };
+        let (section, keys) = taken_back(&note("/c/config.toml", "a/x"), "a/x", path).unwrap();
+        assert_eq!((section.as_str(), keys), ("a/x", vec![("level", None), ("context", Some("8192".into())), ("no_draft", Some("true".into()))]));
+        assert!(taken_back(&note("/c/config.toml", "a/y"), "a/x", path).unwrap_err().contains("another model"));
+        assert!(taken_back(&note("/etc/other.toml", "a/x"), "a/x", path).unwrap_err().contains("another config file"));
+        assert!(taken_back("{}", "a/x", path).is_err());
+        // (it takes back every key that is written)
+        let all = [cand(held(17_280, false)), cand(Held { users: 8, ..held(17_280, true) })];
+        assert_eq!(super::keys(&all[1], &all[0]).iter().map(|k| k.0).collect::<Vec<_>>(), WRITES);
     }
 
     /// A setup's server has what restricts the person's and what its speed hangs on, by the flags' own names, and nothing of who may reach it.
