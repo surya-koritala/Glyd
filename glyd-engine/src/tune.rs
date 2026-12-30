@@ -568,7 +568,7 @@ impl Place {
 }
 
 /// What the config file had where a setup was written, kept so that it can be put back (`--undo`), and what was written and where it was measured.
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Record {
     model: String,
     file: std::path::PathBuf,
@@ -831,7 +831,7 @@ fn last_words(said: &str) -> String {
 
 /// The settings that make `c` of the setup in use, `now`, each as `glyd config set` takes it: no more than it takes, as what is written holds from then on whatever else changes.
 /// `alone`: what would load with `c`'s drafting and places and nothing else written; None where that is not known. The level and the chat length are written where it is another.
-fn keys(c: &Candidate, now: &Candidate, alone: Option<&Held>) -> Vec<(&'static str, String)> {
+fn keys(c: &Candidate, now: &Candidate, alone: Option<&Held>) -> Keys {
     let mut of = Vec::new();
     if alone.is_none_or(|h| h.level != c.held.level) {
         of.push(("level", c.held.level.clone()));
@@ -846,6 +846,34 @@ fn keys(c: &Candidate, now: &Candidate, alone: Option<&Held>) -> Vec<(&'static s
         of.push(("users", c.held.users.to_string()));
     }
     of
+}
+
+/// What a choice writes: each key and its value.
+type Keys = Vec<(&'static str, String)>;
+
+/// The question `q` put by `put`, which gives back the line typed, under what each choice sets (`lists`). The setup taken.
+fn ask(q: &str, choice: &Choice, lists: &[(usize, Keys)], put: &mut dyn FnMut(&str) -> String) -> Option<usize> {
+    let sets =
+        |(n, (_, l)): (usize, &(usize, Keys))| format!("{} sets {}.\n", n + 1, l.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
+    let words: String = lists.iter().enumerate().map(sets).collect();
+    answer(&put(&format!("{words}{q}")), choice)
+}
+
+/// Writes `mine`, and no more, into the section `section` of the config file at `path`, after `keep` has noted what was there. `then`: the file's text as it was read at the start (None:
+/// there was none); where it is another by now, nothing is written or noted, as what was found, and what the person was shown, is of the file as it was.
+fn write_down(
+    path: &std::path::Path,
+    then: Option<&str>,
+    section: &str,
+    mine: &Keys,
+    by: By,
+    keep: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    if std::fs::read_to_string(path).ok().as_deref() != then {
+        return Err("Your settings file changed meanwhile; nothing was written. Run it again.".into());
+    }
+    keep()?;
+    mine.iter().try_for_each(|(key, value)| crate::config::set_in(path, Some(section), key, Some(value), by))
 }
 
 /// `glyd tune MODEL [--for chat|code|many] [--users N] [--minutes N] [--yes] [--json]`. The exit status.
@@ -886,6 +914,9 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     }
     // (what `glyd serve` would start the model with: the environment's settings and the config file's, the model's own section over the others)
     let env = |k: &str| std::env::var(k).ok();
+    // (its text first: a change from here on is one that what is found does not know of)
+    let path = crate::config::path_of(a.flag("config"));
+    let text_then = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
     let file = crate::config::File::load(a, &env).map_err(bad)?;
     let mut flags = a.flags.clone();
     flags.retain(|(k, _)| !matches!(k.as_str(), "for" | "users" | "minutes" | "yes" | "json" | "config"));
@@ -953,49 +984,47 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
         print!("{}", text(all, &came, to, &choice));
     }
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let first = choice.takes().first().copied();
-    let writes = |i: usize| {
-        let alone = planned(&fit.pos[1], &base, &Setup { context: set, ..all[i].setup.clone() }).ok();
-        keys(&all[i], &all[0], alone.as_ref())
-    };
+    // (what each choice writes, worked out once: what is shown is what is written)
+    let lists: Vec<(usize, Keys)> = (choice.takes().into_iter())
+        .map(|i| {
+            let alone = planned(&fit.pos[1], &base, &Setup { context: set, ..all[i].setup.clone() }).ok();
+            (i, keys(&all[i], &all[0], alone.as_ref()))
+        })
+        .collect();
     let took = match question(&choice) {
         None => None,
         Some(_) if a.has("yes") => answer("", &choice),
         Some(_) if a.has("json") || !terminal => None,
-        Some(q) => {
-            // (what number 1 changes in the settings, before the yes to it)
-            if let Some(i) = first {
-                eprintln!("1 sets {}.", writes(i).iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
-            }
-            eprint!("{q}");
+        Some(q) => ask(&q, &choice, &lists, &mut |words| {
+            eprint!("{words}");
             let mut line = String::new();
             let read = std::io::stdin().read_line(&mut line).unwrap_or(0);
-            answer(if read == 0 { "n" } else { &line }, &choice)
-        }
+            if read == 0 {
+                "n".into()
+            } else {
+                line
+            }
+        }),
     };
-    let Some((i, c)) = took.map(|i| (i, &all[i])) else { return Ok(0) };
-    let Some(path) = crate::config::path_of(a.flag("config")) else {
+    let Some((i, mine)) = took.and_then(|i| lists.iter().find(|l| l.0 == i)) else { return Ok(0) };
+    let Some(path) = path else {
         return Err(Refusal::new("the config file is none (--config, GLYD_CONFIG): there is none to write", "Leave it out, or name a file"));
     };
     // (the section that is the model's already, else one by the name it was given)
     let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
-    let mine = writes(i);
     let record = Record {
         model: given.clone(),
         file: path.clone(),
-        section,
+        section: section.clone(),
         before: mine.iter().map(|(k, _)| (k.to_string(), had(&file, &given, k))).collect(),
         wrote: mine.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
         found: Place::here(&card, &crate::plan::last_files(&fit.pos[1], &all[0].held.level, &card).unwrap_or_default()),
         told: None,
     };
-    let record = record.keep().map_err(bad)?;
     // (a person's word only where they were shown these lines and said yes to them at a terminal)
-    let by = if terminal && !a.has("yes") && Some(i) == first { By::Person } else { By::Asked };
-    for (key, value) in &mine {
-        crate::config::set_in(&path, Some(&record.section), key, Some(value), by).map_err(bad)?;
-    }
-    println!("Written for {given}: {}, in {}. To take it back: glyd tune {given} --undo", named(i, all), crate::os::tilde(&path));
+    let by = if terminal && !a.has("yes") { By::Person } else { By::Asked };
+    write_down(&path, text_then.as_deref(), &section, mine, by, &mut || record.clone().keep().map(|_| ())).map_err(|e| Refusal::new(e, ""))?;
+    println!("Written for {given}: {}, in {}. To take it back: glyd tune {given} --undo", named(*i, all), crate::os::tilde(&path));
     if !freed.0.is_empty() {
         println!("The background service takes it up when it starts again: glyd service restart");
     }
@@ -1387,6 +1416,46 @@ mod tests {
         r.told = Some(here.clone());
         assert_eq!(r.elsewhere(&here, &file("8192")), None);
         assert!(r.elsewhere(&Place { glyd: "2".into(), ..here }, &file("8192")).unwrap().contains("another version of Glyd (1, now 2)"));
+    }
+
+    /// What each choice sets is shown before the question, and that very list is written; where the file changes between the question and the answer, nothing is.
+    #[test]
+    fn a_yes_writes_what_was_shown_or_nothing() {
+        let dir = std::env::temp_dir().join(format!("glyd-tune-{}-{}", std::process::id(), crate::service::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let choice = Choice { best: Some(1), longer: Some(2), ..Choice::default() };
+        let lists: Vec<(usize, Keys)> = vec![(1, vec![("no_draft", "false".into())]), (2, vec![("context", "31040".into()), ("users", "4".into())])];
+        let q = question(&choice).unwrap();
+        let start = "[model.\"a/x\"]\nno_draft = true\n";
+        // (`meanwhile`: the file as another program leaves it while the person reads the question)
+        let go = |line: &str, meanwhile: Option<&str>| {
+            std::fs::write(&path, start).unwrap();
+            let (then, mut shown, mut noted) = (std::fs::read_to_string(&path).ok(), String::new(), 0);
+            let took = ask(&q, &choice, &lists, &mut |words| {
+                shown = words.to_string();
+                meanwhile.iter().for_each(|t| std::fs::write(&path, t).unwrap());
+                line.to_string()
+            });
+            let mine = &lists.iter().find(|l| Some(l.0) == took).unwrap().1;
+            let done = write_down(&path, then.as_deref(), "a/x", mine, By::Asked, &mut || {
+                noted += 1;
+                Ok(())
+            });
+            (shown, done, noted, std::fs::read_to_string(&path).unwrap())
+        };
+        let (shown, done, noted, text) = go("2\n", None);
+        assert_eq!(shown, format!("1 sets no_draft = false.\n2 sets context = 31040, users = 4.\n{q}"));
+        assert_eq!((done, noted), (Ok(()), 1));
+        let f = crate::config::File::parse(&text, &path).unwrap();
+        assert_eq!(["context", "users", "no_draft", "level"].map(|k| had(&f, "a/x", k)), [Some("31040".into()), Some("4".into()), Some("true".into()), None]);
+        let changed = "[model.\"a/x\"]\nno_draft = true\nusers = 1\n";
+        let (_, done, noted, text) = go("y\n", Some(changed));
+        assert_eq!(done, Err("Your settings file changed meanwhile; nothing was written. Run it again.".into()));
+        assert_eq!((noted, text.as_str()), (0, changed));
+        // (nor where there was no file and there is one now)
+        assert!(write_down(&path, None, "a/x", &lists[0].1, By::Asked, &mut || Ok(())).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What is written is noted with what was there before, and `--undo`'s values are the file's own.
