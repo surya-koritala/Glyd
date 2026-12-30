@@ -42,12 +42,14 @@ struct Tile {
     copy: u32,
     cluster: u32,
 }
-const TILES: [Tile; 5] = [
+const TILES: [Tile; 7] = [
     Tile { rows: 128, outputs: OUTPUTS, copy: 128, cluster: 1 },
     Tile { rows: 160, outputs: OUTPUTS, copy: 160, cluster: 1 },
     Tile { rows: 176, outputs: OUTPUTS, copy: 88, cluster: 2 },
     Tile { rows: 256, outputs: OUTPUTS / 2, copy: 128, cluster: 1 },
     Tile { rows: 256, outputs: OUTPUTS / 2, copy: 128, cluster: 2 },
+    Tile { rows: 192, outputs: OUTPUTS / 2, copy: 96, cluster: 1 },
+    Tile { rows: 192, outputs: OUTPUTS / 2, copy: 96, cluster: 2 },
 ];
 
 /// The tall tile among them (kernels/dense_hopper.cu, `TALL`): the weights a block makes serve twice the rows. The lossless layout has none.
@@ -55,6 +57,33 @@ const TALL: usize = 3;
 
 /// The same tile by pairs of blocks that read their rows from memory together, half of them each.
 const PAIRS: usize = 4;
+
+/// Those two of 192 rows, in their place for a pass of no more (`cut`): a tile costs its whole time however few rows it holds, and a step of 129 to 192 rows is filled up to 192. Such a pass has the bits it has in the tile of
+/// 256, for as many blocks cut the matrix at the same columns. A step of 192 rows of a model of 30 billion weights, at four and six bits, took 36.0 ms with them and 41.3 without,
+/// and at five bits 37.2 and 41.2 (H100 PCIe, 2026-12-30).
+const TALL_192: usize = 5;
+const PAIRS_192: usize = 6;
+
+/// The layouts, as `SHARED`'s, whose passes take them: those that were timed. A development build's GLYD_ENGINE_TILE_192=1: all, 0: none.
+const TIMED_192: [bool; 4] = [true, true, true, false];
+
+/// `TIMED_192`, or what GLYD_ENGINE_TILE_192 names in its place.
+fn cuts(word: Option<&str>) -> [bool; 4] {
+    match word {
+        Some("0") => [false; 4],
+        Some("1") => [true; 4],
+        _ => TIMED_192,
+    }
+}
+
+/// The tile that a pass of `m` rows takes in the place of tile `i`, in a layout that has the ones of 192 rows.
+fn cut(i: usize, m: usize) -> usize {
+    match i {
+        TALL if m <= TILES[TALL_192].rows => TALL_192,
+        PAIRS if m <= TILES[PAIRS_192].rows => PAIRS_192,
+        i => i,
+    }
+}
 
 /// The most inputs of a pass, rows by columns, that they read: about as many as the GPU's second-level cache holds. Of 23.6 million (3,840 x 15,360 at 1,536 rows, exact four bits) they were the faster, of 31.5 the tile of 176,
 /// which reads them half as often. (H100 PCIe, 2026-12-26: 81 products at 177 to 2,048 rows, a launch alone.)
@@ -90,10 +119,10 @@ pub const HEAD_ROWS: usize = TILES[0].rows;
 
 /// A block's shared memory by layout (four, five and six bits, the exact four) and tile (the kernels' assertions hold them to these).
 const SHARED: [[u32; TILES.len()]; 4] = [
-    [194_816, 201_984, 218_368, 218_368, 218_368],
-    [205_056, 210_176, 226_560, 222_464, 222_464],
-    [215_296, 218_368, 198_912, 226_560, 226_560],
-    [194_816, 201_984, 218_368, 218_368, 218_368],
+    [194_816, 201_984, 218_368, 218_368, 218_368, 169_216, 169_216],
+    [205_056, 210_176, 226_560, 222_464, 222_464, 173_312, 173_312],
+    [215_296, 218_368, 198_912, 226_560, 226_560, 177_408, 177_408],
+    [194_816, 201_984, 218_368, 218_368, 218_368, 169_216, 169_216],
 ];
 
 /// The product of a step's 17 to `STEP_ROWS` rows (kernels/dense_hopper.cu, `STEP_ROWS`): its rows, and a block's shared memory as `SHARED`'s layouts. Its blocks have `THREADS` threads and `OUTPUTS` outputs, one a processor.
@@ -502,9 +531,11 @@ pub struct DenseHopper {
     blocks: [u32; TILES.len()],
     /// How many of the tiles a product is made of, the first of them: all, or without the pairs of tall ones (a development build's GLYD_ENGINE_MANY_ROWS=alone) or without any tall one (=wide).
     kinds: usize,
+    /// Whether a pass of up to 192 rows takes the tall tiles of so many (`cut`), by the layout, as `SHARED`'s.
+    cuts: [bool; 4],
     /// Where the scales lie, first byte and end, of the matrices in four, five and six bits that these kernels have room for (`read_scales`), in the order of their places.
     roomy: Vec<(u64, u64)>,
-    /// The one tile that every product of the block layouts is made of (a development build's GLYD_ENGINE_MANY_ROWS=128, 160, 176, 256 or pairs), to time each beside the one `tile` picks.
+    /// The one tile that every product of the block layouts is made of (a development build's GLYD_ENGINE_MANY_ROWS=128, 160, 176, 192, 256, pairs or pairs-192), to time each beside the one `tile` picks.
     only: Option<usize>,
 }
 
@@ -739,10 +770,10 @@ impl DenseHopper {
             return Ok(None);
         }
         let kernels = [
-            kernels!(dev, manyrows128l4, manyrows160l4, manyrows176l4, manyrows256l4, manyrows256pl4),
-            kernels!(dev, manyrows128l5, manyrows160l5, manyrows176l5, manyrows256l5, manyrows256pl5),
-            kernels!(dev, manyrows128l6, manyrows160l6, manyrows176l6, manyrows256l6, manyrows256pl6),
-            kernels!(dev, manyrows128l4h, manyrows160l4h, manyrows176l4h, manyrows256l4h, manyrows256pl4h),
+            kernels!(dev, manyrows128l4, manyrows160l4, manyrows176l4, manyrows256l4, manyrows256pl4, manyrows192l4, manyrows192pl4),
+            kernels!(dev, manyrows128l5, manyrows160l5, manyrows176l5, manyrows256l5, manyrows256pl5, manyrows192l5, manyrows192pl5),
+            kernels!(dev, manyrows128l6, manyrows160l6, manyrows176l6, manyrows256l6, manyrows256pl6, manyrows192l6, manyrows192pl6),
+            kernels!(dev, manyrows128l4h, manyrows160l4h, manyrows176l4h, manyrows256l4h, manyrows256pl4h, manyrows192l4h, manyrows192pl4h),
         ];
         let sms = dev.sms as u32;
         let mut blocks = TILES.each_ref().map(|t| sms / t.cluster * t.cluster);
@@ -762,6 +793,7 @@ impl DenseHopper {
         let many = crate::tune!("GLYD_ENGINE_MANY_ROWS");
         let only = match many.as_deref() {
             Some("pairs") => Some(PAIRS),
+            Some("pairs-192") => Some(PAIRS_192),
             word => word.and_then(|v| v.parse().ok()).and_then(|n: usize| TILES.iter().position(|t| t.rows == n)),
         };
         let kinds = match many.as_deref() {
@@ -836,6 +868,7 @@ impl DenseHopper {
             sms,
             blocks,
             kinds,
+            cuts: cuts(crate::tune!("GLYD_ENGINE_TILE_192").as_deref()),
             roomy: Vec::new(),
             only,
         }))
@@ -885,7 +918,14 @@ impl DenseHopper {
 
     /// The tile of a product of `m` rows by `w`, a matrix in block layout `l`.
     fn tile(&self, l: usize, w: &Pack, m: usize) -> usize {
-        self.only.unwrap_or_else(|| tile_in(l, w.rows as usize, w.cols as usize, m, self.kinds))
+        self.only.unwrap_or_else(|| {
+            let i = tile_in(l, w.rows as usize, w.cols as usize, m, self.kinds);
+            if self.cuts[l] {
+                cut(i, m)
+            } else {
+                i
+            }
+        })
     }
 
     /// The bytes of the workspace a product takes at most, where the blocks that share a tile add it up: two of a tile's sums a block, of the tile it ends and the one it begins (a step's tiles are smaller).
@@ -1202,12 +1242,30 @@ mod tests {
         }
     }
 
+    /// The tiles of 192 rows stand in for the tall ones alone, for the passes they hold; and a step of 192 rows by a large model's matrices is one tile of theirs.
+    #[test]
+    fn the_tiles_of_192_rows_take_what_they_hold() {
+        for i in 0..TILES.len() {
+            for m in FROM..=512 {
+                let own = [TALL, PAIRS].contains(&i) && m <= 192;
+                assert_eq!(cut(i, m), if own { i + 2 } else { i }, "tile {i}, {m} rows");
+                assert!(!own || TILES[i + 2].cluster == TILES[i].cluster && TILES[i + 2].outputs == TILES[i].outputs);
+            }
+        }
+        assert_eq!([None, Some("0"), Some("1")].map(cuts), [[true, true, true, false], [false; 4], [true; 4]]);
+        for (rows, cols) in [(39_936, 6_656), (6_656, 19_968)] {
+            for l in 0..SHARED.len() {
+                assert_eq!([177, 192, 193, 256].map(|m| cut(tile_in(l, rows, cols, m, TILES.len()), m)), [PAIRS_192, PAIRS_192, PAIRS, PAIRS]);
+            }
+        }
+    }
+
     /// What the kernels' source says of a block's shared memory: `most` stages or as many as fit, each the rows' values and the weights of its row blocks; the turned sums, which are of as many bytes whichever way a tile lies;
     /// and the barriers.
     #[test]
     fn a_tiles_shared_memory_is_its_sources() {
         for (l, bits) in [4, 5, 6, 4].into_iter().enumerate() {
-            for (i, (t, most)) in TILES.iter().zip([5, 4, 4, 4, 4]).enumerate() {
+            for (i, (t, most)) in TILES.iter().zip([5, 4, 4, 4, 4, 4, 4]).enumerate() {
                 let slot = (t.rows * 128 + t.outputs / 64 * (4 * 128 * bits + 256)).next_multiple_of(1024);
                 let rest = 1024 + 2 * t.rows * t.outputs + 256;
                 assert_eq!(SHARED[l][i] as usize, rest + slot * most.min((227 * 1024 - rest) / slot), "{} rows, {bits} bits", t.rows);
@@ -1443,7 +1501,7 @@ mod tests {
                 .all(|of| !of.is_empty() && of.iter().enumerate().all(|(k, &(me, first, fin))| me == first + k as i64 && fin == first + of.len() as i64 - 1))
     }
 
-    /// The tiles dealt out whole and their rest, and the runs, at every tile, on both of the class's GPUs: 560 products. And which of a prompt's products are dealt out.
+    /// The tiles dealt out whole and their rest, and the runs, at every tile, on both of the class's GPUs: 784 products. And which of a prompt's products are dealt out.
     #[test]
     fn every_stage_of_a_dealt_product_is_done_once() {
         let mut seen = [0; 2];
@@ -1466,7 +1524,7 @@ mod tests {
                 }
             }
         }
-        assert!(seen[0] + seen[1] == 560 && seen[1] > 200, "{seen:?}");
+        assert!(seen[0] + seen[1] == 784 && seen[1] > 200, "{seen:?}");
         // (tiles, groups of rows, clusters) one group; fewer tiles than clusters; a rest of a tenth that joins the only round, so that all of them are cut; one a little larger
         assert_eq!([(240, 1, 114), (48, 6, 57), (62, 2, 57), (64, 2, 57), (960, 4, 114)].map(|(t, b, n)| dealt(t, b, n, 60)), [false, false, true, true, true]);
         assert_eq!([(114, 114), (120, 114), (240, 114), (960, 114)].map(|(t, n)| rounds(t, n)), [1, 0, 2, 8]);
