@@ -151,17 +151,19 @@ pub(crate) fn api_key() -> Option<String> {
     ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| std::env::var(k).ok()).filter(|k| !k.is_empty())
 }
 
-/// The key that "Let other computers use it" made (src/service/share.rs): the service has it where it listens for others, and this account's programs where they ask it.
-pub(crate) fn shared_key() -> Option<String> {
-    key_kept(&shared_key_path())
-}
-
+/// Where the key is that "Let other computers use it" made (src/service/share.rs).
 pub(crate) fn shared_key_path() -> PathBuf {
     state_dir().join("network.key")
 }
 
-fn key_kept(at: &Path) -> Option<String> {
-    std::fs::read_to_string(at).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+/// The key in the file `at`. None: there is no such file. Err: there is one that cannot be read, or has none in it.
+fn key_kept(at: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(at) {
+        Ok(k) if k.trim().is_empty() => Err(format!("{} is empty", crate::os::tilde(at))),
+        Ok(k) => Ok(Some(k.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", crate::os::tilde(at))),
+    }
 }
 
 /// Writes it for this account alone, in the place of another.
@@ -179,11 +181,6 @@ fn keep_key(at: &Path, key: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&made);
     }
     done
-}
-
-/// The key that this account's programs send to a server of its own: the one of the environment, else the one above.
-pub(crate) fn key_to_send() -> Option<String> {
-    api_key().or_else(shared_key)
 }
 
 fn key_ok(key: &Option<String>, auth: Option<&str>) -> bool {
@@ -1512,8 +1509,7 @@ impl Launcher for Processes {
     fn seen(&self, port: u16) -> Option<Seen> {
         let mut s = proved_child(port).ok()?;
         let a = s.peer_addr().ok()?;
-        let (code, body) =
-            send_on(&mut s, a, "GET", "/v1/glyd/status", None, key_to_send().as_deref(), None, Instant::now() + Duration::from_millis(200)).ok()?;
+        let (code, body) = send_on(&mut s, a, "GET", "/v1/glyd/status", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(200)).ok()?;
         seen_of(&serde_json::from_str(&body).ok().filter(|_| code == 200)?)
     }
 
@@ -2692,7 +2688,7 @@ fn model_pressure(port: u16) -> Result<Option<serde_json::Value>, ()> {
     let mut s = proved_child(port).map_err(|_| ())?;
     let a = s.peer_addr().map_err(|_| ())?;
     let (code, body) =
-        send_on(&mut s, a, "GET", "/v1/glyd/info", None, key_to_send().as_deref(), None, Instant::now() + Duration::from_millis(500)).map_err(|_| ())?;
+        send_on(&mut s, a, "GET", "/v1/glyd/info", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(500)).map_err(|_| ())?;
     let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200).ok_or(())?;
     Ok(Some(v["memory"]["pressure"].clone()).filter(|p| p.is_object()))
 }
@@ -3237,6 +3233,8 @@ struct Server {
     conns: Arc<crate::server::conns::Conns>,
     /// The windows of `glyd code` that hold the service open, where it is that command's own.
     windows: std::sync::OnceLock<Arc<crate::code::Windows>>,
+    /// The way in for other computers, beside the address above (`share`).
+    door: share::Door,
 }
 
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
@@ -3267,6 +3265,7 @@ fn manage_route(method: &str, path: &str) -> bool {
                 | SETTINGS
                 | "/api/pull"
                 | "/api/create"
+                | share::DOOR
                 | "/api/copy"
         ) | ("DELETE", "/api/delete")
     )
@@ -3961,7 +3960,7 @@ impl Server {
     /// shares count it) and the key it matched, signed with this account's secret for that port and this request's id (`caller_value`), so that the model's
     /// server keeps its shares for each caller and not one for all (#1130).
     fn pass(&self, s: &mut Stream, req: &Request, port: u16) {
-        let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
+        let key = self.key_here().filter(|_| self.lets_in(req.header("authorization"))).map(|k| crate::ops::key_id(&k));
         let caller = s.peer_addr().ok().map(|a| caller_value(&self.secret, port, a.ip(), key, &answer_id(None), now_secs()));
         forward(s, req, port, caller.as_deref());
     }
@@ -3981,7 +3980,7 @@ impl Server {
         let mut asked = first.to_string().into_bytes();
         let cors = ANSWER_CORS.with(|c| c.borrow().clone());
         loop {
-            let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
+            let key = self.key_here().filter(|_| self.lets_in(req.header("authorization"))).map(|k| crate::ops::key_id(&k));
             let caller = s.peer_addr().ok().map(|a| caller_value(&self.secret, lease.port, a.ip(), key, &answer_id(None), now_secs()));
             let end = match send_up(&with_body(req, asked.clone()), lease.port, caller.as_deref()) {
                 Ok(mut up) => {
@@ -4064,13 +4063,70 @@ impl Server {
         }
     }
 
+    /// A connection that has come, answered on a thread of its own. `way`: it came in by the door for other computers (`share::Door`).
+    fn take(self: &Arc<Server>, s: TcpStream, tls: &Option<Arc<crate::server::tls::Tls>>, way: Option<share::Way>) {
+        let leaves = share::leaves(self, way);
+        at_once(&s);
+        // (a place among the service's connections and its address's share: past either, 503 at once and the connection let go)
+        let slot = match self.conns.admit(s.peer_addr().ok().map(|a| a.ip())) {
+            Ok(slot) => slot,
+            Err(why) => {
+                turn_away(s, tls.is_some(), why.words(), why.reason());
+                return;
+            }
+        };
+        let sv = self.clone();
+        let theirs_tls = tls.clone();
+        // (the socket goes to the thread through a cell, so that where no thread can be started it is still here to be answered; the place is given
+        // back after the socket has closed)
+        let cell = Arc::new(Mutex::new(Some(s)));
+        let theirs = cell.clone();
+        let started = spawn_connection(sv.port, move || {
+            let s = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+            share::THROUGH.set(way);
+            if let Some(s) = s.and_then(|s| tls_or_plain(s, theirs_tls.as_deref(), &sv.times)) {
+                sv.handle(s);
+            }
+            drop((slot, leaves));
+        });
+        // (the system gave no thread: the connection is refused, and the loop goes on)
+        if let Err(e) = started {
+            if let Some(s) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                turn_away(s, tls.is_some(), "the service has no thread to answer on now: try again", "threads");
+            }
+            eprintln!("glyd service: no thread for a connection ({e}): it was answered 503");
+        }
+    }
+
     fn handle(&self, s: Stream) {
         self.handle_on(s, true)
     }
 
+    /// Whether this connection is held to what this computer's own address is held to.
+    fn at_home(&self) -> bool {
+        self.local_only && share::THROUGH.get().is_none()
+    }
+
+    /// The key that this connection's requests need.
+    fn key_here(&self) -> Option<String> {
+        match share::THROUGH.get() {
+            Some(way) => self.door.key(way),
+            None => self.key.clone(),
+        }
+    }
+
+    /// Whether a request with `auth` is let in: at the door for other computers, by the key that it has now.
+    fn lets_in(&self, auth: Option<&str>) -> bool {
+        match share::THROUGH.get() {
+            Some(way) => self.door.key(way).is_some_and(|k| self.needs_no_key() || key_ok(&Some(k), auth)),
+            None => key_ok(&self.key, auth),
+        }
+    }
+
     /// One request on `s`; `first`: it is the connection's first, after which a challenge's answer may keep the connection for one request more (#1295).
     fn handle_on(&self, mut s: Stream, first: bool) {
-        let peer = s.peer_addr().ok().map(|a| a.ip());
+        // (whoever comes in by the door for others is another computer, whatever its address)
+        let peer = s.peer_addr().ok().map(|a| a.ip()).filter(|_| share::THROUGH.get().is_none());
         let req = match read_request(&mut s, &self.times) {
             Ok(r) => r,
             Err((code, why)) => return error(&mut s, code, &why),
@@ -4078,16 +4134,16 @@ impl Server {
         // (the request's id: its answer carries it, and the model's server is given it)
         answer_id(req.header("x-request-id"));
         let (origin, tls) = (req.header("origin").unwrap_or("").to_string(), s.is_tls());
-        ANSWER_CORS.with(|c| *c.borrow_mut() = crate::server::cors_headers(self.local_only, self.port, &origin, tls));
+        ANSWER_CORS.with(|c| *c.borrow_mut() = crate::server::cors_headers(self.at_home(), self.port, &origin, tls));
         let (path, query) = req.path.split_once('?').map_or((req.path.as_str(), ""), |(p, q)| (p, q));
         let path = path.to_string();
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
-        if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only, s.is_tls()) {
+        if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.at_home(), s.is_tls()) {
             return error_for(&mut s, &path, code, &why);
         }
         // (a browser's question before a page's request: answered as `glyd serve` answers it)
         if let Some(asked) = req.header("access-control-request-method").filter(|_| req.method == "OPTIONS" && !origin.is_empty()) {
-            return crate::server::preflight(&mut s, self.local_only, self.port, &origin, tls, asked, req.header("access-control-request-headers"));
+            return crate::server::preflight(&mut s, self.at_home(), self.port, &origin, tls, asked, req.header("access-control-request-headers"));
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
@@ -4101,7 +4157,7 @@ impl Server {
             || path == crate::server::GENERATE
             || not_served(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
-        if is_api && !key_ok(&self.key, req.header("authorization")) {
+        if is_api && !self.lets_in(req.header("authorization")) {
             // (in the words by which `glyd connect` knows a Glyd that has a key)
             return error_for(&mut s, &path, 401, &format!("an API key is needed: {} Authorization: Bearer KEY", crate::connect::KEY_REFUSAL));
         }
@@ -4160,6 +4216,7 @@ impl Server {
             ("GET" | "POST", "/ping") => respond(&mut s, 200, "application/json", "{\"status\":\"ok\",\"service\":\"glyd\"}"),
             // (vLLM's count of the requests being answered: the service's own, every model's)
             ("GET", "/load") => respond(&mut s, 200, "application/json", &format!("{{\"server_load\":{}}}", self.life.inflight())),
+            ("POST", share::DOOR) => self.asked_of_the_door(&mut s, &req.body),
             ("POST", "/abort_request") => self.abort(&mut s, &req, abort_all),
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
             // (the chat page of glyd serve, which asks /v1/models what there is to choose from: the default model first, else one that is loaded)
@@ -5132,7 +5189,9 @@ fn serve_with(
         times,
         conns,
         windows: std::sync::OnceLock::new(),
+        door: share::Door::default(),
     });
+    let _ = sv.door.of.set(Arc::downgrade(&sv));
     // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
     // like any other, unloaded when idle unless pinned)
     let first = sv.clone();
@@ -5158,35 +5217,7 @@ fn serve_with(
                     continue;
                 }
             };
-            at_once(&s);
-            // (a place among the service's connections and its address's share: past either, 503 at once and the connection let go)
-            let slot = match accept.conns.admit(s.peer_addr().ok().map(|a| a.ip())) {
-                Ok(slot) => slot,
-                Err(why) => {
-                    turn_away(s, tls.is_some(), why.words(), why.reason());
-                    continue;
-                }
-            };
-            let sv = accept.clone();
-            let theirs_tls = tls.clone();
-            // (the socket goes to the thread through a cell, so that where no thread can be started it is still here to be answered; the place is given
-            // back after the socket has closed)
-            let cell = Arc::new(Mutex::new(Some(s)));
-            let theirs = cell.clone();
-            let started = spawn_connection(sv.port, move || {
-                let s = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(s) = s.and_then(|s| tls_or_plain(s, theirs_tls.as_deref(), &sv.times)) {
-                    sv.handle(s);
-                }
-                drop(slot);
-            });
-            // (the system gave no thread: the connection is refused, and the loop goes on)
-            if let Err(e) = started {
-                if let Some(s) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    turn_away(s, tls.is_some(), "the service has no thread to answer on now: try again", "threads");
-                }
-                eprintln!("glyd service: no thread for a connection ({e}): it was answered 503");
-            }
+            accept.take(s, &tls, None);
         }
     });
     let reaper = sv.clone();
@@ -5276,7 +5307,7 @@ pub fn run(a: &Args) -> i32 {
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
     // (the checks of Host and Origin stay on for any address of this computer's own, a loopback one the user names included: an address that is not is the user's word to open it)
     let local_only = crate::server::is_loopback_addr(&host);
-    let key = api_key().or_else(|| if local_only { None } else { shared_key() });
+    let key = api_key();
     if let Some(why) = crate::server::bind_refusal(&host, key.is_some(), a.has("insecure-no-auth")) {
         eprintln!("glyd service: {why}");
         return 1;
@@ -5452,6 +5483,10 @@ pub fn run(a: &Args) -> i32 {
             "glyd service: Ollama's clients on this computer may pull, delete, create and copy models without the account's secret (--allow-unsigned-local): any program or user of this computer that reaches the port can; from another computer the secret is still needed"
         );
     }
+    // (Glyd Code's own service stays on this computer; the one of the background is the one that others may reach)
+    if !for_agent {
+        sv.keep_the_door();
+    }
     if for_agent {
         let windows = crate::code::Windows::new(stop.clone());
         let _ = sv.windows.set(windows.clone());
@@ -5531,7 +5566,7 @@ fn queue_options(a: &Args) -> Result<(Option<usize>, Option<Duration>), String> 
 
 fn service_key(a: &Args) -> Option<String> {
     let _ = a;
-    key_to_send()
+    api_key()
 }
 
 /// `glyd ps [--port N] [--json]`: what the service holds.
@@ -5814,7 +5849,7 @@ pub fn kv(a: &Args) -> i32 {
         eprintln!("glyd kv: this account has no secret yet (glyd service makes it); the KV files' routes are the account's own");
         return 1;
     };
-    match kv_send(port, &secret, key_to_send().as_deref(), path, &body) {
+    match kv_send(port, &secret, api_key().as_deref(), path, &body) {
         Ok((200, b)) => {
             let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
             let n = |k: &str| v[k].as_u64().unwrap_or(0);
@@ -6807,7 +6842,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
             std::thread::spawn(move || crate::code::open_the_page(&page));
         }
     }
-    let key = key_to_send();
+    let key = api_key();
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let one_shot = a.flag("prompt").map(str::to_string);
     let once = match one_shot.as_ref().map(|_| crate::cli::once_of(a)).transpose() {

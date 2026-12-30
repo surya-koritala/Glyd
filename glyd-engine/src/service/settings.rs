@@ -526,6 +526,20 @@ fn of_the_background(flag: &Flag) -> bool {
     matches!(flag.name, "host" | "port") || flag.name.starts_with("tls-")
 }
 
+/// What it opens to take the setting `key` out again while other computers can reach Glyd. None: it guards nothing there.
+fn guards(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "tls_cert" | "tls_key" => {
+            "Other computers can reach Glyd now. Without this, what they ask, the answers and the key itself go over the network for everybody on it to read."
+        }
+        "tls_client_ca" | "tls_client_auth" => "Other computers can reach Glyd now. Without this, a computer with no certificate gets as far as the key.",
+        "max_connections_per_address" | "max_body_bytes_per_address" | "max_body_bytes" | "max_concurrent_requests" | "max_in_flight" => {
+            "Other computers can reach Glyd now. Without your number, one of them may take as much as Glyd's default lets it."
+        }
+        _ => return None,
+    })
+}
+
 /// What holds where nothing sets `row`, in words. `agent`: in the service that `glyd code` starts.
 fn default_words(row: &Row, agent: bool) -> String {
     match row.key {
@@ -613,8 +627,8 @@ struct Change {
     next: String,
     /// What the person is told of it besides.
     more: String,
-    /// Whether it opens or keeps what the row says (`Row::asks`).
-    opens: bool,
+    /// What it opens or keeps (`Row::asks`, `guards`), where it does.
+    opens: Option<&'static str>,
 }
 
 impl Change {
@@ -680,7 +694,7 @@ impl Server {
             Some("remove") => self.remove(&v),
             Some("unload") => self.rest(&v),
             Some("own") => self.own_model(&v),
-            Some("share") => self.share(&v, &shared_key_path()),
+            Some("share") => self.share(&v),
             Some("try") => self.try_settings(&v),
             _ => Err(No { code: 400, why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults, share or try".into(), nearest: None }),
         };
@@ -978,17 +992,25 @@ impl Server {
                 next = spec.arg;
             }
         }
-        let opens = !row.asks.is_empty() && value.as_deref().is_some_and(|v| !matches!(v, "false" | "0" | ""));
+        let opens = match value.as_deref() {
+            Some("false" | "0" | "") | None => guards(row.key).filter(|_| self.by_hand().is_some() || self.shared()["on"] == true),
+            Some(_) => Some(row.asks).filter(|a| !a.is_empty()),
+        };
         Ok(Change { file, models: new, row, again, next, more, opens })
     }
 
     /// What the person is asked before `c` is saved, and the ways to save it.
     fn asked_of(&self, c: &Change, name: &str) -> Value {
         // (what opens Glyd to others, or keeps what people write, is said first; taken back, it needs no question)
-        let asks = if c.opens { format!("{} ", c.row.asks) } else { String::new() };
+        let asks = c.opens.map_or(String::new(), |o| format!("{o} "));
         let Some(key) = &c.again else {
             let words = format!("{asks}{}{}", c.holds(), c.more);
-            return json!({"ask": !asks.is_empty() || !c.more.is_empty(), "again": false, "words": words, "ways": [{"when": "after", "label": if asks.is_empty() { "Save" } else { "Turn it on" }}]});
+            let label = match c.opens {
+                Some(o) if o == c.row.asks => "Turn it on",
+                Some(_) => "Take it away",
+                None => "Save",
+            };
+            return json!({"ask": !asks.is_empty() || !c.more.is_empty(), "again": false, "words": words, "ways": [{"when": "after", "label": label}]});
         };
         // (a time that was measured here, or none)
         let took = self.pool.last_load(&c.next).map_or(String::new(), |t| format!(" That took {} last time.", seconds(t)));
@@ -1011,27 +1033,39 @@ impl Server {
     }
 
     /// Every setting that a screen shows and the file sets, back to its default: those of the model `v` names and those for all. Without `"yes": true` it says what would go.
-    fn all_back(&self, v: &Value) -> Result<Value, No> {
+    pub(super) fn all_back(&self, v: &Value) -> Result<Value, No> {
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let name = v["model"].as_str().unwrap_or("");
         let models = self.models();
         let place = models.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let spec = self.spec_named(&models, name)?;
+        // (what guards an address that the person opened in the file by hand stays with it: that address is no setting of the screen)
+        let (shared, by_hand) = (self.shared()["on"] == true, self.by_hand());
         let set: Vec<(&Row, Option<String>)> = ROWS
             .iter()
+            .filter(|r| by_hand.is_none() || guards(r.key).is_none())
             .filter(|r| (!r.own || spec.is_some()) && r.kind().is_some())
             .filter_map(|r| match stands(&models, name, r, None).1 {
                 Origin::File(section) => Some((r, section)),
                 _ => None,
             })
             .collect();
-        if set.is_empty() {
+        if set.is_empty() && !shared {
             return Ok(json!({"object": "glyd.settings.back", "none": true, "words": "Everything is at its default already."}));
         }
         if v["yes"] != true {
             let titles: Vec<&str> = set.iter().map(|(r, _)| r.title).collect();
             let whose = if spec.is_some() { format!("{name} and those for all models") } else { "all models".into() };
-            let words = format!("These settings of {whose} go back to their defaults: {}. A model that is loaded loads again.", titles.join(", "));
+            let mut words = String::new();
+            if shared {
+                words += "First Glyd is closed to other computers: the key is gone, and whoever is connected with it is out. ";
+            }
+            if !titles.is_empty() {
+                words += &format!("These settings of {whose} go back to their defaults: {}. A model that is loaded loads again.", titles.join(", "));
+            }
+            if let Some(h) = &by_hand {
+                words += &format!(" Your settings file has Glyd listen at {h}, for other computers too: that, and what guards it, stays as it is.");
+            }
             return Ok(json!({"object": "glyd.settings.back", "words": words, "label": "All back to the default"}));
         }
         let old = match std::fs::read_to_string(&place) {
@@ -1053,6 +1087,10 @@ impl Server {
         let key = spec.as_ref().filter(|o| then.as_ref().is_some_and(|n| n.arg != o.arg || n.own.flags != o.own.flags)).map(|o| o.arg.clone());
         if key.as_ref().is_some_and(|k| self.pool.status(k) == "loading") {
             return Err(No::new(409, "The model is being loaded: do this once it is there."));
+        }
+        // (closed before anything that guards it goes; where it cannot be closed, nothing is changed)
+        if shared {
+            self.unshare().map_err(|why| No::new(500, &why))?;
         }
         file.write(crate::config::By::Asked)?;
         let new = Arc::new(new);

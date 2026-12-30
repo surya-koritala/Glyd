@@ -2335,7 +2335,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0 };
     takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
 
-    let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()).or_else(service::shared_key) };
+    let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
     let kept = if agent.ours { the_persons_settings(&asker.secret)? } else { None };
     if let Some(k) = &kept {
         let mut ask = |c: &crate::own_settings::Change| ask_at_the_terminal(k, c);

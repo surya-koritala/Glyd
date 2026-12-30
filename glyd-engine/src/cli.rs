@@ -677,9 +677,7 @@ fn status_file(a: &Args) {
 
 /// The API key: --api-key, else GLYD_API_KEY or VLLM_API_KEY (the variable is the safer: a flag is in the process list).
 pub(crate) fn api_key(a: &Args) -> Option<String> {
-    // (an address of the network: the key that "Let other computers use it" made)
-    let shared = || a.flag("host").filter(|h| !server::is_loopback_addr(h)).and_then(|_| crate::service::shared_key());
-    key_of(a.flag("api-key"), &|k| std::env::var(k).ok()).or_else(shared)
+    key_of(a.flag("api-key"), &|k| std::env::var(k).ok())
 }
 
 /// `api_key` with the environment given (the flag first, then the variables in this order; an empty one is none).

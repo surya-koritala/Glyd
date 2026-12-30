@@ -318,7 +318,8 @@ The releases up to v0.43.0 do not have it.
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
 - **Other computers.** *Let other computers use it*, under *Network and safety*, makes a key, shows it once, and says at which address the computers of your network then reach Glyd's
-  background service. The key is kept for your account alone, not in the settings file. Turned off, the key is gone. Glyd Code's own window stays on this computer either way.
+  background service. The key is kept for your account alone, not in the settings file, and the programs of this computer need none. It opens and closes at once, while the
+  service runs: turned off, the address and the key are gone and whoever was connected with it is out. Glyd Code's own window stays on this computer either way.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
   `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
   be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program
