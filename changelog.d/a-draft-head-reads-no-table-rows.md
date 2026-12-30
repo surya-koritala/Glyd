@@ -1,0 +1,1 @@
+- A model whose tables are read by rows from the computer's memory replies faster while they are still being read from the disk after a start: the passes of its draft head no longer gather rows they do not use.

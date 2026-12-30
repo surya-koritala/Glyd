@@ -1565,7 +1565,7 @@ impl HeadRoom {
         let blocks = super::block::front(head).is_some();
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
         let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
-        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES };
+        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::head_guesses() };
         // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
         let row = |each: usize| super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each);
         HeadRoom {
@@ -5295,6 +5295,15 @@ impl ModelStep for Dyn {
     }
     fn follow_lost(&mut self) -> u64 {
         self.rows_lost()
+    }
+    fn head_halts(&self) -> bool {
+        let on = crate::tune!("GLYD_ENGINE_HEAD_HALT").as_deref() == Some("1");
+        on && !self.follows_behind() && self.follows.as_ref().is_some_and(|f| f.says()) && !self.head_in_blocks()
+    }
+    fn follow_until(&mut self, halt: Option<crate::draft::Halt>) {
+        if let Some(f) = &mut self.follows {
+            f.until = halt;
+        }
     }
     fn follow_deep(&self) -> Option<usize> {
         self.behind_deep()

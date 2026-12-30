@@ -1822,6 +1822,11 @@ pub fn room_of(free: u64) -> u64 {
 /// The most guesses of a sequence a step runs of a model's own draft head (measured on an L40S with two models: three make the most tokens a second of one user, four never more than three).
 pub const HEAD_GUESSES: usize = 3;
 
+/// `HEAD_GUESSES`, or as many as a development build is asked for (GLYD_ENGINE_HEAD_GUESSES, 15 at the most): for the time of longer runs of guesses.
+pub fn head_guesses() -> usize {
+    crate::tune!("GLYD_ENGINE_HEAD_GUESSES").and_then(|n| n.parse::<usize>().ok()).map_or(HEAD_GUESSES, |n| n.clamp(1, 15))
+}
+
 /// The most users a draft model of the row's own kind guesses for (`sizing::own_draft_for`): as many as have a guess each in the rows a step has for them (`head_places`).
 pub const DRAFT_USERS: usize = 16;
 

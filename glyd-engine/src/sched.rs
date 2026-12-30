@@ -849,6 +849,12 @@ pub trait ModelStep {
     fn follow_sure(&mut self) -> Vec<Vec<f32>> {
         Vec::new()
     }
+    /// Whether the passes of the draft head for one sequence run one after another, each once the guess before it was read, so that they can end between two of them (`follow_until`).
+    fn head_halts(&self) -> bool {
+        false
+    }
+    /// When the next `follow`, of one sequence, makes no further guess, fewer than it asks (`head_halts`); None: it makes as many as it asks.
+    fn follow_until(&mut self, _halt: Option<crate::draft::Halt>) {}
     /// Whether the draft head's guesses for a sequence come of one pass, however many it makes (a block draft model's); else each further one takes a pass.
     fn head_in_one_pass(&self) -> bool {
         false
@@ -1503,6 +1509,12 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn follow_sure(&mut self) -> Vec<Vec<f32>> {
         (**self).follow_sure()
+    }
+    fn head_halts(&self) -> bool {
+        (**self).head_halts()
+    }
+    fn follow_until(&mut self, halt: Option<crate::draft::Halt>) {
+        (**self).follow_until(halt)
     }
     fn head_in_one_pass(&self) -> bool {
         (**self).head_in_one_pass()
@@ -2422,6 +2434,10 @@ pub struct Sched<B: ModelStep> {
     /// `heads_kept` by the length of the blocks they were made in.
     heads_sure: [[crate::draft::Sure; 2]; crate::draft::LENGTHS],
     heads_say: bool,
+    /// A check's planted fault (a development build's GLYD_ENGINE_HEAD_TRUSTED=1): a guess that is not the model's token counts as kept, so that the rows behind it stand on another text than the reply's.
+    heads_trusted: bool,
+    /// When the head's next passes, of one sequence, make no further guess (`ModelStep::head_halts`); None: they make as many as are asked.
+    halt: Option<crate::draft::Halt>,
     /// The chances are left out (`Sched::heads_by_place`).
     heads_mute: bool,
     heads_pace: crate::draft::HeadPace,
@@ -2726,8 +2742,11 @@ impl<B: ModelStep> Sched<B> {
             heads_kept: Default::default(),
             heads_sure: Default::default(),
             heads_say: false,
+            halt: None,
+            heads_trusted: crate::tune!("GLYD_ENGINE_HEAD_TRUSTED").as_deref() == Some("1"),
             heads_mute: false,
-            heads_pace: crate::draft::HeadPace::by_passes(one_pass, &lengths),
+            heads_pace: crate::draft::HeadPace::by_passes(one_pass, &lengths)
+                .after(crate::tune!("GLYD_ENGINE_HEAD_TRIES").and_then(|x| x.parse().ok()).unwrap_or(1)),
             lengths: crate::draft::Lengths::new(lengths).asked(),
             block_ran: 0,
             #[cfg(test)]
@@ -7239,7 +7258,7 @@ impl<B: ModelStep> Sched<B> {
                         self.active[i].trust.saw(g.len + j, g.others, t == tok);
                     }
                 }
-                let same = j < r.run && held[0].0;
+                let same = j < r.run && (held[0].0 || self.heads_trusted);
                 kept += same as usize;
                 made += 1;
                 if let Some(fin) = fin {
@@ -7441,7 +7460,20 @@ impl<B: ModelStep> Sched<B> {
                 _ => 0,
             };
         }
-        ids.into_iter().zip(asks).map(|(id, k)| spared(id, k)).collect()
+        let mut asks: Vec<(u64, usize)> = ids.into_iter().zip(asks).map(|(id, k)| spared(id, k)).collect();
+        // (one sequence, whose guesses each take a pass that can be the last: it is asked for all of them, and they end where the next no longer pays by the chances of those made)
+        self.halt = None;
+        if let ([(id, k @ 1..)], true) = (&mut asks[..], self.heads_say && self.be.head_halts()) {
+            let s = self.active.iter().find(|s| s.id == *id).expect("a sequence that decodes");
+            let all = self.heads.min(self.drafts_most(s)).min(room);
+            if !by_ratio(s) && all > 0 {
+                let times = (0..=all).map(|j| beside + self.heads_pace.host() + self.pace.of(n + j) + self.heads_pace.of(j, followed)).collect();
+                let sure = self.heads_sure[of][!s.greedy as usize].clone();
+                self.halt = Some(crate::draft::Halt { times, next: s.kept[of].chances(&self.heads_kept[of], all), sure });
+                *k = all;
+            }
+        }
+        asks
     }
 
     /// A round of the sequences of `rows` that took `ns` and made `made` tokens, `plain` or with the draft head, weighed (`HeadWorth`): where the head has fallen behind plain steps it follows none of
@@ -7525,6 +7557,8 @@ impl<B: ModelStep> Sched<B> {
         };
         let told = seqs.iter().zip(&ids).filter_map(|(q, &id)| drawn(q, id)).filter(|_| crate::dynamic::guesses_drawn()).collect();
         self.be.guess_draws(told);
+        let halts = self.halt.is_some() && seqs.len() == 1;
+        self.be.follow_until(self.halt.take().filter(|_| halts));
         let t = std::time::Instant::now();
         let guessed = self.be.follow(&seqs)?;
         let mut sure = self.be.follow_sure();
@@ -7533,7 +7567,9 @@ impl<B: ModelStep> Sched<B> {
         }
         self.heads_say = !sure.is_empty() && (self.heads_say || sure.iter().any(|x| !x.is_empty()));
         sure.resize(guessed.len(), Vec::new());
-        let depth = self.be.follow_deep().unwrap_or_else(|| seqs.iter().map(|q| q.guesses).max().unwrap_or(0));
+        let asked = || seqs.iter().map(|q| q.guesses).max().unwrap_or(0);
+        // (passes that may end early are as deep as the guesses they made)
+        let depth = self.be.follow_deep().unwrap_or_else(|| if halts { guessed[0].len() } else { asked() });
         // (a block takes its time whatever was asked of it)
         self.block_ran = if self.lengths.chosen() && depth > 0 { self.be.head_ran() } else { 0 };
         let depth = depth.max(self.block_ran);
@@ -9609,6 +9645,32 @@ pub(crate) mod tests {
                 "every guess {every}, kept of those that ran, kept, and the time: {none:?} by their places, {same:?}, {sure:?}, {wrong:?}"
             );
         }
+    }
+
+    /// A head whose passes for one reply can end between two guesses makes no more once one it is unsure of was made: fewer guesses, more of them kept, as many tokens a step or nearly, and the reply with none.
+    #[test]
+    fn a_heads_passes_for_one_reply_end_at_a_guess_it_is_unsure_of() {
+        let served = |halts: bool| {
+            let mut f = riding(1, 1024, 64, 48);
+            (f.head, f.sure, f.wrong_every, f.halts) = (3, Some([0.95, 0.05]), 3, halts);
+            // (as a server has its step: behind a reference that passes each call on)
+            let mut s = Sched::new(&mut f as &mut dyn ModelStep, 1);
+            s.pace = crate::draft::Pace::still(|rows| 24.0 + rows as f32);
+            s.heads_pace = crate::draft::HeadPace::still(3.0);
+            s.worth = crate::draft::HeadWorth::known(1e15);
+            let p = prompt(31, 14);
+            let rx = add(&mut s, p.clone(), 400).0;
+            run(&mut s);
+            assert_eq!(collect(&rx), (echoed(&p, 400), Finish::Length), "ends early {halts}");
+            let (kept, steps) = (s.stats.drafts[2], s.stats.steps);
+            drop(s);
+            (f.guessed, kept, steps)
+        };
+        let (every, ending) = (served(false), served(true));
+        assert!(
+            ending.0 * 10 < every.0 * 9 && ending.1 * 20 >= every.1 * 19 && ending.1 > 100,
+            "guesses made, kept, steps: {every:?}, ending early {ending:?}"
+        );
     }
 
     /// Beside a draft head a sequence's own text is looked up, and of the two guesses the one worth more tokens rides: replies that repeat what they read are made in fewer steps than with the head's
@@ -12861,6 +12923,9 @@ pub(crate) mod tests {
         pub head: usize,
         /// The chance the head gives a guess that is what the model goes on with, and one that is not; None: it says none. Those of the last pass's guesses.
         pub sure: Option<[f32; 2]>,
+        /// Its head's passes for one sequence can end between two guesses (`ModelStep::head_halts`), and when the next ones do.
+        pub halts: bool,
+        pub until: Option<crate::draft::Halt>,
         pub said: Vec<Vec<f32>>,
         /// Its sequences' own texts are looked up beside its draft head (`ModelStep::rides_beside`).
         pub own_text: bool,
@@ -13069,6 +13134,8 @@ pub(crate) mod tests {
                 carried: Vec::new(),
                 head: 0,
                 sure: None,
+                halts: false,
+                until: None,
                 said: Vec::new(),
                 own_text: false,
                 every: false,
@@ -13501,7 +13568,7 @@ pub(crate) mod tests {
                 self.followed[slot].extend(q.next);
                 let mut read = self.rooms[slot][..n].to_vec();
                 read.extend(q.next.last());
-                let mut toks = Vec::new();
+                let (mut toks, mut said) = (Vec::new(), Vec::new());
                 let told = self.guess_told.iter().find(|t| t.0 == q.slot).map(|t| t.1.clone()).filter(|_| self.head_knows);
                 for g in 0..q.guesses {
                     self.guessed += 1;
@@ -13525,8 +13592,15 @@ pub(crate) mod tests {
                             echo_of(&read) + (wrong && !self.head_knows) as u32
                         }
                     };
+                    let right = t == echo_of(&read);
                     read.push(t);
                     toks.push(t);
+                    if let (Some(halt), Some([yes, no])) = (&self.until, self.sure) {
+                        said.push(if right { yes } else { no });
+                        if !halt.goes_on(&said) {
+                            break;
+                        }
+                    }
                 }
                 out.push(toks);
             }
@@ -13546,6 +13620,13 @@ pub(crate) mod tests {
         }
         fn follow_sure(&mut self) -> Vec<Vec<f32>> {
             std::mem::take(&mut self.said)
+        }
+        fn head_halts(&self) -> bool {
+            self.halts
+        }
+        fn follow_until(&mut self, halt: Option<crate::draft::Halt>) {
+            assert!(halt.is_none() || self.halts, "a head whose passes do not end early told when to");
+            self.until = halt;
         }
         fn draft_rows(&self, _rows: usize, _prompt: bool) -> usize {
             self.rides
