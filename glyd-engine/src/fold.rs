@@ -144,6 +144,25 @@ pub(crate) fn large_geforce_ada(code: i64, sms: i64) -> bool {
     code == GEFORCE + ADA && sms >= 80
 }
 
+/// The processors and the bits of memory bus from which a card of the Ada generation is one of its largest chip: an L40S's, whose times the choices by chip (`by_chip`) are.
+const LARGE_ADA_SMS: i64 = 142;
+const LARGE_ADA_BUS: i64 = 384;
+
+/// Whether a GPU of this code, so many processors and such a memory bus is a data-centre or workstation card with the largest chip of the Ada generation, by what it is and not by its name: an L40S, an L40, an RTX 6000
+/// Ada. (GeForce cards are a class of their own, `large_geforce_ada`.)
+pub(crate) fn large_ada(code: i64, sms: i64, bus: i64) -> bool {
+    [ADA, L40S + ADA].contains(&code) && sms >= LARGE_ADA_SMS && bus >= LARGE_ADA_BUS
+}
+
+/// Whether the current GPU takes the choices of a decode step's few rows that belong to the largest Ada chip, whatever the card is called: a layer's experts in one launch and the
+/// router's choice by the warp's reductions, both the bits of the launches they replace. (A development build's GLYD_ENGINE_BY_CHIP=0 leaves a card what its class by name has, for the time and the replies before and after.)
+pub(crate) fn by_chip() -> Result<bool> {
+    if crate::tune!("GLYD_ENGINE_BY_CHIP").as_deref() == Some("0") || !large_ada(this_gpu()?, sm_count()?, i64::MAX) {
+        return Ok(false);
+    }
+    Ok(large_ada(this_gpu()?, sm_count()?, D::attribute(D::current_device()?, Attr::MemoryBus)?.into()))
+}
+
 /// Whether the current context's GPU is one that `class` says yes to, by its code and its processors.
 pub(crate) fn here_is(class: impl Fn(i64, i64) -> bool) -> bool {
     this_gpu().and_then(|code| Ok(class(code, sm_count()?))).unwrap_or(false)

@@ -1104,7 +1104,7 @@ impl MoeKern {
             choose: match crate::tune!("GLYD_ENGINE_CHOICE").as_deref() {
                 Some("0") => false,
                 Some("1") => true,
-                _ => crate::fold::hopper_gpu()?,
+                _ => crate::fold::hopper_gpu()? || crate::fold::by_chip()?,
             }
             .then(|| selects(dev, true))
             .transpose()?,

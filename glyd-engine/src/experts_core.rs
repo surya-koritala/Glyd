@@ -135,11 +135,25 @@ pub(crate) fn pairs_for(code: i64, sms: i64, exact: bool) -> Option<std::ops::Ra
     pairs_an_expert(code, sms).filter(|_| !(exact && crate::fold::generation(code) == crate::fold::HOPPER))
 }
 
+/// The code whose times a GPU's choice goes by: an L40S's where it takes its choices by its chip (`fold::by_chip`), else its own.
+pub(crate) fn code_with(code: i64, by_chip: bool) -> i64 {
+    if by_chip {
+        crate::fold::L40S + crate::fold::ADA
+    } else {
+        code
+    }
+}
+
+/// `pairs_for` the current GPU.
+fn pairs_here() -> Result<Option<std::ops::Range<usize>>> {
+    Ok(pairs_for(code_with(crate::fold::this_gpu()?, crate::fold::by_chip()?), crate::fold::sm_count()?, crate::dynamic::exact()))
+}
+
 /// Whether the current GPU is of a class the kernels of this file, and the router's for many tokens, were measured on (or a check asks for them: `force`).
 pub(crate) fn measured() -> Result<bool> {
     Ok(match forced() {
         Some(f) => f,
-        None => pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact()).is_some(),
+        None => pairs_here()?.is_some(),
     })
 }
 
@@ -236,8 +250,7 @@ impl ExpertsCore {
             Some(f) => f,
             None => {
                 let few = few_here(experts, (t, k))?;
-                pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact())
-                    .is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
+                pairs_here()?.is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
             }
         };
         if wanted {
