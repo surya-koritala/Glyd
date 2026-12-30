@@ -1390,7 +1390,7 @@ pub fn open_plan(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, offl
         if !one.heads || devices.len() != 1 || !cuts.is_empty() || sp.host_bytes > 0 || sp.dense > 0 {
             return err("a plan with the model's draft head holds the whole model on one GPU, by a loader that takes one");
         }
-        let load = OneGpuLoad { o, level: plan.layout, draft: None, head: Some(h.guesses), experts: None, saved: None, embed: false };
+        let load = OneGpuLoad { o, level: plan.layout, draft: None, head: Some(h.guesses), experts: None, saved: None, embed: false, rest: plan.rest };
         let mut e = (one.load)(dir, m, &load)?;
         e.take_guesses(h.places, plan.notes > 0);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
