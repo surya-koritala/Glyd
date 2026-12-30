@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { fits, look, over, save, show, type Row } from "../src/util/glyd-settings"
+import { answer, changed, fits, look, over, save, show, type Row } from "../src/util/glyd-settings"
 
 const row = (more: Partial<Row> = {}): Row => ({
   key: "context",
@@ -42,4 +42,14 @@ test("a change is looked at and saved by the setting's key and part", async () =
 test("the choice of a conversation goes over the setting for thinking", () => {
   expect(over(row({ key: "no_think" }), "thinking")).toContain('"thinking"')
   expect([over(row({ key: "no_think" }), undefined), over(row({ key: "no_think" }), "default"), over(row(), "thinking")]).toEqual([undefined, undefined, undefined])
+})
+
+test("a change of the settings file by another program is told, and answered for the state that was shown", async () => {
+  const change = { title: "changed", text: "by another", ways: [{ when: "back", label: "Put it back" }], lines: ["- a = 1", "+ a = 2"], sum: "ab" }
+  expect(await changed(async () => ({ said: { changed: true, ...change } }))).toEqual({ changed: true, ...change } as never)
+  expect([await changed(async () => ({ said: { changed: false } })), await changed(async () => ({ trouble: "no answer" }))]).toEqual([undefined, undefined])
+  const asked: unknown[] = []
+  expect(await answer("back", change, async (body) => (asked.push(body), { said: { words: "as it was" } }))).toEqual({ words: "as it was" })
+  expect(await answer("keep", change, async () => ({ trouble: "it has changed again" }))).toEqual({ trouble: "it has changed again" })
+  expect(asked).toEqual([{ do: "back", sum: "ab" }])
 })

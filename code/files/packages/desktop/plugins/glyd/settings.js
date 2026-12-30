@@ -4,6 +4,8 @@
 const ui = require("@opencode/ui");
 
 const RPC = "glyd-settings";
+/** Seconds between two looks at the file. */
+const LOOK = 3;
 const TEXT = { size: 13, lineHeight: 20, color: "text-muted", wrap: true };
 
 exports.add = (ctx, current) => {
@@ -200,6 +202,40 @@ exports.add = (ctx, current) => {
     }
 
     Composer.PickerChanged.Connect(() => changed.Fire());
+
+    // Another program changed Glyd's settings file (a tool of the agent's, a script that it ran): the person is told, and asked whether to keep it, once for each
+    // state of the file. Until they answer, no setting can be changed.
+    let ended = false;
+    let shown = "";
+    async function look() {
+        while (!ended) {
+            await task.wait(LOOK);
+            const change = Dialog.AnyOpen() ? null : (await ask("file", {})).said;
+            if (ended || !change || !change.changed || change.sum === shown || Dialog.AnyOpen()) {
+                continue;
+            }
+            shown = change.sum;
+            const way = await Dialog.SelectAsync({
+                title: change.title,
+                body: [change.text, change.lines.join("\n")].join("\n\n"),
+                options: change.ways.map((one) => ({ value: one.when, label: one.label })),
+                value: change.ways[0].when,
+            });
+            if (way) {
+                const done = await ask(way, { sum: change.sum });
+                if (done.trouble) {
+                    Toast.Error(change.title, done.trouble);
+                } else {
+                    Toast.Success(done.said.words);
+                }
+            }
+        }
+    }
+    ctx.Disposing.Connect(() => {
+        ended = true;
+    });
+    task.spawn(look);
+
     ctx.AddSettingsPage({
         id: "settings",
         title: I18n.T("settings.title"),

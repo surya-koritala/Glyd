@@ -235,7 +235,7 @@ fn read_secret_at(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| s.len() >= 32)
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -4412,6 +4412,34 @@ const SCREEN_KEY: &str = "x-glyd-screen";
 struct Screen {
     key: String,
     offered: std::sync::atomic::AtomicBool,
+    /// The person's settings file, held to what they last had in it. None: Glyd has none (GLYD_CONFIG=none), and there is nothing to hold.
+    kept: Option<Arc<crate::own_settings::Kept>>,
+}
+
+impl Screen {
+    /// What of the settings is answered here, by the window that the person sits at, and not by the service: a change of the file by another program (`file`), and
+    /// their answer to it (`keep`, `back`). While there is one, no setting is looked at or saved: a service that saves takes the whole file as it is.
+    fn answer(&self, body: &[u8]) -> Option<Result<serde_json::Value, String>> {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let change = self.kept.as_ref().and_then(|k| k.look());
+        let kept = self.kept.as_ref();
+        Some(match (v["do"].as_str().unwrap_or(""), change) {
+            ("file", None) => Ok(serde_json::json!({"object": "glyd.settings.file", "changed": false})),
+            ("file", Some(c)) => {
+                let (title, text, back, keep) = c.words(&kept.map_or(String::new(), |k| crate::os::tilde(k.path())));
+                let ways = serde_json::json!([{"when": "back", "label": back}, {"when": "keep", "label": keep}]);
+                Ok(
+                    serde_json::json!({"object": "glyd.settings.file", "changed": true, "title": title, "text": text, "lines": c.short(), "sum": c.sum, "ways": ways}),
+                )
+            }
+            ("keep", _) => {
+                kept.map_or(Ok(()), |k| k.keep(v["sum"].as_str().unwrap_or(""))).map(|()| serde_json::json!({"words": "The settings file is kept as it is."}))
+            }
+            ("back", _) => kept.map_or(Ok(()), |k| k.put_back()).map(|()| serde_json::json!({"words": "That change is out of the settings file."})),
+            ("check" | "save", Some(_)) => Err("The settings file has a change that you have not answered for: say first whether to keep it.".into()),
+            _ => return None,
+        })
+    }
 }
 
 /// Every request on `l` answered with the error `code` in the words `why`, for as long as this process runs.
@@ -4443,11 +4471,18 @@ struct Towards {
 }
 
 impl Way {
-    /// (`more`: a service's alone, which has a model once it is downloaded; `screen`: its program has one, for a person)
-    pub(crate) fn open(port: u16, role: Role, secret: &str, key: Option<&str>, more: Option<Arc<dyn More>>, screen: bool) -> std::io::Result<Way> {
+    /// (`more`: a service's alone, which has a model once it is downloaded; `screen`: its program has one, for a person, with the settings file that is held for them)
+    pub(crate) fn open(
+        port: u16,
+        role: Role,
+        secret: &str,
+        key: Option<&str>,
+        more: Option<Arc<dyn More>>,
+        screen: Option<Option<Arc<crate::own_settings::Kept>>>,
+    ) -> std::io::Result<Way> {
         let held = TcpListener::bind("127.0.0.1:0")?;
         let own = random_hex(32);
-        let screen = screen.then(|| Screen { key: random_hex(32), offered: true.into() });
+        let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept });
         let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more, screen });
         let l = held.try_clone()?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
@@ -4466,6 +4501,32 @@ impl Way {
 }
 
 impl Towards {
+    /// A request of the screen's to the service's settings, signed here. A change is made to the state of the file that the person knows, and is known once it is made.
+    fn saved_here(&self, client: &mut Stream, body: &[u8], kept: &crate::own_settings::Kept) {
+        let mut v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("known".into(), kept.known_sum().into());
+            o.insert("of".into(), kept.path().display().to_string().into());
+        }
+        let body = v.to_string();
+        let auth = control_auth(&self.secret, self.port, "POST", SETTINGS, &body, now_secs());
+        let to = ("127.0.0.1", self.port);
+        let said = send_proved(to, &self.secret, self.role, "POST", SETTINGS, Some(&body), self.key.as_deref(), Some(&auth), Duration::from_secs(900));
+        match said {
+            Ok((code, text)) => {
+                let mut v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                if code != 200 || v["object"] != "glyd.settings.saved" {
+                    return respond(client, code, "application/json", &text);
+                }
+                if let Some(serde_json::Value::String(file)) = v.as_object_mut().and_then(|o| o.remove("file")) {
+                    kept.changed_here(file);
+                }
+                respond(client, 200, "application/json", &v.to_string())
+            }
+            Err(e) => error(client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", self.port))),
+        }
+    }
+
     /// One request from `client` and its answer, as it comes. The server is told at once where the client leaves.
     fn pass(&self, mut client: Stream) {
         let mut req = match read_request(&mut client, &crate::server::Times::default()) {
@@ -4492,9 +4553,17 @@ impl Towards {
                     "Glyd's settings are the person's to change, on the screen of Glyd Code or with glyd config set in a terminal of their own",
                 );
             }
+            match self.screen.as_ref().and_then(|s| s.answer(&req.body)) {
+                Some(Ok(v)) => return respond(&mut client, 200, "application/json", &v.to_string()),
+                Some(Err(why)) => return error(&mut client, 409, &why),
+                None => {}
+            }
             if !matches!(self.role, Role::Service) {
                 let why = "This model runs in a server of its own (glyd serve), which reads its settings when it starts. Change them with glyd config set, and start it again.";
                 return error(&mut client, 409, why);
+            }
+            if let Some(kept) = self.screen.as_ref().and_then(|s| s.kept.as_ref()) {
+                return self.saved_here(&mut client, &req.body, kept);
             }
             // (signed here, as below: the program has not the account's secret)
             req.path = path;
@@ -10465,7 +10534,7 @@ mod way_tests {
     #[test]
     fn a_way_takes_its_own_key_alone_and_gives_the_server_the_servers() {
         let (port, asked) = proving("mine", |mut s, req| s.write_all(&[OK, &req.body].concat()).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", Some("sk-server"), None, false).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", Some("sk-server"), None, None).unwrap();
         assert!(way.port != port && way.key.len() == 64);
         assert!(text_of(ask(&way, &way.key, b"words")).ends_with("\r\n\r\nwords"));
         // the server is given its own key and not the way's, and the program's other headers as they are
@@ -10479,7 +10548,7 @@ mod way_tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
         // a server that asks for no key is given none
         let (port, asked) = proving("mine", |mut s, _| s.write_all(OK).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, None).unwrap();
         text_of(ask(&way, &way.key, b""));
         assert!(!asked.lock().unwrap()[0].contains("Authorization"), "{:?}", asked.lock().unwrap());
     }
@@ -10527,7 +10596,7 @@ mod way_tests {
             s.write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
             text_of(s)
         };
-        let way = Way::open(port, Role::Service, "mine", None, Some(Arc::new(Two)), false).unwrap();
+        let way = Way::open(port, Role::Service, "mine", None, Some(Arc::new(Two)), None).unwrap();
         assert!(to(&way, &way.key, "GET", "").ends_with(r#"{"data":[{"id":"one:8b:linnet"}]}"#));
         let refused = to(&way, &way.key, "POST", r#"{"model":"two:70b"}"#);
         assert!(refused.starts_with("HTTP/1.1 404 ") && refused.contains("none of the list"), "{refused}");
@@ -10537,7 +10606,7 @@ mod way_tests {
         assert!(to(&way, &way.key, "POST", r#"{"model":"one:8b:linnet","from":"elsewhere"}"#).ends_with("{\"status\":\"success\"}\n"));
         assert_eq!(*asked.lock().unwrap(), [r#"POST /v1/glyd/pull true {"model":"one:8b:linnet","stream":true}"#]);
         // with no list of its own the request is the server's to answer
-        let way = Way::open(port, Role::Service, "mine", None, None, false).unwrap();
+        let way = Way::open(port, Role::Service, "mine", None, None, None).unwrap();
         to(&way, &way.key, "GET", "");
         assert_eq!(asked.lock().unwrap()[1], format!("GET {MORE} false "));
     }
@@ -10553,7 +10622,7 @@ mod way_tests {
             text_of(s)
         };
         let (port, asked) = proving("mine", |mut s, _| s.write_all(OK).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", None, None, true).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, Some(None)).unwrap();
         let said = to(&way, SCREEN, "", "{}");
         let v: serde_json::Value = serde_json::from_str(said.rsplit("\r\n\r\n").next().unwrap()).unwrap();
         let key = v["key"].as_str().unwrap().to_string();
@@ -10569,10 +10638,10 @@ mod way_tests {
         assert!(to(&way, SETTINGS, &key, "{}").starts_with("HTTP/1.1 409 "));
         assert!(asked.lock().unwrap().is_empty());
         // a program that asked for something else first, and one that has no screen, are given none
-        let late = Way::open(port, Role::Serve, "mine", None, None, true).unwrap();
+        let late = Way::open(port, Role::Serve, "mine", None, None, Some(None)).unwrap();
         to(&late, "/v1/chat/completions", "", "{}");
         assert!(to(&late, SCREEN, "", "{}").starts_with("HTTP/1.1 403 "));
-        let none = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
+        let none = Way::open(port, Role::Serve, "mine", None, None, None).unwrap();
         assert!(to(&none, SCREEN, "", "{}").starts_with("HTTP/1.1 403 ") && to(&none, SETTINGS, "", "{}").starts_with("HTTP/1.1 403 "));
     }
 
@@ -10615,7 +10684,7 @@ mod way_tests {
             }
         });
         for (port, role, secret) in [(theirs, Role::Serve, "mine"), (theirs, Role::Service, "another account's"), (any, Role::Serve, "mine")] {
-            let way = Way::open(port, role, secret, Some("sk-server"), None, false).unwrap();
+            let way = Way::open(port, role, secret, Some("sk-server"), None, None).unwrap();
             let said = text_of(ask(&way, &way.key, b"my words"));
             assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("does not prove this account's secret"), "{said}");
         }
@@ -10624,7 +10693,7 @@ mod way_tests {
         assert!(got.starts_with("GET /health?challenge=") && !got.contains("my words") && !got.contains("sk-server"), "{got}");
         // nothing there at all
         let none = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let way = Way::open(none, Role::Serve, "mine", None, None, false).unwrap();
+        let way = Way::open(none, Role::Serve, "mine", None, None, None).unwrap();
         let said = text_of(ask(&way, &way.key, b"my words"));
         assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("the model does not answer"), "{said}");
     }
@@ -10640,7 +10709,7 @@ mod way_tests {
             read.recv_timeout(Duration::from_secs(20)).expect("the first part did not come while the second was not written");
             s.write_all(b"data: two\n\n").unwrap();
         });
-        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, None).unwrap();
         let mut s = ask(&way, &way.key, b"words");
         let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
         while !said.ends_with(b"one\n\n") {
@@ -10662,7 +10731,7 @@ mod way_tests {
             come.send(()).unwrap();
             told.send(matches!(s.read(&mut [0u8; 1]), Ok(0))).unwrap();
         });
-        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, None).unwrap();
         let s = ask(&way, &way.key, b"words");
         there.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(left.recv_timeout(Duration::from_millis(200)).is_err(), "the server was left while the program waited");
@@ -10675,7 +10744,7 @@ mod way_tests {
         let picture: Vec<u8> = (0..20u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         // (the answer: what came, twice)
         let (port, _) = proving("mine", |mut s, req| s.write_all(&[OK, &req.body, &req.body].concat()).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, None).unwrap();
         let said = all_of(ask(&way, &way.key, &picture));
         assert!(said[OK.len()..] == [&picture[..], &picture[..]].concat(), "{} bytes of {}", said.len() - OK.len(), 2 * picture.len());
         // and several at once, each its own

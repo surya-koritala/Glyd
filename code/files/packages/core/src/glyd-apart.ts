@@ -1,10 +1,12 @@
 // What of Glyd's own a tool never changes unasked: its settings file and the folder that has it, and `glyd config set`. `glyd code` names the places
 // (`kept_apart` in Glyd's code.rs); every request that names one is the person's to answer, each time, whatever was allowed before.
 //
-// A shell command is judged by its words, as the shell reads them: without their quotes and backslashes. Where a word that decides is made only as the command runs
-// (a variable, a pattern), or the command cannot be read at all, the person is asked. What a script does that a command starts is in none of its words.
+// A shell command is judged by its words, and in favour of asking: what cannot be judged is asked about. It is a question in good time and no lock, since a script says
+// nothing here of what it does. That the file was changed is seen by `glyd code` itself, whoever changed it (own_settings.rs).
 export * as GlydApart from "./glyd-apart.js"
 
+import { homedir } from "node:os"
+import path from "node:path"
 import { ShellScan } from "./shell/scan.js"
 import { ShellSelect } from "./shell/select.js"
 import { Wildcard } from "./util/wildcard.js"
@@ -29,64 +31,111 @@ export function asks(request: Request, list: readonly string[] | null = apart) {
   if (!list) return ["edit", "shell", "external_directory"].includes(request.action)
   if (request.metadata?.glyd === true) return true
   if (request.resources.some((resource) => list.some((one) => Wildcard.match(`${request.action}:${resource}`, one, true)))) return true
-  if (request.action !== "shell" || list.length === 0) return false
-  return [...request.resources, request.metadata?.command].some((one) => typeof one === "string" && command(one, "bash", list))
+  if (request.action !== "shell") return false
+  return [...request.resources, request.metadata?.command].some((one) => typeof one === "string" && command(one, "bash", undefined, list))
 }
 
-/** Whether the shell command `text` changes Glyd's own, or may. */
-export function command(text: string, shell: string, list: readonly string[] | null = apart, depth = 0): boolean {
+/** Programs that run what they are given: a file, a text after -c or -e, or else what comes on their input. */
+const RUNS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|su|cmd|powershell|pwsh|python[\d.]*|node|bun|deno|perl|ruby|php|lua|osascript)$/
+
+/** Whether the shell command `text`, run in the folder `cwd`, changes Glyd's own, or may. */
+export function command(text: string, shell: string, cwd = process.cwd(), list: readonly string[] | null = apart): boolean {
   if (!list) return true
   if (list.length === 0) return false
-  // (a name put together from quoted pieces is one word to the shell; what is handed to a program on its input is no word at all, and is read here)
+  // (a name put together from quoted pieces is one word to the shell)
   const bare = text.replace(/\\\r?\n/g, "").replace(/["'\\^`]/g, "")
-  if (/GLYD_CODE_/i.test(bare)) return true
-  if ([text, bare, text.replaceAll("\\", "/")].some((one) => list.some((rule) => Wildcard.match(`shell:${one}`, rule, true)))) return true
-  if (text.includes("<<") && names(bare)) return true
-  if (depth > 4) return true
+  if (/GLYD_CODE_|\/dev\/(?:stdin|fd)|\/proc\/\w+\/fd/i.test(bare)) return true
+  if ([text, bare].some((one) => list.some((rule) => Wildcard.match(`shell:${one}`, rule, true)))) return true
+  const [glyd, config, set] = said(bare)
+  if (glyd && config && set) return true
+  if (targets(text).some((one) => reaches(one, cwd, list))) return true
   const name = ShellSelect.name(shell)
-  const powershell = ShellSelect.ps(shell)
-  const scanned = powershell ? ShellScan.scanPowerShell(text) : ShellScan.scan(text, name === "bash" || name === "zsh" ? name : "posix")
+  const scanned = ShellSelect.ps(shell) ? ShellScan.scanPowerShell(text) : ShellScan.scan(text, name === "bash" || name === "zsh" ? name : "posix")
   if (scanned.kind === "opaque") return true
-  return scanned.commands.some((item) => changes(item.words, item.rawWords, shell, list, depth))
+  return scanned.commands.some(({ words, rawWords }) => {
+    // (as the shell reads them: `$'\\x67lyd'` is a name as well)
+    if (said(words.join(" ")).every(Boolean)) return true
+    const open = rawWords.map(made)
+    const base = words.map((word) => word.toLowerCase().split(/[\\/]/).at(-1)!.replace(/\.(?:exe|cmd|bat|ps1)$/, ""))
+    // (the words after it that are no flags)
+    const after = (at: number) => words.map((_, to) => to).filter((to) => to > at && (open[to] || !words[to]!.startsWith("-")))
+    return words.some((word, at) => {
+      const rest = after(at)
+      const next = rest[0]
+      // Glyd, its next word made as the command runs, or one of the two that count
+      if (base[at] === "glyd" || base[at] === "glyd-engine")
+        // (or its words come from elsewhere: `… | xargs glyd`)
+        if ((next === undefined && base.some((one) => one === "xargs" || one === "parallel")) || (next !== undefined && open[next]) || ((config || set) && rest.some((to) => open[to]))) return true
+      // what may be Glyd: its name is made as the command runs
+      if (open[at] && config && set && (at === 0 || (next !== undefined && base[next] === "config"))) return true
+      // a program that runs a text: one that is made as the command runs, or that is not there and comes on its input
+      if (/^(?:eval|iex|invoke-expression)$/.test(base[at]!) && next !== undefined && open[next]) return true
+      if (RUNS.test(base[at]!) && !open[at] && (at === 0 || words.slice(0, at).every((_, to) => !RUNS.test(base[to]!)))) {
+        const flag = words.findIndex((one, to) => to > at && /^(?:-[a-z]*[ce]|\/c|-command|--eval|--command)$/i.test(one))
+        const given = flag > 0 ? flag + 1 : next
+        if (given === undefined || given >= words.length || words[given] === "-") return /^--?(?:version|help|V|h)$/.test(words[at + 1] ?? "") ? false : true
+        if (flag > 0 && /[$`]/.test(rawWords[given]!.replace(/'[^']*'/g, ""))) return true
+        if (flag < 0 && words.slice(at + 1, given).some((one) => /^-[a-z]*s$/.test(one))) return true
+        if (flag > 0 && !/^(?:python|node|bun|deno|perl|ruby|php|lua|osa)/.test(base[at]!) && command(words[given]!, shell, cwd, list)) return true
+      }
+      return reaches(rawWords[at]!, cwd, list) || (/[=:]/.test(word) && word.split(/[=:]/).some((one) => reaches(one, cwd, list)))
+    })
+  })
 }
 
-/** Whether a text speaks of `glyd config set`. */
-const names = (text: string) => /glyd[\s\S]*config[\s\S]*set/i.test(text)
+/** Whether a text has the words glyd, config, and set, unset or keep, in any order. */
+const said = (text: string) => {
+  const all = new Set(text.toLowerCase().split(/[^a-z0-9_-]+/))
+  return [all.has("glyd") || all.has("glyd-engine"), all.has("config"), ["set", "unset", "keep"].some((one) => all.has(one))] as const
+}
 
-/** Programs that run what a word of theirs says. */
-const RUNS = /^(?:eval|sh|bash|zsh|dash|ksh|fish|ash|busybox|cmd|powershell|pwsh|su|ssh|watch|xargs|parallel|env|script|invoke-expression|iex)$/
+/** Whether the shell makes something of the word as it runs: a variable, a command's output, names by a pattern. */
+const made = (raw: string) => /[$`*?[{]|%\w+%/.test(raw.replace(/\\./g, "").replace(/\$?'[^']*'/g, ""))
 
-function changes(words: readonly string[], raw: readonly string[], shell: string, list: readonly string[], depth: number): boolean {
-  // (what the shell puts in as it runs: a variable, a command's output, a file's name by a pattern)
-  const open = words.map((_, at) => /[$`*?[{]|%\w+%/.test((raw[at] ?? "").replace(/\\./g, "").replace(/\$?'[^']*'/g, "")))
-  const base = words.map((word) => word.toLowerCase().split(/[\\/]/).at(-1)!.replace(/\.(?:exe|cmd|bat|ps1)$/, ""))
-  const flag = (at: number) => !open[at] && words[at]!.startsWith("-")
-  const config = (at: number) => at < words.length && (open[at] || base[at] === "config")
-  const set = (at: number) => at < words.length && (open[at] || base[at] === "set" || base[at] === "unset")
-  const next = (at: number) => {
-    let to = at + 1
-    while (to < words.length && flag(to)) to++
-    return to
+/** The files that a command writes into with `>`, as they are written there. */
+const targets = (text: string) =>
+  [...text.matchAll(/>{1,2}[|&]?\s*((?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;&|<>()'"\\])+)/g)].map((one) => one[1]!)
+
+/** Whether the word `raw` is one of Glyd's places, in its plain form, or may be: with any text for a variable, and any name for a pattern. */
+function reaches(raw: string, cwd: string, list: readonly string[]) {
+  const home = homedir()
+  if (raw.length > 4096) return true
+  const word = raw
+    .replace(/\$\{?HOME\}?|%USERPROFILE%|\$env:USERPROFILE/gi, () => home)
+    .replace(/^~(?=[\\/]|$)/, () => home)
+    .replace(/\\(?=[^\w])/g, "")
+    .replace(/["']/g, "")
+    .replaceAll("\\", "/")
+  if (!/[/.~$*?[{]/.test(word)) return false
+  // (each part that the shell makes, or that stands for a name, is any text here; those that stand together are one)
+  const marked = word.replace(/\$\([^)]*\)|`[^`]*`|\$\{[^}]*\}|\$\w+|\{[^}]*\}|\[[^\]]*\]|[*?]/g, ANY).replace(/\u0001+/g, ANY)
+  // (a word that is a variable and nothing more says nothing: what is in it was named elsewhere, or not at all)
+  if (!marked.replace(/[\u0001/]/g, "")) return false
+  const whole = marked.startsWith("/") || marked.startsWith(ANY) || /^[a-z]:/i.test(marked)
+  const plain = path.posix.normalize(whole ? marked : `${cwd.replaceAll("\\", "/")}/${marked}`).replace(/\/$/, "").toLowerCase()
+  const parts = plain.split(ANY)
+  if (parts.length > 5) return true
+  return list.some((rule) => {
+    const place = /^edit:((?:[a-z]:)?\/.*?)(\/\*)?$/i.exec(rule)
+    if (!place) return false
+    const at = place[1]!.toLowerCase()
+    return like(at, parts) || (place[2] !== undefined && plain.startsWith(`${at}/`))
+  })
+}
+
+/** What stands for any text in a word. */
+const ANY = "\u0001"
+
+/** Whether `text` is the `parts` in their order with any text between them, read once from left to right. */
+function like(text: string, parts: readonly string[]) {
+  const [first, last] = [parts[0]!, parts.at(-1)!]
+  if (parts.length === 1) return text === first
+  if (!text.startsWith(first) || !text.endsWith(last) || text.length < first.length + last.length) return false
+  let at = first.length
+  for (const part of parts.slice(1, -1)) {
+    const found = text.indexOf(part, at)
+    if (found < 0) return false
+    at = found + part.length
   }
-  const runs = base.some((one) => RUNS.test(one))
-  for (let at = 0; at < words.length; at++) {
-    const glyd = !open[at] && /^glyd(?:-engine)?$/.test(base[at]!)
-    const first = next(at)
-    if (glyd) {
-      // (its words come from elsewhere: `echo config set a 1 | xargs glyd`)
-      if (first >= words.length && runs) return true
-      if (first < words.length && open[first]) return true
-      for (let to = first; to < words.length; to++) if (config(to) && set(next(to))) return true
-    }
-    // (a program whose name is made as the command runs may be Glyd: asked where its words are `config set`, or may be)
-    if (open[at] && !open[first] && config(first) && set(next(first))) return true
-    if (at === 0 && open[at] && config(first) && set(next(first))) return true
-    if (words.length > 1 && names(words[at]!)) return true
-  }
-  if (!runs) return false
-  const from = base.findIndex((one) => RUNS.test(one))
-  const code = base[from] === "eval" || base[from] === "invoke-expression" || base[from] === "iex" ? from : words.findIndex((word, at) => at > from && /^[-/][a-z]*[ck]$/i.test(word))
-  if (code < 0) return false
-  // (a command within the command)
-  return words.slice(code + 1).some((word, at) => (at === 0 && open[code + 1] && /[$`]/.test(word)) || (/\s|;/.test(word) && command(word, shell, list, depth + 1)))
+  return at <= text.length - last.length
 }

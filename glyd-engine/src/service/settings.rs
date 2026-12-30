@@ -706,7 +706,19 @@ impl Server {
         // (one at a time: each is a change of the file as the one before left it)
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let c = self.look_at(v)?;
-        c.file.write()?;
+        // (the screen's window says which state of the file it knows: a change by another program is not taken along with the person's)
+        // (`of`: the file that it holds; a service that was started with another file has no part in that)
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let held = v["of"].as_str().is_some_and(|of| c.models.place.as_deref().is_some_and(|p| real(p) == real(Path::new(of))));
+        if held && v["known"] != crate::own_settings::sum_of(c.file.texts().0) {
+            return Err(No {
+                code: 409,
+                why: "The settings file has a change that you have not answered for: say first whether to keep it.".into(),
+                nearest: None,
+            });
+        }
+        // (the window of the screen that asked knows it from its answer)
+        c.file.write(crate::config::By::Asked)?;
         let moment = if v["when"] == "now" { Moment::Now } else { Moment::After };
         let models = Arc::new(c.models.clone());
         *self.models.write().unwrap_or_else(|e| e.into_inner()) = models.clone();
@@ -720,7 +732,7 @@ impl Server {
         let file = models.place.as_ref().map_or(String::new(), |p| crate::os::tilde(p));
         self.pool.events.emit("settings", c.row.key, v["model"].as_str().unwrap_or(""), json!({}));
         Ok(
-            json!({"object": "glyd.settings.saved", "again": c.again.is_some(), "words": format!("Saved in {file}.{}", if c.again.is_some() { String::new() } else { format!(" {}", c.holds()) })}),
+            json!({"object": "glyd.settings.saved", "file": held.then(|| c.file.texts().1), "again": c.again.is_some(), "words": format!("Saved in {file}.{}", if c.again.is_some() { String::new() } else { format!(" {}", c.holds()) })}),
         )
     }
 }
@@ -1008,6 +1020,25 @@ mod tests {
         assert_eq!(sv.pool.in_flight("a/x"), 1);
         sv.pool.release(new);
         assert_eq!(f.log.lock().unwrap().iter().filter(|l| l.starts_with("start")).count(), 3);
+    }
+
+    /// A change on the screen is made to the state of the file that the person knows, and to no other.
+    #[test]
+    fn a_change_by_another_program_is_not_taken_along_with_the_persons() {
+        let kept = Kept::new("[global]\nmax_loaded = 3\n");
+        let known = crate::own_settings::sum_of(&kept.text());
+        let (addr, _sv) = live_with(&Fakes::new(), None, None, true, kept.models());
+        let save = |known: &str| ask(addr, json!({"do": "save", "model": "a/x", "key": "pin", "value": "true", "of": kept.file(), "known": known}));
+        let theirs = "[global]\nmax_loaded = 3\nhost = \"0.0.0.0\"\n";
+        std::fs::write(kept.file(), theirs).unwrap();
+        let (code, v) = save(&known);
+        assert_eq!((code, kept.text().as_str()), (409, theirs), "{v}");
+        let (code, v) = save(&crate::own_settings::sum_of(theirs));
+        assert_eq!((code, v["file"].as_str().unwrap()), (200, kept.text().as_str()));
+        assert!(kept.text().contains("pin = true"));
+        // (a window that holds another file than this service's says nothing of this one)
+        let (code, v) = ask(addr, json!({"do": "save", "model": "a/x", "key": "pin", "value": "false", "of": "/no/such/file.toml", "known": "x"}));
+        assert_eq!((code, &v["file"]), (200, &Value::Null));
     }
 
     /// What needs no load holds at once.

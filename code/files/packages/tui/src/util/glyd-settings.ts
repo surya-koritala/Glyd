@@ -53,3 +53,16 @@ export function over(row: Row, variant: string | undefined) {
   if (row.key !== "no_think" || !variant || variant === "default") return
   return `This conversation asks for "${variant}" (/variants), and that holds for it.`
 }
+
+/** A change of Glyd's settings file that the person has not answered for, in Glyd's words, with their two answers. */
+export type Changed = { readonly title: string; readonly text: string; readonly lines: readonly string[]; readonly sum: string; readonly ways: readonly Way[] }
+
+/** Whether there is such a change; nothing where there is none, or where nobody can say. */
+export async function changed(ask: Ask = GlydScreen.settings): Promise<Changed | undefined> {
+  const answer = await ask({ do: "file" })
+  const said = "said" in answer ? (answer.said as any) : undefined
+  return said?.changed === true && Array.isArray(said.lines) && Array.isArray(said.ways) ? said : undefined
+}
+
+export const answer = async (what: string, change: Changed, ask: Ask = GlydScreen.settings) =>
+  read<{ words: string }>(await ask({ do: what, sum: change.sum }), (said) => typeof said?.words === "string")

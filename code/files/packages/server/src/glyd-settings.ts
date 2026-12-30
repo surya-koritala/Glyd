@@ -9,7 +9,7 @@ import { GlydScreen } from "@opencode/util/glyd-screen"
 /** The id under which the page asks. */
 export const id = "glyd-settings"
 
-const calls = ["show", "fits", "check", "save", "load"]
+const calls = ["show", "fits", "check", "save", "load", "file", "keep", "back"]
 
 /** Whether the page which asks is this server's own, as the browser says and as the page shows. */
 export function own(headers: Readonly<Record<string, string | undefined>>) {

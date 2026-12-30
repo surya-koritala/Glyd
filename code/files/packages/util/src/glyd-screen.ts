@@ -50,7 +50,7 @@ export async function open(env: Record<string, string | undefined> = process.env
 
 export type Answer = { readonly said: unknown } | { readonly trouble: string; readonly nearest?: string }
 
-/** Asks Glyd about its settings, or has it change one (`do`: show, fits, check, save, load). What stands in the way, in Glyd's own words. */
+/** Asks Glyd about its settings, or has it change one (`do`: show, fits, check, save, load; file, keep, back: a change of its file by another program). What stands in the way, in Glyd's own words. */
 export async function settings(asked: Readonly<Record<string, unknown>>): Promise<Answer> {
   if (!screen) return { trouble: "Glyd's settings cannot be changed from here: glyd config set changes them, in a terminal." }
   try {

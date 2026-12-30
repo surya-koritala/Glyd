@@ -294,10 +294,12 @@ The releases up to v0.43.0 do not have it.
   default* takes it out again. A value that a flag or a variable gave when Glyd was started is shown as such, and cannot be changed there. `glyd config set KEY
   VALUE`, with `--model NAME` for one model, does the same in a terminal, and has all the other settings too.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
-  `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command that names that folder or that file, that is `glyd config set` or
-  `unset`, that names one of Glyd Code's own variables, or whose words cannot be read before it runs. In the agent's shells `glyd config set` refuses. A command is
-  judged by its words: what a script or a program does that it starts is not seen, and is asked about only as any other command is. The agent and the plugins you add
-  run as your own account.
+  `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
+  be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program has changed it,
+  or Glyd has not seen it before, it shows you what is new, line by line, and asks whether to keep it: at the start of `glyd code`, before it reads the file, and
+  within a few seconds while it is open. You are asked once, also after an edit of your own by hand or a `glyd config set`; `glyd config keep` answers it at a
+  terminal, and where nobody is there to answer, `glyd code` does not start. This tells you of a change and does not make one impossible: the agent's
+  commands, and the plugins you add, run as your own account. `glyd serve` and `glyd service` read the file as it is.
 - **Tokens per second.** The line under an answer can say how fast it was written. It does so once you turn it on: `/settings`, *Session*, *TPS* in the terminal, and
   *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it

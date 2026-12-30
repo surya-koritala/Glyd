@@ -562,10 +562,10 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "config",
-        args: "show | set KEY VALUE [--model NAME] | unset KEY [--model NAME] | path | schema | page",
+        args: "show | set KEY VALUE [--model NAME] | unset KEY [--model NAME] | keep | path | schema | page",
         summary: "the settings glyd serve and glyd service would start with, and where each comes from",
         detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
-                 command's own). set writes one key of the file's [global] section, or of a model's own with --model NAME, and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
+                 command's own). set writes one key of the file's [global] section, or of a model's own with --model NAME, and unset takes one out, the rest of the file as it was. keep shows a change of the file that another program made and asks, at a terminal, whether to keep it. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
         flags: &[],
         own: &[Flag::new("model", "NAME", "with set and unset: the key of this model's own section, which goes over [global]'s for it")],
     },

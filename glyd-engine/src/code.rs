@@ -1377,8 +1377,13 @@ fn service_words(context: Option<usize>) -> Vec<String> {
 
 /// Why this process, where it runs in a shell of the agent's, does not change Glyd's settings: they are the person's. None: it is in no such shell.
 pub(crate) fn not_for_the_agent() -> Option<String> {
-    let there = std::env::var_os(WAY_KEY).is_some_and(|k| !k.is_empty());
-    there.then(|| "this is a shell of Glyd Code's agent, and Glyd's settings are the person's to change: in Glyd Code under /settings, Glyd, or in a terminal of their own".into())
+    agents_shell(std::env::var_os(WAY_KEY))
+}
+
+/// `not_for_the_agent`, where `key` is what the environment has for the key of a way.
+pub(crate) fn agents_shell(key: Option<std::ffi::OsString>) -> Option<String> {
+    key.filter(|k| !k.is_empty())
+        .map(|_| "this is a shell of Glyd Code's agent, and Glyd's settings are the person's to change: in Glyd Code under /settings, Glyd, or in a terminal of their own".into())
 }
 
 /// How the models of `glyd code`'s own service are started: as every service starts them (`Processes`), each with the context an agent is given where nothing
@@ -2113,6 +2118,55 @@ fn context_of(a: &Args) -> Result<Option<usize>, Stop> {
     Ok(a.flag("context").or(a.flag("ctx")).map(|n| n.parse::<usize>().map_err(|_| format!("--context {n}: not a number of tokens"))).transpose()?)
 }
 
+/// The person's settings file, as they last had it: where another program has changed it since, or Glyd has not seen it before, they are shown what is new and asked,
+/// before anything here reads it. None: Glyd is told to have none.
+fn the_persons_settings(secret: &str) -> Result<Option<std::sync::Arc<crate::own_settings::Kept>>, Stop> {
+    let Some(path) = crate::config::path_of(None) else { return Ok(None) };
+    let kept = crate::own_settings::Kept::open(path, secret)?;
+    // (an answer is typed at a terminal: a pipe gives none)
+    let asks = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    while let Some(change) = kept.look() {
+        let at = crate::os::tilde(kept.path());
+        let (heading, text, back, keep) = change.words(&at);
+        let said = format!("{heading}. {text}\n  {}", change.lines.join("\n  "));
+        if !asks {
+            return Err(Stop::Why(format!("{said}\nAnswer it at a terminal: glyd config keep")));
+        }
+        eprintln!("glyd: {said}");
+        eprint!("glyd: {} or {}? [keep/back] ", keep.to_lowercase(), back.to_lowercase());
+        match answered()?.as_deref().map(|l| l.trim().to_ascii_lowercase()) {
+            Some(l) if l == "k" || l == "keep" => kept.keep(&change.sum)?,
+            Some(l) if l == "b" || l == "back" => kept.put_back()?,
+            Some(_) => {}
+            None => return Err(Stop::Why("nobody answered, and nothing was changed".into())),
+        }
+    }
+    Ok(Some(std::sync::Arc::new(kept)))
+}
+
+/// `glyd config keep`: the settings file's change is shown, and the person at the terminal says whether to keep it. The exit status.
+pub(crate) fn keep_settings() -> i32 {
+    if let Some(why) = not_for_the_agent() {
+        eprintln!("glyd config: {why}");
+        return 1;
+    }
+    match service::ensure_secret().map_err(Stop::from).and_then(|secret| the_persons_settings(&secret)) {
+        Ok(Some(kept)) => {
+            println!("{}: as you want it", kept.path().display());
+            0
+        }
+        Ok(None) => {
+            eprintln!("glyd config: the config file is none (GLYD_CONFIG): there is none to keep");
+            1
+        }
+        Err(Stop::Why(why) | Stop::Code(why, _) | Stop::Room(why, _)) => {
+            eprintln!("glyd config: {why}");
+            1
+        }
+        Err(Stop::CtrlC) => 130,
+    }
+}
+
 fn code_in(a: &Args) -> Result<i32, Stop> {
     if a.has("remove") {
         println!("{}", remove(&programs_kept())?);
@@ -2165,7 +2219,11 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         if agent.ours {
             // (always: Glyd Code asks about every change where it is not told)
             let files = settings_files(crate::config::default_path(), std::env::var_os("GLYD_CONFIG"));
-            env.push((APART, json!(kept_apart(&files, &folder)).to_string()));
+            let mut apart = kept_apart(&files, &folder);
+            // (and what Glyd knows the file by)
+            let note = crate::own_settings::note_at().display().to_string().replace('\\', "/");
+            apart.extend([format!("edit:{note}"), "shell:*settings.kept*".into()]);
+            env.push((APART, json!(apart).to_string()));
         }
         Ok(env)
     };
@@ -2174,6 +2232,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
 
     let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
+    let kept = if agent.ours { the_persons_settings(&asker.secret)? } else { None };
     let ports: Vec<u16> = (crate::connect::DEFAULT_PORT..=crate::connect::DEFAULT_PORT + 20).chain([crate::connect::OLLAMA_PORT]).collect();
     // (a server has one model, a service every one of this computer)
     let one = server_here(&asker, &ports, model.as_ref().map(Model::word).as_deref(), context, &mut note);
@@ -2216,7 +2275,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     // (a service has a model once it is downloaded, a server of one model never has another)
     let more = (role == Role::Service && agent.ours)
         .then(|| std::sync::Arc::new(more::Downloads::new(asker.clone(), up.port, crate::hub::hub_cache())) as std::sync::Arc<dyn service::More>);
-    let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more, agent.ours && (screen || web))
+    let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more, (agent.ours && (screen || web)).then_some(kept))
         .map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
     // (a model that was chosen here is named in the way back to the conversation, as one that the person named; a path is a whole one there)
     let mut named = a.clone();

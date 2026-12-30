@@ -570,6 +570,15 @@ fn toml_of(key: &str, value: &str) -> Vec<String> {
     }
 }
 
+/// Whose word a change of the config file is made on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// A person's, who was shown the change and said yes to it at a terminal: the file is known as theirs with it (src/own_settings.rs).
+    Person,
+    /// A command's: it is written as asked, and `glyd code` shows it to the person once.
+    Asked,
+}
+
 /// The file at `path` with a key changed (`changed`), not written yet.
 pub struct Changed {
     path: PathBuf,
@@ -601,8 +610,22 @@ pub fn changed(path: &Path, model: Option<&str>, key: &str, value: Option<&str>)
 }
 
 impl Changed {
-    /// Writes it: the file is made where there is none, and replaced whole, so that a reader sees the one or the other.
-    pub fn write(&self) -> Result<(), String> {
+    /// The file's text as it was read, and as it is to be.
+    pub(crate) fn texts(&self) -> (&str, &str) {
+        (&self.old, &self.new)
+    }
+
+    /// Writes it: the file is made where there is none, and replaced whole, so that a reader sees the one or the other. Err, and nothing is written, in a shell of
+    /// Glyd Code's agent: every writer of the file comes through here.
+    pub fn write(&self, by: By) -> Result<(), String> {
+        self.write_in(by, crate::code::not_for_the_agent())
+    }
+
+    /// `write`, where `agents` is why this process does not change the settings (`code::not_for_the_agent`).
+    pub(crate) fn write_in(&self, by: By, agents: Option<String>) -> Result<(), String> {
+        if let Some(why) = agents {
+            return Err(why);
+        }
         if self.new == self.old {
             return Ok(());
         }
@@ -616,13 +639,17 @@ impl Changed {
         if done.is_err() {
             let _ = std::fs::remove_file(&made);
         }
-        done.map_err(wrong)
+        done.map_err(wrong)?;
+        if by == By::Person {
+            crate::own_settings::said_yes(&self.path, &self.old, &self.new);
+        }
+        Ok(())
     }
 }
 
 /// Sets `key` of `[global]`, or of `model`'s own section, in the config file at `path` to `value`, or takes it out (None).
-pub fn set_in(path: &Path, model: Option<&str>, key: &str, value: Option<&str>) -> Result<(), String> {
-    changed(path, model, key, value)?.write()
+pub fn set_in(path: &Path, model: Option<&str>, key: &str, value: Option<&str>, by: By) -> Result<(), String> {
+    changed(path, model, key, value)?.write(by)
 }
 
 /// The config file that a command with `--config` as `named`, else GLYD_CONFIG, reads or would make. None: none (`none`).
@@ -641,10 +668,6 @@ pub fn cmd(a: &Args) -> i32 {
     match a.pos.get(1).map(String::as_str) {
         Some("path") => println!("{}", default_path().display()),
         Some(word @ ("set" | "unset")) => {
-            if let Some(why) = crate::code::not_for_the_agent() {
-                eprintln!("glyd config: {why}");
-                return 1;
-            }
             let (key, value) = (a.pos.get(2), a.pos.get(3));
             let Some(key) = key.filter(|_| a.pos.len() == if word == "set" { 4 } else { 3 }) else {
                 eprintln!(
@@ -657,7 +680,7 @@ pub fn cmd(a: &Args) -> i32 {
                 return 1;
             };
             let model = a.flag("model").filter(|m| !m.is_empty());
-            if let Err(e) = set_in(&path, model, key, value.map(String::as_str)) {
+            if let Err(e) = set_in(&path, model, key, value.map(String::as_str), By::Asked) {
                 eprintln!("glyd config: {e}");
                 return 1;
             }
@@ -665,6 +688,7 @@ pub fn cmd(a: &Args) -> i32 {
             println!("{}: {}", path.display(), value.map_or_else(|| format!("{key}{of} taken out"), |v| format!("{key}{of} is {v}")));
             println!("The service reads it when it starts: glyd service restart");
         }
+        Some("keep") => return crate::code::keep_settings(),
         Some("schema") => print!("{}", cmdtable::config_schema()),
         Some("page") => print!("{}", cmdtable::config_page()),
         Some("show") => {
@@ -691,7 +715,7 @@ pub fn cmd(a: &Args) -> i32 {
             }
         }
         _ => {
-            eprintln!("glyd config: show [serve | service] [MODEL], set KEY VALUE, unset KEY, path, schema or page (glyd help config)");
+            eprintln!("glyd config: show [serve | service] [MODEL], set KEY VALUE, unset KEY, keep, path, schema or page (glyd help config)");
             return 1;
         }
     }
@@ -784,13 +808,21 @@ context = 4096
         let dir = std::env::temp_dir().join(format!("glyd-config-set-{}", std::process::id()));
         let path = dir.join("glyd").join("config.toml");
         for (k, v) in [("keep-alive", "1h"), ("fingerprint_value", "12"), ("allow_pull", "on"), ("max_loaded", "3"), ("update_check", "off")] {
-            set_in(&path, None, k, Some(v)).unwrap();
+            set_in(&path, None, k, Some(v), By::Asked).unwrap();
         }
         let want = "[global]\nkeep_alive = \"1h\"\nfingerprint_value = \"12\"\nallow_pull = true\nmax_loaded = 3\nupdate_check = false\n";
         assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
-        assert!(set_in(&path, None, "max_loaded", Some("many")).unwrap_err().contains("max_loaded"));
-        set_in(&path, None, "update_check", None).unwrap();
+        assert!(set_in(&path, None, "max_loaded", Some("many"), By::Asked).unwrap_err().contains("max_loaded"));
+        set_in(&path, None, "update_check", None, By::Asked).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), want.replace("update_check = false\n", ""));
+        // (in a shell of Glyd Code's agent nothing is written, whoever asks)
+        let change = changed(&path, None, "max_loaded", Some("9")).unwrap();
+        let agents = crate::code::agents_shell(Some("the key of a way".into()));
+        for by in [By::Asked, By::Person] {
+            assert!(change.write_in(by, agents.clone()).unwrap_err().contains("Glyd Code's agent"));
+        }
+        assert!(!std::fs::read_to_string(&path).unwrap().contains('9'));
+        assert_eq!(crate::code::agents_shell(None).or(crate::code::agents_shell(Some("".into()))), None);
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing is left beside it");
         let _ = std::fs::remove_dir_all(dir);
     }

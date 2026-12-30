@@ -10,7 +10,7 @@ import { DialogPrompt } from "../ui/dialog-prompt"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { where } from "../util/glyd"
-import { fits, look, over, save, show, type Row, type Settings, type Way } from "../util/glyd-settings"
+import { answer, changed, fits, look, over, save, show, type Changed, type Row, type Settings, type Way } from "../util/glyd-settings"
 import { DialogGlydLoad } from "./dialog-glyd-load"
 import { Spinner } from "./spinner"
 
@@ -247,5 +247,63 @@ function DialogGlydWays(props: {
         </box>
       </box>
     </DialogLayout>
+  )
+}
+
+/** The change is looked for this often: it costs a look at one file. */
+const LOOK = 3_000
+
+/**
+ * Tells the person when another program has changed Glyd's settings file (a tool of the agent's, a script that it ran), and asks whether to keep that. It waits for the
+ * end of another dialog, and asks once for each state of the file: until it is answered, no setting can be changed.
+ */
+export function useGlydFile() {
+  const dialog = useDialog()
+  let asked: string | undefined
+  let over = false
+  const again = async () => {
+    const change = dialog.stack.length === 0 ? await changed() : undefined
+    if (over) return
+    if (change && change.sum !== asked && dialog.stack.length === 0) {
+      asked = change.sum
+      dialog.replace(() => <DialogGlydFile change={change} />)
+    }
+    timer = setTimeout(again, LOOK)
+  }
+  let timer = setTimeout(again, LOOK)
+  onCleanup(() => {
+    over = true
+    clearTimeout(timer)
+  })
+}
+
+function DialogGlydFile(props: { change: Changed }) {
+  const dialog = useDialog()
+  const toast = useToast()
+  const theme = useTheme().surface("dialog")
+  const run = async (what: string) => {
+    const done = await answer(what, props.change)
+    toast.show("trouble" in done ? { variant: "error", message: done.trouble } : { variant: "success", message: done.words })
+    dialog.clear()
+  }
+  return (
+    <DialogGlydWays
+      title={props.change.title}
+      body={() => (
+        <box gap={1}>
+          <text fg={theme.text.base} wrapMode="word">
+            {props.change.text}
+          </text>
+          <box>
+            <For each={props.change.lines}>
+              {(line) => <text fg={line.startsWith("+") ? theme.text.base : theme.text.muted}>{line}</text>}
+            </For>
+          </box>
+        </box>
+      )}
+      ways={props.change.ways}
+      onWay={(way) => void run(way.when)}
+      onNo={() => dialog.clear()}
+    />
   )
 }
