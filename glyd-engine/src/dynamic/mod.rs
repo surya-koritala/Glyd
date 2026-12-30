@@ -712,9 +712,24 @@ pub enum Op {
     /// `EmbedNorm` for a model with a value residual (`kinds::Attn::v_res`): x = bf16(x scale) where the embedding has a scale, h = bf16(rmsnorm(x) norm),
     /// and the rows of x, the embedding as the first norm reads it, kept in Blk: the value source every layer's blend reads (`Op::Blend`), which a cut
     /// between two layers hands on with the residual (`handed_over`).
+    /// With `table` (matrix of [vocabulary, layers x dim]) the tokens' rows of the per-layer inputs' table are in In as the pass begins (`Dyn::layered_host`,
+    /// `Dyn::layered_by_ids`), which every layer reads its part of (`Op::LayerInput`).
     EmbedKeep {
         scale: f32,
         norm: usize,
+        table: Option<usize>,
+    },
+    /// A layer's per-layer input from its two parts (`kinds::PerLayerIn` with a table of its own): `y`'s columns `y_at..y_at + dim` (rows `y_row` wide) =
+    /// bf16(bf16(bf16(t own) + x) blend) (`lists::LAYER_INPUT`), t the row's `dim` values of In from column `at` on, x the context's part, rows of `dim`.
+    LayerInput {
+        at: usize,
+        dim: usize,
+        x: Slot,
+        own: f32,
+        blend: f32,
+        y: Slot,
+        y_row: usize,
+        y_at: usize,
     },
     /// `width` values a row copied from `x`'s rows (`from` values apart) into `y`'s (`to` apart) from column `at` on (kernels/engine.cu `parts_rows`): a
     /// product's rows laid beside another's where an operation reads both as one row (a value residual's attention: its queries, keys and gate from one
@@ -1166,6 +1181,14 @@ impl ModelDesc {
         self.widths[s as usize]
     }
 
+    /// The matrix that is the per-layer inputs' table by token (`Op::EmbedKeep`), of a model that has one.
+    pub fn layer_table(&self) -> Option<usize> {
+        match self.first {
+            Op::EmbedKeep { table, .. } => table,
+            _ => None,
+        }
+    }
+
     /// The first slot an operation needs wider than the description has it (the operation, the slot, its width, and what the operation reads or writes a row there): a kernel would write past the slot's
     /// rows into those of another. Of the operations whose rows' widths the description says: the products by its own matrices, the attentions, the feed-forwards and what moves columns.
     pub(crate) fn narrow_slot(&self) -> Option<String> {
@@ -1184,6 +1207,7 @@ impl ModelDesc {
                 Op::Rows { x, from, y, to, .. } => vec![(*x, *from), (*y, *to)],
                 Op::Cols { from, from_row, to, to_row, .. } => vec![(*from, *from_row), (*to, *to_row)],
                 Op::Blend { x, y, width, .. } => vec![(*x, *width), (*y, *width)],
+                Op::LayerInput { at, dim, x, y, y_row, y_at, .. } => vec![(Slot::In, at + dim), (*x, *dim), (*y, (*y_row).max(y_at + dim))],
                 _ => continue,
             };
             if let Some((s, n)) = needs.into_iter().find(|&(s, n)| self.width(s) < n) {
@@ -1341,6 +1365,7 @@ impl Op {
             Op::StreamsPre { mix: StreamsMix::Gated { down, up, inject }, .. } => vec![down, up, inject],
             Op::StreamsHead { mix: HeadMix::Gated { down, up }, .. } => vec![down, up],
             Op::NgramRows(x) => vec![x.table],
+            Op::EmbedKeep { table, .. } => table.into_iter().collect(),
             Op::Mla(ref a) => match a.input {
                 MlaIn::Fused { w } => vec![w, a.q_b, a.o],
                 MlaIn::Apart { q_a, kv_a } => vec![q_a, kv_a, a.q_b, a.o],
@@ -1593,6 +1618,8 @@ pub struct Placing {
     pub ram: crate::dense_ram::Placer,
     pub hi: Option<Layout>,
     pub embed: bool,
+    /// The per-layer inputs' table on the GPU, as `embed` is (`ModelDesc::layer_table`, `LoadPlan::layered`).
+    pub layered: bool,
     /// What is at no level of its own in the family's table, where the plan has it at another (`LoadPlan::rest`). Not of a saved directory, which says its own.
     pub rest: Option<Parts>,
 }
@@ -2132,7 +2159,9 @@ fn load_part(
     // (each matrix packed here at its part's layout (`own`: `layouts_of`), all at `layout` where the level is one; the embedding where the plan has it on the GPU in the host's place lossless, for the
     // host reads the release's own values; `new_placed_tables` asks for it only of a directory that holds them)
     let whole = placing.embed.then_some(d.embed);
-    let level = |k: usize| match whole == Some(k) {
+    // (nor is a table read by token at a level's codes, wherever it is held)
+    let table = d.layer_table();
+    let level = |k: usize| match whole == Some(k) || table == Some(k) {
         true => Layout::Tiered,
         false => own.get(k).copied().unwrap_or(layout),
     };
@@ -3603,6 +3632,16 @@ impl Dyn {
         if placing.embed {
             let embed = d.embed;
             d.host.retain(|&k| k != embed);
+        }
+        #[cfg(feature = "dev")]
+        (placing.layered |= tables::LAYERED_HERE.with(std::cell::Cell::get));
+        if let Some(k) = d.layer_table() {
+            if !(st.first && st.last) || placing.across || tp::comm().is_some() {
+                return err(format!("{}: {}", d.family, crate::runtime::kinds::PerLayerIn::SPLIT_NOT_RUN));
+            }
+            if placing.layered {
+                d.host.retain(|&h| h != k);
+            }
         }
         let placing = &placing;
         // (across GPUs a draft head of the model drafts on the last stage, which holds the model's last state (`head::state`) and its LM head; a draft
@@ -5136,12 +5175,21 @@ impl Dyn {
         if let Some(f) = self.follows.as_ref().filter(|_| rows == Gather::Never) {
             f.spoil(self);
         }
-        if self.embed_host(tokens)? {
+        // (the tokens' rows of the per-layer inputs' table, into In: not for a pass of a draft head that reads none of what is staged)
+        let layered = rows != Gather::Never && self.big.d.layer_table().is_some() && !self.layered_host(tokens)?;
+        let hosted = self.embed_host(tokens)?;
+        if hosted && !layered {
+            return Ok(());
+        }
+        // (one launch a table, whatever the tokens are and however many; the stream was waited for before the pass's positions were written, and so before these)
+        self.embed_ids.write(0, &tokens.iter().map(|&t| t as i64).collect::<Vec<i64>>())?;
+        if layered {
+            self.layered_by_ids(self.embed_ids.ptr, tokens.len())?;
+        }
+        if hosted {
             return Ok(());
         }
         let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| &p.pack) else { return err("the embedding is not packed") };
-        // (one launch, whatever the tokens are and however many; the stream was waited for before the pass's positions were written, and so before these)
-        self.embed_ids.write(0, &tokens.iter().map(|&t| t as i64).collect::<Vec<i64>>())?;
         self.lib.rows(e, self.embed_ids.ptr, tokens.len() as i64, x, s)
     }
 
@@ -5896,7 +5944,7 @@ impl Dyn {
                 launch!(dp.k, [nu, 1, 1], [nt, 1, 1], s; p.slot(Slot::X), d, dp.flags.ptr, hid, last as i32)?;
                 self.mark("images: rows added")
             }
-            Op::EmbedKeep { scale, norm } => {
+            Op::EmbedKeep { scale, norm, .. } => {
                 let x = p.slot(Slot::X);
                 match scale == 1.0 {
                     true => self.kern.rmsnorm(s, x, p.small[norm].ptr, p.slot(Slot::H), nu, hid, eps)?,
@@ -5905,6 +5953,14 @@ impl Dyn {
                 let k = hid as usize;
                 self.kern.parts_rows(s, x, k, p.slot(Slot::Blk), k, k, n)?;
                 self.mark("norms")
+            }
+            Op::LayerInput { at, dim, x, own, blend, y, y_row, y_at } => {
+                use crate::kern::steps::{lists, OUT};
+                let (t, k) = (p.slot(Slot::In) + (2 * at) as u64, p.d.width(Slot::In) as i32);
+                let r = Rows::new(lists::LAYER_INPUT, nu, dim as i32).num(0, own).num(1, blend);
+                let to = p.slot(y) + (2 * y_at) as u64;
+                self.kern.rows.run(s, &r.slot(0, t, k).slot(1, p.slot(x), dim as i32).slot(OUT, to, y_row as i32))?;
+                self.mark("per-layer input")
             }
             Op::Rows { x, from, y, to, at, width } => {
                 self.kern.parts_rows(s, p.slot(x), from, p.slot(y) + (at * 2) as u64, to, width, n)?;

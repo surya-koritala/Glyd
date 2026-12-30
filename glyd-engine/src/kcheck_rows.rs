@@ -203,7 +203,7 @@ fn places(a: u16, b: u16) -> u32 {
 }
 
 /// The lists by name, with a bit for each slot that holds one row (a weight, a scalar) for every row of the call.
-const LISTS: [(&str, StepList, u32); 30] = [
+const LISTS: [(&str, StepList, u32); 31] = [
     ("norm", lists::NORM, 0b10),
     ("norm (1 + w)", lists::NORM_PLUS_ONE, 0b10),
     ("norm, root", lists::NORM_ROOT, 0b10),
@@ -234,6 +234,7 @@ const LISTS: [(&str, StepList, u32); 30] = [
     ("silu", lists::SILU, 0),
     ("silu of the mean", lists::MEAN_SILU, 0),
     ("sigmoid gate", lists::SIGMOID_GATE, 0),
+    ("per-layer input", lists::LAYER_INPUT, 0),
 ];
 
 /// Lists whose calls have slots of fp32, with a bit for each of those (the gated residual's factors, the experts' sum in fp32).

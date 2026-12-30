@@ -608,6 +608,8 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::SigmoidGate { .. }
             // (a value residual's: the source kept, a product's rows laid beside another's, the blend)
             | Op::EmbedKeep { .. }
+            // (a layer's input of each row's own two parts)
+            | Op::LayerInput { .. }
             | Op::Rows { .. }
             | Op::Blend { .. }
             // (a gated norm's gate of each row's own normed values)
@@ -4343,7 +4345,7 @@ impl Dyn {
             crate::dev::copy_h2d_async(src_dev, ins.add(chunk) as *const _, 4 * wide, s)?;
             Dyn::mark(self, "start")?;
             self.kern.step_ids(s, src_dev, self.big.tok.ptr, ids, self.tok.as_ref().map_or(0, |b| b.ptr), wide)?;
-            self.lib.rows(&e, ids, wide as i64, self.big.slot(super::Slot::X), s)?;
+            self.rows_by_ids(&e, ids, wide)?;
         }
         self.rope_write(&ropes)?;
         self.stage_images(&spans)?;

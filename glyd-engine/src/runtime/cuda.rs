@@ -189,11 +189,10 @@ impl<'e> Backend for Cuda<'e> {
         &self.devices
     }
 
-    /// Every kind the executor runs, of the matrices it reads (bf16 packed at a level or held as saved, FP8 as released: weights.rs). Refused: per-layer
-    /// inputs (the executor's lowering refuses them, src/dynamic/lower.rs) and matrices of other formats.
+    /// Every kind the executor runs, of the matrices it reads (bf16 packed at a level or held as saved, FP8 as released: weights.rs). Refused: matrices
+    /// of other formats.
     fn supports(&self, kind: &KindRef, fmt: &Format) -> Support {
         match (kind, fmt) {
-            (KindRef::PerLayer, _) => Support::No("per-layer inputs (E2B, E4B): not an operation of the executor yet".into()),
             (_, Format::F32 | Format::Mxfp4) => Support::No(format!("{fmt:?} matrices: the executor reads bf16 and FP8 ones")),
             (_, Format::Bf16 | Format::Lossless | Format::Lossy(_) | Format::Fp8Block) => Support::Yes { rate: 1.0 },
         }
@@ -265,9 +264,11 @@ mod tests {
     /// operation of every layer is in one piece: the description's blocks, in order, are the executor's runs.
     #[test]
     fn every_block_is_a_piece_of_its_kind() {
-        const CASES: [&str; 24] = [
+        const CASES: [&str; 26] = [
             "gemma4",
             "gemma4-kv",
+            "gemma4-e",
+            "gemma4-e4",
             "dense",
             "qwen35",
             "qwen35moe",
@@ -297,7 +298,7 @@ mod tests {
             crate::logits::random_model(case, &dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             let (kinds, _) = crate::runtime::describe::describe_dir(&dir).unwrap();
             let low = match case {
-                "gemma4" | "gemma4-kv" => crate::dynamic::gemma4::lowered(&dir, &crate::gemma4::ConfigG4::load(&dir).unwrap()),
+                "gemma4" | "gemma4-kv" | "gemma4-e" | "gemma4-e4" => crate::dynamic::gemma4::lowered(&dir, &crate::gemma4::ConfigG4::load(&dir).unwrap()),
                 "dense" => crate::dynamic::dense::lowered(&dir),
                 _ => crate::dynamic::split::lowered_of(&crate::runtime::config::ModelConfig::load(&dir).unwrap(), 4096),
             }

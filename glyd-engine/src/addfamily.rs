@@ -132,6 +132,8 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "embeddinggemma2",
         "its per-layer branch reads its token's per-layer input, which the reference of the layer kinds runs in the model, not as a block a check can run alone: its logits case holds the model whole, in order and read both ways",
     ),
+    ("gemma4-e", "its layers read their token's per-layer input, which the reference of the layer kinds runs in the model, as embeddinggemma2's: its logits case holds the model whole"),
+    ("gemma4-e4", "its layers read their token's per-layer input, which the reference of the layer kinds runs in the model, as embeddinggemma2's: its logits case holds the model whole"),
     (
         "qwen4x-cb",
         "its experts are read from a codes pack at two bits, not from the checkpoint the CPU reference of the layer kinds reads: its logits case holds the expert cache",

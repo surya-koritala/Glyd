@@ -68,15 +68,13 @@ fn bf16_round(x: f32) -> f32 {
 /// Blk); a layer's branch makes its input from them, the layer's rows of the projection (`Mid`, [rows, dim]) normed a row at a time, the projection's
 /// scale hidden^-0.5 taken into the norm's eps (rms(c s) = rms(c) at eps / s^2); then gate's product of the residual as it is, beside the input in Gu
 /// (the gate's rows padded with zero rows to the input's place, the input's columns copied there), `Op::GeluMul` of the two, the projection back and its
-/// sandwich add with the scalar. Per-layer inputs with a table of their own (Gemma 4's E2B and E4B) are refused by name.
+/// sandwich add with the scalar. Per-layer inputs with a table of their own (`PerLayerIn::own`: Gemma 4's E2B and E4B) differ in the input alone: it is made in its
+/// place in Gu by `Op::LayerInput` of the normed projection and the layer's columns of the tokens' rows of the table, which lie in In from the pass's beginning
+/// (`Op::EmbedKeep::table`, held where the kind says: src/dynamic/tables.rs).
 pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     super::split::runs(d)?;
     let m = &d.desc;
-    let ple = match m.embed.per_layer {
-        Some(p) if p.own => return err("Gemma 4: per-layer inputs (E2B, E4B): not an operation of the executor yet"),
-        Some(p) => Some(p),
-        None => None,
-    };
+    let ple = m.embed.per_layer;
     // (the blocks of a layer: attention and MLP, and the per-layer branch where there are per-layer inputs)
     let per = if ple.is_some() { 3 } else { 2 };
     // (the executor's head computes in floats from its product on, whatever a release rounds between: `Kern::logits_steps`)
@@ -90,6 +88,9 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
     let layers = m.blocks.len() / per;
     if ple.is_some_and(|p| p.layers != layers || p.dim == 0) {
         return err(format!("Gemma 4: per-layer inputs of {ple:?} for {layers} layers"));
+    }
+    if let Some(p) = ple.filter(|p| p.own && p.vocab < m.vocab) {
+        return err(format!("Gemma 4: per-layer inputs from a table of {} tokens, where the vocabulary has {}", p.vocab, m.vocab));
     }
     let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
         match role(roles, r) {
@@ -215,11 +216,17 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
             mats.push(up);
             let (post, scale) = (name(one(gr, "norm_out")?), name(one(gr, "res_scale")?));
             // (the projection's scale hidden^-0.5 in the norm's eps: rms(c / sqrt(h)) at eps is rms(c) at eps h)
+            let input = if p.own {
+                let (own, blend) = (bf16_round((dim as f32).sqrt()), std::f32::consts::FRAC_1_SQRT_2);
+                Op::LayerInput { at: l * dim, dim, x: Slot::Mid, own, blend, y: Slot::Gu, y_row: 2 * dim, y_at: dim }
+            } else {
+                Op::Cols { from: Slot::Mid, from_row: dim, from_at: 0, to: Slot::Gu, to_row: 2 * dim, to_at: dim, width: dim }
+            };
             layer.extend([
                 Op::Linear { w, x: Slot::Blk, y: Slot::Mid, name: "per-layer input" },
                 Op::RmsNorm { x: Slot::Mid, w: *norm, y: Slot::Mid, weight: NormW::Plain, eps: p.norm.eps * h as f32 },
                 Op::Linear { w: w + 1, x: Slot::X, y: Slot::Gu, name: "per-layer gate" },
-                Op::Cols { from: Slot::Mid, from_row: dim, from_at: 0, to: Slot::Gu, to_row: 2 * dim, to_at: dim, width: dim },
+                input,
                 Op::GeluMul { inter: dim },
                 Op::Linear { w: w + 2, x: Slot::M, y: Slot::D, name: "per-layer projection" },
                 Op::AddNorm { y: Slot::D, post, scalar: Some(scale), next },
@@ -241,6 +248,19 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         }
         (h, tied) => return err(format!("Gemma 4: a head of {h:?} where tied is {tied}")),
     };
+    // (the per-layer inputs' table by token, last: a row holds every layer's values)
+    let table = match ple.filter(|p| p.own) {
+        Some(p) => {
+            let it = item(vec![one(&d.extra, "ple_embed")?], shape)?;
+            if (it.rows, it.cols) != (p.vocab, p.layers * p.dim) {
+                return err(format!("Gemma 4: a per-layer table of {} x {}, where {ple:?} is read", it.rows, it.cols));
+            }
+            mats.push(it);
+            Some((mats.len() - 1, p))
+        }
+        None => None,
+    };
+    let host = table.filter(|(_, p)| super::tables::forced().unwrap_or(p.table) == crate::runtime::kinds::TableAt::Host).map(|t| t.0);
     let mut widths = [0usize; SLOTS];
     for (s, w) in [
         (Slot::X, m.hidden),
@@ -255,6 +275,8 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         // (per-layer inputs: the embedding's scaled rows kept, and a layer's input)
         (Slot::Blk, if ple.is_some() { m.hidden } else { 0 }),
         (Slot::Mid, ple.map_or(0, |p| p.dim)),
+        // (the tokens' rows of the per-layer table)
+        (Slot::In, table.map_or(0, |(_, p)| p.layers * p.dim)),
     ] {
         widths[s as usize] = w;
     }
@@ -276,7 +298,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
             let (scale, norm) = (bf16_round(m.embed.scale), in_norms.first().copied().ok_or_else(|| Error("Gemma 4: no layers".into()))?);
             // (per-layer inputs read the embedding's scaled rows in every layer: kept in Blk)
             if ple.is_some() {
-                Op::EmbedKeep { scale, norm }
+                Op::EmbedKeep { scale, norm, table: table.map(|t| t.0) }
             } else {
                 Op::EmbedNorm { scale, norm }
             }
@@ -294,7 +316,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         v4: None,
         hc: (0.0, 0),
         logit_mult: 0.0,
-        host: Vec::new(),
+        host: host.into_iter().collect(),
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
@@ -599,7 +621,7 @@ fn dense_of(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     // its rows normed in place, and the first block's norm the first layer's first operation, in `layer`)
     let begin = |norm: usize, layer: &mut Vec<Op>| match embed_ones {
         // (a value residual's model: the scaled rows kept beside the first norm, `Op::EmbedKeep`)
-        _ if v_res => Op::EmbedKeep { scale: bf16_round(m.embed.scale), norm },
+        _ if v_res => Op::EmbedKeep { scale: bf16_round(m.embed.scale), norm, table: None },
         Some((ones, e)) => {
             layer.push(Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps });
             Op::RmsNorm { x: Slot::X, w: ones, y: Slot::X, weight: NormW::Plain, eps: e }
@@ -8893,7 +8915,7 @@ mod tests {
     }
 
     /// Per-layer inputs (E2B, E4B) on the CPU reference: a random Gemma 4 with them describes as three blocks a layer (the branch's after the MLP, the layer
-    /// scalar moved onto it), its inputs are the formula by hand for a token, the whole model runs, and the executor's lowering refuses it by name.
+    /// scalar moved onto it), its inputs are the formula by hand for a token, the whole model runs, and the executor's lowering reads the table by rows.
     #[cfg(feature = "dev")]
     #[test]
     fn gemma4_per_layer_inputs_on_the_reference() {
@@ -8939,9 +8961,29 @@ mod tests {
         assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.0)), "{:?} {:?}", &got[..4], &want[..4]);
         let logits = m.forward(&[2, 9, 40, 77], 0).unwrap();
         assert!(logits.len() == 4 && logits.iter().flatten().all(|v| v.is_finite()));
-        let e = gemma4(&d, &|n: &str| d.shapes.get(n).cloned(), vec![1], 4096).unwrap_err().msg;
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(e.contains("per-layer inputs"), "{e}");
+        // (lowered: the table a matrix of its own, held on the host, a token's row in In; each layer's columns of it blended with its normed projection in Gu)
+        let low = gemma4(&d, &|n: &str| d.shapes.get(n).cloned(), vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let k = low.layer_table().unwrap();
+        assert_eq!((low.mats[k].rows, low.mats[k].cols, low.width(Slot::In), low.host.clone()), (512, 96, 96, vec![k]));
+        for (l, ops) in low.layers.iter().enumerate() {
+            let input = ops.iter().find(|o| matches!(o, Op::LayerInput { .. })).unwrap();
+            let own = 32f32.sqrt();
+            assert!(
+                matches!(*input, Op::LayerInput { at, dim: 32, x: Slot::Mid, own: o, y: Slot::Gu, y_row: 64, y_at: 32, .. } if at == 32 * l && (o - own).abs() < 0.03),
+                "{input:?}"
+            );
+        }
+        assert_eq!(low.narrow_slot(), None);
+        // (a pass that ends for the rows that are read ends at its last attention, and moves those rows of the table with them)
+        let end = super::super::read_rows::End::of(&low, &|op| super::super::read_rows::described(&low, op), None).unwrap();
+        assert!(matches!(low.layers[end.at.0][end.at.1], Op::Attn(_)) && end.at.0 == 2, "{:?}", end.at);
+        assert!(end.slots.contains(&(Slot::In, 96)) && end.slots.contains(&(Slot::Blk, 128)), "{end:?}");
+        // (a table of fewer tokens than the vocabulary: refused in words)
+        let mut short = d.clone();
+        short.desc.embed.per_layer.as_mut().unwrap().vocab = 256;
+        let e = gemma4(&short, &|n: &str| short.shapes.get(n).cloned(), vec![1], 4096).unwrap_err().msg;
+        assert!(e.contains("a table of 256 tokens"), "{e}");
     }
 
     /// EmbeddingGemma 2's released text encoder lowered (its config as the release has it, its shapes the description's): each layer the attention and the
@@ -8991,7 +9033,8 @@ mod tests {
         let end = super::super::read_rows::End::of(&m, &|op| super::super::read_rows::described(&m, op), None).unwrap();
         assert_eq!((end.at, m.widths[Slot::Gu as usize]), ((23, 11), 4096));
         assert!(end.slots.contains(&(Slot::X, 512)) && end.slots.contains(&(Slot::Gu, 1024)), "{end:?}");
-        // (Gemma 4's per-layer inputs, from a table of their own, stay refused by name)
+        // (Gemma 4's per-layer inputs are from a table of their own, which this encoder has not)
+        assert!(m.layer_table().is_none() && m.host.is_empty() && m.widths[Slot::In as usize] == 0);
         let mut c = config.clone();
         c["text_config"]["model_type"] = "gemma4_text".into();
         c["model_type"] = "gemma4".into();
@@ -9000,7 +9043,8 @@ mod tests {
         c["text_config"]["global_head_dim"] = 512.into();
         c["text_config"]["enable_moe_block"] = false.into();
         if let Ok(g) = crate::runtime::describe::describe(&c) {
-            assert!(gemma4(&g, &|n: &str| g.shapes.get(n).cloned(), vec![1], 8192).unwrap_err().msg.contains("per-layer inputs"));
+            let g = gemma4(&g, &|n: &str| g.shapes.get(n).cloned(), vec![1], 8192).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!((g.widths[Slot::In as usize], g.host.len()), (24 * 512, 1));
         }
     }
 
