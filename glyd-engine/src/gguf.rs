@@ -1398,6 +1398,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     }
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", root.display()), "");
     std::fs::create_dir_all(root).map_err(io)?;
+    crate::store::clear_unfinished(root);
     let tmp = root.join(format!(".tmp-{}-{stem}-{key}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
