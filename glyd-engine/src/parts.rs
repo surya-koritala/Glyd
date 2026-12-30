@@ -217,13 +217,6 @@ impl Parts {
     pub fn words(&self, experts: bool) -> Option<String> {
         const SAID: [&str; NAMED.len()] =
             ["the routed experts", "the shared experts", "the feed-forwards", "the attention", "the recurrent layers", "the embedding", "the LM head"];
-        let bits = |l: Layout| match l {
-            Layout::Int6 => "six bits".to_string(),
-            Layout::Int5 => "five bits".to_string(),
-            Layout::Int4 => "four bits".to_string(),
-            Layout::Tiered => "the release's own values (penguin)".to_string(),
-            l => format!("{}'s codes", word(l)),
-        };
         let mut said: Vec<(Layout, Vec<&str>)> = Vec::new();
         for (name, l) in SAID.iter().zip(&self.own).skip(usize::from(!experts)).filter_map(|(n, l)| l.filter(|&l| l != self.rest).map(|l| (*n, l))) {
             match said.iter_mut().find(|x| x.0 == l) {
@@ -299,12 +292,26 @@ fn word(l: Layout) -> &'static str {
     crate::levels::name_of(l)
 }
 
+/// The layout `l` as `Parts::words` says it.
+fn bits(l: Layout) -> String {
+    match l {
+        Layout::Int6 => "six bits".to_string(),
+        Layout::Int5 => "five bits".to_string(),
+        Layout::Int4 => "four bits".to_string(),
+        Layout::Tiered => "the release's own values (penguin)".to_string(),
+        l => format!("{}'s codes", word(l)),
+    }
+}
+
 /// What the model of the config.json `m` is at a level where its parts are not all in one layout, in words (`Parts::words`): as the saved directory `dir` holds it, or as it is packed. None where
-/// the level holds every matrix in one layout. `rest`: the layout of what its table names no level for, where the plan has it at another (`LoadPlan::rest`).
+/// the level holds every matrix in one layout by its table. `rest`: the layout of what its table names no level for, where the plan has it at another (`LoadPlan::rest`).
 pub fn said(dir: Option<&std::path::Path>, m: &ModelConfig, level: Layout, rest: Option<Layout>) -> Option<String> {
     let saved = dir.and_then(|d| crate::weights::v7_manifest(d).ok().flatten());
-    let table = Parts::of_config(m, level);
-    let table = rest.map_or(table, |l| table.with_rest(l));
+    let own = Parts::of_config(m, level);
+    let table = rest.map_or(own, |l| own.with_rest(l));
+    if let (None, Some(all)) = (&saved, table.one().filter(|_| rest.is_some_and(|l| l != own.rest))) {
+        return Some(format!("everything in {}, for want of room: a GPU with more has what every token goes through in {}", bits(all), bits(own.rest)));
+    }
     if saved.is_none() && table.one().is_some() {
         return None;
     }

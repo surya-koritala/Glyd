@@ -640,7 +640,7 @@ fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
     let at = |k: &str| j[k].as_u64().unwrap_or_else(|| panic!("{k}: {}", f.text));
     assert_eq!(at("users"), 4, "{}", f.text);
     // (that GPU holds the model with everything in four bits alone, as it did before the matrices every token reads were in six; one with 48 GB has those in six and says so)
-    assert!(j["parts"].is_null(), "{}", f.text);
+    assert!(j["parts"].as_str().is_some_and(|p| p.starts_with("everything in four bits")), "{}", f.text);
     let roomy = fit_report(&crate::args::Args::from(["fit", &format!("{}:wren", dir.display()), "--machine", "a6000"].map(String::from)))
         .unwrap_or_else(|r| panic!("{}", r.what));
     assert!(roomy.json["parts"].as_str().is_some_and(|p| p.contains("six bits")), "{}", roomy.text);
