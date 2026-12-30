@@ -5,7 +5,8 @@ COUNT), so a token dropped, doubled or out of its place changes all that follow.
 
     python3 tests/clients/cluster_check.py --key-file FILE --letters FIRST COUNT URL [URL ...] [--only NAME]
 
-With `--glyd GLYD --states DIR ... --pages URL ...` what each machine says of the cluster is checked too: `glyd cluster status`, `GET /v1/cluster` and the page's own record of it.
+With `--glyd GLYD --states DIR ... --pages URL ...` what each machine says of the cluster is checked too: `glyd cluster status`, `trace` and `bench`, `GET /v1/cluster` and
+what the page is drawn of.
 With `--lost` the last machine has just ended, and only what is said of that is checked.
 
 With `--real URL0` in place of `--letters` the stages are the engine's own: a reply is held to what `glyd serve` at URL0 answers for the same model (greedy), and past the
@@ -518,6 +519,147 @@ def the_cluster_is_shown_to_who_holds_a_key():
             assert code in (401, 403) and "machine1" not in text, (code, text)
         code, _, text = ask(page.partition("/#k=")[0], "/ui/v1/state", token=None, headers={"X-Starlings-UI": page.partition("/#k=")[2], "Host": "example.com"})
         assert code in (400, 401, 403, 421) and "machine1" not in text, (code, text)
+
+
+def cluster(state, *words, url=None, code=0, **env):
+    """What `glyd cluster WORDS` says on the machine that keeps `state`, whose API is at `url`."""
+    env = {**os.environ, **({"STARLINGS_TEST_FRONT_PORT": url.rpartition(":")[2]} if url else {}), **env}
+    r = subprocess.run([args.glyd, "cluster", "--state-dir", state, *words], capture_output=True, text=True, timeout=300, check=False, env=env)
+    assert r.returncode == code, (words, r.returncode, r.stdout, r.stderr)
+    return r.stdout if code == 0 else r.stderr
+
+
+def counted(steps):
+    """The entries of a stage's steps: (steps, from, waited, queued, engine, sent), times in ms."""
+    digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    numbers = [sum(digits.index(c) << (6 * k) for k, c in enumerate(steps[i : i + 4])) for i in range(0, len(steps), 4)]
+    return [(e[0], *(n / 100 for n in e[1:])) for e in (numbers[i : i + 6] for i in range(0, len(numbers), 6))]
+
+
+@check
+def a_request_s_time_is_told_where_it_may_be():
+    """A long reply asked at each machine: one trace, the same to the operator of the machine that coordinates and to the key's holder on any, with every token, step and machine,
+    and no word of what was said; a machine that joined shows none without the key."""
+    own = [() if k == 0 else ("--key-file", args.key_file) for k in range(len(args.states))]
+    word = "quokka"
+    for at, url in enumerate(args.urls):
+        path, body = chat(f"Count for the {word} of machine {at}", args.long, False)
+        reply = ok(url, path, body)
+        name, usage = reply["id"], reply["usage"]
+        seen = {f"GET at {u}": ok(u, f"/v1/cluster/traces/{name}") for u in args.urls}
+        seen.update({f"trace in {state}": json.loads(cluster(state, "trace", name, "--json", *key)) for state, key in zip(args.states, own)})
+        trace = next(iter(seen.values()))
+        for who, other in seen.items():
+            assert other == trace, f"{who}: {other} is not {trace}"
+        assert (trace["id"], trace["prompt_tokens"], trace["tokens"], trace["end"]) == (name, usage["prompt_tokens"], usage["completion_tokens"], "length"), trace
+        text = json.dumps(trace)
+        assert word not in text and "Count" not in text and reply["choices"][0]["message"]["content"][:20] not in text, trace
+        made = 0
+        for run in trace["runs"]:
+            assert run["before"] == made and 0 < run["tokens"] <= 1024 and not run["lost"], run
+            made += run["tokens"]
+            begun = run["from_ms"] + run["waited_ms"]
+            end = begun + run["setup_ms"] + run["ran_ms"]
+            assert sorted(s["machine"] for s in run["stages"]) == [f"machine{k + 1}" for k in range(len(args.urls))], run
+            layer = 0
+            for stage in run["stages"]:
+                assert stage["layers"][0] == layer < stage["layers"][1], run
+                layer = stage["layers"][1]
+                steps = counted(stage["steps"])
+                assert sum(s[0] for s in steps) == stage["prompt_steps"] + run["tokens"] - 1 and stage["prompt_steps"] > 0, stage
+                ends = [s[1] + sum(s[2:]) for s in steps]
+                assert all(a <= b[1] + 0.1 for a, b in zip(ends, steps[1:])), f"two steps at once: {steps}"
+                assert begun <= stage["from_ms"] + stage["off_ms"] and stage["from_ms"] - stage["off_ms"] + ends[-1] <= end + 1, (stage, end)
+        assert made == trace["tokens"] and len(trace["runs"]) >= args.long // 1024, trace
+        for state, page, keyed in zip(args.states, args.pages, own):
+            first = cluster(state, "trace", "last", *keyed).splitlines()[0]
+            assert first.startswith(name + ": "), first
+            listed = cluster(state, "trace", *keyed)
+            assert name in listed.splitlines()[1] and ", in " in listed.splitlines()[1], listed
+            where, _, key = page.partition("/#k=")
+            if keyed:
+                for words in ((), ("last",), (name,)):
+                    refused = cluster(state, "trace", *words, code=1)
+                    assert "the machine that coordinates" in refused and "--key-file" in refused and name not in refused, refused
+                for path in ("/ui/v1/traces", f"/ui/v1/traces/{name}"):
+                    code, _, text = ask(where, path, token=None, headers={"X-Starlings-UI": key})
+                    assert code == 403 and "the machine that coordinates" in text and name not in text, (code, text)
+                continue
+            assert "without it" in cluster(state, "trace", "--key-file", args.key_file, code=1)
+            shown = ok(where, f"/ui/v1/traces/{name}", token=None, headers={"X-Starlings-UI": key})
+            assert [s["steps"] for s in shown["runs"][0]["stages"]] == [sum(e[0] for e in counted(s["steps"])) for s in trace["runs"][0]["stages"]], shown
+            assert all(part["engine"] > 0 for run in shown["runs"] for s in run["stages"] for part in s["spent"]), shown
+            assert ok(where, "/ui/v1/traces", token=None, headers={"X-Starlings-UI": key})[0]["id"] == name
+            code, _, text = ask(where, "/ui/v1/traces", token=None)
+            assert code == 401 and name not in text, (code, text)
+            code, _, text = ask(where, "/ui/v1/traces", token=None, headers={"X-Starlings-UI": key, "Host": "example.com"})
+            assert code != 200 and name not in text, (code, text)
+        for path in ("/v1/cluster/traces", f"/v1/cluster/traces/{name}"):
+            for wrong in (None, "0" * 64):
+                code, _, text = ask(url, path, token=wrong)
+                assert code == 401 and name not in text, (code, text)
+        assert ask(url, "/v1/cluster/traces/chatcmpl-none")[0] == 404
+    wrong = os.path.join(args.states[-1], "wrong-key")
+    with open(wrong, "w") as f:
+        f.write("0" * 64)
+    assert "not a token of this cluster" in cluster(args.states[-1], "trace", "--key-file", wrong, code=1)
+    for state, keyed in zip(args.states, own):
+        assert "no request" in cluster(state, "trace", "chatcmpl-none", *keyed, code=1)
+        file = os.path.join(state, "trace.json")
+        cluster(state, "trace", name[:24], "--chrome", file, *keyed)
+        assert os.stat(file).st_mode & 0o77 == 0, oct(os.stat(file).st_mode)
+        with open(file) as f:
+            drawn = json.load(f)["traceEvents"]
+        rows = [e["args"]["name"] for e in drawn if e["ph"] == "M"]
+        assert len(rows) == 1 + len(args.urls) and all(any(f"machine{k + 1} " in r for r in rows) for k in range(len(args.urls))), rows
+        assert "File exists" in cluster(state, "trace", name, "--chrome", file, *keyed, code=1)
+        os.remove(file)
+
+
+@check
+def a_bench_says_what_it_was_measured_on():
+    """The bench of the program itself on each machine, two results side by side, and no key and no address in one."""
+    files = []
+    for k, (url, state) in enumerate(zip(args.urls, args.states)):
+        files.append(os.path.join(state, f"bench-{k}.json"))
+        own = () if k == 0 else ("--key-file", args.key_file)
+        if own:
+            assert "--key-file" in cluster(state, "bench", "--loads", "short:1", url=url, code=1)
+        cluster(state, "bench", "--loads", "short:1,short:2", "--runs", "2", "--max-tokens", "24", "--eval", "tools", "--out", files[k], *own, url=url)
+        with open(files[k]) as f:
+            text = f.read()
+        assert TOKEN not in text, "the key is in the result"
+        result = json.loads(text)
+        machines = [m["name"] for m in result["cluster"]["machines"]]
+        assert sorted(machines) == [f"machine{n + 1}" for n in range(len(args.urls))], machines
+        assert [p["machine"] for p in result["cluster"]["models"][0]["parts"]] and not any(m.get("nodes") for m in result["cluster"]["machines"]), result["cluster"]
+        assert [(c["conc"], c["errors"]) for c in result["cells"]] == [(1, 0), (2, 0)], result["cells"]
+        assert all(len(c["cluster"]["machines"]) == len(args.urls) for c in result["cells"]), result["cells"]
+        assert all(c["decode_tps_per_user"]["median"] > 0 for c in result["cells"]), result["cells"]
+        # (letters without a sense call no tool; but every request with tools and with earlier calls is one the cluster answers, in each of the three forms)
+        asked = result["quality"]["tools"]
+        assert asked["problems"] == 36 and not asked["failed"], (asked["problems"], asked["failed"])
+        assert len(asked["wrong"]) == 36 - asked["correct"] and all(w["why"] for w in asked["wrong"]), asked
+    said = cluster(args.states[0], "bench", "--compare", files[0], files[-1])
+    assert "short x1" in said and "short x2" in said and "machine1" in said and "right answers" in said, said
+    assert "--eval" in cluster(args.states[0], "bench", "--quality", code=1)
+    with open(files[0]) as f:
+        other = json.load(f)
+    other["cluster"]["models"][0]["model"] = "another/model"
+    with open(files[0] + ".other", "w") as f:
+        json.dump(other, f)
+    assert "not of the same model" in cluster(args.states[0], "bench", "--compare", files[0], files[0] + ".other", code=1)
+
+
+@check
+def other_programs_are_told_how_to_ask():
+    """`glyd connect` finds the cluster at each machine as it finds any server of this account, and says its address and model, never its key."""
+    for url in args.urls:
+        port = url.rpartition(":")[2]
+        for tool, line in (("anthropic", f"ANTHROPIC_BASE_URL={url}\n"), ("openai", f"OPENAI_BASE_URL={url}/v1")):
+            r = subprocess.run([args.glyd, "connect", tool, "--port", port], capture_output=True, text=True, timeout=60, check=False, env={**os.environ, "GLYD_API_KEY": TOKEN})
+            said = r.stdout + r.stderr
+            assert r.returncode == 0 and line in r.stdout and f"the server at {url} serves " in r.stderr and TOKEN not in said, said
 
 
 def a_lost_machine_is_told():

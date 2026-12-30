@@ -147,8 +147,8 @@ fn q5_1(b: &[u8], out: &mut [f32]) {
 
 fn q8_0(b: &[u8], out: &mut [f32]) {
     let d = half(b, 0);
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = (b[2 + i] as i8) as f32 * d;
+    for (o, c) in out.iter_mut().zip(&b[2..34]) {
+        *o = (*c as i8) as f32 * d;
     }
 }
 
@@ -178,9 +178,11 @@ fn two(q: &[u8], i: usize) -> u8 {
 /// Q2_K: byte `i / 16` of the first 16 holds the scale (low four bits) and the offset (high four) of value `i`.
 fn q2_k(b: &[u8], out: &mut [f32]) {
     let (d, dmin) = (half(b, 80), half(b, 82));
-    for (i, o) in out.iter_mut().enumerate() {
-        let s = b[i / 16];
-        *o = (d * (s & 15) as f32) * two(&b[16..80], i) as f32 - dmin * (s >> 4) as f32;
+    for (j, run) in out.chunks_exact_mut(16).enumerate() {
+        let (scale, offset) = (d * (b[j] & 15) as f32, dmin * (b[j] >> 4) as f32);
+        for (i, o) in run.iter_mut().enumerate() {
+            *o = scale * two(&b[16..80], 16 * j + i) as f32 - offset;
+        }
     }
 }
 
@@ -190,12 +192,14 @@ fn q2_k(b: &[u8], out: &mut [f32]) {
 fn q3_k(b: &[u8], out: &mut [f32]) {
     let d = half(b, 108);
     let s = &b[96..108];
-    for (i, o) in out.iter_mut().enumerate() {
-        let j = i / 16;
+    for (j, run) in out.chunks_exact_mut(16).enumerate() {
         let low = if j < 8 { s[j] & 15 } else { s[j - 8] >> 4 };
-        let scale = (low | ((s[8 + j % 4] >> (2 * (j / 4))) & 3) << 4) as i32 - 32;
-        let third = (b[i % 32] >> (i / 32)) & 1;
-        *o = (d * scale as f32) * (two(&b[32..96], i) as i32 - if third == 1 { 0 } else { 4 }) as f32;
+        let scale = d * ((low | ((s[8 + j % 4] >> (2 * (j / 4))) & 3) << 4) as i32 - 32) as f32;
+        for (i, o) in run.iter_mut().enumerate() {
+            let i = 16 * j + i;
+            let third = (b[i % 32] >> (i / 32)) & 1;
+            *o = scale * (two(&b[32..96], i) as i32 - if third == 1 { 0 } else { 4 }) as f32;
+        }
     }
 }
 
@@ -223,19 +227,25 @@ pub(crate) fn paired(q: &[u8], i: usize) -> u8 {
 
 fn q4_k(b: &[u8], out: &mut [f32]) {
     let (d, dmin) = (half(b, 0), half(b, 2));
-    for (i, o) in out.iter_mut().enumerate() {
-        let (scale, offset) = scale_offset(&b[4..16], i / 32);
-        *o = (d * scale as f32) * paired(&b[16..144], i) as f32 - dmin * offset as f32;
+    // (32 values of a scale and an offset: the low bits of 32 bytes, and the next 32 the high bits of the same)
+    for (j, run) in out.chunks_exact_mut(32).enumerate() {
+        let (scale, offset) = scale_offset(&b[4..16], j);
+        let (scale, offset, shift) = (d * scale as f32, dmin * offset as f32, 4 * (j % 2));
+        for (o, c) in run.iter_mut().zip(&b[16 + 32 * (j / 2)..][..32]) {
+            *o = scale * ((c >> shift) & 15) as f32 - offset;
+        }
     }
 }
 
 /// Q5_K: a value's fifth bit is bit `i / 32` of byte `i % 32` of the 32 before the codes.
 fn q5_k(b: &[u8], out: &mut [f32]) {
     let (d, dmin) = (half(b, 0), half(b, 2));
-    for (i, o) in out.iter_mut().enumerate() {
-        let (scale, offset) = scale_offset(&b[4..16], i / 32);
-        let c = paired(&b[48..176], i) | ((b[16 + i % 32] >> (i / 32)) & 1) << 4;
-        *o = (d * scale as f32) * c as f32 - dmin * offset as f32;
+    for (j, run) in out.chunks_exact_mut(32).enumerate() {
+        let (scale, offset) = scale_offset(&b[4..16], j);
+        let (scale, offset, shift) = (d * scale as f32, dmin * offset as f32, 4 * (j % 2));
+        for ((o, c), fifth) in run.iter_mut().zip(&b[48 + 32 * (j / 2)..][..32]).zip(&b[16..48]) {
+            *o = scale * (((c >> shift) & 15) | ((fifth >> j) & 1) << 4) as f32 - offset;
+        }
     }
 }
 
@@ -253,9 +263,11 @@ pub(crate) fn six(b: &[u8], i: usize) -> u8 {
 /// Q6_K: scale `i / 16` is value `i`'s, its code `six`.
 fn q6_k(b: &[u8], out: &mut [f32]) {
     let d = half(b, 208);
-    for (i, o) in out.iter_mut().enumerate() {
-        let scale = b[192 + i / 16] as i8;
-        *o = (d * scale as f32) * (six(b, i) as i32 - 32) as f32;
+    for (j, run) in out.chunks_exact_mut(16).enumerate() {
+        let scale = d * (b[192 + j] as i8) as f32;
+        for (i, o) in run.iter_mut().enumerate() {
+            *o = scale * (six(b, 16 * j + i) as i32 - 32) as f32;
+        }
     }
 }
 
@@ -494,6 +506,84 @@ pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blocks that are decoded a run of one scale at a time are the values that each has by itself, bit for bit, whatever their bytes: scales past every range, zeros and NaNs among them.
+    #[test]
+    fn a_run_of_one_scale_is_its_values_one_by_one() {
+        fn plain_q2_k(b: &[u8], out: &mut [f32]) {
+            let (d, dmin) = (half(b, 80), half(b, 82));
+            for (i, o) in out.iter_mut().enumerate() {
+                let s = b[i / 16];
+                *o = (d * (s & 15) as f32) * two(&b[16..80], i) as f32 - dmin * (s >> 4) as f32;
+            }
+        }
+
+        fn plain_q3_k(b: &[u8], out: &mut [f32]) {
+            let d = half(b, 108);
+            let s = &b[96..108];
+            for (i, o) in out.iter_mut().enumerate() {
+                let j = i / 16;
+                let low = if j < 8 { s[j] & 15 } else { s[j - 8] >> 4 };
+                let scale = (low | ((s[8 + j % 4] >> (2 * (j / 4))) & 3) << 4) as i32 - 32;
+                let third = (b[i % 32] >> (i / 32)) & 1;
+                *o = (d * scale as f32) * (two(&b[32..96], i) as i32 - if third == 1 { 0 } else { 4 }) as f32;
+            }
+        }
+
+        fn plain_q4_k(b: &[u8], out: &mut [f32]) {
+            let (d, dmin) = (half(b, 0), half(b, 2));
+            for (i, o) in out.iter_mut().enumerate() {
+                let (scale, offset) = scale_offset(&b[4..16], i / 32);
+                *o = (d * scale as f32) * paired(&b[16..144], i) as f32 - dmin * offset as f32;
+            }
+        }
+
+        fn plain_q5_k(b: &[u8], out: &mut [f32]) {
+            let (d, dmin) = (half(b, 0), half(b, 2));
+            for (i, o) in out.iter_mut().enumerate() {
+                let (scale, offset) = scale_offset(&b[4..16], i / 32);
+                let c = paired(&b[48..176], i) | ((b[16 + i % 32] >> (i / 32)) & 1) << 4;
+                *o = (d * scale as f32) * c as f32 - dmin * offset as f32;
+            }
+        }
+
+        fn plain_q6_k(b: &[u8], out: &mut [f32]) {
+            let d = half(b, 208);
+            for (i, o) in out.iter_mut().enumerate() {
+                let scale = b[192 + i / 16] as i8;
+                *o = (d * scale as f32) * (six(b, i) as i32 - 32) as f32;
+            }
+        }
+
+        fn plain_q8_0(b: &[u8], out: &mut [f32]) {
+            let d = half(b, 0);
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = (b[2 + i] as i8) as f32 * d;
+            }
+        }
+        type One = fn(&[u8], &mut [f32]);
+        let all: [(u32, One); 6] = [(Q2_K, plain_q2_k), (Q3_K, plain_q3_k), (Q4_K, plain_q4_k), (Q5_K, plain_q5_k), (Q6_K, plain_q6_k), (Q8_0, plain_q8_0)];
+        let mut seed = 77u64;
+        for (ty, one) in all {
+            let (values, size) = block(ty).unwrap();
+            for k in 0..2000 {
+                let mut b: Vec<u8> = (0..size)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 40) as u8
+                    })
+                    .collect();
+                if k % 50 == 0 {
+                    b.fill([0, 0xff, 0x7f, 0x80][k / 50 % 4]);
+                }
+                let (mut got, mut want) = (Vec::new(), vec![0f32; values]);
+                assert!(dequantize(ty, &b, &mut got));
+                one(&b, &mut want);
+                let bits = |v: &[f32]| v.iter().map(|x| if x.is_nan() { 0x7fc0_0000 } else { x.to_bits() }).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "type {ty}, block {k}");
+            }
+        }
+    }
 
     /// Q1_0's and Q2_0's codes from the low bits up: a bit's two signs, and the four levels -1, 0, 1 and 2, times the block's scale 0.5.
     #[test]

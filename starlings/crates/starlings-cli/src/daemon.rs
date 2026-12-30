@@ -680,10 +680,15 @@ impl Runtime {
                 )
             }
             Command::Topology => topology(self.fence.clone(), self.addresses.clone(), self.mdns)?,
-            Command::View => {
-                let view = self.board.json().ok_or("the coordinator starts")?;
+            Command::View { path } => {
+                // (one that stands by shows no request, also of those it ran when it coordinated)
+                if path != tokens::CLUSTER_PATH {
+                    self.acting()?;
+                }
+                let record = crate::api::record(&self.board, &path, None);
+                let record = record.ok_or("the coordinator starts")?;
                 PrivateDir::open(&self.state)
-                    .and_then(|d| d.write_atomic_durable(crate::api::status::VIEW_FILE, &view))
+                    .and_then(|d| d.write_atomic_durable(crate::api::status::VIEW_FILE, &record))
                     .map_err(|_| "STATE_UNAVAILABLE")?;
                 Reply::ok("VIEW", "in the coordinator's directory".into())
             }
@@ -1681,7 +1686,8 @@ fn serve(
                                     let served = crate::pipeline::serves_now(&reader, serving)?;
                                     serde_json::to_vec(&served).ok()
                                 }
-                                _ => board.json(),
+                                tokens::CLUSTER_PATH => board.json(),
+                                _ => None,
                             });
                         })
                         .map_err(|_| "THREAD_UNAVAILABLE")?,

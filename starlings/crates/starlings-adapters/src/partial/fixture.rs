@@ -83,6 +83,8 @@ struct Seq {
     held: Vec<u32>,
     rewind: Option<u64>,
     cancelled: bool,
+    /// What it held at its mark: the place it goes back to where the model has states.
+    mark: Vec<u32>,
 }
 /// Put the working state back into its session.
 fn save(
@@ -530,6 +532,15 @@ pub fn run() {
             }
             !here
         });
+        // A model directory with a file `fixture-states-N` is one of a model with recurrent
+        // states, which the stage whose first layer is N has: it goes back to a session's end or
+        // its mark, and to nowhere else.
+        let states = |layer: Option<u64>| {
+            let of = |l: u64| {
+                std::path::Path::new(&value("--model")).join(format!("fixture-states-{l}"))
+            };
+            layer.map_or(0..total, |l| l..l + 1).any(|l| of(l).exists())
+        };
         let reply = match request["op"].as_str().unwrap_or("") {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
@@ -539,7 +550,7 @@ pub fn run() {
                 "stage": {"layers": layers, "first": first, "last": last},
                 "boundary": {"dtype": "bf16", "bytes_per_row": 2 * words, "tensors": tensors,
                     "tokens": false},
-                "state": {"reset": "fixture"},
+                "state": {"reset": "fixture", "marks": states(None)},
                 "limits": {"sessions": most, "context_tokens": ctx, "chunk_tokens": chunk,
                     "max_head_bytes": 1 << 20, "max_body_bytes": 1 << 20},
                 "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk", "run_step",
@@ -627,13 +638,25 @@ pub fn run() {
                         .join(format!("fixture-{what}-{layer}"))
                         .exists()
                 };
-                let keep = match keep < seq.position && says("forgets") {
+                let inside = keep < seq.position;
+                let keep = match inside && says("forgets") {
+                    true => 0,
+                    false => keep,
+                };
+                let keep = match inside && states(Some(layers.first().copied().unwrap_or(0))) {
+                    true if seq.mark.len() as u64 <= keep => {
+                        seq.held = seq.mark.clone();
+                        seq.mark.len() as u64
+                    }
                     true => 0,
                     false => keep,
                 };
                 begun += 1;
                 seq.handle = format!("s-{begun}");
                 seq.held.truncate(keep as usize);
+                if seq.mark.len() as u64 > keep {
+                    seq.mark.clear();
+                }
                 if says("mistakes")
                     && let Some(token) = seq.held.last_mut()
                 {
@@ -655,6 +678,7 @@ pub fn run() {
                     held: Vec::new(),
                     rewind: None,
                     cancelled: false,
+                    mark: Vec::new(),
                 });
                 json!({"session": handle, "context_tokens": ctx, "tokens": 0,
                     "kv_bytes": 1, "state_bytes": 1})
@@ -712,6 +736,14 @@ pub fn run() {
                     );
                 }
                 position = start + rows;
+                if request["mark"] == true {
+                    if request["phase"] != "prefill" {
+                        return;
+                    }
+                    if let Some(seq) = at.and_then(|i| open.get_mut(i)) {
+                        seq.mark.clone_from(&held);
+                    }
+                }
                 // As the engine: a multi-row decode chunk is a `verify` chunk, the only kind a
                 // later chunk may rewind.
                 let verify = request["verify"] == true;

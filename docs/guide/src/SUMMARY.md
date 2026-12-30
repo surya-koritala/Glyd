@@ -19,6 +19,7 @@
 - [Glyd as a tool server](mcp.md)
 - [Several GPUs and Starlings](multi-gpu.md)
 - [A cluster's API](cluster.md)
+- [A cluster in Docker](cluster-docker.md)
 - [Kubernetes: the Helm chart](kubernetes.md)
 - [Amazon SageMaker](sagemaker.md)
 - [Vertex AI](vertex.md)

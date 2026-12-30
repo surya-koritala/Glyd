@@ -5,6 +5,7 @@
 use crate::{
     api::coordinator::{Admitted, Asked},
     routes::{PipelineRoute, StageRoute},
+    trace::{End, live::Live},
 };
 use serde::{Deserialize, Serialize};
 use starlings_adapters::partial::{
@@ -144,6 +145,9 @@ enum Command {
         /// How many of the prompt's first tokens every stage's kept session holds: the run
         /// begins after them (0: with the prompt's first).
         start: u32,
+        /// After how many of the prompt's tokens every stage copies the session's recurrent
+        /// states aside (`copy_after`; 0: nowhere).
+        mark: u32,
     },
     Poll,
 }
@@ -167,6 +171,9 @@ enum Reply {
         ids: TokenIds,
         /// Where the client's conversation so far is kept, if it is.
         found: Option<Found>,
+        /// A model with recurrent states: the tokens the copy of them in the session found is
+        /// after (0: it has none, or none is found). None: the model has no such states.
+        marked: Option<u32>,
     },
     /// How many of the prompt's tokens the session the request goes on from holds on this stage
     /// (0: none is kept here, or the model cannot go back there).
@@ -278,6 +285,9 @@ pub struct Report {
     /// flight, and the rows they had: `pass_rows / passes` requests shared a pass.
     pub passes: u64,
     pub pass_rows: u64,
+    /// When each step's input came, its pass ran and its output went, since the last of the
+    /// request's records was taken (`trace::steps`).
+    pub steps: TokenIds,
 }
 
 /// The step plan every stage derives from the session: the prompt in chunks, then one token
@@ -301,6 +311,9 @@ struct Steps {
     /// no more than what it reads itself, and its first step begins at 0 as any run's.
     start: u32,
     chunk: u32,
+    /// A chunk of the prompt ends after this many of its tokens, where every stage copies the
+    /// session's recurrent states aside (`copy_after`; 0: nowhere).
+    mark: u32,
     /// The plan's context: no step reaches past it.
     context: u32,
 }
@@ -310,7 +323,14 @@ impl Steps {
         self.start + header.position_start.get()
     }
     fn prefill(&self) -> u64 {
-        (self.prompt - self.start).div_ceil(self.chunk).into()
+        let mark = self.mark.max(self.start);
+        self.to_mark() + u64::from((self.prompt - mark).div_ceil(self.chunk))
+    }
+    /// The chunks before the mark.
+    fn to_mark(&self) -> u64 {
+        (self.mark.saturating_sub(self.start))
+            .div_ceil(self.chunk)
+            .into()
     }
     /// The most steps an undrafted answer of `output` tokens has: its prompt's chunks, then a
     /// decode step for each token after the first.
@@ -333,12 +353,17 @@ impl Steps {
     }
     /// Prompt chunk k's input to stage `to` (k < prefill()).
     fn header(&self, k: u64, to: u32) -> Result<TensorHeader> {
-        let position = u32::try_from(k)
+        // (`nth`: its place among the chunks up to the mark, or among those after it)
+        let (from, end, nth) = match k.checked_sub(self.to_mark()) {
+            None => (self.start, self.mark, k),
+            Some(nth) => (self.mark.max(self.start), self.prompt, nth),
+        };
+        let position = u32::try_from(nth)
             .ok()
-            .and_then(|k| k.checked_mul(self.chunk)?.checked_add(self.start))
-            .filter(|&p| p < self.prompt)
+            .and_then(|nth| nth.checked_mul(self.chunk)?.checked_add(from))
+            .filter(|&p| p < end)
             .ok_or(Error::Invalid)?;
-        let rows = self.chunk.min(self.prompt - position);
+        let rows = self.chunk.min(end - position);
         self.header_at(k, TensorHeaderPhase::Prefill, position, rows, to)
     }
     /// Step k's input: token IDs into the first stage (a prompt chunk, or the last stage's
@@ -590,6 +615,9 @@ pub struct Warm {
     /// The engine's device report at prepare: name, free and total bytes.
     pub device: Option<(String, u64, u64)>,
     pub family: String,
+    /// Whether the model has recurrent states, which a session goes back to only where they were
+    /// copied (the engine's `state.marks`, alike on every stage).
+    states: bool,
     broken: AtomicBool,
     /// What the runs before left in their slots.
     kept: std::sync::Mutex<Keeping>,
@@ -610,6 +638,13 @@ struct Kept {
     /// The tokens themselves, on the first stage alone, and how many were the last prompt's.
     ids: Vec<u32>,
     prompt: u32,
+    /// The first tokens after which the copy of its recurrent states is (0: it has none).
+    /// - A run that ended well leaves its own where it made one, else the one the session had as
+    ///   the run began, as long as that is of tokens it still held then (`go_back`).
+    /// - A cancelled or failed run leaves no session, and so no copy.
+    /// - With a machine or an engine that is lost its sessions are gone; the other stages' end
+    ///   with the next request that finds them (`Goes` 0, and the run begins anew everywhere).
+    mark: u32,
 }
 /// The kept sessions, each by its slot.
 type Slots = std::collections::BTreeMap<u32, Kept>;
@@ -621,6 +656,28 @@ struct Keeping {
 }
 /// How long a scope that ended is remembered: longer than any run lasts.
 const ENDED_FOR: Duration = Duration::from_secs(600);
+/// How far before a prompt's end its recurrent states are copied, at the least. The next prompt
+/// may leave the answer or its thoughts out, or have another in its place: it then parts from
+/// this one where the template began the answer. Measured on the releases' templates (thinking on
+/// and off, with and without tools and a system prompt), that is at most so many tokens before
+/// this prompt's end: Qwen 4: 1, Nemotron 3.5 Lightning: 1, Muse Glimmer: 0. The rest is room for
+/// others; what it costs is that many tokens read again.
+const MARK_BEFORE_END: u32 = 16;
+/// The place is on a block of the engine's keys and values, of 16 tokens.
+const MARK_EVERY: u32 = 16;
+/// After how many tokens of a prompt of `prompt` tokens (without what it has of the answer) the
+/// stages copy the session's recurrent states aside, for a run that begins after `start` of them;
+/// 0: nowhere, and the copy the session has, after `marked` tokens (0: none), stays the one it
+/// goes back to. The chunk that ends there is a pass more, so a new copy is made only a whole
+/// chunk or more past the one before (past the prompt's first token where there is none: a shorter
+/// prompt is read again in one pass).
+pub fn copy_after(prompt: u32, start: u32, marked: u32, chunk: u32) -> u32 {
+    let place = prompt.saturating_sub(MARK_BEFORE_END) / MARK_EVERY * MARK_EVERY;
+    match place > start && place - marked.min(place) >= chunk {
+        true => place,
+        false => 0,
+    }
+}
 /// Where `client`'s conversation so far is kept, for a request that has `slot` and this prompt:
 /// the session with the longest beginning in common, its tokens but the prompt's last (whose
 /// pass gives the answer's first). The request's own slot is its to use up; another only where
@@ -628,16 +685,25 @@ const ENDED_FOR: Duration = Duration::from_secs(600);
 /// prompt had past the common beginning): two conversations that share no more than a system
 /// prompt keep a slot each.
 /// A scope's own requests alone find it (`Command::Claim`).
+/// A model with recurrent states (`states`) goes back to two places of a session alone, its end
+/// and its mark: the later of the two that the prompt has all the tokens of. The first stage says
+/// which, for a stage whose own layers have no such states would go back to any.
 fn find(
     kept: &Slots,
     (client, scope): (NodeId, &Digest),
     slot: u32,
     prompt: &[u32],
+    states: bool,
 ) -> Option<Found> {
     let kept = (kept.iter()).filter(|(_, k)| k.client == client && k.scope == *scope);
     kept.filter_map(|(&at, k)| {
         let same = k.ids.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let tokens = same.min(prompt.len().saturating_sub(1)) as u32;
+        let tokens = match states && (tokens as usize) < k.ids.len() {
+            true if k.mark <= tokens => k.mark,
+            true => 0,
+            false => tokens,
+        };
         let worth = at == slot || tokens >= k.prompt.saturating_sub(tokens);
         (tokens > 0 && worth).then_some(Found {
             slot: at,
@@ -867,6 +933,7 @@ impl Warm {
             vocabulary,
             device: allocation.device,
             family,
+            states: d["state"]["marks"] == true,
             broken: AtomicBool::new(false),
             kept: Default::default(),
         })
@@ -1027,11 +1094,19 @@ impl Warm {
             let count = || self.count(route, &request, &made, &binding.model, calls);
             match saying(channel, count) {
                 Ok(ids) => {
+                    let (found, marked) = {
+                        let keeping = self.kept();
+                        let slots = &keeping.slots;
+                        let found = find(slots, (client, &scope), slot, &ids, self.states);
+                        let marked = found.and_then(|f| slots.get(&f.slot)).map(|k| k.mark);
+                        (found, marked.unwrap_or(0))
+                    };
                     channel.send_record(&Reply::Counted {
                         request: starlings_protocol::content_hash(&request)?,
                         tokens: ids.len() as u32,
                         ids: if send { ids.clone() } else { Vec::new() }.into(),
-                        found: find(&self.kept().slots, (client, &scope), slot, &ids),
+                        found,
+                        marked: self.states.then_some(marked),
                     })?;
                     (ids, request.tokens().is_some())
                 }
@@ -1096,10 +1171,13 @@ impl Warm {
         }
         let (mut lease, mut session, mut ends) = (None, None, None);
         let hold = Hold::default();
+        // (the moment the coordinator lays in the middle of its last record and the answer)
+        let mut taken = Instant::now();
         for phase in 0..3 {
             let Command::Apply { request } = channel.receive_record()? else {
                 return Err(Error::Invalid);
             };
+            taken = Instant::now();
             // (every stage has the slot by now: the request before has unwound everywhere, and
             // none connects here for this one before its `Start`. What that one left here goes)
             if phase == 0 {
@@ -1156,6 +1234,7 @@ impl Warm {
             prompt: ids,
             made,
             start,
+            mark,
         } = channel.receive_record()?
         else {
             return Err(Error::Invalid);
@@ -1190,6 +1269,7 @@ impl Warm {
             || p + o > route.context_tokens
             || made >= p
             || start > 0 && start != goes
+            || mark > 0 && (!self.states || mark <= start || mark >= p - made)
         {
             return Err(Error::Invalid);
         }
@@ -1220,6 +1300,7 @@ impl Warm {
             prompt: p,
             start,
             chunk,
+            mark,
             context: plan.context_limit.get(),
         };
         let output = session.max_output_tokens.get();
@@ -1228,6 +1309,7 @@ impl Warm {
         if start == 0 {
             taking.end();
         }
+        let marked = taking.kept.as_ref().map_or(0, |k| k.mark);
         // From here an engine session may be open, and `generate` gives it back whatever happens:
         // nothing returns between the two.
         hold.live.set(true);
@@ -1259,6 +1341,7 @@ impl Warm {
                 made,
                 raw,
                 pause,
+                taken,
                 lease_end,
                 handle: taking.give(),
             },
@@ -1291,6 +1374,12 @@ impl Warm {
             held,
             ids: if self.first { ids } else { Vec::new() },
             prompt: steps.prompt,
+            // (a run that paused before its mark made none)
+            mark: if (1..=held).contains(&mark) {
+                mark
+            } else {
+                marked
+            },
         };
         self.keep(slot, kept, begun, calls);
         let now = self.turns.passes();
@@ -1315,6 +1404,7 @@ impl Warm {
             accepted: ran.accepted,
             passes: now.0 - passes.0,
             pass_rows: now.1 - passes.1,
+            steps: ran.steps,
         };
         channel.send_record(&Reply::Finished {
             report: Box::new(report.clone()),
@@ -1348,6 +1438,9 @@ impl Warm {
                 return Err(Error::Invalid);
             };
             (kept.handle, kept.held, tokens) = (session, t, t);
+            if kept.mark > t {
+                kept.mark = 0;
+            }
         }
         if tokens == 0 {
             taking.end();
@@ -1471,6 +1564,7 @@ impl Warm {
             first: self.first,
             ms: 0.0,
             rows: 0,
+            noted: Noted::new(plan.taken),
             abort: abort.clone(),
             calls,
         };
@@ -1511,6 +1605,7 @@ impl Warm {
                 .map(|mut ran| {
                     ran.engine_ms = engine.ms;
                     ran.rows = engine.rows;
+                    ran.steps = engine.noted.steps.packed();
                     ran.refused = data.refused.get();
                     ran
                 });
@@ -1610,6 +1705,8 @@ struct Plan<'a> {
     /// When the run ends at its next token, or its prompt's next chunk, the answer done or not
     /// (`pause_before`).
     pause: Instant,
+    /// When this stage took the request's last record: what it notes of its steps counts from it.
+    taken: Instant,
     /// The lease's end, by which every stage has to be done with what it was sent.
     lease_end: Instant,
     /// The engine's handle of the session that holds the prompt's first tokens (`Steps::start`).
@@ -1626,6 +1723,40 @@ struct Ran {
     refused: u32,
     drafted: u32,
     accepted: u32,
+    steps: TokenIds,
+}
+/// What a stage notes of the step it is at, for the request's trace.
+struct Noted {
+    steps: crate::trace::steps::Steps,
+    /// The output of the step before went: from here this one's input is waited for.
+    from: Instant,
+    there: Instant,
+    ran: [Instant; 2],
+}
+impl Noted {
+    fn new(taken: Instant) -> Self {
+        Self {
+            steps: crate::trace::steps::Steps::new(taken),
+            from: taken,
+            there: taken,
+            ran: [taken; 2],
+        }
+    }
+    /// The step's input is here.
+    fn there(&mut self) {
+        self.there = Instant::now();
+    }
+    /// The step's pass, which took `took`, has ended.
+    fn ran(&mut self, took: Duration) {
+        let now = Instant::now();
+        self.ran = [now.checked_sub(took).unwrap_or(now), now];
+    }
+    /// The step's output went, or it has none.
+    fn went(&mut self) {
+        let now = Instant::now();
+        self.steps.note(self.from, self.there, self.ran, now);
+        self.from = now;
+    }
 }
 /// One request's use of the stage's engine.
 struct Engine<'a> {
@@ -1640,6 +1771,7 @@ struct Engine<'a> {
     first: bool,
     ms: f64,
     rows: u32,
+    noted: Noted,
     /// Set when the request is torn down: a running chunk is cancelled, not waited out.
     abort: Arc<AtomicBool>,
     /// This request's engine call in progress, for the watchdogs.
@@ -1863,9 +1995,11 @@ impl Engine<'_> {
         let scope = DataScope::from(&plan.steps.header(0, plan.index)?);
         let (prompt, output, made) = (plan.steps.prompt, plan.output, plan.made);
         let sampling = plan.sampling.clone();
+        let mark = plan.steps.mark;
         if let Some(handle) = &plan.handle {
             return worker
                 .adopt(handle, scope, prompt, output, sampling, made)
+                .and_then(|()| worker.mark(handle, mark))
                 .map_err(engine_error);
         }
         worker
@@ -1874,8 +2008,9 @@ impl Engine<'_> {
         let Event::Begun(session) = worker.receive().map_err(engine_error)? else {
             return Err(Error::Invalid);
         };
+        let marked = worker.mark(&session, mark).map_err(engine_error);
         self.session = Some(session);
-        Ok(())
+        marked
     }
     fn detokenize(&self, tokens: &[u32]) -> Result<String> {
         let mut worker = turn(self.turns.call())?;
@@ -1927,6 +2062,7 @@ impl Engine<'_> {
             row.alone(&mut worker)?
         };
         self.ms += ran.took.as_secs_f64() * 1e3;
+        self.noted.ran(ran.took);
         self.rows += rows;
         Ok((ran.chunk, ran.output))
     }
@@ -2149,6 +2285,7 @@ impl<'a> Data<'a> {
         next: Option<(&'s mut DataStream, &'s mut Option<DataAdmission<'a>>)>,
     ) -> Result<Option<FlowReceiver<'s, 'a>>> {
         let chunk = Queued::take(queued)?;
+        engine.noted.there();
         let (chunk, Some(Output::Boundary { bytes, .. })) = at("run", engine.run(chunk, false))?
         else {
             return Err(Error::Invalid);
@@ -2163,6 +2300,7 @@ impl<'a> Data<'a> {
             next,
             receive,
         )?;
+        engine.noted.went();
         chunk.drained()?;
         Ok(opened)
     }
@@ -2365,6 +2503,7 @@ impl<'a> Data<'a> {
                 None if ended => break,
                 None => return at("receive_chunk", Err(Error::Transport)),
             };
+            engine.noted.there();
             self.owner
                 .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
             let chunk = Queued::take(&queued)?;
@@ -2373,6 +2512,7 @@ impl<'a> Data<'a> {
                 // deadline then leaves out this chunk's compute, and two prompt chunks never
                 // share the scratch budget.
                 let (chunk, _) = engine.run(chunk, false)?;
+                engine.noted.went();
                 ran.prefill += 1;
                 chunk.drained()?;
                 header = steps.header(k + 1, plan.index)?;
@@ -2428,6 +2568,7 @@ impl<'a> Data<'a> {
                         receive,
                     )?
                     .ok_or(Error::Invalid)?;
+                engine.noted.went();
                 chunk.drained()?;
                 header = next.clone();
                 continue;
@@ -2442,6 +2583,7 @@ impl<'a> Data<'a> {
                 None,
                 unused,
             )?;
+            engine.noted.went();
             chunk.drained()?;
             let Some(next) = next else {
                 break;
@@ -2507,6 +2649,7 @@ impl<'a> Data<'a> {
                 Ok(None) => return at("receive_chunk", Err(Error::Transport)),
                 Err(error) => return Err(error),
             };
+            engine.noted.there();
             self.owner
                 .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
             let chunk = Queued::take(&queued)?;
@@ -2531,6 +2674,7 @@ impl<'a> Data<'a> {
                 None,
                 unused,
             )?;
+            engine.noted.went();
             chunk.drained()?;
         }
         Ok(ran)
@@ -2993,8 +3137,30 @@ struct Answer {
     /// Whether a machine of the cluster passes the answer on: it is told the tokens of each
     /// piece, and goes on with them at the next coordinator where this one is lost (#582).
     passed: bool,
+    /// What is noted of it, for `trace`.
+    trace: Live,
+    /// Asked for in tokens, and for more of them than one run may make: its asker goes on.
+    part: bool,
+}
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.keep(End::Failed);
+    }
 }
 impl Answer {
+    /// Its trace is kept with the last ones, once: before its client is told of its end, so that
+    /// one who asks for the trace then finds it.
+    fn keep(&mut self, end: End) {
+        // (`prompt` is counted by the time a run begins)
+        let tokens = (self.prompt, self.made.len() as u32);
+        let id = self.id.as_deref().unwrap_or_default();
+        self.trace.keep(id, end, tokens, self.first_text);
+    }
+    /// Whether its client has left.
+    fn left(&self) -> bool {
+        self.client()
+            .is_ok_and(|c| c.watch().and_then(|w| w.check()).is_err())
+    }
     fn client(&self) -> Result<&starlings_security::ClientStream> {
         self.sse
             .as_ref()
@@ -3068,6 +3234,11 @@ impl Answer {
     }
     /// The answer's end: its reason and its tokens.
     fn finish(&mut self, finish: &str, tokens: u32) -> Result<()> {
+        self.keep(match finish {
+            "stop" => End::Stop,
+            _ if self.part => End::GoesOn,
+            _ => End::Length,
+        });
         if self.asked.tokens().is_some() {
             let how = if finish == "stop" {
                 Ended::Stop
@@ -3100,6 +3271,7 @@ impl Answer {
         response.json(&serde_json::to_vec(&whole)?)
     }
     fn fail(&mut self, error: Error) {
+        self.keep(if self.left() { End::Left } else { End::Failed });
         if self.asked.tokens().is_some() {
             let words = "one of the machines that run the model stopped answering";
             self.refuse(&Fault::new(Why::Lost, words));
@@ -3109,6 +3281,7 @@ impl Answer {
     }
     /// Its model was stopped while the request ran or waited.
     fn stopped(&mut self) {
+        self.keep(End::Failed);
         if self.asked.tokens().is_some() {
             self.refuse(&Fault::new(Why::Stopped, "the model was stopped"));
             return;
@@ -3239,10 +3412,10 @@ pub fn dispatch(
                 )),
             };
         }
-        Admitted::View => {
-            let view = board.json();
-            return match view.and_then(|v| crate::api::view::for_a_client(&v)) {
-                Some(view) => response.json(&view),
+        Admitted::Record(path) => {
+            let key = response.credential();
+            return match crate::api::record(board, &path, Some(&key)) {
+                Some(record) => response.json(&record),
                 None => response.refuse(&loads("its coordinator starts")),
             };
         }
@@ -3265,13 +3438,20 @@ pub fn dispatch(
         }
     };
     let mut answer = Answer {
+        trace: Live::new(
+            response.credential(),
+            (route.front.as_ref()).map_or_else(String::new, |f| f.name.clone()),
+        ),
+        part: asked
+            .tokens()
+            .is_some_and(|ask| ask.most > crate::api::coordinator::most(ask, route)),
         output: match &asked {
             Asked::Chat { chat } => chat.max_tokens.get(),
             Asked::Tokens { ask } => made.len() as u32 + crate::api::coordinator::most(ask, route),
         },
+        id: asked.tokens().map(|ask| ask.id.clone()),
         asked,
         request_id,
-        id: None,
         created: time::OffsetDateTime::now_utc().unix_timestamp(),
         begun: Instant::now(),
         response: Some(response),
@@ -3335,7 +3515,7 @@ pub fn dispatch(
             reader,
             &serving,
             (&mut taken, alone),
-            epoch,
+            (epoch, board),
             &mut answer,
             &mut started,
         );
@@ -3354,6 +3534,10 @@ pub fn dispatch(
             Ok(Run::Paused { .. }) => Error::Expired,
             Err(error) => error,
         };
+        let (made, left) = ((answer.made.len() - had) as u32, answer.left());
+        answer
+            .trace
+            .ends(had as u32, made, !left && !ended(current), Vec::new());
         if ended(current) {
             answer.stopped();
             return Err(error);
@@ -3615,7 +3799,7 @@ fn relay_pipeline(
     reader: &EnrollmentReader,
     serving: &Serving,
     (taken, alone): (&mut Taken<'_>, bool),
-    epoch: AuthorityEpoch,
+    (epoch, board): (AuthorityEpoch, &crate::api::view::Board),
     answer: &mut Answer,
     started: &mut bool,
 ) -> Result<Run> {
@@ -3679,18 +3863,19 @@ fn relay_pipeline(
             made: answer.made.clone().into(),
         })?;
         let counted = awaited(&mut streams, 0, client, COUNT_WAIT)?;
-        let (prompt, ids, found) = match counted {
+        let (prompt, ids, found, marked) = match counted {
             Reply::Counted {
                 request,
                 tokens,
                 ids,
                 found,
+                marked,
             } if request == named
                 && tokens > before
                 && ids.len() == if drafting { tokens as usize } else { 0 }
                 && found.is_none_or(|f| (1..tokens).contains(&f.tokens)) =>
             {
-                (tokens, ids, found)
+                (tokens, ids, found, marked)
             }
             Reply::Rejected => return Err(Error::Capacity),
             _ => return Err(Error::Invalid),
@@ -3730,7 +3915,8 @@ fn relay_pipeline(
         }
         let counts = (prompt - start, left);
         let (plan, leases, sessions) = records(route, epoch, client, asked, counts)?;
-        let mut issuers = Vec::new();
+        // (when each stage took the last of its records: between the question and its answer)
+        let (mut issuers, mut takes) = (Vec::new(), Vec::new());
         for (((stream, lease), session), counter) in streams
             .iter_mut()
             .zip(&leases)
@@ -3743,6 +3929,7 @@ fn relay_pipeline(
             )
             .inspect_err(|e| held_out = *e == Error::Expired)?;
             at("assign", issuer.assign(stream))?;
+            let mut take = [begun; 2];
             for operation in [
                 Operation::Prepare {
                     plan: Box::new(plan.clone()),
@@ -3761,6 +3948,7 @@ fn relay_pipeline(
                 *sequence += 1;
                 let request = ControlRequest::new(id()?, epoch.number.0, *sequence, operation)?;
                 let expected = request.request_id;
+                take[0] = Instant::now();
                 at(
                     "apply",
                     stream.send_record(&Command::Apply {
@@ -3771,9 +3959,11 @@ fn relay_pipeline(
                 {
                     return Err(Error::Invalid);
                 }
+                take[1] = Instant::now();
                 drop(sequence);
             }
             issuers.push(issuer);
+            takes.push(take);
         }
         // (#1297: and again before any stage starts: a stage may have restarted since)
         if !serves_plan(reader, route, epoch.number) {
@@ -3798,6 +3988,11 @@ fn relay_pipeline(
             prompt: ids,
             made: before,
             start,
+            // (where a stage had nothing to go on from, the session is new, with no copy in it)
+            mark: marked.map_or(0, |marked| {
+                let marked = if start > 0 { marked } else { 0 };
+                copy_after(prompt - before, start, marked, route.chunk_tokens)
+            }),
         };
         *started = true;
         for stream in &mut streams {
@@ -3812,10 +4007,10 @@ fn relay_pipeline(
             issuer.respond(stream)?;
             issuer.respond(stream)?;
         }
-        Ok((streams, issuers, (prompt, start), plan))
+        Ok((streams, issuers, (prompt, start), plan, takes))
     })();
     let slot = taken.slot;
-    let (mut streams, issuers, (prompt, start), plan) = match setup {
+    let (mut streams, issuers, (prompt, start), plan, takes) = match setup {
         Ok(setup) => setup,
         Err(error) if before > 0 => return Err(error),
         // #1316: a stage that did not take the connection (one loading its engine again closes
@@ -3842,6 +4037,7 @@ fn relay_pipeline(
     // The stages end the request with their leases; this side gives up a little later.
     let deadline = Instant::now() + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
     let setup_ms = begun.elapsed().as_secs_f64() * 1e3;
+    answer.trace.begins(begun);
     let watch = answer.client()?.watch()?;
     let mut tail_watches = Vec::new();
     for _ in 1..streams.len() {
@@ -3941,16 +4137,37 @@ fn relay_pipeline(
         (_, true) => "stop",
         _ => "length",
     };
-    let mut stages = serde_json::json!(
-        std::iter::once(&head)
-            .chain(&middles)
-            .chain(std::iter::once(&tail))
-            .collect::<Vec<_>>()
-    );
-    // Token digests would confirm a guessed prompt or answer: only test builds log them.
-    if !cfg!(feature = "test-backend") {
-        for stage in stages.as_array_mut().into_iter().flatten() {
-            if let Some(stage) = stage.as_object_mut() {
+    let reports = std::iter::once(&head)
+        .chain(&middles)
+        .chain(std::iter::once(&tail))
+        .collect::<Vec<_>>();
+    let nodes: Vec<_> = plan.stages.iter().map(|s| s.node_id).collect();
+    let machines = crate::trace::live::machines(board, &nodes);
+    let traced = reports
+        .iter()
+        .zip(nodes.into_iter().zip(machines))
+        .zip(takes)
+        .map(|((report, (node, machine)), [asked, told])| {
+            let off = (told - asked) / 2;
+            crate::trace::Stage {
+                node,
+                machine,
+                layers: report.layers,
+                from_ms: answer.trace.at(asked + off),
+                off_ms: off.as_secs_f64() * 1e3,
+                prompt_steps: report.prefill_steps,
+                steps: report.steps.clone(),
+            }
+        })
+        .collect();
+    answer.trace.ends(before, head.tokens, false, traced);
+    let mut stages = serde_json::json!(reports);
+    for stage in stages.as_array_mut().into_iter().flatten() {
+        if let Some(stage) = stage.as_object_mut() {
+            // (the trace has them)
+            stage.remove("steps");
+            // Token digests would confirm a guessed prompt or answer: only test builds log them.
+            if !cfg!(feature = "test-backend") {
                 stage.remove("prompt_sha256");
                 stage.remove("tokens_sha256");
             }
@@ -4348,6 +4565,7 @@ mod tests {
             held: ids.len() as u32,
             ids: ids.to_vec(),
             prompt,
+            mark: 0,
         };
         let slots: std::collections::BTreeMap<u32, Kept> = [
             (0, kept(1, &[1, 2, 3, 4, 5, 6, 7, 8], 6)),
@@ -4356,7 +4574,7 @@ mod tests {
         ]
         .into();
         let found = |n: u64, slot: u32, prompt: &[u32]| {
-            find(&slots, (client(n), &scope(n)), slot, prompt).map(|f| (f.slot, f.tokens))
+            find(&slots, (client(n), &scope(n)), slot, prompt, false).map(|f| (f.slot, f.tokens))
         };
         let whole = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         assert_eq!(found(1, 2, &whole), Some((0, 8)));
@@ -4364,7 +4582,8 @@ mod tests {
         assert_eq!(found(3, 0, &whole), None, "no other client's");
         // (another token of the same machine, or another salt: another scope, in any slot)
         for slot in 0..3 {
-            assert_eq!(find(&slots, (client(1), &scope(2)), slot, &whole), None);
+            let found = find(&slots, (client(1), &scope(2)), slot, &whole, false);
+            assert_eq!(found, None);
         }
         // (all of it kept: the last token is run again)
         assert_eq!(found(1, 2, &whole[..8]), Some((0, 7)));
@@ -4376,6 +4595,97 @@ mod tests {
         assert_eq!(found(1, 2, &other), Some((2, 2)));
         assert_eq!(found(1, 0, &[9, 9]), None);
         assert_eq!(found(1, 0, &[1]), None);
+    }
+    /// A model with recurrent states goes on from a session's end, else from its mark, where the
+    /// prompt has all the tokens up to there, and from nowhere between them.
+    #[test]
+    fn a_prompt_goes_on_from_the_end_or_the_mark_of_a_session_with_states() {
+        let scope = starlings_protocol::byte_digest(b"scope");
+        let found = |mark: u32, prompt: &[u32]| {
+            let kept = Kept {
+                client: client(1),
+                scope: scope.clone(),
+                epoch: 1,
+                session: client(101).to_string().parse().unwrap(),
+                handle: String::new(),
+                // (a token more than the conversation's: a draft that failed went through)
+                held: 9,
+                ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                prompt: 6,
+                mark,
+            };
+            let slots = [(0, kept)].into();
+            find(&slots, (client(1), &scope), 0, prompt, true).map(|f| f.tokens)
+        };
+        let end = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!((found(4, &end), found(0, &end)), (Some(8), Some(8)));
+        // (a token short of the end, whether the prompt parts there or ends there)
+        for inside in [&[1, 2, 3, 4, 5, 6, 7, 50, 51][..], &end[..8]] {
+            assert_eq!((found(4, inside), found(0, inside)), (Some(4), None));
+        }
+        assert_eq!(found(4, &[1, 2, 3, 4, 50]), Some(4));
+        assert_eq!(found(4, &[1, 2, 3, 50, 51]), None, "parts before the mark");
+        assert_eq!(found(4, &end[..4]), None, "the prompt's last token is run");
+    }
+    /// The place of the copy: on a block, far enough before the prompt's end, and a chunk or more
+    /// past the one there is; else none, and the one there is stays.
+    #[test]
+    fn the_states_are_copied_near_the_prompts_end_and_a_chunk_past_the_last_copy() {
+        for (prompt, start, marked, place) in [
+            (1000, 0, 0, 976),
+            (1008, 0, 0, 992),
+            (1009, 0, 0, 992),
+            // (shorter than a chunk up to the place, and than the distance)
+            (527, 0, 0, 0),
+            (528, 0, 0, 512),
+            (15, 0, 0, 0),
+            // (gone on from the end of an answer, or back at the mark)
+            (1500, 1100, 976, 0),
+            (1504, 1100, 976, 1488),
+            (1504, 976, 976, 1488),
+            (1400, 976, 976, 0),
+            // (it holds the place already: an answer that goes on, its prompt no longer)
+            (1504, 1500, 976, 0),
+            (1504, 1488, 976, 0),
+        ] {
+            let case = (prompt, start, marked);
+            assert_eq!(copy_after(prompt, start, marked, 512), place, "{case:?}");
+        }
+    }
+    /// A chunk ends at the mark on every stage, and every token of the prompt is still in one.
+    #[test]
+    fn a_chunk_of_the_prompt_ends_at_the_mark() {
+        let chunks = |prompt: u32, start: u32, mark: u32| -> Vec<(u32, u32)> {
+            let steps = Steps {
+                prompt,
+                start,
+                mark,
+                chunk: 32,
+                context: 2048,
+                ..three_stages()
+            };
+            assert!(steps.header(steps.prefill(), 1).is_err());
+            let next = steps.undrafted(steps.prefill(), 1).unwrap();
+            assert_eq!(steps.position(&next), prompt);
+            (0..steps.prefill())
+                .map(|k| {
+                    let h = steps.undrafted(k, 1).unwrap();
+                    // (a step's number goes on past the mark)
+                    assert_eq!(h.sequence.0, k);
+                    (steps.position(&h), h.token_count.get())
+                })
+                .collect()
+        };
+        assert_eq!(chunks(100, 0, 0), [(0, 32), (32, 32), (64, 32), (96, 4)]);
+        let marked = [(0, 32), (32, 32), (64, 16), (80, 20)];
+        assert_eq!(chunks(100, 0, 80), marked);
+        assert_eq!(chunks(100, 50, 80), [(50, 30), (80, 20)]);
+        assert_eq!(chunks(130, 60, 96), [(60, 32), (92, 4), (96, 32), (128, 2)]);
+        assert_eq!(
+            chunks(100, 0, 96),
+            chunks(100, 0, 0),
+            "a chunk's end already"
+        );
     }
     /// What the stages are still to end: the scope of a credential that does not hold any more,
     /// and what was left in a session whose next request was lost before every stage had taken it
@@ -4586,6 +4896,7 @@ mod tests {
             prompt: 70,
             start: 0,
             chunk: 32,
+            mark: 0,
             context: 2048,
         };
         assert_eq!(steps.prefill(), 3);
@@ -4669,6 +4980,7 @@ mod tests {
             prompt: 10,
             start: 0,
             chunk: 4,
+            mark: 0,
             context: 32,
         }
     }
@@ -4755,6 +5067,7 @@ mod tests {
             prompt: 6,
             start: 0,
             chunk: 6,
+            mark: 0,
             context: 64,
         };
         let plan = |output, drafts| Plan {
@@ -4771,6 +5084,7 @@ mod tests {
             made: 0,
             raw: false,
             pause: Instant::now() + DATA_WAIT,
+            taken: Instant::now(),
             lease_end: Instant::now() + DATA_WAIT,
             handle: None,
         };

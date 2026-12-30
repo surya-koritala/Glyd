@@ -687,19 +687,28 @@ fn save_experts_in(
     };
     ui.borrow_mut().line(&match earlier {
         true => format!(
-            "The packed copy of {name}'s experts was made by an earlier glyd, whose codes are further from the release's weights: packing them again for this GPU ({level}), once: {}",
+            "The packed copy of {name}'s experts was made by an earlier glyd, whose codes are further from the release's weights: packing them again for this GPU ({level}, about {} on the disk), once: {}",
+            gb(expect),
             crate::os::tilde(&dir)
         ),
-        false => format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)),
+        false => format!(
+            "Packing {name}'s experts for this GPU ({level}, about {} on the disk), once; every later start reads them from there: {}",
+            gb(expect),
+            crate::os::tilde(&dir)
+        ),
     });
     remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}'s experts"), expect);
+    // (the layers packed, of how many, and when the last was: a layer may take longer than a pause in a download that is held to stand)
+    let layers = std::sync::Mutex::new(None);
+    let said = |done: usize, of: usize, _: u64| *layers.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, of, std::time::Instant::now()));
     let result = std::thread::scope(|s| {
-        let work =
-            s.spawn(|| crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &|_, _, _| {}));
+        let work = s.spawn(|| crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &said));
         while !work.is_finished() {
+            let at = *layers.lock().unwrap_or_else(|e| e.into_inner());
+            bar.left = Some(at.and_then(|(done, of, when)| crate::ui::left_of(done, of, when.duration_since(t0).as_secs_f64(), when.elapsed().as_secs_f64())));
             bar.update(&mut ui.borrow_mut(), dir_bytes(&tmp), false);
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
@@ -861,6 +870,33 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     Ok(dir)
 }
 
+/// Removes the folders in `root` that a copy being made was written to (`.tmp-PID-...`) by a run that ended before it was whole: one whose process is gone and that nothing was written to for ten
+/// minutes (a process of another container that shares the folder is not seen here, and writes all the time), or, where a process cannot be asked for, for an hour.
+pub(crate) fn clear_unfinished(root: &Path) {
+    #[cfg(unix)]
+    fn gone(pid: i32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 is sent to no process; it asks whether there is one.
+        pid > 0 && unsafe { kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3)
+    }
+    #[cfg(not(unix))]
+    fn gone(_pid: i32) -> bool {
+        false
+    }
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix(".tmp-").and_then(|r| r.split('-').next()?.parse::<i32>().ok()) else { continue };
+        let files = std::fs::read_dir(e.path()).into_iter().flatten().flatten().filter_map(|f| f.metadata().ok()?.modified().ok());
+        let last = files.chain(e.metadata().ok().and_then(|m| m.modified().ok())).max();
+        let idle = last.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
+        if idle > if gone(pid) { 600 } else { 3600 } {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// The nearest folder of `path` that exists (a disk is asked about that one).
 pub fn existing_ancestor(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
@@ -891,6 +927,32 @@ pub fn same_filesystem(_a: &Path, _b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a run that was stopped left of a copy is removed; one being written now, one of a process that runs and a whole one are not.
+    #[test]
+    fn an_unfinished_copy_goes_and_no_other() {
+        let root = std::env::temp_dir().join(format!("glyd-unfinished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let made = |name: &str, age: u64| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let f = std::fs::File::create(d.join("model.safetensors")).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            f.set_modified(at).unwrap();
+            drop(f);
+            let _ = std::fs::File::open(&d).and_then(|f| f.set_modified(at));
+            d
+        };
+        // (no process has this number; ours is alive)
+        let (dead, new) = (made(".tmp-2147483646-m-0", 7200), made(".tmp-2147483646-m-1", 0));
+        let (ours, copy) = (made(&format!(".tmp-{}-m-2", std::process::id()), 600), made("m-3", 7200));
+        clear_unfinished(&root);
+        #[cfg(unix)]
+        assert!(!dead.exists());
+        let _ = &dead;
+        assert!(new.exists() && ours.exists() && copy.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A copy an earlier glyd packed of a model whose vision tower it did not read is not reused as it is: it lacks the tower's tensors, which a save
     /// made now keeps, and the model then answered text alone from it ("images are off: no tensor model.vision_tower.patchifier.weight") while a fresh

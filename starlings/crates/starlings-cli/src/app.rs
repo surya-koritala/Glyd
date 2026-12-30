@@ -91,9 +91,11 @@ pub(crate) fn default_engine() -> Option<PathBuf> {
 /// meet: `join` with `--model` or `--from-first` is the two-machine `starlings join`, else it is `cluster join INVITATION`; `ls` is `cluster nodes`; words that
 /// already begin with `cluster` (this program calling itself) are left as they are.
 pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
-    const TOP: [&str; 10] = [
+    const TOP: [&str; 12] = [
         "up",
         "status",
+        "trace",
+        "bench",
         "daemon",
         "doctor",
         "probe",
@@ -397,6 +399,12 @@ pub(crate) fn help() {
         "  starlings leave                                           on a machine that joined: it leaves the cluster"
     );
     println!(
+        "  starlings trace [ID | last]                               where the time of the last requests went (--json, --chrome FILE; --key-file FILE on a machine that joined)"
+    );
+    println!(
+        "  starlings bench [--suite S --runs N --out FILE]           its speed; --compare A B puts two results side by side"
+    );
+    println!(
         "  (options: --cluster NAME --no-announce --ctx N --sessions 1-16 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();
@@ -519,6 +527,9 @@ mod tests {
             "--state-dir /s join",
             "daemon --mdns 10.0.0.2",
             "probe /tmp/cache",
+            "trace last --chrome /tmp/t.json",
+            "trace --key-file /tmp/key",
+            "bench --suite gate",
             "plan preview in.json",
             "model files-digest /m",
             "--help",

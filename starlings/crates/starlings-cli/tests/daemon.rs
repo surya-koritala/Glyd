@@ -4438,6 +4438,7 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
             release: served.release.clone(),
             model: manifest.clone(),
             words: served.words.clone(),
+            id: "msg_1".into(),
             prompt: repeat_prompt("REPEAT abc abd").into(),
             made: vec![].into(),
             most: 30,
@@ -4477,7 +4478,12 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         }
         // a reply longer than one run makes (40), of as many runs as it takes
         let mut long = ask.clone();
-        long.most = 200;
+        (long.id, long.most) = ("chatcmpl-long".into(), 200);
+        let traced = |id: &str| -> serde_json::Value {
+            let path = format!("{}/{id}", starlings_security::tokens::TRACES_PATH);
+            let asked = patient(|| coordinator.record(&path, Some(bearer.as_bytes())));
+            serde_json::from_slice(&asked.unwrap()).unwrap()
+        };
         let mut whole = Vec::new();
         let mut runs = 0;
         while whole.len() < 200 {
@@ -4486,8 +4492,54 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
             assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
             whole.extend(got);
             runs += 1;
+            let trace = traced(&long.id);
+            let end = if runs < 5 { "goes_on" } else { "length" };
+            assert_eq!(trace["end"], end, "{trace}");
+            assert_eq!(trace["tokens"], whole.len(), "{trace}");
         }
         assert_eq!((runs, whole.len(), &whole[..30]), (5, 200, &made[..]));
+        // its trace is one, and has every step of both stages at a time that fits its run's
+        let trace = traced(&long.id);
+        assert_eq!(trace["prompt_tokens"], ask.prompt.len());
+        let ms = |v: &serde_json::Value| v.as_f64().unwrap();
+        for (k, of) in trace["runs"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                (&of["before"], &of["tokens"]),
+                (&(40 * k).into(), &40.into())
+            );
+            let end =
+                ms(&of["from_ms"]) + ms(&of["waited_ms"]) + ms(&of["setup_ms"]) + ms(&of["ran_ms"]);
+            for (stage, layers) in of["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([[0, 1], [1, 2]])
+            {
+                assert_eq!(stage["layers"], serde_json::json!(layers));
+                let steps = stage["steps"].clone();
+                let steps: starlings_protocol::TokenIds = serde_json::from_value(steps).unwrap();
+                // (steps, from, and four times of ten microseconds each)
+                let entries: Vec<_> = steps.chunks(6).collect();
+                let all: u32 = entries.iter().map(|e| e[0]).sum();
+                let prompt = stage["prompt_steps"].as_u64().unwrap() as u32;
+                if drafts == 0 {
+                    assert_eq!(all, prompt + 39, "{stage}");
+                }
+                assert!(prompt > 0 && all > prompt, "{stage}");
+                assert!(
+                    entries.iter().all(|e| e[4] > 0),
+                    "a step without a pass: {stage}"
+                );
+                let last = entries.last().unwrap();
+                let (from, off) = (ms(&stage["from_ms"]), ms(&stage["off_ms"]));
+                let whole = f64::from(last[1..].iter().sum::<u32>()) / 100.0;
+                assert!(
+                    from + off >= ms(&of["from_ms"]) && from - off + whole <= end,
+                    "{of}"
+                );
+            }
+        }
+        assert_eq!(traced("chatcmpl-none"), serde_json::Value::Null);
         // to an end of the request's own, which is the run's last token
         let mut ends = ask.clone();
         ends.ends = vec![made[9]];
@@ -4558,8 +4610,10 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         }
         // a client that leaves ends its run, and the next one runs
         let mut few = 0;
+        let mut leaves = ask.clone();
+        leaves.id = "msg_left".into();
         let end = patient(|| {
-            coordinator.run(bearer.as_bytes(), &ask, &gone, &kept, &mut |_| {
+            coordinator.run(bearer.as_bytes(), &leaves, &gone, &kept, &mut |_| {
                 few += 1;
                 few < 5
             })
@@ -4570,6 +4624,9 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         assert_eq!(next.0, made);
         // (none of these has a `cache_salt`: what was held is told to none)
         assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // (it may have had all its tokens by then)
+        let left = traced("msg_left");
+        assert!(left["end"] == "left" || left["tokens"] == 30, "{left}");
         cluster.stop();
     }
 }
@@ -4616,6 +4673,7 @@ fn pipeline_fake_engine_the_clients_of_one_machine_have_a_scope_each() {
             release: served.release.clone(),
             model: manifest.clone(),
             words: served.words.clone(),
+            id: "chatcmpl-same".into(),
             prompt: repeat_prompt("REPEAT abcdefghabcd").into(),
             made: vec![].into(),
             most: 6,
@@ -4661,6 +4719,37 @@ fn pipeline_fake_engine_the_clients_of_one_machine_have_a_scope_each() {
     assert_eq!(ask(one, Some("a")), (held, held), "its own salt");
     assert_eq!(ask(two, Some("a")), (0, 0), "the salt of another token");
     assert_eq!(ask(two, None), (held, 0));
+    // Each token is told of its own requests, though one client holds both.
+    let path = starlings_security::tokens::TRACES_PATH;
+    let count = |record: &[u8]| -> usize {
+        let traces: Vec<serde_json::Value> = serde_json::from_slice(record).unwrap();
+        traces.len()
+    };
+    let told = |token: &ClientToken| -> usize {
+        let bearer = token.bearer();
+        loop {
+            match coordinator.record(path, Some(bearer.as_bytes())) {
+                Err(fault) if fault.why == Why::Unreachable => {
+                    thread::sleep(Duration::from_millis(300))
+                }
+                record => break count(&record.unwrap()),
+            }
+        }
+    };
+    assert_eq!((told(one), told(two)), (5, 3));
+    // A machine that joined is told of none by itself, by the list or by an id...
+    for path in [path.to_owned(), format!("{path}/chatcmpl-same")] {
+        assert!(coordinator.record(&path, None).is_err(), "{path}");
+    }
+    // ...and the operator of the machine that coordinates of all.
+    let all = Command::new(BIN)
+        .arg("--state-dir")
+        .arg(cluster.authority.state.parent().unwrap())
+        .args(["trace", "--json"])
+        .output()
+        .unwrap();
+    assert!(all.status.success(), "{all:?}");
+    assert_eq!(count(&all.stdout), 8);
     cluster.stop();
 }
 
@@ -5485,6 +5574,38 @@ fn pipeline_fake_engine_an_answer_longer_than_its_lease_goes_on_in_another() {
     assert!(runs.windows(2).all(|w| w[0].1 < w[1].1), "{runs:?}");
 }
 
+/// An answer to these turns, and what its run says: the prompt's tokens, and how many the
+/// stages held.
+#[cfg(feature = "test-backend")]
+fn ask_turns(cluster: &PipelineCluster, turns: &[&str]) -> (String, u64, u64) {
+    let role = |i: usize| {
+        if i.is_multiple_of(2) {
+            "user"
+        } else {
+            "assistant"
+        }
+    };
+    let turns: Vec<_> = (turns.iter().enumerate())
+        .map(|(i, text)| serde_json::json!({"role": role(i), "content": text}))
+        .collect();
+    let (sse, _) = cluster.chat_turns(turns.into(), 20, (0.0, 1.0, 1), true);
+    assert!(
+        sse.trim_end().ends_with("data: [DONE]"),
+        "{sse}\n{}",
+        cluster.logs()
+    );
+    let report = &reports_for(cluster, std::slice::from_ref(&sse))[0];
+    let kept = report["kept_tokens"].as_u64().unwrap();
+    for stage in report["stages"].as_array().unwrap() {
+        assert_eq!(stage["start"], kept, "{stage}");
+        assert_eq!(stage["session_idle"], true, "{stage}");
+    }
+    // (no `cache_salt`: what was held is the stages' to say, not the answer's)
+    assert!(!sse.contains("cached_tokens"), "{sse}");
+    let prompt = report["prompt_tokens"].as_u64().unwrap();
+    (sse_text(&sse), prompt, kept)
+}
+
 /// Conversations found again, with the stand-in engine: a turn goes on from the tokens every stage
 /// holds of the turns before, also where the client changed an answer, each conversation in its
 /// place; its answers are those of a cluster that reads each turn's prompt from its first token
@@ -5507,36 +5628,7 @@ fn pipeline_fake_engine_a_conversations_next_turn_goes_on_from_the_last() {
     );
     let start = || pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
     let cluster = start();
-    // An answer to these turns, and what its run says: the prompt's tokens, and how many the
-    // stages held.
-    let ask = |cluster: &PipelineCluster, turns: &[&str]| -> (String, u64, u64) {
-        let role = |i: usize| {
-            if i.is_multiple_of(2) {
-                "user"
-            } else {
-                "assistant"
-            }
-        };
-        let turns: Vec<_> = (turns.iter().enumerate())
-            .map(|(i, text)| serde_json::json!({"role": role(i), "content": text}))
-            .collect();
-        let (sse, _) = cluster.chat_turns(turns.into(), 20, (0.0, 1.0, 1), true);
-        assert!(
-            sse.trim_end().ends_with("data: [DONE]"),
-            "{sse}\n{}",
-            cluster.logs()
-        );
-        let report = &reports_for(cluster, std::slice::from_ref(&sse))[0];
-        let kept = report["kept_tokens"].as_u64().unwrap();
-        for stage in report["stages"].as_array().unwrap() {
-            assert_eq!(stage["start"], kept, "{stage}");
-            assert_eq!(stage["session_idle"], true, "{stage}");
-        }
-        // (no `cache_salt`: what was held is the stages' to say, not the answer's)
-        assert!(!sse.contains("cached_tokens"), "{sse}");
-        let prompt = report["prompt_tokens"].as_u64().unwrap();
-        (sse_text(&sse), prompt, kept)
-    };
+    let ask = ask_turns;
     // Two conversations, a turn each in turn.
     let (a, b) = ("REPEAT abcdefghabcdefgh", "REPEAT stuvqrpostuvqrpo");
     let (a1, a1_prompt, kept) = ask(&cluster, &[a]);
@@ -5598,6 +5690,91 @@ fn pipeline_fake_engine_a_conversations_next_turn_goes_on_from_the_last() {
         assert_eq!(anew(turns), *answer, "{turns:?}");
     }
     assert_ne!(wrong.0, last, "the planted fault does not show");
+    control.stop();
+}
+
+/// A model whose last stage has recurrent states: a turn that does not begin with the whole of the
+/// one before it goes on from the copy that was made near that one's prompt's end, every stage
+/// from the same place, and one that parts before the copy begins anew; the answers are those of
+/// a cluster that goes on from nothing.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_model_with_states_goes_back_to_near_its_prompts_end() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let environment = [("COMPUTE_FIXTURE_LAYERS".to_owned(), "4".to_owned())].into();
+    let folder = model.join("fixture-model");
+    fs::create_dir_all(&folder).unwrap();
+    let start = || {
+        let (stages, manifest, layers) = pipeline_stages_with(
+            &engine,
+            &model,
+            &environment,
+            &[[0, 1], [1, 3], [3, 4]],
+            (256, 4, 120, 40),
+            3,
+        );
+        pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0)
+    };
+    let states = folder.join("fixture-states-3");
+    fs::write(&states, "").unwrap();
+    let cluster = start();
+    let ask = |turns: &[&str]| ask_turns(&cluster, turns);
+    // (49 tokens: the copy is after 32)
+    let a = "REPEAT abcdefghabcdefghabcdefghabcdefghabcdefgh";
+    let (a1, prompt, kept) = ask(&[a]);
+    assert_eq!((a1.len(), prompt, kept), (20, 49, 0));
+    // Another answer in it than was given: from the copy, and with its own after 48.
+    let mut changed = a1.clone();
+    changed.replace_range(12..13, if &a1[12..13] == "k" { "l" } else { "k" });
+    let (a2, prompt, kept) = ask(&[a, &changed, "q"]);
+    assert_eq!((prompt, kept), (70, 32));
+    // The answer left out: a prompt too short for a copy past that one, which stays.
+    let other = if a1.starts_with('k') { "ll" } else { "kk" };
+    let (a3, prompt, kept) = ask(&[a, other, "w"]);
+    assert_eq!((prompt, kept), (52, 48));
+    // All of it: from its end, and the copy stays.
+    let (a4, prompt, kept) = ask(&[a, other, "w", &a3, "v"]);
+    assert_eq!((prompt, kept), (73, 52 + 19));
+    let (a5, _, kept) = ask(&[a, other, "u"]);
+    assert_eq!(kept, 48);
+    // The first question alone again: its last token is read, after the copy.
+    let (again, prompt, kept) = ask(&[a]);
+    assert_eq!((again.as_str(), prompt, kept), (a1.as_str(), 49, 48));
+    // The planted fault: the last token before the copy is not the one the stage had.
+    let mistakes = folder.join("fixture-mistakes-3");
+    fs::write(&mistakes, "").unwrap();
+    let (wrong, _, kept) = ask(&[a]);
+    assert_eq!(kept, 48);
+    assert_ne!(wrong, a1, "the planted fault does not show");
+    fs::remove_file(&mistakes).unwrap();
+    // The question in other words, which parts from it before the copy: anew.
+    let words = a.replacen("efgh", "hgfe", 1);
+    let (a6, _, kept) = ask(&[&words]);
+    assert_eq!(kept, 0);
+    for worker in &cluster.workers {
+        let state = stage_state(worker);
+        assert_eq!(state["failed_requests"], 0, "{state}");
+    }
+    cluster.stop();
+    // The control: each of those turns to a cluster that goes on from nothing. Its last stage
+    // goes on at a session's end alone, and no turn here begins with all of one before it.
+    fs::remove_file(&states).unwrap();
+    let control = start();
+    fs::write(folder.join("fixture-forgets-3"), "").unwrap();
+    let turns: [(&[&str], &str); 6] = [
+        (&[a, other, "w", &a3, "v"], &a4),
+        (&[a, other, "w"], &a3),
+        (&[a, other, "u"], &a5),
+        (&[a, &changed, "q"], &a2),
+        (&[a], &a1),
+        (&[&words], &a6),
+    ];
+    for (turns, answer) in turns {
+        let (text, _, kept) = ask_turns(&control, turns);
+        assert_eq!((text.as_str(), kept), (answer, 0), "{turns:?}");
+    }
     control.stop();
 }
 
@@ -6794,11 +6971,17 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     if again == head["tokens_sha256"] {
         assert_eq!(content, answer.as_str());
     }
-    // (all of the prompt but its last token, or none of it where the model goes on at a session's
-    // end alone)
+    // Where the stages copy the model's recurrent states: as far as the place of the copy in the
+    // first prompt (none of it where it has none). Else all of the prompt but its last token, or
+    // none of it where the model goes on at a session's end alone.
+    let copies = copies_states(&reference_stage);
+    let copied = u64::from(starlings_cli::pipeline::copy_after(prompt_len, 0, 0, chunk));
     let kept = number(&reports[1]["kept_tokens"]);
-    println!("REAL kept={kept} of {prompt_len}");
-    assert!([0, u64::from(prompt_len) - 1].contains(&kept), "{kept}");
+    println!("REAL kept={kept} of {prompt_len}, states copied: {copies}");
+    match copies {
+        true => assert_eq!(kept, copied),
+        false => assert!([0, u64::from(prompt_len) - 1].contains(&kept), "{kept}"),
+    }
     for worker in &cluster.workers {
         let state = stage_state(worker);
         assert_eq!(state["requests"], 2, "{state}");
@@ -6885,6 +7068,9 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     assert_eq!(none, 0, "another salt finds nothing");
     // (a model that can go back inside a conversation, as the same prompt again showed, does here)
     assert!(kept == 0 || found > 0, "{on}");
+    // (with recurrent states: at the first turn's end, or at its copy where the next prompt parts
+    // from its answer)
+    assert!(!copies || [copied, ended].contains(&found), "{on}");
     // Free the GPU before the whole-model reference.
     cluster.stop();
 
@@ -7220,6 +7406,25 @@ fn whole_model_reference(
     whole_model_replies(stage, layers, &asked, new, sampling, stop_tokens).remove(0)
 }
 
+/// Whether the engine of `stage` copies its model's recurrent states aside in a prompt, for a run
+/// that goes back there: by its own description, which loads nothing.
+#[cfg(all(feature = "test-backend", unix))]
+fn copies_states(stage: &starlings_cli::routes::StageRoute) -> bool {
+    use starlings_adapters::partial::glyd;
+    let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
+        &stage.executable,
+        &stage.executable_sha256,
+        &stage.arguments(),
+        &stage.environment,
+        stage.gpu_library_sha256.as_ref(),
+        &std::env::temp_dir().join("starlings-described-engine"),
+    )
+    .unwrap();
+    let described = glyd::describe(&mut stdout, &mut stdin).unwrap();
+    process.stop();
+    described["state"]["marks"] == true
+}
+
 /// The whole model in one process, one request after another: each one's prompt and reply, and
 /// the milliseconds it ran. A
 /// request is its turns and how many of the tokens before it goes on after, as a stage does (0:
@@ -7257,6 +7462,7 @@ fn whole_model_replies(
     )
     .unwrap();
     let d = glyd::describe(&mut stdout, &mut stdin).unwrap();
+    let copies = d["state"]["marks"] == true;
     let workload = ProfileWorkload {
         context_tokens: BoundedU32::new(context).unwrap(),
         prompt_tokens: BoundedU32::new(max_prompt).unwrap(),
@@ -7301,6 +7507,8 @@ fn whole_model_replies(
     .unwrap();
     template.plan_digest = byte_digest(b"whole-model reference run");
     let mut open: Option<String> = None;
+    // The tokens after which the open session's recurrent states were copied (0: none).
+    let mut copied = 0;
     let mut replies = Vec::new();
     for (turns, kept) in asked {
         worker.tokenize_chat(turns).unwrap();
@@ -7351,6 +7559,17 @@ fn whole_model_replies(
                 session
             }
         };
+        // (the states are copied where the stages copy them, and a chunk ends there as theirs do)
+        copied = if (1..=*kept).contains(&copied) {
+            copied
+        } else {
+            0
+        };
+        let mark = match copies {
+            true => starlings_cli::pipeline::copy_after(prompt.len() as u32, *kept, copied, chunk),
+            false => 0,
+        };
+        worker.mark(&session, mark).unwrap();
         let mut step = 0;
         let mut run = |start: u32, ids: &[u32], head: bool| {
             let mut scope = DataScope::from(&template);
@@ -7387,7 +7606,13 @@ fn whole_model_replies(
         let started = Instant::now();
         let mut reply = Vec::new();
         let mut start = *kept as usize;
-        for ids in prompt[start..].chunks(chunk as usize) {
+        let (to_mark, after) = prompt[start..].split_at((mark as usize).saturating_sub(start));
+        let chunks = |ids: &'_ [u32]| {
+            ids.chunks(chunk as usize)
+                .map(<[u32]>::to_vec)
+                .collect::<Vec<_>>()
+        };
+        for ids in chunks(to_mark).iter().chain(&chunks(after)) {
             let head = start + ids.len() == prompt.len();
             if let Some(token) = run(start as u32, ids, head) {
                 reply.push(token);
@@ -7399,6 +7624,7 @@ fn whole_model_replies(
             let token = run(start, &[*reply.last().unwrap()], true).unwrap();
             reply.push(token);
         }
+        copied = copied.max(mark);
         open = Some(session);
         replies.push((prompt, reply, started.elapsed().as_secs_f64() * 1e3));
     }
@@ -8614,6 +8840,27 @@ fn stand_in<P>(
     // (machine 3 answers the cluster's API too, whichever machine coordinates)
     said(2, "The cluster's API is on this machine too", 1);
     served(fronts[2]);
+    // Every request is shown on the machine that coordinates, and on no other: neither the standby
+    // nor, later, the one that coordinated and stands by.
+    let shown_on = |coordinates: usize| {
+        for (machine, state) in states.iter().enumerate() {
+            let all = Command::new(BIN)
+                .arg("--state-dir")
+                .arg(state)
+                .args(["trace", "--json"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&all.stdout);
+            if machine == coordinates {
+                assert!(text.contains("chatcmpl-"), "machine {machine}: {all:?}");
+            } else {
+                let why = String::from_utf8_lossy(&all.stderr);
+                assert!(!all.status.success() && text.is_empty(), "{all:?}");
+                assert!(why.contains("the machine that coordinates"), "{why}");
+            }
+        }
+    };
+    shown_on(0);
     // Two answers are in flight at the machines that stay as the first is lost: machine 3's
     // client has the first tokens of its own (machine 2's engine stops at the eighth), the
     // standby's client has none yet, or some. Both get the whole answer, as without the loss.
@@ -8688,6 +8935,7 @@ fn stand_in<P>(
     );
     said(1, "READY again.", 1);
     fronts.iter().for_each(|&front| served(front));
+    shown_on(1);
     assert_eq!(
         duties(1),
         [

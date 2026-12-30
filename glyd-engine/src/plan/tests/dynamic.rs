@@ -502,7 +502,7 @@ fn the_twelve_bit_pages_are_planned_by_kind_on_every_route() {
             let blocks = crate::dynamic::pool_blocks(budget, &pages.per, &pages.covers, &keep, &most, &pages.least);
             assert!(blocks.iter().zip(&pages.least).all(|(b, l)| b >= l), "{case} {machine}: {blocks:?} of {:?}", pages.least);
             // (one user at the context: bf16 for a server, the pages of more bytes for a check; run's one sequence bf16 whatever is asked)
-            let (one, one_check) = (plan(machine, &["--users", "1"], true, false), plan(machine, &["--users", "1"], true, true));
+            let (one, one_check) = (plan(machine, &["--users", "1", "--no-draft"], true, false), plan(machine, &["--users", "1"], true, true));
             assert!(!one.kv12 && one_check.kv12 && one_check.kv > one.kv, "{case} {machine}: {} / {}", one.text(), one_check.text());
             assert!(!plan(machine, &[], true, true).kv12, "{case} {machine}: run's one sequence");
             if t.kv12 {

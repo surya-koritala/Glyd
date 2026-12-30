@@ -152,7 +152,7 @@ pub fn stage_held(
     saved: Option<&super::experts::SavedExperts>,
     draft: Option<super::block::Drafts>,
     embed: bool,
-    rest: Option<Layout>,
+    rest: Option<crate::parts::Parts>,
 ) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
     if draft.is_some() && caching.is_some() && super::block::checks_its_guesses() {

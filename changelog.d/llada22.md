@@ -1,0 +1,1 @@
+- LLaDA2.2-mini, a text diffusion model, loads and answers on an NVIDIA GPU: its config was refused before. A text diffusion model that names no temperature of its own now takes the likeliest tokens, where it drew them at temperature 1. A level below 16 bits is refused before anything is packed.

@@ -195,26 +195,44 @@ pub(crate) fn random_hex(bytes: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The account's secret, made (mode 0600) where there is none yet.
+/// The account's secret, made (mode 0600) where there is none yet: by the service, `glyd code`, and a machine of a cluster for its API
+/// (`server::afar`).
 pub(crate) fn ensure_secret() -> Result<String, String> {
-    let path = secret_path();
-    if let Some(s) = read_secret() {
+    secret_at(&secret_path())
+}
+
+/// `ensure_secret` at `path`. The file is written whole under a name of its own and then given its name, which only one of several programs that start at once can do: the
+/// others take that one's secret, so that all of them prove the same.
+fn secret_at(path: &Path) -> Result<String, String> {
+    if let Some(s) = read_secret_at(path) {
         return Ok(s);
     }
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
     let secret = random_hex(32);
+    let own = path.with_extension(format!("{}.new", random_hex(8)));
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(&path).and_then(|mut f| f.write_all(secret.as_bytes())).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(secret)
+    let kept = o.open(&own).and_then(|mut f| f.write_all(secret.as_bytes())).and_then(|()| match std::fs::hard_link(&own, path) {
+        Ok(()) => Ok(secret),
+        Err(e) => match read_secret_at(path) {
+            Some(first) => Ok(first),
+            // (a file that is there and holds no secret, or a file system without links)
+            None => std::fs::rename(&own, path).map(|()| secret).map_err(|_| e),
+        },
+    });
+    let _ = std::fs::remove_file(&own);
+    kept.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn read_secret() -> Option<String> {
-    std::fs::read_to_string(secret_path()).ok().map(|s| s.trim().to_string()).filter(|s| s.len() >= 32)
+    read_secret_at(&secret_path())
+}
+fn read_secret_at(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| s.len() >= 32)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -600,7 +618,7 @@ impl NotSent {
     pub(crate) fn words(&self, what: &str, port: u16) -> String {
         match self {
             NotSent::Unproved => format!("something answers on port {port}, but it does not prove this account's secret as {what}: nothing was sent to it"),
-            NotSent::Silent(e) => format!("no {what} answered on port {port} ({e})"),
+            NotSent::Silent(e) => format!("nothing answers on port {port} as {what} ({e})"),
             NotSent::Older => format!(
                 "{what} on port {port} is a glyd service older than this glyd (its proof does not cover the address reached): nothing was sent to it; restart the service with this glyd (glyd service stop, then glyd service install or glyd service)"
             ),
@@ -658,6 +676,55 @@ pub(crate) fn proved_conn(addr: (&str, u16), secret: &str, role: Role) -> Result
 fn proved_child(port: u16) -> Result<TcpStream, NotSent> {
     let secret = account_secret().ok_or_else(|| NotSent::Silent("the account's secret is not there".into()))?;
     proved_conn(("127.0.0.1", port), &secret, Role::Serve)
+}
+
+/// A Glyd of this account on this computer that many requests are made of (`glyd bench --own-glyd`): each connection to it is one it has proved the secret on
+/// (`proved_conn`). The first that is not proved is the last one made.
+pub struct OwnGlyd {
+    addr: SocketAddr,
+    secret: String,
+    role: Role,
+    refused: std::sync::OnceLock<String>,
+}
+
+impl std::fmt::Debug for OwnGlyd {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a Glyd of this account on {}", self.addr)
+    }
+}
+
+impl OwnGlyd {
+    /// The `glyd serve` or the service of this account that listens on `addr`. Err: why it is none, in words.
+    pub(crate) fn at(addr: SocketAddr) -> Result<OwnGlyd, String> {
+        let words = |e: NotSent| e.words("a Glyd of this account", addr.port());
+        let secret = account_secret().ok_or_else(|| words(NotSent::Silent("the account's secret is not there".into())))?;
+        let ip = addr.ip().to_canonical();
+        let own = |role| OwnGlyd { addr, secret: secret.clone(), role, refused: std::sync::OnceLock::new() };
+        let proves = |role| proved_conn((&ip.to_string(), addr.port()), &secret, role);
+        match proves(Role::Serve) {
+            Ok(_) => Ok(own(Role::Serve)),
+            // (as `get_proved`: the service listens on 127.0.0.1 alone)
+            Err(NotSent::Unproved) if ip == std::net::IpAddr::from([127, 0, 0, 1]) => proves(Role::Service).map(|_| own(Role::Service)).map_err(words),
+            Err(e) => Err(words(e)),
+        }
+    }
+
+    /// A connection it has just proved itself on, for the request that follows. Err: why not, in words; from then on no connection is made.
+    pub(crate) fn connect(&self) -> Result<TcpStream, String> {
+        if let Some(why) = self.refused() {
+            return Err(why.into());
+        }
+        let ip = self.addr.ip().to_canonical().to_string();
+        proved_conn((&ip, self.addr.port()), &self.secret, self.role).map_err(|e| {
+            let why = e.words("a Glyd of this account", self.addr.port());
+            self.refused.get_or_init(|| why).clone()
+        })
+    }
+
+    /// Why no connection is made to it any more, where that is so.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.refused.get().map(String::as_str)
+    }
 }
 
 /// `send_as` to the program on `addr` once it proved `secret` in `role`, on the connection it proved it on (`proved_conn`, #1295): the key, the MAC and
@@ -8853,6 +8920,41 @@ pub(crate) mod tests {
         assert_ne!(proof_of(Role::Service, SECRET, lo, 1, "abc"), proof_of(Role::Service, SECRET, lo, 2, "abc"));
         assert_ne!(proof_of(Role::Service, SECRET, lo, 1, "abc"), proof_of(Role::Service, SECRET, "::1".parse().unwrap(), 1, "abc"));
         assert_ne!(random_hex(16), random_hex(16));
+    }
+
+    /// Programs that start at once find one secret for the account, whole and theirs alone to read; one that holds none is made anew, and a kept one stays.
+    #[test]
+    fn programs_that_start_at_once_make_one_secret() {
+        let dir = std::env::temp_dir().join(format!("glyd-secret-{}", random_hex(8)));
+        let path = dir.join("state").join("service.secret");
+        for held in [None, Some("too short")] {
+            if let Some(held) = held {
+                std::fs::write(&path, held).unwrap();
+                assert_eq!(read_secret_at(&path), None);
+                assert_eq!(secret_at(&path).unwrap().len(), 64);
+                continue;
+            }
+            let start = std::sync::Barrier::new(16);
+            let made: HashSet<String> = std::thread::scope(|threads| {
+                let each: Vec<_> = (0..16)
+                    .map(|_| {
+                        threads.spawn(|| {
+                            start.wait();
+                            secret_at(&path).unwrap()
+                        })
+                    })
+                    .collect();
+                each.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(made.len(), 1, "{made:?}");
+            assert_eq!(read_secret_at(&path).as_ref(), made.iter().next());
+            assert_eq!(secret_at(&path).unwrap(), *made.iter().next().unwrap());
+        }
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["service.secret"], "what was written on the way is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The control header of a request to the test service, as `glyd stop` makes it.

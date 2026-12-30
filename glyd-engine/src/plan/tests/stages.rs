@@ -779,6 +779,8 @@ fn a_machine_of_several_gpus_is_one_placement() {
                 && words.contains(&format!("  machine 1 (12.0 GiB free on its GPU): layers 0-{}, the embedding: ", spc.cuts[0] - 1))
                 && words.contains(&format!("  machine 2 (12.0 GiB free on its GPU): layers {}-", spc.cuts[0]))
                 && words.contains("hands its rows to the next over the network")
+                && words.contains(&format!("  it holds {} request", lpc.users))
+                && words.contains(&format!(" at once, each with {} tokens of context\n", lpc.context))
                 && !words.contains("GPU 0"),
             "{words}"
         );
@@ -810,6 +812,20 @@ fn a_machine_of_several_gpus_is_one_placement() {
             !l1.serve.as_deref().unwrap().contains("--devices") && l1.helm.as_deref().unwrap().contains("--set gpu.count=1") && l1.cluster.is_none(),
             "{l1:?}"
         );
+        // (the same GPUs under the cluster's name and under a computer's, as `--machine` files: a cluster's stage keeps each session's recurrent states a second time
+        // (`sizing::marked`), a stage of one computer does not; at a lossless level and at a lossy one)
+        for (m, level) in [(&q9, "penguin"), (&model("Qwen3.8-27B"), "linnet")] {
+            let [there, here] = [CLUSTER_NAME, "two cards"].map(|name| {
+                let file = dir.join(format!("{name}.json"));
+                std::fs::write(&file, Machine::cluster("12:48,12:48").unwrap().json().to_string().replace(CLUSTER_NAME, name)).unwrap();
+                let f = planned(&args(&["fit", &format!("{m}:{level}"), "--machine", file.to_str().unwrap(), "--context", "4096", "--users", "2"])).unwrap();
+                f.plan.chosen.unwrap_or_else(|| panic!("{:?}", f.refusal)).load.unwrap()
+            });
+            let c = ModelConfig::load(std::path::Path::new(m)).unwrap();
+            let states = sizing::lowered("m", &c, 4096).unwrap().states.iter().sum::<usize>() as u64;
+            assert!(states > 0 && [&there, &here].iter().all(|p| p.users == 2 && !p.spread.as_ref().unwrap().cuts.is_empty()), "{there:?} {here:?}");
+            assert_eq!(there.kv - here.kv, 2 * states, "{level}");
+        }
         let big = planned(&args(&["fit", &format!("{q9}:penguin"), "--cluster", "48,48,48"])).unwrap();
         let cb = big.plan.chosen.clone().unwrap();
         let wb = placement_text(Some(&cb), &big.machine, big.shape.layers);

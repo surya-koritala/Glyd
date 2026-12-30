@@ -27,6 +27,25 @@ pub const FRONT_PATH: &str = "/v1/cluster/front";
 /// Where the cluster is shown as its coordinator sees it: its machines, links, model and
 /// downloads.
 pub const CLUSTER_PATH: &str = "/v1/cluster";
+/// Where the last requests are told of, and each of them at its id after a slash.
+pub const TRACES_PATH: &str = "/v1/cluster/traces";
+
+/// Whether `path` names a record of the cluster: the cluster itself, which a machine of it may
+/// ask for as itself, or the requests, which only the holder of a token is told of, its own.
+pub fn is_record(path: &str) -> bool {
+    path == CLUSTER_PATH || path == TRACES_PATH || trace_of(path).is_some()
+}
+/// The id of the request that `path` asks to be told of.
+pub fn trace_of(path: &str) -> Option<&str> {
+    let id = path.strip_prefix(TRACES_PATH)?.strip_prefix('/')?;
+    is_id(id).then_some(id)
+}
+/// Whether `id` names a reply: 64 letters, digits, `-` and `_` at most.
+pub fn is_id(id: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    (1..=MOST_ID).contains(&id.len()) && id.bytes().all(plain)
+}
+pub const MOST_ID: usize = 64;
 
 /// How often a side that waits for more looks whether it is still wanted.
 const LOOK: Duration = Duration::from_millis(250);
@@ -48,6 +67,8 @@ pub struct PassedTokens {
     pub release: String,
     pub model: Digest,
     pub words: Digest,
+    /// The reply's id (`is_id`): all its runs have it.
+    pub id: String,
     pub prompt: TokenIds,
     /// The reply's tokens so far: the draws go on after them.
     pub made: TokenIds,
@@ -242,9 +263,14 @@ impl Coordinator<'_> {
             .map_err(|_| no_token())?;
         self.line()?.serves(token)
     }
-    /// The cluster as this coordinator sees it, for the machine itself.
-    pub fn view(&self) -> std::result::Result<Vec<u8>, Fault> {
-        self.line()?.said(CLUSTER_PATH, None)
+    /// The record at `path` (`is_record`), for the holder of `token`; for this machine itself
+    /// where there is none.
+    pub fn record(&self, path: &str, token: Option<&[u8]>) -> std::result::Result<Vec<u8>, Fault> {
+        let token = token
+            .map(ClientToken::from_bearer)
+            .transpose()
+            .map_err(|_| no_token())?;
+        self.line()?.said(path, token)
     }
     /// Runs `asked`: each of its tokens to `each`, once and in order, until it ends, `each` says
     /// no, or `gone` is set. A run whose tokens do not follow on what the asker has ends as lost.
@@ -450,6 +476,7 @@ mod tests {
             release: "1.2.3".into(),
             model: digest.clone(),
             words: digest,
+            id: "chatcmpl-1".into(),
             prompt: vec![1, 2, 3].into(),
             made: made.into(),
             most: 8,
@@ -538,6 +565,28 @@ mod tests {
         (got, end, kept.into_inner())
     }
 
+    /// A machine of the cluster asks for these paths with no client's key: they name a record and
+    /// nothing beside it.
+    #[test]
+    fn only_a_record_s_own_path_names_it() {
+        for id in ["", "/chatcmpl-0a", "/msg_0a", "/resp_0a-2"] {
+            assert!(is_record(&format!("{TRACES_PATH}{id}")), "{id}");
+        }
+        assert!(is_record(CLUSTER_PATH));
+        assert_eq!(trace_of("/v1/cluster/traces/last"), Some("last"));
+        for path in [
+            "/v1/cluster/".into(),
+            "/v1/clusters".into(),
+            "/v1/cluster/front".into(),
+            format!("{TRACES_PATH}/"),
+            format!("{TRACES_PATH}/../front"),
+            format!("{TRACES_PATH}/a?b"),
+            format!("{TRACES_PATH}/a/b"),
+            format!("{TRACES_PATH}/{}", "a".repeat(65)),
+        ] {
+            assert!(!is_record(&path), "{path}");
+        }
+    }
     #[test]
     fn a_runs_tokens_come_once_and_in_order_however_they_are_cut() {
         let events = [

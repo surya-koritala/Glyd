@@ -169,13 +169,16 @@ rounded to the nearest. What that means:
   does not bring the release's weights back, and no command calls such a model lossless. `run`, `serve` and `fit` say so in a line when
   they read the file, `fit`'s quality lines and `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless`) say it again, and `glyd ls` lists a
   repo of GGUF files as `gguf` with its files' quantizations.
-- Memory and speed are a 16-bit model's at the level it runs at, not the file's: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
-  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. The first run decodes the file into a
-  directory of the cache (`$GLYD_CACHE/gguf/`, 2 bytes a weight), and later runs find it there; `glyd pull REPO:Q4_K_M` (or
-  `glyd pull REPO`, the file a run takes) downloads the file and decodes it there at once, as that first run does. `glyd ls` shows that copy under its
-  repo, and `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your own, which stays) takes it
-  out with its packed copies. The copy records its repo, so `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too;
-  `glyd ls` lists what is left of models that are not downloaded under the name `glyd rm` takes.
+- Memory and speed go by the level it runs at, not by the file's size: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
+  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further; a mixture of
+  experts has them packed at the first start, once, which can take minutes. An n-gram table in the computer's memory is the file's size, its rows
+  decoded as they are used.
+- No copy of the weights is written: they are decoded from the file as they are loaded, on every start, and the file has to stay where it is. A
+  folder of the cache (`$GLYD_CACHE/gguf/`) has the model's config and tokenizer, a few megabytes. `glyd pull REPO:Q4_K_M` (or `glyd pull REPO`,
+  the file a run takes) downloads the file. `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your
+  own, which stays) takes that folder out with the model's packed copies. Only a cluster still has the 16-bit weights written first, 2 bytes a weight:
+  the size is said, and a disk without the room is refused before anything is written.
+- An earlier Glyd wrote such a 16-bit copy of every file. One that is there is still read; `glyd ls` shows it as `decoded`, and `glyd rm` gives its room back.
 - A file with a type that is not decoded (the ternary ones, NVFP4) is refused, naming the
   types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
@@ -354,6 +357,8 @@ sees `t (D + m p) / (D + p)` between its tokens, since the others' prompts stand
 `--write-values FILE` writes the answer as values for the [Helm chart](kubernetes.md#autoscaling), with the bounds and targets of its autoscaling. `--json` prints it as `glyd-fleet/1`.
 
 When a model does not load at the level asked for, `fit` prints the degrade ladder: a shorter context, experts in the computer's memory, the last layers' dense matrices there too, then a lower level, each with its cost in speed. `run` says the same steps in its first lines and asks before one that costs over 30% of the speed, lowers the level, or keeps a dense model's last layers in the computer's memory ([Choosing a level](levels.md#a-dense-model-larger-than-the-gpu)) (`--yes`, or `GLYD_DEGRADE=yes`, takes them; `GLYD_DEGRADE=no` refuses); `serve`, the service and a `run` with no terminal never stop to ask and refuse without `--yes`.
+A mixture of experts is whole on the GPU by itself only where every user keeps at least 8,192 tokens of context. With less, its experts go to the computer's memory where they fit there, slower and with the
+longer context; nothing is asked, and the plan says which `--context` has the whole model on the GPU.
 
 With no level named, nothing was asked for that a lower level would break: `run`, `serve` and `prepare` take the level `fit` shows, the first that loads on this computer, and do not ask, with a terminal or without. Where that level is lossy, one of the first lines says so: `No level was named: NAME runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: ...). Name a level to hold it: MODEL:kestrel`. The ladder then starts at that level. A level you name (`MODEL:penguin`) is that level or a refusal that says which level loads; it is never changed for another.
 A context you name (`--context N`) is the longest the plan holds: where no level holds it, the ladder's first step is the longest shorter

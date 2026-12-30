@@ -316,6 +316,9 @@ pub(crate) trait StageEngine {
     /// The session goes on after its first `keep` tokens (1 to those it holds): how many it then holds. That is `keep`, or a place before it that the model can go back
     /// to; 0, and nothing has changed, where there is none (recurrent states are what they are after the last token; a window that slid on has given up what is behind it).
     fn resume(&mut self, keep: usize) -> Result<usize>;
+    /// The session's recurrent states as they are now, copied aside as those of its first `named` tokens (the ones it holds): `resume` goes back there from any place
+    /// after it. One copy a session, the one before written over; nothing where these layers have no states.
+    fn mark(&mut self, named: usize) -> Result<()>;
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
     /// `stage_rows` of a prompt's rows: they take the kernels a prompt's take on one GPU, where the same number of rows that decode may take others (Metal's take the same).
@@ -361,7 +364,7 @@ impl StageEngine for Dyn {
     }
     fn session_bytes(&self) -> (u64, u64) {
         let (h, k) = (self.held().expect("the dynamic engine says what it holds"), self.seqs().0 as u64);
-        (h.kv / k, h.state / k)
+        (h.kv / k, (h.state + self.mark_bytes()) / k)
     }
     fn capacity(&self) -> usize {
         Dyn::capacity(self)
@@ -384,6 +387,15 @@ impl StageEngine for Dyn {
             self.pending = None;
         }
         Ok(kept)
+    }
+    fn mark(&mut self, named: usize) -> Result<()> {
+        let (seq, n) = (self.seqs().1, self.n);
+        crate::sched::ModelStep::mark(self, seq as i32, n)?;
+        // (a development build's planted mistake alone names another place than the one the states are of: `run_chunk`)
+        if let Some(m) = self.snap_n.get_mut(seq).filter(|_| named != n) {
+            *m = named;
+        }
+        Ok(())
     }
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         self.hold_blocks(at + tokens.len())?;
@@ -496,6 +508,9 @@ impl<E: StageEngine> StageEngine for Residual<E> {
     fn resume(&mut self, keep: usize) -> Result<usize> {
         self.e.resume(keep)
     }
+    fn mark(&mut self, named: usize) -> Result<()> {
+        self.e.mark(named)
+    }
     fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
         self.around(io, |e, io| e.verify_rows(tokens, at, io, head))
     }
@@ -553,6 +568,8 @@ struct Session {
     cancelled: bool,
     /// The engine's sequence it runs on (`Dyn::select`).
     seq: usize,
+    /// (a development build's planted mistake: the place its states are to be named by once the chunk after it has run)
+    late: Option<usize>,
 }
 
 /// What a worker (and rangecheck) knows of the model before it loads a weight (`split::ranged`): its layers, end tokens, the stage loader `serve --split` cuts it
@@ -672,6 +689,8 @@ impl Files {
 /// `GLYD_RANGE_EVERY_FILE=1` (a cluster's `--verify-files`): every file.
 fn files_of(dir: &Path, m: &ModelConfig, (a, b): (usize, usize), nl: usize) -> Result<Files> {
     use std::collections::{BTreeMap, BTreeSet};
+    // (each machine of a cluster reads and verifies the weight files themselves: a GGUF's are written first)
+    crate::gguf_served::whole(dir, "a cluster", &|l| eprintln!("{l}")).map_err(|e| Error(e.what))?;
     let mut on_disk: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| Error(format!("{}: {e}", dir.display())))?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -796,6 +815,9 @@ impl Setup {
                 ("recurrent", text("the stage's linear-attention layers' convolution state (bf16) and delta-rule state (fp32): the stage's, zeroed at begin_session")),
                 ("reset", text("begin_session zeroes the recurrent states and sets the position to 0; the keys and values are written over as positions are used")),
                 ("from", text("begin_session may carry from {session, keep}: that open session ends and the new one goes on in its place after its first keep tokens; the reply's tokens says how many it holds, keep or fewer (0: as begun anew) where the model cannot go back there")),
+                // (the whole model's, whichever layers the stage has: every stage then goes back to one place)
+                ("marks", Value::Bool(!METAL && !self.model.desc.states.is_empty())),
+                ("mark", text("run_chunk mark true (phase prefill): once the chunk has run, the session's recurrent states are copied aside, one copy a session, the one before written over; begin_session's from goes back to that chunk's end from any place after it. marks: whether this model has such states; without them a session goes back to any place, and mark does nothing")),
                 ("verify", text("run_chunk verify true (phase decode, 1 to verify_rows rows): each row as a decode step at its position, bit for bit; the next run_chunk may carry keep_previous K (1 to that chunk's rows): before it runs, the stage keeps the verify chunk's first K rows and drops the rest, and its position_start is the verify chunk's + K. Every stage gets the same K")),
             ])),
             ("limits", obj(vec![("context_tokens", num(self.o.ctx)), ("chunk_tokens", num(self.o.chunk)), ("max_head_bytes", num(MAX_HEAD)), ("max_body_bytes", num(self.max_body)), ("sessions", num(self.sessions)), ("step_rows", num(MAX_SESSIONS)), ("kept_replies", num(KEEP)), ("kept_reply_bytes", num(KEEP_BODY)), ("head_rows", num(if self.st.last { self.head_rows } else { 0 })), ("verify_rows", num(if verified_level(&self.level) && !METAL { VERIFY_ROWS.min(self.o.chunk) } else { 0 }))])),
@@ -1311,6 +1333,8 @@ fn allocated(e: &Dyn) -> Vec<(&'static str, Value)> {
     // (the sessions' shares, alike: what the pools of several sessions hold beside them (a block a group that is no session's) is of the rest)
     let k = e.seqs().0 as u64;
     h.kv = h.kv / k * k;
+    // (each session's states a second time, as they were at its mark)
+    h.state += e.mark_bytes();
     let (live, peak, _) = crate::dev::held_now();
     let (free, total) = e.dev.mem_info().unwrap_or((0, 0));
     vec![
@@ -1441,7 +1465,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             h.e.reset()?;
             *counter += 1;
             let handle = handle('s', s.inc, *counter);
-            h.sessions.push(Session { handle: handle.clone(), n: 0, cancelled: false, seq });
+            h.sessions.push(Session { handle: handle.clone(), n: 0, cancelled: false, seq, late: None });
             Ok((begun(&*h.e, &handle, 0), Vec::new()))
         }
         "run_chunk" => {
@@ -1466,6 +1490,11 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             }
             if verify && METAL {
                 return err("verify: not on the Metal backend yet (its verify pass is not checked against its steps)");
+            }
+            // mark: once the chunk has run, the session's recurrent states are copied aside, for `begin_session`'s `from` to go back to its end
+            let mark = get_bool(&f.head, "mark").unwrap_or(false);
+            if mark && phase != "prefill" {
+                return err("mark: a prompt's chunk (phase prefill)");
             }
             if verify && !verified_level(&s.level) {
                 return err(format!("verify on {}: checked bit for bit on linnet only so far", s.level));
@@ -1553,6 +1582,12 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 e.rewind(k)?;
                 ses.n = at;
             }
+            // (a development build's planted mistakes: the states copied a chunk too early, or a chunk too late, and named as this chunk's end; `rangecheck --steps --plant early`, `late`)
+            let fault = crate::tune!("GLYD_ENGINE_STEP_FAULT");
+            let (early, late) = (mark && fault.as_deref() == Some("early"), mark && fault.as_deref() == Some("late"));
+            if early {
+                e.mark(at + n)?;
+            }
             let mut io = if s.st.first { Vec::new() } else { bytes_words(&f.body) };
             if verify {
                 e.verify_rows(&tokens, at, &mut io, rows)?;
@@ -1571,6 +1606,15 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             // (the chunk ran: what is refused from here on (a head whose logits are not finite, a draw that fails) leaves the session past this chunk,
             // with numbers that overflowed in it; it takes no more chunks, and the reply says so (#1311))
             let ran = |e: crate::ffi::Error| Error(format!("{}; the chunk ran, so the session takes no more chunks: end it and begin another", e.msg));
+            let named = match ses.late.take() {
+                Some(named) => Some(named),
+                None => (mark && !early && !late).then_some(ses.n),
+            };
+            ses.late = late.then_some(ses.n);
+            if let Some(Err(x)) = named.map(|named| e.mark(named)) {
+                ses.cancelled = true;
+                return Err(ran(x));
+            }
             let mut pairs = vec![("rows", num(n)), ("position_end", num(ses.n))];
             if !s.st.last {
                 pairs.push(("body", obj(vec![("what", text("boundary")), ("rows", num(n)), ("bytes", num(io.len() * 2))])));
@@ -1685,7 +1729,7 @@ fn goes_on(from: &Value, s: &Setup, h: &mut Held, counter: &mut usize, live: &Mu
     }
     *counter += 1;
     let handle = handle('s', s.inc, *counter);
-    (h.sessions[i].handle, h.sessions[i].n) = (handle.clone(), kept);
+    (h.sessions[i].handle, h.sessions[i].n, h.sessions[i].late) = (handle.clone(), kept, None);
     Ok((begun(&*h.e, &handle, kept), Vec::new()))
 }
 

@@ -1,1 +1,0 @@
-- The tray icon on Linux uses the D-Bus library's fixed release (RUSTSEC-2026-0740): before, a program of the same computer that may send to it could end its connection or make it use much memory.

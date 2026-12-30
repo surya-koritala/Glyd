@@ -1,0 +1,1 @@
+- A Gemma 4 E2B or E4B file from Ollama's folder is refused with the reason, its per-layer embeddings, and what to run in its place. It was refused with a list of tensor names before.

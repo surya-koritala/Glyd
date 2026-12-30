@@ -534,6 +534,9 @@ struct Session {
     /// GLY-360: after a multi-row decode chunk from `start`, the next chunk may start from
     /// start + 1 up to `position`; the engine keeps that many of its rows (`keep_previous`).
     rewind: Option<u32>,
+    /// The prompt's chunk that ends here has the engine copy the recurrent states aside
+    /// (`Worker::mark`); 0: none has.
+    mark: u32,
     sequence: u64,
     invocations: BTreeSet<InvocationId>,
     last_request: Option<String>,
@@ -786,6 +789,17 @@ impl<R: Read, W: Write> Worker<R, W> {
             Pending::Begin(owner, prompt, output, sampling, made),
         )
     }
+    /// Once the open session `session` holds its first `at` tokens, fewer than its prompt has,
+    /// the engine copies its recurrent states aside, over the copy it had: `go_back` finds that
+    /// place from any after it. The prompt is then read with a chunk that ends there. 0: none.
+    pub fn mark(&mut self, session: &str, at: u32) -> Result<()> {
+        let open = self.session_mut(session)?;
+        if at > 0 && !(open.position + 1..open.prompt).contains(&at) {
+            return Err(Error::Invalid);
+        }
+        open.mark = at;
+        Ok(())
+    }
     /// An open session goes back to its first `keep` tokens at most, to go on from there: a
     /// conversation's next turn, or the rest of a run that paused. Its keys and values stay as
     /// they are. The engine gives it a new handle and says how many tokens it holds then
@@ -834,6 +848,7 @@ impl<R: Read, W: Write> Worker<R, W> {
             made,
             position: open.position,
             rewind: None,
+            mark: 0,
             sequence: 0,
             invocations: BTreeSet::new(),
             last_request: None,
@@ -965,6 +980,9 @@ impl<R: Read, W: Write> Worker<R, W> {
             "head":head, "logits":logits});
         if let Some(keep) = keep {
             request["keep_previous"] = keep.into();
+        }
+        if !decode && start + rows == session.mark {
+            request["mark"] = true.into();
         }
         // A multi-row decode chunk checks drafts: every stage runs it as `verify` (each row as
         // the plain step at its position, rewindable); the last returns each row's token.
@@ -1461,6 +1479,7 @@ impl<R: Read, W: Write> Worker<R, W> {
                     made,
                     position: 0,
                     rewind: None,
+                    mark: 0,
                     sequence: 0,
                     invocations: BTreeSet::new(),
                     last_request: None,
@@ -2501,6 +2520,10 @@ mod tests {
         let first = call(&b, 0, 2);
         open(&mut w, first.step.scope.clone());
         let inputs = |tokens: usize| vec![vec![0u8; 4 * tokens]; b.inputs.len()];
+        // (its states are copied where a chunk of its prompt ends, not at the prompt's end)
+        let prompt = b.key.workload.prompt_tokens.get();
+        assert_eq!(w.mark("opaque-session", prompt), Err(Error::Invalid));
+        w.mark("opaque-session", 2).unwrap();
         w.run_chunk(
             "opaque-session",
             &first,
@@ -2538,6 +2561,12 @@ mod tests {
         assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
         assert_eq!(w.held("s2"), Ok(2));
         assert!(!w.is_ambiguous());
+        // (asked with the chunk that ends there alone: the next request has asked for none)
+        let marked = |id: &str| {
+            let sent = messages(&w.writer);
+            sent.iter().find(|m| m["id"] == id).unwrap()["mark"] == true
+        };
+        assert_eq!([marked("c5"), marked("c7")], [true, false]);
     }
 
     /// GLY-360: a multi-row decode chunk goes out as `verify` (and `head_rows` on the last

@@ -96,7 +96,7 @@ fn own_front_port() -> Option<u16> {
     }
     None
 }
-fn chat_address() -> String {
+pub(crate) fn chat_address() -> String {
     format!("127.0.0.1:{}", front_port())
 }
 /// Where the coordinator itself listens on its own machine: beside the API where this program
@@ -4136,8 +4136,13 @@ impl Cluster {
         let mut roll = Roll::new(Instant::now());
         let mut calls = Calls::new(&self.saved);
         let done = self.settled(&records, stop, &mut calls, lost.is_some(), &mut || ());
-        match done {
-            Ok(()) => self.announce()?,
+        // (the API listens before its address is said, and until the end of `watch`, which has it too)
+        let _here = match done {
+            Ok(()) => {
+                let here = self.front();
+                self.announce()?;
+                here
+            }
             Err(_) if stop.load(Ordering::Relaxed) && lost.is_some() => return Ok(Led::Stopped),
             Err(_) if self.replaced() => return Ok(Led::Follows),
             // (#200: started again with a machine missing: the ones that are here are planned with)
@@ -4148,7 +4153,7 @@ impl Cluster {
                 return self.watch(daemons, stop, false, (&mut roll, &mut calls));
             }
             Err(e) => return Err(e),
-        }
+        };
         self.watch(daemons, stop, true, (&mut roll, &mut calls))
     }
     fn other(&self) -> Option<String> {

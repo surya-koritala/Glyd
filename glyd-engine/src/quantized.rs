@@ -1576,7 +1576,7 @@ fn said(label: &str, scheme: &Scheme, types: &str, unpacked: u64) -> String {
     format!(
         "glyd: {label} holds quantized weights: {types}. They are unpacked first and need {} as 16-bit weights: each matrix is decoded to the values its \
          format's readers compute from {} and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, \
-         and takes a 16-bit model's memory at the level it runs at",
+         and the memory it takes goes by the level it runs at, not by its files' size",
         crate::ui::gib(unpacked),
         stored(scheme)
     )
@@ -2015,6 +2015,7 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", root.display()), "");
     std::fs::create_dir_all(parent).map_err(io)?;
     let bytes: u64 = r.outs.iter().map(|o| o.shape.iter().product::<u64>() * 2).sum();
+    crate::store::clear_unfinished(parent);
     if let Some(free) = hub::disk_free(parent).filter(|f| *f < bytes) {
         return Err(Refusal::new(
             format!("{label}: its weights decoded take {:.1} GB, and {} has {:.1} GB free", bytes as f64 / 1e9, parent.display(), free as f64 / 1e9),
