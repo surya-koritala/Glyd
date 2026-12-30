@@ -1390,7 +1390,8 @@ pub fn open_plan(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, offl
         if !one.heads || devices.len() != 1 || !cuts.is_empty() || sp.host_bytes > 0 || sp.dense > 0 {
             return err("a plan with the model's draft head holds the whole model on one GPU, by a loader that takes one");
         }
-        let load = OneGpuLoad { o, level: plan.layout, draft: None, head: Some(h.guesses), experts: None, saved: None, embed: false, rest: plan.rest };
+        let load =
+            OneGpuLoad { o, level: plan.layout, draft: None, head: Some(h.guesses), experts: None, saved: None, embed: false, layered: false, rest: plan.rest };
         let mut e = (one.load)(dir, m, &load)?;
         e.take_guesses(h.places, plan.notes > 0);
         e.say_drafter("with the model's own draft head".to_string(), h.guesses);
@@ -2159,6 +2160,8 @@ pub struct OneGpuLoad<'a> {
     pub saved: Option<&'a super::experts::SavedExperts>,
     /// The token embedding on the GPU, which the model's description reads by rows on the host (`LoadPlan::embed`): where the loader takes it (`OneGpu::embeds`).
     pub embed: bool,
+    /// The per-layer inputs' table by token on the GPU (`LoadPlan::layered`): where the loader takes it (`OneGpu::layered`).
+    pub layered: bool,
     /// The layout of what the family's table names no level for, where the plan has it at another (`LoadPlan::rest`): where the loader takes it.
     pub rest: Option<crate::parts::Parts>,
 }
@@ -2198,6 +2201,8 @@ pub struct OneGpu {
     pub need_words: bool,
     /// Whether it can hold on the GPU the token embedding that its models' descriptions read by rows on the host (`OneGpuLoad::embed`).
     pub embeds: bool,
+    /// Whether it can so hold their per-layer inputs' table by token (`OneGpuLoad::layered`).
+    pub layered: bool,
 }
 
 /// The loader of the one-GPU route's lossy levels of the model whose description is `d`, by the layer kinds it holds, as the dynamic route's is (`loader`) and
@@ -2208,13 +2213,14 @@ pub struct OneGpu {
 pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
     Ok(match one_gpu_own(d) {
         Some(OneGpuOwn::ScaledAdd) => OneGpu {
-            load: |dir, m, l| super::gemma4::load_of(dir, m, l.draft, &l.o),
+            load: |dir, m, l| super::gemma4::load_placed(dir, m, l.draft, &l.o, l.layered),
             drafts: true,
             blocks: true,
             heads: false,
             kept: KeptIn::Gpu,
             need_words: false,
             embeds: false,
+            layered: true,
         },
         Some(OneGpuOwn::Dense) => OneGpu {
             load: |dir, m, l| match (l.draft, l.caching()) {
@@ -2228,6 +2234,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
             kept: KeptIn::Cache,
             need_words: true,
             embeds: false,
+            layered: false,
         },
         None => {
             match lowering(d)? {
@@ -2243,6 +2250,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     kept: KeptIn::Store,
                     need_words: false,
                     embeds: false,
+                    layered: false,
                 },
                 // (the gated residuals' streams, Qwen4's: the whole model, its experts in the expert cache the plan gives where its GPU does not hold them)
                 Lowering::GatedStreams => OneGpu {
@@ -2253,6 +2261,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     kept: KeptIn::Cache,
                     need_words: false,
                     embeds: true,
+                    layered: false,
                 },
                 Lowering::GatedDelta => OneGpu {
                     load: |dir, m, l| match (l.drafts(), l.caching()) {
@@ -2266,6 +2275,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     kept: KeptIn::Cache,
                     need_words: false,
                     embeds: false,
+                    layered: false,
                 },
                 _ => return err(
                     "no loader of the one-GPU route's lossy levels lowers its layer kinds (attention whose layers end in a scalar after their add; the dense \

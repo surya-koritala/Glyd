@@ -1217,6 +1217,17 @@ impl ModelDesc {
         None
     }
 
+    /// The matrices held lossless at every level, of a model whose layers read a table by token (`layer_table`): the table, and the products of each layer's branch, its input's projection, its gate and the
+    /// way back. They are a hundredth of the weights that are packed, and their rounding moves the scores more than that of the attention or of the feed-forwards does.
+    pub(crate) fn lossless(&self) -> Vec<usize> {
+        let Some(table) = self.layer_table() else { return Vec::new() };
+        // (a layer's branch is its operations from the product of the kept embedding on)
+        let branch = |ops: &'_ Vec<Op>| {
+            ops.iter().position(|op| matches!(op, Op::Linear { x: Slot::Blk, .. })).map_or(Vec::new(), |i| ops[i..].iter().flat_map(Op::mats).collect())
+        };
+        std::iter::once(table).chain(self.layers.iter().flat_map(branch)).collect()
+    }
+
     /// The most query heads, and the widest head, of any attention.
     fn heads(&self) -> (usize, usize) {
         let mut hd = (0, 0);
@@ -1672,12 +1683,13 @@ pub(crate) fn packed_as_loaded(dir: &Path, m: &ModelConfig) -> Result<Vec<(Item,
     let mut kept: Vec<(Item, Layout)> = Vec::new();
     for d in [Some(model), head].into_iter().flatten() {
         let own = table.as_ref().map_or(Vec::new(), |(parts, of)| layouts_of(&d, parts, of));
+        let lossless = d.lossless();
         for (k, it) in d.mats.iter().enumerate() {
             // (the head reads the model's embedding and LM head too)
             if tables::on_host(&d, k) || packed(it) || held_as_saved(&d, k, &rows_of) || kept.iter().any(|x| x.0.members == it.members) {
                 continue;
             }
-            kept.push((it.clone(), own.get(k).copied().unwrap_or(level)));
+            kept.push((it.clone(), if lossless.contains(&k) { Layout::Tiered } else { own.get(k).copied().unwrap_or(level) }));
         }
     }
     Ok(kept)
@@ -2159,9 +2171,9 @@ fn load_part(
     // (each matrix packed here at its part's layout (`own`: `layouts_of`), all at `layout` where the level is one; the embedding where the plan has it on the GPU in the host's place lossless, for the
     // host reads the release's own values; `new_placed_tables` asks for it only of a directory that holds them)
     let whole = placing.embed.then_some(d.embed);
-    // (nor is a table read by token at a level's codes, wherever it is held)
-    let table = d.layer_table();
-    let level = |k: usize| match whole == Some(k) || table == Some(k) {
+    // (nor are a table read by token and its branches at a level's codes: `ModelDesc::lossless`)
+    let lossless_ones = d.lossless();
+    let level = |k: usize| match whole == Some(k) || lossless_ones.contains(&k) {
         true => Layout::Tiered,
         false => own.get(k).copied().unwrap_or(layout),
     };

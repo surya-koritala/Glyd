@@ -408,6 +408,7 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,

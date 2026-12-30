@@ -749,6 +749,7 @@ fn load_unchecked(dir: &std::path::Path, at: &std::path::Path, o: &super::Opts, 
         experts,
         saved: None,
         embed: false,
+        layered: false,
         rest: None,
     };
     let e = (one.load)(dir, &m, &load);
