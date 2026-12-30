@@ -145,6 +145,8 @@ pub fn kinds(d: &Described) -> Kinds {
     for (is, what) in [
         (e.norm.is_some(), "a norm of the embedding"),
         (e.per_layer.is_some(), "inputs a layer made at the embedding"),
+        // (Gemma 4's E2B and E4B: the backend would hold the table, of gigabytes, among its packs at the level's codes, where it is to stay in 16 bits at every level)
+        (e.per_layer.is_some_and(|p| p.own), "a layer's inputs from a table by token"),
         (e.ngram.is_some(), "n-gram tables averaged with the embedding"),
     ] {
         if is {
