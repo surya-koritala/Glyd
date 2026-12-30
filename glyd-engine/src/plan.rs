@@ -2921,6 +2921,10 @@ pub struct LoadPlan {
     pub rest: Option<crate::parts::Parts>,
     /// The other tables the same GPU holds the whole model by, for as many users, each with its longest context: longer than the plan's in fewer bits, shorter in more.
     pub rest_else: Vec<(crate::parts::Parts, usize)>,
+    /// The table closer to the release by which the GPU holds the whole model for as many users where the plan's draft head is left out, with its longest context (`--no-draft --context`).
+    pub rest_plain: Option<(crate::parts::Parts, usize)>,
+    /// Of a plan with experts in the computer's memory that a longer context was chosen for: the context at which the GPU holds the whole model, which is faster.
+    pub whole_at: Option<usize>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -3045,6 +3049,9 @@ impl LoadPlan {
             plan["embedding_on_gpu_bytes"] = self.embed.into();
         }
         // (the copies of the smaller matrices, where there are any: as above)
+        if let Some(ctx) = self.whole_at {
+            plan["whole_on_gpu_context"] = ctx.into();
+        }
         if self.copies > 0 {
             plan["unpacked_copies_bytes"] = self.copies.into();
         }
@@ -3181,6 +3188,9 @@ impl LoadPlan {
                 gb(host_own(self.ram_bytes())),
                 gb(self.disk_bytes())
             );
+            if let Some(ctx) = self.whole_at {
+                s += &format!("; --context {ctx} has the whole model on the GPU, which is faster");
+            }
         }
         s
     }
@@ -3618,14 +3628,17 @@ pub fn ladder(
                     steps.push(Step {
                         kind: StepKind::ExpertsInRam,
                         what: format!(
-                            "experts in the computer's memory: {} there, a cache of them on the GPU",
-                            crate::ui::gib(lp.ram_bytes() + lp.disk_bytes())
+                            "experts in the computer's memory: {} there, a cache of them on the GPU{}",
+                            crate::ui::gib(lp.ram_bytes() + lp.disk_bytes()),
+                            lp.whole_at
+                                .map_or(String::new(), |c| format!(", for {} tokens of context (--context {c} has the whole model on the GPU)", lp.context))
                         ),
                         cost_pct: cost,
                         unpriced: copied,
                         // (and where the experts the GPU does not hold are copied in, not computed by the CPU: the cost above is the planner's model
-                        // of the computing host, which a copying one does not keep to, so it is no ground to take the step unasked)
-                        confirm: cost > CONFIRM_COST_PCT || copied,
+                        // of the computing host, which a copying one does not keep to, so it is no ground to take the step unasked). Nobody is asked where the GPU holds the model with a short context: it
+                        // loads either way, and the longer one is the planner's own choice
+                        confirm: (cost > CONFIRM_COST_PCT || copied) && lp.whole_at.is_none(),
                     });
                 }
                 if let Some((layers, bytes)) = dense.filter(|_| !m.devices.is_empty()) {
@@ -5335,6 +5348,11 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         for (t, ctx) in others {
             s += &format!("note: with --context {ctx} this GPU has {}\n", t.words(true).unwrap_or_default());
         }
+        if let Some((t, ctx)) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| lp.rest_plain) {
+            v["parts_without_draft_head"] = serde_json::json!({"parts": t.words(true), "context": ctx});
+            s += &format!("note: without the draft head this GPU has {},\n", t.words(true).unwrap_or_default());
+            s += &format!("      which is closer to the release: --no-draft --context {ctx}; replies are then written with no guesses ahead\n");
+        }
     }
     // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
     let release = std::path::Path::new(model);
@@ -6616,9 +6634,9 @@ pub mod sizing {
     }
 
     /// The plan `p` (`with_head`'s others are its) at the most context at which the head has its places (`places_first`; where its guesses ride beside held rows, as many as can ride), or as many of
-    /// them as leave every user the context a level is chosen by (`PREFERRED_CTX`), one a user at the least. None: no such context below the plan's own.
-    fn head_room(p: &LoadPlan, n: &Needs, h: &HeadOf, state: u64) -> Option<LoadPlan> {
-        let (users, least) = (n.users.max(1), super::PREFERRED_CTX);
+    /// them as leave every user `least` tokens, one a user at the least. None: no such context below the plan's own.
+    fn head_room(p: &LoadPlan, n: &Needs, h: &HeadOf, state: u64, least: usize) -> Option<LoadPlan> {
+        let users = n.users.max(1);
         let at = |ctx: usize| with_head(n.pooled_at(ctx, (p.chunk, p.work), p.free, &p.gpu), n, h, state);
         let has = |ctx: usize, places: usize| at(ctx).head.held().is_some_and(|x| state == 0 || has_places(x, places, users, h));
         if least >= p.context {
@@ -6640,7 +6658,8 @@ pub mod sizing {
     }
 
     /// `with_head` for a plan whose context was `asked`, or not. Asked: it is held first, and a head it leaves no room for is left out, the plan saying which context has one. Not asked: the head and its
-    /// places come before the context grows over the GPU (`head_room`): with a context that fills the card first, a card a model just fits would never guess, and nobody asked for the last tokens.
+    /// places come before the context grows over the GPU (`head_room`): with a context that fills the card first, a card a model just fits would never guess, and nobody asked for the last tokens. But every
+    /// user keeps `REST_CTX` tokens, or the head is left out: a GPU with a little more memory never has a clearly shorter context for it.
     pub(crate) fn head_first(p: LoadPlan, n: &Needs, h: &HeadOf, state: u64, asked: bool) -> LoadPlan {
         let kept = with_head(p.clone(), n, h, state);
         let users = n.users.max(1);
@@ -6648,8 +6667,16 @@ pub mod sizing {
         if kept.head.held().is_some_and(|x| asked || state == 0 || x.places >= first(x)) {
             return kept;
         }
-        match (head_room(&p, n, h, state), kept.head) {
-            (Some(r), Head::Left(why)) if asked => LoadPlan { head: Head::Left(format!("{why} (--context {} makes room for it)", r.context)), ..p },
+        // (one it leaves out is had by asking for a shorter context: the longest that has it is said)
+        let said = |why: String| match head_room(&p, n, h, state, REST_CTX).or_else(|| head_room(&p, n, h, state, super::PREFERRED_CTX)) {
+            Some(r) => Head::Left(format!("{why} (--context {} makes room for it)", r.context)),
+            None => Head::Left(why),
+        };
+        match (head_room(&p, n, h, state, REST_CTX), kept.head) {
+            (room, Head::Left(why)) if asked || room.is_none() => {
+                let head = said(why);
+                LoadPlan { head, ..p }
+            }
             (Some(mut r), _) => {
                 if let Head::Held(x) = &mut r.head {
                     x.instead_of = Some(p.context);
@@ -6697,8 +6724,8 @@ pub mod sizing {
         LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
     }
 
-    /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`): what a coding agent's first message takes, its tools and rules among it.
-    const REST_CTX: usize = 16384;
+    /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`), and before a draft head has its room (`head_first`): what a coding agent's first message takes, its tools and rules among it.
+    pub(crate) const REST_CTX: usize = 16384;
 
     /// Whether the plan `short`, by the table of `parts::steps` that takes the least memory, is taken before the plan `full`, by one closer to the release: where one GPU holds the whole model at `short` and
     /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a context that is under the one a plan prefers to anything it could have for less, or under
@@ -6721,17 +6748,26 @@ pub mod sizing {
         let least = all.last().and_then(|(_, r)| r.as_ref().ok()).map(|(_, p)| p.clone());
         let taken = all.iter().position(|(_, r)| r.as_ref().is_ok_and(|(_, p)| least.as_ref().is_none_or(|l| p == l || !rest_is_short(p, l))));
         let at = taken.unwrap_or(all.len() - 1);
-        let mut others: Vec<(crate::parts::Parts, usize)> = Vec::new();
+        let (mut others, mut plain): (Vec<(crate::parts::Parts, usize)>, _) = (Vec::new(), None);
         if let Some(Ok((_, p))) = all.get(at).map(|x| &x.1) {
             for (i, (t, r)) in all.iter().enumerate().filter(|x| x.0 != at) {
                 let Ok((_, o)) = r else { continue };
                 if same_but_context(p, o) && o.context >= crate::plan::PREFERRED_CTX && if i < at { o.context < p.context } else { o.context > p.context } {
                     others.push((*t, o.context));
                 }
+                // (one closer to the release that has no room for the head this plan has)
+                let same = whole_on_one(p) && whole_on_one(o) && o.users == p.users;
+                if i < at && plain.is_none() && same && p.head.held().is_some() && o.head.held().is_none() && o.context >= crate::plan::PREFERRED_CTX {
+                    plain = Some((*t, o.context));
+                }
             }
         }
+        // (the longest context of the whole model on the GPU, by whichever table)
+        let whole_at = all.iter().filter_map(|(_, r)| r.as_ref().ok().and_then(|(_, o)| o.whole_at)).max();
         let (table, plan) = all.into_iter().nth(at).expect("a table");
-        plan.map(|(x, p)| (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, ..p }))
+        plan.map(|(x, p)| {
+            (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, rest_plain: plain, whole_at: whole_at.filter(|_| p.experts.is_some()), ..p })
+        })
     }
 
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
@@ -6857,6 +6893,8 @@ pub mod sizing {
                 embed: 0,
                 rest: None,
                 rest_else: Vec::new(),
+                rest_plain: None,
+                whole_at: None,
                 copies: 0,
             }
         }
@@ -8456,14 +8494,17 @@ pub mod sizing {
         }
         // (at penguin too, where the dense engine holds the experts lossless: the expert cache holds them as it holds the release's on the dynamic route, each
         // stack's tiered pack cut per expert, every one in the computer's memory and copied to a place as the router asks: src/dynamic/experts.rs `held`)
-        if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some()) {
+        // (the whole model on the GPU with less context than a conversation takes, where neither that nor a cache of experts was asked for: its experts go to the computer's memory where they fit there, slower and with the longer context)
+        let least = crate::plan::PREFERRED_CTX.min(lv.max_pos);
+        let short = fitted.as_ref().ok().filter(|p| asked.is_none() && cache.is_none() && whole_on_one(p) && p.context < least).map(|p| p.context);
+        if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some() || short.is_some()) {
             // (its context the one asked, else LOSSY_CTX, every one of its users holding it)
             let ctx = asked.unwrap_or(LOSSY_CTX).min(lv.max_pos.max(LOSSY_MIN_CTX));
             match src.as_ref().map_err(String::clone).and_then(|src| {
                 experts_in_ram(src, n.kv(n.users as u64, ctx), n.chunks[0].1, layout, free, host, cache, host_asked, gpu).map(|plan| (plan, src))
             }) {
                 Ok((plan, src)) => {
-                    let p = apart(LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) });
+                    let p = apart(LoadPlan { experts: Some(plan), whole_at: short, ..n.plan_at(ctx, n.chunks[0], free, gpu) });
                     // (lossless, its weights are the experts as the cache holds them, each a place's bytes, and the rest: the GPU's are the rest and the places)
                     return Ok(if plan.copied { LoadPlan { weights: src.base + src.dense.iter().sum::<u64>() + src.all, ..p } } else { p });
                 }
@@ -8895,6 +8936,8 @@ pub mod sizing {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
+            whole_at: None,
             copies: 0,
         }
     }
@@ -10008,6 +10051,8 @@ pub mod sizing {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
+            whole_at: None,
             copies: 0,
         })
     }
@@ -11266,6 +11311,8 @@ pub mod sizing {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
+            whole_at: None,
             copies: 0,
         })
     }
@@ -11789,6 +11836,8 @@ mod tests {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
+            whole_at: None,
             copies: 0,
         }
     }

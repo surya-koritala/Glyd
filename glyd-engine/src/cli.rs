@@ -6968,20 +6968,30 @@ mod tests {
         assert_eq!(at(&["serve", model, "--users", "8", "--no-draft", "--ctx", "8192"]).context, 8192);
         // (a draft model to come with the download: one user drafted in rounds of its own, the context of one; eight held as asked, the draft model following them all as a draft head does, whose room comes
         // before a context nobody named and after one that was)
-        let (one, eight_drafted) = (at(&["serve", model, "--users", "1"]), at(&["serve", model, "--users", "8"]));
+        let one = at(&["serve", model, "--users", "1"]);
         assert!(one.users == 1 && one.draft > 0, "{one:?}");
+        // (that GPU has less than 16,384 tokens for each of the eight without it: it is left out, and the context it is had with is said)
+        let left = at(&["serve", model, "--users", "8"]);
+        assert!(matches!(&left.head, crate::plan::Head::Left(why) if why.contains(" makes room for it)")), "{left:?}");
+        assert_eq!((left.context, left.users), (eight.context, 8), "{left:?}");
+        // (the first larger one that has: a shorter context than without it, and never less than those)
+        let on = |free: u64, argv: &[&str]| {
+            lossy_plan_with(&args(argv), model, Layout::Int4, &mc(text), None, free, "NVIDIA GeForce RTX 4080 SUPER", None, None).unwrap()
+        };
         let follows = |p: &LoadPlan| p.head.held().map(|h| (h.bytes, h.instead_of));
+        let free = (57..=96u64).map(|x| x << 28).find(|&f| follows(&on(f, &["serve", model, "--users", "8"])).is_some()).expect("a GPU with room for both");
+        let (eight, eight_drafted) = (on(free, &["serve", model, "--users", "8", "--no-draft"]), on(free, &["serve", model, "--users", "8"]));
         assert_eq!(
             (follows(&eight_drafted), eight_drafted.users, eight_drafted.draft),
             (Some((crate::plan::GEMMA_DRAFT_BYTES, Some(eight.context))), 8, 0),
             "{eight_drafted:?} against {eight:?}"
         );
         assert!(
-            eight_drafted.context >= crate::plan::PREFERRED_CTX && eight_drafted.context < eight.context && eight_drafted.gpu_total() <= free,
+            eight_drafted.context >= crate::plan::sizing::REST_CTX && eight_drafted.context < eight.context && eight_drafted.gpu_total() <= free,
             "{eight_drafted:?}"
         );
         // (fit --users N plans that server; fit alone run's one user, drafted)
-        assert_eq!(at(&["fit", model, "--users", "8"]), eight_drafted);
+        assert_eq!(on(free, &["fit", model, "--users", "8"]), eight_drafted);
         assert!(at(&["fit", model]).users == 1 && at(&["fit", model]).draft > 0);
         // (run, serve and preflight alike: Gemma 4 without a tag is penguin, with one the level asked; so is a plain dense decoder, on the executor too)
         // (the config in a directory: by its Hub name this asked the Hub for the file where no cache held it, and one answer that did not come failed the test)

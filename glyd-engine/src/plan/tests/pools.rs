@@ -658,8 +658,18 @@ fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
     let ctx = own.json["context"].as_u64().unwrap();
     assert!(ctx >= 16384 && !six(&own.json["parts"]) && !four(&own.json["parts"]), "{}", own.text);
     let others = own.json["parts_else"].as_array().cloned().unwrap_or_else(|| panic!("{}", own.text));
-    assert!(others.len() == 2 && six(&others[0]["parts"]) && four(&others[1]["parts"]), "{}", own.text);
-    assert!(others[0]["context"].as_u64().unwrap() < ctx && others[1]["context"].as_u64().unwrap() > ctx, "{}", own.text);
+    // (the closest one has no room for the draft head beside 16,384 tokens, which this plan has: it is said by itself, with what brings it and what it costs)
+    assert!(own.json["draft_head"]["bytes"].is_u64() && others.len() == 1 && four(&others[0]["parts"]), "{}", own.text);
+    assert!(others[0]["context"].as_u64().unwrap() > ctx, "{}", own.text);
+    let closest = &own.json["parts_without_draft_head"];
+    let words = format!("--no-draft --context {}", closest["context"]);
+    assert!(
+        six(&closest["parts"]) && own.text.contains("note: without the draft head this GPU has the routed experts") && own.text.contains(&words),
+        "{}",
+        own.text
+    );
+    let said = desk(&["--no-draft", "--context", &closest["context"].to_string()]);
+    assert_eq!((&said.json["context"], &said.json["parts"]), (&closest["context"], &closest["parts"]), "{}", said.text);
     for o in &others {
         let said = desk(&["--context", &o["context"].to_string()]);
         assert_eq!((&said.json["context"], &said.json["parts"]), (&o["context"], &o["parts"]), "{}", said.text);
@@ -750,7 +760,7 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
     assert_eq!(found, 0, "the same tokens with no image");
 }
 
-/// Where nobody named a context, the head and its places take their room before the context grows over the GPU: every user keeps 8,192 tokens at the least, and where that leaves the head no place
+/// Where nobody named a context, the head and its places take their room before the context grows over the GPU: every user keeps 16,384 tokens at the least, and where that leaves the head no place
 /// for each user the plan is the one without it. With experts one place a user comes first, and more only of what the contexts leave; guesses that ride beside held rows come first all of them. A
 /// context that was named is held first, and the plan says which one makes room for the head.
 #[test]
@@ -777,16 +787,16 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
             let first = if beside(&w) { most } else { own };
             rows += (beside(&w) && places(&w) == most) as usize;
             match w.head.held().map(|x| x.instead_of) {
-                // (left out: no context of 8,192 tokens has a place for each user beside it)
+                // (left out: no context of 16,384 tokens has a place for each user beside it, or there is no more context than that to give way)
                 None => {
                     assert_eq!(w.context, p.context);
-                    assert!(named(free, PREFERRED_CTX).is_none_or(|x| places(&x) < users), "{free}: {w:?}");
+                    assert!(p.context <= sizing::REST_CTX || named(free, sizing::REST_CTX).is_none_or(|x| places(&x) < users), "{free}: {w:?}");
                     seen[0] += 1;
                 }
                 Some(Some(without)) => {
-                    assert!(without == p.context && w.context >= PREFERRED_CTX && places(&w) >= users, "{free}: {w:?}");
-                    // (its places first, or as many as leave 8,192 tokens; then as much context as leaves those)
-                    assert!(places(&w) >= first || places(&named(free, PREFERRED_CTX).unwrap()) == places(&w), "{free}: {w:?}");
+                    assert!(without == p.context && w.context >= sizing::REST_CTX && places(&w) >= users, "{free}: {w:?}");
+                    // (its places first, or as many as leave 16,384 tokens; then as much context as leaves those)
+                    assert!(places(&w) >= first || places(&named(free, sizing::REST_CTX).unwrap()) == places(&w), "{free}: {w:?}");
                     assert!(places(&named(free, w.context + n.grain.max(n.page)).unwrap()) < places(&w).min(first), "{free}: {w:?}");
                     assert!(w.text().contains(&format!("each user has {} tokens and not {without}", w.context)), "{}", w.text());
                     seen[1] += (!beside(&w) && places(&w) < first) as usize;
@@ -820,14 +830,22 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
     let dir = model_dir("headfirst", "Qwen3.8-27B", &text);
     let m = dir.to_str().unwrap();
     let plan = |words: &[&str]| planned(&args(words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+    let mut left = Vec::new();
     for machine in ["rtx4090", "l4", "a6000", "h100"] {
         let (with, without) =
             (plan(&["serve", m, "--machine", machine, "--users", "4"]), plan(&["serve", m, "--machine", machine, "--users", "4", "--no-draft"]));
         assert_eq!(with.level, without.level, "{machine}");
         let (with, without) =
             [vec![], vec!["--no-draft"]].map(|x| plan(&[&["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4"][..], &x].concat())).into();
+        // (a GPU that has not much more than those tokens a user: its context stays, and the plan says which one has the head)
+        if let Head::Left(why) = &with.head {
+            assert!(with.context >= sizing::REST_CTX && with.context * 8 >= without.context * 7 && with.users == users, "{machine}: {}", with.text());
+            assert!(why.contains(" makes room for it)"), "{machine}: {}", with.text());
+            left.push(machine);
+            continue;
+        }
         let head = with.head.held().unwrap_or_else(|| panic!("{machine}: {}", with.text()));
-        assert!(head.places >= users && with.context >= PREFERRED_CTX, "{machine}: {}", with.text());
+        assert!(head.places >= users && with.context >= sizing::REST_CTX, "{machine}: {}", with.text());
         // (the context it says every user has without the head is one that a server without it has, named: left to itself such a server may give a little of it to longer passes)
         let other = head.instead_of.unwrap_or(with.context);
         let words = ["serve", &format!("{m}:wren"), "--machine", machine, "--users", "4", "--no-draft", "--context", &other.to_string()].map(String::from);
@@ -837,6 +855,7 @@ fn a_draft_head_takes_its_room_before_a_context_nobody_named() {
         // (its guesses ride beside held rows, and a card the model just fits gives up tokens of context that nobody asked for, not guesses)
         assert_eq!((head.place, head.places), (0, h.places(users)), "{machine}: {}", with.text());
     }
+    assert_eq!(left, ["l4"], "one of the four has 16,512 tokens a user and no room for the head beside 16,384");
 }
 
 /// A server's plan of a model with a draft head of its own loads the head only where nothing is given up for it: the pools hold as many whole contexts as without it, for as many users. The places for
@@ -1414,6 +1433,112 @@ fn the_room_of_a_round_of_guesses_is_planned_once_and_lowers_nothing() {
     let short = load(m35, "rtx4090", &["--context", "8192"]);
     assert_eq!((short.guesses, short.reserve), (g.guesses, p.reserve));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// A GPU with a little more memory never has a clearly shorter context: over every GPU that holds the model, by small steps of its free memory, the context that nobody named falls by no more than a third
+/// from one to the next, unless every user keeps 16,384 tokens. For models with a draft head, at each of the levels, for one user and for several.
+#[test]
+fn a_little_more_memory_never_has_a_clearly_shorter_context() {
+    use crate::weights::Layout::{Int4, Int5, Int6};
+    let all: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let models = [
+        ("Nemotron-3.5-Lightning", recorded_release("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16").0),
+        ("Qwen3.8-27B", all["Qwen/Qwen3.8-27B"].to_string()),
+        ("Qwen4-35B-A3B", recorded_release("Qwen4-35B-A3B").0),
+    ];
+    let mut wrong = Vec::new();
+    for ((name, text), level) in models.iter().flat_map(|m| [Int4, Int5, Int6].map(|l| (m, l))) {
+        let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, None).unwrap_or_else(|r| panic!("{name}: {}", r.what));
+        let h = lv.head.clone().expect("a model with a head").expect("its bytes");
+        for users in [1usize, 4] {
+            let n = lv.needs(level, users, false, true, 0);
+            let (mut last, mut with, mut without): (usize, usize, usize) = (0, 0, 0);
+            for free in (12 * 32..48 * 32u64).map(|x| x << 25) {
+                let Ok(p) = sizing::one_gpu(&n, free, None, "g") else { continue };
+                let w = sizing::head_first(p, &n, &h, lv.state, false);
+                if w.context < sizing::REST_CTX && w.context * 3 < last * 2 {
+                    wrong.push(format!("{name} at {level:?}, {users} users, {} MiB free: {} tokens after {last}: {:?}", free >> 20, w.context, w.head));
+                }
+                last = w.context;
+                *(if w.head.held().is_some() { &mut with } else { &mut without }) += 1;
+            }
+            assert!(with > 0 && without > 0, "{name} at {level:?}, {users} users: {with} with the head, {without} without");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same of a level whose tables come closer to the release as the GPU has more memory (`parts::steps`), as `glyd fit` plans it, whatever the tables are: from the least memory that holds the whole
+/// model on, no GPU has more than a third less context than one with less memory, unless it has 16,384 tokens.
+#[test]
+fn a_little_more_memory_never_has_a_clearly_shorter_context_over_the_steps() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("more-memory", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let (machine, model) = (dir.parent().unwrap().join("card.json"), format!("{}:wren", dir.display()));
+    let (mut most, mut said, mut wrong, mut tables) = (0u64, Vec::new(), 0, Vec::new());
+    for mib in (21_800..25_000u64).step_by(100) {
+        let gpu = format!(r#"{{"name": "NVIDIA GeForce RTX 4090", "cc": [8, 9], "total_gib": 28, "free_gib": {}}}"#, mib as f64 / 1024.0);
+        std::fs::write(&machine, format!(r#"{{"name": "card", "gpus": [{gpu}], "ram_free_gib": 200}}"#)).unwrap();
+        let f = fit_report(&args(&["fit", &model, "--machine", machine.to_str().unwrap(), "--users", "1"])).unwrap_or_else(|r| panic!("{mib}: {}", r.what));
+        // (its experts in the computer's memory: another plan than the whole model's)
+        if f.json["draft_head"]["left_out"].as_str().is_some_and(|w| w.starts_with("the whole model is not")) {
+            continue;
+        }
+        let ctx = f.json["context"].as_u64().unwrap();
+        let fell = ctx < sizing::REST_CTX as u64 && ctx * 3 < most * 2;
+        wrong += fell as usize;
+        said.push(format!("{mib} MiB: {ctx} tokens, head {}, {}{}", f.json["draft_head"], f.json["parts"], if fell { "  <- FELL" } else { "" }));
+        most = most.max(ctx);
+        if !tables.contains(&f.json["parts"]) {
+            tables.push(f.json["parts"].clone());
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    println!("{}", said.join("\n"));
+    assert!(wrong == 0 && tables.len() == 3, "{} tables, {wrong} wrong:\n{}", tables.len(), said.join("\n"));
+}
+
+/// A model with experts is whole on the GPU by itself only where every user keeps 8,192 tokens: with less, its experts are in the computer's memory where they fit there, and the plan names the context at which
+/// the GPU holds it all, which is that plan. Where they do not fit there, the whole model on the GPU stays, however short its context is.
+#[test]
+fn a_whole_model_on_the_gpu_leaves_a_conversation_its_room() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("whole-or-experts", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let (machine, model) = (dir.parent().unwrap().join("card.json"), format!("{}:wren", dir.display()));
+    let fit = |mib: u64, ram: u64, more: &[&str]| {
+        let gpu = format!(r#"{{"name": "NVIDIA GeForce RTX 4090", "cc": [8, 9], "total_gib": 28, "free_gib": {}}}"#, mib as f64 / 1024.0);
+        std::fs::write(&machine, format!(r#"{{"name": "card", "gpus": [{gpu}], "ram_free_gib": {ram}}}"#)).unwrap();
+        let words = [&["fit", &model, "--machine", machine.to_str().unwrap(), "--users", "1"], more].concat();
+        fit_report(&args(&words)).unwrap_or_else(|r| panic!("{mib}: {}", r.what))
+    };
+    let (mut named, mut whole) = (0, 0);
+    for mib in (21_800..22_700u64).step_by(50) {
+        let f = fit(mib, 200, &[]);
+        let (ctx, in_ram) = (f.json["context"].as_u64().unwrap() as usize, f.json["experts"].is_object());
+        assert!(ctx >= PREFERRED_CTX, "{mib}: {}", f.text);
+        whole += !in_ram as usize;
+        let Some(short) = f.json["whole_on_gpu_context"].as_u64() else { continue };
+        named += 1;
+        assert!(
+            in_ram && (short as usize) < PREFERRED_CTX && f.text.contains(&format!("--context {short} has the whole model on the GPU, which is faster")),
+            "{mib}: {}",
+            f.text
+        );
+        // (a start of it, `serve`'s too, goes on unasked, as it does with the shorter context)
+        assert!(f.text.contains("experts in the computer's memory: ") && !f.text.contains("asks first"), "{mib}: {}", f.text);
+        let asked = fit(mib, 200, &["--context", &short.to_string()]);
+        assert!(asked.json["experts"].is_null() && asked.json["context"] == short, "{mib}: {}", asked.text);
+        // (a cache of experts that was asked for is no choice of the planner's: nothing is said of another form)
+        let cached = fit(mib, 200, &["--expert-cache", "8"]);
+        assert!(cached.json["experts"].is_object() && cached.json["whole_on_gpu_context"].is_null(), "{mib}: {}", cached.text);
+        // (a computer whose memory has no room for them)
+        let little = fit(mib, 6, &[]);
+        assert!(little.json["experts"].is_null() && little.json["context"] == short, "{mib}: {}", little.text);
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    assert!(named > 0 && whole > 0, "{named} plans name the faster form, {whole} have the whole model on the GPU");
 }
 
 /// The guesses a step has room for past one a user take only memory that no conversation uses: with them a plan has the context, the users, the prompt chunk and the pools' bytes for keys and values (in
