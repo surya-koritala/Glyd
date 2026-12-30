@@ -11621,6 +11621,7 @@ mod tests {
         assert!(roomier_than_own(&far, 32768, &|l| l == "kestrel").is_none());
         let close = |l: &str| crate::gguf_held::close(Some(crate::support::Family::Qwen3), l);
         assert!(close("kestrel") && !close("linnet") && !close("wren") && !close("hummingbird"));
+        assert!(crate::gguf_held::close(Some(crate::support::Family::Qwen4), "wren") && crate::gguf_held::close(None, "kestrel"), "its own figures first");
         let goal = |w: &[&str]| Goal::of(&crate::args::Args::from(w.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
         assert_eq!(
             (goal(&["fit", "m"]).unwrap(), goal(&["fit", "m", "--goal", "latency"]).unwrap(), goal(&["fit", "m", "--goal", "max-context"]).unwrap()),
