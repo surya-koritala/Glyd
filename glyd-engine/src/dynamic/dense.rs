@@ -152,6 +152,7 @@ fn load_with(
         ordinal: o.device,
         f8,
         family: m.family(),
+        rest: None,
         codebooks: None,
         codes: None,
         stored: Some(&stored),

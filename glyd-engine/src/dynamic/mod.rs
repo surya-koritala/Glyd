@@ -1593,6 +1593,8 @@ pub struct Placing {
     pub ram: crate::dense_ram::Placer,
     pub hi: Option<Layout>,
     pub embed: bool,
+    /// What is at no level of its own in the family's table, where the plan has it at another (`LoadPlan::rest`). Not of a saved directory, which says its own.
+    pub rest: Option<Layout>,
 }
 
 /// The layouts of the parts of the model in `dir` at `layout`, where they are not all that one, and what each of its tensors is a part of: the table a saved directory says it was made by
@@ -1605,7 +1607,11 @@ fn apart(dir: &Path, m: &ModelConfig, layout: Layout, placing: &Placing) -> Resu
         None => None,
     };
     let of = |experts: bool| {
-        let p = said.unwrap_or_else(|| m.family().map_or(Parts::all(layout), |f| Parts::of(f, experts, layout)));
+        let p = said.unwrap_or_else(|| match (m.family(), &saved) {
+            (Some(f), Some(_)) => Parts::silent(f, experts, layout),
+            (Some(f), None) => placing.rest.map_or_else(|| Parts::of(f, experts, layout), |l| Parts::of(f, experts, layout).with_rest(l)),
+            (None, _) => Parts::all(layout),
+        });
         placing.hi.map_or(p, |hi| p.with(ModelPart::Attention, hi).with(ModelPart::Head, hi))
     };
     if of(true).one() == Some(layout) {
@@ -2925,6 +2931,16 @@ pub(crate) fn held_inputs(d: &ModelDesc) -> Vec<(String, usize)> {
 /// and its convolution. Its rows all run in one launch, so none could read a state that another of them writes to a place.
 fn inputs_ride(op: &Op) -> bool {
     matches!(op, Op::NgramRows(_) | Op::NgramAdd(_))
+}
+
+/// The most tokens copied from its own text that ride in a step of `d` for a server's only sequence: those of a step whose rows keep the bits of their own passes (`EXACT_ROWS`); or `VERIFY_ROWS`'s where the
+/// states after each of them would take a place of their own.
+pub(crate) fn copies_alone(d: &ModelDesc) -> usize {
+    if d.states.is_empty() || held_alone(d) {
+        EXACT_ROWS - 1
+    } else {
+        VERIFY_ROWS - 1
+    }
 }
 
 /// Whether guessed tokens ride in the steps of `d` only where its sequences hold rows beside their states: one of its operations takes no places for the states after them (`inputs_ride`).
@@ -6970,28 +6986,33 @@ impl Dyn {
     /// The states of the sequence in `slot` after its first `upto` tokens, written to the buffers at `to`, queued on the stream: a copy of its states, those run on over the rows it holds up to
     /// there (src/dynamic/held_rows.rs). Its states and its rows stay as they are, where `to` is not their own buffers.
     pub(super) fn states_to(&self, slot: usize, upto: usize, to: &[u64]) -> Result<()> {
-        let (from, s) = (self.states_in(slot, self.places.at(slot))?, self.dev.stream);
-        let Some(word) = self.held.up_to(slot, upto)? else {
+        let (mut from, s) = (self.states_in(slot, self.places.at(slot))?, self.dev.stream);
+        let words = self.held.up_to(slot, upto)?;
+        if words.is_empty() {
             for ((&dst, &src), b) in to.iter().zip(&from).zip(&self.states).filter(|((d, f), _)| d != f) {
                 // SAFETY: the sequence's state and a live buffer of its bytes; the stream orders the copy after the steps that wrote it.
                 unsafe { copy_d2d_async(dst, src, b.bytes, s)? };
             }
             return Ok(());
-        };
+        }
         let rings = self.held.rings_of(slot);
-        for op in std::iter::once(&self.big.d.first).chain(self.big.d.layers.iter().flatten()) {
-            // SAFETY: the sequence's state and its ring of the rows the word names, `to` a live buffer of the state's bytes; the stream orders the launch after the steps that wrote them.
-            unsafe {
-                match *op {
-                    Op::GdnDelta { state: i, nk, nv, .. } => self.k35.delta_held_state(s, from[i], rings[i], word, to[i], nk as i32, nv as i32)?,
-                    Op::MambaScan { state: i, nh, ng, .. } => self.kmamba.scan_held_state(s, from[i], rings[i], word, to[i], nh as i32, ng as i32)?,
-                    ref op => {
-                        if let Some((i, c, h)) = held_rows::inputs(op, self.big.d.hidden) {
-                            self.k35.inputs_held_state(s, from[i], rings[i], word, to[i], c, h)?;
+        for word in words {
+            for op in std::iter::once(&self.big.d.first).chain(self.big.d.layers.iter().flatten()) {
+                // SAFETY: the sequence's state and its ring of the rows the word names, `to` a live buffer of the state's bytes; the stream orders the launch after the steps that wrote them.
+                unsafe {
+                    match *op {
+                        Op::GdnDelta { state: i, nk, nv, .. } => self.k35.delta_held_state(s, from[i], rings[i], word, to[i], nk as i32, nv as i32)?,
+                        Op::MambaScan { state: i, nh, ng, .. } => self.kmamba.scan_held_state(s, from[i], rings[i], word, to[i], nh as i32, ng as i32)?,
+                        ref op => {
+                            if let Some((i, c, h)) = held_rows::inputs(op, self.big.d.hidden) {
+                                self.k35.inputs_held_state(s, from[i], rings[i], word, to[i], c, h)?;
+                            }
                         }
                     }
                 }
             }
+            // (the rows left go on from what this launch wrote)
+            from = to.to_vec();
         }
         Ok(())
     }

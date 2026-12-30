@@ -1033,7 +1033,7 @@ pub(crate) fn run_in_parts(model: &str, out: &Path, threads: usize, layout: Layo
 /// Refuses the directory `out` where it holds a save whose parts are at other levels than `table`'s: a pack that is there is kept as it is, and this one would not be what was asked for.
 pub(crate) fn same_parts(out: &Path, c: &ModelConfig, level: Layout, table: Parts) -> Result<()> {
     let Some((have, manifest)) = crate::weights::v7_manifest(out)? else { return Ok(()) };
-    let held = Parts::of_save(&manifest, have)?.unwrap_or_else(|| Parts::of_config(c, have));
+    let held = Parts::of_save(&manifest, have)?.unwrap_or_else(|| Parts::silent_config(c, have));
     if have != level || !held.same_as(&table) {
         return err(format!("{}: a pack whose parts are at other levels ({held}); name another directory", out.display()));
     }
@@ -2572,6 +2572,7 @@ mod tests {
             // (the blocks of experts, each matrix as the loader packs it at a block level)
             if layout != Layout::Tiered {
                 let (db, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+                let held = (layout, Parts::of(config.family().unwrap(), true, layout).at(crate::parts::Part::Shared));
                 for (b, blk) in da.desc.blocks.iter().enumerate() {
                     // (a bank's reader holds none of its experts: its holder's block does)
                     let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
@@ -2579,9 +2580,8 @@ mod tests {
                         continue;
                     }
                     let (x, y) = (
-                        crate::dynamic::experts::host_mats(m, &da.blocks[b], &cka, layout, &da.stored())
-                            .unwrap_or_else(|e| panic!("{at}: block {b}: {}", e.msg)),
-                        crate::dynamic::experts::host_mats(m, &db.blocks[b], &ckb, layout, &db.stored()),
+                        crate::dynamic::experts::host_mats(m, &da.blocks[b], &cka, held, &da.stored()).unwrap_or_else(|e| panic!("{at}: block {b}: {}", e.msg)),
+                        crate::dynamic::experts::host_mats(m, &db.blocks[b], &ckb, held, &db.stored()),
                     );
                     match y {
                         Ok(y) if x == y => {}
