@@ -1241,13 +1241,14 @@ mod tests {
         }
     }
 
-    /// `--users` (`GLYD_USERS` of tools/serve.sh) is 1 to the most a step runs (64), 4 where none is given: no 8-row bound (the plan holds them or refuses).
+    /// `--users` (`GLYD_USERS` of tools/serve.sh) is 1 to the most a server runs at once (128), 4 where none is given: no 8-row bound (the plan holds them or refuses).
     #[test]
     fn the_users_are_one_to_the_most_a_step_runs() {
         let users = |u: &[&str]| super::users_of(&crate::args::Args::from(["qwenserve", "ckpt", "pack"].iter().chain(u).map(|w| w.to_string())));
         assert_eq!((users(&[]).unwrap(), users(&["--users", "16"]).unwrap(), users(&["--users", "64"]).unwrap()), (4, 16, 64));
-        for bad in ["0", "65"] {
-            assert!(users(&["--users", bad]).unwrap_err().to_string().contains(&format!("--users {bad}: 1 to 64 requests at once")), "{bad}");
+        assert_eq!(users(&["--users", "128"]).unwrap(), 128);
+        for bad in ["0", "257"] {
+            assert!(users(&["--users", bad]).unwrap_err().to_string().contains(&format!("--users {bad}: 1 to 128 requests at once")), "{bad}");
         }
     }
 

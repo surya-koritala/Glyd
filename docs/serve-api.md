@@ -32,7 +32,7 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   the server's own port too.
 - The GPU is the one with the most free memory of those CUDA_VISIBLE_DEVICES shows. The context is `--ctx N` (`--context`);
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
-  (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
+  (4 if not given) is how many requests run at once: 1 to 128 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
   over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
   one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
   16 users at once, on an H100 or another whole Hopper GPU for up to 64: a server of more does not load it and says so at its start. A block draft model (DFlash, DFlash 2 and DSpark, `--draft DIR`), which guesses a whole
