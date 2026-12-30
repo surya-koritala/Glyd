@@ -4344,7 +4344,7 @@ fn load_beside(dir: &Path, beside: Option<&Path>, o: &DynOpts, k: usize) -> Resu
     let one = crate::dynamic::split::one_gpu(&crate::runtime::describe::describe_dir_of(dir, &m)?.0)?;
     let level = o.layout.unwrap_or(Layout::Tiered);
     let (draft, head) = (beside.map(|d| (d, k)), beside.is_none().then_some(k));
-    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft, head, experts: None, saved: None, embed: false };
+    let load = crate::dynamic::split::OneGpuLoad { o: o.clone(), level, draft, head, experts: None, saved: None, embed: false, rest: None };
     (one.load)(dir, &m, &load)
 }
 

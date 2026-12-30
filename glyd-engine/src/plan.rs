@@ -2917,6 +2917,8 @@ pub struct LoadPlan {
     /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
     /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
     pub embed: u64,
+    /// The layout of everything but the routed experts where the plan has it at another than the family's table says, for want of room (`sizing::rest_is_short`).
+    pub rest: Option<crate::weights::Layout>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -5309,7 +5311,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }
     if let Some(words) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| {
         let dir = std::path::Path::new(model);
-        crate::parts::said(dir.is_dir().then_some(dir), &*crate::cli::model_config(model).ok()?, lp.layout)
+        crate::parts::said(dir.is_dir().then_some(dir), &*crate::cli::model_config(model).ok()?, lp.layout, lp.rest)
     }) {
         v["parts"] = serde_json::json!(words);
         s += &format!("note: at this level {words}\n");
@@ -6664,6 +6666,16 @@ pub mod sizing {
         LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
     }
 
+    /// Whether the plan `short`, everything in the level's own layout (`parts::rest_when_short`), is taken before the plan `full`, by the family's table: where one GPU holds the whole model at `short` and
+    /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a shorter context that is under the one a plan prefers to anything it could have for less.
+    fn rest_is_short(full: &LoadPlan, short: &LoadPlan) -> bool {
+        let as_good = whole_on_one(full)
+            && full.users == short.users
+            && full.head.held().map(|h| h.guesses) == short.head.held().map(|h| h.guesses)
+            && full.context >= short.context.min(crate::plan::PREFERRED_CTX);
+        whole_on_one(short) && !as_good
+    }
+
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
     /// that a plan has is given up for them. All of them or none, on one GPU that holds the whole model.
     pub(crate) fn with_copies(p: LoadPlan, copies: u64) -> LoadPlan {
@@ -6785,6 +6797,7 @@ pub mod sizing {
                 spread: None,
                 tables: 0,
                 embed: 0,
+                rest: None,
                 copies: 0,
             }
         }
@@ -7679,10 +7692,10 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
     ) -> Done<LevelOf> {
-        level_at(a, model, name, layout, c, gen, packed, asked, 0)
+        level_at(a, model, name, layout, c, gen, packed, asked, 0, None)
     }
 
-    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter.
+    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter, and with what the family's table names no level for at `rest` where that is given (`parts::rest_when_short`).
     #[allow(clippy::too_many_arguments)]
     fn level_at(
         a: &Args,
@@ -7694,6 +7707,7 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
         part: usize,
+        rest: Option<Layout>,
     ) -> Done<LevelOf> {
         let tag = level_name(layout);
         let row = crate::support::row(crate::support::family_in(c, name)?);
@@ -7816,7 +7830,11 @@ pub mod sizing {
             Some((level, manifest)) => crate::parts::Parts::of_save(&manifest, level).map_err(refuse)?,
             None => None,
         };
-        let (parts, of) = (made.unwrap_or_else(|| crate::parts::Parts::of(row.family, moe.is_some(), at)), d.parts());
+        let family = if packed.is_some() { crate::parts::Parts::silent } else { crate::parts::Parts::of };
+        let (parts, of) = (
+            made.unwrap_or_else(|| rest.map_or_else(|| family(row.family, moe.is_some(), at), |l| family(row.family, moe.is_some(), at).with_rest(l))),
+            d.parts(),
+        );
         let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
         // (as `Dyn::unpack_small` makes them: neither the embedding's nor the head's, which other kernels read, nor those of a level that codes whole matrices)
         let of_a_layer = |p: &Pack35| p.parts.iter().all(|(n, _)| *n != d.embed && Some(n) != d.head.as_ref() && !n.contains(".experts."));
@@ -8139,22 +8157,33 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         let name = crate::levels::short_name(model);
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
-        let level = |part: usize| -> Done<LevelOf> {
-            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part)?;
+        // (`rest`: what the family's table names no level for at another than its own, `rest_is_short`)
+        let level = |part: usize, rest: Option<Layout>| -> Done<LevelOf> {
+            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part, rest)?;
             lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
             lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
             Ok(lv)
         };
-        let lv = level(0)?;
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let plan = |lv: &LevelOf| lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, lv);
-        let p = plan(&lv)?;
-        let (lv, p) = pass_for_several(a, lv, p, devs, plan);
-        let (lv, p) = longer_part(lv, p, |part| {
-            let lv = level(part)?;
+        let planned = |rest: Option<Layout>| -> Done<(LevelOf, LoadPlan)> {
+            let lv = level(0, rest)?;
             let p = plan(&lv)?;
-            Ok(pass_for_several(a, lv, p, devs, plan))
-        });
+            let (lv, p) = pass_for_several(a, lv, p, devs, plan);
+            Ok(longer_part(lv, p, |part| {
+                let lv = level(part, rest)?;
+                let p = plan(&lv)?;
+                Ok(pass_for_several(a, lv, p, devs, plan))
+            }))
+        };
+        // (a saved directory holds what it says)
+        let short =
+            c.family().and_then(|f| crate::parts::rest_when_short(f, layout)).filter(|_| packed.is_none() && crate::tune!("GLYD_ENGINE_PARTS").is_none());
+        let (lv, p) = match (planned(None), short.map(|l| planned(Some(l)))) {
+            (Ok((_, full)), Some(Ok((lv, p)))) if rest_is_short(&full, &p) => (lv, LoadPlan { rest: short, ..p }),
+            (Err(_), Some(least)) => least.map(|(lv, p)| (lv, LoadPlan { rest: short, ..p }))?,
+            (full, _) => full?,
+        };
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
         let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
@@ -8807,6 +8836,7 @@ pub mod sizing {
             }),
             tables: 0,
             embed: 0,
+            rest: None,
             copies: 0,
         }
     }
@@ -9918,6 +9948,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            rest: None,
             copies: 0,
         })
     }
@@ -11125,6 +11156,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            rest: None,
             copies: 0,
         })
     }
@@ -11646,6 +11678,7 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            rest: None,
             copies: 0,
         }
     }

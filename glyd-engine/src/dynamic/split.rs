@@ -2141,6 +2141,8 @@ pub struct OneGpuLoad<'a> {
     pub saved: Option<&'a super::experts::SavedExperts>,
     /// The token embedding on the GPU, which the model's description reads by rows on the host (`LoadPlan::embed`): where the loader takes it (`OneGpu::embeds`).
     pub embed: bool,
+    /// The layout of what the family's table names no level for, where the plan has it at another (`LoadPlan::rest`): where the loader takes it.
+    pub rest: Option<crate::weights::Layout>,
 }
 
 impl OneGpuLoad<'_> {
@@ -2226,7 +2228,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                 },
                 // (the gated residuals' streams, Qwen4's: the whole model, its experts in the expert cache the plan gives where its GPU does not hold them)
                 Lowering::GatedStreams => OneGpu {
-                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved, l.drafts(), l.embed),
+                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved, l.drafts(), l.embed, l.rest),
                     drafts: false,
                     blocks: true,
                     heads: true,

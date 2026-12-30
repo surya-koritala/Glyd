@@ -639,6 +639,11 @@ fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
     assert!(f.refusal.is_none() && j["experts"].is_null(), "{}", f.text);
     let at = |k: &str| j[k].as_u64().unwrap_or_else(|| panic!("{k}: {}", f.text));
     assert_eq!(at("users"), 4, "{}", f.text);
+    // (that GPU holds the model with everything in four bits alone, as it did before the matrices every token reads were in six; one with 48 GB has those in six and says so)
+    assert!(j["parts"].is_null(), "{}", f.text);
+    let roomy = fit_report(&crate::args::Args::from(["fit", &format!("{}:wren", dir.display()), "--machine", "a6000"].map(String::from)))
+        .unwrap_or_else(|r| panic!("{}", r.what));
+    assert!(roomy.json["parts"].as_str().is_some_and(|p| p.contains("six bits")), "{}", roomy.text);
     assert_eq!(pools_hold(&mut lows, &c, 4, at("kv_bytes"), at("context") as usize, at("chunk") as usize), Some(true), "{}", f.text);
     let said = match fit("8") {
         Ok(f) => f.refusal.map(|r| r.what).unwrap_or_else(|| panic!("8 users planned: {}", f.text)),

@@ -1593,6 +1593,8 @@ pub struct Placing {
     pub ram: crate::dense_ram::Placer,
     pub hi: Option<Layout>,
     pub embed: bool,
+    /// What is at no level of its own in the family's table, where the plan has it at another (`LoadPlan::rest`). Not of a saved directory, which says its own.
+    pub rest: Option<Layout>,
 }
 
 /// The layouts of the parts of the model in `dir` at `layout`, where they are not all that one, and what each of its tensors is a part of: the table a saved directory says it was made by
@@ -1605,7 +1607,11 @@ fn apart(dir: &Path, m: &ModelConfig, layout: Layout, placing: &Placing) -> Resu
         None => None,
     };
     let of = |experts: bool| {
-        let p = said.unwrap_or_else(|| m.family().map_or(Parts::all(layout), |f| Parts::of(f, experts, layout)));
+        let p = said.unwrap_or_else(|| match (m.family(), &saved) {
+            (Some(f), Some(_)) => Parts::silent(f, experts, layout),
+            (Some(f), None) => placing.rest.map_or_else(|| Parts::of(f, experts, layout), |l| Parts::of(f, experts, layout).with_rest(l)),
+            (None, _) => Parts::all(layout),
+        });
         placing.hi.map_or(p, |hi| p.with(ModelPart::Attention, hi).with(ModelPart::Head, hi))
     };
     if of(true).one() == Some(layout) {

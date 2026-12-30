@@ -741,7 +741,16 @@ fn load_unchecked(dir: &std::path::Path, at: &std::path::Path, o: &super::Opts, 
         (Some(_), KeptIn::Gpu) => return err("--places: this model's loader keeps every expert on the GPU"),
     };
     super::block::UNCHECKED.with(|u| u.set(true));
-    let load = OneGpuLoad { o: super::Opts { layout: Some(level), ..o.clone() }, level, draft: Some((at, k)), head: None, experts, saved: None, embed: false };
+    let load = OneGpuLoad {
+        o: super::Opts { layout: Some(level), ..o.clone() },
+        level,
+        draft: Some((at, k)),
+        head: None,
+        experts,
+        saved: None,
+        embed: false,
+        rest: None,
+    };
     let e = (one.load)(dir, &m, &load);
     super::block::UNCHECKED.with(|u| u.set(false));
     e

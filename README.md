@@ -73,7 +73,7 @@ fit in the GPU's memory; when a new one needs the room, the one used longest ago
 
 The planner picks the best level that fits: penguin where the model fits, else the highest lossy level that does. Ask for
 one with a tag: `glyd run granite4.2:3b:wren`. A mixture of experts may hold what is neither an
-expert nor a feed-forward at more bits than its level's (Nemotron at wren: six); the load's line and `glyd fit` say so. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
+expert nor a feed-forward at more bits than its level's (Nemotron and Qwen4 at wren: six); the load's line and `glyd fit` say so. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
 
 ## Supported hardware
 
