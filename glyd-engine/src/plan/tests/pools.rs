@@ -575,6 +575,36 @@ fn pools_hold(
     Some(blocks.iter().zip(&sr.covers).all(|(&b, &c)| b >= ctx.div_ceil(c)))
 }
 
+/// The same promise on the dynamic route (`size_dynamic`), which a lossless release and a GGUF as the file has it take: Qwen4's release for a server whose GPU has the weights and not every user's whole context.
+/// Where its users did not fit, one was planned as a run holds it, without the copies of its states that a server keeps, and `serve` refused after the load (its file on an L4 at 32,768 tokens, 2026-12-30).
+#[test]
+fn the_dynamic_routes_pools_hold_the_context_of_the_users_it_plans() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let c = mc(&config);
+    let mut lows = std::collections::HashMap::new();
+    let (mut held, mut fewer, mut without) = (0, 0, 0);
+    for users in ["1", "4"] {
+        for context in ["16384", "32768"] {
+            let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--users", users, "--context", context]);
+            for free in ((40u64 << 30)..(80 << 30)).step_by(128 << 20) {
+                let gpu = Target { total: free, free, ..free_gpu(0, 80, 200 << 30) };
+                let plan = sizing::size_dynamic(&a, "Qwen4-35B-A3B", &table, None, &c, "Qwen4", &[gpu], Some(200 << 30), &|_| false);
+                // (one whose experts are the computer's is no matter of these pools)
+                let Some(p) = plan.ok().filter(|p| p.spread.as_ref().is_some_and(|s| s.host_bytes == 0)) else {
+                    without += 1;
+                    continue;
+                };
+                let what = format!("{users} users, {context} tokens, {free} bytes free: {}", p.text());
+                assert_eq!(p.context.to_string(), context, "{what}");
+                assert!(pools_hold(&mut lows, &c, p.users, p.kv, p.context, p.chunk).expect("no window"), "{what}");
+                held += 1;
+                fewer += usize::from(p.users.to_string() != users);
+            }
+        }
+    }
+    assert!(held > 20 && fewer > 0 && without > 20, "{held} plans, {fewer} of them of fewer users, {without} without");
+}
+
 /// #1076: a server's users share pools of one context (`Needs::fewer`), and the engine holds every user's states beside them. Qwen4's release on an L4
 /// (23,511,367,680 bytes free) at wren, every expert on the GPU, for 4 users at 4,096 tokens was planned at one user's states and a context, 1,049.6 MiB:
 /// less the four users' states its pools held 178 of a context's 256 blocks, and `serve` refused after an 11-minute load. The one-GPU rule's least is

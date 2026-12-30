@@ -7068,11 +7068,20 @@ pub mod sizing {
             draft: 0,
             guesses: 0,
             chunks: [first, 2048, 1024, 512].into_iter().filter(|&c| c <= first).map(|c| (c, of(c))).collect(),
-            want: CTX_WANT.min(cfg.max_pos),
+            want: dense_want(cfg).min(cfg.max_pos),
             least: CTX_MIN,
             cap: cfg.max_pos,
             grain: 256,
             page: 1,
+        }
+    }
+
+    /// The context a plain dense model's plan begins from where none is named: `CTX_WANT`, and `TARGET_CTX` for a GGUF as the file has it, as its lossy levels have.
+    fn dense_want(cfg: &Config) -> usize {
+        if cfg.held.as_ref().is_some_and(|h| h.gguf) {
+            super::TARGET_CTX
+        } else {
+            CTX_WANT
         }
     }
 
@@ -7094,7 +7103,7 @@ pub mod sizing {
         served: bool,
         lookup: bool,
     ) -> Result<LoadPlan, Refusal> {
-        let steps = (asked.unwrap_or(CTX_WANT), served && lookup);
+        let steps = (asked.unwrap_or(dense_want(cfg)), served && lookup);
         let n = dense_needs(cfg, row.name, layout, users, cublas, false, served, steps);
         let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served, steps));
         one_gpu_pages(&n, pages.as_ref(), free, asked, gpu).map_err(|s| too_big(name, level_name(layout), gpu, free, n.users, &s, asked, false, None))
@@ -7232,7 +7241,7 @@ pub mod sizing {
         let mut fit = match dense_fit(cfg, row, name, &t.name, free, layout, asked, users, cublas, twelve, served, !a.has("no-draft")) {
             Ok(p) => p,
             Err(r) if row.route.dense_in_ram => {
-                let steps = (asked.unwrap_or(CTX_WANT), served && !a.has("no-draft"));
+                let steps = (asked.unwrap_or(dense_want(cfg)), served && !a.has("no-draft"));
                 let n = dense_needs(cfg, row.name, layout, users, cublas, false, served, steps);
                 let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served, steps));
                 dense_in_ram(&n, pages.as_ref(), &dense_layer_ram(cfg, layout), free, asked, &t.name, t.ordinal, t.host, served)
@@ -7242,7 +7251,7 @@ pub mod sizing {
         };
         // (the room of passes that hold several whole prompts, where its GPU's do and the conversations lose little for it: `several_on`)
         if several_on(a, &fit, Some(t)) {
-            let mut n = dense_needs(cfg, row.name, layout, users, cublas, false, served, (asked.unwrap_or(CTX_WANT), !a.has("no-draft")));
+            let mut n = dense_needs(cfg, row.name, layout, users, cublas, false, served, (asked.unwrap_or(dense_want(cfg)), !a.has("no-draft")));
             let chunks: Vec<(usize, u64)> = n.chunks.iter().filter(|c| c.0 == fit.chunk).copied().collect();
             for pass in crate::plan::PASSES {
                 let more = work(cfg, pass, cublas).saturating_sub(work(cfg, fit.chunk, cublas));
@@ -10935,6 +10944,11 @@ pub mod sizing {
                 None => {
                     kv_layers = with(0);
                     (fitted, twice) = place(&kv_layers);
+                    // (a server holds that one in pools too where one GPU has the whole model, with the copies of its states that a run makes none of: where these do not fit, the context does not)
+                    if matches!(&fitted.1, Some((c, d)) if c.is_empty() && d.len() == 1) {
+                        kv_layers = with(seq.as_ref().map_or(0, |s| s.least_bytes(1).saturating_sub(one_seq)));
+                        (fitted, twice) = place(&kv_layers);
+                    }
                 }
             }
         }

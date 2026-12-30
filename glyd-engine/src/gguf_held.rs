@@ -319,6 +319,8 @@ impl Account {
 pub(crate) struct Sizes {
     pub(crate) all: (u64, u64),
     pub(crate) layers: Vec<(u64, u64)>,
+    /// Whether it is a GGUF's: its plan then tries a longer context than its family's own (`plan::sizing::held_contexts`).
+    pub(crate) gguf: bool,
 }
 
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -517,7 +519,7 @@ impl Held {
 
     /// `packs`' sizes, of a model of `layers` layers.
     pub(crate) fn sizes(&self, packs: &[crate::qwen35::Pack35], layers: usize) -> Sizes {
-        let (held, mut s) = (self.packs(packs), Sizes { layers: vec![(0, 0); layers], ..Sizes::default() });
+        let (held, mut s) = (self.packs(packs), Sizes { layers: vec![(0, 0); layers], gguf: true, ..Sizes::default() });
         for p in packs {
             let Some((name, &bytes)) = p.parts.first().and_then(|x| held.get_key_value(&x.0)) else { continue };
             let bf16 = 2 * (p.rows() * p.cols) as u64;
