@@ -10944,10 +10944,13 @@ pub mod sizing {
                 None => {
                     kv_layers = with(0);
                     (fitted, twice) = place(&kv_layers);
-                    // (a server holds that one in pools too where one GPU has the whole model, with the copies of its states that a run makes none of: where these do not fit, the context does not)
-                    if matches!(&fitted.1, Some((c, d)) if c.is_empty() && d.len() == 1) {
+                    // (a server holds that one in pools too where one GPU has the whole model, with the copies of its states that a run makes none of: where these do not fit, the context does not;
+                    // where they do, the plan is a server's, of as many of its users as have room)
+                    let whole = |cut: &Option<(Vec<usize>, Vec<i32>)>| matches!(cut, Some((c, d)) if c.is_empty() && d.len() == 1);
+                    if whole(&fitted.1) {
                         kv_layers = with(seq.as_ref().map_or(0, |s| s.least_bytes(1).saturating_sub(one_seq)));
                         (fitted, twice) = place(&kv_layers);
+                        served = whole(&fitted.1);
                     }
                 }
             }
