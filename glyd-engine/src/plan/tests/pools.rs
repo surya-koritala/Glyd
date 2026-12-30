@@ -587,7 +587,7 @@ fn the_dynamic_routes_pools_hold_the_context_of_the_users_it_plans() {
         for context in ["16384", "32768"] {
             let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--users", users, "--context", context]);
             for free in ((40u64 << 30)..(80 << 30)).step_by(128 << 20) {
-                let gpu = Target { total: free, free, ..free_gpu(0, 80, 200 << 30) };
+                let gpu = Target { total: free, free, ..super::packs::free_gpu(0, 80, 200 << 30) };
                 let plan = sizing::size_dynamic(&a, "Qwen4-35B-A3B", &table, None, &c, "Qwen4", &[gpu], Some(200 << 30), &|_| false);
                 // (one whose experts are the computer's is no matter of these pools)
                 let Some(p) = plan.ok().filter(|p| p.spread.as_ref().is_some_and(|s| s.host_bytes == 0)) else {
