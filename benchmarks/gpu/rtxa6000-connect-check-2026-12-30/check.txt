@@ -1,0 +1,71 @@
+== codex
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server takes the one in GLYD_API_KEY
+ok  file      ~/.codex/glyd.config.toml names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+codex has what it needs from this server.
+status 0
+== opencode
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server takes the one in GLYD_API_KEY
+ok  file      ~/.config/opencode/opencode.json names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+opencode has what it needs from this server.
+status 0
+== kilo
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server takes the one in GLYD_API_KEY
+ok  file      ~/.config/kilo/kilo.json names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+kilo has what it needs from this server.
+status 0
+== pi
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server takes the one in GLYD_API_KEY
+ok  file      ~/.pi/agent/models.json names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+pi has what it needs from this server.
+status 0
+== qwen-code
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server takes the one in GLYD_API_KEY
+ok  file      ~/.qwen/settings.json names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+qwen-code has what it needs from this server.
+status 0
+== goose
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server takes the one in GLYD_API_KEY
+ok  file      ~/.config/goose/custom_providers/glyd.json names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+goose has what it needs from this server.
+status 0
+== the same call six times (codex, pi)
+ok  tool call the model called the tool it was given, with the word it was asked for
+ok  tool call the model called the tool it was given, with the word it was asked for
+ok  tool call the model called the tool it was given, with the word it was asked for
+ok  tool call the model called the tool it was given, with the word it was asked for
+ok  tool call the model called the tool it was given, with the word it was asked for
+ok  tool call the model called the tool it was given, with the word it was asked for
+== continue
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server asks for none
+ok  file      ~/.continue/config.yaml names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+continue has what it needs from this server.
+status 0
+== hermes
+ok  server    http://127.0.0.1:8123 answers
+ok  key       the server asks for none
+ok  file      ~/.hermes/config.yaml names this server and LiquidAI/LFM3-1.7B
+ok  context   65536 tokens, of the 32768 an agent needs at least
+ok  tool call the model called the tool it was given, with the word it was asked for
+hermes has what it needs from this server.
+status 0
