@@ -12,7 +12,7 @@ tokens, with an OpenAI and Anthropic compatible server and a chat page.
 - Lossless weights, bit for bit, decoded in the kernels; the KV cache in bf16 pages, or in 12-bit lossless pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that they reserve no more than bf16: `fit` and `run` say which.
 - Four lossy levels (kestrel, linnet, wren, hummingbird) for when a model still does not fit.
 - Mixture-of-experts models with their experts in RAM or on the SSD.
-- One model across the GPUs of a machine, and across machines with Starlings (beta).
+- One model across the GPUs of a machine, and across machines with Starlings (experimental).
 - A server for the OpenAI and Anthropic APIs, with tools and constrained JSON, and a chat page.
 - `fit`: the plan for your GPU before anything is downloaded.
 
@@ -41,6 +41,20 @@ fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other p
 - A machine with no GPU: every family on the CPU backend, correct and slow.
 
 Windows is a preview: it has been run from install to uninstall on Windows Server 2025, and not yet on Windows 10 and 11. aarch64 is built but not yet measured. AMD is a preview: it was tried on one small GPU inside a Ryzen, and on no card yet.
+
+## Which families have been run whole
+
+Every family of the README's table is checked on a GPU with small models of random weights, built to the layout of its releases and compared with a CPU reference.
+Whether a real release of it has also been loaded whole and answered on a GPU of ours differs:
+
+| | Families |
+| :--- | :--- |
+| A release has run whole | Gemma, Qwen, Llama, Nemotron, Muse, Domyn Edge, Granite, Mellum, Aion, LFM, Flint, Cosmos, Cohere, Nanbeige, Dory, MiniCPM, Alpamayo, Unlimited OCR |
+| Small models of the layout only | Mistral, Kimi, GLM, DeepSeek, MiMo, MiniMax, ERNIE, Hunyuan, Ling, Bienenelfe, Beam, A.X, AliceAI, Ricursive, LongCat, Inkling, dots, Ergo, Intern, Step, Apertus, ModernBERT |
+
+A family of the second row can meet something in a real release that its small model does not have. If one does not load or answers badly,
+[open an issue](https://github.com/surya-koritala/Glyd/issues) with what it printed. The runs owed are listed in
+[#841](https://github.com/surya-koritala/Glyd/issues/841).
 
 ## Pages
 
