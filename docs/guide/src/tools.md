@@ -323,7 +323,9 @@ The releases up to v0.43.0 do not have it.
   *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
-- **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set for it, as before.
+- **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set
+  for it. Where a page sends the reader on to another site, that site is asked about like a page of its own; where one from the internet leads to your own computer or network, you
+  are always asked.
 - **Scripts of the agent** may use Glyd Code itself, for example to open another conversation or to plan work for later. You are asked each time a script wants to start,
   change or answer something, or to read what may have a key or another conversation in it, whatever your rules allow. A conversation that a script opens may do no more than
   the one it came from. Glyd's settings, an answer to such a question, new tool servers, plugins and sign-ins are out of its reach. Having a hosted model that you set up

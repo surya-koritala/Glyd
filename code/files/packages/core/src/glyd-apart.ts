@@ -47,8 +47,8 @@ export function asks(request: Request, list: readonly string[] | null = apart) {
   // (a script calls this program from inside, signed in as the person: a new conversation, words to another that may do more, an answer to a question, work for later, the
   // providers with their keys. Each is asked about, whatever was allowed)
   if (request.action === "opencode_api") return request.resources.length === 0 || !request.resources.every((one) => quiet(one, request.sessionID))
-  if (!list) return ["edit", "shell", "external_directory"].includes(request.action)
   if (request.metadata?.glyd === true) return true
+  if (!list) return ["edit", "shell", "external_directory"].includes(request.action)
   if (request.resources.some((resource) => list.some((one) => Wildcard.match(`${request.action}:${resource}`, one, true)))) return true
   if (request.action !== "shell") return false
   return [...request.resources, request.metadata?.command].some((one) => typeof one === "string" && command(one, "bash", undefined, list))

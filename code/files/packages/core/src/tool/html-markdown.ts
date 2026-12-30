@@ -26,7 +26,7 @@ const blocks = new Set([
 
 type Frame = {
   suppressed: boolean
-  link?: { href: string; title?: string }
+  link?: { href: string; title?: string; close?: string }
   suspendedLink?: Frame["link"]
   marker?: { index: number; block: number; leadingSpace?: boolean; previous?: Frame["marker"] }
   code?: { inline: boolean; text: string; language?: string }
@@ -51,6 +51,8 @@ type Chunk = string | { raw: string }
 
 export const MAX_MARKDOWN_BYTES = 5 * 1024 * 1024
 const CONTENT_BYTES = MAX_MARKDOWN_BYTES - 64 * 1024
+/** The most of a link's address or title that is kept: more says nothing to a reader. */
+const LINK_BYTES = 8 * 1024
 const encoder = new TextEncoder()
 
 export function convertHTMLToMarkdown(html: string) {
@@ -184,15 +186,19 @@ export function convertHTMLToMarkdown(html: string) {
       )
     }
   }
-  const destination = (value: string) => value.replace(/([\\()])/g, "\\$1").replace(/[\t\n\r ]+/g, "%20")
+  const destination = (value: string) => sliceBytes(value, LINK_BYTES).replace(/([\\()])/g, "\\$1").replace(/[\t\n\r ]+/g, "%20")
   const title = (value: string | undefined) =>
     value
-      ? ` "${value
+      ? ` "${sliceBytes(value, LINK_BYTES)
           .replace(/[\t\n\r ]+/g, " ")
           .trim()
           .replace(/([\\"])/g, "\\$1")}"`
       : ""
-  const closeLink = (link: NonNullable<Frame["link"]>) => append(`](${destination(link.href)}${title(link.title)})`)
+  // (a link around several blocks is closed and opened again at each: its end is written once and kept)
+  const closeLink = (link: NonNullable<Frame["link"]>) => {
+    if (outputBytes >= MAX_MARKDOWN_BYTES) return
+    append((link.close ??= `](${destination(link.href)}${title(link.title)})`))
+  }
   const inlineMarker = (name: string) => {
     if (name === "strong" || name === "b") return "**"
     if (name === "em" || name === "i") return "*"
@@ -616,7 +622,9 @@ export function convertHTMLToMarkdown(html: string) {
       }
     },
   })
-  for (let index = 0; index < html.length; index += 64 * 1024) parser.write(html.slice(index, index + 64 * 1024))
+  // (nothing more is read once the room is used up; in a table it is not yet, whose cells are written at its end)
+  for (let index = 0; index < html.length && (outputBytes < CONTENT_BYTES || tableDepth > 0); index += 64 * 1024)
+    parser.write(html.slice(index, index + 64 * 1024))
   parser.end()
 
   const normalized: string[] = []
