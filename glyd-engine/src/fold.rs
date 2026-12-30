@@ -3977,7 +3977,7 @@ pub fn check(only: Option<&str>) -> Result<()> {
         ("the mma layouts' unpacking and rows by id, the engine's kernels against the library's (every bf16 of each layout, whole and a row block)", unpack_check),
         ("a release's NVFP4 and MXFP4 blocks as released (consumer Blackwell): dense and experts' products against the rounded values' own, on the host", blocks_check),
         ("an embedding's rows for a prompt's tokens, read by id, against the matrix unpacked in blocks (rows of each layout)", lookup_check),
-        ("a GGUF file's blocks held at their own size (Q4_0, Q8_0, Q4_K, Q6_K in turn): unpacked, read by row and multiplied by, against the values the file decodes to", gguf_check),
+        ("a GGUF file's blocks held at their own size (a row block of each type in turn): unpacked, read by row and multiplied by, against the values the file decodes to", gguf_check),
     ];
     // (a census of the launches: which of kernels/fold.cu's kernels these checks ran on this GPU)
     crate::dev::kprof_start();
@@ -4201,8 +4201,10 @@ fn gguf_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<
     let of = |w: u16| f32::from_bits((w as u32) << 16) as f64;
     let plain = crate::gguf_held::plain;
     let (mut n, mut bad, mut seed) = (0, Vec::new(), 0x5EEDu64);
-    for (rows, cols) in [(256usize, 1024usize), (320, 256), (128, 4096)] {
-        let (p, w) = crate::gguf_held::random(rows, cols, &mut seed);
+    // (a row block of every kind at two widths, then the shapes other products are of, each from another kind on)
+    let all = 64 * crate::gguf_held::kinds().len();
+    for (at, (rows, cols)) in [(all, 1024usize), (all, 256), (256, 1024), (320, 256), (128, 4096)].into_iter().enumerate() {
+        let (p, w) = crate::gguf_held::random(rows, cols, 5 * at, &mut seed);
         let pb = crate::weights::upload_packed(p)?;
         let mut got = vec![0u16; rows * cols];
         let out = Buf::new(rows * cols * 2)?;
@@ -4267,6 +4269,75 @@ fn gguf_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<
             }
             if differ > 0 && bad.len() < 12 {
                 bad.push(format!("{what}: {differ} of {} sums are not the values' product", 3 * rows));
+            }
+        }
+    }
+    let (more, worse) = gguf_moe_check(dev)?;
+    bad.extend(worse);
+    Ok((n + more, bad))
+}
+
+/// `gguf_check`'s experts: the grouped products of a stack of experts of a file's blocks, every kind among them, against the engine's own of the same values
+/// packed in the tiered layout, within a bf16's rounding and the kernels' fp32 sums. (compared, differences)
+#[cfg(feature = "dev")]
+fn gguf_moe_check(dev: &crate::dev::Dev) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    let of = |w: u16| f32::from_bits((w as u32) << 16);
+    let (e, o, kk, k) = (8i64, 128i64, 1024usize, 2i64);
+    let (mut n, mut bad, mut seed) = (0, Vec::new(), 0x5EEDu64);
+    let mut draw = 0x9E37_79B9u64;
+    let mut next = move || {
+        draw = draw.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        draw >> 33
+    };
+    let x: Vec<u16> = (0..300 * k as usize * kk).map(|i| (((i * 7919 % 10007) as f32 / 10007.0 - 0.5).to_bits() >> 16) as u16).collect();
+    let xb = Buf::new(2 * x.len())?;
+    xb.write(0, &x)?;
+    let blocks = (e * o) as usize / 64;
+    for first in (0..crate::gguf_held::kinds().len()).step_by(blocks) {
+        let (p, w) = crate::gguf_held::random(blocks * 64, kk, first, &mut seed);
+        let same = crate::weights::pack_words(&w, blocks * 64, kk, crate::weights::Layout::Tiered, "the same values")?;
+        let (held, same) = (crate::weights::upload_packed(p)?, crate::weights::upload_packed(same)?);
+        for t in [1i64, 4, 17, 33, 64, 300] {
+            let ids: Vec<i64> = (0..t * k).map(|_| (next() % e as u64) as i64).collect();
+            let wts: Vec<f32> = (0..t * k).map(|_| (next() % 1000) as f32 / 1000.0).collect();
+            let (idb, wb, plan) = (Buf::new(8 * ids.len())?, Buf::new(4 * wts.len())?, Buf::new(4 * (2 + 2 * e + t * k) as usize)?);
+            idb.write(0, &ids)?;
+            wb.write(0, &wts)?;
+            // SAFETY: the ids and the plan's room; one stream.
+            unsafe { moe_way(idb.ptr, t * k, e, plan.ptr, dev.stream)? };
+            for (act, gather, weighted) in [(0i64, true, false), (0, false, false), (0, true, true), (1, true, false), (2, false, false)] {
+                n += 1;
+                let what = format!("experts from kind {first}, {t} tokens, act {act}, gather {gather}, weighted {weighted}");
+                let len = (if weighted { t } else { t * k } * if act != 0 { o / 2 } else { o }) as usize;
+                let units = if act != 0 { o / 128 } else { o / 64 } * e.min(t * k);
+                let (wp, ip) = if weighted { (wb.ptr, idb.ptr) } else { (0, 0) };
+                let mut y = Vec::new();
+                for p in [&held.pack, &same.pack] {
+                    let Some(need) = moe_workspace(p.is_twelve(), e, o, kk as i64, t, k, act, weighted)?.map(|b| b.max(16)) else { break };
+                    let (ws, done, out) = (Buf::zeroed(need)?, Buf::zeroed(4 * units as usize + 64)?, Buf::new(2 * len)?);
+                    // SAFETY: the stack, X [300 2, K], the plan, the weights and ids, a workspace of the plan's size, zeroed counters and Y; one stream.
+                    let ran =
+                        unsafe { moe(p, None, e, (xb.ptr, t, k, gather), (plan.ptr, act, wp, ip), out.ptr, (ws.ptr, need, done.ptr), dev.stream, (0, 0))? };
+                    synced(dev, || format!("a GGUF pack's {what}"))?;
+                    if !ran {
+                        break;
+                    }
+                    let mut v = vec![0u16; len];
+                    out.read(0, &mut v)?;
+                    y.push(v);
+                }
+                let [a, b] = &y[..] else {
+                    bad.push(format!("{what}: no product here"));
+                    continue;
+                };
+                // (a value that is no number is a difference too)
+                let peak = b.iter().fold(0f32, |m, &v| m.max(of(v).abs()));
+                let near = |a: f32, b: f32| (a - b).abs() <= b.abs() / 64.0 + peak / 16384.0;
+                let differ = a.iter().zip(b).filter(|(a, b)| !near(of(**a), of(**b))).count();
+                if differ > 0 && bad.len() < 12 {
+                    bad.push(format!("{what}: {differ} of {len} are not the same values' product"));
+                }
             }
         }
     }

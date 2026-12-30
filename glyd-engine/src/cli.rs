@@ -4390,6 +4390,11 @@ fn dynamic_level_words(layout: Layout, dir: &Path) -> String {
     let merged = crate::gguf::merged_of(&at).map(|m| crate::gguf::merged_words(&m));
     match (crate::quantized::lossy_source(&at), merged) {
         (None, None) => "the penguin level (lossless: the release's weights exactly)".into(),
+        // (held at the file's own size where its kernels read the blocks: src/gguf_held.rs)
+        (Some((q, _)), m) if crate::gguf_held::of(dir).is_some() => format!(
+            "the penguin level (the weights of a quantized GGUF file ({q}), its large matrices held at the file's own size: as lossy as the file, not the release's weights{})",
+            m.map_or(String::new(), |m| format!("; {m}"))
+        ),
         (Some((q, kind)), m) => {
             let words = crate::quantized::lossy_words(&q, kind, crate::quantized::native_held(dir).is_some());
             format!("the penguin level ({words}{})", m.map_or(String::new(), |m| format!("; {m}")))
