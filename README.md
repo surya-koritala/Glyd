@@ -26,9 +26,9 @@
   <a href="https://github.com/sponsors/surya-koritala">Sponsor</a>
 </p>
 
-<p align="center"><img src="docs/img/glyd-speed.svg" alt="Tokens a second on one H100 PCIe, Nemotron. 16 people at once: Glyd 2,220, vLLM 1,902, SGLang 1,515, llama.cpp 571. 32 people at once: Glyd 2,778, vLLM 2,548, SGLang 2,366, llama.cpp 670. A 12B Gemma takes 15.8 GiB in Glyd in place of 22.3, with every weight the same." width="880"></p>
+<p align="center"><img src="docs/img/glyd-speed.svg" alt="Tokens a second on one H100 PCIe. One person, a file given back with an edit, Qwen 4 35B: Glyd 1,134, vLLM 890, SGLang 774, Strata 523, llama.cpp 306. Nemotron, 16 people at once: Glyd 2,220, vLLM 1,902, SGLang 1,515, llama.cpp 571. 32 people at once: Glyd 2,778, vLLM 2,548, SGLang 2,366, llama.cpp 670. A 12B Gemma takes 15.8 GiB in Glyd in place of 22.3, with every weight the same." width="880"></p>
 
-<p align="center"><sub>Nemotron on one H100 PCIe, 30 December 2026. <a href="benchmarks/gpu/h100-nemotron-many-users-2026-12-30/README.md">How we measured, with every command and the rows we do not lead</a>.</sub></p>
+<p align="center"><sub>One H100 PCIe, 30 December 2026. How we measured, with every command and the rows we do not lead: <a href="benchmarks/gpu/h100-qwen4-one-user-2026-12-30/README.md">one person, Qwen 4</a>, <a href="benchmarks/gpu/h100-nemotron-many-users-2026-12-30/README.md">many people, Nemotron</a>.</sub></p>
 
 Glyd is an open-source inference engine for large language models, written in Rust with its own CUDA kernels. It
 compresses a model's weights, losslessly or at a lossy level you choose, plans the model to the GPUs, RAM
