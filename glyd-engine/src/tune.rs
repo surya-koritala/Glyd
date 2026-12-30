@@ -7,6 +7,8 @@
 //! - two setups nearer than `LEVEL`, or nearer than their own rounds are to each other, are level: the longer chat goes first, then the one in use;
 //! - what was measured while something else used the card is said and not offered.
 
+use crate::config::By;
+
 /// Two speeds nearer than this share are level.
 const LEVEL: f64 = 0.05;
 /// The chat length that is not given up for speed where the setup in use has it.
@@ -529,7 +531,7 @@ fn undo(model: &str, path: Option<&std::path::Path>) -> Result<(), String> {
     let Ok(text) = std::fs::read_to_string(&record) else { return Err(format!("glyd tune has written nothing for {model}: there is nothing to take back")) };
     let (section, before) = taken_back(&text, model, path)?;
     for (key, value) in &before {
-        crate::config::set_in(path, Some(&section), key, value.as_deref())?;
+        crate::config::set_in(path, Some(&section), key, value.as_deref(), By::Asked)?;
     }
     std::fs::remove_file(&record).map_err(|e| format!("{}: {e}", crate::os::tilde(&record)))?;
     println!("Taken back: {model} starts as it did before glyd tune ({}).", crate::os::tilde(path));
@@ -754,11 +756,17 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     } else {
         print!("{}", text(all, &came, to, &choice));
     }
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let first = choice.takes().first().copied();
     let took = match question(&choice) {
         None => None,
         Some(_) if a.has("yes") => answer("", &choice),
-        Some(_) if a.has("json") || !std::io::IsTerminal::is_terminal(&std::io::stdin()) => None,
+        Some(_) if a.has("json") || !terminal => None,
         Some(q) => {
+            // (what number 1 changes in the settings, before the yes to it)
+            if let Some(i) = first {
+                eprintln!("1 sets {}.", keys(&all[i], &all[0]).iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
+            }
             eprint!("{q}");
             let mut line = String::new();
             let read = std::io::stdin().read_line(&mut line).unwrap_or(0);
@@ -775,8 +783,10 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let record =
         Record { model: given.clone(), file: path.clone(), section, before: mine.iter().map(|(k, _)| (k.to_string(), had(&file, &given, k))).collect() };
     record.keep().map_err(bad)?;
+    // (a person's word only where they were shown these lines and said yes to them at a terminal)
+    let by = if terminal && !a.has("yes") && Some(i) == first { By::Person } else { By::Asked };
     for (key, value) in &mine {
-        crate::config::set_in(&path, Some(&record.section), key, Some(value)).map_err(bad)?;
+        crate::config::set_in(&path, Some(&record.section), key, Some(value), by).map_err(bad)?;
     }
     println!("Written for {given}: {}, in {}. To take it back: glyd tune {given} --undo", named(i, all), crate::os::tilde(&path));
     if !freed.0.is_empty() {

@@ -296,8 +296,8 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("min-p", "X", "the default min_p of a request that names none").model("0").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("min-read-rate", "BYTES", "the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer").global("65536 (64 KiB a second)").on(&["serve", "render"]),
     Flag::new("models-memory-margin", "N", "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)").global("768").on(&["service"]),
-    Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
     Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup").model("off: a model drafts where it can").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "bench", "tune"]),
+    Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify", "tune"]),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
@@ -348,7 +348,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("weights-dir", "DIR", "the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off").model("none").on(&["serve"]),
     Flag::new("wide-experts", "", "experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level").model("off").on(&["serve", "fit"]),
     Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve", "render"]),
-    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "batch", "prepare"]),
+    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking; for glyd tune, write the best it finds").global("off").on(&["run", "serve", "batch", "prepare", "tune"]),
 ];
 
 // The flags that are a few commands' own (`Cmd::own`), said once here.
@@ -857,7 +857,6 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("for", "WHAT", "what is timed: chat, one person's replies; code, a coding agent's long prompts and edits; many, --users N people at once (chat)"),
             Flag::new("minutes", "N", "about how long it may take (4); the last setups are left out where the time is short"),
             Flag::new("undo", "", "put the model's section of the config file back as it was before"),
-            Flag::new("yes", "", "write the best without asking"),
         ],
     },
     Cmd {
@@ -2011,8 +2010,8 @@ mod tests {
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
             ("fit", "port", "run, serve, ps, stop, kv, service, broker, render, bench, connect, mcp"),
-            ("run", "users", "serve, service, fit, bench, batch"),
-            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
+            ("run", "users", "serve, service, fit, bench, tune, batch"),
+            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, tune, batch, code"),
             ("ls", "lora", "serve, batch"),
             ("serve", "prompt", "run, kv, preflight, costs"),
         ] {
