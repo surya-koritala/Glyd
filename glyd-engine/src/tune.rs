@@ -829,10 +829,19 @@ fn last_words(said: &str) -> String {
     crate::ui::clean(line).chars().take(240).collect()
 }
 
-/// What a setup is written as in the model's section of the config file: each key and its value. The length and the level are written as they were tried, so that a plan made another
-/// day does not take others.
-fn keys(c: &Candidate, now: &Candidate) -> Vec<(&'static str, String)> {
-    let mut of = vec![("level", c.held.level.clone()), ("context", c.held.context.to_string()), ("no_draft", c.setup.no_draft.to_string())];
+/// The settings that make `c` of the setup in use, `now`, each as `glyd config set` takes it: no more than it takes, as what is written holds from then on whatever else changes.
+/// `alone`: what would load with `c`'s drafting and places and nothing else written; None where that is not known. The level and the chat length are written where it is another.
+fn keys(c: &Candidate, now: &Candidate, alone: Option<&Held>) -> Vec<(&'static str, String)> {
+    let mut of = Vec::new();
+    if alone.is_none_or(|h| h.level != c.held.level) {
+        of.push(("level", c.held.level.clone()));
+    }
+    if alone.is_none_or(|h| h.context != c.held.context) {
+        of.push(("context", c.held.context.to_string()));
+    }
+    if c.setup.no_draft != now.setup.no_draft {
+        of.push(("no_draft", c.setup.no_draft.to_string()));
+    }
     if c.held.users != now.held.users {
         of.push(("users", c.held.users.to_string()));
     }
@@ -945,6 +954,10 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     }
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let first = choice.takes().first().copied();
+    let writes = |i: usize| {
+        let alone = planned(&fit.pos[1], &base, &Setup { context: set, ..all[i].setup.clone() }).ok();
+        keys(&all[i], &all[0], alone.as_ref())
+    };
     let took = match question(&choice) {
         None => None,
         Some(_) if a.has("yes") => answer("", &choice),
@@ -952,7 +965,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
         Some(q) => {
             // (what number 1 changes in the settings, before the yes to it)
             if let Some(i) = first {
-                eprintln!("1 sets {}.", keys(&all[i], &all[0]).iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
+                eprintln!("1 sets {}.", writes(i).iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
             }
             eprint!("{q}");
             let mut line = String::new();
@@ -966,7 +979,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     };
     // (the section that is the model's already, else one by the name it was given)
     let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
-    let mine = keys(c, &all[0]);
+    let mine = writes(i);
     let record = Record {
         model: given.clone(),
         file: path.clone(),
@@ -1075,7 +1088,11 @@ mod tests {
         assert_eq!(c, Choice { best: Some(1), longer: Some(2), ..Choice::default() });
         assert!(c.changes() && question(&c).as_deref() == Some("Use 1? [Y/n/2] "));
         assert_eq!(["\n", "Y\n", "1", "2\n", "3", "0", "n\n", "what?"].map(|l| answer(l, &c)), [Some(1), Some(1), Some(1), Some(2), None, None, None, None]);
-        assert_eq!(keys(&all[1], &all[0]), [("level", "wren".to_string()), ("context", "17280".into()), ("no_draft", "false".into())]);
+        let no_draft = ("no_draft", "false".to_string());
+        assert_eq!(keys(&all[1], &all[0], None), [("level", "wren".to_string()), ("context", "17280".into()), no_draft.clone()]);
+        // (what loads by itself is not written, and so is not held there from then on)
+        assert_eq!(keys(&all[1], &all[0], Some(&all[1].held)), [no_draft.clone()]);
+        assert_eq!(keys(&all[1], &all[0], Some(&held(9_216, true))), [("context", "17280".into()), no_draft]);
         let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c);
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
         // (what is in use is the fastest: nothing to change)
@@ -1330,7 +1347,7 @@ mod tests {
         assert!(taken_back("{}", "a/x", path).is_err());
         // (it takes back every key that is written)
         let all = [cand(held(17_280, false)), cand(Held { users: 8, ..held(17_280, true) })];
-        assert_eq!(super::keys(&all[1], &all[0]).iter().map(|k| k.0).collect::<Vec<_>>(), WRITES);
+        assert_eq!(super::keys(&all[1], &all[0], None).iter().map(|k| k.0).collect::<Vec<_>>(), WRITES);
     }
 
     /// A setup's server has what restricts the person's and what its speed hangs on, by the flags' own names, and nothing of who may reach it.
