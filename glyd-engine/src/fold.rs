@@ -4279,6 +4279,15 @@ fn gguf_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<
     Ok((n + more + few, bad))
 }
 
+/// The workspace that `linear` asks for `m` rows by a matrix of a GGUF file's blocks (`skinnybench --gguf`).
+#[cfg(feature = "dev")]
+pub(crate) fn gguf_need(rows: usize, cols: usize, m: usize) -> Result<usize> {
+    let (o, k, m) = (rows as i64, cols as i64, m as i64);
+    let route = this_route(false, o, k, m)?;
+    let need = route.map(|r| product_need(gguf(k), r, o, k, m)).transpose()?.flatten();
+    need.map_or_else(|| err(format!("no product of {m} rows by a GGUF pack of {rows} x {cols} here")), |b| Ok(b.max(16)))
+}
+
 /// `gguf_check`'s products of a few rows (src/skinny.rs `gemv`), by matrices of the types they take: every sum is the file's own values' (not rounded to bf16), made on the host in f64, within a few of fp32's
 /// roundings; its bf16 is that sum's; and a row has the bits among others that it has alone. A matrix with a block of another type is not taken. (compared, differences)
 #[cfg(feature = "dev")]

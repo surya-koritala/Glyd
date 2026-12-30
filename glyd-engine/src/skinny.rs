@@ -1325,6 +1325,66 @@ mod bench {
         ("h100 down", 2688, 4096),
     ];
 
+    /// `skinnybench --gguf`: a GGUF file's blocks of each type that these take, 1 to 48 rows (`--m`) by a model's shapes (`--shapes ROWSxCOLS,...`): the time beside the product that takes every type, both
+    /// cycling through `--mb` of matrices so that they read the memory.
+    fn gguf(dev: &Dev, kern: &SkinnyKern, a: &Args) -> Result<()> {
+        const MODELS: &str = "2560x2560,16384x2560,8192x2560,2560x8192,512x2560,3840x3840,30720x3840,3840x15360,1024x3840";
+        let ms: Vec<usize> = a.flag("m").unwrap_or("1,4,8,16,17,24,32,33,48").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let (cycle, t, mut seed) = (a.num("mb", 1024usize)? << 20, Timer::new()?, 0x71CEu64);
+        println!("{:<6} {:>7} {:>7} {:>3} | {:>9} {:>6} | {:>9} {:>6} | {:>5}", "type", "rows", "cols", "M", "few us", "GB/s", "other us", "GB/s", "x");
+        for (_, rows, cols) in asked(a.flag("shapes").unwrap_or(MODELS)) {
+            for kind in (0..16).filter(|k| crate::gguf_held::FEW_ROWS >> k & 1 != 0) {
+                // (one row block's bytes for all of them: their time is no matter of the codes)
+                let (one, _) = crate::gguf_held::random_of(64, cols, &[kind], &mut seed);
+                let (blocks, size) = (rows / 64, one.data.len());
+                let mut p = one.clone();
+                p.data = one.data.repeat(blocks);
+                p.b1 = (0..blocks).flat_map(|i| (((i * size / 128) as u32) << 5 | kind).to_le_bytes()).collect();
+                p.rows = rows;
+                let bytes = p.data.len();
+                let copies = (cycle / bytes).clamp(1, 1024);
+                let packs = (0..copies).map(|_| crate::weights::upload_packed(p.clone())).collect::<Result<Vec<_>>>()?;
+                for &m in ms.iter().filter(|m| (1..=MOST_ROWS).contains(*m)) {
+                    let x = Buf::new(m * cols * 2)?;
+                    x.write(0, &(0..m * cols).map(|i| bf16((i * 7919 % 10007) as f32 / 10007.0 - 0.5)).collect::<Vec<u16>>())?;
+                    let y = Buf::zeroed(m * rows * 2)?;
+                    let need = crate::fold::gguf_need(rows, cols, m)?;
+                    let (ws, done) = (Buf::zeroed(need)?, Buf::zeroed(1 << 20)?);
+                    let reps = (copies * 4).max(40);
+                    let mut time = |few: bool| -> Result<f64> {
+                        let once = |i: usize| -> Result<()> {
+                            let w = &packs[i % copies].pack;
+                            // SAFETY: the pack, X [m, cols], Y [m, rows], the workspace of the product's own size and zeroed counters; one stream.
+                            unsafe {
+                                if few {
+                                    return kern.gemv(dev.stream, w, x.ptr, y.ptr, m);
+                                }
+                                match crate::fold::linear(w, x.ptr, m as i64, y.ptr, ws.ptr, need, done.ptr, dev.stream)? {
+                                    true => Ok(()),
+                                    false => err("no product of every type here"),
+                                }
+                            }
+                        };
+                        (0..copies).try_for_each(once)?;
+                        t.start(dev.stream)?;
+                        (0..reps).try_for_each(once)?;
+                        Ok(t.stop(dev.stream)? as f64 * 1e3 / reps as f64)
+                    };
+                    let (few, other) = (time(true)?, time(false)?);
+                    let rate = |us: f64| bytes as f64 / us / 1e3;
+                    println!(
+                        "{:<6} {rows:>7} {cols:>7} {m:>3} | {few:>9.1} {:>6.0} | {other:>9.1} {:>6.0} | {:>5.2}",
+                        crate::gguf_held::kind_name(kind),
+                        rate(few),
+                        rate(other),
+                        other / few
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The matrices that `--shapes` asks for, a list of words: the ones of `SHAPES` whose names begin with a word, and any other by its size, as 39936x6656 (rows by columns). `all`: `SHAPES`.
     fn asked(list: &str) -> Vec<(&str, usize, usize)> {
         let sized = |w: &str| -> Option<(usize, usize)> {
@@ -2453,6 +2513,9 @@ mod bench {
         println!("{} (sm_{}{}), {}: the skinny products of the Int4 and Int5 layouts", dev.name, dev.cc.0, dev.cc.1, lib.path);
         if a.has("chain") {
             return chain(&dev, &mut kern, a);
+        }
+        if a.has("gguf") {
+            return gguf(&dev, &kern, a);
         }
         check(&dev, &lib, &kern)?;
         forms_agree(&dev, &mut kern)?;

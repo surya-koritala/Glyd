@@ -443,6 +443,12 @@ fn held_of(g: &Gguf, outs: &[Out]) -> HashMap<String, Kept> {
 }
 
 impl Held {
+    /// Whether every matrix held is of types that the products of a few rows read.
+    fn few_rows(&self) -> bool {
+        let read = |&ty: &u32| kind(ty).is_some_and(|k| FEW_ROWS >> k & 1 != 0);
+        !self.tensors.is_empty() && self.tensors.values().all(|k| k.types.iter().all(read))
+    }
+
     /// What of the file is held and what is unpacked; `apart`: with its experts in the computer's memory.
     pub(crate) fn account(&self, apart: bool) -> &Account {
         if apart {
@@ -675,8 +681,12 @@ pub(crate) fn again(family: Option<Family>, level: &str) -> Option<String> {
 /// The level of a file's faster form: the one whose codes are closest to the file's values. The lower ones are faster still and round what is rounded already much further away.
 pub(crate) const FASTER: &str = "kestrel";
 
-/// What a start and `glyd fit` say beside a file that runs as it is: the faster form of it, by the name `model` it was given by, and what that is. None for a family that has no such level.
-pub(crate) fn faster(model: &str, c: &crate::runtime::config::ModelConfig) -> Option<String> {
+/// What a start and `glyd fit` say beside a file that runs as it is: the faster form of it, by the name `model` it was given by, and what that is. None for a family that has no such level, and none for a
+/// file whose every held matrix the products of a few rows read (`FEW_ROWS`): as it is it was the faster one (Q4_K_M of two models on an L4, 2026-12-30).
+pub(crate) fn faster(held: &Held, model: &str, c: &crate::runtime::config::ModelConfig) -> Option<String> {
+    if held.few_rows() {
+        return None;
+    }
     let bare = crate::levels::split_tag(model).0;
     let row = crate::support::row(c.family()?);
     let bits = crate::plan::sizing::bits(crate::weights::Layout::Int6);
@@ -685,6 +695,12 @@ pub(crate) fn faster(model: &str, c: &crate::runtime::config::ModelConfig) -> Op
             "Faster, and close to the file: {bare}:{FASTER}, which rounds the file's values once more, to about {bits:.1} bits a weight, and packs the model once, at its first start."
         )
     })
+}
+
+/// The name of a type by the kernels' number.
+#[cfg(feature = "dev")]
+pub(crate) fn kind_name(kind: u32) -> &'static str {
+    TYPES[(kind & 15) as usize].1
 }
 
 fn name_of(ty: u32) -> &'static str {

@@ -5396,7 +5396,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         let account = held.account(apart);
         v["gguf"] = account.json();
         s += "This GGUF runs as the file has it:\n";
-        let faster = crate::cli::model_config(model).ok().and_then(|c| crate::gguf_held::faster(&given, &c));
+        let faster = crate::cli::model_config(model).ok().and_then(|c| crate::gguf_held::faster(held, &given, &c));
         v["gguf"]["faster"] = faster.is_some().then(|| format!("{}:{}", levels::split_tag(&given).0, crate::gguf_held::FASTER)).into();
         for l in account.lines().into_iter().chain(faster) {
             s += &format!("  {l}\n");

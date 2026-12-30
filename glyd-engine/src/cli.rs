@@ -3175,7 +3175,7 @@ fn held_words(name: &str, layout: Layout, dir: &Path) -> Option<String> {
 fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool, context: Option<usize>) -> Option<String> {
     let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
     let typed = crate::plan::typed_name(&dir.to_string_lossy());
-    let faster = ModelConfig::load(dir).ok().and_then(|c| crate::gguf_held::faster(&typed, &c));
+    let faster = ModelConfig::load(dir).ok().and_then(|c| crate::gguf_held::faster(&held, &typed, &c));
     // (less than a coding agent's first message takes: `fit` says which level has more, and what that costs)
     let short = context.filter(|&c| c < crate::plan::sizing::REST_CTX).map(|c| {
         format!(
