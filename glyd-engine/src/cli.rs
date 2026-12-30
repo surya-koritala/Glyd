@@ -4340,10 +4340,12 @@ fn hb_level(model: &str, layout: Layout) -> Layout {
     }
 }
 
-/// The words a dynamic-route plan says its level in.
-fn dynamic_level_words(layout: Layout) -> &'static str {
+/// The words a dynamic-route plan says its level in. `dir`: the model's directory; one made of a quantized GGUF file holds the file's weights, not the release's.
+fn dynamic_level_words(layout: Layout, dir: &Path) -> &'static str {
     if layout == Layout::Hummingbird {
         "the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly)"
+    } else if crate::gguf::quantized_of(&dir.to_string_lossy()).is_some() {
+        "the penguin level (the quantized file's weights: as lossy as the file, not the release's)"
     } else {
         "the penguin level (lossless: the release's weights exactly)"
     }
@@ -4567,7 +4569,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         "{name} ({family}): about {} on the GPU{} at {}; {}.",
         gib(total),
         if devices.len() == 1 { "" } else { "s" },
-        dynamic_level_words(layout),
+        dynamic_level_words(layout, &dir),
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
@@ -4778,7 +4780,7 @@ fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &s
     line(&format!(
         "{name} ({family}): about {} on {on} at {}, every layer across them, gathered by NCCL over {} (not encrypted: a private network). Experimental.",
         gib(total),
-        dynamic_level_words(Layout::Tiered),
+        dynamic_level_words(Layout::Tiered, dir),
         p.interface
     ));
     if let Some(w) = &wide {
