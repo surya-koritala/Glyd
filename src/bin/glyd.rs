@@ -372,11 +372,16 @@ mod cluster_api {
         fn ready(&self) -> Result<(), Fault> {
             self.0.ready().map_err(fault)
         }
-        fn view(&self) -> Result<Vec<u8>, Fault> {
-            self.0.view_for_a_client().map_err(fault)
+        fn record(&self, path: &str, token: &str) -> Result<Option<Vec<u8>>, Fault> {
+            let Some(traces) = path.strip_prefix(tokens::TRACES_PATH) else {
+                return self.0.view_for_a_client().map(Some).map_err(fault);
+            };
+            let record = self.0.traces(token, traces.strip_prefix('/')).map_err(fault)?;
+            Ok((record != b"null").then_some(record))
         }
         fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> Result<Finish, Fault> {
             let run = Run {
+                id: ask.id,
                 prompt: ask.prompt,
                 made: ask.made,
                 most: ask.most,

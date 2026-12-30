@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use starlings_protocol::{ChatRequest, TokenIds};
 use starlings_security::{
     Action, ClientAdmission, ClientResponse, Error, GenerationBinding, IncomingClient, Scope,
-    tokens::{CLUSTER_PATH, FRONT_PATH, Fault, PassedTokens, Served, TOKENS_PATH, Why},
+    tokens::{
+        FRONT_PATH, Fault, MOST_ID, PassedTokens, Served, TOKENS_PATH, Why, is_id, is_record,
+    },
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -101,8 +103,8 @@ pub(crate) enum Admitted {
     Tokens(PassedTokens),
     /// What is served here?
     Front,
-    /// The cluster, as this coordinator sees it.
-    View,
+    /// A record of the cluster (`api::record`), by its path.
+    Record(String),
 }
 
 /// Admits a request to the pipeline's API: its token first, before its body is read.
@@ -120,7 +122,7 @@ pub(crate) fn admit(
     let (_, response) = incoming.prepare_with_reasons(admission, &scope, |request| {
         came = Some(match (request.method.as_str(), request.path.as_str()) {
             ("GET", FRONT_PATH) => Ok(Admitted::Front),
-            ("GET", CLUSTER_PATH) => Ok(Admitted::View),
+            ("GET", path) if is_record(path) => Ok(Admitted::Record(path.into())),
             ("POST", TOKENS_PATH) => {
                 taken(&request.body, route, crate::app::release()).map(Admitted::Tokens)
             }
@@ -216,6 +218,11 @@ pub(crate) fn taken(
         }
     }
     let invalid = |words: String| Err(Fault::new(Why::Invalid, words));
+    if !is_id(&ask.id) {
+        return invalid(format!(
+            "a reply's id is {MOST_ID} letters, digits, - and _ at most"
+        ));
+    }
     let context = route.plan.context_limit.get();
     if ask.prompt.is_empty() || ask.most == 0 {
         return invalid("a run needs a prompt, and one token to make at least".into());
@@ -310,6 +317,7 @@ mod tests {
             release: "1.2.3".into(),
             model: route.plan.manifest_digest.clone(),
             words: route.front.as_ref().unwrap().words.clone(),
+            id: "chatcmpl-1".into(),
             prompt: vec![1, 2, 3].into(),
             made: vec![4].into(),
             most: 20,
@@ -371,6 +379,10 @@ mod tests {
             ),
             ("cache_salt", 5.into(), "missing or damaged"),
             ("another", 5.into(), "missing or damaged"),
+            ("id", "".into(), "a reply's id is"),
+            ("id", "a/../b".into(), "a reply's id is"),
+            ("id", "a\u{1b}[2J".into(), "a reply's id is"),
+            ("id", "a".repeat(65).into(), "a reply's id is"),
         ] {
             let mut bad = good.clone();
             bad[field] = value.clone();

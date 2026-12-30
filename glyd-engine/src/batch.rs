@@ -531,7 +531,7 @@ const KEY_VARIABLES: [&str; 3] = ["GLYD_API_KEY", "VLLM_API_KEY", "OPENAI_API_KE
 /// none. A key kept in the environment for one server is never sent to another unasked. It goes over https, or over http to this computer
 /// (`localhost`, 127.0.0.0/8, `::1`); over plain http to another computer, where anyone on the way can read it, only with `--send-key-over-http`.
 /// Refused in words that never hold the key. `env`: the environment's variables (`std::env::var`'s; a test's own).
-fn key_for(url: &str, a: &Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
+pub(crate) fn key_for(url: &str, a: &Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
     let host = host_of(url);
     let key = match a.flag("api-key-env") {
         Some(name) => Some(env(name).filter(|v| !v.is_empty()).ok_or_else(|| format!("--api-key-env {name}: {name} is not set, or is empty"))?),

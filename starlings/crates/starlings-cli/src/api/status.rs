@@ -6,7 +6,10 @@ use crate::{
     up::gib,
 };
 use starlings_protocol::{MachineFacts, NetworkKind, Room};
-use starlings_security::{Error, PrivateDir, admin_call, tokens::Coordinator};
+use starlings_security::{
+    Error, PrivateDir, admin_call,
+    tokens::{CLUSTER_PATH, Coordinator, Why},
+};
 use std::{
     fmt::Write as _,
     io::{Read as _, Write as _},
@@ -21,7 +24,7 @@ const MOST_VIEW: u64 = 1 << 20;
 
 /// `status [--json]` for the cluster whose `up` or `join` runs in `state`.
 pub(crate) fn run(state: &Path, json: bool) -> Result<()> {
-    let bytes = asked(state)?;
+    let bytes = asked(state, CLUSTER_PATH, None)?;
     let view: View = serde_json::from_slice(&bytes)
         .map_err(|_| "the machine that coordinates runs another release of Glyd".to_owned())?;
     let text = match json {
@@ -44,13 +47,18 @@ pub(crate) fn is_ours(state: &Path) -> bool {
         .any(|name| state.join(name).exists())
 }
 
-fn asked(state: &Path) -> Result<Vec<u8>> {
+/// The record at `path`, from the coordinator of the cluster kept in `state`: what it tells the
+/// holder of `key`, or its own operator and, of the cluster alone, any machine that joined.
+pub(crate) fn asked(state: &Path, path: &str, key: Option<&str>) -> Result<Vec<u8>> {
     let coordinator = state.join("coordinator");
-    let here = coordinator.exists().then(|| of_daemon(&coordinator));
+    let here = (key.is_none() && coordinator.exists()).then(|| of_daemon(&coordinator, path));
     if let Some(Ok(view)) = here {
         return Ok(view);
     }
     if let Some((worker, places)) = crate::up::coordinators_of(state) {
+        if key.is_none() && path != CLUSTER_PATH {
+            return Err(crate::trace::ELSEWHERE.into());
+        }
         let state = PrivateDir::open(&worker)
             .map_err(|e| format!("{}: {}", worker.display(), crate::cluster::security_fs(e)))?;
         let mut why = String::new();
@@ -59,8 +67,9 @@ fn asked(state: &Path) -> Result<Vec<u8>> {
                 state: &state,
                 address,
             };
-            match way.view() {
+            match way.record(path, key.map(str::as_bytes)) {
                 Ok(view) => return Ok(view),
+                Err(fault) if fault.why == Why::Denied => return Err(fault.words),
                 Err(fault) => why = format!("{}: {}", address.ip(), fault.words),
             }
         }
@@ -68,6 +77,13 @@ fn asked(state: &Path) -> Result<Vec<u8>> {
             "no machine that coordinates this cluster answers ({why}); while the cluster still \
              forms, ask on the machine that `up` runs on"
         ));
+    }
+    if key.is_some() && coordinator.exists() {
+        return Err(
+            "--key-file is for a machine that joined: this one shows every request \
+                    without it"
+                .into(),
+        );
     }
     Err(match here {
         Some(Err(why)) => format!(
@@ -94,9 +110,10 @@ fn again<T>(
     }
     call()
 }
-fn of_daemon(coordinator: &Path) -> Result<Vec<u8>> {
+fn of_daemon(coordinator: &Path, path: &str) -> Result<Vec<u8>> {
+    let asks = Command::View { path: path.into() };
     let reply: Reply =
-        again(|| admin_call(coordinator, &Command::View)).map_err(crate::cluster::security)?;
+        again(|| admin_call(coordinator, &asks)).map_err(crate::cluster::security)?;
     if !reply.ok {
         return Err(reply.message);
     }
@@ -111,7 +128,7 @@ fn of_daemon(coordinator: &Path) -> Result<Vec<u8>> {
 }
 
 /// A bar's worth of words for a machine, by its place among the cluster's.
-fn name(machines: &[Machine], at: usize) -> String {
+pub(crate) fn name(machines: &[Machine], at: usize) -> String {
     let Some(machine) = machines.get(at) else {
         return "?".into();
     };
@@ -171,17 +188,7 @@ pub(crate) fn words(view: &View) -> String {
         std::iter::once(["MACHINE", "STATE", "HOLDS", "MEMORY", "GPU"].map(str::to_owned))
             .chain((0..machines.len()).map(|at| row(view, at)))
             .collect();
-    let widths: Vec<usize> = (0..5)
-        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
-        .collect();
-    let _ = writeln!(out);
-    for row in &rows {
-        let mut line = String::new();
-        for (cell, width) in row.iter().zip(&widths) {
-            let _ = write!(line, "{cell:width$}  ");
-        }
-        let _ = writeln!(out, "{}", line.trim_end());
-    }
+    let _ = write!(out, "\n{}", table(&rows));
     for (at, machine) in machines.iter().enumerate() {
         for line in more(view, at, machine) {
             let _ = writeln!(out, "{}: {line}", name(machines, at));
@@ -191,6 +198,20 @@ pub(crate) fn words(view: &View) -> String {
         if let Some(line) = link_words(machines, link) {
             let _ = writeln!(out, "{line}");
         }
+    }
+    out
+}
+/// Rows as columns, each as wide as its widest cell.
+pub(crate) fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let widest = |c: usize| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
+    let widths: [usize; N] = std::array::from_fn(widest);
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (cell, width) in row.iter().zip(&widths) {
+            let _ = write!(line, "{cell:width$}  ");
+        }
+        let _ = writeln!(out, "{}", line.trim_end());
     }
     out
 }

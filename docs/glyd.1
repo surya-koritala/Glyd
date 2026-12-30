@@ -1160,6 +1160,8 @@ Flags:
 .br
 \-\-against URL: measure a server that is running, in place of one the bench starts
 .br
+\-\-api\-key\-env NAME: the environment variable that holds the key \-\-against's server takes: none is sent unless named (OPENAI_API_KEY is read for https://api.openai.com alone)
+.br
 \-\-bandwidth\-gbs X: the GPU's memory bandwidth where the bench's table has no figure for it
 .br
 \-\-bar: A B: the speed bar of a GPU, from two results
@@ -1178,7 +1180,7 @@ Flags:
 .br
 \-\-engine NAME: the engine \-\-against's server is, for the record (glyd for the server the bench starts)
 .br
-\-\-eval SUITE: a quality suite run with the loads (gsm8k, gsm8k:N)
+\-\-eval SUITE: questions asked after the loads: gsm8k (or gsm8k:N), tools (whether the model calls the tools it is given), or both with a comma between
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
@@ -1210,6 +1212,8 @@ Flags:
 .br
 \-\-out FILE: where the result is written (else the standard output)
 .br
+\-\-own\-glyd: with \-\-against http://127.0.0.1:PORT: the key is sent to a program that has proved on that connection to be this account's own Glyd
+.br
 \-\-params B: the model's parameters, in billions, for the record
 .br
 \-\-quality: the next\-token distribution after 48 prefixes of one text, kept in the result
@@ -1229,6 +1233,8 @@ Flags:
 \-\-runs N: the rounds of each load (5; 1 with \-\-rate)
 .br
 \-\-seed N: what the prompts, their lengths and the times they come at are made from (1000)
+.br
+\-\-send\-key\-over\-http: send \-\-against's key over plain http to a server that is not on this computer, where anyone on the way can read it
 .br
 \-\-source REPO: the model the weights came from, for the record
 .br
@@ -1423,9 +1429,9 @@ Flags:
 \-\-threads N: the processor's threads that pack (16)
 .TP
 .B glyd cluster COMMAND
-One model across computers: up, join, status, ls, leave and the rest of the cluster tool (glyd cluster \-\-help).
+One model across computers: up, join, status, trace, bench, ls, leave and the rest of the cluster tool (glyd cluster \-\-help).
 .br
-A machine joins only after the operator's yes on the first one; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up \-\-model M \-\-machines 2 on the first machine, glyd cluster join on the second: it finds the first on the local network (announced only while it waits, on TCP 9743; \-\-no\-announce to not), both screens show the same check words, and a yes on both lets it in (join \-\-at ADDRESS where nothing is found, or the codes carried by hand). It uses its own copy of the model (\-\-model M names one) or takes the first machine's files; glyd cluster status shows the machines, the layers each holds and what they do now, glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).
+A machine joins only after the operator's yes on the first one; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up \-\-model M \-\-machines 2 on the first machine, glyd cluster join on the second: it finds the first on the local network (announced only while it waits, on TCP 9743; \-\-no\-announce to not), both screens show the same check words, and a yes on both lets it in (join \-\-at ADDRESS where nothing is found, or the codes carried by hand). It uses its own copy of the model (\-\-model M names one) or takes the first machine's files; glyd cluster status shows the machines, the layers each holds and what they do now, glyd cluster trace where the time of the last requests went, glyd cluster bench measures the cluster as glyd bench measures a server, glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).
 .SH SHARED FLAGS
 The same flag means the same wherever a command takes it.
 .TP

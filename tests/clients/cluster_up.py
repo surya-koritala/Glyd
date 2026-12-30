@@ -108,7 +108,9 @@ shutil.copytree(args.model, snapshot)
 os.makedirs(os.path.join(root, "hub", name, "refs"))
 with open(os.path.join(root, "hub", name, "refs", "main"), "w") as f:
     f.write(revision)
-env = {**os.environ, "HF_HUB_CACHE": os.path.join(root, "hub"), "HF_HUB_OFFLINE": "1"}
+# (the account's secret, by which the API proves whose it is, is made here and not in the account of who runs this)
+state = {"XDG_STATE_HOME": os.path.join(root, "state")}
+env = {**os.environ, **state, "HF_HUB_CACHE": os.path.join(root, "hub"), "HF_HUB_OFFLINE": "1"}
 if args.engine:
     FIRST, COUNT = letters(args.model)
     with open(os.path.join(snapshot, "fixture-letters"), "w") as f:
@@ -133,7 +135,7 @@ if args.fault == "key-ends":
 base = ports()
 env["STARLINGS_TEST_PORT_BASE"] = str(base)
 # (the command's own environment, in which `glyd cluster status` finds this cluster's ports)
-told = {**os.environ, "STARLINGS_TEST_PORT_BASE": str(base)}
+told = {**os.environ, **state, "STARLINGS_TEST_PORT_BASE": str(base)}
 running = []
 
 

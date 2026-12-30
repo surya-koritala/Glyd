@@ -5,6 +5,7 @@
 use crate::{
     api::coordinator::{Admitted, Asked},
     routes::{PipelineRoute, StageRoute},
+    trace::{End, live::Live},
 };
 use serde::{Deserialize, Serialize};
 use starlings_adapters::partial::{
@@ -284,6 +285,9 @@ pub struct Report {
     /// flight, and the rows they had: `pass_rows / passes` requests shared a pass.
     pub passes: u64,
     pub pass_rows: u64,
+    /// When each step's input came, its pass ran and its output went, since the last of the
+    /// request's records was taken (`trace::steps`).
+    pub steps: TokenIds,
 }
 
 /// The step plan every stage derives from the session: the prompt in chunks, then one token
@@ -1167,10 +1171,13 @@ impl Warm {
         }
         let (mut lease, mut session, mut ends) = (None, None, None);
         let hold = Hold::default();
+        // (the moment the coordinator lays in the middle of its last record and the answer)
+        let mut taken = Instant::now();
         for phase in 0..3 {
             let Command::Apply { request } = channel.receive_record()? else {
                 return Err(Error::Invalid);
             };
+            taken = Instant::now();
             // (every stage has the slot by now: the request before has unwound everywhere, and
             // none connects here for this one before its `Start`. What that one left here goes)
             if phase == 0 {
@@ -1334,6 +1341,7 @@ impl Warm {
                 made,
                 raw,
                 pause,
+                taken,
                 lease_end,
                 handle: taking.give(),
             },
@@ -1396,6 +1404,7 @@ impl Warm {
             accepted: ran.accepted,
             passes: now.0 - passes.0,
             pass_rows: now.1 - passes.1,
+            steps: ran.steps,
         };
         channel.send_record(&Reply::Finished {
             report: Box::new(report.clone()),
@@ -1555,6 +1564,7 @@ impl Warm {
             first: self.first,
             ms: 0.0,
             rows: 0,
+            noted: Noted::new(plan.taken),
             abort: abort.clone(),
             calls,
         };
@@ -1595,6 +1605,7 @@ impl Warm {
                 .map(|mut ran| {
                     ran.engine_ms = engine.ms;
                     ran.rows = engine.rows;
+                    ran.steps = engine.noted.steps.packed();
                     ran.refused = data.refused.get();
                     ran
                 });
@@ -1694,6 +1705,8 @@ struct Plan<'a> {
     /// When the run ends at its next token, or its prompt's next chunk, the answer done or not
     /// (`pause_before`).
     pause: Instant,
+    /// When this stage took the request's last record: what it notes of its steps counts from it.
+    taken: Instant,
     /// The lease's end, by which every stage has to be done with what it was sent.
     lease_end: Instant,
     /// The engine's handle of the session that holds the prompt's first tokens (`Steps::start`).
@@ -1710,6 +1723,40 @@ struct Ran {
     refused: u32,
     drafted: u32,
     accepted: u32,
+    steps: TokenIds,
+}
+/// What a stage notes of the step it is at, for the request's trace.
+struct Noted {
+    steps: crate::trace::steps::Steps,
+    /// The output of the step before went: from here this one's input is waited for.
+    from: Instant,
+    there: Instant,
+    ran: [Instant; 2],
+}
+impl Noted {
+    fn new(taken: Instant) -> Self {
+        Self {
+            steps: crate::trace::steps::Steps::new(taken),
+            from: taken,
+            there: taken,
+            ran: [taken; 2],
+        }
+    }
+    /// The step's input is here.
+    fn there(&mut self) {
+        self.there = Instant::now();
+    }
+    /// The step's pass, which took `took`, has ended.
+    fn ran(&mut self, took: Duration) {
+        let now = Instant::now();
+        self.ran = [now.checked_sub(took).unwrap_or(now), now];
+    }
+    /// The step's output went, or it has none.
+    fn went(&mut self) {
+        let now = Instant::now();
+        self.steps.note(self.from, self.there, self.ran, now);
+        self.from = now;
+    }
 }
 /// One request's use of the stage's engine.
 struct Engine<'a> {
@@ -1724,6 +1771,7 @@ struct Engine<'a> {
     first: bool,
     ms: f64,
     rows: u32,
+    noted: Noted,
     /// Set when the request is torn down: a running chunk is cancelled, not waited out.
     abort: Arc<AtomicBool>,
     /// This request's engine call in progress, for the watchdogs.
@@ -2014,6 +2062,7 @@ impl Engine<'_> {
             row.alone(&mut worker)?
         };
         self.ms += ran.took.as_secs_f64() * 1e3;
+        self.noted.ran(ran.took);
         self.rows += rows;
         Ok((ran.chunk, ran.output))
     }
@@ -2236,6 +2285,7 @@ impl<'a> Data<'a> {
         next: Option<(&'s mut DataStream, &'s mut Option<DataAdmission<'a>>)>,
     ) -> Result<Option<FlowReceiver<'s, 'a>>> {
         let chunk = Queued::take(queued)?;
+        engine.noted.there();
         let (chunk, Some(Output::Boundary { bytes, .. })) = at("run", engine.run(chunk, false))?
         else {
             return Err(Error::Invalid);
@@ -2250,6 +2300,7 @@ impl<'a> Data<'a> {
             next,
             receive,
         )?;
+        engine.noted.went();
         chunk.drained()?;
         Ok(opened)
     }
@@ -2452,6 +2503,7 @@ impl<'a> Data<'a> {
                 None if ended => break,
                 None => return at("receive_chunk", Err(Error::Transport)),
             };
+            engine.noted.there();
             self.owner
                 .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
             let chunk = Queued::take(&queued)?;
@@ -2460,6 +2512,7 @@ impl<'a> Data<'a> {
                 // deadline then leaves out this chunk's compute, and two prompt chunks never
                 // share the scratch budget.
                 let (chunk, _) = engine.run(chunk, false)?;
+                engine.noted.went();
                 ran.prefill += 1;
                 chunk.drained()?;
                 header = steps.header(k + 1, plan.index)?;
@@ -2515,6 +2568,7 @@ impl<'a> Data<'a> {
                         receive,
                     )?
                     .ok_or(Error::Invalid)?;
+                engine.noted.went();
                 chunk.drained()?;
                 header = next.clone();
                 continue;
@@ -2529,6 +2583,7 @@ impl<'a> Data<'a> {
                 None,
                 unused,
             )?;
+            engine.noted.went();
             chunk.drained()?;
             let Some(next) = next else {
                 break;
@@ -2594,6 +2649,7 @@ impl<'a> Data<'a> {
                 Ok(None) => return at("receive_chunk", Err(Error::Transport)),
                 Err(error) => return Err(error),
             };
+            engine.noted.there();
             self.owner
                 .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
             let chunk = Queued::take(&queued)?;
@@ -2618,6 +2674,7 @@ impl<'a> Data<'a> {
                 None,
                 unused,
             )?;
+            engine.noted.went();
             chunk.drained()?;
         }
         Ok(ran)
@@ -3080,8 +3137,30 @@ struct Answer {
     /// Whether a machine of the cluster passes the answer on: it is told the tokens of each
     /// piece, and goes on with them at the next coordinator where this one is lost (#582).
     passed: bool,
+    /// What is noted of it, for `trace`.
+    trace: Live,
+    /// Asked for in tokens, and for more of them than one run may make: its asker goes on.
+    part: bool,
+}
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.keep(End::Failed);
+    }
 }
 impl Answer {
+    /// Its trace is kept with the last ones, once: before its client is told of its end, so that
+    /// one who asks for the trace then finds it.
+    fn keep(&mut self, end: End) {
+        // (`prompt` is counted by the time a run begins)
+        let tokens = (self.prompt, self.made.len() as u32);
+        let id = self.id.as_deref().unwrap_or_default();
+        self.trace.keep(id, end, tokens, self.first_text);
+    }
+    /// Whether its client has left.
+    fn left(&self) -> bool {
+        self.client()
+            .is_ok_and(|c| c.watch().and_then(|w| w.check()).is_err())
+    }
     fn client(&self) -> Result<&starlings_security::ClientStream> {
         self.sse
             .as_ref()
@@ -3155,6 +3234,11 @@ impl Answer {
     }
     /// The answer's end: its reason and its tokens.
     fn finish(&mut self, finish: &str, tokens: u32) -> Result<()> {
+        self.keep(match finish {
+            "stop" => End::Stop,
+            _ if self.part => End::GoesOn,
+            _ => End::Length,
+        });
         if self.asked.tokens().is_some() {
             let how = if finish == "stop" {
                 Ended::Stop
@@ -3187,6 +3271,7 @@ impl Answer {
         response.json(&serde_json::to_vec(&whole)?)
     }
     fn fail(&mut self, error: Error) {
+        self.keep(if self.left() { End::Left } else { End::Failed });
         if self.asked.tokens().is_some() {
             let words = "one of the machines that run the model stopped answering";
             self.refuse(&Fault::new(Why::Lost, words));
@@ -3196,6 +3281,7 @@ impl Answer {
     }
     /// Its model was stopped while the request ran or waited.
     fn stopped(&mut self) {
+        self.keep(End::Failed);
         if self.asked.tokens().is_some() {
             self.refuse(&Fault::new(Why::Stopped, "the model was stopped"));
             return;
@@ -3326,10 +3412,10 @@ pub fn dispatch(
                 )),
             };
         }
-        Admitted::View => {
-            let view = board.json();
-            return match view.and_then(|v| crate::api::view::for_a_client(&v)) {
-                Some(view) => response.json(&view),
+        Admitted::Record(path) => {
+            let key = response.credential();
+            return match crate::api::record(board, &path, Some(&key)) {
+                Some(record) => response.json(&record),
                 None => response.refuse(&loads("its coordinator starts")),
             };
         }
@@ -3352,13 +3438,20 @@ pub fn dispatch(
         }
     };
     let mut answer = Answer {
+        trace: Live::new(
+            response.credential(),
+            (route.front.as_ref()).map_or_else(String::new, |f| f.name.clone()),
+        ),
+        part: asked
+            .tokens()
+            .is_some_and(|ask| ask.most > crate::api::coordinator::most(ask, route)),
         output: match &asked {
             Asked::Chat { chat } => chat.max_tokens.get(),
             Asked::Tokens { ask } => made.len() as u32 + crate::api::coordinator::most(ask, route),
         },
+        id: asked.tokens().map(|ask| ask.id.clone()),
         asked,
         request_id,
-        id: None,
         created: time::OffsetDateTime::now_utc().unix_timestamp(),
         begun: Instant::now(),
         response: Some(response),
@@ -3422,7 +3515,7 @@ pub fn dispatch(
             reader,
             &serving,
             (&mut taken, alone),
-            epoch,
+            (epoch, board),
             &mut answer,
             &mut started,
         );
@@ -3441,6 +3534,10 @@ pub fn dispatch(
             Ok(Run::Paused { .. }) => Error::Expired,
             Err(error) => error,
         };
+        let (made, left) = ((answer.made.len() - had) as u32, answer.left());
+        answer
+            .trace
+            .ends(had as u32, made, !left && !ended(current), Vec::new());
         if ended(current) {
             answer.stopped();
             return Err(error);
@@ -3702,7 +3799,7 @@ fn relay_pipeline(
     reader: &EnrollmentReader,
     serving: &Serving,
     (taken, alone): (&mut Taken<'_>, bool),
-    epoch: AuthorityEpoch,
+    (epoch, board): (AuthorityEpoch, &crate::api::view::Board),
     answer: &mut Answer,
     started: &mut bool,
 ) -> Result<Run> {
@@ -3818,7 +3915,8 @@ fn relay_pipeline(
         }
         let counts = (prompt - start, left);
         let (plan, leases, sessions) = records(route, epoch, client, asked, counts)?;
-        let mut issuers = Vec::new();
+        // (when each stage took the last of its records: between the question and its answer)
+        let (mut issuers, mut takes) = (Vec::new(), Vec::new());
         for (((stream, lease), session), counter) in streams
             .iter_mut()
             .zip(&leases)
@@ -3831,6 +3929,7 @@ fn relay_pipeline(
             )
             .inspect_err(|e| held_out = *e == Error::Expired)?;
             at("assign", issuer.assign(stream))?;
+            let mut take = [begun; 2];
             for operation in [
                 Operation::Prepare {
                     plan: Box::new(plan.clone()),
@@ -3849,6 +3948,7 @@ fn relay_pipeline(
                 *sequence += 1;
                 let request = ControlRequest::new(id()?, epoch.number.0, *sequence, operation)?;
                 let expected = request.request_id;
+                take[0] = Instant::now();
                 at(
                     "apply",
                     stream.send_record(&Command::Apply {
@@ -3859,9 +3959,11 @@ fn relay_pipeline(
                 {
                     return Err(Error::Invalid);
                 }
+                take[1] = Instant::now();
                 drop(sequence);
             }
             issuers.push(issuer);
+            takes.push(take);
         }
         // (#1297: and again before any stage starts: a stage may have restarted since)
         if !serves_plan(reader, route, epoch.number) {
@@ -3905,10 +4007,10 @@ fn relay_pipeline(
             issuer.respond(stream)?;
             issuer.respond(stream)?;
         }
-        Ok((streams, issuers, (prompt, start), plan))
+        Ok((streams, issuers, (prompt, start), plan, takes))
     })();
     let slot = taken.slot;
-    let (mut streams, issuers, (prompt, start), plan) = match setup {
+    let (mut streams, issuers, (prompt, start), plan, takes) = match setup {
         Ok(setup) => setup,
         Err(error) if before > 0 => return Err(error),
         // #1316: a stage that did not take the connection (one loading its engine again closes
@@ -3935,6 +4037,7 @@ fn relay_pipeline(
     // The stages end the request with their leases; this side gives up a little later.
     let deadline = Instant::now() + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
     let setup_ms = begun.elapsed().as_secs_f64() * 1e3;
+    answer.trace.begins(begun);
     let watch = answer.client()?.watch()?;
     let mut tail_watches = Vec::new();
     for _ in 1..streams.len() {
@@ -4034,16 +4137,37 @@ fn relay_pipeline(
         (_, true) => "stop",
         _ => "length",
     };
-    let mut stages = serde_json::json!(
-        std::iter::once(&head)
-            .chain(&middles)
-            .chain(std::iter::once(&tail))
-            .collect::<Vec<_>>()
-    );
-    // Token digests would confirm a guessed prompt or answer: only test builds log them.
-    if !cfg!(feature = "test-backend") {
-        for stage in stages.as_array_mut().into_iter().flatten() {
-            if let Some(stage) = stage.as_object_mut() {
+    let reports = std::iter::once(&head)
+        .chain(&middles)
+        .chain(std::iter::once(&tail))
+        .collect::<Vec<_>>();
+    let nodes: Vec<_> = plan.stages.iter().map(|s| s.node_id).collect();
+    let machines = crate::trace::live::machines(board, &nodes);
+    let traced = reports
+        .iter()
+        .zip(nodes.into_iter().zip(machines))
+        .zip(takes)
+        .map(|((report, (node, machine)), [asked, told])| {
+            let off = (told - asked) / 2;
+            crate::trace::Stage {
+                node,
+                machine,
+                layers: report.layers,
+                from_ms: answer.trace.at(asked + off),
+                off_ms: off.as_secs_f64() * 1e3,
+                prompt_steps: report.prefill_steps,
+                steps: report.steps.clone(),
+            }
+        })
+        .collect();
+    answer.trace.ends(before, head.tokens, false, traced);
+    let mut stages = serde_json::json!(reports);
+    for stage in stages.as_array_mut().into_iter().flatten() {
+        if let Some(stage) = stage.as_object_mut() {
+            // (the trace has them)
+            stage.remove("steps");
+            // Token digests would confirm a guessed prompt or answer: only test builds log them.
+            if !cfg!(feature = "test-backend") {
                 stage.remove("prompt_sha256");
                 stage.remove("tokens_sha256");
             }
@@ -4960,6 +5084,7 @@ mod tests {
             made: 0,
             raw: false,
             pause: Instant::now() + DATA_WAIT,
+            taken: Instant::now(),
             lease_end: Instant::now() + DATA_WAIT,
             handle: None,
         };

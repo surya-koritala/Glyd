@@ -28,6 +28,14 @@ curl $OPENAI_BASE_URL/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY
 | Anthropic's libraries | `http://127.0.0.1:9750`: Messages, and its count of tokens | the key as the API key or as the token |
 | Ollama's | `http://127.0.0.1:9750`: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/version` | the key in the `Authorization` header: `Bearer KEY` |
 
+`glyd connect` prints the lines that set up Claude Code, Open WebUI, Continue, OpenCode and others, each ready to paste, with the address and
+the model of the machine it is asked on:
+
+```bash
+export GLYD_API_KEY=$(cat .../coordinator/api-key)
+glyd connect claude-code --port 9750
+```
+
 The routes, their fields and their replies are those of [Serving and the APIs](serve.md): the same code answers. Each machine reads the
 request, writes the prompt with the model's chat template and reads the reply for its thinking and its tool calls. The machine that
 coordinates the cluster gets the prompt's tokens and gives the reply's tokens back, over the connection the machines already trust each
@@ -132,6 +140,51 @@ curl http://127.0.0.1:9750/v1/cluster -H "Authorization: Bearer $OPENAI_API_KEY"
 A number a machine does not know (the power of a card whose driver does not say it) is left out. The numbers are a few seconds old at most:
 each machine sends its own with the sign of life it gives the one that coordinates. They stay in the cluster: nothing of it is sent anywhere
 else.
+
+## Where a request's time went
+
+The machine that coordinates notes of each request when it waited, when each machine had its input, ran its layers and sent the result on.
+`glyd cluster trace` lists the last 50 on that machine, and with a request's id (the `id` of its reply, or the first letters of it) or `last`
+it tells one: the tokens of its prompt and its reply, the model, how long it took and how it ended, and for each run of it how long it waited
+for a place and was set up. Under that is a table with two rows for each machine, one for the time the prompt was read and one for the
+reply:
+
+| Column | What it says |
+| --- | --- |
+| `MACHINE`, `LAYERS` | which machine, and the first and the last of its layers |
+| `ENGINE` | how long it ran its layers, and what part of its time that is, as with the next three |
+| `WAITED FOR INPUT` | how long the machine before it, or the network, had not given it the next step |
+| `FOR ITS TURN` | how long the step was there while the steps of other requests ran |
+| `SENT` | how long it took to send the result on |
+
+A machine that waits for its input most of the time waits for the others or for the network; one that is in its engine all the time holds
+the others up, and would do better with fewer layers. The page shows the same under
+Requests, and `glyd cluster trace last --chrome trace.json` writes every step to a file that a browser's trace viewer draws
+(`chrome://tracing`, or Perfetto): a row for each machine. The clocks of two computers are never compared: how much a machine's row can be off
+is in its name.
+
+A program gets the same with the cluster's key: `GET /v1/cluster/traces`, and `/v1/cluster/traces/ID` for one with its steps. A key is told
+of the requests it was used for, and of no other's. The page and the command show every request on the machine that coordinates alone. On a
+machine that joined, `glyd cluster trace --key-file FILE` shows the requests of the key in that file; without one the command and the page say
+where to ask, on a machine that stands by too. The traces are in the memory of the machine that coordinates and end with it. They hold
+times, counts, the model's name, the machines' names and the reply's id: no prompt, no reply, no token. Where a client names its request itself
+(`request_id`), that name is in the id and so is seen on the machine that coordinates.
+
+## Measure a cluster
+
+`glyd cluster bench` measures the cluster as [`glyd bench`](https://github.com/surya-koritala/Glyd/blob/main/docs/bench.md) measures a server,
+with the same loads and the same file, and writes beside each figure what it was measured on: the machines, which layers each held, and how
+busy and how warm each was meanwhile. `--compare` puts two results side by side, for two ways to divide a model or before and after a cable:
+
+```bash
+glyd cluster bench --loads short:1,4k:1 --runs 5 --out wifi.json
+glyd cluster bench --loads short:1,4k:1 --runs 5 --out cable.json
+glyd cluster bench --compare wifi.json cable.json
+```
+
+With `--eval gsm8k` or `--eval tools` it also counts the right answers to questions, and the right calls of tools, as `glyd bench` does.
+`--compare` refuses two results of other models, levels or loads, and calls a difference that lies within the spread of the rounds none.
+On a machine that joined the bench needs the key: `--key-file FILE`. Do not use the cluster for anything else meanwhile.
 
 ## Leave a cluster
 

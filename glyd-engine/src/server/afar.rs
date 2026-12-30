@@ -15,8 +15,9 @@ pub trait Afar: Send + Sync {
     fn admits(&self, token: &str) -> std::result::Result<(), Fault>;
     /// Whether a request sent now would run: what `/ready` answers.
     fn ready(&self) -> std::result::Result<(), Fault>;
-    /// The cluster as the machine that coordinates sees it, as JSON: what `GET /v1/cluster` answers.
-    fn view(&self) -> std::result::Result<Vec<u8>, Fault>;
+    /// What the machine that coordinates answers at `path` (`is_record`) to the holder of `token`, as JSON: the cluster, its last requests, or one of them. None: none
+    /// of the last requests has that id.
+    fn record(&self, path: &str, token: &str) -> std::result::Result<Option<Vec<u8>>, Fault>;
     /// Runs `ask`, each token given to `each` once and in order, until the run ends, it fails, `each` says no (`Finish::Stopped`), or `ask.gone` is set (the same).
     fn run(&self, ask: &Ask, each: &mut dyn FnMut(u32) -> bool) -> std::result::Result<Finish, Fault>;
 }
@@ -25,6 +26,8 @@ pub trait Afar: Send + Sync {
 pub struct Ask<'a> {
     /// The request's bearer token.
     pub token: &'a str,
+    /// The reply's id as its client has it, with the choice's number after it from the second on: all runs of one reply have the same.
+    pub id: &'a str,
     pub prompt: &'a [u32],
     pub made: &'a [u32],
     pub most: usize,
@@ -175,6 +178,15 @@ const AGAIN_IN: &str = "; try again in ";
 /// Where the cluster itself is shown to a program.
 pub(crate) const CLUSTER_PATH: &str = "/v1/cluster";
 
+/// Whether `path` is the cluster's own, that of its last requests, or that of one of them.
+pub(crate) fn is_record(path: &str) -> bool {
+    let traces = |rest: &str| {
+        rest == "/traces"
+            || rest.strip_prefix("/traces/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    };
+    path.strip_prefix(CLUSTER_PATH).is_some_and(|rest| rest.is_empty() || traces(rest))
+}
+
 /// The seconds an error's words tell a client to wait (`Fault::said`), None where they tell none.
 pub(crate) fn after_of(msg: &str) -> Option<u32> {
     let ours = Why::ALL.iter().filter_map(|w| w.opening()).any(|o| msg.starts_with(o));
@@ -323,18 +335,20 @@ pub(crate) fn ready(front: &Front, s: &mut dyn Conn, cors: &str) {
     }
 }
 
-/// `GET /v1/cluster`: the machines, links, model and downloads, as the machine that coordinates sees them. Nothing after this asks about the request's token, as a run
+/// `GET /v1/cluster` (the machines, links, model and downloads, as the machine that coordinates sees them), and `/v1/cluster/traces` with each request under it. Nothing after this asks about the request's token, as a run
 /// does: it is asked about here again, so that a yes that was kept for the body shows nothing to who has lost the right since.
-pub(crate) fn cluster(front: &Front, s: &mut dyn Conn, cors: &str, auth: Option<&str>) {
+pub(crate) fn cluster(front: &Front, s: &mut dyn Conn, cors: &str, auth: Option<&str>, path: &str) {
     let none = || Fault::new(Why::Denied, "a token of this cluster is needed");
-    match bearer_of(auth).ok_or_else(none).and_then(|token| front.afar.admits(token)).and_then(|()| front.afar.view()) {
-        Ok(view) => respond_with(s, 200, "application/json", cors, &view),
+    let record = |token| front.afar.admits(token).and_then(|()| front.afar.record(path, token));
+    match bearer_of(auth).ok_or_else(none).and_then(record) {
+        Ok(Some(record)) => respond_with(s, 200, "application/json", cors, &record),
+        Ok(None) => respond_with(s, 404, "application/json", cors, refusal_body(path, 404, "none of this key's last requests has this id").as_bytes()),
         Err(f) if f.why == Why::Denied => {
-            respond_with(s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(CLUSTER_PATH).as_bytes())
+            respond_with(s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(path).as_bytes())
         }
         Err(f) => {
             let (code, said) = (f.why.status(), f.said());
-            respond_with(s, code, "application/json", &retry_headers(cors, code, &said), refusal_body(CLUSTER_PATH, code, &said).as_bytes())
+            respond_with(s, code, "application/json", &retry_headers(cors, code, &said), refusal_body(path, code, &said).as_bytes())
         }
     }
 }
@@ -352,12 +366,26 @@ pub(super) fn at_first(rt: &crate::runtime::context::Context, out: &Receiver<Out
 thread_local! {
     /// The bearer token of the request this thread answers, where the model runs on a cluster: each sequence it sends goes with it (`Remote::start_in`).
     static BEARER: std::cell::RefCell<Option<Arc<str>>> = const { std::cell::RefCell::new(None) };
+    /// The id of the reply this thread answers with (`named`), and how many sequences it has sent for it.
+    static REPLY: std::cell::RefCell<(String, usize)> = const { std::cell::RefCell::new((String::new(), 0)) };
+}
+
+/// The reply this thread answers with is called `id` from here on: its sequences on a cluster are found by it.
+pub(super) fn named(id: &str) {
+    REPLY.with(|r| *r.borrow_mut() = (id.to_string(), 0));
+}
+
+/// Who asks for a sequence that runs on a cluster: the request's token, and the sequence's id (`Ask::id`).
+pub struct Asker {
+    token: Arc<str>,
+    id: String,
 }
 
 /// `f` run as `as_caller` runs it, its sequences sent with the request's token where the model runs on a cluster.
 pub(super) fn as_client<T>(sh: &Shared, req: &Req, f: impl FnOnce() -> T) -> T {
     let own = sh.rt.afar.get().and_then(|_| bearer_of(req.auth.as_deref())).map(Arc::from);
     let before = BEARER.with(|b| b.replace(own));
+    named("reply");
     let r = as_caller(req.auth.as_deref(), f);
     BEARER.with(|b| b.replace(before));
     r
@@ -366,7 +394,18 @@ pub(super) fn as_client<T>(sh: &Shared, req: &Req, f: impl FnOnce() -> T) -> T {
 /// The job of a sequence sent by this thread.
 pub(super) fn job(sub: Submit) -> Job {
     match BEARER.with(|b| b.borrow().clone()) {
-        Some(token) => Job::Afar(sub, token),
+        Some(token) => {
+            let id = REPLY.with(|r| {
+                let (id, sent) = &mut *r.borrow_mut();
+                *sent += 1;
+                if *sent == 1 {
+                    id.clone()
+                } else {
+                    format!("{id}-{sent}")
+                }
+            });
+            Job::Afar(sub, Asker { token, id })
+        }
         None => Job::Seq(sub),
     }
 }
@@ -423,7 +462,7 @@ pub fn work(shared: Arc<Shared>, rx: &Receiver<Job>, tx: &Sender<Job>) {
     while let Ok(job) = rx.recv() {
         match job {
             Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } => detach(job, &shared, tx),
-            Job::Afar(sub, token) => begin(&shared, sub, token, ends.clone(), &running),
+            Job::Afar(sub, asker) => begin(&shared, sub, asker, ends.clone(), &running),
             Job::Stop => return,
             // (a sequence of no client among them: the deep probe's; there is no token to run it with)
             job => refuse(job, NOT_HERE),
@@ -448,7 +487,7 @@ pub(super) fn refuse(job: Job, words: &str) {
 }
 
 /// One reply more, on a thread of its own, or refused.
-fn begin(sh: &Arc<Shared>, sub: Submit, token: Arc<str>, ends: Arc<[u32]>, running: &Arc<std::sync::atomic::AtomicUsize>) {
+fn begin(sh: &Arc<Shared>, sub: Submit, asker: Asker, ends: Arc<[u32]>, running: &Arc<std::sync::atomic::AtomicUsize>) {
     /// The place of a reply among those that run, given back however its thread ends.
     struct Place(Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for Place {
@@ -471,7 +510,7 @@ fn begin(sh: &Arc<Shared>, sub: Submit, token: Arc<str>, ends: Arc<[u32]>, runni
     let run = move || {
         let _place = place;
         let Some(front) = shared.rt.afar.get() else { return };
-        Reading::new(&shared.rt, sub, &ends).reply(front, &token);
+        Reading::new(&shared.rt, sub, &ends).reply(front, &asker);
     };
     if std::thread::Builder::new().name("glyd-afar".into()).spawn(run).is_err() {
         refuse(Fault::new(Why::Busy, "this machine cannot start another thread for the request"));
@@ -508,8 +547,8 @@ impl<'a> Reading<'a> {
     }
 
     /// The reply from its first run to its end, which the request is told.
-    fn reply(mut self, front: &Front, token: &str) {
-        let end = self.runs(front, token);
+    fn reply(mut self, front: &Front, asker: &Asker) {
+        let end = self.runs(front, asker);
         let how = match &end {
             Ok(Finish::Stop) => "stop",
             Ok(Finish::Length) => "length",
@@ -539,7 +578,7 @@ impl<'a> Reading<'a> {
         let _ = self.sub.out.send(Ev::Token(t));
     }
 
-    fn runs(&mut self, front: &Front, token: &str) -> std::result::Result<Finish, Fault> {
+    fn runs(&mut self, front: &Front, asker: &Asker) -> std::result::Result<Finish, Fault> {
         if self.ends.len() > MOST_ENDS {
             return Err(Fault::new(Why::Invalid, format!("{} tokens that end the reply, where a cluster takes {MOST_ENDS}", self.ends.len())));
         }
@@ -563,7 +602,7 @@ impl<'a> Reading<'a> {
             }
             let most = self.think.as_ref().and_then(|t| t.left()).map_or(left, |b| left.min(b.max(1)));
             let before = self.made.len();
-            let r = self.run(front, token, most, first);
+            let r = self.run(front, asker, most, first);
             first &= self.made.len() == before && r.as_ref().is_err_and(|f| f.why != Why::Lost);
             if self.made.len() > before {
                 (waits, losses) = (None, 0);
@@ -600,13 +639,14 @@ impl<'a> Reading<'a> {
     }
 
     /// One run: what it makes is added to the reply as it comes. The reply's usage says what the `first` found of the prompt.
-    fn run(&mut self, front: &Front, token: &str, most: usize, first: bool) -> std::result::Result<Finish, Fault> {
+    fn run(&mut self, front: &Front, asker: &Asker, most: usize, first: bool) -> std::result::Result<Finish, Fault> {
         let (prompt, had) = (std::mem::take(&mut self.sub.prompt), self.made.clone());
         let (gone, ends) = (self.sub.abort.clone(), std::mem::take(&mut self.ends));
         let p = &self.sub.reply.params;
         let kept = if first { self.sub.cached.clone() } else { Default::default() };
         let ask = Ask {
-            token,
+            token: &asker.token,
+            id: &asker.id,
             prompt: &prompt,
             made: &had,
             most,
@@ -677,7 +717,8 @@ impl Drop for Opened {
     }
 }
 
-/// Answers the whole API at `made.listen` for a model that `afar` runs. The tokens a reply ends at are the model's own (its config's, its tokenizer's, its template's end
+/// Answers the whole API at `made.listen` for a model that `afar` runs. It proves the account's secret to who asks for it, as `glyd serve` does (`service::serve_proof`), and
+/// makes the secret where the account has none: `glyd cluster bench` gives its key to nothing else on this port. The tokens a reply ends at are the model's own (its config's, its tokenizer's, its template's end
 /// of a turn), read here: the cluster is told them with each run.
 pub fn open(made: Made, afar: Arc<dyn Afar>) -> Result<Opened> {
     if !made.listen.ip().is_loopback() {
@@ -689,6 +730,11 @@ pub fn open(made: Made, afar: Arc<dyn Afar>) -> Result<Opened> {
     let mut defaults = crate::sampler::generation_defaults(&made.dir);
     // (no penalty is applied by a stage: a model's own default of one is left out, which the guide says)
     defaults.repetition_penalty = 1.0;
+    // (a test's server has a secret of its own, and leaves the account of who runs it alone)
+    #[cfg(not(test))]
+    if let Err(e) = crate::service::ensure_secret() {
+        eprintln!("the cluster's API cannot prove whose it is, so `glyd cluster bench` will not ask it: {e}");
+    }
     let rt = crate::runtime::context::Context::current();
     rt.responses.set_bounds(super::stored::Bounds { count: made.responses, ..Default::default() });
     if made.names.len() > 1 {
