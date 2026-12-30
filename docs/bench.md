@@ -34,7 +34,7 @@ no prefill rate, and its name in the result is the kind as written (`4k+250ms`).
 does. The load's `ttft_s` is the first turns' first token and `ttft_later_s` the later turns'; `prefix_hit_rate` is the share of the prompt tokens of the measured rounds that a glyd server found
 in its cache (its `/stats`; the server the bench starts is told its callers are one user, `GLYD_ENGINE_CACHED_USAGE=1`, so it says; null for a server given with
 `--against` that does not). A server that keeps nothing of a prompt it has seen runs every turn from its first token: its later turns' first token grows with the
-conversation and its hit rate is 0. `1k*4+250ms:8` begins the conversations 250 ms apart. The server `bench` starts is asked for as many users as the heaviest load sends (up to the scheduler's 64; `--users N` says otherwise): `serve` alone takes 4, and 8 requests at once would be 4 and 4 waiting. Where the server's plan holds fewer (its `/v1/glyd/info` `limits.concurrency`), the bench says so before it measures and the result keeps it as `server.concurrency` beside `server.users`. A load that fails is counted (`errors`), not hidden.
+conversation and its hit rate is 0. `1k*4+250ms:8` begins the conversations 250 ms apart. The server `bench` starts is asked for as many users as the heaviest load sends (up to the scheduler's 128; `--users N` says otherwise): `serve` alone takes 4, and 8 requests at once would be 4 and 4 waiting. Where the server's plan holds fewer (its `/v1/glyd/info` `limits.concurrency`), the bench says so before it measures and the result keeps it as `server.concurrency` beside `server.users`. A load that fails is counted (`errors`), not hidden.
 
 Two kinds have requests of different lengths, log-normal and made from the seed, with nothing downloaded. `talk` is single questions with about the mean lengths published for
 ShareGPT's conversations (161 tokens in, 338 out; a prompt is cut at 1,024 tokens and a reply at 1,024). `agent*8` is an agent's conversation: about 4k tokens of tools that every request
@@ -69,7 +69,7 @@ not hidden (`sent_late_ms` is the longest). For conversations the rate is of con
 `--seed` (1000) is what the schedule, the prompts and their lengths are made from.
 
 `--rate` sends `--requests` (100) of each kind of the suite, each kind once, or as many as `--loads` says; with it `--runs` is 1 and the warm-up a few requests at once before the first rate. A load
-can name its own rate instead: `talk+4rps:200`, `talk+4rps~0.5:200`. The server the bench starts is asked for as many users as requests may be there together, up to 64: `--users` says otherwise.
+can name its own rate instead: `talk+4rps:200`, `talk+4rps~0.5:200`. The server the bench starts is asked for as many users as requests may be there together, up to 128: `--users` says otherwise.
 
 **The highest rate.** A rate passes where at least `--good-share` (0.9) of the requests asked were good. Of a list (`--rate 1,2,4,8`) every rate is measured; `--rate 1..32` doubles the rate from
 the first until one does not pass, then halves the gap until its ends are within a tenth of each other. The answer is the highest rate that passed with every lower rate measured passing too. Where no higher

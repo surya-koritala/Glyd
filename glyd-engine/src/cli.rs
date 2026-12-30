@@ -613,10 +613,14 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
 
 /// Sequences a server runs at once: --users, else 4 (1 to MAX_USERS; a level's engine as many as its memory holds).
 pub(crate) fn users_of(a: &Args) -> Done<usize> {
-    let most = crate::sched::most_users();
-    let n: usize = a.num("users", 4usize).map_err(|e| Refusal::new(e.msg, format!("Give a number from 1 to {most}: --users 4")))?;
-    if !(1..=most).contains(&n) {
-        return Err(Refusal::new(format!("--users {n}: 1 to {most} sequences at once"), format!("Give a number from 1 to {most}: --users 4")));
+    use crate::sched::MAX_USERS;
+    let fix = || format!("Give a number from 1 to {MAX_USERS}: --users 4");
+    let n: usize = a.num("users", 4usize).map_err(|e| Refusal::new(e.msg, fix()))?;
+    if n > MAX_USERS {
+        return Err(Refusal::new(format!("--users {n}: a server runs at most {MAX_USERS} requests at once, and the others wait their turn"), fix()));
+    }
+    if n == 0 {
+        return Err(Refusal::new("--users 0: a server runs one request at once or more", fix()));
     }
     Ok(n)
 }
