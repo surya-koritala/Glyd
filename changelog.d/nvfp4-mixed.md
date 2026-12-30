@@ -1,1 +1,0 @@
-- A ModelOpt checkpoint that names each module's own form (`MIXED_PRECISION`), with matrices in NVFP4 and others in MXFP8, is decoded like the other NVFP4 checkpoints. It was refused before.

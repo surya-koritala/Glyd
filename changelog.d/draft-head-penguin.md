@@ -1,1 +1,0 @@
-- At the penguin level a server loads the draft head that a Qwen3.5, Qwen3.6, Qwen3.8, Qwen4 or Nemotron 3 release brings, where one GPU holds the whole model and has room for it: it guesses the next tokens for every user, and each is checked by the model before it is sent. `--no-draft` leaves it out.

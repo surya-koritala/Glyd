@@ -1,1 +1,0 @@
-- A symmetric GPTQ checkpoint that stores its zero points as they are, with no format named in its config, is decoded right. Its weights were read one step off before, and its answers made no sense. A symmetric GPTQ checkpoint decoded by an older version is decoded once more.

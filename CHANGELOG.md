@@ -6,6 +6,46 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.47.0 — 2026-12-30
+
+- `glyd cluster` takes two copies of a model for the same where they differ only in files that Glyd does not read, as when another tool downloaded one of them with its `.gitattributes`. A cluster that was saved with such a copy has to be set up once more with a new `--state-dir`.
+- A machine of a `glyd cluster` that takes a model's files from the first one gets the chat template of a model that keeps it in `tokenizer-compat/`.
+- `glyd fit --cluster` says how many requests the cluster holds at once and with how much context each, as `glyd cluster up` does in its plan.
+- The guide has a page on a `glyd cluster` in Docker containers.
+- `glyd cluster up` says READY once its API answers on that machine too, so a program that waits for the word can ask at once.
+- `glyd cluster trace` tells where the time of a request on a cluster went: for each machine how long it waited for its input and for its turn, ran its layers and sent the result on. `--chrome FILE` writes every step for a browser's trace viewer, the cluster's page shows the same under Requests, and a program gets it at `/v1/cluster/traces`. The machine that coordinates shows every request; elsewhere, and to a program, a key shows its own. The last 50 requests are kept in memory; no word of a prompt or a reply is in them.
+- `glyd cluster bench` measures a cluster with the loads of `glyd bench`, notes the machines and the layers each held beside the figures, and with `--compare` puts two results side by side.
+- `glyd bench --eval tools` asks whether a model calls the tools it is given: 12 questions in each of the three forms agents speak, each held to one right outcome, with what was wrong in every wrong call. A suite that does not exist is refused before anything is measured.
+- `glyd bench --against` takes a server's key from the variable that `--api-key-env` names.
+- `glyd cluster`: on a model with recurrent states a conversation's next turn goes on shortly before the last answer where the client changed that answer or left its reasoning out. The machines keep each session's states a second time for it, and `glyd fit --cluster` and `glyd cluster up` count them. A question asked again in other words is read from its start on these models.
+- `glyd-engine rangeworker`: `run_chunk` takes `mark` for a prompt's chunk, and `begin_session`'s `from` goes back to where the last one ended on a model with recurrent states.
+- At the penguin level a server loads the draft head that a Qwen3.5, Qwen3.6, Qwen3.8, Qwen4 or Nemotron 3 release brings, where one GPU holds the whole model and has room for it: it guesses the next tokens for every user, and each is checked by the model before it is sent. `--no-draft` leaves it out.
+- The README and the guide say which model families have had a release run whole on a GPU and which have been checked on small models of their layout only, and that the B200's kernels are built but have not run on one.
+- A Gemma 4 checkpoint whose head is stored apart from its embedding runs, as GPTQ makes one where it quantizes the head too. It was refused before.
+- The draft layer in a Qwen 4 GGUF is read, and guesses as the release's own draft head does. A copy already made of such a file is made again once.
+- A GGUF file's weights are decoded as they are loaded: no 16-bit copy of them is written to the disk first (2 bytes a weight). The file has to stay where it is. A copy an earlier version made is still read, and `glyd rm` gives its room back.
+- The first line of a start at penguin no longer calls the weights of a quantized GGUF file or checkpoint lossless: it says what the file holds, and that the model is as lossy as the file.
+- A mixture of experts at a lossy level still has its experts packed at the first start: once, which can take minutes. The start says so and how much it writes before it begins, and, in a log too, how long it still takes.
+- A symmetric GPTQ checkpoint that stores its zero points as they are, with no format named in its config, is decoded right. Its weights were read one step off before, and its answers made no sense. A symmetric GPTQ checkpoint decoded by an older version is decoded once more.
+- A draft head, a small part of some models that guesses the next tokens, shortens a context you did not name to no less than 16,384 tokens a user, at every level: a GPU with a little more memory never has a clearly shorter context for it. Where the head is left out for this, the start and `glyd fit` say which `--context` makes room for it.
+- A mixture-of-experts model answers one user faster on an NVIDIA RTX 6000 Ada: a card with the largest Ada chip is known by the chip, not by its name, and computes a step's experts in one launch. The replies are the same.
+- One user's replies come faster still on an NVIDIA RTX 6000 Ada from a model with gated residual streams, Qwen 4's among them: each layer's mix of its streams is cut over all of the card's processors. Its sums differ in their last bits, so a reply may be worded differently than before.
+- LLaDA2.2-mini, a text diffusion model, loads and answers on an NVIDIA GPU: its config was refused before. A text diffusion model that names no temperature of its own now takes the likeliest tokens, where it drew them at temperature 1. A level below 16 bits is refused before anything is packed.
+- One user's reply that repeats its own text, such as a file given back with an edit, is copied up to 15 tokens a step beside a model's draft head, in place of 3. Each token is still checked by the model. A reply with nothing to copy can be a little slower.
+- A text model's MLX checkpoint whose config carries an empty `vision_config` runs, as LFM's MLX releases do. It was refused before.
+- A ModelOpt checkpoint that names each module's own form (`MIXED_PRECISION`), with matrices in NVFP4 and others in MXFP8, is decoded like the other NVFP4 checkpoints. It was refused before.
+- A Gemma 4 E2B or E4B file from Ollama's folder is refused with the reason, its per-layer embeddings, and what to run in its place. It was refused with a list of tensor names before.
+- `glyd pack MODEL OUT --level wren --parts mlp=wren,rest=kestrel` packs each kind of part of a model at a level of its own, with or without `--calibrate`; `glyd run` and `glyd serve` take the pack as any other.
+- `glyd pack --parts` takes penguin for a kind of part: `--level wren --parts mlp=wren,rest=penguin` keeps everything but the experts and the feed-forwards at the release's own values.
+- A mixture-of-experts model whose layers have a shared expert answers one user faster on an NVIDIA RTX 6000 Ada: the shared expert, its gate and its sum are computed in the launch of the layer's other experts. The replies are the same.
+- A server of a model with an n-gram table (Qwen 4) stops at once on a computer whose processors are all busy: it could take 20 seconds and more after its last request had ended.
+- Steps of 129 to 192 rows are faster on an H100 at four, five and six bits: their products run in tiles of 192 rows, where they took tiles of 256. The replies are the same to the bit.
+- What a stopped run left in the cache of a 16-bit copy that was being made of a GGUF file or a quantized checkpoint is removed when the next model of that kind is first run.
+- `glyd serve --users N` takes up to 128 requests at once on one GPU, where it stopped at 64. The plan counts the memory of every one of them, and where the GPU holds fewer it says how many; `glyd fit MODEL --users 128` says it before anything is loaded.
+- `glyd serve --weights-dir` makes the account's secret where there is none. On a computer where `glyd service` had never run, no request for new weights could be made before.
+- A mixture of experts is whole on the GPU by itself only where every user keeps at least 8,192 tokens of context. With less, its experts go to the computer's memory where they fit there: slower, with the longer context. The plan says which `--context` has the whole model on the GPU, which is faster.
+- Qwen4 at the wren level: only the routed experts are in four bits, and everything else, which every token goes through, is in six. The model's answers are closer to the release's, for about half a GiB more of the GPU's memory. A GPU that has no room for that, or that would keep too short a context beside it, has the LM head and the embedding in four bits too, and one with less room still has all but a few small matrices in four. `glyd fit` says which it is, and the contexts at which it would be another. A pack made before stays as it was made; `glyd pack` makes one with everything but the experts in six.
+
 ## v0.46.2 — 2026-12-30
 
 - The record that Glyd keeps of a checkpoint it reads where it lies is read only in a folder that Glyd made in its cache, and names a whole path on this computer. Glyd's own records are not downloaded with a model or taken along by a packed copy.
