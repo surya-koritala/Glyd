@@ -4884,7 +4884,7 @@ impl Dyn {
         {
             return Ok(true);
         }
-        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
+        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags_by(&p.pack, p.pack.rows as usize, m)) {
             return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
         }
         let most = if own { rows::EXACT_ROWS } else { m };
@@ -5010,7 +5010,7 @@ impl Dyn {
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
-                Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
+                Ask::Lags => self.skinny.lags_by(&p.pack, p.pack.rows as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
                 Ask::Decoded => !apart && self.decoded_way(p, m)?,
             })

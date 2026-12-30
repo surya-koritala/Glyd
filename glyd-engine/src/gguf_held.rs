@@ -617,9 +617,13 @@ fn table_word(at: usize, k: u32) -> Option<u32> {
     u32::try_from(at / 128).ok().filter(|p| p >> (32 - KIND_BITS) == 0).map(|p| p << KIND_BITS | k)
 }
 
-/// The pack of the row blocks `data` that `table` places.
+/// The types of blocks, a bit each by the kernels' number, that the products of a few rows read (kernels/gguf_rows.cu): Q4_K and Q6_K.
+pub(crate) const FEW_ROWS: u32 = 1 << 2 | 1 << 3;
+
+/// The pack of the row blocks `data` that `table` places; tiers[1] has a bit for each type of block in it.
 fn pack_of(data: Vec<u8>, table: Vec<u8>, rows: usize, cols: usize) -> Packed {
-    let words = Words::Tiered { blocks: 0, block_base: 0, tiers: [crate::fold::GGUF_TAG << 24, 0, 0] };
+    let kinds = table.chunks_exact(4).take(rows / ROWS).fold(0, |a, w| a | 1 << (w[0] & 15));
+    let words = Words::Tiered { blocks: 0, block_base: 0, tiers: [crate::fold::GGUF_TAG << 24, kinds, 0] };
     Packed { data, b1: table, b2: vec![0; BASE_BYTES], words, rows, cols, from: Default::default() }
 }
 

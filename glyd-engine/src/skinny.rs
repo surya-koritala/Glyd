@@ -23,6 +23,12 @@ const INT4: u32 = 6;
 /// The exact four-bit layout (glyd-gpu's INT4H_TAG): Int4's steps and codes, a scale of its own form over the pack's base (tiers[1]).
 const INT4H: u32 = 13;
 
+/// A GGUF file's blocks held as the file has them (`fold::GGUF_TAG`; kernels/gguf_rows.cu): tiers[1] has a bit for each type of block in the matrix.
+const GGUF: u32 = crate::fold::GGUF_TAG;
+
+/// The most rows of one launch of those.
+const GGUF_ROWS: usize = 16;
+
 /// The most rows of a product here: six tiles of 8 (kernels/skinny.cu, `skinnyt6o4`), 16 users with two guessed tokens each.
 pub const MOST_ROWS: usize = 48;
 
@@ -161,6 +167,11 @@ struct Pairs {
     few: Option<[[By<crate::kt::fewpair1l4>; 4]; 2]>,
 }
 
+/// Whether `w` is of a GGUF file's blocks.
+fn of_gguf(w: &Pack) -> bool {
+    matches!(w.words, Words::Tiered { tiers, .. } if tiers[0] >> 24 == GGUF)
+}
+
 /// A matrix as `SkinnyKern::few` launches it: its data, its scales and their base, its rows and columns.
 type FewOf = (u64, u64, u32, i32, i32);
 
@@ -168,6 +179,8 @@ pub struct SkinnyKern {
     // [Loads, Asks][Int4, Int5, Int6]
     x: [[By<crate::kt::skinnyx4>; 3]; 2],
     x4h: [By<crate::kt::skinnyx4h>; 2],
+    /// Up to 8 rows and up to 16 by a GGUF file's blocks.
+    gguf: [By<crate::kt::ggufrows8>; 2],
     // [Int4, Int5, Int4H], with the sums of the two blocks of each row block and their count (`split_blocks` row blocks at most)
     split: [By<crate::kt::skinnys4>; 3],
     // [Int4, Int5, Int6, Int4H][`Tiles`]
@@ -395,7 +408,10 @@ fn wide_shape(rows: usize, cols: usize, sms: i32) -> bool {
 
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
 pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
-    if known {
+    if layout == GGUF {
+        // (a GPU class nobody measured keeps the library's)
+        known
+    } else if known {
         faster(layout, rows, cols, sms)
     } else {
         before && rows >= 2048
@@ -510,6 +526,7 @@ impl SkinnyKern {
                 [dev.by_args::<crate::kt::skinnya4>()?, dev.by_args::<crate::kt::skinnya5>()?, dev.by_args::<crate::kt::skinnya6>()?],
             ],
             x4h: [dev.by_args::<crate::kt::skinnyx4h>()?, dev.by_args::<crate::kt::skinnya4h>()?],
+            gguf: [dev.by_args::<crate::kt::ggufrows8>()?, dev.by_args::<crate::kt::ggufrows16>()?],
             split: [dev.by_args::<crate::kt::skinnys4>()?, dev.by_args::<crate::kt::skinnys5>()?, dev.by_args::<crate::kt::skinnys4h>()?],
             tiles: [
                 tiles!(dev, skinnyt3l4, skinnyt3a4, skinnyt4l4, skinnyt4o4, skinnyt6o4),
@@ -864,11 +881,13 @@ impl SkinnyKern {
 
     /// Whether `w` is a matrix these products take: the Int4, Int5 or Int6 layout (tiered words), rows a multiple of 64, columns of 32.
     pub fn takes(w: &Pack) -> bool {
-        matches!(w.words, Words::Tiered { tiers, .. } if matches!(tiers[0] >> 24, INT4 | INT5 | INT6 | INT4H))
-            && w.rows > 0
-            && w.rows % 64 == 0
-            && w.cols > 0
-            && w.cols % 32 == 0
+        let layout = |tiers: [u32; 3]| match tiers[0] >> 24 {
+            INT4 | INT5 | INT6 | INT4H => true,
+            // (where every block's type is one these read)
+            GGUF => tiers[1] != 0 && tiers[1] & !crate::gguf_held::FEW_ROWS == 0,
+            _ => false,
+        };
+        matches!(w.words, Words::Tiered { tiers, .. } if layout(tiers)) && w.rows > 0 && w.rows % 64 == 0 && w.cols > 0 && w.cols % 32 == 0
     }
 
     /// The most rows the engine gives one of these products: `MOST_ROWS` on a GPU class that was measured, 16 on another (there too `MOST_ROWS` where a development build takes them for every matrix: how such a class is checked).
@@ -883,6 +902,14 @@ impl SkinnyKern {
     /// Whether the products of `m` rows by a matrix of `rows` rows and `cols` columns take longer than the library's though they are the engine's at 1 to 16 rows (`lone_wave`, `few_blocks`).
     pub fn lags(&self, rows: usize, cols: usize, m: usize) -> bool {
         lagging(rows, cols, m, self.sms)
+    }
+
+    /// `lags` of the products by `w`, `whole` the rows of the whole matrix: a GGUF file's blocks are read anew for each 16 rows, where the library's product reads them once.
+    pub fn lags_by(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        if of_gguf(w) {
+            return m > GGUF_ROWS;
+        }
+        self.lags(whole, w.cols as usize, m)
     }
 
     /// Whether the products of 1 to 16 rows on Hopper begin before the launch before them has ended.
@@ -934,6 +961,16 @@ impl SkinnyKern {
         let layout = tiers[0] >> 24;
         if !SkinnyKern::takes(w) || !(1..=MOST_ROWS).contains(&m) || x % 4 != 0 || r0 % 64 != 0 || r1 % 64 != 0 || r0 >= r1 || r1 > w.rows as usize {
             return err(format!("a skinny product of {m} rows over rows {r0} to {r1} of {} x {} of layout {layout}: the Int4, Int5 or Int6 layout (rows in 64s, columns in 32s), 1 to {MOST_ROWS} rows and 4-byte aligned x are wanted", w.rows, w.cols));
+        }
+        if layout == GGUF {
+            // (a row block's place in the data is in its word; more rows than a launch takes, a launch for each 16: a row's bits are its own)
+            let (table, n, own) = (blocks + 4 * (r0 / 64) as u64, ((r1 - r0) / 64) as u32, if wide { 4 } else { 2 });
+            for at in (0..m).step_by(GGUF_ROWS) {
+                let rows = GGUF_ROWS.min(m - at);
+                let (x, y) = (x + (at * w.cols as usize * 2) as u64, y + (own * (at * w.rows as usize + r0)) as u64);
+                launch!(self.gguf[(rows > 8) as usize], [n, 1, 1], [256, 1, 1], s; w.data, table, x, y, w.rows as i32, w.cols as i32, rows as i32, wide as i32)?;
+            }
+            return Ok(());
         }
         // (kernels/skinny.cu: a block of 64 rows is ks steps of SB bytes and ks / 2 words of 128 bytes)
         let (sb, ks, b0, n) = (step_bytes(layout), (w.cols / 16) as u64, (r0 / 64) as u64, (r1 - r0) / 64);
