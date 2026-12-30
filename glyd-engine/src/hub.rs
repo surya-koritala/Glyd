@@ -1365,6 +1365,10 @@ pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
         .files
         .iter()
         .filter(|e| {
+            // (what Glyd writes beside a model it made in another form is no file of a model)
+            if crate::records::is_one(&e.path) {
+                return false;
+            }
             let top = !e.path.contains('/');
             let weight = e.path.ends_with(".safetensors")
                 && Some(e.path.as_str()) != copy
@@ -2130,6 +2134,10 @@ pub(crate) mod tests {
             license: Default::default(),
             gated: None,
         };
+        // (the records Glyd writes beside a model it made in another form are no files of a model, wherever a repo has them)
+        let marked =
+            remote(&["config.json", "gguf-source.json", "quantized-source.json", "Quantized-Native.json", "draft/gguf-source.json", "model.safetensors"]);
+        assert_eq!(wanted(&marked).into_iter().map(|e| e.path).collect::<Vec<_>>(), ["config.json", "model.safetensors"]);
         let twice = remote(&["config.json", "model-00001-of-000001.safetensors", "model.safetensors", "model.safetensors.index.json"]);
         assert_eq!(second_copy(&twice), Some("model.safetensors"));
         let read: Vec<String> = shards(&twice, None, &|_| true).unwrap().iter().map(|e| e.path.clone()).collect();

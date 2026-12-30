@@ -265,7 +265,7 @@ fn write_merged(base: &Path, out: &Path, a: &Adapter) -> Result<()> {
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(base))?;
     for e in io(std::fs::read_dir(base))?.flatten() {
         let p = e.path();
-        if p.is_file() && p.extension().is_none_or(|x| x != "safetensors") {
+        if p.is_file() && p.extension().is_none_or(|x| x != "safetensors") && !crate::records::is_one(&e.file_name().to_string_lossy()) {
             io(std::fs::copy(&p, out.join(e.file_name())))?;
         }
     }
