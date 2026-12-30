@@ -5671,6 +5671,30 @@ pub fn stop(a: &Args) -> i32 {
     }
 }
 
+/// The service of this account asked something of its models (`glyd tune`): its answer, or None where it does not run or refuses.
+fn asked(a: &Args, method: &str, path: &str, body: Option<&str>, wait: Duration) -> Option<serde_json::Value> {
+    let (port, secret) = (port_of(a).ok()?, read_secret()?);
+    let auth = body.map(|b| control_auth(&secret, port, method, path, b, now_secs()));
+    let sent = send_proved(("127.0.0.1", port), &secret, Role::Service, method, path, body, service_key(a).as_deref(), auth.as_deref(), wait);
+    sent.ok().filter(|(code, _)| *code == 200).and_then(|(_, b)| serde_json::from_str(&b).ok())
+}
+
+/// The idle models that this account's service holds on the card, unloaded: their names, for `bring_back`. A request that names one meanwhile loads it again, as ever.
+pub(crate) fn make_way(a: &Args) -> Vec<String> {
+    let Some(v) = asked(a, "GET", "/v1/glyd/service", None, Duration::from_secs(3)) else { return Vec::new() };
+    let idle = v["models"].as_array().into_iter().flatten().filter(|m| m["in_flight"].as_u64() == Some(0)).filter_map(|m| m["model"].as_str());
+    let unload =
+        |m: &&str| asked(a, "POST", "/v1/glyd/unload", Some(&serde_json::json!({"model": m, "name": m}).to_string()), Duration::from_secs(60)).is_some();
+    idle.filter(unload).map(str::to_string).collect()
+}
+
+/// The models `make_way` unloaded, loaded again.
+pub(crate) fn bring_back(a: &Args, models: &[String]) {
+    for m in models {
+        let _ = asked(a, "POST", "/v1/glyd/load", Some(&serde_json::json!({"model": m}).to_string()), Duration::from_secs(1800));
+    }
+}
+
 /// The port `glyd serve` answers on where `--port` does not say another: its own default (the KV files' routes are a model server's, not the service's).
 const SERVE_PORT: u16 = 8000;
 

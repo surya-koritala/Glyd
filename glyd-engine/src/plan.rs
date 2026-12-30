@@ -3794,6 +3794,33 @@ pub fn recall_in(root: &std::path::Path, model: &str, level: &str, gpu: &str) ->
     serde_json::from_str(&std::fs::read_to_string(memo_file(root, model, level, gpu)).ok()?).ok()
 }
 
+/// How long the start took that has just ended, kept with the plan that loaded (`watch_in`'s), for `glyd tune` to say how long its starts will take.
+pub fn note_start(seconds: f64) {
+    note("start_s", serde_json::json!((seconds * 10.0).round() / 10.0));
+}
+
+/// The folder `files` the start's model was read from, kept beside it.
+pub(crate) fn note_files(files: &str) {
+    note("files", files.into());
+}
+
+/// The folder of the last start of `model` at `level` on the GPU `gpu` (`note_files`).
+pub(crate) fn last_files(model: &str, level: &str, gpu: &str) -> Option<String> {
+    Some(recall_in(&crate::store::cache_root(), model, level, gpu)?["files"].as_str()?.to_string())
+}
+
+fn note(key: &str, value: serde_json::Value) {
+    let Some(file) = WATCH.lock().ok().and_then(|g| g.as_ref().map(|w| w.file.clone())) else { return };
+    let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
+    v[key] = value;
+    let _ = std::fs::write(&file, v.to_string());
+}
+
+/// How long the last start of `model` at `level` on the GPU `gpu` took here, in seconds (`note_start`).
+pub fn last_start(model: &str, level: &str, gpu: &str) -> Option<f64> {
+    recall_in(&crate::store::cache_root(), model, level, gpu)?["start_s"].as_f64()
+}
+
 /// The bytes of a GPU's free memory to plan as already taken, from what the last load of `model` at `level` on `gpu` took beyond its plan (`LoadPlan::report`'s
 /// `gpu_used_bytes` over `planned_gpu_used_bytes`): the planner's calibration on this machine, at most 1 GiB (a load that took far more met another program
 /// at the same time) and none where the load said nothing of the GPU's memory.
@@ -4066,6 +4093,17 @@ pub fn observe(prompt: usize, first_s: f64, made: usize, decode_s: f64) {
     if let Some(w) = WATCH.lock().ok().as_ref().and_then(|g| g.as_ref()) {
         keep(w, prompt, first_s, made, decode_s);
     }
+}
+
+/// Replies of one person that `glyd tune` timed with the setup `a` (`glyd fit`'s words for it), at `speeds` tokens a second, kept with the setup's plan as a run's own are: a server
+/// of several places keeps none.
+pub(crate) fn tried(a: &crate::args::Args, speeds: &[f64]) {
+    // (a short question and as long a reply as `tune` asks for)
+    const ASKED: (usize, usize) = (64, 256);
+    let Ok(f) = planned(a) else { return };
+    let Some(lp) = f.plan.chosen.and_then(|c| c.load) else { return };
+    let Some(w) = watch_of(&crate::store::cache_root(), &f.model, &lp, f.shape, f.machine) else { return };
+    speeds.iter().filter(|x| **x > 0.0).for_each(|x| keep(&w, ASKED.0, 0.0, ASKED.1, (ASKED.1 - 1) as f64 / x));
 }
 
 /// `observe` against the plan of `w`.
@@ -5327,6 +5365,10 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
     if let Some(l) = &launch {
         s += &l.text();
+        // (the plan reckons; the settings that are fastest are found by trying them, on the computer itself)
+        if l.serve.is_some() && a.flag("machine").is_none() {
+            s += &format!("  to find the fastest settings by trying them here: glyd tune {}\n", shell_word(&given));
+        }
     }
     s += &host_text(p, &f.machine, f.margin);
     if let Some((need, programs)) = f.programs(a) {

@@ -55,6 +55,8 @@ model, that the context has room for an agent, and that the model calls a tool i
 command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the last line's request is the only one the model answers. With the
 background service that request loads the model.
 
+It has been run for each of the eight tools against a small LFM model on Linux ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/rtxa6000-connect-check-2026-12-30)).
+
 ## Containers
 
 A container on Linux reaches a server on this computer only from the host's network (`docker run --network=host ...`). Docker

@@ -1258,6 +1258,37 @@ Flags:
 .br
 \-\-z X: with \-\-compare, the deviations of the spread that are noise (3)
 .TP
+.B glyd tune MODEL[:LEVEL]
+The settings that are fastest for a model here, found by trying them.
+.br
+Serves the model with drafting and without, at the chat lengths that suit this computer, times each twice in turns, and offers the fastest that keeps the quality, the chat length and the places you have. It asks before it writes anything, and writes the model's own section of the config file. Another level is never offered. glyd fit reckons; this measures, so it takes the graphics card for a few minutes: the background service's idle models make way and are loaded again.
+.br
+Flags:
+.br
+\-\-config FILE
+.br
+\-\-context N
+.br
+\-\-devices LIST
+.br
+\-\-host\-memory GIB
+.br
+\-\-json
+.br
+\-\-no\-draft
+.br
+\-\-offline
+.br
+\-\-users N
+.br
+\-\-yes
+.br
+\-\-for WHAT: what is timed: chat, one person's replies; code, a coding agent's long prompts and edits; many, \-\-users N people at once (chat)
+.br
+\-\-minutes N: about how long it may take (4); the last setups are left out where the time is short
+.br
+\-\-undo: put the model's section of the config file back as it was before
+.TP
 .B glyd batch MODEL[:LEVEL] IN OUT
 Run a file of requests in OpenAI's batch format and write their answers to a file.
 .br
@@ -1877,7 +1908,7 @@ experimental, with a group of machines (\-\-group\-leader; fit: with \-\-collect
 the most seconds the whole of an answer of a stated length may take to write, whatever its length (see \-\-min\-read\-rate); 0: no ceiling
 .TP
 .B \-\-yes
-take the steps a level that does not load as asked needs, without asking
+take the steps a level that does not load as asked needs, without asking; for glyd tune, write the best it finds
 .SH EXIT STATUS
 .TP
 .B 0
