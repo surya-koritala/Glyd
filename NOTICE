@@ -43,8 +43,8 @@ vllm/model_executor/layers/mamba/ops/ssd_combined.py, ssd_chunk_state.py, ssd_st
 taken and what was changed.
 
 The Hopper kernels in glyd-engine/kernels/dense_hopper.cu (the products of a prompt's many rows and of a step's few by a whole matrix) are written after the dense product of humming (humming-kernels
-0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the head
-of that file says what was taken and what was changed.
+0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the order in which the
+blocks of a longer pass take its tiles is that of include/humming/scheduler.cuh there; the head of that file says what was taken and what was changed.
 
 The products of a step's 17 to 128 rows by a whole matrix on Hopper GPUs, glyd-engine/kernels/step_hopper.cu, are written after humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
 include/humming/kernel/humming.cuh, include/humming/mma/wgmma.cuh and src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0): tiles of as many rows as the pass needs, two blocks a processor, and
@@ -110,6 +110,12 @@ The rules by which a text diffusion model fills a block of tokens, glyd-engine/s
 drawn at a temperature and what counts as confidence there follow vLLM (Apache License 2.0; Copyright contributors to the vLLM project). The placing of a layer's experts and their copies on several GPUs,
 glyd-engine/src/dynamic/wide.rs, follows vLLM (vllm/distributed/eplb/policy/default.py; Apache License 2.0; Copyright contributors to the vLLM project) and SGLang
 (python/sglang/srt/eplb/eplb_algorithms/deepseek.py; Apache License 2.0; Copyright the SGLang team), whose rule is EPLB's (https://github.com/deepseek-ai/EPLB; MIT License, Copyright (c) 2025 DeepSeek).
+
+The choice of the experts that a block of tokens shares, `moe_block_choice` in glyd-engine/kernels/moe.cu, and the reading of an LLaDA2 config in glyd-engine/src/runtime/describe.rs follow SGLang
+(python/sglang/srt/models/llada2.py and python/sglang/srt/dllm/config.py; Apache License 2.0; Copyright 2023-2026 SGLang Team).
+
+The clips of sound that a request sends are decoded by Symphonia 0.6.1 (the symphonia crates; https://github.com/pdeljanov/Symphonia; Mozilla Public License 2.0; its source as used, unchanged, is on
+crates.io under those names and that version) and by the crate opus-decoder 0.1.1 (crates.io; MIT License or Apache License 2.0).
 
 The file glyd-hip-runtime-*.tar.gz of a release that has kernels for AMD GPUs holds AMD's HIP runtime, unchanged, from AMD's own packages, and the libraries it needs (scripts/hip_runtime.sh makes it). LICENSES.txt inside
 it has each one's licence in full: libamdhip64 and librocprofiler-register (MIT License, Copyright (c) Advanced Micro Devices, Inc.), libhsa-runtime64 (University of Illinois/NCSA Open Source License,

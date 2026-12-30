@@ -7,7 +7,7 @@
 use super::choice::Way;
 use super::pieces::Mode;
 use super::{fuse, prof, rows, Dyn, Op, Part, Slot};
-use crate::aside::{asked, Aside, Place, ROWS};
+use crate::aside::{asked, rows as most_rows, Aside, Place};
 use crate::ffi::{Lib, Result};
 use crate::gpu_ops::GpuOps;
 use crate::kern35::Mat;
@@ -15,19 +15,13 @@ use crate::skinny::SkinnyKern;
 use crate::weights::PackBuf;
 
 /// Whether a kernel may be launched on the second stream: it has room there for what it adds up in memory, and none of its blocks waits for others that may not have a processor yet, as those of `Way::Step` do.
+/// A shared expert of up to 64 rows has the tile whose blocks wait for none (`Dyn::keeps_the_tile`); of more, a large one's products are `Way::Step`'s and stay on the engine's own stream, a small one's the library's.
 pub(super) fn stands_aside(way: Way) -> bool {
     match way {
         Way::First | Way::Whole | Way::Tile | Way::Few | Way::Sixteens | Way::Library => true,
         Way::Step | Way::Many | Way::Decoded => false,
     }
 }
-
-/// Whether a pass of `n` rows may have launches on the second stream. More rows than these have tiles whose blocks wait for one another (`dense_hopper::fed_take`) for a shared expert's products too, which so
-/// never meet the experts' there; at so few it has the tile of 64 rows, whose blocks wait for none (`Dyn::keeps_the_tile`).
-pub(super) fn few_enough(n: usize) -> bool {
-    (1..=ROWS).contains(&n)
-}
-const _: () = assert!(ROWS < crate::dense_hopper::FROM, "the tiles that a thread feeds would be asked for beside a second stream");
 
 /// Whether the kernels of `way` are launched to begin before the launch before them has ended (`skinny::Begins`), where the engine has them do so.
 fn begins_early(way: Way) -> bool {
@@ -73,8 +67,9 @@ pub(super) fn made(lib: &Lib, skinny: &SkinnyKern, parts: &[Option<&Part>], hopp
         return Ok(None);
     }
     let mut room = 0;
+    let most = most_rows(crate::tune!("GLYD_ENGINE_ASIDE_ROWS").as_deref());
     for (twelve, o, k) in shapes {
-        for m in 1..=ROWS.min(chunk) as i64 {
+        for m in 1..=most.min(chunk) as i64 {
             room = room.max(lib.linear_workspace(twelve, o, k, m)?);
         }
     }
@@ -95,9 +90,9 @@ pub(super) struct Small<'a> {
 impl Dyn {
     /// The second stream for launches of `n` rows of `place`, products by `packs` among them, where this pass has it: each product by the kernel that it has on the engine's own stream.
     pub(super) fn aside_of(&self, place: Place, packs: &[&PackBuf], n: usize) -> Option<&Aside> {
-        let a = self.aside.as_ref().filter(|a| a.has(place))?;
+        let a = self.aside.as_ref().filter(|a| a.has(place) && a.takes(n))?;
         // (a pass of pieces is one of many rows, and a calibration reads every product's input)
-        if !few_enough(n) || self.even_sums() || self.pmode.get() != Mode::Eager || crate::calibrate::reading() {
+        if self.even_sums() || self.pmode.get() != Mode::Eager || crate::calibrate::reading() {
             return None;
         }
         #[cfg(feature = "dev")]

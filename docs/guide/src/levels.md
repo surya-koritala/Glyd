@@ -88,6 +88,22 @@ how much each weight does.
   written for this. `--texts FILE` gives others: a JSON list of lists of the model's token ids. More text reaches more of a model's experts.
 - `glyd.json` in the pack records the calibration: the texts' tokens, the matrices rounded so, and their error beside the nearest codes'.
 
+`--parts TABLE` says the level of each kind of part, with or without `--calibrate`:
+
+```bash
+glyd pack Qwen/Qwen4-35B-A3B OUT --level wren --parts mlp=wren,rest=kestrel --calibrate
+```
+
+The table has a `KIND=LEVEL` for each kind that is named, with commas between them: `shared` (a shared expert), `mlp` (the feed-forwards),
+`attention`, `recurrent` (the linear attention and other recurrent layers), `embedding`, `head`, and `rest`, everything the others leave, which
+is always needed. A model's routed experts are at `--level`. The line above keeps the experts in four bits a weight and everything else in six:
+a larger pack than plain wren, in which the matrices that every token goes through lose less. The pack says its table in `glyd.json`, and `run`
+and `serve` read it from there.
+
+A kind of part can be at penguin too, which keeps the release's own values: `--parts mlp=wren,rest=penguin`. The pack holds those matrices in
+16 bits, and `run` and `serve` pack them without loss as the model loads, so the pack is larger on the disk than on the GPU and takes longer to
+load.
+
 How close such a pack is to the release is measured as any level's is ([below](#what-each-costs)): make its card before you rely on it.
 
 ## What lossless means

@@ -56,7 +56,7 @@ because the experts that miss the GPU's cache run on it.
 
 - Chat: `http://127.0.0.1:8080`. OpenAI API at `http://127.0.0.1:8080/v1` (any key, any model name), Anthropic API at `/v1/messages`.
 - Context up to 262,144 tokens; the scripts' default is 32,768 (`--context 65536` for more; with the scripts, `GLYD_CTX=65536 tools/serve.sh`).
-- 4 requests at once by default (`--users N`, 1 to 64, as many as the card's memory holds; with the scripts, `GLYD_USERS=N`).
+- 4 requests at once by default (`--users N`, 1 to 128, as many as the card's memory holds; with the scripts, `GLYD_USERS=N`).
 - Two NVIDIA cards: `glyd serve` runs this model's packs on one card. `GLYD_GPUS=0,1 tools/serve.sh` cuts the layers over two, each card
   holding its layers and a cache of their experts, through the earlier server (`glyd-engine qwenserve --gpus 0,1`), which answers one
   request at a time. `GLYD_GPUS=1` runs on the second card alone.

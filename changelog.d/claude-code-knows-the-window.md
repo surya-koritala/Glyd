@@ -1,1 +1,0 @@
-- `glyd connect claude`: the lines give Claude Code the context the server runs with (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`), where it takes a model it does not know for one of 1M tokens.

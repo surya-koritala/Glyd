@@ -8,6 +8,10 @@
 //! The pool is a fixed number of copies made at load (`count`), so what the cache holds is known before the first request; the least recently used is written over.
 //! A copy is kept with the block (group 0's) that held its name when it was made: if that block has gone and another holds the name now, the copy is another run's and
 //! is not given with that run's blocks (`fresh`).
+//!
+//! A place near the end of each question is kept beside the boundaries (`ModelStep::keep_question`). A template leaves the reasoning of an answered question out of the next
+//! prompt, so that prompt goes on from the end of the last question and no later; an agent's work on a question passes more boundaries than the pool has copies. So
+//! the copies at questions' ends are written over by one another, once they are half of the pool, and never by a boundary's.
 
 use crate::dev::Buf;
 use crate::ffi::Result;
@@ -50,6 +54,8 @@ pub(crate) struct Lru {
     /// Group 0's block that held the name when the copy was made.
     blocks: Vec<u32>,
     used: Vec<u64>,
+    /// Whether each copy is of a question's end.
+    ends: Vec<bool>,
     /// Whether the host tier has each copy, with the block it ends (src/dynamic/kvhost.rs).
     sent: Vec<std::cell::Cell<bool>>,
     tick: u64,
@@ -57,7 +63,7 @@ pub(crate) struct Lru {
 
 impl Lru {
     pub(crate) fn new(n: usize) -> Lru {
-        Lru { keys: vec![0; n], blocks: vec![0; n], used: vec![0; n], sent: vec![Default::default(); n], tick: 0 }
+        Lru { keys: vec![0; n], blocks: vec![0; n], used: vec![0; n], ends: vec![false; n], sent: vec![Default::default(); n], tick: 0 }
     }
 
     /// The copy that holds `key`'s states, made when `block` held its name (and so still that run's).
@@ -66,27 +72,36 @@ impl Lru {
     }
 
     /// The copy to write `key`'s states into, made while `block` holds the name: None where a copy of this run's is kept already (the first stays); else a copy that
-    /// held the name for another block (another run's, gone), an empty one, or the least recently used.
-    pub(crate) fn place(&mut self, key: u128, block: u32) -> Option<usize> {
+    /// held the name for another block (another run's, gone), an empty one, or the least recently used of its kind (`next_for`). `end`: the states are a question's end.
+    pub(crate) fn place(&mut self, key: u128, block: u32, end: bool) -> Option<usize> {
         if key == 0 || self.keys.is_empty() || self.find(key, block).is_some() {
             return None;
         }
-        let i = self.next_for(key)?;
-        (self.keys[i], self.blocks[i]) = (key, block);
+        let i = self.next_for(key, end)?;
+        (self.keys[i], self.blocks[i], self.ends[i]) = (key, block, end);
         self.sent[i].set(false);
         self.touch(i);
         Some(i)
     }
 
-    /// The copy that one for `key` is written over (`place`).
-    fn next_for(&self, key: u128) -> Option<usize> {
+    /// The copy that one for `key` is written over (`place`): one of the name's, a free one, or the least recently used, of the questions' ends where `end` and they are
+    /// half of the pool already, else of the boundaries'.
+    fn next_for(&self, key: u128, end: bool) -> Option<usize> {
         let held = |key: u128| self.keys.iter().position(|&k| k == key);
-        held(key).or_else(|| held(0)).or_else(|| (0..self.keys.len()).min_by_key(|&i| self.used[i]))
+        let of = end && self.ends.iter().filter(|&&e| e).count() >= (self.keys.len() / 2).max(1);
+        let oldest = |of: bool| (0..self.keys.len()).filter(|&i| self.ends[i] == of).min_by_key(|&i| self.used[i]);
+        held(key).or_else(|| held(0)).or_else(|| oldest(of)).or_else(|| oldest(!of))
+    }
+
+    /// The copy at `i` is of a question's end too, where the questions have a copy left to take; used now either way.
+    pub(crate) fn ends(&mut self, i: usize) {
+        self.ends[i] |= self.ends.iter().filter(|&&e| e).count() < (self.keys.len() / 2).max(1);
+        self.touch(i);
     }
 
     /// The name whose copy one for `key` would be written over, where the host does not have it.
-    pub(crate) fn leaves(&self, key: u128) -> Option<u128> {
-        self.next_for(key).filter(|&i| !self.sent[i].get()).map(|i| self.keys[i]).filter(|&k| k != 0 && k != key)
+    pub(crate) fn leaves(&self, key: u128, end: bool) -> Option<u128> {
+        self.next_for(key, end).filter(|&i| !self.sent[i].get()).map(|i| self.keys[i]).filter(|&k| k != 0 && k != key)
     }
 
     /// The names of the copies the host does not have, the next to be written over first.
@@ -108,12 +123,12 @@ impl Lru {
             self.touch(i);
             return Some(i);
         }
-        self.place(key, block)
+        self.place(key, block, false)
     }
 
     /// Copy `i` holds no one's states: what `place` gave it for did not all come (a copy that failed).
     pub(crate) fn let_go(&mut self, i: usize) {
-        (self.keys[i], self.blocks[i], self.used[i]) = (0, 0, 0);
+        (self.keys[i], self.blocks[i], self.used[i], self.ends[i]) = (0, 0, 0, false);
         self.sent[i].set(false);
     }
 
@@ -153,15 +168,14 @@ pub(crate) fn copies(n: usize, bytes: &[usize]) -> Result<Vec<Vec<Buf>>> {
     Ok((0..n).map(|_| parts.by_ref().take(bytes.len()).collect()).collect())
 }
 
-/// The longest start of a prompt whose full blocks are named `keys` (in order) that a step can go on from with kept states: the most tokens j * `block`, a multiple of
-/// `every`, such that the states after block j - 1 are kept (`kept(j)`) and the attention layers' blocks the step there reads are held by name (`fit(j)`, the blocks
-/// `Pages::fit` finds among the first j names, is j). 0: none.
+/// The longest start of a prompt whose full blocks are named `keys` (in order) that a step can go on from with kept states: the most tokens j * `block`, at a
+/// boundary or a question's end, such that the states after block j - 1 are kept (`kept(j)`) and the attention layers' blocks the step there reads are held by name
+/// (`fit(j)`, the blocks `Pages::fit` finds among the first j names, is j). 0: none, or no states are kept (`every` 0).
 pub(crate) fn hit(keys: &[u128], every: usize, block: usize, kept: impl Fn(usize) -> bool, fit: impl Fn(usize) -> usize) -> usize {
     if every == 0 || every % block != 0 {
         return 0;
     }
-    let per = every / block;
-    (1..=keys.len() / per).rev().map(|k| k * per).find(|&j| kept(j) && fit(j) == j).map_or(0, |j| j * block)
+    (1..=keys.len()).rev().find(|&j| kept(j) && fit(j) == j).map_or(0, |j| j * block)
 }
 
 #[cfg(test)]
@@ -183,17 +197,17 @@ mod tests {
     #[test]
     fn copies_are_kept_by_name_and_block_the_oldest_written_over() {
         let mut l = Lru::new(2);
-        assert_eq!(l.place(0, 5), None);
-        let a = l.place(11, 5).unwrap();
+        assert_eq!(l.place(0, 5, false), None);
+        let a = l.place(11, 5, false).unwrap();
         assert_eq!(l.find(11, 5), Some(a));
-        assert_eq!(l.place(11, 5), None, "the first copy of the run stays");
+        assert_eq!(l.place(11, 5, false), None, "the first copy of the run stays");
         assert_eq!(l.find(11, 6), None, "another block holds the name: not this run's");
-        assert_eq!(l.place(11, 6), Some(a), "the gone run's copy is written over");
+        assert_eq!(l.place(11, 6, false), Some(a), "the gone run's copy is written over");
         assert_eq!(l.find(11, 5), None);
-        let b = l.place(22, 7).unwrap();
+        let b = l.place(22, 7, false).unwrap();
         assert_ne!(a, b);
         l.touch(a);
-        let c = l.place(33, 8).unwrap();
+        let c = l.place(33, 8, false).unwrap();
         assert_eq!(c, b, "the least recently used is written over");
         assert_eq!((l.find(22, 7), l.find(11, 6), l.find(33, 8)), (None, Some(a), Some(c)));
     }
@@ -203,10 +217,10 @@ mod tests {
     #[test]
     fn a_block_that_comes_back_to_its_place_has_its_states_written_again() {
         let mut l = Lru::new(2);
-        let (a, b) = (l.place(11, 5).unwrap(), l.place(22, 7).unwrap());
-        assert_eq!(l.place(11, 5), None, "the step's own rule: the first copy of a run stays");
+        let (a, b) = (l.place(11, 5, false).unwrap(), l.place(22, 7, false).unwrap());
+        assert_eq!(l.place(11, 5, false), None, "the step's own rule: the first copy of a run stays");
         assert_eq!(l.renew(11, 5), Some(a));
-        assert_eq!(l.place(33, 8), Some(b), "the one written again is the newest");
+        assert_eq!(l.place(33, 8, false), Some(b), "the one written again is the newest");
         assert_eq!((l.renew(11, 6), l.find(11, 5), l.find(11, 6)), (Some(a), None, Some(a)));
         assert_eq!((l.renew(0, 5), Lru::new(0).renew(11, 5)), (None, None));
     }
@@ -215,10 +229,10 @@ mod tests {
     #[test]
     fn a_copy_that_was_not_filled_is_no_ones() {
         let mut l = Lru::new(2);
-        let (a, b) = (l.place(11, 5).unwrap(), l.place(22, 7).unwrap());
+        let (a, b) = (l.place(11, 5, false).unwrap(), l.place(22, 7, false).unwrap());
         l.let_go(b);
         assert_eq!((l.find(22, 7), l.find(11, 5)), (None, Some(a)));
-        assert_eq!(l.place(22, 7), Some(b), "asked again, it is filled again");
+        assert_eq!(l.place(22, 7, false), Some(b), "asked again, it is filled again");
     }
 
     /// The copies the host has yet to be sent are told the next to be written over first, and the one a new copy would be written over is told until it is sent; a copy
@@ -226,15 +240,19 @@ mod tests {
     #[test]
     fn a_copy_the_host_does_not_have_is_told_before_it_is_written_over() {
         let mut l = Lru::new(2);
-        assert_eq!((l.leaves(11), l.unsent()), (None, vec![]));
-        let (a, b) = (l.place(11, 5).unwrap(), l.place(22, 7).unwrap());
+        assert_eq!((l.leaves(11, false), l.unsent()), (None, vec![]));
+        let (a, b) = (l.place(11, 5, false).unwrap(), l.place(22, 7, false).unwrap());
         l.touch(a);
-        assert_eq!((l.unsent(), l.leaves(33), l.leaves(22)), (vec![22, 11], Some(22), None), "one's own copy is not another's to lose");
+        assert_eq!((l.unsent(), l.leaves(33, false), l.leaves(22, false)), (vec![22, 11], Some(22), None), "one's own copy is not another's to lose");
         l.sent(b);
-        assert_eq!((l.unsent(), l.leaves(33)), (vec![11], None));
-        assert_eq!((l.place(33, 8), l.unsent(), l.leaves(44)), (Some(b), vec![11, 33], Some(11)));
+        assert_eq!((l.unsent(), l.leaves(33, false)), (vec![11], None));
+        assert_eq!((l.place(33, 8, false), l.unsent(), l.leaves(44, false)), (Some(b), vec![11, 33], Some(11)));
         l.let_go(a);
-        assert_eq!((l.unsent(), l.leaves(44), Lru::new(0).leaves(11)), (vec![33], None, None), "a free copy is written before any is written over");
+        assert_eq!(
+            (l.unsent(), l.leaves(44, false), Lru::new(0).leaves(11, false)),
+            (vec![33], None, None),
+            "a free copy is written before any is written over"
+        );
     }
 
     /// The newest boundary of the start whose states are kept and whose blocks are held; not one past what is held, nor one whose states are not kept.
@@ -248,5 +266,34 @@ mod tests {
         assert_eq!(hit(&keys, 32, 16, |_| false, |j| j), 0);
         assert_eq!(hit(&keys[..3], 32, 16, kept, |j| j), 2 * 16);
         assert_eq!(hit(&keys, 0, 16, kept, |j| j), 0);
+        // (a question that ended after 7 blocks, past the last boundary held)
+        assert_eq!(hit(&keys, 32, 16, |j| j == 7 || j == 4, |j| j), 7 * 16);
+    }
+
+    /// The end of a question stays through any number of boundaries after it; the questions' own copies are half of the pool at most, the newest of them; a boundary that
+    /// is a question's end is kept as one.
+    #[test]
+    fn a_questions_end_outlives_the_boundaries_after_it() {
+        for n in [2, 3, 16] {
+            let mut l = Lru::new(n);
+            l.place(1, 1, true).unwrap();
+            for k in 100..200 {
+                l.place(k, k as u32, false).unwrap();
+            }
+            assert!(l.find(1, 1).is_some() && l.find(199, 199).is_some(), "of {n}");
+            for k in 2..40 {
+                l.place(k, k as u32, true).unwrap();
+            }
+            let held = (1..40).filter(|&k| l.find(k, k as u32).is_some()).collect::<Vec<u128>>();
+            assert_eq!(held, (40 - (n as u128 / 2).max(1)..40).collect::<Vec<_>>(), "of {n}");
+            assert!(l.find(199, 199).is_some(), "a boundary's copy is left");
+        }
+        let mut l = Lru::new(4);
+        let i = l.place(7, 7, false).unwrap();
+        l.ends(i);
+        for k in 100..120 {
+            l.place(k, k as u32, false).unwrap();
+        }
+        assert_eq!(l.find(7, 7), Some(i));
     }
 }

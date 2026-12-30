@@ -532,11 +532,16 @@ impl Kernel {
                 return crate::early::launch(self.0 as usize, early, stream, &mut |early, s| once(early, s, args));
             }
             let r = once(early, stream, args);
-            // (a development build names the kernel and its launch where it fails)
+            // (a development build names the kernel and its launch where it fails, and what the kernel may take beside it: a launch of more is refused as an invalid argument)
             if cfg!(feature = "dev") {
                 if let Err(e) = r {
                     let name = kernel_name(self.0 as usize);
-                    return Err(crate::ffi::Error(format!("{} ({name}: grid {grid:?}, block {block:?}, smem {smem})", e.msg)));
+                    // SAFETY: a function of the loaded module.
+                    let [threads, most] = unsafe { D::limits(self.0) }.unwrap_or_default();
+                    return Err(crate::ffi::Error(format!(
+                        "{} ({name}: grid {grid:?}, block {block:?}, smem {smem}; a block of it may have {threads} threads and {most} bytes)",
+                        e.msg
+                    )));
                 }
             }
             r

@@ -120,7 +120,11 @@ pub(super) struct Follows {
     first: Option<First>,
     read: Option<Vec<(u32, Said)>>,
     draws: Draws,
-    /// Whether a pass is given its tokens' embeddings and nothing the host stages for the model's own operations (`Dyn::embed_head`): where all of a head's passes are queued.
+    /// When the next passes, of one sequence, make no further guess (`ModelStep::follow_until`).
+    pub(super) until: Option<crate::draft::Halt>,
+    /// The LM head's first rows, by which one sequence's guesses are chosen (`Short`); None: by all of them.
+    pub(super) short: Option<Short>,
+    /// Whether a pass is given its tokens' embeddings and nothing the host stages for the model's own operations (`Dyn::embed_head`): every head's but one whose pass is a block. A development build's GLYD_ENGINE_HEAD_BARE=0: as the model's own pass, for the times before and after.
     pub(super) bare: bool,
     /// Where a brief pass's other rows end (`last_keys`; None: every pass runs its rows whole), and the brief pass that runs now.
     last_keys: Option<(usize, usize)>,
@@ -186,6 +190,56 @@ pub(super) fn made(h: &ModelDesc, rows: usize, deep: usize, users: usize) -> usi
     own + super::behind::made(rows.max(pass), deep) + super::drawn::made(h, rows, deep, users)
 }
 
+/// The first rows of the model's LM head, by which a draft head chooses the guesses of one sequence: a vocabulary's ids stand in the order in which its tokenizer made its pieces, the commonest first, so that
+/// most of a text is of them, and a product of a few of the rows takes that much less time. A guess is the model's own choice or it is not kept, whichever rows it was chosen among, and the chance it has here is
+/// mended by what is kept, as any is (`draft::Sure`). A text that has many others is guessed by the whole head while it does (`Turn::MOST`).
+pub(super) struct Short {
+    pub(super) mat: super::Mat,
+    pub(super) turn: Turn,
+}
+
+/// Whether the passes that run are by the first `rows` rows of the head (`Short`).
+pub(super) struct Turn {
+    pub(super) rows: usize,
+    /// The share of the reply's last tokens that are not among the rows, and whether the pass that runs is by these rows.
+    out: std::cell::Cell<f32>,
+    pub(super) on: std::cell::Cell<bool>,
+}
+
+impl Short {
+    /// The rows of a head that are worth a choice among fewer: the product of a smaller one is a small part of a pass.
+    const FROM: usize = 1 << 17;
+
+    /// The part of the rows a choice is among: a third where the time and the replies were read, by a head of the model's `streams` on a whole Ada GPU of 142 processors that has no kernel tile of its own (code 89);
+    /// 0, all of them, on every other GPU and for every other head.
+    fn part(code: i64, sms: i32, streams: bool) -> usize {
+        if streams && code == 89 && sms == 142 {
+            3
+        } else {
+            0
+        }
+    }
+
+    /// How many of a head's `rows` rows, a `part`th of them in whole blocks of 64 and of the 8 logits a chance is made of; None: all.
+    fn rows_of(rows: usize, part: usize) -> Option<usize> {
+        (rows >= Self::FROM && part > 1).then(|| (rows / part).next_multiple_of(64))
+    }
+}
+
+impl Turn {
+    /// The most tokens in one of a text guessed by these rows that are not among them. One is a guess lost, a few rounds in a hundred of a round's gain each; the whole head's passes make every round longer.
+    const MOST: f32 = 0.1;
+
+    /// How many tokens back the share goes, about.
+    const BACK: f32 = 32.0;
+
+    /// The passes of a step begin: of `one` sequence or of several, whose replies went on by the tokens `next`. (Not a prompt's: a chat's marks stand at the end of the vocabulary, and say nothing of the reply.)
+    fn begin(&self, one: bool, next: &[u32]) {
+        self.out.set(next.iter().fold(self.out.get(), |out, &t| out + ((t as usize >= self.rows) as u8 as f32 - out) / Self::BACK));
+        self.on.set(one && self.out.get() < Self::MOST);
+    }
+}
+
 impl Follows {
     /// The bytes of its states and lists on the GPU, which a plan counts (`HeadRoom`).
     #[cfg(feature = "dev")]
@@ -193,6 +247,11 @@ impl Follows {
         let queued = self.queue.as_ref().map_or(0, |q| q.bytes()) + self.first.as_ref().map_or(0, |q| q.src.bytes + q.ids.bytes + q.at.bytes);
         let lists = self.asked.bytes + self.draws.at.bytes + self.sums.as_ref().map_or(0, |b| b.bytes) + queued;
         self.states.as_ref().map_or(0, |b| b.bytes) + self.kept.bytes + lists
+    }
+
+    /// Whether the head says how sure it is of its guesses.
+    pub(super) fn says(&self) -> bool {
+        self.sums.is_some()
     }
 
     /// The brief pass the head runs now, where it is one.
@@ -378,7 +437,7 @@ impl Dyn {
         let planned = self.planned_guesses.map_or(usize::MAX, |p| p.0);
         let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(planned);
         // (a block drafter makes all its guesses in one pass: as many each as the step has rows for)
-        let each = if self.head_in_blocks() { self.head_guesses_most() } else { crate::plan::HEAD_GUESSES };
+        let each = if self.head_in_blocks() { self.head_guesses_most() } else { crate::plan::head_guesses() };
         places.min(crate::plan::head_places(users, self.guess_rows_most(), each)).min(users * self.head_guesses_most())
     }
 
@@ -405,6 +464,7 @@ impl Dyn {
             );
         }
         self.draft_workspace(rows)?;
+        let short = if blocks || queue.is_some() { None } else { self.short_head()? };
         let Some(dr) = self.draft.as_mut() else { return err("room to follow several sequences for an engine without a draft head") };
         if dr.p.tok.bytes < 4 * rows {
             dr.p.logits = LogitRows::new(dr.p.d.vocab, rows)?;
@@ -447,7 +507,9 @@ impl Dyn {
             first,
             read: None,
             draws: Draws { host: crate::dev::Pinned::new(DRAW * rows)?, at: Buf::zeroed(DRAW * rows)? },
-            bare: all && !blocks,
+            until: None,
+            short,
+            bare: !blocks && crate::tune!("GLYD_ENGINE_HEAD_BARE").as_deref() != Some("0"),
             last_keys: keys,
             now: Default::default(),
             astray: Default::default(),
@@ -460,6 +522,26 @@ impl Dyn {
             waits: Default::default(),
         });
         Ok(())
+    }
+
+    /// The LM head's first rows for the guesses of one sequence (`Short`): of a head shared with the model whose blocks of 64 rows stand one after another, and whose logits nothing is done to.
+    /// (`Short::part`; a development build's GLYD_ENGINE_HEAD_SHORT=N: the first Nth of them on any GPU and of any such head, 0 for all of them.)
+    fn short_head(&self) -> Result<Option<Short>> {
+        let streams = self.draft.as_ref().is_some_and(|x| matches!(x.p.d.first, super::Op::MtpIn { front: super::MtpFront::Streams { .. }, .. }));
+        let part = crate::tune!("GLYD_ENGINE_HEAD_SHORT").and_then(|x| x.parse().ok()).unwrap_or_else(|| Short::part(self.gpu_code, self.dev.sms, streams));
+        let Some(dr) = self.draft.as_ref().filter(|x| matches!(x.p.d.first, super::Op::MtpIn { .. }) && self.head_steps(&x.p).none()) else { return Ok(None) };
+        let super::Mat::Packed(p) = &self.big.mats[self.big.d.lm] else { return Ok(None) };
+        let whole = p.tp_rows == 0 && p.pack.rows as usize == dr.p.d.vocab && crate::skinny::SkinnyKern::takes(&p.pack);
+        let Some(rows) = Short::rows_of(p.pack.rows as usize, part).filter(|_| whole && !self.even_sums()) else { return Ok(None) };
+        let mat = super::Mat::Packed(crate::weights::PackBuf::view(crate::ffi::Pack { rows: rows as i64, ..p.pack })?);
+        #[cfg(feature = "dev")]
+        eprintln!("HEAD_SHORT: one sequence's guesses are chosen among the first {rows} of {} tokens", p.pack.rows);
+        Ok(Some(Short { mat, turn: Turn { rows, out: Default::default(), on: Default::default() } }))
+    }
+
+    /// The rows of the LM head that the draft head's pass is chosen among now, where they are not all.
+    pub(super) fn short_now(&self) -> Option<&Short> {
+        self.follows.as_ref().and_then(|f| f.short.as_ref()).filter(|x| x.turn.on.get())
     }
 
     /// The products' workspace for passes of up to `rows` rows of a draft model that was loaded for the one row a round of its own has (`head::reads_rings`).
@@ -813,6 +895,10 @@ impl Dyn {
         self.draft = Some(dr);
         if let Some(f) = &mut self.follows {
             f.later.clear();
+            f.until = None;
+            if let Some(x) = &f.short {
+                x.turn.on.set(false);
+            }
         }
         r
     }
@@ -871,6 +957,11 @@ impl Dyn {
             return self.follow_blocks(dr, seqs, &asks, &rows, from);
         }
         let mut out: Vec<Vec<Said>> = vec![Vec::new(); seqs.len()];
+        // (one sequence's guesses are chosen among the vocabulary's first tokens, while its own text has no others)
+        let one = seqs.len() == 1 && !self.follows_behind();
+        if let Some(x) = &f.short {
+            x.turn.begin(one, if next.len() <= 1 + self.head_guesses_most() { &next } else { &[] });
+        }
         // (a sequence's first guess is of the token behind those it has, made at row `j` of a pass's guesses)
         let first_of = |q: &Followed, row: usize| Guess { slot: q.slot as usize, token: q.pos + q.next.len() + 1, row, nth: Some(0), many: 1 };
         // (the guesses of the pass that ran last, the sequences that asked for them, and the rows of that pass they were made at)
@@ -933,7 +1024,9 @@ impl Dyn {
         loop {
             asked.iter().zip(&guessed).for_each(|(&i, &t)| out[i].push(t));
             // (the sequences that want another, each going on from its row of the pass that ran)
-            let more: Vec<usize> = (0..asked.len()).filter(|&j| out[asked[j]].len() < want[asked[j]]).collect();
+            let halted =
+                |i: usize| self.follows.as_ref().and_then(|f| f.until.as_ref()).is_some_and(|h| !h.goes_on(&out[i].iter().map(|x| x.1).collect::<Vec<f32>>()));
+            let more: Vec<usize> = (0..asked.len()).filter(|&j| out[asked[j]].len() < want[asked[j]] && !(one && halted(asked[j]))).collect();
             if more.is_empty() {
                 return Ok(out);
             }
@@ -1570,6 +1663,29 @@ fn ran<B: ModelStep>(s: &mut crate::sched::Sched<B>, asks: Vec<(Vec<u32>, crate:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A large head's guesses are chosen among whole blocks of its first rows, a small one's among all; a token of the reply past them has the whole head for the steps after it, and so have several sequences.
+    #[test]
+    fn a_text_with_many_tokens_past_the_first_rows_has_the_whole_head() {
+        assert_eq!((Short::rows_of(248_320, 4), Short::rows_of(248_320, 1), Short::rows_of(32_000, 4)), (Some(62_080), None, None));
+        assert!(Short::rows_of(151_936, 5).is_some_and(|n| n % 64 == 0 && n * 5 >= 151_936));
+        assert_eq!(
+            [(89, 142, true), (89, 142, false), (89, 128, true), (4089, 142, true), (90, 114, true)].map(|(c, n, s)| Short::part(c, n, s)),
+            [3, 0, 0, 0, 0]
+        );
+        let x = Turn { rows: 64, out: Default::default(), on: Default::default() };
+        let on = |one: bool, next: &[u32]| {
+            x.begin(one, next);
+            x.on.get()
+        };
+        assert!(on(true, &[3, 63]) && !on(false, &[3]) && on(true, &[3, 64]), "one among many costs a guess");
+        // (one token in twenty, as in most texts, and then half of them)
+        assert!((0..200).all(|i| on(true, &[3, if i % 10 == 0 { 64 } else { 3 }])));
+        (0..7).for_each(|_| x.begin(true, &[3, 64]));
+        assert!(!on(true, &[3, 64]));
+        let whole = (0..100).take_while(|_| !on(true, &[3, 5])).count();
+        assert!((3..40).contains(&whole), "{whole}: and these rows again once the text is of them");
+    }
 
     /// Of the rows kept for the head to read later, a sequence's are its own, also where its slot was another's in the steps before and that one ran the same positions.
     #[test]

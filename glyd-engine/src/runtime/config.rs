@@ -168,7 +168,13 @@ pub struct ModelConfig {
     /// For a config no description builder takes: what its checkpoint's tensors said, read by structure (`generic::recognise`), where a caller read them
     /// (`with_files`). The family and the description then follow it (`family`, `describe::describe_config`).
     pub files: Option<std::sync::Arc<super::generic::FromFiles>>,
+    /// Whether the checkpoint names the text model's tensors as its multimodal wrapper does (`WRAPPED`) though the config is the text model's alone, where a
+    /// caller read their names (`with_names`, `load`): a text model saved from its wrapper. The prefix then follows the tensors (`prefix`).
+    pub wrapped: bool,
 }
+
+/// What a multimodal wrapper's text model's tensor names begin with, as transformers saves it.
+pub const WRAPPED: &str = "model.language_model.";
 
 /// `T` from the object `m`; an error names the key whose value is not of its type.
 fn typed<T: DeserializeOwned>(m: &Map<String, Value>, what: &str) -> Result<T> {
@@ -193,7 +199,7 @@ impl ModelConfig {
     pub fn load_or_name(dir: &Path) -> std::result::Result<ModelConfig, (Error, Option<Family>)> {
         let p = dir.join("config.json");
         let text = std::fs::read_to_string(&p).map_err(|e| (Error(format!("{}: {e}", p.display())), None))?;
-        ModelConfig::parse(&text).map(|c| c.with_files_in(dir)).map_err(|e| (e.context(p.display()), family_of(&text)))
+        ModelConfig::parse(&text).map(|c| c.with_files_in(dir).with_names_in(dir)).map_err(|e| (e.context(p.display()), family_of(&text)))
     }
 
     /// A config.json's text.
@@ -244,15 +250,17 @@ impl ModelConfig {
             }
         }
         let shared = typed(&merged, "config.json")?;
-        Ok(ModelConfig { arch, model_type: s(&top, "model_type"), text_type: s(&text, "model_type"), shared, top, text, nested, files: None })
+        Ok(ModelConfig { arch, model_type: s(&top, "model_type"), text_type: s(&text, "model_type"), shared, top, text, nested, files: None, wrapped: false })
     }
 
     /// The text model's tensor names' prefix as transformers saves the model: `model.language_model.` under a `text_config`, `vlm.model.language_model.`
-    /// under a policy's `vlm_config` (Alpamayo 2's), else `model.`.
+    /// under a policy's `vlm_config` (Alpamayo 2's), else `model.`; `model.language_model.` too where the checkpoint of a config that is the text model's
+    /// alone names its tensors so (`wrapped`).
     pub fn prefix(&self) -> &'static str {
         match (self.nested, self.top.contains_key("text_config")) {
             (true, false) => "vlm.model.language_model.",
-            (true, true) => "model.language_model.",
+            (true, true) => WRAPPED,
+            (false, _) if self.wrapped => WRAPPED,
             // (a dense model saved as its base model alone, its architecture `...Model` with no head: an embedding release's, whose names have no prefix)
             (false, _) if self.is_dense() && self.arch.ends_with("Model") => "",
             (false, _) => "model.",
@@ -277,6 +285,46 @@ impl ModelConfig {
             self.files = super::generic::when_no_builder(&self, t).map(std::sync::Arc::new);
         }
         self
+    }
+
+    /// The config with the prefix its checkpoint's tensor names `names` have, where it is the text model's alone (`wrapped`): the wrapper's where the first
+    /// layer is named under it and none is under `model.`; as it is elsewhere.
+    pub fn with_names<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> ModelConfig {
+        if !self.nested && !self.wrapped {
+            let mut under = false;
+            for n in names {
+                match n.strip_prefix(WRAPPED) {
+                    Some(r) => under |= r.starts_with("layers.0."),
+                    None if n.starts_with("model.layers.0.") => return self,
+                    None => {}
+                }
+            }
+            self.wrapped = under;
+        }
+        self
+    }
+
+    /// `with_names` of the checkpoint or save in `dir`: a save's matrices by its glyd.json, else the safetensors' index or headers (no weights are read).
+    pub fn with_names_in(self, dir: &Path) -> ModelConfig {
+        if self.nested || self.wrapped {
+            return self;
+        }
+        // (the index's text and the save's, not parsed: a large model's names tens of thousands of tensors, and one name is asked for)
+        let says = |p: std::path::PathBuf| {
+            let t = std::fs::read_to_string(p).ok()?;
+            match (t.contains("\"model.layers.0."), t.contains(&format!("\"{WRAPPED}layers.0."))) {
+                (false, false) => None,
+                (own, under) => Some(under && !own),
+            }
+        };
+        let of_files = || says(dir.join("glyd.json")).or_else(|| glyd_gpu::safetensors::index_of(dir).and_then(says));
+        match of_files() {
+            Some(wrapped) => ModelConfig { wrapped, ..self },
+            None => match crate::sizes::Table::from_dir(dir) {
+                Ok(t) => self.with_names(t.rows.iter().map(|r| r.name.as_str())),
+                Err(_) => self,
+            },
+        }
     }
 
     /// `with_files` of the safetensors in `dir` (their headers: no weights are read), where no builder takes the config: a checkpoint in the Hub's form,
@@ -544,6 +592,19 @@ mod tests {
         std::fs::remove_file(dir.join("config.json")).unwrap();
         assert!(ModelConfig::read(&dir, |c, _, _| Ok(c.num("vocab_size"))).unwrap_err().msg.contains("config.json"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The prefix of a text model's config is its tensors': the wrapper's where the first layer is named under it alone; a wrapper's config keeps its own.
+    #[test]
+    fn a_text_configs_prefix_is_its_tensors() {
+        let text = || ModelConfig::parse(r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}"#).unwrap();
+        let (own, under) = ("model.layers.0.mlp.up_proj.weight", "model.language_model.layers.0.mlp.up_proj.weight");
+        assert_eq!(text().with_names([under, "lm_head.weight"]).prefix(), "model.language_model.");
+        for names in [&[own][..], &[under, own], &["model.language_model.norm.weight"], &[]] {
+            assert_eq!(text().with_names(names.iter().copied()).prefix(), "model.", "{names:?}");
+        }
+        let vl = ModelConfig::parse(r#"{"text_config": {"model_type": "qwen3"}}"#).unwrap().with_names([own]);
+        assert_eq!((vl.wrapped, vl.prefix()), (false, "model.language_model."));
     }
 
     /// A shared key of another type is an error that names the key; a config that is not an object is refused.

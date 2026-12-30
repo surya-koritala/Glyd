@@ -614,9 +614,13 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
 /// Sequences a server runs at once: --users, else 4 (1 to MAX_USERS; a level's engine as many as its memory holds).
 pub(crate) fn users_of(a: &Args) -> Done<usize> {
     use crate::sched::MAX_USERS;
-    let n: usize = a.num("users", 4usize).map_err(|e| Refusal::new(e.msg, format!("Give a number from 1 to {MAX_USERS}: --users 4")))?;
-    if !(1..=MAX_USERS).contains(&n) {
-        return Err(Refusal::new(format!("--users {n}: 1 to {MAX_USERS} sequences at once"), format!("Give a number from 1 to {MAX_USERS}: --users 4")));
+    let fix = || format!("Give a number from 1 to {MAX_USERS}: --users 4");
+    let n: usize = a.num("users", 4usize).map_err(|e| Refusal::new(e.msg, fix()))?;
+    if n > MAX_USERS {
+        return Err(Refusal::new(format!("--users {n}: a server runs at most {MAX_USERS} requests at once, and the others wait their turn"), fix()));
+    }
+    if n == 0 {
+        return Err(Refusal::new("--users 0: a server runs one request at once or more", fix()));
     }
     Ok(n)
 }
@@ -4988,7 +4992,8 @@ fn dir_config(dir: &Path, name: &str) -> Done<Arc<ModelConfig>> {
         None => std::fs::read_to_string(dir.join("config.json")).map_err(|e| cannot(format!("{}: {e}", dir.display())))?,
     };
     let c = model_config_of(&text, name)?;
-    Ok(files_kept(&text, c, |c| c.with_files_in(dir)))
+    let c = files_kept(&text, c, |c| c.with_files_in(dir));
+    Ok(named_by(c, |c| c.with_names_in(dir)))
 }
 
 /// The parses of config.json texts this process has made (`model_config_of`), each with its files where a step read them (`files_kept`).
@@ -5011,10 +5016,37 @@ pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> 
 /// `c`, the parse of `text`, with what MODEL's checkpoint's tensors say (`sizes::Table::find`: a directory's headers, or the Hub's by ranges, no weights) where
 /// no builder takes it (`runtime::generic`); as it is elsewhere.
 pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> Arc<ModelConfig> {
-    files_kept(text, c, |c| match crate::sizes::Table::find(model) {
+    let c = files_kept(text, c, |c| match crate::sizes::Table::find(model) {
         Some(t) => c.with_files(&crate::runtime::generic::of_table(&t)),
         None => c,
+    });
+    named_by(c, |c| {
+        let name = levels::split_tag(model).0;
+        let here = Some(PathBuf::from(name)).filter(|d| d.join("config.json").exists()).or_else(|| Source::find(name).ok().map(|s| s.dir));
+        match here {
+            Some(dir) => c.with_names_in(&dir),
+            // (not here: the Hub's headers, which a plan reads too, asked for where the type is a wrapper's text model's by its name)
+            None if c.text_type.ends_with("_text") => match crate::sizes::Table::find(model) {
+                Some(t) => c.with_names(t.rows.iter().map(|r| r.name.as_str())),
+                None => c,
+            },
+            None => c,
+        }
     })
+}
+
+/// `c` with the prefix of its text model's tensors by `read` (`ModelConfig::with_names`), where the config is a text model's alone. Not kept as the text's
+/// parse: two checkpoints of one config.json may name their tensors two ways.
+fn named_by(c: Arc<ModelConfig>, read: impl FnOnce(ModelConfig) -> ModelConfig) -> Arc<ModelConfig> {
+    if c.nested || c.wrapped {
+        return c;
+    }
+    let read = read((*c).clone());
+    if read.wrapped {
+        Arc::new(read)
+    } else {
+        c
+    }
 }
 
 /// `c` (the parse of `text`) read with its files by `read` where no builder takes it and they were not read yet, kept as the text's parse for the steps after.
@@ -5189,7 +5221,7 @@ pub fn prepare_cmd(a: &Args) -> i32 {
     }
 }
 
-/// `glyd pack MODEL OUT --level LEVEL [--calibrate [--texts FILE]] [--devices N] [--threads N]`: the release of MODEL (downloaded where it is not here) saved in OUT at a lossy level, its codes the
+/// `glyd pack MODEL OUT --level LEVEL [--parts TABLE] [--calibrate [--texts FILE]] [--devices N] [--threads N]`: the release of MODEL (downloaded where it is not here) saved in OUT at a lossy level, its codes the
 /// nearest ones, or with `--calibrate` those the model's own inputs choose (src/calibrate.rs).
 pub fn pack_cmd(a: &Args) -> i32 {
     use crate::ffi::err;
@@ -5212,6 +5244,10 @@ pub fn pack_cmd(a: &Args) -> i32 {
         if texts.is_some() && !a.has("calibrate") {
             return err("--texts: the texts of --calibrate, which is not asked for");
         }
+        let parts = match a.flag("parts") {
+            None => None,
+            Some(said) => Some(crate::parts::Parts::parse(said, layout).map_err(|e| crate::ffi::Error(format!("--parts {said}: {}", e.msg)))?),
+        };
         let device = match a.flag("devices").map(|d| (d, d.trim().parse::<i32>())) {
             None => 0,
             Some((_, Ok(n))) => n,
@@ -5224,7 +5260,9 @@ pub fn pack_cmd(a: &Args) -> i32 {
         }
         let say = |l: &str| eprintln!("glyd pack: {l}");
         if a.has("calibrate") {
-            crate::calibrate::pack(name, out, threads, layout, &crate::calibrate::Opts { device, texts }, &say)?;
+            crate::calibrate::pack(name, out, threads, layout, &crate::calibrate::Opts { device, texts, parts }, &say)?;
+        } else if let Some(table) = parts {
+            crate::pack::run_in_parts(name, out, threads, layout, table)?;
         } else {
             crate::pack::run(name, out, threads, layout)?;
         }

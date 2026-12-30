@@ -2484,6 +2484,12 @@ impl Stream {
     }
 }
 
+impl crate::conn::Conn for Stream {
+    fn gone(&self) -> bool {
+        self.tcp().gone()
+    }
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -2670,6 +2676,8 @@ fn error_for(s: &mut Stream, path: &str, code: u16, why: &str) {
 thread_local! {
     /// The id of the request this thread answers (a connection's thread: the service answers one request a connection), which its answer carries.
     static ANSWER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The CORS lines of the answer to the request this thread answers (`server::cors_headers`): none but for a page the user let in, or the service's own.
+    static ANSWER_CORS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The id the request this thread answers is known by (`X-Request-Id`): the client's where it is one to echo (`server::request_id_of`), else the service's own,
@@ -2690,6 +2698,11 @@ fn id_line() -> String {
     format!("X-Request-Id: {}\r\n", answer_id(None))
 }
 
+/// The header lines every answer of the service's own carries: its id, and the CORS lines of the page that asked.
+fn own_lines() -> String {
+    format!("{}{}", id_line(), ANSWER_CORS.with(|c| c.borrow().clone()))
+}
+
 fn respond(s: &mut Stream, code: u16, ctype: &str, body: &str) {
     respond_kept(s, code, ctype, body, false)
 }
@@ -2702,7 +2715,7 @@ fn respond_kept(s: &mut Stream, code: u16, ctype: &str, body: &str, kept: bool) 
         "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{retry}{}Connection: {}\r\n\r\n",
         reason(code),
         body.len(),
-        id_line(),
+        own_lines(),
         if kept { "keep-alive" } else { "close" }
     );
     let _ = write_both(s, &head, body.as_bytes());
@@ -3356,7 +3369,7 @@ impl Server {
         let send = |s: &mut Stream, t: &str| s.write_all(t.as_bytes()).and_then(|_| s.flush()).is_ok();
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
-            id_line()
+            own_lines()
         );
         if !send(s, &head) || !send(s, &format!("data: {now}\n\n")) {
             return;
@@ -3400,7 +3413,7 @@ impl Server {
                 .write_all(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
-                        id_line()
+                        own_lines()
                     )
                     .as_bytes(),
                 )
@@ -3627,12 +3640,15 @@ impl Server {
         // (tries of a replica that did not take the request at all: its program has just ended and the pool has not seen it yet)
         let mut refused = 0;
         let mut asked = first.to_string().into_bytes();
+        let cors = ANSWER_CORS.with(|c| c.borrow().clone());
         loop {
             let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
             let caller = s.peer_addr().ok().map(|a| caller_value(&self.secret, lease.port, a.ip(), key, &answer_id(None), now_secs()));
             let end = match send_up(&with_body(req, asked.clone()), lease.port, caller.as_deref()) {
                 Ok(mut up) => {
-                    let end = relay_events(&mut up, s, &mut r, resends > 0);
+                    // (the head is the first replica's, once)
+                    let lines = if r.head_sent { String::new() } else { cors.clone() };
+                    let end = relay_events(&mut up, &mut Lined { to: s, lines, line: Vec::new() }, &mut r, resends > 0);
                     let _ = up.shutdown(Shutdown::Both);
                     end
                 }
@@ -3664,7 +3680,7 @@ impl Server {
                 RelayEnd::Other(bytes) => {
                     // (an answer that is no stream: the first replica's is the client's answer; a later one's ends the stream where it stood)
                     if !r.head_sent {
-                        let _ = s.write_all(&bytes);
+                        let _ = Lined { to: s, lines: cors, line: Vec::new() }.write_all(&bytes);
                     }
                     return lease;
                 }
@@ -3722,11 +3738,17 @@ impl Server {
         };
         // (the request's id: its answer carries it, and the model's server is given it)
         answer_id(req.header("x-request-id"));
+        let (origin, tls) = (req.header("origin").unwrap_or("").to_string(), s.is_tls());
+        ANSWER_CORS.with(|c| *c.borrow_mut() = crate::server::cors_headers(self.local_only, self.port, &origin, tls));
         let (path, query) = req.path.split_once('?').map_or((req.path.as_str(), ""), |(p, q)| (p, q));
         let path = path.to_string();
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
         if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only, s.is_tls()) {
             return error_for(&mut s, &path, code, &why);
+        }
+        // (a browser's question before a page's request: answered as `glyd serve` answers it)
+        if let Some(asked) = req.header("access-control-request-method").filter(|_| req.method == "OPTIONS" && !origin.is_empty()) {
+            return crate::server::preflight(&mut s, self.local_only, self.port, &origin, tls, asked, req.header("access-control-request-headers"));
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
@@ -4223,11 +4245,42 @@ fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) 
         Ok(up) => up,
         Err(why) => return error(client, 503, why),
     };
-    pour(&mut up, client);
+    let cors = ANSWER_CORS.with(|c| c.borrow().clone());
+    if cors.is_empty() {
+        return pour(&mut up, client);
+    }
+    pour(&mut up, &mut Lined { to: client, lines: cors, line: Vec::new() });
+}
+
+/// An answer on its way to a client, with the header lines `lines` put after its status line.
+struct Lined<'a> {
+    to: &'a mut Stream,
+    /// Those lines, until they are written.
+    lines: String,
+    /// What has come of the status line.
+    line: Vec<u8>,
+}
+
+impl Write for Lined<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.lines.is_empty() {
+            return self.to.write(b);
+        }
+        self.line.extend_from_slice(b);
+        if let Some(at) = self.line.windows(2).position(|w| w == b"\r\n") {
+            self.line.splice(at + 2..at + 2, std::mem::take(&mut self.lines).into_bytes());
+            self.to.write_all(&std::mem::take(&mut self.line))?;
+        }
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
 }
 
 /// The answer that comes on `up` written to `client` as it comes, to its end.
-fn pour(up: &mut TcpStream, client: &mut Stream) {
+fn pour(up: &mut TcpStream, client: &mut dyn Write) {
     let mut buf = [0u8; 16 << 10];
     loop {
         match up.read(&mut buf) {
@@ -9387,6 +9440,39 @@ pub(crate) mod tests {
             hex(&hmac_sha256(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    /// The service's own page's address stands for a page the user let in: both are let in by `server::cors_allowed`. The service's own answers, a model's that it
+    /// passes on and a browser's question before them say so; a request that names no page is answered with no such line.
+    #[test]
+    fn a_page_that_is_let_in_reads_the_services_answers_and_a_models() {
+        let f = Fakes::new();
+        let (addr, _sv) = live_service(&f, None, None, true);
+        let page = format!("http://{addr}");
+        let ask = |method: &str, path: &str, more: &str, body: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(
+                format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{more}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
+            )
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            let (head, body) = out.split_once("\r\n\r\n").unwrap();
+            (head.to_lowercase(), body.to_string())
+        };
+        let (from, line) = (format!("Origin: {page}\r\n"), format!("\r\naccess-control-allow-origin: {page}"));
+        for stream in ["true", "false"] {
+            let (head, body) = ask("POST", "/v1/chat/completions", &from, &format!("{{\"model\":\"a/x\",\"stream\":{stream}}}"));
+            assert!(head.starts_with("http/1.1 200") && head.matches(&line).count() == 1 && body.contains("a/x"), "{head}\n{body}");
+        }
+        for path in ["/v1/models", "/health"] {
+            let (head, _) = ask("GET", path, &from, "");
+            assert_eq!(head.matches(&line).count(), 1, "{path}: {head}");
+            assert!(!ask("GET", path, "", "").0.contains("access-control"), "{path}");
+        }
+        let (head, body) = ask("OPTIONS", "/v1/chat/completions", &format!("{from}Access-Control-Request-Method: POST\r\n"), "");
+        assert!(head.starts_with("http/1.1 200") && head.contains(&line) && head.contains("access-control-allow-methods") && body == "OK", "{head}\n{body}");
+        assert!(ask("GET", "/v1/models", "Origin: http://other.example\r\n", "").0.starts_with("http/1.1 403"));
     }
 
     #[test]

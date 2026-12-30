@@ -290,7 +290,7 @@
   "headers/DeepSeek-V4-Flash-0731.json": {
     "blocks": 86,
     "tensors": 72317,
-    "kinds": "cf796315f77d38a2",
+    "kinds": "6959e7f08573200e",
     "weights": "dcc4ccb3b29d9720",
     "plan": "5549ab30d8b60545",
     "family": "DeepSeekV4"
@@ -298,7 +298,7 @@
   "headers/DeepSeek-V4-Flash-DSpark.json": {
     "blocks": 86,
     "tensors": 72317,
-    "kinds": "cf796315f77d38a2",
+    "kinds": "6959e7f08573200e",
     "weights": "dcc4ccb3b29d9720",
     "plan": "5549ab30d8b60545",
     "family": "DeepSeekV4"
@@ -306,7 +306,7 @@
   "headers/DeepSeek-V4-Pro-DSpark.json": {
     "blocks": 122,
     "tensors": 149782,
-    "kinds": "92ae7d662add356f",
+    "kinds": "1ba80f477a2d4e8a",
     "weights": "3988c36674432731",
     "plan": "e32c28bfe2d95e56",
     "family": "DeepSeekV4"

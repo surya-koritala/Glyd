@@ -2573,12 +2573,10 @@ pub struct Dyn {
     share: f64,
     /// The plan the loader took (`take_plan`): the sequences `serve_rows` holds at most and the bytes of their keys, values and states.
     planned: Option<(usize, u64)>,
-    /// The most sequences a scheduler's step holds here (`rows::HEAD_ROWS`; `seqs_to` for a check of steps that a server fills with guesses).
-    seqs_most: usize,
     /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
     planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
-    split_rows: usize,
+    pub(crate) split_rows: usize,
     pub bytes: usize,
     /// `--prof` (and GLYD_PROF=1, src/dynamic/prof.rs): an event after each stage of an eager pass (`prof_take`); the step graph's own (`gmarks`), captured with it
     /// where it was captured with these on, recorded by each replay. The events of eager passes taken are kept for the next (`spare`).
@@ -4242,7 +4240,6 @@ impl Dyn {
             one,
             share: 1.0,
             planned: None,
-            seqs_most: rows::HEAD_ROWS,
             planned_guesses: None,
             ctx,
             split_rows: rows_out,
@@ -4787,7 +4784,7 @@ impl Dyn {
         Some((k, p))
     }
 
-    /// The same by the tiles that a thread feeds (`DenseHopper::run_head`), 17 to 64 rows of a head that only make guesses.
+    /// The same by the tiles that a thread feeds (`DenseHopper::run_head`), 17 to 64 rows of a head that only make guesses, or, where a development build asks for it, the model's own too.
     fn head_fed<'a>(&'a self, w: &'a Mat, m: usize, guess: bool) -> Option<(&'a crate::dense_hopper::DenseHopper, &'a PackBuf)> {
         let Mat::Packed(p) = w else { return None };
         let k = self.many.as_ref().filter(|k| !self.even_sums() && p.tp_rows == 0 && k.takes_head_fed(&p.pack, m, guess || p.guesses))?;
@@ -5086,7 +5083,7 @@ impl Dyn {
     }
 
     /// `embed` for a pass of a draft head (`h`) that follows a server's sequences: without the rows the host stages from the tokens for the model's own operations, where none of the head's reads them
-    /// (`head::reads_staged`) and all of its passes are queued behind the steps (`follow::queues_behind`).
+    /// (`head::reads_staged`; `Follows::bare`).
     unsafe fn embed_head(&self, h: &ModelDesc, tokens: &[u32]) -> Result<()> {
         let bare = !head::reads_staged(h) && self.follows.as_ref().is_some_and(|f| f.bare);
         self.embed_for(tokens, if bare { Gather::Never } else { Gather::First })
@@ -6443,20 +6440,23 @@ impl Dyn {
         let hl = self.head_rows_in(p, from, head)?;
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
+        // (one sequence's guesses may be chosen among its first rows)
+        let short = if std::ptr::eq(p, &self.big) { None } else { self.short_now() };
+        let (lm, vocab) = short.map_or((lm, p.d.vocab), |x| (&x.mat, x.turn.rows));
         self.lin_wide(lm, hl, head, logits, !std::ptr::eq(p, &self.big))?;
         let steps = self.head_steps(p);
         if !steps.none() {
-            self.kern.logits_steps(s, logits, head, p.d.vocab, 0, &steps)?;
+            self.kern.logits_steps(s, logits, head, vocab, 0, &steps)?;
         }
         // (a draft head that chooses among pairs finds its rows' largest logits itself, writes its tokens where this one's would go, and says how sure it is of them: `Dyn::block_pairs`)
         let pairs = !std::ptr::eq(p, &self.big) && block::front(&p.d).is_some_and(|f| f.3.is_some());
         if pairs && self.kblock.as_ref().is_some_and(|b| b.best) {
             return Ok(());
         }
-        self.kern.argmax_rows(s, logits, p.d.vocab as i32, head as u32, tok, val)?;
+        self.kern.argmax_rows(s, logits, vocab as i32, head as u32, tok, val)?;
         // (a draft head that follows a server's sequences says how sure it is of each token, where it chooses the largest logit)
         match self.sums_at(0, head) {
-            sums if sums != 0 && !std::ptr::eq(p, &self.big) && !pairs => self.kern.exp_sum_rows(s, logits, p.d.vocab as i32, head as u32, val, 1.0, sums),
+            sums if sums != 0 && !std::ptr::eq(p, &self.big) && !pairs => self.kern.exp_sum_rows(s, logits, vocab as i32, head as u32, val, 1.0, sums),
             _ => Ok(()),
         }
     }
@@ -7043,7 +7043,7 @@ impl Dyn {
     }
 
     /// Room for the head on the last `rows` rows of a chunk (a last stage that checks drafted tokens: a greedy token a row): the logits, tokens and values
-    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most `rows::head_rows`, of
+    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most `rows::BLOCK_ROWS`, of
     /// which the head's product takes `fold::WIDE_ROWS` at a time (`lin_wide`): past those a product decodes its matrix first, and `build` makes no room to decode the head's. Before a session: the
     /// states are zeroed.
     pub fn set_head_rows(&mut self, rows: usize) -> Result<()> {
@@ -7053,7 +7053,7 @@ impl Dyn {
         if self.seqs.len() > 1 {
             return err("set_head_rows before add_seqs (each sequence's graph is captured on the head's buffers)");
         }
-        let most = self.chunk.min(rows::head_rows(self.wide_steps()));
+        let most = self.chunk.min(rows::BLOCK_ROWS);
         if rows > most {
             return err(format!("the head on {rows} rows: at most {most} (the chunk's rows, and those of a step whose logits are read)"));
         }

@@ -487,12 +487,26 @@ fn planned(
     // (`walk` gives a tensor F32 where every save keeps it so: `kept_wide`)
     let cast = |t: &Tensor35| f32(&t.name) && !form.f32_kept && t.dtype != "F32";
     let copy = |t: &Tensor35| format!("{{\"copy\": {}{}}}", q(&t.name), if cast(t) { ", \"cast\": \"BF16\"" } else { "" });
+    // (a matrix of a part at penguin at a lossy level: the release's tensors it is read from, as they are, each once, which the loader packs lossless: `dynamic::host_pack`)
+    let whole = |own: &Own| own.layout(level, &parts) == Some(Layout::Tiered);
+    let kept_whole = |g: &Group| {
+        let mut names: Vec<&str> = Vec::new();
+        for (n, _) in g.packs.iter().filter(|x| whole(&x.1)).flat_map(|(p, _)| &p.parts).filter(|x| x.0 != crate::weights::ZERO_ROWS) {
+            let n = crate::parts::tensor_of(n);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        let cast = |n: &str| if f32(n) && !form.f32_kept { ", \"cast\": \"BF16\"" } else { "" };
+        names.iter().map(|n| format!("{{\"copy\": {}{}}}", q(n), cast(n))).collect::<Vec<_>>()
+    };
     // (from an export, the routed experts are its: after everything else, each block's experts then its rotation's signs)
-    let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !export || matches!(own, Own::Rest(_))).map(linear).collect::<Vec<_>>();
+    let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !whole(own) && (!export || matches!(own, Own::Rest(_)))).map(linear).collect::<Vec<_>>();
+    let copies = |g: &Group| kept_whole(g).into_iter().chain(g.kept.iter().map(copy)).collect::<Vec<_>>();
     let mut puts: Vec<String> = if form.by_layer {
-        groups.iter().flat_map(|g| packs(g).into_iter().chain(g.kept.iter().map(copy))).collect()
+        groups.iter().flat_map(|g| packs(g).into_iter().chain(copies(g))).collect()
     } else {
-        groups.iter().flat_map(packs).chain(groups.iter().flat_map(|g| g.kept.iter().map(copy))).collect()
+        groups.iter().flat_map(packs).chain(groups.iter().flat_map(copies)).collect()
     };
     if export {
         let experts: Vec<(&Pack35, usize, usize, bool)> = groups
@@ -944,7 +958,7 @@ pub fn run_with(model: &str, out: &Path, threads: usize, layout: Layout, quiet: 
 
 /// `run_with` of the model `source`, its config.json parsed once (`config`; `glm`: where its keys do not parse, a GLM-5.3-Flash release's error: `level_plan`).
 pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>, out: &Path, threads: usize, layout: Layout, quiet: bool) -> Result<()> {
-    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan, None)
+    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan, None, None)
 }
 
 /// The bytes a save of the release in `dir` at the block level `level` by its plan `plan` writes for its packs and the tensors it keeps, and the release's files it takes over whole with their bytes.
@@ -996,8 +1010,34 @@ pub(crate) fn disk_words(source: &Source, plan: &str, level: Layout, link: bool,
 }
 
 /// `run_of` at a block level with the codes `codes` makes as it goes (src/calibrate.rs).
-pub(crate) fn run_with_codes(source: &Source, config: &ModelConfig, out: &Path, threads: usize, layout: Layout, codes: &dyn save::Codes) -> Result<()> {
-    run_by(source, Some(config), None, out, threads, layout, true, &|plan| plan, Some(codes))
+pub(crate) fn run_with_codes(
+    source: &Source,
+    config: &ModelConfig,
+    out: &Path,
+    threads: usize,
+    layout: Layout,
+    codes: &dyn save::Codes,
+    table: Option<Parts>,
+) -> Result<()> {
+    run_by(source, Some(config), None, out, threads, layout, true, &|plan| plan, Some(codes), table)
+}
+
+/// `run` with the model's parts at the levels `table` gives them (`glyd pack --parts`).
+pub(crate) fn run_in_parts(model: &str, out: &Path, threads: usize, layout: Layout, table: Parts) -> Result<()> {
+    let source = io(Source::find(model))?;
+    let config = ModelConfig::load(&source.dir)?;
+    same_parts(out, &config, layout, table)?;
+    run_by(&source, Some(&config), None, out, threads, layout, false, &|plan| plan, None, Some(table))
+}
+
+/// Refuses the directory `out` where it holds a save whose parts are at other levels than `table`'s: a pack that is there is kept as it is, and this one would not be what was asked for.
+pub(crate) fn same_parts(out: &Path, c: &ModelConfig, level: Layout, table: Parts) -> Result<()> {
+    let Some((have, manifest)) = crate::weights::v7_manifest(out)? else { return Ok(()) };
+    let held = Parts::of_save(&manifest, have)?.unwrap_or_else(|| Parts::of_config(c, have));
+    if have != level || !held.same_as(&table) {
+        return err(format!("{}: a pack whose parts are at other levels ({held}); name another directory", out.display()));
+    }
+    Ok(())
 }
 
 /// A save as an earlier glyd made it of a model whose vision tower it did not read: `run_of` by the plan without the tower's and the projector's tensors.
@@ -1015,7 +1055,7 @@ pub(crate) fn run_as_an_earlier(source: &Source, config: &ModelConfig, out: &Pat
             plan.replace(&put, "")
         })
     };
-    run_by(source, Some(config), None, out, 2, layout, true, &text_alone, None)?;
+    run_by(source, Some(config), None, out, 2, layout, true, &text_alone, None, None)?;
     Ok(left.get())
 }
 
@@ -1028,7 +1068,7 @@ pub(crate) fn run_as_rounding(source: &Source, config: &ModelConfig, out: &Path,
         cast.set(plan.matches(end).count());
         plan.replace(end, "e_score_correction_bias\", \"cast\": \"BF16\"}")
     };
-    run_by(source, Some(config), None, out, 2, layout, true, &rounding, None)?;
+    run_by(source, Some(config), None, out, 2, layout, true, &rounding, None, None)?;
     Ok(cast.get())
 }
 
@@ -1044,6 +1084,7 @@ fn run_by(
     quiet: bool,
     plan_as: &dyn Fn(String) -> String,
     codes: Option<&dyn save::Codes>,
+    table: Option<Parts>,
 ) -> Result<()> {
     // (a level the family's row does not run is refused in `run`'s words: a save of it no level reads)
     let row = config.and_then(ModelConfig::family).map(crate::support::row);
@@ -1082,7 +1123,7 @@ fn run_by(
         // (`glm` is level_plan's where it makes one: where it makes none, the config parsed or there was no error to say)
         let (planned, glm) =
             if matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3) || (layout == Layout::Tiered && saved_penguin) {
-                (level_plan(&source.dir, layout, config, glm)?, None)
+                (level_plan_by(&source.dir, layout, config, glm, table)?, None)
             } else {
                 (None, glm)
             };
@@ -1941,6 +1982,43 @@ mod tests {
         assert_eq!(crate::weights::v7_manifest(&out).unwrap().unwrap().0, Layout::Int5);
         assert_eq!(Config35::load(&out).unwrap().prefix, "model.language_model.");
         assert!(Checkpoint::open(&out).unwrap().get("model.visual.patch_embed.weight").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A text model saved from its wrapper: a config of the text model alone over tensors the wrapper names (`model.language_model.*`). Every reader takes the
+    /// prefix from the tensors: the loader's config and description, the packer's plan and the save it makes, and the command's one parse, which another
+    /// checkpoint of the same config.json under `model.` does not share.
+    #[test]
+    fn a_text_config_over_a_wrappers_names_is_read_and_saved() {
+        let dir = std::env::temp_dir().join(format!("glyd-engine-q35-text-{}", std::process::id()));
+        let _ = tiny_qwen35(&dir);
+        let (src, plain) = (dir.join("src"), dir.join("plain"));
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
+        let mut text = whole["text_config"].clone();
+        text["architectures"] = serde_json::json!(["Qwen3_5ForCausalLM"]);
+        text["tie_word_embeddings"] = false.into();
+        std::fs::write(src.join("config.json"), text.to_string()).unwrap();
+        let of = |d: &Path| crate::cli::model_config(d.to_str().unwrap()).unwrap_or_else(|e| panic!("{}", e.what));
+        let c = ModelConfig::load(&src).unwrap();
+        assert_eq!((c.nested, c.prefix(), of(&src).prefix()), (false, "model.language_model.", "model.language_model."));
+        assert_eq!(Config35::load(&src).unwrap().prefix, "model.language_model.");
+        let d = crate::runtime::describe::describe_dir(&src).unwrap_or_else(|e| panic!("{}", e.msg)).0;
+        assert_eq!((d.embed.as_str(), d.head.as_deref()), ("model.language_model.embed_tokens.weight", Some("lm_head.weight")));
+        for level in [Layout::Int6, Layout::Int5] {
+            let out = dir.join(level.name());
+            run_with(src.to_str().unwrap(), &out, 2, level, true).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!(crate::weights::v7_manifest(&out).unwrap().unwrap().0, level);
+            assert_eq!((Config35::load(&out).unwrap().prefix, of(&out).prefix()), ("model.language_model.", "model.language_model."));
+            assert_eq!(crate::runtime::describe::describe_dir(&out).unwrap_or_else(|e| panic!("{}", e.msg)).0.embed, d.embed);
+        }
+        // (the same config.json over the text model's own names)
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::copy(src.join("config.json"), plain.join("config.json")).unwrap();
+        let map: serde_json::Map<String, serde_json::Value> =
+            d.renamed("model.language_model.", "model.").names().into_iter().map(|n| (n, "model-00001.safetensors".into())).collect();
+        std::fs::write(plain.join("model.safetensors.index.json"), serde_json::json!({ "weight_map": map }).to_string()).unwrap();
+        assert_eq!((of(&plain).prefix(), of(&src).prefix()), ("model.", "model.language_model."));
+        assert!(crate::runtime::describe::describe_dir(&plain).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

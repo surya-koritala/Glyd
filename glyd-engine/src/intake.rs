@@ -258,7 +258,7 @@ fn signs_of(cfg: &serde_json::Value, groups: &[Group]) -> Vec<(String, String, S
 pub fn inspect(name: &str, config: &str, table: &Table) -> Result<Report> {
     let cfg: serde_json::Value = serde_json::from_str(config).map_err(|e| Error(format!("config.json: {e}")))?;
     // (a model type no builder takes: read from its files by structure, `runtime::generic`)
-    let c = ModelConfig::from_value(&cfg)?.with_files(&crate::runtime::generic::of_table(table));
+    let c = ModelConfig::from_value(&cfg)?.with_files(&crate::runtime::generic::of_table(table)).with_names(table.rows.iter().map(|r| r.name.as_str()));
     let have: BTreeSet<String> = table.rows.iter().map(|r| r.name.clone()).collect();
     let groups = table.compact();
     let mut r = Report {

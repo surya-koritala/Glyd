@@ -315,20 +315,15 @@ mod tests {
                 // (beside the other experts, on a second stream: a kernel whose blocks do not wait for one another; of more rows than go there, the step's own again)
                 let beside = Pass { beside: true, ..pass };
                 assert_eq!(row(shape, beside), [Whole, Whole, Tile, Tile, Step, Step, Library, Many, Many, Many, Many, Many], "{shape:?}, {pass:?}");
-                assert!(
-                    (17..=128).filter(|&m| super::super::aside::few_enough(m)).all(|m| super::super::aside::stands_aside(of(
-                        H100,
-                        Some(INT6_TAG),
-                        shape,
-                        m,
-                        beside
-                    ))),
-                    "{shape:?}, {pass:?}"
-                );
+                assert!((17..=64).all(|m| super::super::aside::stands_aside(of(H100, Some(INT6_TAG), shape, m, beside))), "{shape:?}, {pass:?}");
             }
         }
         assert_eq!(row((2048, 512), own), [Whole, Whole, Step, Step, Library, Library, Library, Library, Library, Library, Many, Many]);
         assert_eq!(row((1024, 2048), own), [Whole, Whole, Library, Library, Library, Library, Library, Library, Many, Many, Many, Many]);
+        // (a small one's products of a step of any size may go beside the other experts)
+        for (shape, m) in [(2048, 512), (1024, 2048)].into_iter().flat_map(|shape| (1..=128).map(move |m| (shape, m))) {
+            assert!(super::super::aside::stands_aside(of(H100, Some(INT6_TAG), shape, m, Pass { beside: true, ..EXPERTS })), "{shape:?}, {m} rows");
+        }
     }
 
     /// No other class of GPU takes a kernel of Hopper's, at any shape, layout or number of rows, and a slice of a Hopper GPU keeps the few-row products of a model that has them.

@@ -32,7 +32,7 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   the server's own port too.
 - The GPU is the one with the most free memory of those CUDA_VISIBLE_DEVICES shows. The context is `--ctx N` (`--context`);
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
-  (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
+  (4 if not given) is how many requests run at once: 1 to 128 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
   over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with an operation that takes
   one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
   16 users at once, on an H100 or another whole Hopper GPU for up to 64: a server of more does not load it and says so at its start. A block draft model (DFlash, DFlash 2 and DSpark, `--draft DIR`), which guesses a whole
@@ -525,7 +525,7 @@ goes after the others' for that long; it is a preference among what is kept and 
 3600 with `ttl: "1h"`). A request that begins as an earlier one did has that start without running it, where the model allows: on the models whose keys and values are paged (Gemma 4 and Muse Spark)
 the server finds the blocks of 16 tokens a prompt begins with by what they hold, whether the request that ran them is still running, is kept, has grown far past them or has ended,
 for as long as their memory has not been needed for something else; the Qwen3.5 layout (its Gated DeltaNet layers beside paged attention) finds the start any earlier request ran by the
-states it keeps at every chunk of a prompt, in a pool of fixed size made at load (512 MB by default, boundaries every chunk; a development build's `GLYD_ENGINE_STATE_SNAP_MB` and `GLYD_ENGINE_STATE_EVERY` set them), and so does Nemotron-H with its Mamba-2 states.
+states it keeps at every chunk of a prompt, in a pool of fixed size made at load (512 MB by default, boundaries every chunk; a development build's `GLYD_ENGINE_STATE_SNAP_MB` and `GLYD_ENGINE_STATE_EVERY` set them), and so does Nemotron-H with its Mamba-2 states. The end of each question longer than a chunk is kept too, in up to half of the pool, however many boundaries come after it: a template leaves the reasoning of an answered question out of the next prompt, which so begins as the last one did up to the question's end, and an agent's work on it goes on from there and not from the first token.
 On a model with sliding-window layers a start is found only where those layers still hold the window behind its end. So the blocks a sequence's window has moved past are the first
 used again, before the last window of any conversation kept beside it; the windows a later request is likely to go on from (behind a prompt's end, behind the end of a start
 that was found, and behind one that was lost and run again) are kept as a finished request's blocks are. The sliding-window layers' part of the cache holds a window and a
@@ -1616,7 +1616,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
-  `--no-draft` turns drafting off for every request.
+  `--no-draft` turns drafting off for every request. A server started with it, or a model with no draft head or draft model, reads the end of a prompt by other kernels than one that has either: the same rows, with sums
+  that round elsewhere. So a reply of the one may part from the other's where two tokens are nearly as likely; `draft: false` on a server that has a draft head or a draft model changes no prompt.
   The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has), or those of the block draft model that
   `--draft DIR` names, which guesses for every user in the place of the model's own draft head and may be stored in any quantized form that Glyd reads a model in (rows of the embedding that it holds otherwise than the model are read from its own files, and the start says how many; beside a Llama, Mistral, Qwen2 or Qwen3 model without experts none is loaded yet, and the start says so); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the

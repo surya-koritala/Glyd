@@ -435,7 +435,9 @@ impl Dyn {
             return err(format!("guesses drawn among the candidates of {rows} rows, where there is room for {}", cand.bytes / (4 * TOPK)));
         }
         let s = self.dev.stream;
-        self.kern.topk_rows(s, dr.p.logits.at(first, rows)?, dr.p.d.vocab as i32, rows as u32, cand.ptr, val.ptr)?;
+        // (by the head's first rows alone, a row's logits stand that much closer; such a pass's rows are its first)
+        let vocab = self.short_now().map_or(dr.p.d.vocab, |x| x.turn.rows);
+        self.kern.topk_rows(s, dr.p.logits.at(first, rows)?, vocab as i32, rows as u32, cand.ptr, val.ptr)?;
         let tok = dr.p.tok.ptr + 4 * first as u64;
         self.kern.guess_rows(s, (cand.ptr, val.ptr), at.rows, (laid.asks, laid.points), (at.pos, at.guess), n, (tok, self.sums_at(first, rows)), laid.lists)
     }

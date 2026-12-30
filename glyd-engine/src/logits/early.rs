@@ -21,7 +21,7 @@
 //! `--of prepare`: the same check of a step's rows prepared for an indexer and for the attention over its picks in one launch (src/kern/picks.rs `Picks::prepare`) against three, whose plant (`pool-norm`) is a pool
 //! normed by the queries' weights.
 //!
-//! `--steps N`: the time of a step, and of the head's passes behind it, at 1, 4, 16 and 64 rows, both ways by turns.
+//! `--steps N`: the time of a step, and of the head's passes behind it, at 1, 4, 16, 64, 96 and 128 rows where as many are asked for (--rows), both ways by turns.
 
 use super::{draft_model, level_layout, load_drafting_dyn, load_dyn, random_dyn_routed, room, DynOpts};
 use crate::args::Args;
@@ -37,8 +37,9 @@ use crate::sched::{Followed, ModelStep, PrefillJob, Row};
 use std::io::BufRead;
 use std::path::Path;
 
-/// The most rows of a step, and the tokens of every prompt but the first.
+/// The most rows of a step where none are named, the most that may be, and the tokens of every prompt but the first.
 const MOST: usize = 64;
+const NAMED: usize = 128;
 const SHORT: usize = 24;
 
 /// How many times the steps run with launches that begin early, in each of the two ways.
@@ -136,8 +137,8 @@ pub fn check(a: &Args) -> Result<()> {
     }
     let rows = super::sums::numbers(a, "rows")?.unwrap_or_else(|| if a.has("plant") { PLANTED.to_vec() } else { (1..=MOST).collect() });
     let users = rows.iter().copied().max().unwrap_or(0);
-    if rows.contains(&0) || !(1..=MOST).contains(&users) {
-        return err(format!("--rows: from 1 to {MOST}"));
+    if rows.contains(&0) || !(1..=NAMED).contains(&users) {
+        return err(format!("--rows: from 1 to {NAMED}"));
     }
     let k = a.num("k", 0usize)?;
     let mut e = engine(a, case, k)?;
@@ -514,9 +515,9 @@ impl Drop for Limit {
     }
 }
 
-/// `--steps N`: the middle of `n` steps' times at 1, 4, 16 and 64 rows with their graphs, and of the head's passes behind them, the two ways by turns, twice each.
+/// `--steps N`: the middle of `n` steps' times at 1, 4, 16, 64, 96 and 128 rows with their graphs, and of the head's passes behind them, the two ways by turns, twice each.
 fn times(e: &mut Dyn, plan: &Plan, n: usize) -> Result<()> {
-    for m in [1, 4, 16, 64].into_iter().filter(|m| plan.rows.iter().any(|r| r >= m)) {
+    for m in [1, 4, 16, 64, 96, 128].into_iter().filter(|m| plan.rows.iter().any(|r| r >= m)) {
         let mut ms = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
         for turn in 0..4 {
             let early = turn % 2;

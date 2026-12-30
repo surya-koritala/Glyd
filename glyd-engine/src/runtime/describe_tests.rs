@@ -1000,6 +1000,39 @@ fn every_recorded_release_describes_or_says_what_it_lacks() {
     }
 }
 
+/// Each recorded release of a wrapper whose text model's tensors are under `model.language_model.`, its config cut to its text model's: where the family's
+/// builder takes that config alone, the names say the prefix and every tensor the description reads is the release's.
+#[test]
+fn a_text_config_alone_is_held_to_its_wrappers_names() {
+    let headers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+    let mut seen = Vec::new();
+    for f in std::fs::read_dir(headers).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+        let name = f.file_stem().unwrap().to_str().unwrap().to_string();
+        let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let Some(cfg) = h["config"].as_str().and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok()) else { continue };
+        let Some(mut text) = cfg.get("text_config").filter(|t| t.is_object()).cloned() else { continue };
+        let have = header_names(&h);
+        if !have.iter().any(|n| n.starts_with("model.language_model.layers.0.")) {
+            continue;
+        }
+        for k in ["quantization_config", "tie_word_embeddings"] {
+            if let (Some(v), None) = (cfg.get(k), text.get(k)) {
+                text[k] = v.clone();
+            }
+        }
+        let Ok(alone) = describe(&text) else { continue };
+        if !alone.embed.starts_with("model.") {
+            continue;
+        }
+        let d = super::describe::describe_held(&text, &have).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert!(d.embed.starts_with("model.language_model."), "{name}: {}", d.embed);
+        d.check(&have, false).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        seen.push(name);
+    }
+    assert!(seen.iter().any(|n| n == "Qwen3.8-27B"), "{seen:?}");
+    println!("{seen:?}");
+}
+
 /// A loader's check (`describe_dir`) reads a Hub directory's index: a tensor the description reads is named where the index lacks it, a matrix is there in
 /// either stored form, and a directory Glyd packed (its glyd.json) is not held to it.
 #[test]
@@ -5261,7 +5294,7 @@ fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
     assert!(crate::dynamic::split::loader(&d).is_ok());
     let x = crate::dynamic::split::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(x.layers.len(), 43);
-    assert!(super::kinds::DSpark::AFTER_NOT_RUN.ends_with("which the executor does not run yet"));
+    assert!(super::kinds::DSpark::CORRECTED_NOT_RUN.ends_with("which the executor does not run yet"));
 }
 
 /// ERNIE-5.5-Flash-Preview's released header: the description reads every one of its 70,826 tensors, the drafter's too, each at the shape the

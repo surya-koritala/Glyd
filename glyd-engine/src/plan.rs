@@ -1822,6 +1822,11 @@ pub fn room_of(free: u64) -> u64 {
 /// The most guesses of a sequence a step runs of a model's own draft head (measured on an L40S with two models: three make the most tokens a second of one user, four never more than three).
 pub const HEAD_GUESSES: usize = 3;
 
+/// `HEAD_GUESSES`, or as many as a development build is asked for (GLYD_ENGINE_HEAD_GUESSES, 15 at the most): for the time of longer runs of guesses.
+pub fn head_guesses() -> usize {
+    crate::tune!("GLYD_ENGINE_HEAD_GUESSES").and_then(|n| n.parse::<usize>().ok()).map_or(HEAD_GUESSES, |n| n.clamp(1, 15))
+}
+
 /// The most users a draft model of the row's own kind guesses for (`sizing::own_draft_for`): as many as have a guess each in the rows a step has for them (`head_places`).
 pub const DRAFT_USERS: usize = 16;
 
@@ -7784,7 +7789,12 @@ pub mod sizing {
             layout
         };
         // (each matrix in the layout its part has at the level, as the loader packs it and a save holds it: src/parts.rs)
-        let (parts, of) = (crate::parts::Parts::of(row.family, moe.is_some(), at), d.parts());
+        // (a save made by another table says it: the matrices it keeps in bf16 are packed by that one)
+        let made = match packed.map(crate::weights::v7_manifest).transpose().map_err(refuse)?.flatten() {
+            Some((level, manifest)) => crate::parts::Parts::of_save(&manifest, level).map_err(refuse)?,
+            None => None,
+        };
+        let (parts, of) = (made.unwrap_or_else(|| crate::parts::Parts::of(row.family, moe.is_some(), at)), d.parts());
         let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
         // (as `Dyn::unpack_small` makes them: neither the embedding's nor the head's, which other kernels read, nor those of a level that codes whole matrices)
         let of_a_layer = |p: &Pack35| p.parts.iter().all(|(n, _)| *n != d.embed && Some(n) != d.head.as_ref() && !n.contains(".experts."));

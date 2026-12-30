@@ -149,6 +149,7 @@ fn an_ask_keeps_every_setting_over_the_wire() {
         counted: None,
         resume: vec![10, 11],
         logprob_ids: vec![12],
+        question: true,
         no_draft: true,
     };
     let reply = Reply { params, max_new: 20, ignore_eos: true, logprobs: Some(3), stop_ids: vec![13], progress: true, adapter: 0 };

@@ -1,2 +1,0 @@
-- A plain completion's `top_logprobs` lists the token itself beside the likeliest ones, as OpenAI's API and vLLM do, also where it is not one of them.
-- The guide has a page with the commands to score a model with lm-evaluation-harness and Inspect, so you can check a level's quality with a tool you know.

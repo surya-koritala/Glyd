@@ -88,6 +88,17 @@ spell "$1"
 echo "$here at ${sha:0:12} ($(git log -1 --format=%s "$sha")), release v$py:"
 c=$(ci "$sha"); echo "  CI: $c"
 [ "$c" = success ] || no "CI with its slow tier has not succeeded on this commit (a newer push to main stops an older run's slow jobs): run it in full by hand, which no push stops (gh workflow run ci.yml --ref main -f commit=$sha), and check again when it has passed"
+# Glyd Code's page: the sum a release holds it to stands in code/page.sum by the key of what the page is made of (release.yml's job glyd-code-page stops without it)
+# (the key is said by the commit's own script, so it is run for a commit of main or of a release branch of this repository alone, and with none of the caller's environment)
+ours() { local b; for b in $(git for-each-ref --format='%(refname)' refs/remotes/origin/main 'refs/remotes/origin/release-*'); do git merge-base --is-ancestor "$sha" "$b" && return 0; done; return 1; }
+if ! git show "$sha:code/page.sum" > /dev/null 2>&1; then :
+elif ! ours; then no "the commit is on neither origin/main nor an origin/release-* branch: git fetch, or push its branch"
+else
+  at=$(mktemp -d); mkdir "$at/home"; git archive "$sha" code | tar -xf - -C "$at"
+  key=$(cd "$at" && env -i PATH="$PATH" HOME="$at/home" bash code/page.sh key); rm -r "$at"
+  if git show "$sha:code/page.sum" | grep -q "^$key "; then echo "  Glyd Code's page: code/page.sum has the sum of $key"
+  else no "code/page.sum has no sum for Glyd Code's page as it is ($key): gh workflow run release.yml --ref BRANCH -f task=glyd-code builds it and says the line to write there"; fi
+fi
 bad=$(problems)
 if [ -z "$bad" ]; then
   echo "  version files agree: Cargo $cargo, Python $py$($pre || echo '; the docs name it')"

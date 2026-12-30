@@ -1,1 +1,0 @@
-- `glyd connect aider`: the line it prints gives aider as much of the conversation's history as the server's context has room for (`--max-chat-history-tokens`), where aider shortens the history of a model it does not know from 1,024 tokens on.

@@ -238,15 +238,15 @@ pub(super) fn row_dups(groups: usize, sp: impl Iterator<Item = (usize, usize)>) 
 }
 
 /// The rows a CUDA graph of a step of `n` rows that decode is captured for (`Dyn::rows_bucket`): the least power of two at or above n, or 24 or 48 (the few-row products' own
-/// sizes: src/skinny.rs, `Tiles`) or 192 (the products of many rows take them in groups of 64), or 80, 96 or 112 where `between` (`Dyn::steps_between`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
-pub(super) fn bucket(n: usize, most: usize, between: bool) -> Option<usize> {
+/// sizes: src/skinny.rs, `Tiles`) or 192 (the products of many rows take them in groups of 64), or those of `draft::BETWEEN` up to `between` rows (`Dyn::steps_between`), below `most`, else `most` (the head's rows, which a step never passes); None for one row (the sequence's own graph) or more than `most`.
+pub(super) fn bucket(n: usize, most: usize, between: usize) -> Option<usize> {
     if n < 2 || n > most {
         return None;
     }
     let size = match n {
         17..=24 => 24,
         33..=48 => 48,
-        65..=112 if between => n.next_multiple_of(16),
+        65..=112 | 129..=176 if n.next_multiple_of(16) <= between => n.next_multiple_of(16),
         129..=192 => 192,
         _ => n.next_power_of_two(),
     };
@@ -1565,7 +1565,7 @@ impl HeadRoom {
         let blocks = super::block::front(head).is_some();
         // (the states of a chunk twice: those the pass moves, which a head of the model's streams needs no copy of, and those read later. Of a block draft model, those the model leaves for it and those read later)
         let states = head.width(super::Slot::Hid) * (1 + (blocks || super::head::state(head) == super::Slot::H) as usize);
-        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::HEAD_GUESSES };
+        let each = if blocks { super::block::guesses_beside(model, head) } else { crate::plan::head_guesses() };
         // (its places in the lists of `follow::Follows`, a block drafter's choice among pairs, and what a guess for a reply that draws is drawn with)
         let row = |each: usize| super::follow::row_bytes(head, each) + super::block::row_bytes(head) + super::drawn::row_bytes(head, each);
         HeadRoom {
@@ -1635,7 +1635,7 @@ impl HeadRoom {
     /// For a server of `users` sequences of `ctx` tokens whose steps take up to `beside` guesses.
     pub(crate) fn bytes(&self, users: usize, ctx: usize, beside: usize) -> u64 {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
-        let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads), step_rows(users, Some(self.steps.guesses)));
+        let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads.max(users)), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
         let pass = self.pass(rows);
         let wider = StepRoom::parts(self.parts, rows.max(pass)).saturating_sub(StepRoom::parts(self.steps.heads, rows));
@@ -2118,7 +2118,7 @@ impl Dyn {
         let tabs = (0..windows.len()).map(|_| Buf::zeroed(users * tlen * 4)).collect::<Result<Vec<_>>>()?;
         // (a row a sample of the head: with drafts, more than a sequence each)
         // (and for a pass of a block draft model's whole blocks)
-        let head = self.head_room().min(head_rows(self.wide_steps()));
+        let head = self.head_room().min(BLOCK_ROWS);
         let whole = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
         let rows = self.row_tabs_for(&group, windows.len(), users.max(head).max(whole), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
@@ -3367,6 +3367,10 @@ impl Dyn {
             self.rows_eager.set(self.rows_eager.get() + 1);
         }
         let rows = graph.unwrap_or(n);
+        #[cfg(feature = "dev")]
+        if decode {
+            crate::stepsizes::step(n, rows);
+        }
         if let Some(k) = graph {
             pos.resize(k, -1);
             ropes.resize(k, (0, -1));
@@ -3464,15 +3468,22 @@ impl Dyn {
         bucket(n, top, self.steps_between())
     }
 
-    /// Whether steps of 65 to 112 rows have graphs of their own here (`draft::BETWEEN`), and are not padded to 128: on a GPU whose tiles for a step's rows have one of 96 beside that of 128 (`dense_hopper::FED_TILES`), which take
-    /// just the rows there are. A row has the bits in each that it has in 128. The products of other GPUs take such rows in groups of 64, and those of the lossless and the FP8 layouts go by other tiles, whose bits of a row are not
-    /// promised to be the same in all these sizes. A development build's GLYD_ENGINE_ROWS_BETWEEN=0: none, to compare; 1: on any GPU, to run `roundcheck`'s steps of them where no such tile is.
-    pub(crate) fn steps_between(&self) -> bool {
+    /// The rows up to which steps have graphs of the sizes of `draft::BETWEEN` here, and are not padded to 128 or 192; 0: none. On a GPU whose tiles for a step's rows have one of 96 beside that of 128 (`dense_hopper::FED_TILES`), which
+    /// take just the rows there are; the same GPU has tiles of 160 and 176 rows for a larger pass, where 177 rows and more take one of 256. A row has the bits in 80, 96 and 112 rows that it has in 128; in more than 128 it has those of
+    /// another tile, and may have others in 160 rows than in 192, as in 192 than in 128. The products of other GPUs take such rows in groups of 64, and those of the lossless and the FP8 layouts go by other tiles, whose bits of a row
+    /// are not promised to be the same up to 128. Those past 128 rows only where a development build asks for them (`dense_hopper::past_128`: GLYD_ENGINE_ROWS_BETWEEN=176); its GLYD_ENGINE_ROWS_BETWEEN=0: none, to compare; 1: all on any GPU, to run `roundcheck`'s steps of them where no such tile is.
+    pub(crate) fn steps_between(&self) -> usize {
         let tiled = |m: &Mat| !matches!(m, Mat::F8(_)) && !m.packed_opt().is_some_and(|p| p.pack.is_twelve());
         let word = crate::tune!("GLYD_ENGINE_ROWS_BETWEEN");
-        (self.many.as_ref().is_some_and(|k| k.has_step_tile(96)) || word.as_deref() == Some("1"))
-            && self.big.mats.iter().all(tiled)
-            && word.as_deref() != Some("0")
+        let all = crate::draft::BETWEEN[crate::draft::BETWEEN.len() - 1];
+        match word.as_deref() {
+            _ if !self.big.mats.iter().all(tiled) => 0,
+            Some("0") => 0,
+            Some("1") => all,
+            _ if !self.many.as_ref().is_some_and(|k| k.has_step_tile(96)) => 0,
+            _ if crate::dense_hopper::past_128() => all,
+            _ => 128,
+        }
     }
 
     /// Whether the graphs of steps of rows that decode are of every row count, not padded: where a block of experts is in the expert cache, whose plan a padding row's
@@ -3614,12 +3625,6 @@ impl Dyn {
         Ok(())
     }
 
-    /// (a check's) Up to `n` sequences in a step from here on, a row each, before the step is made (`serve_rows`): a server holds 64 of them, and its steps are of more rows only by the guesses beside them.
-    #[cfg(feature = "dev")]
-    pub(crate) fn seqs_to(&mut self, n: usize) {
-        self.seqs_most = n.clamp(HEAD_ROWS, BLOCK_ROWS);
-    }
-
     /// Ready to be a scheduler's step for up to `users` sequences: the head's room for a row each, and as many more sequences as the GPU's free memory holds (the first is this one's). None where this
     /// engine runs one sequence only (a draft model, a stage of a split model, a description `add_seqs` refuses).
     pub fn serve_rows(&mut self, users: usize) -> Result<Option<usize>> {
@@ -3655,7 +3660,7 @@ impl Dyn {
         // (a step's sequences begin empty: what a reply before this left in the one sequence is not a scheduler's, which would find its first slot holding tokens)
         self.reset()?;
         // (no more than the plan's sequences, where a plan sized this engine: `take_plan`)
-        let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(self.seqs_most));
+        let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(BLOCK_ROWS));
         // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`; where the drafts of several sequences ride in a
         // step, the rows a step gives the bits of their own passes, `ModelStep::draft_rows`)
         let guesses = match &self.lookup {
@@ -3663,7 +3668,7 @@ impl Dyn {
             _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: self.guess_rows_most() }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.few_rows_most()) } else { Guesses::Alone }),
         };
-        let head = step_rows(users, guesses).min(self.chunk.min(head_rows(follows && self.wide_steps() || self.seqs_most > HEAD_ROWS)));
+        let head = step_rows(users, guesses).min(self.chunk.min(head_rows(follows && self.wide_steps() || users > HEAD_ROWS)));
         if head > 1 {
             self.set_head_rows(head)?;
         }
@@ -3783,18 +3788,20 @@ impl Dyn {
     }
 
     /// The states of the sequence in `t`, in `place` (`states_after`), kept under `key`, the name of its block `b`, which ends at the token they are after (a boundary):
-    /// where that block is the one the name finds and no copy of this run's is kept yet.
-    fn keep_states_at(&mut self, t: usize, b: usize, key: u128, place: super::places::Place) -> Result<()> {
+    /// where that block is the one the name finds and no copy of this run's is kept yet. `end`: they are a question's end (`snaps::Lru::ends`).
+    fn keep_states_at(&mut self, t: usize, b: usize, key: u128, place: super::places::Place, end: bool) -> Result<()> {
         let pg = self.paged.as_ref().expect("paged");
         let blk = pg.pages.table(t, 0)[b];
         if blk == 0 || pg.pages.named(0, key) != Some(blk) {
             return Ok(());
         }
         let from = self.states_in(t, place)?;
-        if self.named.lru.find(key, blk).is_none() {
-            self.host_states_leave(key)?;
+        match self.named.lru.find(key, blk) {
+            Some(i) if end => self.named.lru.ends(i),
+            Some(_) => {}
+            None => self.host_states_leave(key, end)?,
         }
-        let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
+        let Some(i) = self.named.lru.place(key, blk, end) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
             if e.held.on() {
                 let to: Vec<u64> = e.named.bufs[i].iter().map(|b| b.ptr).collect();
@@ -3871,10 +3878,10 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 /// family). A pass of rows that all decode is one of few rows up to more of them where the engine's own few-row products are measured: `Dyn::few_rows_most`.
 pub(crate) const EXACT_ROWS: usize = 16;
 
-/// The most rows of a step whose logits are read (`Dyn::set_head_rows`), and those with a block draft model that follows the steps (`BLOCK_ROWS`).
+/// The most rows of a step whose logits are read (`Dyn::set_head_rows`) for up to as many sequences; those of more sequences, or with a block draft model that follows the steps, are `BLOCK_ROWS`.
 pub(crate) const HEAD_ROWS: usize = 64;
 
-/// The most rows of a step in which a block draft model's guesses ride: a whole block of 16 for each of 16 sequences. The guesses of a block are there whether a step checks them or not, so that one
+/// The most rows of any step, twice the most sequences of a server (`sched::MAX_USERS`); and those of a step in which a block draft model's guesses ride: a whole block of 16 for each of 16 sequences. The guesses of a block are there whether a step checks them or not, so that one
 /// more costs its row in the step alone, and how many of them pay is chosen by the steps' times (`draft::ahead`). Past the rows a pass takes as few a row has the bits of a larger pass, as it has beside
 /// as many other sequences.
 pub(crate) const BLOCK_ROWS: usize = 256;
@@ -4288,6 +4295,10 @@ impl Dyn {
         }
         // (a graph's padding rows: position -1, no key read or written, any token)
         let wide = bucket.unwrap_or(n);
+        #[cfg(feature = "dev")]
+        if decode {
+            crate::stepsizes::step(n, wide);
+        }
         pos.resize(wide, -1);
         src.resize(wide, 0);
         ropes.resize(wide, (0, -1));
@@ -5253,7 +5264,7 @@ impl ModelStep for Dyn {
     fn drafted(&self) -> [u64; 3] {
         self.rounds_n
     }
-    fn steps_between(&self) -> bool {
+    fn steps_between(&self) -> usize {
         Dyn::steps_between(self)
     }
     fn graph_of(&self, rows: usize) -> Option<usize> {
@@ -5293,6 +5304,15 @@ impl ModelStep for Dyn {
     }
     fn follow_lost(&mut self) -> u64 {
         self.rows_lost()
+    }
+    fn head_halts(&self) -> bool {
+        let on = crate::tune!("GLYD_ENGINE_HEAD_HALT").as_deref() == Some("1");
+        on && !self.follows_behind() && self.follows.as_ref().is_some_and(|f| f.says()) && !self.head_in_blocks()
+    }
+    fn follow_until(&mut self, halt: Option<crate::draft::Halt>) {
+        if let Some(f) = &mut self.follows {
+            f.until = halt;
+        }
     }
     fn follow_deep(&self) -> Option<usize> {
         self.behind_deep()
@@ -5668,7 +5688,15 @@ impl ModelStep for Dyn {
         let end = (first + keys.len()) * BLOCK;
         if let Some(&key) = keys.last().filter(|_| !self.cuts() && self.pooled() && end % self.named.every == 0) {
             if let Some(place) = self.states_after(t, end) {
-                self.keep_states_at(t, end / BLOCK - 1, key, place)?;
+                self.keep_states_at(t, end / BLOCK - 1, key, place, false)?;
+            }
+        }
+        Ok(())
+    }
+    fn keep_question(&mut self, slot: i32, upto: usize, key: u128) -> Result<()> {
+        if self.shares_starts() && !self.cuts() {
+            if let Some(place) = self.states_after(slot as usize, upto) {
+                self.keep_states_at(slot as usize, upto / BLOCK - 1, key, place, true)?;
             }
         }
         Ok(())
@@ -6006,21 +6034,23 @@ mod tests {
     /// decode graphs); one row is its sequence's own graph, and more rows than the head holds none.
     #[test]
     fn a_step_takes_the_least_graph_that_holds_its_rows() {
-        let by = |between: bool| move |n: usize, most: usize| super::bucket(n, most, between);
-        let bucket = by(true);
+        let by = |between: usize| move |n: usize, most: usize| super::bucket(n, most, between);
+        let bucket = by(176);
         let got: Vec<Option<usize>> = (0..=10).map(|n| bucket(n, 8)).collect();
         assert_eq!(got, [None, None, Some(2), Some(4), Some(4), Some(8), Some(8), Some(8), Some(8), None, None]);
         // (a head of rows that is no power of two: the ladder ends at it)
         assert_eq!((bucket(5, 6), bucket(6, 6), bucket(3, 6)), (Some(6), Some(6), Some(4)));
         assert_eq!([16, 17, 24, 25, 32, 33, 48, 49, 64].map(|n| bucket(n, 64)), [16, 24, 24, 32, 32, 48, 48, 64, 64].map(Some));
         assert_eq!((bucket(17, 20), bucket(33, 40)), (Some(20), Some(40)));
-        assert_eq!([64, 65, 80, 81, 96, 97, 112, 113, 128, 129].map(|n| bucket(n, 256)), [64, 80, 80, 96, 96, 112, 112, 128, 128, 192].map(Some));
-        assert_eq!([64, 65, 80, 96, 112, 128, 129].map(|n| by(false)(n, 256)), [64, 128, 128, 128, 128, 128, 192].map(Some));
-        assert_eq!((bucket(70, 72), by(false)(70, 72)), (Some(72), Some(72)));
+        assert_eq!([64, 65, 80, 81, 96, 97, 112, 113, 128, 129].map(|n| bucket(n, 256)), [64, 80, 80, 96, 96, 112, 112, 128, 128, 144].map(Some));
+        assert_eq!([144, 145, 160, 161, 176, 177, 192, 193, 256].map(|n| bucket(n, 256)), [144, 160, 160, 176, 176, 192, 192, 256, 256].map(Some));
+        assert_eq!([64, 65, 80, 96, 112, 128, 129, 160].map(|n| by(0)(n, 256)), [64, 128, 128, 128, 128, 128, 192, 192].map(Some));
+        assert_eq!([65, 112, 128, 129, 160, 176].map(|n| by(128)(n, 256)), [80, 112, 128, 192, 192, 192].map(Some));
+        assert_eq!((bucket(70, 72), by(0)(70, 72), bucket(130, 140)), (Some(72), Some(72), Some(140)));
         // (a step's time is kept by the rows it is run in: the sizes `draft::Pace` keeps apart are these)
         let sizes: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| bucket(n, BLOCK_ROWS)).chain([1]).collect();
         assert!(sizes.iter().eq(crate::draft::LADDER.iter()), "{sizes:?}");
-        let padded: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| by(false)(n, BLOCK_ROWS)).chain([1]).collect();
+        let padded: std::collections::BTreeSet<usize> = (2..=BLOCK_ROWS).filter_map(|n| by(0)(n, BLOCK_ROWS)).chain([1]).collect();
         assert!(sizes.difference(&padded).eq(crate::draft::BETWEEN.iter()), "{padded:?}");
     }
 
