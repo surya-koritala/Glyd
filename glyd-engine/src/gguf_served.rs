@@ -644,7 +644,7 @@ pub(crate) mod tests {
         let i = bytes.windows(key.len()).position(|w| w == key).expect("a key of the header") + key.len() + 4;
         bytes[i] ^= 1;
         // (written over as it lies: Windows cuts no file short that is mapped)
-        let mut f = File::options().write(true).open(&file).unwrap();
+        let mut f = std::fs::File::options().write(true).open(&file).unwrap();
         io::Write::write_all(&mut f, &bytes).unwrap();
         f.set_modified(time).unwrap();
         drop(f);
