@@ -162,7 +162,7 @@ index 310bb132..6b455953 100644
      }
  
 diff --git a/packages/core/test/codemode/fetch.test.ts b/packages/core/test/codemode/fetch.test.ts
-index 7e7bcb8a..facb9a0d 100644
+index a19e67ed..72b8f38d 100644
 --- a/packages/core/test/codemode/fetch.test.ts
 +++ b/packages/core/test/codemode/fetch.test.ts
 @@ -5,6 +5,7 @@ import { CodeModeBun } from "@opencode/core/codemode/bun"

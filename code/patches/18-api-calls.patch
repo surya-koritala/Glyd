@@ -264,7 +264,7 @@ index 7e05fdb6..1b6342cd 100644
  
  Delete a session and its child sessions.
 diff --git a/packages/core/test/codemode/fetch.test.ts b/packages/core/test/codemode/fetch.test.ts
-index a121e4a2..7e7bcb8a 100644
+index a121e4a2..a19e67ed 100644
 --- a/packages/core/test/codemode/fetch.test.ts
 +++ b/packages/core/test/codemode/fetch.test.ts
 @@ -66,7 +66,14 @@ const run = async (
@@ -276,8 +276,8 @@ index a121e4a2..7e7bcb8a 100644
 +  const given = options.api
 +  const own = Response.json({ data: { id: "ses_fetch" } })
 +  const api: CodeModeApi.Interface | undefined = given === undefined || given === CodeModeApi.unavailable ? given : {
-+    fetch: (request): Effect.Effect<Response, Error> =>
-+      request.method === "GET" && new URL(request.url).pathname === "/api/session/ses_fetch" ? Effect.succeed(own.clone()) : given.fetch(request),
++    fetch: (request) =>
++      request.method === "GET" && new URL(request.url).pathname === "/api/session/ses_fetch" ? Effect.sync((): Response => own.clone() as unknown as Response) : given.fetch(request),
 +  }
 +  const withApi = api ? Effect.provideService(base, CodeModeApi.Service, api) : base
    const withLocation = options.directory

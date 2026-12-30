@@ -2,9 +2,10 @@ A reply that was thinking alone, to the end of its room: the next step writes wi
 does not use up the two continuations of an answer. Where three of them come all the same, the words say what a person can do.
 
 diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/context.ts
+index 352b8369..46e797e8 100644
 --- a/packages/core/src/session/context.ts
 +++ b/packages/core/src/session/context.ts
-@@ -102,6 +102,8 @@
+@@ -111,6 +111,8 @@ export interface Interface {
        }
      | undefined
    >
@@ -13,7 +14,7 @@ diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/co
    readonly request: SessionModelRequest.Interface
  }
  
-@@ -186,6 +188,17 @@
+@@ -195,6 +197,17 @@ const layer = Layer.effect(
        return { agent, primary, selected }
      })
  
@@ -31,7 +32,7 @@ diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/co
      const selectSession = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
        const session = yield* store.get(sessionID)
        if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
-@@ -323,7 +336,7 @@
+@@ -346,7 +359,7 @@ const layer = Layer.effect(
        }
      })
  
@@ -41,6 +42,7 @@ diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/co
  )
  
 diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index 2d84f280..2100c6bf 100644
 --- a/packages/core/src/session/runner/llm.ts
 +++ b/packages/core/src/session/runner/llm.ts
 @@ -1,7 +1,7 @@
@@ -52,7 +54,7 @@ diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session
  import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
  import { Database } from "../../database/database.js"
  import { Bus } from "../../bus.js"
-@@ -51,11 +51,21 @@
+@@ -52,6 +52,9 @@ const MAX_STEPS_PROMPT =
  const CONTINUE_AFTER_OUTPUT_LIMIT =
    "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
  
@@ -62,19 +64,21 @@ diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session
  const CONTINUE_AFTER_EMPTY_RESPONSE =
    "Your previous response had no visible output. Continue and produce a visible response."
  
+@@ -61,6 +64,13 @@ const CONTINUE_AFTER_RELOAD =
  const hasVisibleAssistantOutput = (message: SessionMessage.Assistant) =>
    message.content.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
-+
+ 
 +/** A reply that its length ended while the model was still thinking: nothing of it is an answer. */
 +const onlyThought = (message: SessionMessage.Info | undefined) =>
 +  message?.type === "assistant" &&
 +  message.finish === "length" &&
 +  !hasVisibleAssistantOutput(message) &&
 +  message.content.some((part) => part.type === "reasoning" && part.text.trim() !== "")
- 
++
  type DrainInput = Parameters<Interface["drain"]>[0]
  
-@@ -337,13 +347,20 @@
+ const layer = Layer.effect(
+@@ -343,13 +353,20 @@ const layer = Layer.effect(
            continue
          }
          // Only once the check has passed, so what the hook records can't start another compaction.
@@ -98,7 +102,7 @@ diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session
          const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
          const endsTurnTool =
            (yield* flags.enabled("codemode_agents")) &&
-@@ -475,25 +492,25 @@
+@@ -493,25 +510,25 @@ const layer = Layer.effect(
            }),
            OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
              // The current response is included. User input or any other finish breaks the streak.
@@ -142,7 +146,7 @@ diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session
                return yield* new StepFailedError({
                  error: {
                    type: "output-limit",
-@@ -501,7 +518,10 @@
+@@ -519,7 +536,10 @@ const layer = Layer.effect(
                  },
                })
              if (outcome.needsContinuation) return true
@@ -155,9 +159,10 @@ diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session
            }),
            EmptyResponse: Effect.fn("SessionRunner.continueEmptyResponse")(function* () {
 diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
+index 3df8af2d..08add39e 100644
 --- a/packages/core/test/session-runner.test.ts
 +++ b/packages/core/test/session-runner.test.ts
-@@ -248,6 +248,8 @@
+@@ -250,6 +250,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
      }).pipe(Effect.andThen(Deferred.succeed(barrier.release, undefined)), Effect.asVoid)
    return {
      currentModel: model,
@@ -166,7 +171,7 @@ diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/sess
      credentialID: undefined as Credential.ID | undefined,
      compaction,
      experimental: undefined as ConfigExperimental.Info | undefined,
-@@ -467,7 +469,7 @@
+@@ -483,7 +485,7 @@ const layer = Layer.unwrap(
        changes: () => Stream.never,
      })
      const promptModels = Layer.mock(Model.Service, {
@@ -175,7 +180,7 @@ diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/sess
        all: () => Effect.succeed([]),
        available: () => Effect.succeed([]),
        default: () => Effect.undefined,
-@@ -7471,7 +7473,9 @@
+@@ -7614,7 +7616,9 @@ describe("SessionRunnerLLM", () => {
    for (const type of ["text", "reasoning"] as const) {
      scenario(`continues ${type} after an output token limit`, function* (s) {
        const nudge =
@@ -186,13 +191,10 @@ diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/sess
        const partial =
          type === "text"
            ? [
-@@ -7506,6 +7510,72 @@
-         Expected.assistant({ finish: "stop" }, [Expected.text("Finished")]),
-       ])
-       expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
-+    })
-+  }
-+
+@@ -7652,6 +7656,72 @@ describe("SessionRunnerLLM", () => {
+     })
+   }
+ 
 +  const thinking = () =>
 +    TestLLM.complete(
 +      { reason: "length" },
@@ -200,7 +202,7 @@ diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/sess
 +      StreamEvent.reasoningDelta({ id: "thought", text: "Still thinking" }),
 +      StreamEvent.reasoningEnd({ id: "thought" }),
 +    )
-+  const choose = (s: { currentModel: LanguageModel; modelInfo: Model.Info | undefined; bus: Bus.Interface }, ids: string[]) => {
++  const choose = (s: { currentModel: { readonly id: string; readonly provider: string }; modelInfo: Model.Info | undefined; bus: Bus.Interface }, ids: string[]) => {
 +    const [id, providerID] = [Model.ID.make(s.currentModel.id), Provider.ID.make(s.currentModel.provider)]
 +    s.modelInfo = Model.Info.make({
 +      ...Model.Info.default(providerID, id),
@@ -256,6 +258,21 @@ diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/sess
 +        },
 +      })
 +      expect(s.requests).toHaveLength(3)
-     })
-   }
- 
++    })
++  }
++
+   scenario("compacts when the provider cuts an oversized prompt to its window and replies with nothing", function* (s) {
+     // Xiaomi MiMo answers an oversized prompt with HTTP 200, finish "length", no output, and a prompt count that fills
+     // the window instead of rejecting it.
+diff --git a/packages/core/test/subagent-join-restart.test.ts b/packages/core/test/subagent-join-restart.test.ts
+index a1006957..743aee48 100644
+--- a/packages/core/test/subagent-join-restart.test.ts
++++ b/packages/core/test/subagent-join-restart.test.ts
+@@ -141,6 +141,7 @@ describe("held subagent restart recovery", () => {
+           attachmentPaths: () => Effect.succeed(undefined),
+           resolveModel: () => Effect.die(new Error("unused")),
+           selectTitle: () => Effect.succeed(undefined),
++          leastThinking: () => Effect.succeed(undefined),
+           // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+           request: undefined as never,
+         }),
