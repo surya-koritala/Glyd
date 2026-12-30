@@ -1,0 +1,1 @@
+- `glyd pack --parts` takes penguin for a kind of part: `--level wren --parts mlp=wren,rest=penguin` keeps everything but the experts and the feed-forwards at the release's own values.

@@ -487,12 +487,26 @@ fn planned(
     // (`walk` gives a tensor F32 where every save keeps it so: `kept_wide`)
     let cast = |t: &Tensor35| f32(&t.name) && !form.f32_kept && t.dtype != "F32";
     let copy = |t: &Tensor35| format!("{{\"copy\": {}{}}}", q(&t.name), if cast(t) { ", \"cast\": \"BF16\"" } else { "" });
+    // (a matrix of a part at penguin at a lossy level: the release's tensors it is read from, as they are, each once, which the loader packs lossless: `dynamic::host_pack`)
+    let whole = |own: &Own| own.layout(level, &parts) == Some(Layout::Tiered);
+    let kept_whole = |g: &Group| {
+        let mut names: Vec<&str> = Vec::new();
+        for (n, _) in g.packs.iter().filter(|x| whole(&x.1)).flat_map(|(p, _)| &p.parts).filter(|x| x.0 != crate::weights::ZERO_ROWS) {
+            let n = crate::parts::tensor_of(n);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        let cast = |n: &str| if f32(n) && !form.f32_kept { ", \"cast\": \"BF16\"" } else { "" };
+        names.iter().map(|n| format!("{{\"copy\": {}{}}}", q(n), cast(n))).collect::<Vec<_>>()
+    };
     // (from an export, the routed experts are its: after everything else, each block's experts then its rotation's signs)
-    let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !export || matches!(own, Own::Rest(_))).map(linear).collect::<Vec<_>>();
+    let packs = |g: &Group| g.packs.iter().filter(|(_, own)| !whole(own) && (!export || matches!(own, Own::Rest(_)))).map(linear).collect::<Vec<_>>();
+    let copies = |g: &Group| kept_whole(g).into_iter().chain(g.kept.iter().map(copy)).collect::<Vec<_>>();
     let mut puts: Vec<String> = if form.by_layer {
-        groups.iter().flat_map(|g| packs(g).into_iter().chain(g.kept.iter().map(copy))).collect()
+        groups.iter().flat_map(|g| packs(g).into_iter().chain(copies(g))).collect()
     } else {
-        groups.iter().flat_map(packs).chain(groups.iter().flat_map(|g| g.kept.iter().map(copy))).collect()
+        groups.iter().flat_map(packs).chain(groups.iter().flat_map(copies)).collect()
     };
     if export {
         let experts: Vec<(&Pack35, usize, usize, bool)> = groups
