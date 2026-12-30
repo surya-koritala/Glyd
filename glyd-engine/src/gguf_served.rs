@@ -3,13 +3,14 @@
 //! disk, where a copy of a 35B model took 115 GB and minutes.
 //!
 //! The reader is glyd-gpu's (`safetensors::set_away`), so whatever reads a checkpoint through it reads such a one. Another process that opens the directory by its path finds the GGUF by the record beside
-//! the header (`find`), and refuses it where the file is gone or another. What reads the bytes of the weight file itself has them another way: a table read by rows has its rows in the GGUF (`rows_at`),
+//! the header (`find`), which is read only in the cache that Glyd made, and refuses it where the file is gone or another. What reads the bytes of the weight file itself has them another way: a table read by rows has its rows in the GGUF (`rows_at`),
 //! and what cannot do without the file has it written first (`whole`), its size said and the disk's room looked at before.
 
 use crate::ffi::Error;
 use crate::gguf::{self, bf16_nearest, File, SOURCE};
 use crate::gguf_arch::{Out, Values};
 use crate::gguf_quant;
+use crate::records;
 use crate::ui::{Done, Refusal};
 use glyd_gpu::json::{self, Value as J};
 use glyd_gpu::safetensors::{self, Away};
@@ -392,20 +393,26 @@ pub fn find_from_now() {
     ONCE.call_once(|| safetensors::set_finder(find));
 }
 
-/// What the weight file `at`, a header alone, is read from: the GGUF that the record beside it names, where it is still the one the header was made of.
+/// What the weight file `at`, a header alone, is read from: the GGUF that the record beside it names, where the folder is one that Glyd made in its cache (`records::made_here`) and the file is still the
+/// one the folder was made of. None for a header alone anywhere else, which is refused as a file cut short.
 fn find(at: &Path) -> io::Result<Option<Away>> {
-    let Some(record) = at.parent().and_then(|d| std::fs::read_to_string(d.join(SOURCE)).ok()).and_then(|t| json::parse(&t).ok()) else { return Ok(None) };
-    let Some(from) = record.get("at").and_then(J::as_str).map(PathBuf::from) else { return Ok(None) };
-    let bad = |why: String| io::Error::other(format!("{}: its weights are read from {}, {why}", at.display(), from.display()));
+    let Some(dir) = at.parent().filter(|_| at.file_name().is_some_and(|n| n == WEIGHTS)) else { return Ok(None) };
+    let Some(record) = records::read(dir, &["gguf"], SOURCE).and_then(|t| json::parse(&t).ok()) else { return Ok(None) };
+    let Some(said) = record.get("at").and_then(J::as_str) else { return Ok(None) };
+    let bad = |why: String| io::Error::other(format!("{}: its weights are read from {said}, {why}", at.display()));
+    let from = records::place(said).ok_or_else(|| bad("which is not a whole path on this computer: name the GGUF again".into()))?;
     let f = File::open(&from).map_err(|e: Error| bad(format!("which cannot be read ({e})")))?;
+    let changed = || bad("which is not the file it was made of any more: name the GGUF again".into());
     if record.get("files").and_then(J::as_str) != Some(f.stamp().1.as_str()) {
-        return Err(bad("which is not the file it was made of any more: name the GGUF again".into()));
+        return Err(changed());
     }
-    let there = head_alone(at);
+    // (the folder's name ends with what the GGUF's own header makes of it, and the header beside the record is the one that its tensors make: their names, shapes, places and the size)
     let (outs, lossy) = gguf::outs_of(&f).map_err(|e| bad(e.what))?;
+    let named = dir.canonicalize()?.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{}", gguf::key_of(&f, &outs))));
+    let there = head_alone(at);
     let l = Layout::of(&f, outs, lossy, there.as_deref().and_then(kinds_in).as_ref()).map_err(|e| bad(e.what))?;
-    if there.as_ref() != Some(&l.head) {
-        return Err(bad("which this version reads in another way: name the GGUF again".into()));
+    if !named || there.as_ref() != Some(&l.head) {
+        return Err(changed());
     }
     let s = Arc::new(Served { f, l, kept: Mutex::default() });
     let there = away(&s);
@@ -550,6 +557,57 @@ pub(crate) mod tests {
 
     fn embedding(out: &Path) -> Vec<u8> {
         Checkpoint::open(out).unwrap().read("model.embed_tokens.weight").unwrap()
+    }
+
+    /// A record is followed only in the cache that Glyd made, and only to a whole path; anywhere else a header alone is a file cut short.
+    #[test]
+    fn a_record_elsewhere_is_not_followed() {
+        let (dir, file, out) = made("elsewhere");
+        forget(&out);
+        let name = out.file_name().unwrap();
+        let copied = |to: &Path| {
+            std::fs::create_dir_all(to).unwrap();
+            std::fs::read_dir(&out).unwrap().flatten().for_each(|e| drop(std::fs::copy(e.path(), to.join(e.file_name())).unwrap()));
+        };
+        // (the whole folder copied to another place, one deeper in the cache, and one that the cache holds a link to)
+        let (away, deeper) = (dir.join("models").join(name), dir.join("cache/inner").join(name));
+        copied(&away);
+        copied(&deeper);
+        let mut others = vec![away.clone(), deeper];
+        #[cfg(unix)]
+        {
+            let linked = dir.join("cache").join(format!("linked-{}", name.to_string_lossy()));
+            std::os::unix::fs::symlink(&away, &linked).unwrap();
+            others.push(linked);
+        }
+        for d in &others {
+            assert!(find(&d.join(WEIGHTS)).unwrap().is_none(), "{}", d.display());
+            assert!(Checkpoint::open(d).is_err() && served(&d.join(WEIGHTS)).is_none(), "{}", d.display());
+        }
+        // (in its own folder it is, and there only with a whole path, whatever else the record says)
+        assert!(find(&out.join(WEIGHTS)).unwrap().is_some());
+        forget(&out);
+        let text = std::fs::read_to_string(out.join(SOURCE)).unwrap();
+        let whole = json::parse(&text).unwrap().get("at").and_then(J::as_str).unwrap().to_string();
+        let up = format!("{}/../{}", file.parent().unwrap().display(), file.strip_prefix(dir.parent().unwrap()).unwrap().display());
+        for at in [up.as_str(), "tiny-Q8_0.gguf", "../../tiny-Q8_0.gguf", r"\\server\share\tiny-Q8_0.gguf"] {
+            let quoted = |t: &str| json::to_compact(&J::String(t.into()));
+            std::fs::write(out.join(SOURCE), text.replace(&quoted(&whole), &quoted(at))).unwrap();
+            let e = find(&out.join(WEIGHTS)).err().expect("refused").to_string();
+            assert!(e.contains("which is not a whole path on this computer"), "{at}: {e}");
+        }
+        // (another GGUF at the place, of the same length and time: its header is not the folder's)
+        std::fs::write(out.join(SOURCE), &text).unwrap();
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        // (a number of its metadata: the key, its type, the value)
+        let key = b"qwen3.context_length";
+        let i = bytes.windows(key.len()).position(|w| w == key).expect("a key of the header") + key.len() + 4;
+        bytes[i] ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        assert!(find(&out.join(WEIGHTS)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Another process has the directory's path alone: the weights are found by the record in it, and refused in words where the GGUF is another one or gone. Named again, a file that changed is read.

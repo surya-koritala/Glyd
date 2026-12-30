@@ -1306,6 +1306,19 @@ pub(crate) fn is_made(dir: &Path) -> bool {
     dir.join(SOURCE).is_file()
 }
 
+/// What names the directory made of the file `f`, whose release's tensors are `outs`, beside the file's own name.
+pub(crate) fn key_of(f: &File, outs: &[Out]) -> String {
+    let mut h = Sha256::new();
+    // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
+    h.update(gguf_arch::VERSION.as_bytes());
+    h.update(f.header_bytes());
+    // (a directory made of such a file before its draft layer was read lacks it: made again, and no other file's)
+    if outs.iter().any(|o| o.name.starts_with("mtp.")) {
+        h.update(b"mtp");
+    }
+    h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
 /// The release's tensors of the file `f`, and whether it is a quantized one.
 pub(crate) fn outs_of(f: &File) -> Done<(Vec<Out>, bool)> {
     let (_, _, outs) = read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?))?;
@@ -1340,15 +1353,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let Taken { row, config, outs, tokenizer, tokenizer_config } = taken(&f, &file)?;
     let lossy = quantized(g);
     sampling_said(g).iter().for_each(|l| log(l));
-    let mut h = Sha256::new();
-    // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
-    h.update(gguf_arch::VERSION.as_bytes());
-    h.update(f.header_bytes());
-    // (a directory made of such a file before its draft layer was read lacks it: made again, and no other file's)
-    if outs.iter().any(|o| o.name.starts_with("mtp.")) {
-        h.update(b"mtp");
-    }
-    let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let key = key_of(&f, &outs);
     let stem = split_of(&first).map_or(first.strip_suffix(".gguf").unwrap_or(&first), |(prefix, _, _)| prefix);
     let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
     let dir = root.join(format!("{stem}-{key}"));
@@ -1367,8 +1372,10 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     // (the Hub repo of a file in the Hub's cache, kept beside: `glyd rm REPO` and `glyd ls` know the copy by it once the repo's files are gone. It is not
     // part of what makes the copy the file's own: a copy made before it was kept is the file's still, and is given it)
     let repo = crate::models::repo_of_path(path);
-    // (and where the file is, which another process that opens the directory reads the weights from)
-    let at = f.path.canonicalize().unwrap_or_else(|_| f.path.clone()).to_string_lossy().into_owned();
+    // (and where the file is, which another process that opens the directory reads the weights from: its folder in full, its own name as it is, which is a link in the Hub's cache and says which part of a
+    // split it is)
+    let folder = f.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let at = folder.canonicalize().ok().zip(f.path.file_name()).map_or_else(|| f.path.clone(), |(d, n)| d.join(n)).to_string_lossy().into_owned();
     let place = std::iter::once(("at".to_string(), J::String(at))).chain(repo.iter().map(|r| ("repo".into(), J::String(r.clone()))));
     let recorded = json::to_python(&J::Object(source.iter().cloned().chain(place).collect()), 2);
     let source = json::to_python(&J::Object(source), 2);
@@ -1383,6 +1390,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
             }
             // (a copy made before its license files were kept has them from now: #243)
             crate::license::keep(&release_dir(path), &dir);
+            crate::records::made_in(root);
             gguf_served::serve(f, outs, lossy.is_some(), &dir.join(WEIGHTS))?;
             return Ok(dir);
         }
@@ -1429,6 +1437,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         }
     }
     // (it was read by the name it had while it was made)
+    crate::records::made_in(root);
     gguf_served::moved(&tmp, &dir)?;
     Ok(dir)
 }
