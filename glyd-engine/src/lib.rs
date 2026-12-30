@@ -211,6 +211,8 @@ pub mod nemotron;
 pub mod net;
 pub mod offload;
 pub mod ops;
+#[cfg(feature = "dev")]
+pub mod stepsizes;
 // (the served model's checks of the GPU job: several users at once, the operational endpoints and the drain, the listeners)
 pub mod audio;
 #[cfg(feature = "dev")]

@@ -698,12 +698,10 @@ mod tests {
         let x = &lowered[0];
         let names: Vec<&str> = x.mats.iter().flat_map(|m| m.members.iter().map(String::as_str)).chain(x.small.iter().flat_map(|s| s.split('|'))).collect();
         assert!(names.len() > 43 * 10 && !names.iter().any(|n| n.starts_with("model.mtp.")), "{} names", names.len());
-        // (drafting with it: refused by name where its head is lowered and where the model's taps for it are made)
+        // (drafting with it: refused by name where its head is lowered)
         let low = |d: &Described, e: Vec<i64>, mp: usize| lower(d, e, mp, &Stage::whole(d.desc.blocks.len() / 2));
         let e = super::super::lower::draft_head(&whole, vec![2], 4096, low).map(|_| ()).unwrap_err().msg;
-        assert!(e.ends_with(kinds::DSpark::AFTER_NOT_RUN), "{e}");
-        let e = super::super::head::tap(&mut lowered.remove(0), &whole).unwrap_err().msg;
-        assert!(e.ends_with(kinds::DSpark::AFTER_NOT_RUN), "{e}");
+        assert!(e.ends_with(kinds::DSpark::CORRECTED_NOT_RUN), "{e}");
     }
 
     /// A matrix stored transposed is turned as it is read: value (i, j) of the role's [rows, cols] is the stored [cols, rows]'s (j, i).

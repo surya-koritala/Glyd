@@ -1378,6 +1378,18 @@ mod tests {
         let n = check(Layout::Int6, INT6_TAG);
         assert_eq!(kept_words(&out).unwrap().unwrap(), format!("{n} matrices it keeps in 16 bits are packed as the model loads: {n} at the kestrel level"));
         assert_eq!(manifest.get("parts").and_then(Value::as_str), Some("experts=wren,mlp=wren,rest=kestrel"), "the save says its table");
+        // (`glyd pack --parts` over it: the same table keeps it, however it is written, another one or another level is refused)
+        let again = |words: &str, level: Layout| crate::pack::run_in_parts(src.to_str().unwrap(), &out, 2, level, Parts::parse(words, level).unwrap());
+        again("experts=wren,mlp=wren,rest=kestrel", Layout::Int4).unwrap();
+        for (words, level) in [("rest=wren", Layout::Int4), ("rest=kestrel", Layout::Int6)] {
+            let e = again(words, level).unwrap_err().msg;
+            assert!(e.contains("at other levels (experts=wren,mlp=wren,rest=kestrel)"), "{e}");
+        }
+        // (and into a directory of its own: the save that the plan by the same table made, packs and all)
+        let own = dir.join("own");
+        crate::pack::run_in_parts(src.to_str().unwrap(), &own, 2, Layout::Int4, table).unwrap();
+        let made = stored(&own).unwrap().unwrap().1;
+        assert!(["parts", "packs", "tensors"].iter().all(|k| made.get(k) == manifest.get(k)), "the save of `run_in_parts`");
         // (and the values of the mixes' matrices for the kernels that multiply by them in bf16, which are the release's, bit for bit, whatever level their packs have)
         let (ck, release, d) = (Checkpoint::open(&out).unwrap(), Checkpoint::open(&src).unwrap(), super::lowered_of(&out, &config, 1100).unwrap());
         let values = super::super::mix_values(&ck, &d, true, None).unwrap();

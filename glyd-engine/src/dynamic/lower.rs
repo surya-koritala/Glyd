@@ -2233,7 +2233,7 @@ pub fn draft_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, bloc
 /// DSpark's draft head (`kinds::DSpark`; vLLM models/deepseek_v4/nvidia/dspark.py, SGLang models/deepseek_v4_dspark.py): its blocks the model's decoder layers
 /// of the window alone, lowered as the model's are (`blocks`) on a model of them with the head's final norm and its collapse's own roles (a hyper-head's
 /// `out_hc_*`); its front `MtpFront::Block` (the block's tokens' embeddings as its streams, the Markov head's two matrices after the LM head); its context
-/// (`ModelDesc::context`): the model's taps of a row (Hid, the target layers' inputs side by side) to FP8 where the release's products quantize their input,
+/// (`ModelDesc::context`): the model's taps of a row (Hid, the target layers' rows side by side: `head::tap`) to FP8 where the release's products quantize their input,
 /// `main_proj`, `main_norm` (the head's `norm_hidden` kind), to FP8, then each layer's own key product and key operation (normed, rotated, into its window) of
 /// that main_x. A layer's attention reads its window to the block's last row (`Dyn::ahead`).
 fn block_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, blocks: impl Fn(&Described, Vec<i64>, usize) -> Result<L>) -> Result<L> {
@@ -2244,9 +2244,9 @@ fn block_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, blocks: 
         return err(format!("{what}: the description names no draft head"));
     };
     let ds = h.dspark.as_ref().ok_or_else(|| Error(format!("{what}: no DSpark form")))?;
-    // (a drafter whose targets are read after their layers, ERNIE's: the model runs without it, and drafting with it is refused here, by name)
-    if ds.after {
-        return err(format!("{what}: {}", crate::runtime::kinds::DSpark::AFTER_NOT_RUN));
+    // (ERNIE's: the model runs without it, and drafting with it is refused here, by name)
+    if d.desc.head.correction {
+        return err(format!("{what}: {}", crate::runtime::kinds::DSpark::CORRECTED_NOT_RUN));
     }
     if ds.block < 2 || ds.block > super::VERIFY_ROWS || ds.targets.is_empty() || ds.markov_rank == 0 {
         return err(format!(

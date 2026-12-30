@@ -119,7 +119,7 @@ impl Parts {
     /// to be said, and such a save is the one made before saves said it, byte for byte.
     pub fn to_say(&self, family: Family, experts: bool, level: Layout) -> Option<String> {
         let own = Parts::of_family(family, experts, level);
-        NAMED.iter().map(|x| x.0).chain([Part::Other]).any(|p| self.at(p) != own.at(p)).then(|| self.to_string())
+        (!self.same_as(&own)).then(|| self.to_string())
     }
 
     /// The table the glyd.json `manifest` of a save at `level` says it was made by (`to_say`). None where it says none. One this glyd does not know is refused: the matrices the loader packs
@@ -212,6 +212,11 @@ impl Parts {
     /// The layout `part` is held in.
     pub fn at(&self, part: Part) -> Layout {
         NAMED.iter().position(|x| x.0 == part).and_then(|i| self.own[i]).unwrap_or(self.rest)
+    }
+
+    /// Whether every part is at the same level in `other`, however the two tables are written.
+    pub fn same_as(&self, other: &Parts) -> bool {
+        NAMED.iter().map(|x| x.0).chain([Part::Other]).all(|p| self.at(p) == other.at(p))
     }
 
     /// The one layout every part is held in, where it is one.

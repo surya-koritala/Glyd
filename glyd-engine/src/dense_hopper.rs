@@ -18,6 +18,10 @@ pub const FROM: usize = 65;
 /// Of 304 products measured on an H100 PCIe (21 shapes of 2 to 118 million weights, 65 to 2,048 rows, four layouts) this border gave nine to the one that was clearly the slower.
 const LEAST: usize = 1_800_000_000;
 
+/// The fewest weights of a matrix that takes this product where one tile of 160 or 176 rows holds the pass and one of 128 does not (`one_tile`), whatever the work: those of `FED_LEAST`, by whose tiles the same matrices have a step's rows
+/// up to 128. A step of more rows runs in 144, 160 or 176 (`Dyn::steps_between`), and by the work alone a matrix of ten million weights would go back to the library's product there.
+const ONE_LEAST: usize = FED_LEAST;
+
 /// A block's threads, and the outputs it multiplies (kernels/dense_hopper.cu: `Form`; those of a tall tile are its own, `Tile::outputs`).
 const THREADS: u32 = 384;
 const OUTPUTS: usize = 256;
@@ -195,6 +199,16 @@ impl Steps {
 /// So the sums of a wider matrix are begun anew every so many stages (kernels/dense_hopper.cu: `set_aside`).
 const RUN: i32 = 32;
 
+/// Whether a prompt's products of many rows take their newer order (`DenseHopper`'s `deals`, `together`, `copied` and `anew`): a development build that asks for it, GLYD_ENGINE_MANY_NEWER=1. Off as it comes: the first two
+/// parts move the last bits of a prompt's scores.
+pub(crate) fn many_newer(word: Option<&str>) -> bool {
+    word == Some("1")
+}
+
+/// The same for a prompt's products of many rows in their newer order (`many_newer`): 4,096 inputs, so that most matrices' sums are never set aside, and those of 15,360 inputs three times. Twice `RUN` leans by twice as much, which is
+/// still some millionths of a sum where its rounding to 16 bits is up to some thousandths.
+const MANY_RUN: i32 = 64;
+
 /// The same for a head's sums (`DenseHopper::run_wide`): 512 inputs, where the products of a head's fewer rows add 256 to 832 in a row, by its width. A head's sums go out as they are, so that a lean stays in the scores
 /// that a layer's rounding to 16 bits would drown.
 pub(crate) const HEAD_RUN: i32 = 8;
@@ -207,6 +221,17 @@ pub(crate) fn fed_run(word: Option<&str>, by: usize, exact: bool) -> Option<i32>
     let inputs: i32 = word.parse().ok()?;
     // (the kernel takes no other number: it asks for a stage's remainder by a mask, and by 0 less 1 no stage but the first has none)
     (inputs == 0 || inputs >= 64 && inputs.count_ones() == 1).then_some(inputs / 64)
+}
+
+/// The same for a prompt's many rows: `RUN`, `MANY_RUN` in their `newer` order, or as GLYD_ENGINE_MANY_ANEW names it to a development build (2048: as often as before).
+pub(crate) fn many_run(word: Option<&str>, newer: bool) -> Option<i32> {
+    // (this kernel counts the stages down and divides by their number once a tile: for never, more than a matrix has)
+    if word.is_none() {
+        Some(if newer { MANY_RUN } else { RUN })
+    } else {
+        // (a run that is asked for is the same whatever the rows and the layout)
+        fed_run(word, 0, true).map(|run| if run == 0 { 1 << 20 } else { run })
+    }
 }
 
 /// Where a product's sums go: to `y`, as they are (`wide`: floats) or rounded to 16 bits, each begun anew every `run` stages.
@@ -312,8 +337,33 @@ struct FedTiles {
     uneven: bool,
     /// For four, five and six bits those of an LM head's rows, by `FED_HEADS`: the sums as they are.
     heads: [[ByArgs<ArgsOf<crate::kt::fedhead64l6>>; FED_HEADS.len()]; 3],
-    /// Whether the rows that only make guesses have them (`fed_head_takes`), as they do. GLYD_ENGINE_HEAD_FED=0 (a development build's) leaves them to the tile that all processors share.
-    guesses: bool,
+    whose: HeadRows,
+}
+
+/// Whose rows a head makes by those tiles (`fed_head_takes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadRows {
+    Nobodys,
+    /// Those that only make guesses, a draft head's or a draft model's.
+    Guesses,
+    /// The model's own too, whose sums are then others in their last bits than by the tile that all processors share.
+    All,
+}
+
+impl HeadRows {
+    /// The guesses', unless a development build's GLYD_ENGINE_HEAD_FED says 0, nobody's, or 1, all.
+    fn asked(word: Option<&str>) -> HeadRows {
+        match word {
+            Some("0") => HeadRows::Nobodys,
+            Some("1") => HeadRows::All,
+            _ => HeadRows::Guesses,
+        }
+    }
+
+    /// Whether they are so; `guess`: they only make guesses.
+    fn take(self, guess: bool) -> bool {
+        self == HeadRows::All || guess && self == HeadRows::Guesses
+    }
 }
 
 impl FedTiles {
@@ -354,7 +404,7 @@ impl FedTiles {
             runs,
             uneven: is("fed-uneven"),
             heads,
-            guesses: crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref() != Some("0"),
+            whose: HeadRows::asked(crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref()),
         }))
     }
 
@@ -455,6 +505,14 @@ pub struct DenseHopper {
     lossless: Option<[ByArgs<ArgsOf<crate::kt::manyrows128l12>>; LOSSLESS_TILES]>,
     /// Whether a prompt's pass takes these kernels (false: a development build keeps the older products).
     on: bool,
+    /// Whether the tiles of several groups of rows are dealt out whole (`dealt`; false where a development build asks for the runs alone, GLYD_ENGINE_MANY_DEALT=0).
+    deals: bool,
+    /// Whether the clusters that share a tile add it up together where there are enough of them (`adds_together`; false where a development build leaves it to the last to come, GLYD_ENGINE_MANY_ADDERS=last).
+    together: bool,
+    /// Whether a tile's sums go to their places by one tensor copy, while the block goes on with its next tile (false where a development build asks for each thread's own writes, GLYD_ENGINE_MANY_COPIED=0). No bit turns on it.
+    copied: bool,
+    /// The stages after which the sums of a prompt's rows are begun anew (`many_run`).
+    anew: i32,
     sms: u32,
     /// The blocks of each tile's kernel that the GPU runs at once.
     blocks: [u32; TILES.len()],
@@ -485,14 +543,14 @@ pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
 }
 
 /// The tile (`TILES`) of a product of `m` rows by a matrix of `rows` rows and `cols` columns: the one that holds them in the fewest tiles, the smallest of those. By the smallest one alone for a matrix under 20 million
-/// weights, whose shares a processor are short: there the larger ones were no faster. `kinds`: how many of the tiles the layout has. In place of that one the tall tile, where the layout has it, if tall tiles have no more
+/// weights, whose shares a processor are short: there the larger ones were no faster, but where one of them holds what would else be two tiles (`one_tile`). `kinds`: how many of the tiles the layout has. In place of that one the tall tile, where the layout has it, if tall tiles have no more
 /// room for rows than those would (or than the smallest's: `TALL_TWO`), for a tile costs its whole time however few rows it holds; not for a large matrix (`TALL_LARGE`), nor for more inputs than the GPU's cache has room for
 /// (`TALL_INPUTS`), of which a small matrix takes the tile that reads them the least often.
 fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
     let (small, long) = (rows * cols < 20_000_000, m * cols > TALL_INPUTS);
     let wide = match small {
         true if kinds > TALL && long => CLUSTERED,
-        true => 0,
+        true => (0..kinds.min(TALL)).find(|&i| one_tile(m) && m <= TILES[i].rows).unwrap_or(0),
         false => (0..kinds.min(TALL)).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0),
     };
     let room = |i: usize| m.next_multiple_of(TILES[i].rows);
@@ -508,6 +566,18 @@ fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
     } else {
         wide
     }
+}
+
+/// Whether passes of 129 to 176 rows go by one tile of 160 or 176 whatever the matrix (`one_tile`), and steps of so many rows have graphs of their own (`Dyn::steps_between`): only where a development build asks for it
+/// (GLYD_ENGINE_ROWS_BETWEEN=176, or 1). Their rows have other last bits than in 192 rows, and the replies made with them are still to be read. The unit tests hold the choice as it is with them.
+pub(crate) fn past_128() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ASKED.get_or_init(|| crate::tune!("GLYD_ENGINE_ROWS_BETWEEN").is_some_and(|v| v == "176" || v == "1"))
+}
+
+/// Whether a pass of `m` rows is held by one tile of 160 or 176 rows and not by one of 128, where such passes are made of it (`past_128`).
+fn one_tile(m: usize) -> bool {
+    past_128() && (TILES[0].rows + 1..=TILES[CLUSTERED].rows).contains(&m)
 }
 
 /// The same with the pairs of tall tiles, for a matrix in layout `l` of `SHARED`'s: in the exact one, and in the others for one tile of a large matrix, they stand in for the tile that `tile` names where theirs have no more room
@@ -532,7 +602,8 @@ fn tiles_of(i: usize, rows: usize, m: usize) -> usize {
 pub(crate) fn enough(rows: usize, cols: usize, m: usize, exact: bool) -> bool {
     let (from, least) = if exact { (LOSSLESS_FROM, LOSSLESS_LEAST) } else { (FROM, LEAST) };
     let i = tile(rows, cols, m, kinds(exact));
-    m >= from && rows * cols * m >= least && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
+    let work = rows * cols * m >= least || !exact && one_tile(m) && rows * cols >= ONE_LEAST;
+    m >= from && work && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
 }
 
 /// The tiles a layout has.
@@ -553,6 +624,30 @@ pub(crate) fn exceptions(w: &Pack) -> Option<[u64; 2]> {
 /// The clusters of a launch: as many as run at once, each with eight stages or more where the matrix has so many (a block with no stage at all would leave a tile's count open).
 fn clusters(blocks: u32, i: usize, rows: usize, cols: usize, m: usize) -> u32 {
     (blocks / TILES[i].cluster).min((tiles_of(i, rows, m) * (cols / 64) / 8).max(1) as u32).max(1)
+}
+
+/// Whether the blocks of a launch, `blocks` clusters, share out its `tiles` whole tiles first, those of all its `bands` of rows by the same outputs side by side (kernels/dense_hopper.cu `many`). A weight is then read by all the
+/// bands' tiles at one moment, and the GPU's memory is asked for it once; in runs, one band behind another, it is asked again for each band where the matrix is larger than the second-level cache. One band has nothing to gain by it.
+/// And there must be as many tiles as clusters: with fewer, the clusters that share a tile ask for the same inputs again and again, and the older order keeps those together (3,840 x 15,360 at 1,024 rows on an H100 PCIe, 2026-12-26:
+/// 60 tiles for 57 clusters and 120 for 114 were the faster by this order, and 48 for 57 the slower).
+/// A tile has `stages` stages, and what is left over must give every cluster one: a cluster without any, between the first and the last that share a tile, would never count itself in, and the tile's sums would never be
+/// written. A tile of ten stages or more always leaves enough (`rounds`); a matrix of fewer than 640 columns may not.
+fn dealt(tiles: usize, bands: usize, blocks: usize, stages: usize) -> bool {
+    let left = tiles - rounds(tiles, blocks) * blocks;
+    bands > 1 && tiles >= blocks && (left == 0 || left * stages >= blocks)
+}
+
+/// The whole tiles each of `blocks` clusters has of `tiles` that are dealt out. A rest of a tenth of the clusters or less joins the last round before it, and is cut among all with that: its tiles alone would be in very many shares.
+fn rounds(tiles: usize, blocks: usize) -> usize {
+    let rest = tiles % blocks;
+    tiles / blocks - (rest > 0 && rest * 10 <= blocks && tiles > blocks) as usize
+}
+
+/// Whether the clusters that share a tile add its sums up together, each a share of it, and not the last of them to come alone (kernels/dense_hopper.cu `many`): `blocks` clusters by `left` tiles that are cut among them. It
+/// is worth it where a tile has many of them: one cluster alone reads the sums of all while the others have nothing left to do, and those of the pass's last tiles are what the whole launch waits for. With few to a tile each
+/// would wait for the others longer than one of them adds; so from two clusters a tile on.
+fn adds_together(left: usize, blocks: usize) -> bool {
+    left > 0 && 2 * left <= blocks
 }
 
 /// Whether a step's rows by a matrix of `rows` rows and `cols` columns take `run_step`: the shapes measured the faster, five of 3,840 to 30,720 rows in the four-bit layouts, each beside the older products at 17 to 64 rows. A matrix
@@ -694,6 +789,14 @@ impl DenseHopper {
             _ => TILES.len(),
         };
         let on = !off(many);
+        let newer = many_newer(crate::tune!("GLYD_ENGINE_MANY_NEWER").as_deref());
+        let deals = newer && !off(crate::tune!("GLYD_ENGINE_MANY_DEALT"));
+        let together = newer && crate::tune!("GLYD_ENGINE_MANY_ADDERS").as_deref() != Some("last");
+        let copied = newer && !off(crate::tune!("GLYD_ENGINE_MANY_COPIED"));
+        let anew = crate::tune!("GLYD_ENGINE_MANY_ANEW");
+        let Some(anew) = many_run(anew.as_deref(), newer) else {
+            return err(format!("GLYD_ENGINE_MANY_ANEW={}: the inputs of a sum, a power of two from 64 on, or 0", anew.unwrap_or_default()));
+        };
         // (GLYD_ENGINE_HEAD_MANY=0, a development build's: a head's rows go by a step's products, 64 at a time, as before)
         let heads = !off(crate::tune!("GLYD_ENGINE_HEAD_MANY"));
         let lossless = if on && many_lossless() {
@@ -745,6 +848,10 @@ impl DenseHopper {
             step_way,
             lossless,
             on,
+            deals,
+            together,
+            copied,
+            anew,
             sms,
             blocks,
             kinds,
@@ -876,7 +983,7 @@ impl DenseHopper {
 
     /// Whether a head's launch of `m` rows by `w` is `run_head`; `guess`: its rows only make guesses.
     pub fn takes_head_fed(&self, w: &Pack, m: usize, guess: bool) -> bool {
-        guess && self.fed.as_ref().is_some_and(|t| t.guesses) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
+        self.fed.as_ref().is_some_and(|t| t.whose.take(guess)) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
     }
 
     /// Whether `run_head` can make a head's `m` rows by `w`, whatever they are for.
@@ -946,7 +1053,7 @@ impl DenseHopper {
     /// # Safety
     /// The pack is live, `x` holds [m, cols] and `y` [m, rows]; `ws` has `room` bytes, `done` is `COUNTS` counts that are zero and are left so, and one stream runs the products that share them in turn.
     pub unsafe fn run(&self, s: Stream, w: &Pack, x: u64, y: u64, m: usize, ws: &Buf, done: &Buf) -> Result<()> {
-        self.run_to(s, w, x, Out { y, wide: false, run: RUN }, m, ws, done)
+        self.run_to(s, w, x, Out { y, wide: false, run: self.anew }, m, ws, done)
     }
 
     /// `run` with its sums begun anew as often as a head's: what those of `run_wide` round to, for a check.
@@ -992,12 +1099,19 @@ impl DenseHopper {
         let i = if wide { 0 } else { self.tile(l, w, m) };
         let (t, k, shared) = (&TILES[i], if wide { &self.wide[l] } else { &self.kernels[l][i] }, SHARED[l][i]);
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, t.copy))?;
-        let grid = clusters(self.blocks[i], i, rows, cols, m) * t.cluster;
-        let (n, c, m) = (rows as i32, cols as i32, m as i32);
+        let blocks_run = clusters(self.blocks[i], i, rows, cols, m);
+        // (0: in runs; else one more than each cluster's whole tiles)
+        let (tiles, at_once) = (tiles_of(i, rows, m), blocks_run as usize);
+        let deal = if self.deals && dealt(tiles, m.div_ceil(t.rows), at_once, cols / 64) { 1 + rounds(tiles, at_once) as i32 } else { 0 };
+        let together = (self.together && adds_together(tiles - (deal - 1).max(0) as usize * at_once, at_once)) as i32;
+        let grid = blocks_run * t.cluster;
+        // (a warpgroup's sums of a tile: as many outputs as the block has by both, or all of them for half the rows where the tile is a tall one)
+        let sums = CudaDevice::tensor_map_out(y, (rows as u64, m as u64, rows as u64 * 2), ((t.outputs / 2) as u32, t.rows as u32))?;
+        let (n, c, m, copied) = (rows as i32, cols as i32, m as i32, self.copied as i32);
         if t.cluster == 1 {
-            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run);
+            return launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem shared, s; map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together, sums, copied);
         }
-        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run);
+        let mut args = (map, w.data, *blocks, base, y, n, c, m, ws.ptr, done.ptr, run, deal, together, sums, copied);
         crate::dev::kernel_for(k, &args).launch_clusters(grid, THREADS, shared, t.cluster, s, &mut KernelArgs::ptrs(&mut args))
     }
 
@@ -1019,7 +1133,8 @@ impl DenseHopper {
         }
         let map = CudaDevice::tensor_map(x, (cols as u64, m as u64, cols as u64 * 2), (64, TILES[i].rows as u32))?;
         let grid = clusters(self.blocks[i], i, rows, cols, m);
-        launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run)
+        // (in runs, and a shared tile by the last to come: neither whole tiles first nor adding up together was read for this layout)
+        launch!(k, [grid, 1, 1], [THREADS, 1, 1], smem LOSSLESS_SHARED[i], s; map, w.data, exc, exc_base, hb4, y, rows as i32, cols as i32, m as i32, ws.ptr, done.ptr, run, 0i32, 0i32)
     }
 }
 
@@ -1052,7 +1167,8 @@ mod tests {
             assert_eq!([128, 176, 177, 256, 257, 449, 512, 1024].map(of), [128, 176, 256, 256, 160, 160, 176, 176], "{rows} x {cols}");
         }
         let of = |m| TILES[tile(3840, 4096, m, TILES.len())].rows;
-        assert_eq!([115, 128, 129, 256, 257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 128, 128, 256, 256, 256, 256, 176]);
+        assert_eq!([115, 128, 129, 160, 161, 176, 177, 256].map(of), [128, 128, 160, 160, 176, 176, 256, 256]);
+        assert_eq!([257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 256, 256, 176]);
         // (a small one's many rows by many columns: past the inputs that the cache holds, the tile that reads them the least often)
         let of = |m| TILES[tile(2560, 6144, m, TILES.len())].rows;
         assert_eq!([512, 1024, 1464, 1465, 2048].map(of), [256, 256, 256, 176, 176]);
@@ -1064,6 +1180,20 @@ mod tests {
         let of = |m| TILES[tile(30720, 3840, m, LOSSLESS_TILES)].rows;
         assert_eq!([129, 160, 161, 256, 257, 352, 448, 512, 1024, 2048].map(of), [160, 160, 128, 128, 160, 128, 160, 128, 160, 160]);
         assert!(TILES[..LOSSLESS_TILES].iter().all(|t| t.cluster == 1));
+    }
+
+    /// A step's rows past 128 that one tile holds: by matrices of eight million weights and more, whatever the work; those past 176 and up to 128 by the work, as before.
+    #[test]
+    fn one_tile_of_a_step_past_128_rows_takes_the_matrices_that_a_smaller_step_has() {
+        for (rows, cols) in [(4608, 2688), (2688, 4096), (3712, 2688), (2688, 3712)] {
+            for m in 129..=176 {
+                assert!(enough(rows, cols, m, false), "{rows} x {cols}, {m} rows");
+                assert_eq!(TILES[tile(rows, cols, m, TILES.len())].rows, if m <= 160 { 160 } else { 176 });
+            }
+            assert!([128, 177].iter().all(|&m| enough(rows, cols, m, false) == (rows * cols * m >= LEAST)), "{rows} x {cols}");
+            assert!(!enough(rows, cols, 129, true));
+        }
+        assert!(![129, 176].iter().any(|&m| enough(1536, 4096, m, false)));
     }
 
     /// Which passes of 177, 256, 257, 512, 768, 1,024, 1,536, 2,048 and 4,096 rows take the pairs of tall tiles in the exact layout, by matrix.
@@ -1298,7 +1428,8 @@ mod tests {
         let from = |rows, cols| (1..=4096).find(|&m| enough(rows, cols, m, false));
         assert_eq!(
             [from(30720, 3840), from(8192, 3840), from(3840, 4096), from(2688, 4096), from(512, 4096)],
-            [Some(65), Some(65), Some(115), Some(164), Some(859)]
+            // (the fourth by one tile of 160 or 176 rows, whatever its work)
+            [Some(65), Some(65), Some(115), Some(129), Some(859)]
         );
     }
 
@@ -1314,6 +1445,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A cluster's work as the kernel cuts it (kernels/dense_hopper.cu `many`, the same names): for each tile it has a part of, the tile, the part's stages, the clusters the kernel takes for the first and the last of that
+    /// tile, and which of its two places a shared tile's sums go to. `late`: a cut a stage off, which the test must see.
+    fn work(tiles: i64, s: i64, nb: i64, me: i64, deals: bool, late: i64) -> Vec<(i64, std::ops::Range<i64>, i64, i64, bool)> {
+        let round = if deals { rounds(tiles as usize, nb as usize) as i64 } else { 0 };
+        let (alone, before) = (round * s, round * nb);
+        let all = (tiles - before) * s;
+        let cut = |b: i64| b * all / nb;
+        let (u0, mut j, mut out) = (cut(me) + if me > 0 { late } else { 0 }, 0, Vec::new());
+        let n = alone + cut(me + 1) - u0;
+        while j < n {
+            let (p, at) = if j < alone { (me + j / s * nb, 0) } else { (before + (u0 + j - alone) / s, (u0 + j - alone) % s) };
+            let len = (s - at).min(n - j);
+            let top = (p - before) * s;
+            let (first, fin) = if top < 0 { (me, me) } else { (((top + 1) * nb - 1) / all, ((top + s) * nb - 1) / all) };
+            out.push((p, at..at + len, first, fin, me == first && first != fin && cut(first) < top));
+            j += len;
+        }
+        out
+    }
+
+    /// Whether the clusters' work is the product's: every stage of every tile by one of them, each tile's sums added up by those that have a part of it and no other, and no cluster with two tiles for one place.
+    fn work_is_whole(tiles: i64, s: i64, nb: i64, deals: bool, late: i64) -> bool {
+        let (mut stages, mut has) = (vec![0u8; (tiles * s) as usize], vec![Vec::new(); tiles as usize]);
+        for me in 0..nb {
+            let mut places = [false; 2];
+            for (p, part, first, fin, early) in work(tiles, s, nb, me, deals, late) {
+                let Some(of) = stages.get_mut((p * s + part.start) as usize..(p * s + part.end) as usize) else { return false };
+                of.iter_mut().for_each(|x| *x += 1);
+                has[p as usize].push((me, first, fin));
+                if first != fin && std::mem::replace(&mut places[early as usize], true) {
+                    return false;
+                }
+            }
+        }
+        stages.iter().all(|&x| x == 1)
+            && has
+                .iter()
+                .all(|of| !of.is_empty() && of.iter().enumerate().all(|(k, &(me, first, fin))| me == first + k as i64 && fin == first + of.len() as i64 - 1))
+    }
+
+    /// The tiles dealt out whole and their rest, and the runs, at every tile, on both of the class's GPUs: 560 products. And which of a prompt's products are dealt out.
+    #[test]
+    fn every_stage_of_a_dealt_product_is_done_once() {
+        let mut seen = [0; 2];
+        for (rows, cols) in [(30720, 3840), (3840, 15360), (8192, 3840), (3840, 4096), (39936, 6656), (6656, 19968), (8704, 6656), (262_144, 3840)] {
+            for m in [177, 256, 449, 512, 1024, 2048, 4096] {
+                for (i, t) in TILES.iter().enumerate() {
+                    for sms in [114, 132] {
+                        let (tiles, s, nb) = (tiles_of(i, rows, m) as i64, (cols / 64) as i64, clusters(sms, i, rows, cols, m) as i64);
+                        assert!(
+                            work_is_whole(tiles, s, nb, true, 0) && work_is_whole(tiles, s, nb, false, 0),
+                            "{rows} x {cols}, {m} rows by tiles of {}: {tiles} for {nb} clusters",
+                            t.rows
+                        );
+                        assert!(!work_is_whole(tiles, s, nb, true, 1), "a cut a stage off is not seen");
+                        let deals = dealt(tiles as usize, m.div_ceil(t.rows), nb as usize, s as usize);
+                        // (so many stages a tile leave enough for every cluster: the condition on what is left decides nothing here)
+                        assert_eq!(deals, m > t.rows && tiles >= nb);
+                        seen[deals as usize] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen[0] + seen[1] == 560 && seen[1] > 200, "{seen:?}");
+        // (tiles, groups of rows, clusters) one group; fewer tiles than clusters; a rest of a tenth that joins the only round, so that all of them are cut; one a little larger
+        assert_eq!([(240, 1, 114), (48, 6, 57), (62, 2, 57), (64, 2, 57), (960, 4, 114)].map(|(t, b, n)| dealt(t, b, n, 60)), [false, false, true, true, true]);
+        assert_eq!([(114, 114), (120, 114), (240, 114), (960, 114)].map(|(t, n)| rounds(t, n)), [1, 0, 2, 8]);
+    }
+
+    /// Which launches' clusters add a shared tile up together: those with two or more of them to each tile that is cut among them.
+    #[test]
+    fn a_tile_that_many_share_is_added_up_by_all() {
+        assert_eq!(
+            [(0, 114), (15, 57), (28, 57), (29, 57), (57, 114), (58, 114), (120, 114)].map(|(left, n)| adds_together(left, n)),
+            [false, true, true, false, true, false, false]
+        );
+    }
+
+    /// The same of narrow matrices, whose tiles have one to nine stages, by the order `dealt` picks. Without its condition on what is left over they fail, in the first of them for one: whole tiles first would leave clusters
+    /// without a stage between those that share a tile.
+    #[test]
+    fn a_narrow_product_leaves_no_cluster_empty() {
+        let (mut fail, mut dealt_out) = (Vec::new(), 0);
+        for cols in (1..=9).map(|s| 64 * s) {
+            for rows in [1792, 512, 2048, 3840, 5120, 8192, 16384, 32768, 248_320] {
+                for m in [2304, 177, 256, 257, 512, 1000, 1024, 2048, 4096] {
+                    for (i, t) in TILES.iter().enumerate() {
+                        for sms in [114, 132] {
+                            let (tiles, s, bands) = (tiles_of(i, rows, m), cols / 64, m.div_ceil(t.rows));
+                            let nb = clusters(sms / t.cluster * t.cluster, i, rows, cols, m) as usize;
+                            let deals = dealt(tiles, bands, nb, s);
+                            assert!(
+                                work_is_whole(tiles as i64, s as i64, nb as i64, deals, 0),
+                                "{rows} x {cols}, {m} rows by tiles of {}: {tiles} for {nb} clusters, dealt out {deals}",
+                                t.rows
+                            );
+                            dealt_out += deals as usize;
+                            if !deals && bands > 1 && tiles >= nb && !work_is_whole(tiles as i64, s as i64, nb as i64, true, 0) {
+                                fail.push((rows, cols, m, i, sms));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            fail.iter().any(|&(rows, cols, m, ..)| (rows, cols, m) == (1792, 512, 2304)) && dealt_out > 1000,
+            "{} fail without the condition, {dealt_out} are dealt out",
+            fail.len()
+        );
     }
 
     /// The same of a step's rows, down to a matrix of one stage; and the matrices that take it.
@@ -1383,6 +1626,9 @@ mod tests {
         // (as it comes: every 1,024 inputs at up to 64 rows, but for the exact layout, and every 2,048 past them; asked for: the same everywhere)
         assert_eq!(FedTiles::runs(None), Some([[16, 16, 32, 32], [16, 16, 32, 32], [16, 16, 32, 32], [32; 4]]));
         assert_eq!((FedTiles::runs(Some("512")), FedTiles::runs(Some("768"))), (Some([[8; 4]; 4]), None));
+        assert_eq!([None, Some("2048"), Some("0"), Some("768")].map(|w| many_run(w, true)), [Some(64), Some(RUN), Some(1 << 20), None]);
+        // (as it comes: every 2,048 inputs)
+        assert_eq!((many_run(None, false), [None, Some("0"), Some("1")].map(many_newer)), (Some(RUN), [false, false, true]));
         // A head's rows by them: 17 to 64, of heads of every size; past those the product of many rows was as fast on heads of three sizes. They are the first of the tiles.
         for (rows, cols) in [(202_048, 6_656), (248_320, 2_560), (262_144, 3_840), (131_072, 2_688)] {
             assert_eq!([16, 17, 64, 65, 128].map(|m| fed_head_takes(rows, cols, m)), [false, true, true, false, false], "{rows} x {cols}");
@@ -1390,6 +1636,9 @@ mod tests {
             assert!(rows.div_ceil(FED_OUTPUTS) * (cols / 64) * fed_blocks(132, rows, cols) as usize <= u32::MAX as usize);
         }
         assert_eq!(FED_HEADS[..], FED_TILES[..FED_HEADS.len()]);
+        // Whose rows: the guesses' as it comes.
+        let whose = |word| [true, false].map(|guess| HeadRows::asked(word).take(guess));
+        assert_eq!([None, Some("0"), Some("1")].map(whose), [[true, false], [false; 2], [true; 2]]);
         for (rows, cols) in [(64usize, 64usize), (512, 1024), (3840, 4096), (30720, 3840), (3840, 15360), (248_320, 2560)] {
             for sms in [114, 132] {
                 let (stages, n) = (rows.div_ceil(FED_OUTPUTS) * (cols / 64), fed_blocks(sms, rows, cols) as usize);

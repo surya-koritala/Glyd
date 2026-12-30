@@ -2400,7 +2400,7 @@ impl std::fmt::Debug for MtpHead {
 
 /// DSpark (DeepSeek-V4's 0731 release, DeepSeek-V4.1): `block` tokens drafted in one pass, the anchor (the last token the target chose) then
 /// `block` - 1 `noise` tokens, each position predicting the next. The context: main_x = `main_norm`(`main_proj` [hidden, targets hidden] of the
-/// target's attention inputs at the layers `targets`, concatenated) at each position before the anchor; each draft layer's keys (= values) of
+/// target's streams at the layers `targets`, before each or after it (`after`), concatenated) at each position before the anchor; each draft layer's keys (= values) of
 /// the context are its own `kv` product of main_x, normed and rotated at the position. The head's blocks are the model's decoder layers with
 /// the window alone (`Comp` of ratio 0), their queries attending to the context keys in the window and to every token of the block (not
 /// causal inside it); then the streams' collapse (the model's: a hyper-head of the head's own `out_hc_*` roles, or lagged mHC's last weights),
@@ -2415,7 +2415,7 @@ pub struct DSpark {
     pub markov_rank: usize,
     pub confidence: bool,
     /// Where a target layer's features are read, the mean over the streams either way: false, the streams the layer's attention reads (before the
-    /// layer: DeepSeek's); true, the streams the layer leaves (after its feed-forward: ERNIE's).
+    /// layer: DeepSeek-V4.1's); true, the streams the layer leaves (after its feed-forward: DeepSeek-V4's, ERNIE's).
     pub after: bool,
     /// The parts of a DFlash drafter (`DFlash`), whose block is laid out and chosen from in its own way. None: DSpark's.
     pub flash: Option<DFlash>,
@@ -2472,8 +2472,9 @@ pub struct PairPick {
 }
 
 impl DSpark {
-    /// The refusal of a drafter whose targets are read after their layers: the CPU reference's taps read them there, the executor's at a layer's input.
-    pub const AFTER_NOT_RUN: &'static str = "a drafter whose targets are read after their layers, which the executor does not run yet";
+    /// The refusal of a drafter beside a model whose logits take the four-part correction (`Head::correction`): its base logits are that head's, which the
+    /// executor's block of drafts does not make.
+    pub const CORRECTED_NOT_RUN: &'static str = "a drafter of a model whose logits take the four-part correction, which the executor does not run yet";
 
     /// The tokens one pass drafts.
     pub fn guesses(&self) -> usize {

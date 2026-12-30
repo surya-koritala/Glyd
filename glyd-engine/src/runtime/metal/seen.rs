@@ -38,7 +38,10 @@ impl Drop for Eyed {
 
 /// The small model `case`; or why the backend does not run it, or not with images, in its own words.
 fn eyed(case: &str) -> std::result::Result<Eyed, String> {
-    let dir = std::env::temp_dir().join(format!("glyd-metal-seen-{case}-{}", std::process::id()));
+    // (a folder of its own each time: the tests of one process run side by side, and each removes its own)
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let no = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("glyd-metal-seen-{case}-{}-{no}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     crate::logits::seeing(case, &dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
     let c = ModelConfig::load(&dir).unwrap();

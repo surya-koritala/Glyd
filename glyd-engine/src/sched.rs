@@ -827,9 +827,9 @@ pub trait ModelStep {
     fn drafted(&self) -> [u64; 3] {
         [0; 3]
     }
-    /// Whether a step of 65 to 112 rows that decode is run in 80, 96 or 112, each with a time of its own, or is padded to 128 (`draft::Pace::without_between`).
-    fn steps_between(&self) -> bool {
-        false
+    /// The rows up to which a step of rows that decode is run in the sizes that not every GPU has steps of (`draft::BETWEEN`), each with a time of its own, and is not padded to 128 or 192 (`draft::Pace::between_to`); 0: none.
+    fn steps_between(&self) -> usize {
+        0
     }
     /// The rows of the graph that a step of `rows` rows that decode, and nothing else, runs in: at least as many. None: it has none, and runs launch by launch.
     fn graph_of(&self, _rows: usize) -> Option<usize> {
@@ -1495,7 +1495,7 @@ impl ModelStep for &mut dyn ModelStep {
     fn drafted(&self) -> [u64; 3] {
         (**self).drafted()
     }
-    fn steps_between(&self) -> bool {
+    fn steps_between(&self) -> usize {
         (**self).steps_between()
     }
     fn graph_of(&self, rows: usize) -> Option<usize> {
@@ -1995,6 +1995,11 @@ pub fn draw_row_again(be: &mut dyn Rows, row: usize, s: &mut Sampler) -> Result<
 
 /// The most sequences a step runs at once (the rows of a pass's head), on slots or on pages.
 pub const MAX_USERS: usize = 64;
+
+/// The most sequences a server takes: `MAX_USERS`, or in a development build what GLYD_ENGINE_MOST_USERS says, up to 256, the rows a step's head has at most (`dynamic::BLOCK_ROWS`): to time a server of more.
+pub fn most_users() -> usize {
+    crate::tune!("GLYD_ENGINE_MOST_USERS").and_then(|n| n.parse().ok()).map_or(MAX_USERS, |n: usize| n.clamp(1, crate::dynamic::BLOCK_ROWS))
+}
 
 /// Times a sequence's step may be taken back for a lost block before it ends with an error (the extra memory is shared: one that is still lost after this many waits does not fit it).
 pub const MAX_TRIES: u32 = 6;
@@ -2649,8 +2654,8 @@ impl<B: ModelStep> Sched<B> {
         let slots = be.slots();
         let pager = Pager::new(if slots.is_some() { 0 } else { be.pages() });
         let users = match slots {
-            Some(k) => users.min(k).clamp(1, MAX_USERS),
-            None => users.clamp(1, MAX_USERS),
+            Some(k) => users.min(k).clamp(1, most_users()),
+            None => users.clamp(1, most_users()),
         };
         let eos = be.eos();
         // (the host store: room for the step's images where it swaps, none for blocks by name until the tier is on, `host_tier`)
@@ -2663,7 +2668,7 @@ impl<B: ModelStep> Sched<B> {
         let overlap = be.one_step() && be.overlaps() && overlap_asked() && !exact;
         let lookup = if be.one_step() { be.rides() } else { None };
         let copies = if be.one_step() && be.head_most() > 0 { be.rides_beside() } else { None };
-        let padded = !be.steps_between();
+        let between = be.steps_between();
         let whole_blocks = be.blocks().is_some();
         let (heads, one_pass) = (if be.one_step() { be.head_most() } else { 0 }, be.head_pass_fixed());
         let lengths = if heads > 0 { be.head_lengths() } else { Vec::new() };
@@ -2757,7 +2762,7 @@ impl<B: ModelStep> Sched<B> {
             passed: 0,
             heads_wait: false,
             heads_price: None,
-            pace: if heads > 0 { crate::draft::Pace::of_heads() } else { crate::draft::Pace::default() }.without_between(padded),
+            pace: if heads > 0 { crate::draft::Pace::of_heads() } else { crate::draft::Pace::default() }.between_to(between),
             ahead: Default::default(),
             landed: None,
             wrote: Default::default(),
