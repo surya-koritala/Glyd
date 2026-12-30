@@ -3186,10 +3186,17 @@ fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool, context: O
     Some(format!("{name} runs as its GGUF file has it: nothing is packed, and every start reads the file.\n{}", lines.join("\n")))
 }
 
-/// The line on the faster form of a GGUF that runs as the file has it (src/gguf_held.rs `faster`), by what `gpu` really runs; None where there is none to name.
-fn faster_words(layout: Layout, dir: &Path, gpu: &Gpu) -> Option<String> {
+/// The line on the faster form of a GGUF that runs as the file has it (src/gguf_held.rs `faster`), by what `gpu` really runs; None where there is none to name: that form does not fit in `plan`'s place, or the
+/// model has routed experts, of which no file was read beside its packs at that level.
+fn faster_words(layout: Layout, dir: &Path, gpu: &Gpu, plan: &LoadPlan) -> Option<String> {
     let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
     let (typed, c) = (crate::plan::typed_name(&dir.to_string_lossy()), ModelConfig::load(dir).ok()?);
+    let dense = crate::runtime::describe::describe_config(&c).is_ok_and(|d| d.routed_experts().is_empty());
+    let packed = (plan.bf16 as f64 * bits(Layout::Int6) / 16.0) as u64;
+    let fits = plan.bf16 > 0 && plan.gpu_total() - plan.weights_on_gpu() + packed <= gpu.free;
+    if !dense || !fits {
+        return None;
+    }
     crate::gguf_held::faster(&held, &typed, &c, crate::skinny::gguf_here(gpu.cc, gpu.sms))
 }
 
@@ -3501,7 +3508,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => {}
     }
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
-    if let Some(faster) = faster_words(layout, &dir, &gpu) {
+    if let Some(faster) = faster_words(layout, &dir, &gpu, &plan) {
         ui.borrow_mut().line(&faster);
     }
     if let Some(n) = machine::cuda12_note(gpu.driver, crate::dev::has_kernels12()) {
@@ -4679,7 +4686,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0, (!a.has("context") && !a.has("ctx")).then_some(plan.context)) {
         ui.borrow_mut().line(&own);
     }
-    if let Some(faster) = faster_words(layout, &dir, &first) {
+    if let Some(faster) = faster_words(layout, &dir, &first, &plan) {
         ui.borrow_mut().line(&faster);
     }
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)

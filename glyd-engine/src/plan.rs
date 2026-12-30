@@ -4769,7 +4769,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         // (a GGUF whose blocks are held as the file has them)
         let own = level.is_none() && context.is_none() && goal == Goal::Quality && crate::gguf_held::of(std::path::Path::new(model)).is_some();
         p.chosen = own
-            .then(|| roomier_than_own(&pick, max_ctx, &|l| crate::gguf_held::close(config.family(), l)))
+            // (as many as the model has, not the row's default, which is what the file as it is falls back to)
+            .then(|| roomier_than_own(&pick, sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX)), &|l| crate::gguf_held::close(config.family(), l)))
             .flatten()
             .or_else(|| choose_for(&pick, max_ctx, goal));
         p.options = options;
@@ -5390,7 +5391,8 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }
     // (one that leaves less than a coding agent's first message takes, where another level has more: what it cannot do, and what the other costs)
     if let (Some(_), Some(c)) = (&held, p.chosen.as_ref().filter(|c| !a.has("context") && !a.has("ctx") && c.context < sizing::REST_CTX)) {
-        if let Some(more) = p.options.iter().find(|o| o.placement.is_some() && o.level != "penguin" && o.context >= sizing::REST_CTX) {
+        let whole = |o: &&Candidate| matches!(o.placement, Some(Placement::Gpu(_) | Placement::Split(_)));
+        if let Some(more) = p.options.iter().filter(whole).find(|o| o.level != "penguin" && o.context >= sizing::REST_CTX) {
             let costs = crate::cli::model_config(model).ok().and_then(|m| crate::gguf_held::again(m.family(), more.level));
             s += &format!("note: this GGUF has room for {} tokens of context as the file has it; {} has {}", c.context, more.level, more.context);
             s += &costs.map_or("\n".to_string(), |w| format!(", but {w}\n"));
@@ -5403,7 +5405,9 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         s += "This GGUF runs as the file has it:\n";
         let gpu = p.chosen.as_ref().and_then(|c| f.machine.devices.get(c.placement.as_ref()?.first_gpu()));
         let few = gpu.is_some_and(|d| crate::skinny::gguf_here(d.cc, d.sms));
-        let faster = crate::cli::model_config(model).ok().and_then(|c| crate::gguf_held::faster(held, &given, &c, few));
+        let fits = p.options.iter().any(|o| o.level == crate::gguf_held::FASTER && matches!(o.placement, Some(Placement::Gpu(_) | Placement::Split(_))));
+        let faster = crate::cli::model_config(model).ok().filter(|_| fits && !f.shape.is_moe());
+        let faster = faster.and_then(|c| crate::gguf_held::faster(held, &given, &c, few));
         v["gguf"]["faster"] = faster.is_some().then(|| format!("{}:{}", levels::split_tag(&given).0, crate::gguf_held::FASTER)).into();
         for l in account.lines().into_iter().chain(faster) {
             s += &format!("  {l}\n");
@@ -10383,7 +10387,10 @@ pub mod sizing {
         let asked = a.has("context") || a.has("ctx");
         let ctx = a.either("context", "ctx", crate::support::default_context(row, model_max)).map_err(|e| Refusal::new(e.msg, "--context 8192"))?;
         crate::support::context_check(name, row, model_max, asked.then_some(ctx))?;
-        let tries: Vec<usize> = if asked || row.default_ctx.is_some() {
+        let tries: Vec<usize> = if !asked && row.default_ctx.is_some() && dir.is_some_and(|d| crate::gguf_held::of(d).is_some()) {
+            // (a GGUF as the file has it: the longest that fits, as its lossy levels have it, and the row's where none of these does)
+            held_contexts(ctx, model_max.min(row.max_ctx.unwrap_or(usize::MAX)))
+        } else if asked || row.default_ctx.is_some() {
             vec![ctx]
         } else {
             std::iter::successors(Some(ctx), |&c| (c / 2 >= LOSSY_MIN_CTX).then_some(c / 2)).collect()
@@ -10400,6 +10407,11 @@ pub mod sizing {
             }
         }
         Err(first.expect("a context was tried"))
+    }
+
+    /// The contexts tried for a GGUF as the file has it where none is named: `TARGET_CTX`, `REST_CTX` and three quarters of that where they are longer than the row's own, `ctx`, and no longer than `most`; then that one.
+    pub(crate) fn held_contexts(ctx: usize, most: usize) -> Vec<usize> {
+        [super::TARGET_CTX, REST_CTX, REST_CTX / 4 * 3].into_iter().filter(|&c| c > ctx && c <= most).chain([ctx]).collect()
     }
 
     /// The dynamic route's plan `p` of the model `c` with room for passes of several whole prompts, as `pass_for_several` gives a level's: `plan` makes the plan whose engine works in so many bytes more. Each
@@ -11623,6 +11635,9 @@ mod tests {
         assert_eq!(own(8192, [4096, 12288]), None, "none has the room: the file as it is");
         let no_own = [opt("penguin", None, 0, 0.0), opt("kestrel", gpu(), 32768, 35.0)];
         assert!(roomier_than_own(&no_own, 32768, &|_| true).is_none(), "the ladder's own choice");
+        // (its contexts, where the row's own is short: the longest first, none past the model's, and the row's last)
+        assert_eq!((sizing::held_contexts(8192, 1 << 20), sizing::held_contexts(8192, 16384)), (vec![32768, 16384, 12288, 8192], vec![16384, 12288, 8192]));
+        assert_eq!((sizing::held_contexts(32768, 1 << 20), sizing::held_contexts(4096, 4096)), (vec![32768], vec![4096]));
         // (a level that is not known to be close to the file is no form of it, whatever its room)
         let far = [opt("penguin", gpu(), 8192, 20.0), opt("wren", gpu(), 20608, 50.0)];
         assert!(roomier_than_own(&far, 32768, &|l| l == "kestrel").is_none());
