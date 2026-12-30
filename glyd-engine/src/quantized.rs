@@ -80,7 +80,12 @@ const SOURCE: &str = "quantized-source.json";
 
 /// The file a directory that stands for a quantized checkpoint read as stored keeps of it (`stand_in`): where the checkpoint is, its files as they were, and
 /// the bytes its weights hold when they are held as stored.
-const NATIVE: &str = "quantized-native.json";
+const NATIVE: &str = crate::records::NATIVE;
+
+/// That file's text in `dir`, where Glyd made the directory in its cache; None for any other.
+fn native_record(dir: &Path) -> Option<J> {
+    json::parse(&crate::records::read(dir, &["quantized-native", "quantized-plan"], NATIVE)?).ok()
+}
 
 /// E2M1's values, the low three bits the magnitude and the fourth the sign.
 const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
@@ -1878,8 +1883,7 @@ fn kept(name: &str, size: u64) -> bool {
         && !NOT.contains(&name)
         && !glyd_gpu::safetensors::INDEX_NAMES.contains(&name)
         && !WEIGHTS.iter().any(|w| name.ends_with(w))
-        && name != SOURCE
-        && name != NATIVE
+        && !crate::records::is_one(name)
         && size <= 64 << 20
 }
 
@@ -2069,7 +2073,7 @@ impl Native {
     /// The checkpoint the directory `dir` stands for (`stand_in`), None where `dir` stands for none; refused where its files are gone or are no longer the
     /// ones the directory was made of.
     pub fn open(dir: &Path) -> Done<Option<Native>> {
-        let Some(v) = std::fs::read_to_string(dir.join(NATIVE)).ok().and_then(|t| json::parse(&t).ok()) else { return Ok(None) };
+        let Some(v) = native_record(dir) else { return Ok(None) };
         let get = |k: &str| v.get(k).and_then(J::as_str).map(str::to_string);
         let (Some(at), Some(label), Some(files)) = (get("dir"), get("model"), get("files")) else {
             return Err(Refusal::new(
@@ -2078,7 +2082,8 @@ impl Native {
             ));
         };
         let gone = |what: &str| Refusal::new(format!("{label}: its checkpoint in {at} {what}"), "Name the model again: glyd run MODEL");
-        let n = Native::read(Path::new(&at), &label)?.ok_or_else(|| gone("is not there"))?;
+        let from = crate::records::place(&at).ok_or_else(|| gone("is not a whole path on this computer"))?;
+        let n = Native::read(&from, &label)?.ok_or_else(|| gone("is not there"))?;
         match stamp_of(&n.r.ck) == files {
             true => Ok(Some(n)),
             false => Err(gone("has changed since the model was named")),
@@ -2147,16 +2152,19 @@ impl Native {
 
 /// The bytes the weights take as stored of the checkpoint the directory `dir` stands for (`stand_in`, `plan_dir`); None for another directory.
 pub fn native_held(dir: &Path) -> Option<u64> {
-    json::parse(&std::fs::read_to_string(dir.join(NATIVE)).ok()?).ok()?.get("held")?.as_u64()
+    native_record(dir)?.get("held")?.as_u64()
 }
 
 /// The weight files of the checkpoint the directory `dir` stands for; none for another directory.
 pub fn native_files(dir: &Path) -> Vec<PathBuf> {
-    let v = std::fs::read_to_string(dir.join(NATIVE)).ok().and_then(|t| json::parse(&t).ok());
-    let (Some(at), Some(files)) = (v.as_ref().and_then(|v| v.get("dir")?.as_str()), v.as_ref().and_then(|v| v.get("files")?.as_str())) else {
+    let v = native_record(dir);
+    let at = v.as_ref().and_then(|v| v.get("dir")?.as_str()).and_then(crate::records::place);
+    let (Some(at), Some(files)) = (at, v.as_ref().and_then(|v| v.get("files")?.as_str())) else {
         return Vec::new();
     };
-    files.split(',').filter_map(|f| f.rsplitn(3, ':').nth(2)).map(|f| Path::new(at).join(f)).collect()
+    // (files of that folder, by their names)
+    let name = |f: &&str| glyd_gpu::safetensors::shard_path(f).is_some();
+    files.split(',').filter_map(|f| f.rsplitn(3, ':').nth(2)).filter(name).map(|f| at.join(f)).collect()
 }
 
 /// Whether this command's model runs on this computer's Apple GPU, whose kernels multiply by an MLX checkpoint's own codes: at the lossless level (none
@@ -2216,6 +2224,7 @@ pub(crate) fn stand_in(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str))
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let out = root.join(made_name(label, dir, &key));
     if std::fs::read_to_string(out.join(NATIVE)).is_ok_and(|t| t == native) {
+        crate::records::made_in(root);
         return Ok(Some(out));
     }
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", out.display()), "");
@@ -2233,6 +2242,7 @@ pub(crate) fn stand_in(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str))
     std::fs::write(tmp.join(SOURCE), text(vec![("model", s(label)), ("method", s(&n.r.scheme.name())), ("quantized", s(&types))])).map_err(io)?;
     table_of(&n.r.outs).write(&tmp.join(crate::sizes::GGUF_TENSORS));
     std::fs::write(tmp.join(NATIVE), &native).map_err(io)?;
+    crate::records::made_in(root);
     let _ = std::fs::remove_dir_all(&out);
     if std::fs::rename(&tmp, &out).is_err() {
         // (another run made it first)
@@ -2359,6 +2369,7 @@ pub fn plan_dir(
         table.write(&tmp.join(crate::sizes::GGUF_TENSORS));
         if let Some(b) = native {
             std::fs::write(tmp.join(NATIVE), format!("{{\"held\": {b}}}\n")).map_err(io)?;
+            crate::records::made_in(root);
         }
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);

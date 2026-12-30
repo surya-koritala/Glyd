@@ -437,7 +437,7 @@ pub(crate) fn copy_files(src: &Path, dir: &Path) -> Result<usize> {
         let p = io(e)?.path();
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let weights = [".safetensors", ".pth", ".pt", ".gguf"].iter().any(|x| name.ends_with(x)) || name.starts_with("pytorch_model");
-        if name.starts_with('.') || weights || name == "model.safetensors.index.json" || name == "glyd.json" {
+        if name.starts_with('.') || weights || name == "model.safetensors.index.json" || name == "glyd.json" || crate::records::is_one(&name) {
             continue;
         }
         if p.is_dir() {

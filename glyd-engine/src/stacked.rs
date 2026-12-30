@@ -67,7 +67,7 @@ pub fn restack(src: &Path, out: &Path, named: &Described, held: &Described) -> R
     for e in io(std::fs::read_dir(src))? {
         let p = io(e)?.path();
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if p.is_file() && !name.ends_with(".safetensors") && name != "model.safetensors.index.json" {
+        if p.is_file() && !name.ends_with(".safetensors") && name != "model.safetensors.index.json" && !crate::records::is_one(&name) {
             io(std::fs::copy(&p, out.join(&name)))?;
         }
     }
