@@ -3,7 +3,8 @@
 //!     cargo xtask gen-reference [OUT_DIR]        (default: docs/guide/src)
 //!
 //! docs/serve-api.md becomes docs/guide/src/api.md, docs/service.md becomes docs/guide/src/service.md and docs/config.md (itself
-//! made from the table of flags by `glyd config page`) becomes docs/guide/src/config.md, docs/tray.md docs/guide/src/tray.md, and docs/backends.md docs/guide/src/backends.md, so the site's reference is the
+//! made from the table of flags by `glyd config page`) becomes docs/guide/src/config.md, docs/tray.md docs/guide/src/tray.md, docs/backends.md docs/guide/src/backends.md, and docs/stability.md (`cargo xtask surface`)
+//! docs/guide/src/stability.md, so the site's reference is the
 //! repository's file and cannot drift. Links are rewritten: one to the other of the two goes to its page on the site, any
 //! other relative link goes to the file on GitHub (main). Nothing else is changed.
 //!
@@ -13,12 +14,13 @@ use crate::{fail, py, usage, Res};
 use std::path::{Path, PathBuf};
 
 const GH: &str = "https://github.com/surya-koritala/Glyd";
-const PAGES: [(&str, &str); 5] = [
+const PAGES: [(&str, &str); 6] = [
     ("docs/serve-api.md", "api.md"),
     ("docs/service.md", "service.md"),
     ("docs/tray.md", "tray.md"),
     ("docs/backends.md", "backends.md"),
     ("docs/config.md", "config.md"),
+    ("docs/stability.md", "stability.md"),
 ];
 
 /// posixpath.normpath: no empty, `.` or `..` parts where they can go; a leading `/` (or exactly two) kept.

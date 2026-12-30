@@ -3,7 +3,8 @@
 #
 #     scripts/release.sh tag VERSION NOTES [COMMIT]   tag COMMIT (default origin/main) as vVERSION, once scripts/release_ready.sh says READY; push the tag;
 #                                                     the release page as a draft with NOTES as its notes (the pipeline publishes it when its files are there)
-#     scripts/release.sh files VERSION                the pull request of Formula/glyd.rb and the winget manifests, from the tag run's artifact release-files
+#     scripts/release.sh files VERSION                the pull request of Formula/glyd.rb and the winget manifests, from the tag run's artifact release-files, and of
+#                                                     docs/surface-released.txt, the tag's docs/surface.txt: what the next release is checked against
 #                                                     (signed off by you, auto-merge on)
 #     scripts/release.sh tap VERSION                  Formula/glyd.rb of that artifact into the tap, surya-koritala/homebrew-glyd, committed as this clone's own git
 #                                                     user (user.name and user.email of this repository's config, which the tap's fresh clone is given)
@@ -16,7 +17,7 @@ cd "$(dirname "$0")/.."
 REPO=surya-koritala/Glyd
 TAP=surya-koritala/homebrew-glyd
 die() { echo "release.sh: $*" >&2; exit 1; }
-usage() { sed -n '2,13p' "$0"; exit 2; }
+usage() { sed -n '2,14p' "$0"; exit 2; }
 DRY=false
 POLL=180 # seconds between two questions to the API about a run (check): never less than 3 minutes
 args=()
@@ -42,6 +43,9 @@ release_files() {
   echo "$d"
 }
 
+# The tag's stable surface, under a first line that names the tag, into the file $1
+released_surface() { { echo "# $T" && git show "$T:docs/surface.txt"; } > "$1"; }
+
 case "$step" in
   tag)
     [ $# -ge 3 ] || usage
@@ -58,16 +62,17 @@ case "$step" in
     d=$(release_files)
     br=release-files-$V
     wt=$(mktemp -d)/glyd
-    run git fetch -q origin main
+    run git fetch -q origin main --tags
     run git worktree add -q -b "$br" "$wt" origin/main
     run cp "$d/Formula/glyd.rb" "$wt/Formula/glyd.rb"
     run mkdir -p "$wt/winget/manifests/g/Glyd/Glyd"
     run cp -R "$d/winget/manifests/g/Glyd/Glyd/$V" "$wt/winget/manifests/g/Glyd/Glyd/"
-    run git -C "$wt" add Formula/glyd.rb "winget/manifests/g/Glyd/Glyd/$V"
-    run git -C "$wt" commit -s -q -m "glyd $V: Homebrew formula and winget manifests"
+    run released_surface "$wt/docs/surface-released.txt"
+    run git -C "$wt" add Formula/glyd.rb docs/surface-released.txt "winget/manifests/g/Glyd/Glyd/$V"
+    run git -C "$wt" commit -s -q -m "glyd $V: Homebrew formula, winget manifests and the released surface"
     run git -C "$wt" push -q origin "HEAD:refs/heads/$br"
-    run gh pr create -R "$REPO" --base main --head "$br" --title "glyd $V: Homebrew formula and winget manifests" \
-      --body "Formula/glyd.rb and winget/manifests/g/Glyd/Glyd/$V/, regenerated from release $T's own files by its release run (job release-files) and checked there."
+    run gh pr create -R "$REPO" --base main --head "$br" --title "glyd $V: Homebrew formula, winget manifests and the released surface" \
+      --body "Formula/glyd.rb and winget/manifests/g/Glyd/Glyd/$V/, regenerated from release $T's own files by its release run (job release-files) and checked there; docs/surface-released.txt is the tag's docs/surface.txt."
     run gh pr merge "$br" -R "$REPO" --auto --squash
     run git worktree remove "$wt"
     ;;

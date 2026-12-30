@@ -17,6 +17,7 @@
 //!     cargo xtask gen-fit-models OUT.json                  # the releases the guide's fit calculator offers (gen_fit_models.rs)
 //!     cargo xtask gen-reference [OUT_DIR]                  # the guide's API, service and config pages from docs/ (gen_reference.rs)
 //!     cargo xtask route-tables SWEEP... --record DIR | --render TABLES.json   # the library's route tables from a sweep (route_tables.rs)
+//!     cargo xtask surface [--check]                      # what a user can rely on: docs/stability.md, and the check against the last release (surface.rs)
 //!     cargo xtask kernel-regs PTXAS_OUTPUT KERNELS_DIR     # a kernel past 64 registers a thread names its block size (kernel_regs.rs)
 //!     cargo xtask fuzz-seed [TARGET...]                    # fuzz/corpus's seeds (fuzz_seed.rs)
 //!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
@@ -33,6 +34,10 @@ mod changelog_insert;
 mod ci_doctor_check;
 mod ci_plan_check;
 mod ci_restore_mtimes;
+// (the table of commands and flags, by its path: it has no dependencies)
+#[allow(dead_code, clippy::needless_borrow)]
+#[path = "../../src/cmdtable.rs"]
+mod cmdtable;
 mod corrupt;
 mod cpu_pack;
 mod csv_jsonl;
@@ -52,6 +57,7 @@ mod route_tables;
 mod sha256;
 mod site_release;
 mod starlings_candidate;
+mod surface;
 mod wheel;
 mod wheel_check;
 
@@ -98,6 +104,7 @@ const TASKS: &str = "tasks:
   gen-fit-models OUT.json
   gen-reference [OUT_DIR]
   route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]
+  surface [--check]
   kernel-regs PTXAS_OUTPUT KERNELS_DIR
   fuzz-seed [TARGET...]
   starlings-candidate DIR
@@ -126,6 +133,7 @@ fn main() {
         Some("gen-fit-models") => gen_fit_models::main(&repo(), &args[1..], &mut out),
         Some("gen-reference") => gen_reference::main(&repo(), &args[1..], &mut out),
         Some("route-tables") => route_tables::main(&repo(), &args[1..], &mut out),
+        Some("surface") => surface::main(&repo(), &args[1..], &mut out),
         Some("kernel-regs") => kernel_regs::main(&args[1..], &mut out),
         Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
         Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),

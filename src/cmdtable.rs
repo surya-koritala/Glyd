@@ -1613,7 +1613,7 @@ fn kind_words(kind: Kind) -> &'static str {
 }
 
 /// `glyd config schema`: the JSON schema of the config file (docs/config.schema.json is this text, and a test holds them equal), made from the table: the keys of
-/// `[global]` are the flags the file may set, a model's section has those of the model's scope and `MODEL_KEYS`. Marked unstable until 1.0 freezes it.
+/// `[global]` are the flags the file may set, a model's section has those of the model's scope and `MODEL_KEYS`. A key is stable as its flag is (docs/stability.md).
 pub fn config_schema() -> String {
     let props = |model: bool, pad: &str| -> String {
         let mut rows: Vec<String> = file_flags(model)
@@ -1628,8 +1628,8 @@ pub fn config_schema() -> String {
     };
     let mut s = String::from("{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n");
     s.push_str("  \"title\": \"The config file of glyd serve and glyd service\",\n");
-    s.push_str("  \"description\": \"UNSTABLE: keys may still change before 1.0, which freezes this schema (issue 209). Generated from the table of flags (src/cmdtable.rs) by glyd config schema: do not edit.\",\n");
-    s.push_str("  \"x-glyd-stability\": \"unstable\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"properties\": {\n");
+    s.push_str("  \"description\": \"A key is stable as its flag is: docs/stability.md says which are, and how one changes. Generated from the table of flags (src/cmdtable.rs) by glyd config schema: do not edit.\",\n");
+    s.push_str("  \"x-glyd-stability\": \"stable\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"properties\": {\n");
     s.push_str("    \"global\": {\n      \"type\": \"object\",\n      \"description\": \"What every model is served with, and the server's own settings: each key is a flag of glyd serve or glyd service.\",\n");
     s.push_str("      \"additionalProperties\": false,\n      \"properties\": {\n");
     s.push_str(&props(false, "        "));
@@ -1835,8 +1835,8 @@ sections fit, the one that names the level goes over the one that does not.
 const CONFIG_OUTRO: &str = r#"
 ## The schema
 
-[docs/config.schema.json](config.schema.json) is the file's JSON schema (`glyd config schema` prints it), made from the same table as this page. It is marked
-unstable: keys may still change before 1.0, which freezes it.
+[docs/config.schema.json](config.schema.json) is the file's JSON schema (`glyd config schema` prints it), made from the same table as this page. A key
+is stable as its flag is: [what you can rely on](stability.md) marks each, and says how one changes.
 
 ## Shell completion
 
@@ -2111,7 +2111,7 @@ mod tests {
             (Kind::Integer, Kind::Switch, Kind::Object)
         );
         let (schema, page) = (config_schema(), config_page());
-        assert!(schema.contains("\"x-glyd-stability\": \"unstable\"") && schema.contains("UNSTABLE"), "the schema is marked unstable until 1.0 freezes it");
+        assert!(schema.contains("\"x-glyd-stability\": \"stable\""), "a key is stable as its flag is");
         for f in file_flags(false) {
             assert!(
                 schema.contains(&format!("\"{}\": {{", f.key())) && page.contains(&format!("| `{}` | `--{}", f.key(), f.name)) && page.contains(&f.env()),

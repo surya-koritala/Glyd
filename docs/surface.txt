@@ -1,0 +1,1315 @@
+c glyd.h GLYD_LEVEL_COLD	5	stable
+c glyd.h GLYD_LEVEL_DEFAULT	0	stable
+c glyd.h GLYD_LEVEL_FAST	1	stable
+c glyd.h GLYD_LEVEL_MAX	3	stable
+c glyd.h GLYD_LEVEL_MAX_LONG	6	stable
+c glyd.h GLYD_LEVEL_TURBO	2	stable
+c glyd.h GLYD_LEVEL_ULTRA	4	stable
+c glyd.h GlydStore	typedef struct GlydStore GlydStore	stable
+c glyd.h glyd_compress	int64_t glyd_compress(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress2	int glyd_compress2(const uint8_t*src, size_t src_len, int level, int records, int threads, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_compress_fast	int64_t glyd_compress_fast(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_max	int64_t glyd_compress_max(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_max_parallel	int64_t glyd_compress_max_parallel(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_parallel	int64_t glyd_compress_parallel(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_turbo	int64_t glyd_compress_turbo(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_ultra	int64_t glyd_compress_ultra(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_ultra_parallel	int64_t glyd_compress_ultra_parallel(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_compress_with_base	int glyd_compress_with_base(const uint8_t*base, size_t base_len, const uint8_t*src, size_t src_len, int ultra, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_decompress	int64_t glyd_decompress(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_decompress2	int glyd_decompress2(const uint8_t*src, size_t src_len, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_decompress_parallel	int64_t glyd_decompress_parallel(const uint8_t*src, size_t src_len, uint8_t*dst, size_t dst_capacity)	stable
+c glyd.h glyd_decompress_with_base	int glyd_decompress_with_base(const uint8_t*base, size_t base_len, const uint8_t*src, size_t src_len, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_decompressed_len	int64_t glyd_decompressed_len(const uint8_t*src, size_t src_len)	stable
+c glyd.h glyd_free	void glyd_free(uint8_t*ptr, size_t len)	stable
+c glyd.h glyd_max_compressed_len	size_t glyd_max_compressed_len(size_t src_len)	stable
+c glyd.h glyd_pack	int glyd_pack(const uint8_t*const*objs, const size_t*lens, size_t n, int level, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_pack_len	int64_t glyd_pack_len(const uint8_t*pack, size_t pack_len)	stable
+c glyd.h glyd_store_close	void glyd_store_close(GlydStore*store)	stable
+c glyd.h glyd_store_compact	int64_t glyd_store_compact(GlydStore*store)	stable
+c glyd.h glyd_store_count	int64_t glyd_store_count(GlydStore*store)	stable
+c glyd.h glyd_store_delete	int glyd_store_delete(GlydStore*store, uint32_t id)	stable
+c glyd.h glyd_store_flush	int glyd_store_flush(GlydStore*store)	stable
+c glyd.h glyd_store_get	int glyd_store_get(GlydStore*store, uint32_t id, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_store_id_of	int64_t glyd_store_id_of(GlydStore*store, const char*name)	stable
+c glyd.h glyd_store_open	GlydStore*glyd_store_open(const char*dir, const char*s3_url)	stable
+c glyd.h glyd_store_put	int64_t glyd_store_put(GlydStore*store, const char*name, const uint8_t*data, size_t len)	stable
+c glyd.h glyd_store_rebase	int glyd_store_rebase(GlydStore*store, uint32_t id)	stable
+c glyd.h glyd_store_set_level	int glyd_store_set_level(GlydStore*store, int level)	stable
+c glyd.h glyd_store_stats	int glyd_store_stats(GlydStore*store, uint64_t*raw, uint64_t*stored)	stable
+c glyd.h glyd_store_verify	int64_t glyd_store_verify(GlydStore*store)	stable
+c glyd.h glyd_unpack_object	int glyd_unpack_object(const uint8_t*pack, size_t pack_len, size_t i, uint8_t**out, size_t*out_len)	stable
+c glyd.h glyd_version	const char*glyd_version(void)	stable
+c glyd_engine.h GLYD_ENGINE_ABI_VERSION	1	stable
+c glyd_engine.h GLYD_ENGINE_CANCELLED	2	stable
+c glyd_engine.h GLYD_ENGINE_ERROR	1	stable
+c glyd_engine.h GLYD_ENGINE_EVENT_PROMPT	1	stable
+c glyd_engine.h GLYD_ENGINE_EVENT_TOKEN	2	stable
+c glyd_engine.h GLYD_ENGINE_FINISH_CANCELLED	3	stable
+c glyd_engine.h GLYD_ENGINE_FINISH_LENGTH	2	stable
+c glyd_engine.h GLYD_ENGINE_FINISH_STOP	1	stable
+c glyd_engine.h GLYD_ENGINE_INVALID_ARGUMENT	3	stable
+c glyd_engine.h GLYD_ENGINE_OK	0	stable
+c glyd_engine.h GLYD_ENGINE_PANIC	5	stable
+c glyd_engine.h GLYD_ENGINE_STAGES	3	stable
+c glyd_engine.h GLYD_ENGINE_STAGE_FILES	1	stable
+c glyd_engine.h GLYD_ENGINE_STAGE_READY	3	stable
+c glyd_engine.h GLYD_ENGINE_STAGE_WEIGHTS	2	stable
+c glyd_engine.h GLYD_ENGINE_TOO_SMALL	4	stable
+c glyd_engine.h glyd_engine_abi_version	uint32_t glyd_engine_abi_version(void)	stable
+c glyd_engine.h glyd_engine_chat	int glyd_engine_chat(const glyd_engine_model*model, const glyd_engine_message*messages, size_t count, const glyd_engine_generate_options*options, glyd_engine_event_callback on_event, void*user, glyd_engine_generation*out)	stable
+c glyd_engine.h glyd_engine_close	void glyd_engine_close(glyd_engine_model*model)	stable
+c glyd_engine.h glyd_engine_context	uint32_t glyd_engine_context(const glyd_engine_model*model)	stable
+c glyd_engine.h glyd_engine_detokenize	int glyd_engine_detokenize(const glyd_engine_model*model, const uint32_t*tokens, size_t count, int skip_special, char*text, size_t capacity, size_t*length)	stable
+c glyd_engine.h glyd_engine_event	typedef struct glyd_engine_event { uint32_t kind; uint32_t token; const char*text; size_t text_len; uint64_t prompt_done; uint64_t prompt_total; } glyd_engine_event	stable
+c glyd_engine.h glyd_engine_event_callback	typedef int (*glyd_engine_event_callback)(const glyd_engine_event*event, void*user)	stable
+c glyd_engine.h glyd_engine_generate	int glyd_engine_generate(const glyd_engine_model*model, const char*prompt, const glyd_engine_generate_options*options, glyd_engine_event_callback on_event, void*user, glyd_engine_generation*out)	stable
+c glyd_engine.h glyd_engine_generate_options	typedef struct glyd_engine_generate_options { uint32_t max_tokens; float temperature; float top_p; int32_t top_k; float min_p; int32_t thinking; uint64_t seed; } glyd_engine_generate_options	stable
+c glyd_engine.h glyd_engine_generate_options_default	glyd_engine_generate_options glyd_engine_generate_options_default(void)	stable
+c glyd_engine.h glyd_engine_generation	typedef struct glyd_engine_generation { uint32_t finish; uint32_t prompt_tokens; uint32_t completion_tokens; } glyd_engine_generation	stable
+c glyd_engine.h glyd_engine_gpu_bytes	uint64_t glyd_engine_gpu_bytes(void)	stable
+c glyd_engine.h glyd_engine_last_error	const char*glyd_engine_last_error(void)	stable
+c glyd_engine.h glyd_engine_load_callback	typedef int (*glyd_engine_load_callback)(const glyd_engine_load_progress*progress, void*user)	stable
+c glyd_engine.h glyd_engine_load_progress	typedef struct glyd_engine_load_progress { uint32_t stage; uint32_t stages; const char*stage_name; uint64_t bytes_done; uint64_t bytes_total; } glyd_engine_load_progress	stable
+c glyd_engine.h glyd_engine_message	typedef struct glyd_engine_message { const char*role; const char*content; } glyd_engine_message	stable
+c glyd_engine.h glyd_engine_model	typedef struct glyd_engine_model glyd_engine_model	stable
+c glyd_engine.h glyd_engine_open	int glyd_engine_open(const char*model, const glyd_engine_open_options*options, glyd_engine_load_callback on_load, void*user, glyd_engine_model**out)	stable
+c glyd_engine.h glyd_engine_open_options	typedef struct glyd_engine_open_options { const char*level; uint32_t context; int32_t device; } glyd_engine_open_options	stable
+c glyd_engine.h glyd_engine_open_options_default	glyd_engine_open_options glyd_engine_open_options_default(void)	stable
+c glyd_engine.h glyd_engine_tokenize	int glyd_engine_tokenize(const glyd_engine_model*model, const char*text, size_t text_len, int add_special, uint32_t*tokens, size_t capacity, size_t*count)	stable
+c glyd_engine.h glyd_engine_version	const char*glyd_engine_version(void)	stable
+command backend		stable
+command batch		stable
+command bench		stable
+command broker		stable
+command cluster		experimental
+command code		stable
+command completion		stable
+command config		stable
+command connect		stable
+command costs		stable
+command cp		stable
+command create		stable
+command doctor		stable
+command fit		stable
+command keeper		stable
+command kv		stable
+command login		stable
+command ls		stable
+command names		stable
+command pack		stable
+command preflight		stable
+command prepare		stable
+command ps		stable
+command pull		stable
+command rates		stable
+command rm		stable
+command run		stable
+command serve		stable
+command service		stable
+command show		stable
+command stop		stable
+command supports		stable
+command tray		stable
+command update		stable
+command verify		stable
+config global access_log	switch	stable
+config global admission_aging	integer	stable
+config global admission_order	text	stable
+config global allow_pull	switch	stable
+config global allow_remote_manage	switch	stable
+config global allow_unsigned_local	switch	stable
+config global allowed_hosts	list	stable
+config global allowed_media_domains	list	stable
+config global allowed_origins	list	stable
+config global batch_wait_timeout_ms	integer	stable
+config global busy_timeout	integer	stable
+config global chat_template	file	stable
+config global chat_template_kwargs	object	stable
+config global collectives	text	stable
+config global context	integer	stable
+config global default_model	text	stable
+config global devices	list	stable
+config global drain_delay	integer	stable
+config global drain_timeout	integer	stable
+config global embed_batch_wait	text	stable
+config global enable_force_include_usage	switch	stable
+config global enable_log_outputs	switch	stable
+config global enable_log_requests	switch	stable
+config global exact_replies	switch	stable
+config global fingerprint_mode	text	stable
+config global fingerprint_value	text	stable
+config global first_token_target	number	stable
+config global frequency_penalty	number	stable
+config global goal	text	stable
+config global grpc_port	integer	stable
+config global host	text	stable
+config global host_margin	number	stable
+config global host_memory	number	stable
+config global image_fetch_timeout	integer	stable
+config global insecure_no_auth	switch	stable
+config global ipv6_share_prefix	text	stable
+config global keep_alive	time	stable
+config global key_policy	object	stable
+config global kv_events_replay	text	stable
+config global kv_events_topic	text	stable
+config global kv_events_zmq	text	stable
+config global kv_file_dir	text	stable
+config global kv_free_floor	number	stable
+config global kv_host_memory	number	stable
+config global limit_mm_per_prompt	object	stable
+config global load_mode	text	stable
+config global long_prefill_token_threshold	integer	stable
+config global long_prefill_token_threshold_adaptive	switch	stable
+config global max_body_bytes	integer	stable
+config global max_body_bytes_per_address	integer	stable
+config global max_client_answer_bytes	integer	stable
+config global max_client_batch_size	integer	stable
+config global max_client_batch_tokens	integer	stable
+config global max_concurrent_requests	integer	stable
+config global max_connections_per_address	integer	stable
+config global max_image_fetch_size	integer	stable
+config global max_in_flight	integer	stable
+config global max_loaded	integer	stable
+config global max_log_len	integer	stable
+config global max_logprobs	integer	stable
+config global max_long_partial_prefills	integer	stable
+config global max_num_active_seqs	integer	stable
+config global max_queue	integer	stable
+config global max_queued_requests	integer	stable
+config global max_queued_tokens	integer	stable
+config global media_allow_private_urls	switch	stable
+config global media_memory	integer	stable
+config global metrics_no_auth	switch	stable
+config global min_p	number	stable
+config global min_read_rate	text	stable
+config global models_memory_margin	integer	stable
+config global no_models_autoload	switch	stable
+config global no_think	switch	stable
+config global offline	switch	stable
+config global ollama_port	integer	stable
+config global platform_answer_bytes	integer	stable
+config global platform_routes	list	stable
+config global port	integer	stable
+config global prefill_schedule_interval	integer	stable
+config global presence_penalty	number	stable
+config global priority_scheduling_preemption_threshold	integer	stable
+config global reasoning_budget	integer	stable
+config global reasoning_budget_message	text	stable
+config global reasoning_effort_map	object	stable
+config global repetition_penalty	number	stable
+config global rerank_answer	text	stable
+config global responses_store	integer	stable
+config global responses_store_bytes	integer	stable
+config global responses_store_ttl	time	stable
+config global return_tokens_as_token_ids	switch	stable
+config global running_timeout	integer	stable
+config global samplers	list	stable
+config global scheduling_policy	text	stable
+config global served_model_name	text	stable
+config global sleep_idle_seconds	integer	stable
+config global sleep_level	integer	stable
+config global sleep_memory	number	stable
+config global sse_keep_alive_interval	integer	stable
+config global stop_timeout	integer	stable
+config global stream_interval	integer	stable
+config global temperature	number	stable
+config global tls_cert	file	stable
+config global tls_client_auth	text	stable
+config global tls_client_ca	file	stable
+config global tls_handshakes_per_address	integer	stable
+config global tls_key	file	stable
+config global tool_strict	text	stable
+config global top_k	integer	stable
+config global top_p	number	stable
+config global update_check	switch	stable
+config global users	integer	stable
+config global wait_cap	integer	stable
+config global waiting_timeout	integer	stable
+config global watchdog_timeout	integer	stable
+config global write_deadline_max	integer	stable
+config global yes	switch	stable
+config model admission_aging	integer	stable
+config model admission_order	text	stable
+config model allowed_media_domains	list	stable
+config model batch_wait_timeout_ms	integer	stable
+config model chat_template	file	stable
+config model chat_template_kwargs	object	stable
+config model context	integer	stable
+config model devices	list	stable
+config model embed_batch_wait	text	stable
+config model enable_force_include_usage	switch	stable
+config model exact_replies	switch	stable
+config model fingerprint_mode	text	stable
+config model fingerprint_value	text	stable
+config model first_token_target	number	stable
+config model frequency_penalty	number	stable
+config model goal	text	stable
+config model image_fetch_timeout	integer	stable
+config model keep_alive	time	stable
+config model key_policy	object	stable
+config model kv_events_replay	text	stable
+config model kv_events_topic	text	stable
+config model kv_events_zmq	text	stable
+config model kv_file_dir	text	stable
+config model kv_free_floor	number	stable
+config model kv_host_memory	number	stable
+config model level	text	stable
+config model limit_mm_per_prompt	object	stable
+config model load_mode	text	stable
+config model load_on_startup	switch	stable
+config model long_prefill_token_threshold	integer	stable
+config model long_prefill_token_threshold_adaptive	switch	stable
+config model max_body_bytes	integer	stable
+config model max_client_answer_bytes	integer	stable
+config model max_client_batch_size	integer	stable
+config model max_client_batch_tokens	integer	stable
+config model max_concurrent_requests	integer	stable
+config model max_image_fetch_size	integer	stable
+config model max_in_flight	integer	stable
+config model max_logprobs	integer	stable
+config model max_long_partial_prefills	integer	stable
+config model max_num_active_seqs	integer	stable
+config model max_queued_requests	integer	stable
+config model max_queued_tokens	integer	stable
+config model media_allow_private_urls	switch	stable
+config model media_memory	integer	stable
+config model min_p	number	stable
+config model no_think	switch	stable
+config model pin	switch	stable
+config model platform_answer_bytes	integer	stable
+config model platform_routes	list	stable
+config model prefill_schedule_interval	integer	stable
+config model presence_penalty	number	stable
+config model priority_scheduling_preemption_threshold	integer	stable
+config model reasoning_budget	integer	stable
+config model reasoning_budget_message	text	stable
+config model reasoning_effort_map	object	stable
+config model repetition_penalty	number	stable
+config model replicas	integer	stable
+config model rerank_answer	text	stable
+config model responses_store	integer	stable
+config model responses_store_bytes	integer	stable
+config model responses_store_ttl	time	stable
+config model return_tokens_as_token_ids	switch	stable
+config model running_timeout	integer	stable
+config model samplers	list	stable
+config model scheduling_policy	text	stable
+config model served_model_name	text	stable
+config model sleep_idle_seconds	integer	stable
+config model sleep_level	integer	stable
+config model sse_keep_alive_interval	integer	stable
+config model stream_interval	integer	stable
+config model temperature	number	stable
+config model tool_strict	text	stable
+config model top_k	integer	stable
+config model top_p	number	stable
+config model users	integer	stable
+config model wait_cap	integer	stable
+config model waiting_timeout	integer	stable
+config model watchdog_timeout	integer	stable
+exit 0		stable
+exit 1		stable
+exit 3		stable
+flag FILE --base	text	stable
+flag FILE --bench	switch	stable
+flag FILE --cold	switch	stable
+flag FILE --compress	switch	stable
+flag FILE --content	switch	stable
+flag FILE --decompress	switch	stable
+flag FILE --dense	switch	stable
+flag FILE --fast	switch	stable
+flag FILE --help	switch	stable
+flag FILE --long	switch	stable
+flag FILE --max	switch	stable
+flag FILE --multi-core	switch	stable
+flag FILE --output	text	stable
+flag FILE --pack	switch	stable
+flag FILE --records	switch	stable
+flag FILE --shape	text	stable
+flag FILE --shape-train	switch	stable
+flag FILE --single-core	switch	stable
+flag FILE --turbo	switch	stable
+flag FILE --ultra	switch	stable
+flag FILE --unpack	text	stable
+flag FILE --version	switch	stable
+flag FILE -1	switch	stable
+flag FILE -19	switch	stable
+flag FILE -9	switch	stable
+flag FILE -B	text	stable
+flag FILE -C	switch	stable
+flag FILE -D	switch	stable
+flag FILE -L	switch	stable
+flag FILE -P	switch	stable
+flag FILE -S	text	stable
+flag FILE -U	text	stable
+flag FILE -b	switch	stable
+flag FILE -c	switch	stable
+flag FILE -d	switch	stable
+flag FILE -h	switch	stable
+flag FILE -m	switch	stable
+flag FILE -o	text	stable
+flag FILE -r	switch	stable
+flag FILE -s	switch	stable
+flag FILE -t	switch	stable
+flag FILE -v	switch	stable
+flag backend --all	switch	stable
+flag backend --json	switch	stable
+flag backend --old	switch	stable
+flag batch --against	text	stable
+flag batch --api-key-env	text	stable
+flag batch --by-prefix	switch	stable
+flag batch --chat-template	file	stable
+flag batch --chat-template-file	file	stable
+flag batch --chat-template-kwargs	object	stable
+flag batch --collectives	text	stable
+flag batch --context	integer	stable
+flag batch --cpu-threads	integer	stable
+flag batch --ctx	integer	stable
+flag batch --default-chat-template-kwargs	object	stable
+flag batch --device	text	stable
+flag batch --devices	list	stable
+flag batch --draft	text	stable
+flag batch --draft-tokens	integer	stable
+flag batch --errors	file	stable
+flag batch --exact-replies	switch	stable
+flag batch --expert-cache	number	stable
+flag batch --frequency-penalty	number	stable
+flag batch --hf-token	text	stable
+flag batch --host-margin	number	stable
+flag batch --host-memory	number	stable
+flag batch --image-pixels	integer	stable
+flag batch --in-flight	integer	stable
+flag batch --kv-host-memory	number	stable
+flag batch --load-mode	text	stable
+flag batch --lora	text	stable
+flag batch --lora-min-slot-ms	text	stable
+flag batch --lossy	switch	stable
+flag batch --max-cpu-loras	integer	stable
+flag batch --max-logprobs	integer	stable
+flag batch --max-loras	integer	stable
+flag batch --min-p	number	stable
+flag batch --no-draft	switch	stable
+flag batch --no-think	switch	stable
+flag batch --offline	switch	stable
+flag batch --pack	text	stable
+flag batch --presence-penalty	number	stable
+flag batch --reasoning-budget	integer	stable
+flag batch --repetition-penalty	number	stable
+flag batch --sampler-seq	list	stable
+flag batch --samplers	list	stable
+flag batch --sampling-seq	list	stable
+flag batch --send-key-over-http	switch	stable
+flag batch --split	text	stable
+flag batch --temp	number	stable
+flag batch --temperature	number	stable
+flag batch --tool-strict	text	stable
+flag batch --top-k	integer	stable
+flag batch --top-p	number	stable
+flag batch --users	integer	stable
+flag batch --weights-broker	text	stable
+flag batch --yes	switch	stable
+flag bench --against	text	stable
+flag bench --bandwidth-gbs	number	stable
+flag bench --bar	switch	stable
+flag bench --bits	text	stable
+flag bench --burstiness	number	stable
+flag bench --cc	text	stable
+flag bench --compare	switch	stable
+flag bench --context	integer	stable
+flag bench --ctx	integer	stable
+flag bench --draft	text	stable
+flag bench --draft-compare	switch	stable
+flag bench --engine	text	stable
+flag bench --eval	text	stable
+flag bench --expert-cache	number	stable
+flag bench --family	text	stable
+flag bench --floor	number	stable
+flag bench --good-share	number	stable
+flag bench --gpu-name	text	stable
+flag bench --history	text	stable
+flag bench --host-memory	number	stable
+flag bench --itl-ms	number	stable
+flag bench --json	switch	stable
+flag bench --kl-max	number	stable
+flag bench --label	text	stable
+flag bench --loads	list	stable
+flag bench --machine	text	stable
+flag bench --max-tokens	integer	stable
+flag bench --model	text	stable
+flag bench --no-draft	switch	stable
+flag bench --noise	number	stable
+flag bench --out	file	stable
+flag bench --params	text	stable
+flag bench --port	integer	stable
+flag bench --quality	switch	stable
+flag bench --quality-ref	file	stable
+flag bench --quiet	switch	stable
+flag bench --rate	list	stable
+flag bench --released	text	stable
+flag bench --report	text	stable
+flag bench --requests	integer	stable
+flag bench --runs	integer	stable
+flag bench --seed	integer	stable
+flag bench --source	text	stable
+flag bench --stale-ok	switch	stable
+flag bench --suite	text	stable
+flag bench --synthetic	number	stable
+flag bench --title	text	stable
+flag bench --ttft-ms	number	stable
+flag bench --users	integer	stable
+flag bench --warmup	integer	stable
+flag bench --weights-gib	number	stable
+flag bench --z	number	stable
+flag broker --host	text	stable
+flag broker --port	integer	stable
+flag code --context	integer	stable
+flag code --ctx	integer	stable
+flag code --dir	text	stable
+flag code --remove	switch	stable
+flag code --web	switch	stable
+flag config --config	file	stable
+flag config --json	switch	stable
+flag connect --host	text	stable
+flag connect --port	integer	stable
+flag connect --tls-ca	file	stable
+flag connect --write	switch	stable
+flag costs --chunk	integer	stable
+flag costs --context	integer	stable
+flag costs --ctx	integer	stable
+flag costs --gpu-experts	number	stable
+flag costs --hf-token	text	stable
+flag costs --hit	number	stable
+flag costs --load	switch	stable
+flag costs --new	integer	stable
+flag costs --no-gpu	switch	stable
+flag costs --offline	switch	stable
+flag costs --placement	text	stable
+flag costs --predict	switch	stable
+flag costs --prompt	integer	stable
+flag costs --ram-experts	number	stable
+flag costs --rates	file	stable
+flag create --file	text	stable
+flag doctor --bundle	text	stable
+flag doctor --json	switch	stable
+flag doctor --machine	text	stable
+flag doctor --no-logs	switch	stable
+flag doctor --offline	switch	stable
+flag doctor --report	switch	stable
+flag doctor --short	switch	stable
+flag fit --cluster	text	experimental
+flag fit --collectives	text	stable
+flag fit --context	integer	stable
+flag fit --ctx	integer	stable
+flag fit --device	text	stable
+flag fit --devices	list	stable
+flag fit --draft	text	stable
+flag fit --exact-replies	switch	stable
+flag fit --expert-cache	number	stable
+flag fit --goal	text	stable
+flag fit --hf-token	text	stable
+flag fit --host-margin	number	stable
+flag fit --host-memory	number	stable
+flag fit --json	switch	stable
+flag fit --kv-host-memory	number	stable
+flag fit --load-mode	text	stable
+flag fit --lossy	switch	stable
+flag fit --machine	text	stable
+flag fit --no-draft	switch	stable
+flag fit --offline	switch	stable
+flag fit --pack	text	stable
+flag fit --split	text	stable
+flag fit --users	integer	stable
+flag kv --cache-salt	text	stable
+flag kv --messages	file	stable
+flag kv --port	integer	stable
+flag kv --prompt	text	stable
+flag ls --all	switch	stable
+flag ls --json	switch	stable
+flag ls --license	switch	stable
+flag names --json	switch	stable
+flag names --offline	switch	stable
+flag pack --calibrate	switch	stable
+flag pack --devices	list	stable
+flag pack --level	text	stable
+flag pack --texts	file	stable
+flag pack --threads	integer	stable
+flag preflight --chunk	integer	stable
+flag preflight --context	integer	stable
+flag preflight --costs	switch	stable
+flag preflight --ctx	integer	stable
+flag preflight --device	text	stable
+flag preflight --devices	list	stable
+flag preflight --draft	text	stable
+flag preflight --expert-cache	number	stable
+flag preflight --gpu-experts	number	stable
+flag preflight --hf-token	text	stable
+flag preflight --hit	number	stable
+flag preflight --host-margin	number	stable
+flag preflight --host-memory	number	stable
+flag preflight --json	switch	stable
+flag preflight --load	switch	stable
+flag preflight --lossy	switch	stable
+flag preflight --new	integer	stable
+flag preflight --no-draft	switch	stable
+flag preflight --no-gpu	switch	stable
+flag preflight --offline	switch	stable
+flag preflight --pack	text	stable
+flag preflight --placement	text	stable
+flag preflight --predict	switch	stable
+flag preflight --prompt	integer	stable
+flag preflight --ram-experts	number	stable
+flag preflight --rates	file	stable
+flag preflight --split	text	stable
+flag prepare --context	integer	stable
+flag prepare --ctx	integer	stable
+flag prepare --device	text	stable
+flag prepare --devices	list	stable
+flag prepare --draft	text	stable
+flag prepare --exact-replies	switch	stable
+flag prepare --expert-cache	number	stable
+flag prepare --hf-token	text	stable
+flag prepare --host-margin	number	stable
+flag prepare --host-memory	number	stable
+flag prepare --lossy	switch	stable
+flag prepare --no-draft	switch	stable
+flag prepare --offline	switch	stable
+flag prepare --pack	text	stable
+flag prepare --split	text	stable
+flag prepare --yes	switch	stable
+flag ps --config	file	stable
+flag ps --json	switch	stable
+flag ps --port	integer	stable
+flag pull --hf-token	text	stable
+flag pull --offline	switch	stable
+flag pull --pack	text	stable
+flag rates --dir	text	stable
+flag rates --mib	integer	stable
+flag rates --no-gpu	switch	stable
+flag rates --reps	integer	stable
+flag rm --offline	switch	stable
+flag run --chat	switch	stable
+flag run --chat-template	file	stable
+flag run --chat-template-file	file	stable
+flag run --collectives	text	stable
+flag run --context	integer	stable
+flag run --cpu-threads	integer	stable
+flag run --ctx	integer	stable
+flag run --device	text	stable
+flag run --devices	list	stable
+flag run --draft	text	stable
+flag run --draft-tokens	integer	stable
+flag run --exact-replies	switch	stable
+flag run --expert-cache	number	stable
+flag run --frequency-penalty	number	stable
+flag run --goal	text	stable
+flag run --hf-token	text	stable
+flag run --host-margin	number	stable
+flag run --host-memory	number	stable
+flag run --image	file	stable
+flag run --image-pixels	integer	stable
+flag run --load-mode	text	stable
+flag run --lossy	switch	stable
+flag run --max-tokens	integer	stable
+flag run --min-p	number	stable
+flag run --no-draft	switch	stable
+flag run --no-open	switch	stable
+flag run --no-think	switch	stable
+flag run --offline	switch	stable
+flag run --pack	text	stable
+flag run --port	integer	stable
+flag run --presence-penalty	number	stable
+flag run --prompt	text	stable
+flag run --reasoning-budget	integer	stable
+flag run --repetition-penalty	number	stable
+flag run --sampler-seq	list	stable
+flag run --samplers	list	stable
+flag run --sampling-seq	list	stable
+flag run --split	text	stable
+flag run --status-file	file	stable
+flag run --temp	number	stable
+flag run --temperature	number	stable
+flag run --top-k	integer	stable
+flag run --top-p	number	stable
+flag run --weights-broker	text	stable
+flag run --yes	switch	stable
+flag serve --access-log	switch	stable
+flag serve --admission-aging	integer	stable
+flag serve --admission-order	text	stable
+flag serve --allowed-hosts	list	stable
+flag serve --allowed-media-domains	list	stable
+flag serve --allowed-origins	list	stable
+flag serve --api-key	text	stable
+flag serve --batch-wait-timeout-ms	integer	stable
+flag serve --chat-template	file	stable
+flag serve --chat-template-file	file	stable
+flag serve --chat-template-kwargs	object	stable
+flag serve --collectives	text	stable
+flag serve --config	file	stable
+flag serve --context	integer	stable
+flag serve --cpu-threads	integer	stable
+flag serve --ctx	integer	stable
+flag serve --default-chat-template-kwargs	object	stable
+flag serve --device	text	stable
+flag serve --devices	list	stable
+flag serve --draft	text	stable
+flag serve --draft-tokens	integer	stable
+flag serve --drain-delay	integer	stable
+flag serve --drain-timeout	integer	stable
+flag serve --embed-batch-wait	text	stable
+flag serve --enable-force-include-usage	switch	stable
+flag serve --enable-log-outputs	switch	stable
+flag serve --enable-log-requests	switch	stable
+flag serve --exact-replies	switch	stable
+flag serve --expert-cache	number	stable
+flag serve --fingerprint-mode	text	stable
+flag serve --fingerprint-value	text	stable
+flag serve --first-token-target	number	stable
+flag serve --frequency-penalty	number	stable
+flag serve --goal	text	stable
+flag serve --grpc-port	integer	stable
+flag serve --hf-token	text	stable
+flag serve --host	text	stable
+flag serve --host-margin	number	stable
+flag serve --host-memory	number	stable
+flag serve --image-fetch-timeout	integer	stable
+flag serve --image-pixels	integer	stable
+flag serve --insecure-no-auth	switch	stable
+flag serve --ipv6-share-prefix	text	stable
+flag serve --keep-weights	text	stable
+flag serve --key-policy	object	stable
+flag serve --kv-events-replay	text	stable
+flag serve --kv-events-topic	text	stable
+flag serve --kv-events-zmq	text	stable
+flag serve --kv-file-dir	text	stable
+flag serve --kv-free-floor	number	stable
+flag serve --kv-host-memory	number	stable
+flag serve --limit-mm-per-prompt	object	stable
+flag serve --load-mode	text	stable
+flag serve --long-prefill-token-threshold	integer	stable
+flag serve --long-prefill-token-threshold-adaptive	switch	stable
+flag serve --lora	text	stable
+flag serve --lora-dir	text	stable
+flag serve --lora-min-slot-ms	text	stable
+flag serve --lossy	switch	stable
+flag serve --max-body-bytes	integer	stable
+flag serve --max-body-bytes-per-address	integer	stable
+flag serve --max-client-answer-bytes	integer	stable
+flag serve --max-client-batch-size	integer	stable
+flag serve --max-client-batch-tokens	integer	stable
+flag serve --max-concurrent-requests	integer	stable
+flag serve --max-connections-per-address	integer	stable
+flag serve --max-cpu-loras	integer	stable
+flag serve --max-image-fetch-size	integer	stable
+flag serve --max-in-flight	integer	stable
+flag serve --max-log-len	integer	stable
+flag serve --max-logprobs	integer	stable
+flag serve --max-long-partial-prefills	integer	stable
+flag serve --max-loras	integer	stable
+flag serve --max-num-active-seqs	integer	stable
+flag serve --max-num-queued-tokens	integer	stable
+flag serve --max-queued-requests	integer	stable
+flag serve --max-queued-tokens	integer	stable
+flag serve --media-allow-private-urls	switch	stable
+flag serve --media-memory	integer	stable
+flag serve --metrics-no-auth	switch	stable
+flag serve --min-p	number	stable
+flag serve --min-read-rate	text	stable
+flag serve --no-draft	switch	stable
+flag serve --no-think	switch	stable
+flag serve --offline	switch	stable
+flag serve --ollama-port	integer	stable
+flag serve --pack	text	stable
+flag serve --page	text	stable
+flag serve --payload-limit	integer	stable
+flag serve --platform-answer-bytes	integer	stable
+flag serve --platform-routes	list	stable
+flag serve --port	integer	stable
+flag serve --prefill-schedule-interval	integer	stable
+flag serve --presence-penalty	number	stable
+flag serve --priority-scheduling-preemption-threshold	integer	stable
+flag serve --reasoning-budget	integer	stable
+flag serve --reasoning-budget-message	text	stable
+flag serve --reasoning-effort-map	object	stable
+flag serve --repetition-penalty	number	stable
+flag serve --rerank-answer	text	stable
+flag serve --responses-store	integer	stable
+flag serve --responses-store-bytes	integer	stable
+flag serve --responses-store-ttl	time	stable
+flag serve --return-tokens-as-token-ids	switch	stable
+flag serve --running-timeout	integer	stable
+flag serve --sampler-seq	list	stable
+flag serve --samplers	list	stable
+flag serve --sampling-seq	list	stable
+flag serve --scheduling-policy	text	stable
+flag serve --served-model-name	text	stable
+flag serve --share-weights	switch	stable
+flag serve --sleep-idle-seconds	integer	stable
+flag serve --sleep-level	integer	stable
+flag serve --split	text	stable
+flag serve --sse-keep-alive-interval	integer	stable
+flag serve --status-file	file	stable
+flag serve --stream-interval	integer	stable
+flag serve --temp	number	stable
+flag serve --temperature	number	stable
+flag serve --tls-cert	file	stable
+flag serve --tls-client-auth	text	stable
+flag serve --tls-client-ca	file	stable
+flag serve --tls-handshakes-per-address	integer	stable
+flag serve --tls-key	file	stable
+flag serve --tool-strict	text	stable
+flag serve --top-k	integer	stable
+flag serve --top-p	number	stable
+flag serve --uds	text	stable
+flag serve --users	integer	stable
+flag serve --wait-cap	integer	stable
+flag serve --waiting-timeout	integer	stable
+flag serve --watchdog-timeout	integer	stable
+flag serve --weights-address	text	stable
+flag serve --weights-broker	text	stable
+flag serve --with	text	stable
+flag serve --with-port	integer	stable
+flag serve --write-deadline-max	integer	stable
+flag serve --yes	switch	stable
+flag service --admission-aging	integer	stable
+flag service --admission-order	text	stable
+flag service --allow-pull	switch	stable
+flag service --allow-remote-manage	switch	stable
+flag service --allow-unsigned-local	switch	stable
+flag service --allowed-hosts	list	stable
+flag service --allowed-media-domains	list	stable
+flag service --allowed-origins	list	stable
+flag service --batch-wait-timeout-ms	integer	stable
+flag service --busy-timeout	integer	stable
+flag service --chat-template	file	stable
+flag service --chat-template-file	file	stable
+flag service --chat-template-kwargs	object	stable
+flag service --config	file	stable
+flag service --context	integer	stable
+flag service --ctx	integer	stable
+flag service --default-chat-template-kwargs	object	stable
+flag service --drain-delay	integer	stable
+flag service --drain-timeout	integer	stable
+flag service --embed-batch-wait	text	stable
+flag service --enable-force-include-usage	switch	stable
+flag service --exact-replies	switch	stable
+flag service --fingerprint-mode	text	stable
+flag service --fingerprint-value	text	stable
+flag service --first-token-target	number	stable
+flag service --frequency-penalty	number	stable
+flag service --hf-token	text	stable
+flag service --host	text	stable
+flag service --host-margin	number	stable
+flag service --image-fetch-timeout	integer	stable
+flag service --insecure-no-auth	switch	stable
+flag service --ipv6-share-prefix	text	stable
+flag service --json	switch	stable
+flag service --keep-alive	time	stable
+flag service --key-policy	object	stable
+flag service --kv-free-floor	number	stable
+flag service --kv-host-memory	number	stable
+flag service --limit-mm-per-prompt	object	stable
+flag service --load-mode	text	stable
+flag service --long-prefill-token-threshold	integer	stable
+flag service --long-prefill-token-threshold-adaptive	switch	stable
+flag service --max-body-bytes	integer	stable
+flag service --max-client-answer-bytes	integer	stable
+flag service --max-client-batch-size	integer	stable
+flag service --max-client-batch-tokens	integer	stable
+flag service --max-concurrent-requests	integer	stable
+flag service --max-connections-per-address	integer	stable
+flag service --max-image-fetch-size	integer	stable
+flag service --max-in-flight	integer	stable
+flag service --max-loaded	integer	stable
+flag service --max-logprobs	integer	stable
+flag service --max-long-partial-prefills	integer	stable
+flag service --max-num-active-seqs	integer	stable
+flag service --max-num-queued-tokens	integer	stable
+flag service --max-queue	integer	stable
+flag service --max-queued-requests	integer	stable
+flag service --max-queued-tokens	integer	stable
+flag service --media-allow-private-urls	switch	stable
+flag service --media-memory	integer	stable
+flag service --min-p	number	stable
+flag service --models-memory-margin	integer	stable
+flag service --no-models-autoload	switch	stable
+flag service --no-think	switch	stable
+flag service --offline	switch	stable
+flag service --payload-limit	integer	stable
+flag service --port	integer	stable
+flag service --prefill-schedule-interval	integer	stable
+flag service --presence-penalty	number	stable
+flag service --priority-scheduling-preemption-threshold	integer	stable
+flag service --reasoning-budget	integer	stable
+flag service --reasoning-budget-message	text	stable
+flag service --reasoning-effort-map	object	stable
+flag service --repetition-penalty	number	stable
+flag service --responses-store	integer	stable
+flag service --responses-store-bytes	integer	stable
+flag service --responses-store-ttl	time	stable
+flag service --return-tokens-as-token-ids	switch	stable
+flag service --running-timeout	integer	stable
+flag service --sampler-seq	list	stable
+flag service --samplers	list	stable
+flag service --sampling-seq	list	stable
+flag service --scheduling-policy	text	stable
+flag service --sleep-memory	number	stable
+flag service --sse-keep-alive-interval	integer	stable
+flag service --stop-timeout	integer	stable
+flag service --stream-interval	integer	stable
+flag service --temp	number	stable
+flag service --temperature	number	stable
+flag service --tls-cert	file	stable
+flag service --tls-client-auth	text	stable
+flag service --tls-client-ca	file	stable
+flag service --tls-handshakes-per-address	integer	stable
+flag service --tls-key	file	stable
+flag service --tool-strict	text	stable
+flag service --top-k	integer	stable
+flag service --top-p	number	stable
+flag service --users	integer	stable
+flag service --wait-cap	integer	stable
+flag service --waiting-timeout	integer	stable
+flag service --watchdog-timeout	integer	stable
+flag stop --all	switch	stable
+flag stop --config	file	stable
+flag stop --port	integer	stable
+flag supports --hf-token	text	stable
+flag supports --json	switch	stable
+flag supports --lossy	switch	stable
+flag supports --offline	switch	stable
+flag tray --print	switch	stable
+flag update --check	switch	stable
+flag update --download	switch	stable
+flag update --glyd-code	switch	stable
+flag update --offline	switch	stable
+flag verify --offline	switch	stable
+format KV GLYDKV version 1		stable
+format file GLYDBASE		stable
+format file GLYDCOLD		stable
+format file GLYDDEF2		stable
+format file GLYDDEF3		stable
+format file GLYDDEFL		stable
+format file GLYDDICT		stable
+format file GLYDGZIP		stable
+format file GLYDJPEG		stable
+format file GLYDPACK		stable
+format file GLYDREC1		stable
+format file GLYDRECS		stable
+format file GLYDSHP1		stable
+format file v6		stable
+format file v7		stable
+format file v8		stable
+format file v9		stable
+format pack glyd-hbg/1		stable
+format pack glyd-v1		stable
+format pack glyd-v2		stable
+format pack glyd-v3		stable
+format pack glyd-v4		stable
+format pack glyd-v5		stable
+format pack glyd-v6		stable
+format pack glyd-v7		stable
+format pack glyd-x/1		stable
+route serve DELETE /api/delete		stable
+route serve DELETE /v1/responses/ID		stable
+route serve GET /		stable
+route serve GET /api/ps		stable
+route serve GET /api/tags		stable
+route serve GET /api/version		stable
+route serve GET /get_model_info		stable
+route serve GET /get_server_info		stable
+route serve GET /health		stable
+route serve GET /health_generate		stable
+route serve GET /index.html		stable
+route serve GET /info		stable
+route serve GET /is_sleeping		stable
+route serve GET /load		stable
+route serve GET /memory_status		stable
+route serve GET /metrics		stable
+route serve GET /model_info		stable
+route serve GET /ping		stable
+route serve GET /props		stable
+route serve GET /ready		stable
+route serve GET /server_info		stable
+route serve GET /stats		stable
+route serve GET /tokenizer_info		stable
+route serve GET /v1/cluster		experimental
+route serve GET /v1/glyd/info		stable
+route serve GET /v1/glyd/kv/events		stable
+route serve GET /v1/glyd/requests/ID		stable
+route serve GET /v1/glyd/status		stable
+route serve GET /v1/glyd/weights		stable
+route serve GET /v1/glyd/weights/FILE		stable
+route serve GET /v1/health		stable
+route serve GET /v1/models		stable
+route serve GET /v1/models/ID		stable
+route serve GET /v1/responses/ID		stable
+route serve GET /v1/responses/ID/input_items		stable
+route serve GET /v2		stable
+route serve GET /v2/health/live		stable
+route serve GET /v2/health/ready		stable
+route serve GET /v2/models/NAME		stable
+route serve GET /v2/models/NAME/ready		stable
+route serve GET /version		stable
+route serve HEAD /		stable
+route serve HEAD /api/ps		stable
+route serve HEAD /api/tags		stable
+route serve HEAD /api/version		stable
+route serve HEAD /index.html		stable
+route serve HEAD /ready		stable
+route serve HEAD /version		stable
+route serve POST /abort_request		stable
+route serve POST /api/chat		stable
+route serve POST /api/copy		stable
+route serve POST /api/create		stable
+route serve POST /api/embed		stable
+route serve POST /api/embeddings		stable
+route serve POST /api/generate		stable
+route serve POST /api/pull		stable
+route serve POST /api/show		stable
+route serve POST /apply-template		stable
+route serve POST /chat_tokenize		stable
+route serve POST /classify		stable
+route serve POST /detokenize		stable
+route serve POST /encode		stable
+route serve POST /inference/v1/generate		stable
+route serve POST /invocations		stable
+route serve POST /load_lora_adapter		stable
+route serve POST /parse_function_call		stable
+route serve POST /ping		stable
+route serve POST /pooling		stable
+route serve POST /release_kv_cache_memory		stable
+route serve POST /release_memory_occupation		stable
+route serve POST /rerank		stable
+route serve POST /reranking		stable
+route serve POST /resume_memory_occupation		stable
+route serve POST /score		stable
+route serve POST /separate_reasoning		stable
+route serve POST /sleep		stable
+route serve POST /tokenize		stable
+route serve POST /unload_lora_adapter		stable
+route serve POST /v1/chat/completions		stable
+route serve POST /v1/chat/completions/render		stable
+route serve POST /v1/classify		stable
+route serve POST /v1/completions		stable
+route serve POST /v1/completions/render		stable
+route serve POST /v1/embeddings		stable
+route serve POST /v1/glyd/capacity/benchmark		stable
+route serve POST /v1/glyd/detokenize		stable
+route serve POST /v1/glyd/kv/restore		stable
+route serve POST /v1/glyd/kv/save		stable
+route serve POST /v1/glyd/requests/ID/cancel		stable
+route serve POST /v1/glyd/requests/cancel		stable
+route serve POST /v1/glyd/sleep		stable
+route serve POST /v1/glyd/tokenize		stable
+route serve POST /v1/glyd/wake		stable
+route serve POST /v1/load_lora_adapter		stable
+route serve POST /v1/messages		stable
+route serve POST /v1/messages/count_tokens		stable
+route serve POST /v1/messages/render		stable
+route serve POST /v1/rerank		stable
+route serve POST /v1/reranking		stable
+route serve POST /v1/responses		stable
+route serve POST /v1/responses/ID/cancel		stable
+route serve POST /v1/responses/render		stable
+route serve POST /v1/score		stable
+route serve POST /v1/unload_lora_adapter		stable
+route serve POST /v2/embed		stable
+route serve POST /v2/models/NAME/infer		stable
+route serve POST /v2/rerank		stable
+route serve POST /vertex		stable
+route serve POST /vertex_generate		stable
+route serve POST /wake_up		stable
+route service DELETE /api/delete		stable
+route service GET /		stable
+route service GET /api/ps		stable
+route service GET /api/tags		stable
+route service GET /api/version		stable
+route service GET /chat		stable
+route service GET /health		stable
+route service GET /load		stable
+route service GET /metrics		stable
+route service GET /ping		stable
+route service GET /ready		stable
+route service GET /v1/glyd/events		stable
+route service GET /v1/glyd/service		stable
+route service GET /v1/models		stable
+route service GET /v2		stable
+route service GET /v2/health/live		stable
+route service GET /v2/health/ready		stable
+route service GET /version		stable
+route service HEAD /		stable
+route service HEAD /api/ps		stable
+route service HEAD /api/tags		stable
+route service HEAD /api/version		stable
+route service HEAD /chat		stable
+route service HEAD /ready		stable
+route service POST /abort_request		stable
+route service POST /api/copy		stable
+route service POST /api/create		stable
+route service POST /api/pull		stable
+route service POST /ping		stable
+route service POST /v1/glyd/delete		stable
+route service POST /v1/glyd/load		stable
+route service POST /v1/glyd/pin		stable
+route service POST /v1/glyd/pull		stable
+route service POST /v1/glyd/shutdown		stable
+route service POST /v1/glyd/sleep		stable
+route service POST /v1/glyd/unload		stable
+route service POST /v1/glyd/wake		stable
+rust glyd::BaseIndex	struct	stable
+rust glyd::BaseIndex::new	pub fn new(base: &[u8]) -> BaseIndex	stable
+rust glyd::Dict	re-exported	stable
+rust glyd::GlydReader	re-exported	stable
+rust glyd::GlydWriter	re-exported	stable
+rust glyd::ShapeDict	re-exported	stable
+rust glyd::base_id	pub fn base_id(base: &[u8]) -> u64	stable
+rust glyd::compress	pub fn compress(input: &[u8]) -> Vec<u8>	stable
+rust glyd::compress_block_into	pub fn compress_block_into(chunk: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into	pub fn compress_into(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_cold	pub fn compress_into_cold(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_fast	pub fn compress_into_fast(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_max	pub fn compress_into_max(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_max_dense	pub fn compress_into_max_dense(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_max_long	pub fn compress_into_max_long(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_turbo	pub fn compress_into_turbo(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_into_ultra	pub fn compress_into_ultra(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_max_stream	pub fn compress_max_stream(input: &[u8], sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send) -> std::io::Result<()>	stable
+rust glyd::compress_max_to	pub fn compress_max_to(input: &[u8], long: bool, sink: impl FnMut(Vec<u8>))	stable
+rust glyd::compress_pack	pub fn compress_pack(objects: &[&[u8]], output: &mut Vec<u8>, level: fn(&[u8], &mut Vec<u8>))	stable
+rust glyd::compress_parallel	pub fn compress_parallel(input: &[u8]) -> Vec<u8>	stable
+rust glyd::compress_parallel_into	pub fn compress_parallel_into(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_parallel_into_cold	pub fn compress_parallel_into_cold(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_parallel_into_fast	pub fn compress_parallel_into_fast(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_parallel_into_max	pub fn compress_parallel_into_max(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_parallel_into_max_long	pub fn compress_parallel_into_max_long(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_parallel_into_turbo	pub fn compress_parallel_into_turbo(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_parallel_into_ultra	pub fn compress_parallel_into_ultra(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_records_into_cold	pub fn compress_records_into_cold(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_records_into_max	pub fn compress_records_into_max(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_records_into_max_dense	pub fn compress_records_into_max_dense(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_records_into_max_long	pub fn compress_records_into_max_long(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_records_into_ultra	pub fn compress_records_into_ultra(input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_records_with	pub fn compress_records_with(input: &[u8], output: &mut Vec<u8>, level: fn(&[u8], &mut Vec<u8>))	stable
+rust glyd::compress_stream	pub fn compress_stream(input: &[u8], level: fn(&[u8], &mut Vec<u8>), smallest: usize, sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send) -> std::io::Result<()>	stable
+rust glyd::compress_with_base	pub fn compress_with_base(base: &[u8], input: &[u8], output: &mut Vec<u8>, ultra: bool)	stable
+rust glyd::compress_with_base_anchored	pub fn compress_with_base_anchored(base: &[u8], index: &BaseIndex, input: &[u8], anchors: Option<&[(u64, u64)]>, output: &mut Vec<u8>, ultra: bool)	stable
+rust glyd::compress_with_base_index	pub fn compress_with_base_index(base: &[u8], index: &BaseIndex, input: &[u8], output: &mut Vec<u8>, ultra: bool)	stable
+rust glyd::compress_with_base_plain	pub fn compress_with_base_plain(base: &[u8], base_index: &BaseIndex, base_plain: Option<(&[u8], &BaseIndex)>, input: &[u8], anchors: Option<&[(u64, u64)]>, output: &mut Vec<u8>, ultra: bool)	stable
+rust glyd::compress_with_dict	pub fn compress_with_dict(dict: &Dict, input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compress_with_dict_ultra	pub fn compress_with_dict_ultra(dict: &Dict, input: &[u8], output: &mut Vec<u8>)	stable
+rust glyd::compute_checksum	re-exported	stable
+rust glyd::decompress	pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>>	stable
+rust glyd::decompress_content	pub fn decompress_content(compressed: &[u8]) -> Result<Vec<u8>>	stable
+rust glyd::decompress_content_with_base	pub fn decompress_content_with_base(base: &[u8], compressed: &[u8]) -> Result<Vec<u8>>	stable
+rust glyd::decompress_into	pub fn decompress_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize>	stable
+rust glyd::decompress_into_raw	pub fn decompress_into_raw(compressed: &[u8], dst: &mut [u8]) -> Result<usize>	stable
+rust glyd::decompress_pack	pub fn decompress_pack(compressed: &[u8]) -> Result<Vec<Vec<u8>>>	stable
+rust glyd::decompress_pack_object	pub fn decompress_pack_object(compressed: &[u8], i: usize) -> Result<Vec<u8>>	stable
+rust glyd::decompress_parallel	pub fn decompress_parallel(compressed: &[u8]) -> Result<Vec<u8>>	stable
+rust glyd::decompress_parallel_into	pub fn decompress_parallel_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize>	stable
+rust glyd::decompress_parallel_into_raw	pub fn decompress_parallel_into_raw(compressed: &[u8], dst: &mut [u8]) -> Result<usize>	stable
+rust glyd::decompress_stream	pub fn decompress_stream(compressed: &[u8], sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send) -> std::io::Result<()>	stable
+rust glyd::decompress_stream_with_base	pub fn decompress_stream_with_base(base: &[u8], compressed: &[u8], sink: impl FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()>	stable
+rust glyd::decompress_with_base	pub fn decompress_with_base(base: &[u8], compressed: &[u8]) -> Result<Vec<u8>>	stable
+rust glyd::decompress_with_dict	pub fn decompress_with_dict(dict: &Dict, compressed: &[u8]) -> Result<Vec<u8>>	stable
+rust glyd::decompress_with_dict_into	pub fn decompress_with_dict_into(dict: &Dict, compressed: &[u8], dst: &mut [u8]) -> Result<usize>	stable
+rust glyd::decompressed_len	pub fn decompressed_len(compressed: &[u8]) -> Result<usize>	stable
+rust glyd::dict_id	pub fn dict_id(dict: &[u8]) -> u32	stable
+rust glyd::is_pack	pub fn is_pack(compressed: &[u8]) -> bool	stable
+rust glyd::needs_base	pub fn needs_base(compressed: &[u8]) -> bool	stable
+rust glyd::pack_len	pub fn pack_len(compressed: &[u8]) -> Result<usize>	stable
+rust glyd::set_threads	pub fn set_threads(n: usize)	stable
+rust glyd_engine::library::ABI_VERSION	pub const ABI_VERSION: u32 = 1	stable
+rust glyd_engine::library::ChatMessage	struct	stable
+rust glyd_engine::library::ChatMessage.content	content: &'a str	stable
+rust glyd_engine::library::ChatMessage.role	role: &'a str	stable
+rust glyd_engine::library::Error	struct	stable
+rust glyd_engine::library::Error.kind	kind: ErrorKind	stable
+rust glyd_engine::library::Error.message	message: String	stable
+rust glyd_engine::library::ErrorKind	enum	stable
+rust glyd_engine::library::ErrorKind::Cancelled	Cancelled	stable
+rust glyd_engine::library::ErrorKind::Failed	Failed	stable
+rust glyd_engine::library::ErrorKind::InvalidArgument	InvalidArgument	stable
+rust glyd_engine::library::Event	enum	stable
+rust glyd_engine::library::Event::Prompt	Prompt { done: usize, total: usize }	stable
+rust glyd_engine::library::Event::Token	Token { id: u32, text: &'a str }	stable
+rust glyd_engine::library::Finish	enum	stable
+rust glyd_engine::library::Finish::Cancelled	Cancelled	stable
+rust glyd_engine::library::Finish::Length	Length	stable
+rust glyd_engine::library::Finish::Stop	Stop	stable
+rust glyd_engine::library::GenerateOptions	struct	stable
+rust glyd_engine::library::GenerateOptions.max_tokens	max_tokens: usize	stable
+rust glyd_engine::library::GenerateOptions.min_p	min_p: Option<f32>	stable
+rust glyd_engine::library::GenerateOptions.seed	seed: Option<u64>	stable
+rust glyd_engine::library::GenerateOptions.temperature	temperature: Option<f32>	stable
+rust glyd_engine::library::GenerateOptions.thinking	thinking: Option<bool>	stable
+rust glyd_engine::library::GenerateOptions.top_k	top_k: Option<usize>	stable
+rust glyd_engine::library::GenerateOptions.top_p	top_p: Option<f32>	stable
+rust glyd_engine::library::Generation	struct	stable
+rust glyd_engine::library::Generation.completion_tokens	completion_tokens: usize	stable
+rust glyd_engine::library::Generation.finish	finish: Finish	stable
+rust glyd_engine::library::Generation.prompt_tokens	prompt_tokens: usize	stable
+rust glyd_engine::library::LoadProgress	struct	stable
+rust glyd_engine::library::LoadProgress.bytes_done	bytes_done: u64	stable
+rust glyd_engine::library::LoadProgress.bytes_total	bytes_total: u64	stable
+rust glyd_engine::library::LoadProgress.stage	stage: LoadStage	stable
+rust glyd_engine::library::LoadStage	enum	stable
+rust glyd_engine::library::LoadStage::COUNT	pub const COUNT: u32 = 3	stable
+rust glyd_engine::library::LoadStage::Files	Files	stable
+rust glyd_engine::library::LoadStage::Ready	Ready	stable
+rust glyd_engine::library::LoadStage::Weights	Weights	stable
+rust glyd_engine::library::LoadStage::index	pub fn index(self) -> u32	stable
+rust glyd_engine::library::LoadStage::name	pub fn name(self) -> &'static str	stable
+rust glyd_engine::library::Model	struct	stable
+rust glyd_engine::library::Model::context	pub fn context(&self) -> usize	stable
+rust glyd_engine::library::Model::detokenize	pub fn detokenize(&self, ids: &[u32], skip_special: bool) -> Result<String, Error>	stable
+rust glyd_engine::library::Model::generate	pub fn generate(&self, prompt: Prompt<'_>, options: &GenerateOptions, on_event: impl FnMut(Event<'_>) -> bool) -> Result<Generation, Error>	stable
+rust glyd_engine::library::Model::open	pub fn open(model: &str, options: &OpenOptions, on_progress: impl FnMut(&LoadProgress) -> bool) -> Result<Model, Error>	stable
+rust glyd_engine::library::Model::tokenize	pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<u32>, Error>	stable
+rust glyd_engine::library::OpenOptions	struct	stable
+rust glyd_engine::library::OpenOptions.context	context: Option<usize>	stable
+rust glyd_engine::library::OpenOptions.device	device: Option<i32>	stable
+rust glyd_engine::library::OpenOptions.level	level: Option<String>	stable
+rust glyd_engine::library::Prompt	enum	stable
+rust glyd_engine::library::Prompt::Chat	Chat(&'a [ChatMessage<'a>])	stable
+rust glyd_engine::library::Prompt::Text	Text(&'a str)	stable
+rust glyd_engine::library::Prompt::Tokens	Tokens(&'a [u32])	stable
+rust glyd_engine::library::gpu_bytes	pub fn gpu_bytes() -> u64	stable
+rust glyd_engine::library::version	pub fn version() -> &'static str	stable
+variable GLYD_ACCESS_LOG	switch	stable
+variable GLYD_ADMISSION_AGING	integer	stable
+variable GLYD_ADMISSION_ORDER	text	stable
+variable GLYD_ALLOWED_HOSTS	list	stable
+variable GLYD_ALLOWED_MEDIA_DOMAINS	list	stable
+variable GLYD_ALLOWED_ORIGINS	list	stable
+variable GLYD_ALLOW_PULL	switch	stable
+variable GLYD_ALLOW_REMOTE_MANAGE	switch	stable
+variable GLYD_ALLOW_UNSIGNED_LOCAL	switch	stable
+variable GLYD_API_KEY	text	stable
+variable GLYD_BACKEND	text	stable
+variable GLYD_BACKENDS	text	stable
+variable GLYD_BATCH_WAIT_TIMEOUT_MS	integer	stable
+variable GLYD_BUSY_TIMEOUT	integer	stable
+variable GLYD_CACHE	text	stable
+variable GLYD_CHAT_TEMPLATE	file	stable
+variable GLYD_CHAT_TEMPLATE_KWARGS	object	stable
+variable GLYD_COLLECTIVES	text	stable
+variable GLYD_CONFIG	file	stable
+variable GLYD_CONTEXT	integer	stable
+variable GLYD_DEVICE	text	stable
+variable GLYD_DEVICES	list	stable
+variable GLYD_DRAIN_DELAY	integer	stable
+variable GLYD_DRAIN_TIMEOUT	integer	stable
+variable GLYD_EMBED_BATCH_WAIT	text	stable
+variable GLYD_ENABLE_FORCE_INCLUDE_USAGE	switch	stable
+variable GLYD_ENABLE_LOG_OUTPUTS	switch	stable
+variable GLYD_ENABLE_LOG_REQUESTS	switch	stable
+variable GLYD_EXACT_REPLIES	switch	stable
+variable GLYD_FINGERPRINT_MODE	text	stable
+variable GLYD_FINGERPRINT_VALUE	text	stable
+variable GLYD_FIRST_TOKEN_TARGET	number	stable
+variable GLYD_FREQUENCY_PENALTY	number	stable
+variable GLYD_GOAL	text	stable
+variable GLYD_GRPC_PORT	integer	stable
+variable GLYD_HOST	text	stable
+variable GLYD_HOST_MARGIN	number	stable
+variable GLYD_HOST_MEMORY	number	stable
+variable GLYD_IMAGE_FETCH_TIMEOUT	integer	stable
+variable GLYD_INSECURE_NO_AUTH	switch	stable
+variable GLYD_IPV6_SHARE_PREFIX	text	stable
+variable GLYD_KEEP_ALIVE	time	stable
+variable GLYD_KEEP_WEIGHTS	text	stable
+variable GLYD_KEY_POLICY	object	stable
+variable GLYD_KV_EVENTS_REPLAY	text	stable
+variable GLYD_KV_EVENTS_TOPIC	text	stable
+variable GLYD_KV_EVENTS_ZMQ	text	stable
+variable GLYD_KV_FILE_DIR	text	stable
+variable GLYD_KV_FREE_FLOOR	number	stable
+variable GLYD_KV_HOST_MEMORY	number	stable
+variable GLYD_LIMIT_MM_PER_PROMPT	object	stable
+variable GLYD_LOAD_MODE	text	stable
+variable GLYD_LONG_PREFILL_TOKEN_THRESHOLD	integer	stable
+variable GLYD_LONG_PREFILL_TOKEN_THRESHOLD_ADAPTIVE	switch	stable
+variable GLYD_LORA	text	stable
+variable GLYD_LORA_DIR	text	stable
+variable GLYD_LORA_MIN_SLOT_MS	text	stable
+variable GLYD_MAX_BODY_BYTES	integer	stable
+variable GLYD_MAX_BODY_BYTES_PER_ADDRESS	integer	stable
+variable GLYD_MAX_CLIENT_ANSWER_BYTES	integer	stable
+variable GLYD_MAX_CLIENT_BATCH_SIZE	integer	stable
+variable GLYD_MAX_CLIENT_BATCH_TOKENS	integer	stable
+variable GLYD_MAX_CONCURRENT_REQUESTS	integer	stable
+variable GLYD_MAX_CONNECTIONS_PER_ADDRESS	integer	stable
+variable GLYD_MAX_CPU_LORAS	integer	stable
+variable GLYD_MAX_IMAGE_FETCH_SIZE	integer	stable
+variable GLYD_MAX_IN_FLIGHT	integer	stable
+variable GLYD_MAX_LOADED	integer	stable
+variable GLYD_MAX_LOGPROBS	integer	stable
+variable GLYD_MAX_LOG_LEN	integer	stable
+variable GLYD_MAX_LONG_PARTIAL_PREFILLS	integer	stable
+variable GLYD_MAX_LORAS	integer	stable
+variable GLYD_MAX_NUM_ACTIVE_SEQS	integer	stable
+variable GLYD_MAX_QUEUE	integer	stable
+variable GLYD_MAX_QUEUED_REQUESTS	integer	stable
+variable GLYD_MAX_QUEUED_TOKENS	integer	stable
+variable GLYD_MEDIA_ALLOW_PRIVATE_URLS	switch	stable
+variable GLYD_MEDIA_MEMORY	integer	stable
+variable GLYD_METRICS_NO_AUTH	switch	stable
+variable GLYD_MIN_P	number	stable
+variable GLYD_MIN_READ_RATE	text	stable
+variable GLYD_MODELS_MEMORY_MARGIN	integer	stable
+variable GLYD_NO_CRASH_RECORD	text	stable
+variable GLYD_NO_MODELS_AUTOLOAD	switch	stable
+variable GLYD_NO_THINK	switch	stable
+variable GLYD_NO_UPDATE_CHECK	text	stable
+variable GLYD_NO_UPDATE_DOWNLOAD	text	stable
+variable GLYD_OFFLINE	switch	stable
+variable GLYD_OLLAMA_PORT	integer	stable
+variable GLYD_PLATFORM_ANSWER_BYTES	integer	stable
+variable GLYD_PLATFORM_ROUTES	list	stable
+variable GLYD_PORT	integer	stable
+variable GLYD_PREFILL_SCHEDULE_INTERVAL	integer	stable
+variable GLYD_PRESENCE_PENALTY	number	stable
+variable GLYD_PRIORITY_SCHEDULING_PREEMPTION_THRESHOLD	integer	stable
+variable GLYD_REASONING_BUDGET	integer	stable
+variable GLYD_REASONING_BUDGET_MESSAGE	text	stable
+variable GLYD_REASONING_EFFORT_MAP	object	stable
+variable GLYD_REPETITION_PENALTY	number	stable
+variable GLYD_RERANK_ANSWER	text	stable
+variable GLYD_RESPONSES_STORE	integer	stable
+variable GLYD_RESPONSES_STORE_BYTES	integer	stable
+variable GLYD_RESPONSES_STORE_TTL	time	stable
+variable GLYD_RETURN_TOKENS_AS_TOKEN_IDS	switch	stable
+variable GLYD_RUNNING_TIMEOUT	integer	stable
+variable GLYD_SAMPLERS	list	stable
+variable GLYD_SCHEDULING_POLICY	text	stable
+variable GLYD_SERVED_MODEL_NAME	text	stable
+variable GLYD_SERVICE_PORT	text	stable
+variable GLYD_SHARE_WEIGHTS	switch	stable
+variable GLYD_SLEEP_IDLE_SECONDS	integer	stable
+variable GLYD_SLEEP_LEVEL	integer	stable
+variable GLYD_SLEEP_MEMORY	number	stable
+variable GLYD_SSE_KEEP_ALIVE_INTERVAL	integer	stable
+variable GLYD_STATUS_FILE	file	stable
+variable GLYD_STOP_TIMEOUT	integer	stable
+variable GLYD_STREAM_INTERVAL	integer	stable
+variable GLYD_TEMPERATURE	number	stable
+variable GLYD_TLS_CERT	file	stable
+variable GLYD_TLS_CLIENT_AUTH	text	stable
+variable GLYD_TLS_CLIENT_CA	file	stable
+variable GLYD_TLS_HANDSHAKES_PER_ADDRESS	integer	stable
+variable GLYD_TLS_KEY	file	stable
+variable GLYD_TOOL_STRICT	text	stable
+variable GLYD_TOP_K	integer	stable
+variable GLYD_TOP_P	number	stable
+variable GLYD_UDS	text	stable
+variable GLYD_USERS	integer	stable
+variable GLYD_WAITING_TIMEOUT	integer	stable
+variable GLYD_WAIT_CAP	integer	stable
+variable GLYD_WATCHDOG_TIMEOUT	integer	stable
+variable GLYD_WEIGHTS_ADDRESS	text	stable
+variable GLYD_WEIGHTS_BROKER	text	stable
+variable GLYD_WRITE_DEADLINE_MAX	integer	stable
+variable GLYD_YES	switch	stable
+variable HF_TOKEN	text	stable
