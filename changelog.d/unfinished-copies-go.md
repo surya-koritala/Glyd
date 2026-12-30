@@ -1,0 +1,1 @@
+- What a stopped run left in the cache of a 16-bit copy that was being made of a GGUF file or a quantized checkpoint is removed when the next model of that kind is first run.
