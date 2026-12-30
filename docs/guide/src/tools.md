@@ -2,7 +2,7 @@
 
 `glyd connect [TOOL]` finds the server that runs here (ports 8000 to 8020, then Ollama's 11434, or `--port N`) and prints
 what each tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
-(`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)).
+(`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)), and `glyd connect TOOL --check` says whether the tool will work.
 
 | Tool | What it is given | `glyd connect` |
 | :--- | :--- | :--- |
@@ -43,6 +43,17 @@ shows what changes, writes it, and says how to start the tool. It does so for `c
 - **After another model** is served, run it again: the file has the model's name and its context.
 
 Where the server's context is short for an agent, `glyd connect` says so, with the command that starts it with more.
+
+## Whether it will work
+
+```sh
+glyd connect codex --check
+```
+
+asks the server what the tool will ask it, and answers in one line each: that a server is there, that it takes the key, that the tool's own file names this server and its
+model, that the context has room for an agent, and that the model calls a tool it is given, asked the way the tool asks. A line that is not right ends with what mends it, and the
+command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the last line's request is the only one the model answers. With the
+background service that request loads the model.
 
 ## Containers
 

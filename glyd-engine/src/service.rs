@@ -499,6 +499,46 @@ pub const ANSWER_MOST: usize = 64 << 20;
 /// `most` bytes in all: (status, body, whether the connection may carry another request: the answer said `Connection: keep-alive` and a length, and the
 /// body of that length is read, nothing past it). Err in words.
 pub(crate) fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
+    read_answer_from(&mut Held { s, until }, until, most)
+}
+
+/// A connection whose every read and write ends at one time, whatever is made of them above it (a TLS record that comes a byte at a time is many reads).
+pub(crate) struct Held<'a> {
+    pub s: &'a TcpStream,
+    pub until: Instant,
+}
+
+impl Held<'_> {
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(std::io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
+        }
+    }
+}
+
+impl Read for Held<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.s.set_read_timeout(Some(self.left()?)).ok();
+        self.s.read(buf)
+    }
+}
+
+impl Write for Held<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.s.set_write_timeout(Some(self.left()?)).ok();
+        self.s.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
+    }
+}
+
+/// `read_answer` from anything whose reads end at `until` (`Held`, or TLS over one). An end with no word of it (TLS's close_notify) is an end.
+pub(crate) fn read_answer_from(s: &mut impl Read, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     // (where the head ends, the body's length, and whether the connection is kept)
@@ -511,14 +551,13 @@ pub(crate) fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Res
                 break true;
             }
         }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if Instant::now() >= until {
             return Err("no whole answer in time".into());
         }
-        s.set_read_timeout(Some(left)).ok();
         match s.read(&mut chunk) {
             Ok(0) => break false,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break false,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err("no whole answer in time".into()),
             Err(e) => return Err(e.to_string()),
@@ -767,12 +806,17 @@ pub(crate) fn held_for_a_window(port: u16, secret: &str, key: Option<&str>) -> R
 /// `GET path` with the API key `key` to the Glyd of this account on `addr` (this computer's own address: a `glyd serve` or the service), on the
 /// connection it proved the secret on (`glyd connect`, #1295). Err: why nothing was sent, or the request failed.
 pub(crate) fn get_proved(addr: SocketAddr, path: &str, key: &str, timeout: Duration) -> Result<(u16, String), NotSent> {
+    ask_proved(addr, "GET", path, None, key, timeout)
+}
+
+/// `get_proved` for any request (`glyd connect --check` posts one).
+pub(crate) fn ask_proved(addr: SocketAddr, method: &str, path: &str, body: Option<&str>, key: &str, timeout: Duration) -> Result<(u16, String), NotSent> {
     let secret = account_secret().ok_or_else(|| NotSent::Silent("the account's secret is not there".into()))?;
     let ip = addr.ip().to_canonical().to_string();
     // (the service is asked for its proof only where it listens, this computer's 127.0.0.1)
-    match send_proved((&ip, addr.port()), &secret, Role::Serve, "GET", path, None, Some(key), None, timeout) {
+    match send_proved((&ip, addr.port()), &secret, Role::Serve, method, path, body, Some(key), None, timeout) {
         Err(NotSent::Unproved) if addr.ip().to_canonical() == std::net::IpAddr::from([127, 0, 0, 1]) => {
-            send_proved((&ip, addr.port()), &secret, Role::Service, "GET", path, None, Some(key), None, timeout)
+            send_proved((&ip, addr.port()), &secret, Role::Service, method, path, body, Some(key), None, timeout)
         }
         r => r,
     }
@@ -3830,7 +3874,8 @@ impl Server {
             || not_served(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
-            return error_for(&mut s, &path, 401, "an API key is needed: Authorization: Bearer KEY");
+            // (in the words by which `glyd connect` knows a Glyd that has a key)
+            return error_for(&mut s, &path, 401, &format!("an API key is needed: {} Authorization: Bearer KEY", crate::connect::KEY_REFUSAL));
         }
         // (pulling, deleting, loading and unloading a model, pinning one and stopping the service are this account's to do: from this computer's own address unless the
         // operator allowed others, a pull only where the operator turned pulls on, and each carrying the account's secret; another user of the computer who reaches the
