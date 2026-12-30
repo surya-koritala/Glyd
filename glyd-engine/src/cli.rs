@@ -4667,7 +4667,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
-    if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0, Some(plan.context).filter(|_| !a.has("context") && !a.has("ctx"))) {
+    if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0, (!a.has("context") && !a.has("ctx")).then_some(plan.context)) {
         ui.borrow_mut().line(&own);
     }
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)
