@@ -2787,9 +2787,10 @@ pub(crate) mod tests {
         let mut changed = bytes.clone();
         let at = (g.data_offset + g.tensor("blk.0.attn_q.weight").unwrap().offset) as usize;
         changed[at..at + 2].copy_from_slice(&[0x80, 0x3f]);
-        std::fs::write(&file, &changed).unwrap();
+        // (written over as it lies: Windows cuts no file short that is mapped)
+        let mut t = std::fs::File::options().write(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut t, &changed).unwrap();
         // (a later modification time)
-        let t = std::fs::File::options().write(true).open(&file).unwrap();
         t.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         let second = materialize(&file, &dir.join("cache"), &|_| {}).unwrap();
         assert_eq!(second, first);
