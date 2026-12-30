@@ -613,10 +613,10 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
 
 /// Sequences a server runs at once: --users, else 4 (1 to MAX_USERS; a level's engine as many as its memory holds).
 pub(crate) fn users_of(a: &Args) -> Done<usize> {
-    use crate::sched::MAX_USERS;
-    let n: usize = a.num("users", 4usize).map_err(|e| Refusal::new(e.msg, format!("Give a number from 1 to {MAX_USERS}: --users 4")))?;
-    if !(1..=MAX_USERS).contains(&n) {
-        return Err(Refusal::new(format!("--users {n}: 1 to {MAX_USERS} sequences at once"), format!("Give a number from 1 to {MAX_USERS}: --users 4")));
+    let most = crate::sched::most_users();
+    let n: usize = a.num("users", 4usize).map_err(|e| Refusal::new(e.msg, format!("Give a number from 1 to {most}: --users 4")))?;
+    if !(1..=most).contains(&n) {
+        return Err(Refusal::new(format!("--users {n}: 1 to {most} sequences at once"), format!("Give a number from 1 to {most}: --users 4")));
     }
     Ok(n)
 }
@@ -5217,7 +5217,7 @@ pub fn prepare_cmd(a: &Args) -> i32 {
     }
 }
 
-/// `glyd pack MODEL OUT --level LEVEL [--calibrate [--texts FILE]] [--devices N] [--threads N]`: the release of MODEL (downloaded where it is not here) saved in OUT at a lossy level, its codes the
+/// `glyd pack MODEL OUT --level LEVEL [--parts TABLE] [--calibrate [--texts FILE]] [--devices N] [--threads N]`: the release of MODEL (downloaded where it is not here) saved in OUT at a lossy level, its codes the
 /// nearest ones, or with `--calibrate` those the model's own inputs choose (src/calibrate.rs).
 pub fn pack_cmd(a: &Args) -> i32 {
     use crate::ffi::err;
@@ -5240,6 +5240,10 @@ pub fn pack_cmd(a: &Args) -> i32 {
         if texts.is_some() && !a.has("calibrate") {
             return err("--texts: the texts of --calibrate, which is not asked for");
         }
+        let parts = match a.flag("parts") {
+            None => None,
+            Some(said) => Some(crate::parts::Parts::parse(said, layout).map_err(|e| crate::ffi::Error(format!("--parts {said}: {}", e.msg)))?),
+        };
         let device = match a.flag("devices").map(|d| (d, d.trim().parse::<i32>())) {
             None => 0,
             Some((_, Ok(n))) => n,
@@ -5252,7 +5256,9 @@ pub fn pack_cmd(a: &Args) -> i32 {
         }
         let say = |l: &str| eprintln!("glyd pack: {l}");
         if a.has("calibrate") {
-            crate::calibrate::pack(name, out, threads, layout, &crate::calibrate::Opts { device, texts }, &say)?;
+            crate::calibrate::pack(name, out, threads, layout, &crate::calibrate::Opts { device, texts, parts }, &say)?;
+        } else if let Some(table) = parts {
+            crate::pack::run_in_parts(name, out, threads, layout, table)?;
         } else {
             crate::pack::run(name, out, threads, layout)?;
         }

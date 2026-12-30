@@ -596,7 +596,7 @@ fn cmd_pack(a: &Args) -> Result<()> {
         None => layout_flag(a, Some(&glyd_engine::weights::Config::load(&src.dir)?))?.unwrap_or(Layout::Tiered),
     };
     if a.has("calibrate") {
-        let how = glyd_engine::calibrate::Opts { device: a.num("device", 0i32)?, texts: a.flag("texts").map(Into::into) };
+        let how = glyd_engine::calibrate::Opts { device: a.num("device", 0i32)?, texts: a.flag("texts").map(Into::into), parts: None };
         return glyd_engine::calibrate::pack(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, layout, &how, &|l| eprintln!("{l}"));
     }
     pack::run(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, layout)

@@ -944,7 +944,7 @@ pub fn run_with(model: &str, out: &Path, threads: usize, layout: Layout, quiet: 
 
 /// `run_with` of the model `source`, its config.json parsed once (`config`; `glm`: where its keys do not parse, a GLM-5.3-Flash release's error: `level_plan`).
 pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>, out: &Path, threads: usize, layout: Layout, quiet: bool) -> Result<()> {
-    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan, None)
+    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan, None, None)
 }
 
 /// The bytes a save of the release in `dir` at the block level `level` by its plan `plan` writes for its packs and the tensors it keeps, and the release's files it takes over whole with their bytes.
@@ -996,8 +996,34 @@ pub(crate) fn disk_words(source: &Source, plan: &str, level: Layout, link: bool,
 }
 
 /// `run_of` at a block level with the codes `codes` makes as it goes (src/calibrate.rs).
-pub(crate) fn run_with_codes(source: &Source, config: &ModelConfig, out: &Path, threads: usize, layout: Layout, codes: &dyn save::Codes) -> Result<()> {
-    run_by(source, Some(config), None, out, threads, layout, true, &|plan| plan, Some(codes))
+pub(crate) fn run_with_codes(
+    source: &Source,
+    config: &ModelConfig,
+    out: &Path,
+    threads: usize,
+    layout: Layout,
+    codes: &dyn save::Codes,
+    table: Option<Parts>,
+) -> Result<()> {
+    run_by(source, Some(config), None, out, threads, layout, true, &|plan| plan, Some(codes), table)
+}
+
+/// `run` with the model's parts at the levels `table` gives them (`glyd pack --parts`).
+pub(crate) fn run_in_parts(model: &str, out: &Path, threads: usize, layout: Layout, table: Parts) -> Result<()> {
+    let source = io(Source::find(model))?;
+    let config = ModelConfig::load(&source.dir)?;
+    same_parts(out, &config, layout, table)?;
+    run_by(&source, Some(&config), None, out, threads, layout, false, &|plan| plan, None, Some(table))
+}
+
+/// Refuses the directory `out` where it holds a save whose parts are at other levels than `table`'s: a pack that is there is kept as it is, and this one would not be what was asked for.
+pub(crate) fn same_parts(out: &Path, c: &ModelConfig, level: Layout, table: Parts) -> Result<()> {
+    let Some((have, manifest)) = crate::weights::v7_manifest(out)? else { return Ok(()) };
+    let held = Parts::of_save(&manifest, have)?.unwrap_or_else(|| Parts::of_config(c, have));
+    if have != level || !held.same_as(&table) {
+        return err(format!("{}: a pack whose parts are at other levels ({held}); name another directory", out.display()));
+    }
+    Ok(())
 }
 
 /// A save as an earlier glyd made it of a model whose vision tower it did not read: `run_of` by the plan without the tower's and the projector's tensors.
@@ -1015,7 +1041,7 @@ pub(crate) fn run_as_an_earlier(source: &Source, config: &ModelConfig, out: &Pat
             plan.replace(&put, "")
         })
     };
-    run_by(source, Some(config), None, out, 2, layout, true, &text_alone, None)?;
+    run_by(source, Some(config), None, out, 2, layout, true, &text_alone, None, None)?;
     Ok(left.get())
 }
 
@@ -1028,7 +1054,7 @@ pub(crate) fn run_as_rounding(source: &Source, config: &ModelConfig, out: &Path,
         cast.set(plan.matches(end).count());
         plan.replace(end, "e_score_correction_bias\", \"cast\": \"BF16\"}")
     };
-    run_by(source, Some(config), None, out, 2, layout, true, &rounding, None)?;
+    run_by(source, Some(config), None, out, 2, layout, true, &rounding, None, None)?;
     Ok(cast.get())
 }
 
@@ -1044,6 +1070,7 @@ fn run_by(
     quiet: bool,
     plan_as: &dyn Fn(String) -> String,
     codes: Option<&dyn save::Codes>,
+    table: Option<Parts>,
 ) -> Result<()> {
     // (a level the family's row does not run is refused in `run`'s words: a save of it no level reads)
     let row = config.and_then(ModelConfig::family).map(crate::support::row);
@@ -1082,7 +1109,7 @@ fn run_by(
         // (`glm` is level_plan's where it makes one: where it makes none, the config parsed or there was no error to say)
         let (planned, glm) =
             if matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3) || (layout == Layout::Tiered && saved_penguin) {
-                (level_plan(&source.dir, layout, config, glm)?, None)
+                (level_plan_by(&source.dir, layout, config, glm, table)?, None)
             } else {
                 (None, glm)
             };

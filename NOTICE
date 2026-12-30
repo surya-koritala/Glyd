@@ -43,8 +43,8 @@ vllm/model_executor/layers/mamba/ops/ssd_combined.py, ssd_chunk_state.py, ssd_st
 taken and what was changed.
 
 The Hopper kernels in glyd-engine/kernels/dense_hopper.cu (the products of a prompt's many rows and of a step's few by a whole matrix) are written after the dense product of humming (humming-kernels
-0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the head
-of that file says what was taken and what was changed.
+0.1.21, https://github.com/vllm-project/humming; Apache License 2.0; the Humming contributors), changed to our packs' own layouts and to a sum that is the same in every run; the order in which the
+blocks of a longer pass take its tiles is that of include/humming/scheduler.cuh there; the head of that file says what was taken and what was changed.
 
 The products of a step's 17 to 128 rows by a whole matrix on Hopper GPUs, glyd-engine/kernels/step_hopper.cu, are written after humming-kernels too (0.1.21, https://github.com/vllm-project/humming:
 include/humming/kernel/humming.cuh, include/humming/mma/wgmma.cuh and src/humming/tune/sm90_policies.py; Copyright Humming contributors; Apache License 2.0): tiles of as many rows as the pass needs, two blocks a processor, and

@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn the_engines_own_pack_takes_its_flags() {
         assert_eq!(refusal_of("glyd-engine", "pack", &["layout", "usage"]), None);
-        assert_eq!(refusal_of("glyd", "pack", &["level", "calibrate", "texts", "threads", "devices"]), None);
+        assert_eq!(refusal_of("glyd", "pack", &["level", "calibrate", "parts", "texts", "threads", "devices"]), None);
         assert!(refusal_of("glyd", "pack", &["level", "layout"]).is_some_and(|e| e.contains("--layout is not a flag of this command")));
         assert!(refusal_of("glyd-engine", "fit", &["port"]).is_some_and(|e| e.contains("--port is not a flag of this command")));
     }

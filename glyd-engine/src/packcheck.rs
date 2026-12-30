@@ -483,7 +483,7 @@ fn check_calibrated(scratch: &Path, only: &[String], draws: usize) -> Result<Vec
         std::fs::write(&texts, format!("{lists:?}")).map_err(|e| Error(e.to_string()))?;
         // (the check's own texts are the draws behind those the pack was made by)
         let asked: Vec<Vec<u32>> = (0..draws).map(|_| (0..DRAW).map(|_| token()).collect()).collect();
-        let how = crate::calibrate::Opts { device: 0, texts: Some(texts) };
+        let how = crate::calibrate::Opts { device: 0, texts: Some(texts), parts: None };
         let said = std::sync::Mutex::new(Vec::new());
         crate::calibrate::pack(&model.to_string_lossy(), &out, threads(), l, &how, &|s| said.lock().expect("the lines").push(s.to_string()))?;
         let rows = |dir: &Path, level: &str| -> Result<Vec<Vec<Vec<f32>>>> {

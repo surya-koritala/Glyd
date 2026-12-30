@@ -2,11 +2,12 @@
 // library it takes its barriers and copies from; src/dense_hopper.rs launches it.
 //
 // After the dense product of humming (humming-kernels 0.1.21, https://github.com/vllm-project/humming, Apache License 2.0: include/humming/kernel/humming_ws.cuh, and what its tuner picks for this GPU,
-// humming/tune/sm90.py). Taken from it: one block a processor for the whole launch, with a thread that only feeds beside warpgroups that decode the codes of 16 columns from shared memory straight into the
-// registers wgmma reads the weights from; the next columns' codes read while the present ones multiply (here decoded too); tiles of up to 176 rows of x by 256 outputs, as few of them as the rows need; blocks in clusters that read
-// their rows of x from memory once for all; and the registers shared out between the feeding threads and the multiplying ones. Changed here: the weights in our packs' own steps, no second order of them stored; two
-// forms of scale by one source; every tile's stages shared out in one run of equal parts, where humming cuts whole waves and a rest by rules of their own; and a tile that several blocks share added up from places
-// of their own in the blocks' order, where humming adds as they come: the same sum in every run.
+// humming/tune/sm90.py). Taken from it: one block a processor for the whole launch, with a thread that only feeds beside warpgroups that decode the codes of 16 columns from shared memory straight into the registers wgmma
+// reads the weights from; the next columns' codes read while the present ones multiply (here decoded too); tiles of up to 176 rows of x by 256 outputs, as few of them as the rows need; blocks in clusters that read their
+// rows of x from memory once for all; a prompt's sums that go out of a tile by one tensor copy while the next tile is multiplied (include/humming/epilogue/gmem_writer.cuh); and the registers shared out between the feeding
+// threads and the multiplying ones. Changed here: the weights in our packs' own steps, no second order of them stored; two forms of scale
+// by one source; the rest of the tiles that are dealt out whole (include/humming/scheduler.cuh, for passes of several tiles of rows: `many`) cut in runs of equal parts, as are the shorter passes; and a tile that several
+// blocks share added up from places of their own in the blocks' order, where humming adds as they come: the same sum in every run.
 //
 // A stage of the ring is 64 columns: the rows' values as wgmma wants them (128 bytes a row, rows of eight swizzled, by a tensor map) and the codes and scales as the pack holds them. The feeding thread waits until
 // every warpgroup that reads a stage has let it go, orders its copies and leaves; they count themselves in on the stage's barrier. The sums are not the bits of the older products: wgmma adds a row's terms in an
@@ -16,10 +17,17 @@
 // began with, or the others wait for ever: `Form` counts them.
 
 namespace dh {
+// A box of a block's shared memory, row behind row, to its place in a matrix by one tensor copy (src/device.rs `tensor_map_out`): what lies past the matrix is not written. The copy is on its way when this returns; `out_is_read` waits until the
+// box may be written again.
+__device__ __forceinline__ void copy_out(const CUtensorMap* map, uint32_t from, int col, int row) {
+    asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];\ncp.async.bulk.commit_group;\n" ::"l"((uint64_t)map), "r"(from), "r"(col), "r"(row) : "memory");
+}
+__device__ __forceinline__ void out_is_read() { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+
 // ROWS rows of x by WG * 128 outputs a block (WG warpgroups multiply, two row blocks of 64 outputs each), CL blocks a cluster side by side along the outputs, at most MOST stages in shared memory. EXACT: the layout whose
 // scales have twelve bits of their own form (glib::Int4H); else a scale is a bf16 (glib::Int4, Int5 and Int6, by BITS).
 // TOGETHER, a step's: a tile that several blocks share is added up by all of them, each a share of it, and the matrix goes to the tensor cores two pieces of 16 columns to a commit, one after the other to the same sums (PAIR),
-// and two commits under way at once (FLIGHT). A prompt's: by the last block to come, a piece to a commit and one commit at a time. Neither changes a bit of the sums.
+// and two commits under way at once (FLIGHT). A prompt's: by all of them or by the last block to come, as the launch says (SHARES; `many`), a piece to a commit and one commit at a time. Neither changes a bit of the sums.
 // Twelve bits are the lossless layout (glib::Nib), whose weights are the release's to the bit: where the others have a stage's scales, a row block has its exceptions (up to 128 of them, a copy of their run; a stage with more has
 // them read from global memory) and behind them the five bounds that say which are whose step's. A thread a row block fetches them, beside the one that feeds the rest, and a warp has 256 bytes, zero between two steps, that
 // its lanes hand each other the exceptions in.
@@ -34,7 +42,7 @@ template <bool EXACT_, int BITS_, int ROWS_, int CL_, int MOST_, bool TOGETHER_ 
     static constexpr int SETS = TALL ? 1 : 2, HALVES = 2 / SETS;  // (row blocks of 64 outputs a warpgroup, and how many times ROWS rows each is multiplied by)
     static constexpr bool FEW = ROWS_ <= 64;  // (a step's rows: blocks that share a tile hand over the sums of the rows there are, not of all the tile has)
     static constexpr int BITS = BITS_, HIGH = 128 * (BITS - 4);  // (a step's bytes of the bits above a code's low four, which come before those)
-    static constexpr bool TOGETHER = TOGETHER_, LOSSLESS = BITS_ == 12;
+    static constexpr bool TOGETHER = TOGETHER_, LOSSLESS = BITS_ == 12, SHARES = !TOGETHER_ && !WIDE_ && BITS_ != 12;
     static constexpr int PAIR = TOGETHER || TALL ? 2 : 1, FLIGHT = TOGETHER ? 2 : 1, ROWS = ROWS_, WG = 2, CL = CL_, BLOCKS = SETS * WG, STEP = 128 * BITS, EXC = 512, BLOCK = 4 * STEP + (LOSSLESS ? EXC + 64 : 2 * 128);  // (a row block's bytes of a stage: four steps of codes, the scales of two pairs of steps)
     static constexpr int XB = HALVES * ROWS * 128, SLOT = (XB + BLOCKS * BLOCK + 1023) / 1024 * 1024, TURN = ROWS * 128 * WG * 2, SCRATCH = LOSSLESS ? 4 * WG * 256 : 0, ROOM = 227 * 1024 - 1024 - 256 - TURN - SCRATCH;
     static constexpr int NS = ROOM / SLOT < MOST_ ? ROOM / SLOT : MOST_, SHARED = 1024 + NS * SLOT + TURN + 256 + SCRATCH;  // (TURN: a tile's sums on their way out; 256: the barriers)
@@ -286,10 +294,16 @@ __device__ __forceinline__ void exact_weights(uint32_t nibbles, uint2 low, uint3
 }
 #endif
 
-// No more than `run` stages of a tile are added up in a row. The lossless layout: its high bytes' base for `base_exponent`, its exceptions in `more`, no scales.
+// No more than `run` stages of a tile are added up in a row. `dealt`: how the blocks share the tiles out (src/dense_hopper.rs `dealt`): at 0 each has a run of them, as long as every other's, the tiles of one group of rows after
+// those of another, so that a weight is read once for every group, each time long after the last. At 1 + r every block has r whole tiles first, as many as every other, block b the tiles b, b + blocks and so on, and the tiles of
+// all groups of rows by the same outputs lie side by side: the blocks that read the same weights do so at the same moment, and the GPU's memory is asked for them once. What is left over is cut in runs among all blocks. (The
+// order is that of humming-kernels' `Scheduler`, include/humming/scheduler.cuh.)
+// `copied`: the map of y by which a tile's sums go out in one copy, where the block goes on with the next tile's products while they do; none: each thread writes its own. The same bits either way.
+// `together`: whether the blocks that share a tile add its sums up together, each a share of it, and not the last to come alone (src/dense_hopper.rs `adds_together`); the same bits either way.
+// The lossless layout: its high bytes' base for `base_exponent`, its exceptions in `more`, no scales.
 template <class C>
 __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* data, const uint8_t* scales, uint32_t base_exponent, __nv_bfloat16* Y, int O, int K, int M, float4* parts, int* done, int run,
-                                     const Exceptions& more = {nullptr, nullptr}) {
+                                     const Exceptions& more = {nullptr, nullptr}, int dealt = 0, int together = 0, const CUtensorMap* copied = nullptr) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     constexpr int NT = C::ROWS, TILE = C::HALVES * NT, CL = C::CL, WG = C::WG, NS = C::NS, F = NT / 2;  // (NT rows a wgmma, TILE a tile)
     extern __shared__ __align__(128) uint8_t smem_raw[];
@@ -301,10 +315,18 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     int rank = 0;
     if constexpr (CL > 1) asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
     const int RB = O / 64, G = (RB + C::BLOCKS * CL - 1) / (C::BLOCKS * CL), S = K / 64, T = (M + TILE - 1) / TILE;
-    const int64_t nb = gridDim.x / CL, me = blockIdx.x / CL, all = (int64_t)G * T * S;
+    const int nb = gridDim.x / CL, me = blockIdx.x / CL, rounds = dealt > 0 ? dealt - 1 : 0, alone = rounds * S, before = rounds * nb;
+    const int64_t all = (int64_t)(G * T - before) * S;
     const auto cut = [&](int64_t b) { return b * all / nb; };
-    const int64_t u0 = cut(me);
-    const int n = (int)(cut(me + 1) - u0), p0 = (int)(u0 / S), s0 = (int)(u0 - (int64_t)p0 * S);
+    const int u0 = (int)cut(me), n = (int)(alone + cut(me + 1) - u0);
+    // The tile p of the block's stage j, that stage's place s in it, and the tile's outputs g and rows t: asked at the first stage of a tile. (In 32 bits: a launch has some ten million stages at most, and every block divides
+    // here before it asks for its first copy.)
+    const auto tile_of = [&](int j, int& p, int& s, int& g, int& t) {
+        const int u = u0 + j - alone;
+        if (j < alone) p = me + j / S * nb, s = 0;
+        else p = before + u / S, s = u % S;
+        g = dealt ? p / T : p % G, t = dealt ? p % T : p / G;
+    };
     if (tid == 0) {
         for (int i = 0; i < NS; i++) glib::mbar_init(full + 8 * i, C::LOSSLESS ? 1 + C::BLOCKS : 1), glib::mbar_init(empty + 8 * i, WG * CL);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -316,8 +338,9 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
         if constexpr (C::LOSSLESS) {
             // A row block's exceptions, a lane of the second feeding warp each: their bounds asked for a stage ahead, for how much is copied goes by them, and written to the stage before the lane counts itself in.
             if (warp == 4 * WG + 1 && lane < C::BLOCKS) {
-                int g = p0 % G, s = s0, now4, soon4;
+                int p, s, g, t, now4, soon4;
                 int4 now, soon;
+                tile_of(0, p, s, g, t);
                 const auto ask = [&]() {
                     const int32_t* const e = more.exc_base + ((int64_t)min((g * CL + rank) * C::BLOCKS + lane, RB - 1) * S + s) * 4;
                     soon = __ldg(reinterpret_cast<const int4*>(e)), soon4 = __ldg(e + 4);
@@ -327,7 +350,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                     const int sl = j % NS;
                     const uint32_t bar = full + 8 * sl, off = sl * C::SLOT + C::XB + lane * C::BLOCK + 4 * C::STEP;
                     now = soon, now4 = soon4;
-                    if (++s == S) s = 0, g = g + 1 == G ? 0 : g + 1;
+                    if (++s == S && j + 1 < n) tile_of(j + 1, p, s, g, t);
                     if (j + 1 < n) ask();
                     int at, some;
                     glib::exc_copy(now.x, now4, C::EXC, at, some);
@@ -340,7 +363,8 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             }
         }
         if (tid != 128 * WG) return;
-        int g = p0 % G, t = p0 / G, s = s0;
+        int p, s, g, t;
+        tile_of(0, p, s, g, t);
         for (int j = 0; j < n; j++) {
             const int sl = j % NS;
             const uint32_t to = base + sl * C::SLOT, bar = full + 8 * sl;
@@ -357,10 +381,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 glib::bulk_g2s(w, data + (rb * S * 4 + 4 * s) * C::STEP, 4 * C::STEP, bar);
                 if constexpr (!C::LOSSLESS) glib::bulk_g2s(w + 4 * C::STEP, scales + (rb * S * 2 + 2 * s) * 128, 256, bar);
             }
-            if (++s == S) {
-                s = 0;
-                if (++g == G) g = 0, t++;
-            }
+            if (++s == S && j + 1 < n) tile_of(j + 1, p, s, g, t);
         }
         for (int j = max(0, n - NS); j < n; j++) glib::mbar_wait(empty + 8 * (j % NS), (j / NS) & 1);  // (the cluster's other blocks copy into this one's memory, and arrive there)
         return;
@@ -433,7 +454,16 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
     };
     __nv_bfloat16* const out = reinterpret_cast<__nv_bfloat16*>(sm + NS * C::SLOT + wg * (C::TURN / WG));
     int4* const aside = reinterpret_cast<int4*>(out) + ct;
-    for (int j = 0, p = p0, s = s0; j < n; p++, s = 0) {
+    bool going = false;  // (whether a tile is still being copied out of `out`)
+    const auto out_is_free = [&]() {
+        if constexpr (C::SHARES) {
+            if (!going) return;
+            if (ct == 0) out_is_read();
+            glib::bar_sync<128>(2 + wg), going = false;
+        }
+    };
+    for (int j = 0, p, s, g, t; j < n;) {
+        tile_of(j, p, s, g, t);
         const int len = min(S - s, n - j), end = j + len, begin = j;
         bool kept = false;  // (whether a part of the tile's sums is set aside)
         int left = run - s % run;  // (stages until the sums are next set aside: counted, for a division a stage is felt)
@@ -470,7 +500,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             if (full_run) left = run;
             if (j + 1 < end && full_run) {
                 if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d();
-                set_aside<C>(d, aside, kept), kept = true;
+                out_is_free(), set_aside<C>(d, aside, kept), kept = true;
             }
         }
         if constexpr (C::FLIGHT == 2) glib::wg_wait<0>(), keep_d(), let_go(end - 1);
@@ -479,9 +509,9 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             glib::bar_sync<128>(2 + wg);  // (the tile goes out by the same memory: every thread has its own part back)
         }
         // the tile's sums. Several blocks' are added in the blocks' order, from the places each wrote its own to.
-        const int64_t top = (int64_t)p * S;
-        const int64_t first = ((top + 1) * nb - 1) / all, fin = ((top + S) * nb - 1) / all;
-        const int g = p % G, t = p / G, o0 = ((g * CL + rank) * C::BLOCKS + wg * C::SETS) * 64, high = min(NT, M - t * TILE);  // (high: the tile's rows that are there)
+        const int64_t top = (int64_t)(p - before) * S;  // (its first stage among those that are cut; a tile that was dealt out whole has one block)
+        const int64_t first = top < 0 ? me : ((top + 1) * nb - 1) / all, fin = top < 0 ? me : ((top + S) * nb - 1) / all;
+        const int o0 = ((g * CL + rank) * C::BLOCKS + wg * C::SETS) * 64, high = min(NT, M - t * TILE);  // (high: the tile's rows that are there)
         if (first != fin) {
             const bool early = cut(first) < top;  // (a block has two places, one for the tile it begins in and one for the tile it ends in where that is another: only the first of a tile's can have begun before it)
             const auto place = [&](int64_t b) { return parts + (2 * (b * CL + rank) + (b == first && early)) * (C::PART / 4); };
@@ -493,7 +523,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 if (!C::FEW || 8 * (q % (NT / 8)) < high) at[q * 128 * WG + tid] = make_float4(v[0], v[1], v[2], v[3]);
             }
             glib::bar_sync<128 * WG>(1);
-            if constexpr (C::TOGETHER) {
+            if (C::TOGETHER || (C::SHARES && together)) {
                 // Those of its blocks add it up that have no other columns to do, each a share: all but the last one, which goes on with the next tile. (With 15 tiles for 114 blocks a tile has the sums of eight or nine:
                 // one processor alone would read them all while the others stood idle.)
                 if (tid == 0) glib::atom_inc_acq_rel(count);
@@ -501,7 +531,8 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 const int sharers = (int)(fin - first) + 1, adders = sharers - (cut(fin + 1) > top + S), nth = (int)(me - first);
                 if (tid == 0) arrived(count, sharers);
                 glib::bar_sync<128 * WG>(1);
-                // (a piece is eight rows by 64 outputs of this warpgroup's 128, and a thread's float4 of it two rows by two outputs)
+                out_is_free();
+                // (a piece is eight rows by 64 outputs of this warpgroup's 128, or of its 64 and of the first or the second half of the rows; a thread's float4 of it is two rows by two outputs)
                 const int pieces = 2 * ((high + 7) / 8), from = pieces * nth / adders, to = pieces * (nth + 1) / adders;
                 const auto part = [&](int64_t b, int i) { return place(b) + ((i & 1) * (NT / 8) + (i >> 1)) * 128 * WG + tid; };
                 const auto write = [&](int i, const float (&v)[4]) {
@@ -513,7 +544,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 glib::bar_sync<128 * WG>(1);
                 if (tid == 0 && glib::atom_inc_acq_rel(count) == sharers + adders - 1) *count = 0;  // (the last to have read them leaves the count as it was)
                 for (int i = from; i < to; i++) {
-                    const int m = t * NT + 8 * (i >> 1) + (ct >> 4), o = o0 + 64 * (i & 1) + (ct & 15) * 4;
+                    const int m = t * TILE + (C::TALL ? (i & 1) * NT : 0) + 8 * (i >> 1) + (ct >> 4), o = o0 + (C::TALL ? 0 : 64 * (i & 1)) + (ct & 15) * 4;
                     if (m < M && o < O) *reinterpret_cast<uint2*>(Y + (int64_t)m * O + o) = reinterpret_cast<const uint2*>(out)[(i - from) * 128 + ct];
                 }
                 break;
@@ -557,6 +588,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                 glib::bar_sync<128>(2 + wg);
             }
         } else {
+            out_is_free();
             // (a row's outputs side by side: 128, or 64 where the second set's are the tile's later rows)
 #pragma unroll
             for (int b = 0; b < 2; b++)
@@ -566,6 +598,13 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
                     for (int h = 0; h < 2; h++)
 #pragma unroll
                         for (int c = 0; c < 2; c++) out[(8 * jn + 2 * (lane & 3) + c) * 64 * C::SETS + (C::TALL ? NT : 1) * 64 * b + 16 * w + (lane >> 2) + 8 * h] = __float2bfloat16_rn(whole<C>(d[b][4 * jn + 2 * h + c]));
+            if constexpr (C::SHARES) if (copied) {
+                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                glib::bar_sync<128>(2 + wg);
+                if (ct == 0 && o0 < O) copy_out(copied, (uint32_t)__cvta_generic_to_shared(out), o0, t * TILE);
+                going = true;
+                continue;
+            }
             glib::bar_sync<128>(2 + wg);
 #pragma unroll
             for (int i = 0; i < NT / 8; i++) {
@@ -575,6 +614,7 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
             glib::bar_sync<128>(2 + wg);
         }
     }
+    if constexpr (C::SHARES) if (going && ct == 0) out_is_read();
 #else
     __trap();
 #endif
@@ -583,9 +623,9 @@ __device__ __forceinline__ void many(const CUtensorMap& xmap, const uint8_t* dat
 
 #define MANY_ROWS(NAME, EXACT, BITS, ROWS, CL, MOST, WIDE, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__((dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>::THREADS), 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together, const __grid_constant__ CUtensorMap ymap, int copied) { waits_first(); \
         static_assert(dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>::SHARED == SHARED_BYTES && dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>::THREADS == 384, "src/dense_hopper.rs `SHARED`"); \
-        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
+        dh::many<dh::Form<EXACT, BITS, ROWS, CL, MOST, false, WIDE>>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, {}, dealt, together, copied ? &ymap : nullptr); \
     }
 MANY_ROWS(128l4, false, 4, 128, 1, 5, false, 194816)
 MANY_ROWS(160l4, false, 4, 160, 1, 4, false, 201984)
@@ -593,10 +633,10 @@ MANY_ROWS(176l4, false, 4, 176, 2, 4, false, 218368)
 // (tall ones, 256 rows by 128 outputs a block, and by two blocks that read the rows together)
 #define TALL_ROWS(NAME, EXACT, BITS, CL, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned char* scales, unsigned base, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together, const __grid_constant__ CUtensorMap ymap, int copied) { waits_first(); \
         using Tall = dh::Form<EXACT, BITS, 128, CL, 4, false, false, true>; \
         static_assert(Tall::SHARED == SHARED_BYTES && Tall::THREADS == 384 && Tall::NS == 4, "src/dense_hopper.rs `SHARED`"); \
-        dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run); \
+        dh::many<Tall>(xmap, data, scales, base, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, {}, dealt, together, copied ? &ymap : nullptr); \
     }
 TALL_ROWS(256l4, false, 4, 1, 218368)
 TALL_ROWS(256l5, false, 5, 1, 222464)
@@ -631,9 +671,9 @@ extern "C" __global__ void scales_outside(const unsigned int* scales, long long 
 // The lossless layout's: tiles of 128 and of 160 rows, of three stages. (Of 176 no more than two would have room, and one alone would be read while the other is filled.)
 #define MANY_ROWS_LOSSLESS(NAME, ROWS, MOST, WIDE, SHARED_BYTES) \
     extern "C" __global__ void __launch_bounds__(384, 1) manyrows##NAME(const __grid_constant__ CUtensorMap xmap, const unsigned char* data, const unsigned int* exc, const int* exc_base, unsigned hb4, \
-        unsigned short* y, int N, int K, int M, float* parts, int* done, int run) { waits_first(); \
+        unsigned short* y, int N, int K, int M, float* parts, int* done, int run, int dealt, int together) { waits_first(); \
         static_assert(dh::Form<false, 12, ROWS, 1, MOST, false, WIDE>::SHARED == SHARED_BYTES && dh::Form<false, 12, ROWS, 1, MOST, false, WIDE>::THREADS == 384 && dh::Form<false, 12, ROWS, 1, MOST, false, WIDE>::NS == 3, "src/dense_hopper.rs `LOSSLESS_SHARED`"); \
-        dh::many<dh::Form<false, 12, ROWS, 1, MOST, false, WIDE>>(xmap, data, nullptr, hb4, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, dh::Exceptions{exc, exc_base}); \
+        dh::many<dh::Form<false, 12, ROWS, 1, MOST, false, WIDE>>(xmap, data, nullptr, hb4, (__nv_bfloat16*)y, N, K, M, (float4*)parts, done, run, dh::Exceptions{exc, exc_base}, dealt, together); \
     }
 MANY_ROWS_LOSSLESS(128l12, 128, 4, false, 200960)
 MANY_ROWS_LOSSLESS(160l12, 160, 4, false, 229632)

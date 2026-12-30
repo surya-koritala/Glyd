@@ -822,7 +822,7 @@ pub(crate) fn git_sha() -> Option<String> {
 /// which `serve` refuses past). What its plan holds of them is the server's to say (/v1/glyd/info `limits.concurrency`: `held_note`). (It was the most a load sends
 /// up to 8, the old limit of a step's rows: 64 at once ran 8 and queued the rest.)
 fn users_asked(a: &Args, loads: &[(String, usize)]) -> Result<usize> {
-    let most = loads.iter().map(|l| l.1).max().unwrap_or(1).min(crate::sched::MAX_USERS);
+    let most = loads.iter().map(|l| l.1).max().unwrap_or(1).min(crate::sched::most_users());
     match a.flag("users") {
         Some(u) => u.parse::<usize>().ok().filter(|&u| u > 0).ok_or_else(|| Error(format!("--users {u}: a number of sequences at once"))),
         None => Ok(most),
