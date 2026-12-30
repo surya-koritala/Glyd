@@ -1396,4 +1396,6 @@ fn a_text_diffusion_model_is_planned_at_penguin_alone() {
         assert!(e.what.contains(crate::denoise::PENGUIN_ONLY), "{l:?}: {}", e.what);
     }
     assert!(sizing::level_of(&args(&["run", "m"]), "m", "LLaDA2.2-mini", Layout::Tiered, &c, None, None, None).is_ok());
+    // (and no speed is said of it: the planner's figures are of a token a pass)
+    assert_eq!(unmodelled_of(&c), Some(BLOCKS_UNMODELLED));
 }

@@ -1,5 +1,5 @@
 //! The models that other programs keep on this computer, read where they are: Ollama's store (a manifest for each name, the files by their digests), LM Studio's
-//! folder and llama.cpp's cache. `glyd ls` lists them, each with what to type for it or the reason glyd does not run it; `ollama:NAME` is a model of Ollama's
+//! folder and llama.cpp's cache; and the folders that the person names (`model_folders` in the config file). `glyd ls` lists them, each with what to type for it or the reason glyd does not run it; `ollama:NAME` is a model of Ollama's
 //! by its name there, for every command that takes a GGUF file (src/gguf.rs). The Hugging Face cache, which vLLM and llama.cpp use too, is glyd's own
 //! (src/hub.rs), and its models are listed as downloaded.
 //!
@@ -39,7 +39,14 @@ struct Places {
     ollama: Vec<PathBuf>,
     lm_studio: Vec<PathBuf>,
     llama_cpp: Vec<PathBuf>,
+    /// The person's own (the config file's `model_folders`).
+    named: Vec<PathBuf>,
+    /// Why the config file is not read, where it is not.
+    config: Option<String>,
 }
+
+/// What the folders that the person names are kept by, in the lists.
+const NAMED: &str = "your folder";
 
 /// The folders of this computer: Ollama's ($OLLAMA_MODELS, the account's, and the one of the service its Linux installer makes), LM Studio's as its
 /// documentation gives it, llama.cpp's ($LLAMA_CACHE, else the cache folder it had before it used the Hugging Face cache).
@@ -64,7 +71,20 @@ fn places(var: &dyn Fn(&str) -> Option<String>, home: &Path, system: &str) -> Pl
 }
 
 fn places_here() -> Places {
-    places(&|k| std::env::var(k).ok(), Path::new(&crate::os::home()), std::env::consts::OS)
+    let var = |k: &str| std::env::var(k).ok();
+    let (named, config) = match crate::config::File::load(&crate::args::Args::from(std::iter::empty::<String>()), &var) {
+        Ok(f) => (f.model_folders, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    Places { named, config, ..places(&var, Path::new(&crate::os::home()), std::env::consts::OS) }
+}
+
+impl Places {
+    /// The folders of files, each with the program that keeps it and how many folders down its models are: LM Studio's PUBLISHER/MODEL/FILE; llama.cpp's
+    /// files, and models--ORG--NAME/snapshots/REVISION/FILE where $LLAMA_CACHE is a cache of the Hub's form; the person's own.
+    fn folders(&self) -> [(&'static str, &[PathBuf], usize); 3] {
+        [("LM Studio", &self.lm_studio, 3), ("llama.cpp", &self.llama_cpp, 4), (NAMED, &self.named, 4)]
+    }
 }
 
 /// `path` where it, its links followed, is under `root` (a folder with its own links followed).
@@ -300,6 +320,101 @@ fn ollama_in<'a>(word: &'a str, stores: &[PathBuf]) -> Result<(String, &'a str),
     Err(Refusal::new(format!("{word}: Ollama has no such model on this computer{more}"), "glyd ls lists the models of other programs that are here"))
 }
 
+// ---- a model by its file's or folder's name --------------------------------------------------------------------------------------------------------
+
+/// The models in the folders of files that `name` names: by the file, with or without its `.gguf` (a split's name without its part), by the folder it is in, or by both of
+/// LM Studio's folders (PUBLISHER/MODEL). Letters' case is not looked at.
+fn named(name: &str, at: &Places) -> Vec<Other> {
+    let is = |s: &str| s.eq_ignore_ascii_case(name);
+    let last = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out: Vec<Other> = Vec::new();
+    for (program, dirs, depth) in at.folders() {
+        for given in dirs {
+            let Ok(root) = std::fs::canonicalize(given) else { continue };
+            let mut all = Vec::new();
+            files(&root, given, depth, program, &mut all);
+            for o in all {
+                let path = Path::new(&o.model);
+                let file = last(path);
+                let stem = match crate::gguf::split_of(&file) {
+                    Some((prefix, ..)) => prefix.to_string(),
+                    None => file.strip_suffix(".gguf").unwrap_or(&file).to_string(),
+                };
+                // (the folder itself of safetensors, the one a GGUF file is in; none above the folder looked in)
+                let folder = if path.is_dir() { Some(path) } else { path.parent().filter(|p| *p != given.as_path()) };
+                let both = folder.and_then(|f| Some(format!("{}/{}", last(f.parent().filter(|p| *p != given.as_path())?), last(f))));
+                let hit = is(&file) || is(&stem) || folder.is_some_and(|f| is(&last(f))) || both.is_some_and(|b| is(&b));
+                let same = |x: &Other| std::fs::canonicalize(&x.model).ok() == std::fs::canonicalize(path).ok();
+                if hit && !out.iter().any(same) {
+                    out.push(o);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the model word `word` of a command stands for where it names a model in the folders of files: the path to read it at, with the level `word` has; Err where
+/// it names several, or one that is not read. None: it names none there.
+fn path_of(word: &str, at: &Places) -> Result<Option<(String, &'static str)>, Refusal> {
+    let name = levels::split_tag(word).0;
+    let found = named(name, at);
+    match &found[..] {
+        [] => Ok(None),
+        [Other { why: Some(why), model, .. }] => {
+            Err(Refusal::unsupported(format!("{model}: {why}"), "glyd ls lists the models of other programs that glyd reads"))
+        }
+        [one] => Ok(Some((format!("{}{}", one.model, &word[name.len()..]), one.program))),
+        several => {
+            let home = crate::os::home();
+            let each: Vec<String> = several.iter().map(|o| typed(&o.model, cfg!(windows), Path::new(&home))).collect();
+            Err(Refusal::new(format!("{name} names {} models on this computer", several.len()), format!("Give the path of one: {}", each.join(", "))))
+        }
+    }
+}
+
+/// A command's model given by the name of its file or folder in one of the folders looked in: its path in its place, and a line that says so. A name of the
+/// catalog, a path that is there and a Hub id are taken as they are; where a Hub id is one of LM Studio's models here and not downloaded, a line says how to
+/// read it with no download. Some(exit status) where it is refused, the reason said.
+pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
+    if !matches!(a.pos.first().map(String::as_str), Some("run" | "serve" | "prepare" | "fit" | "supports" | "preflight" | "costs")) {
+        return None;
+    }
+    let word = a.pos.get(1)?.clone();
+    let name = levels::split_tag(&word).0;
+    if is_ollama(&word)
+        || word.contains("://")
+        || word.contains('\\')
+        || word.starts_with(['.', '~', '/'])
+        || [name, &word].iter().any(|w| Path::new(w).exists())
+    {
+        return None;
+    }
+    if name.contains('/') {
+        let fetched = crate::hub::repo_folder(&crate::hub::hub_cache(), name).exists();
+        if let (false, Ok(Some((path, program)))) = (fetched, path_of(&word, &places_here())) {
+            let path = typed(&path, cfg!(windows), Path::new(&crate::os::home()));
+            eprintln!("glyd: a model of this name is on this computer already ({program}): glyd {} {path} reads it there, with nothing to download", a.pos[0]);
+        }
+        return None;
+    }
+    if matches!(crate::models::resolve_with(&word, &crate::models::Manifest::load(), &|_| false), Ok(Some(_))) {
+        return None;
+    }
+    match path_of(&word, &places_here()) {
+        Ok(None) => None,
+        Ok(Some((path, program))) => {
+            eprintln!("glyd: {word} is read where it is ({program}: {}), which stays as it is", crate::os::tilde(Path::new(&path)));
+            a.pos[1] = path;
+            None
+        }
+        Err(r) => {
+            crate::ui::Ui::new().refuse(&r);
+            Some(r.code)
+        }
+    }
+}
+
 // ---- folders of files ------------------------------------------------------------------------------------------------------------------------------
 
 /// The models under `dir`, down to `depth` folders: a GGUF file (of a split its first part, with the size of all; no vision part, `mmproj`), a folder with a
@@ -401,17 +516,28 @@ fn find_in(at: &Places, hub: &Path) -> Vec<Other> {
             }
         }
     }
-    // (LM Studio's PUBLISHER/MODEL/FILE; llama.cpp's files, and models--ORG--NAME/snapshots/REVISION/FILE where $LLAMA_CACHE is a cache of the Hub's form)
-    for (program, dirs, depth) in [("LM Studio", &at.lm_studio, 3), ("llama.cpp", &at.llama_cpp, 4)] {
+    let mut listed: Vec<PathBuf> = Vec::new();
+    for (program, dirs, depth) in at.folders() {
         for given in dirs {
+            // (a folder that the person names is said where it is not one)
+            if program == NAMED && !given.is_dir() {
+                let why = "model_folders in the config file names it, and there is no such folder";
+                found.push((Other { model: given.display().to_string(), program, bytes: 0, why: Some(why.into()) }, None));
+                continue;
+            }
             let Some(root) = fresh(given) else { continue };
             let mut out = Vec::new();
             files(&root, given, depth, program, &mut out);
+            // (one that a folder inside another has been listed from already is one model)
+            out.retain(|o| std::fs::canonicalize(&o.model).map_or(true, |p| !listed.contains(&p) && (listed.push(p), true).1));
             found.extend(out.into_iter().map(|o| {
                 let path = o.why.is_none().then(|| PathBuf::from(&o.model));
                 (o, path)
             }));
         }
+    }
+    if let Some(e) = &at.config {
+        found.push((Other { model: "model_folders".into(), program: NAMED, bytes: 0, why: Some(e.clone()) }, None));
     }
     // (a header's vocabulary takes a part of a second to read: several at once)
     let next = AtomicUsize::new(0);
@@ -661,6 +787,38 @@ mod tests {
         assert!(find_in(&at, &d.0).is_empty());
         let j = json(&found);
         assert_eq!((j[0]["program"].as_str(), j[0]["reason"].is_null(), j[2]["reason"].is_string()), (Some("LM Studio"), true, true));
+    }
+
+    /// A model in the folders by its file's name, its folder's or both of LM Studio's; several of a name are listed, and a folder that the person names is looked in as
+    /// the programs' are, each model listed once.
+    #[test]
+    fn a_model_is_found_by_its_name_in_the_folders() {
+        let (lm, own) = (Dir::new(), Dir::new());
+        let g = gguf();
+        for f in ["pub/one-GGUF/one-Q4_K_M.gguf", "pub/two/b-00001-of-00002.gguf", "pub/two/b-00002-of-00002.gguf"] {
+            lm.put(f, &g);
+        }
+        own.put("mine.gguf", &g);
+        own.put("deep/er/same.gguf", &g);
+        own.put("other/same.gguf", &g);
+        own.put("release/config.json", b"{}");
+        own.put("release/model.safetensors", b"1234");
+        let at = Places { lm_studio: vec![lm.0.clone()], named: vec![own.0.clone(), own.0.join("deep"), own.0.join("gone")], ..Places::default() };
+        let of = |w: &str| path_of(w, &at).map(|f| f.map(|(p, by)| (p, by)));
+        let (one, two) = (lm.0.join("pub/one-GGUF/one-Q4_K_M.gguf").display().to_string(), lm.0.join("pub/two/b-00001-of-00002.gguf").display().to_string());
+        for w in ["one-Q4_K_M.gguf", "one-q4_k_m", "one-GGUF", "pub/one-GGUF"] {
+            assert_eq!(of(w).unwrap(), Some((one.clone(), "LM Studio")), "{w}");
+        }
+        assert_eq!(of("two").unwrap().unwrap().0, two);
+        assert_eq!(of("b:wren").unwrap().unwrap().0, format!("{two}:wren"));
+        assert_eq!(of("mine").unwrap(), Some((own.0.join("mine.gguf").display().to_string(), NAMED)));
+        assert_eq!(of("release").unwrap().unwrap().0, own.0.join("release").display().to_string());
+        assert_eq!((of("nothing").unwrap(), of("pub").unwrap()), (None, None));
+        let several = of("same").unwrap_err();
+        assert!(several.what.contains("2 models") && several.fix.contains("other"), "{} {}", several.what, several.fix);
+        let listed = find_in(&at, Path::new("/none"));
+        assert_eq!(listed.iter().filter(|o| o.program == NAMED && o.bytes > 0).count(), 4, "{listed:?}");
+        assert!(listed.iter().any(|o| o.model.ends_with("gone") && o.why.as_deref().is_some_and(|w| w.contains("no such folder"))), "{listed:?}");
     }
 
     #[test]

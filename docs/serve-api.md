@@ -2328,7 +2328,9 @@ were read and not compared with another engine's, so `glyd supports` does not li
 - **With a temperature** each masked position is drawn from its row (top_p, top_k and min_p as everywhere) and the rule is `confidence`.
   Positions drawn in the same pass do not know of each other, so a high temperature breaks sentences. A request that names no temperature
   gets 0, where the release's own files say no other.
-- **Tools** are not served with LLaDA2.2: its template writes a call in a way that is not read yet, and a request with tools is refused.
+- **Tools** are not served with LLaDA2.2: its template writes a call as the function's name and then its arguments as JSON, a form the server
+  does not read yet, and a request with tools is refused with that reason.
+- **`glyd fit`** gives the plan and its memory, and no speed: the planner's figures are of a token a pass.
 - **Streaming** sends a block's tokens together, once the block is settled. An end token, a stop token, a stop string and `max_tokens` cut the
   reply inside a block, at the token they name.
 - **The context** ends on a whole block: a reply stops, with the finish reason `length`, where its next block would pass the context.

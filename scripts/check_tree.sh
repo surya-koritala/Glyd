@@ -40,4 +40,6 @@ guide=$(mktemp -d)
 trap 'rm -rf "$guide"' EXIT
 cargo xtask gen-models "$guide/models.md" > /dev/null
 cargo xtask gen-reference "$guide" > /dev/null
+# the guide's tables of tools are what the runs in benchmarks/gpu say
+cargo xtask tool-tables --check > /dev/null
 echo "tree ok"

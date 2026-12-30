@@ -150,6 +150,11 @@ pub const GLOBAL_KEYS: &[ModelKey] = &[
         text: "the model of a request to the service that names none, and the one its chat page (/chat) opens with",
     },
     ModelKey {
+        name: "model_folders",
+        kind: Kind::List,
+        text: "folders of your own with models in them (GGUF files, or folders of safetensors), beside the folders of Ollama, LM Studio and llama.cpp: glyd ls lists what is in them, and glyd run and glyd serve take a model there by its file's or folder's name. Nothing in them is changed",
+    },
+    ModelKey {
         name: "update_check",
         kind: Kind::Switch,
         text: "false stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set)",
@@ -892,11 +897,12 @@ pub const CMDS: &[Cmd] = &[
         summary: "what to give a program so that it talks to the server on this computer",
         detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, \
                  Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With --write they go into the tool's own file: what changes is shown, your other \
-                 settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. A server with \
+                 settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. With --check the server is asked what the tool will ask it. A server with \
                  --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
                  then say https and name the file to trust.",
         flags: &[],
         own: &[
+            Flag::new("check", "", "ask whether TOOL will work (the tools of --write): the server, the key, the tool's file, the context, and one tool call; a line for each, with what mends it"),
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
             Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
         ],
@@ -1737,7 +1743,8 @@ pub fn config_page() -> String {
         ));
     }
     for k in GLOBAL_KEYS {
-        s.push_str(&format!("| `{}` | none | none | {} | true | {} |\n", k.name, kind_words(k.kind), cell(&capital(k.text))));
+        let unset = if k.kind == Kind::Switch { "true" } else { "none" };
+        s.push_str(&format!("| `{}` | none | none | {} | {unset} | {} |\n", k.name, kind_words(k.kind), cell(&capital(k.text))));
     }
     s.push_str("\n## The keys of a model's section\n\n`[model.\"NAME\"]` takes these, each over `[global]`'s for that model; the others are the server's own and stay in `[global]`.\n\n");
     s.push_str("| Key | Holds | What |\n| :--- | :--- | :--- |\n");

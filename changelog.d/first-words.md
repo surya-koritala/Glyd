@@ -1,0 +1,3 @@
+- A model's folder that has no chat template says so before it loads, with what to do: fetch the release whole, or give the template with `--chat-template FILE`.
+- `glyd fit` gives no speed for a text diffusion model, in place of one worked out as if it wrote a token at a time.
+- A request with tools to a model whose template writes a call as the function's name and then its arguments (LLaDA2.2) is refused with that reason.
