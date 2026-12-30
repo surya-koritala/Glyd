@@ -7789,7 +7789,12 @@ pub mod sizing {
             layout
         };
         // (each matrix in the layout its part has at the level, as the loader packs it and a save holds it: src/parts.rs)
-        let (parts, of) = (crate::parts::Parts::of(row.family, moe.is_some(), at), d.parts());
+        // (a save made by another table says it: the matrices it keeps in bf16 are packed by that one)
+        let made = match packed.map(crate::weights::v7_manifest).transpose().map_err(refuse)?.flatten() {
+            Some((level, manifest)) => crate::parts::Parts::of_save(&manifest, level).map_err(refuse)?,
+            None => None,
+        };
+        let (parts, of) = (made.unwrap_or_else(|| crate::parts::Parts::of(row.family, moe.is_some(), at)), d.parts());
         let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
         // (as `Dyn::unpack_small` makes them: neither the embedding's nor the head's, which other kernels read, nor those of a level that codes whole matrices)
         let of_a_layer = |p: &Pack35| p.parts.iter().all(|(n, _)| *n != d.embed && Some(n) != d.head.as_ref() && !n.contains(".experts."));
