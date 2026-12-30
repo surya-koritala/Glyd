@@ -3175,7 +3175,6 @@ fn held_words(name: &str, layout: Layout, dir: &Path) -> Option<String> {
 fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool, context: Option<usize>) -> Option<String> {
     let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
     let typed = crate::plan::typed_name(&dir.to_string_lossy());
-    let faster = ModelConfig::load(dir).ok().and_then(|c| crate::gguf_held::faster(&held, &typed, &c));
     // (less than a coding agent's first message takes: `fit` says which level has more, and what that costs)
     let short = context.filter(|&c| c < crate::plan::sizing::REST_CTX).map(|c| {
         format!(
@@ -3183,8 +3182,15 @@ fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool, context: O
             levels::split_tag(&typed).0
         )
     });
-    let lines: Vec<String> = held.account(apart).lines().into_iter().chain(faster).chain(short).map(|l| format!("  {l}")).collect();
+    let lines: Vec<String> = held.account(apart).lines().into_iter().chain(short).map(|l| format!("  {l}")).collect();
     Some(format!("{name} runs as its GGUF file has it: nothing is packed, and every start reads the file.\n{}", lines.join("\n")))
+}
+
+/// The line on the faster form of a GGUF that runs as the file has it (src/gguf_held.rs `faster`), by what `gpu` really runs; None where there is none to name.
+fn faster_words(layout: Layout, dir: &Path, gpu: &Gpu) -> Option<String> {
+    let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
+    let (typed, c) = (crate::plan::typed_name(&dir.to_string_lossy()), ModelConfig::load(dir).ok()?);
+    crate::gguf_held::faster(&held, &typed, &c, crate::skinny::gguf_here(gpu.cc, gpu.sms))
 }
 
 /// Whether the model in `dir` at `layout` is a GGUF whose blocks are held as the file has them.
@@ -3495,6 +3501,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => {}
     }
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
+    if let Some(faster) = faster_words(layout, &dir, &gpu) {
+        ui.borrow_mut().line(&faster);
+    }
     if let Some(n) = machine::cuda12_note(gpu.driver, crate::dev::has_kernels12()) {
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
@@ -4669,6 +4678,9 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
     if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0, (!a.has("context") && !a.has("ctx")).then_some(plan.context)) {
         ui.borrow_mut().line(&own);
+    }
+    if let Some(faster) = faster_words(layout, &dir, &first) {
+        ui.borrow_mut().line(&faster);
     }
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)
     if let (true, Some(mode), Some(pack)) = (hb, crate::plan::sizing::mode_named(), crate::plan::sizing::codes_of(&dir)) {

@@ -682,9 +682,9 @@ pub(crate) fn again(family: Option<Family>, level: &str) -> Option<String> {
 pub(crate) const FASTER: &str = "kestrel";
 
 /// What a start and `glyd fit` say beside a file that runs as it is: the faster form of it, by the name `model` it was given by, and what that is. None for a family that has no such level, and none for a
-/// file whose every held matrix the products of a few rows read (`FEW_ROWS`): as it is it was the faster one where they run (Q4_K_M of two models on an L4, 2026-12-30), and this is said before the GPU is known.
-pub(crate) fn faster(held: &Held, model: &str, c: &crate::runtime::config::ModelConfig) -> Option<String> {
-    if held.few_rows() {
+/// file whose every held matrix the products of a few rows read (`FEW_ROWS`) on a GPU that runs them (`few`, `skinny::gguf_here`): as it is it was the faster one there (Q4_K_M of two models on an L4, 2026-12-30).
+pub(crate) fn faster(held: &Held, model: &str, c: &crate::runtime::config::ModelConfig, few: bool) -> Option<String> {
+    if few && held.few_rows() {
         return None;
     }
     let bare = crate::levels::split_tag(model).0;
@@ -1010,7 +1010,7 @@ pub(crate) fn blocks(ty: u32, values: usize, seed: &mut u64) -> Vec<u8> {
 }
 
 /// The bf16 words the decoded path holds of `bytes`, a zero's sign left out (`plain`).
-#[cfg(any(test, feature = "dev"))]
+#[cfg(test)]
 pub(crate) fn decoded(ty: u32, bytes: &[u8]) -> Vec<u16> {
     let mut v = Vec::new();
     quant::dequantize(ty, bytes, &mut v);

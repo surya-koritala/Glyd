@@ -28,6 +28,8 @@ pub struct Device {
     pub name: String,
     pub vendor: Vendor,
     pub cc: (i32, i32),
+    /// Its processors (NVIDIA's multiprocessors); 0 where they are not known.
+    pub sms: i32,
     pub total: u64,
     pub free: u64,
     /// Memory bandwidth, GB/s: the maker's figure (`BANDWIDTH`), or what a machine's JSON says.
@@ -266,6 +268,7 @@ impl Device {
             name,
             vendor,
             cc,
+            sms: 0,
             total,
             free,
             driver,
@@ -324,6 +327,7 @@ fn gpu(name: &str, vendor: Vendor, cc: (i32, i32), total_gib: f64, free_gib: f64
         name: name.into(),
         vendor,
         cc,
+        sms: 0,
         total: gib(total_gib),
         free: gib(free_gib),
         bandwidth: bandwidth_of(name).unwrap_or(300.0),
@@ -354,7 +358,7 @@ impl Machine {
                 60.0,
                 16,
             ),
-            "l4" => (vec![gpu("NVIDIA L4", nv, (8, 9), 24.0, 22.0, 13000)], 14.0, 40.0, 4),
+            "l4" => (vec![Device { sms: 58, ..gpu("NVIDIA L4", nv, (8, 9), 24.0, 22.0, 13000) }], 14.0, 40.0, 4),
             "a6000" => (vec![gpu("NVIDIA RTX A6000", nv, (8, 6), 48.0, 47.0, 13000)], 120.0, 60.0, 16),
             "a100-80g" => (vec![gpu("NVIDIA A100-SXM4-80GB", nv, (8, 0), 80.0, 79.0, 13000)], 200.0, 100.0, 32),
             "h100" => (vec![gpu("NVIDIA H100 80GB HBM3", nv, (9, 0), 80.0, 79.0, 13000)], 200.0, 150.0, 32),
@@ -495,6 +499,7 @@ impl Machine {
         let mut ram_bandwidth = None;
         let listed = |g: crate::dev::Gpu| {
             let mut d = Device::listed(g.name, vendor, g.cc, g.total, g.free, g.driver);
+            d.sms = g.sms;
             d.unified |= g.shares.is_some();
             if let Some(r) = probed(&d.name, g.ordinal) {
                 d.stream = Some(r.stream_gbs);
@@ -5396,7 +5401,9 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         let account = held.account(apart);
         v["gguf"] = account.json();
         s += "This GGUF runs as the file has it:\n";
-        let faster = crate::cli::model_config(model).ok().and_then(|c| crate::gguf_held::faster(held, &given, &c));
+        let gpu = p.chosen.as_ref().and_then(|c| f.machine.devices.get(c.placement.as_ref()?.first_gpu()));
+        let few = gpu.is_some_and(|d| crate::skinny::gguf_here(d.cc, d.sms));
+        let faster = crate::cli::model_config(model).ok().and_then(|c| crate::gguf_held::faster(held, &given, &c, few));
         v["gguf"]["faster"] = faster.is_some().then(|| format!("{}:{}", levels::split_tag(&given).0, crate::gguf_held::FASTER)).into();
         for l in account.lines().into_iter().chain(faster) {
             s += &format!("  {l}\n");

@@ -421,6 +421,11 @@ pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: 
     }
 }
 
+/// Whether the products of a few rows by a GGUF file's blocks are these on such a GPU: what a start and `glyd fit` say of the file's faster form goes by it.
+pub(crate) fn gguf_here(cc: (i32, i32), sms: i32) -> bool {
+    ours(GGUF, (0, 0), measured(cc, sms), sms, false)
+}
+
 /// The kernel of a product of `m` rows, 17 to `MOST_ROWS`: the fewest tiles that hold them. Three read the weights as `form` has it for 9 to 16 rows (a product split there asks ahead here: splitting three tiles gained a step next
 /// to nothing). Four, asking ahead, run one block a processor for the registers they take, and so where at most four processors in five have a block. Measured as `limits`, at 20, 24, 32 and 48 rows: the way chosen is the best or
 /// close to it on the L4, the 4080 SUPER and the L40S.
@@ -1103,6 +1108,7 @@ mod tests {
     fn the_products_of_few_rows_are_these_where_they_were_measured_faster() {
         // (a GGUF file's blocks: of any shape, on the one class that was measured)
         let held = |known, sms| [(64, 256), (30720, 3840)].map(|shape| ours(GGUF, shape, known, sms, true));
+        assert_eq!([((8, 9), 58), ((8, 9), 128), ((8, 6), 84), ((8, 9), 0)].map(|(cc, sms)| gguf_here(cc, sms)), [true, false, false, false]);
         assert_eq!((held(true, 58), held(true, 80), held(true, 142), held(false, 58)), ([true; 2], [false; 2], [false; 2], [false; 2]));
         let of = |rows, cols, sms| [INT4H, INT4, INT5, INT6].map(|l| faster(l, rows, cols, sms));
         for sms in [58, 80, 142] {
@@ -1362,7 +1368,7 @@ mod bench {
                     let need = crate::fold::gguf_need(rows, cols, m)?;
                     let (ws, done) = (Buf::zeroed(need)?, Buf::zeroed(1 << 20)?);
                     let reps = (copies * 4).max(40);
-                    let mut time = |few: bool| -> Result<f64> {
+                    let time = |few: bool| -> Result<f64> {
                         let once = |i: usize| -> Result<()> {
                             let w = &packs[i % copies].pack;
                             // SAFETY: the pack, X [m, cols], Y [m, rows], the workspace of the product's own size and zeroed counters; one stream.
