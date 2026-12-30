@@ -66,7 +66,7 @@ pub fn of_members<'a>(of: &BTreeMap<String, Part>, members: impl IntoIterator<It
 }
 
 /// The release's tensor that the member `m` of a matrix is read from: an expert's rows of a stack of them all are of the stack.
-fn tensor_of(m: &str) -> &str {
+pub(crate) fn tensor_of(m: &str) -> &str {
     use crate::weights::{member_halves, member_rows, member_turned};
     let m = member_halves(m).unwrap_or(m);
     let m = member_turned(m).unwrap_or(m);
@@ -165,6 +165,15 @@ impl Parts {
                 return None;
             }
         }
+        // (a part at penguin has no pack: the save keeps it in bf16 and says so)
+        if let Some(said) = Parts::of_save(manifest, level).ok().flatten() {
+            for (i, x) in NAMED.iter().enumerate().filter(|(_, x)| said.at(x.0) == Layout::Tiered) {
+                if own[i].is_none() && of.values().any(|p| *p == x.0) {
+                    own[i] = Some(Layout::Tiered);
+                }
+            }
+            rest = rest.or(Some(said.rest).filter(|&l| l == Layout::Tiered));
+        }
         // (hummingbird's experts lie beside the packs, in its own file)
         if of.values().any(|&p| p == Part::Experts) {
             own[0].get_or_insert(level);
@@ -183,6 +192,7 @@ impl Parts {
             Layout::Int6 => "six bits".to_string(),
             Layout::Int5 => "five bits".to_string(),
             Layout::Int4 => "four bits".to_string(),
+            Layout::Tiered => "the release's own values (penguin)".to_string(),
             l => format!("{}'s codes", word(l)),
         };
         let mut said: Vec<(Layout, Vec<&str>)> = Vec::new();
@@ -225,13 +235,15 @@ impl Parts {
     }
 
     /// The table `text` says for a model at `level`: `KIND=LEVEL` entries by commas, the kinds `NAMED`'s and `rest` for everything they leave ("mlp=wren,rest=kestrel"), a level by its name.
-    /// `rest` is always said, a kind at most once. The routed experts are always at the level, which is what the level says of a model with experts. Anything else is refused in words.
+    /// At penguin a part is lossless: a save keeps its matrices in bf16 and the loader packs them (`pack::planned`). `rest` is always said, a kind at most once. The routed experts are always at the level, which is what the level says of a model with experts. Anything else is refused in words.
     pub fn parse(text: &str, level: Layout) -> Result<Parts> {
         let (mut own, mut rest) = ([None; NAMED.len()], None);
         for entry in text.split(',').map(str::trim) {
             let Some((kind, word)) = entry.split_once('=') else { return err(format!("{entry:?}: not KIND=LEVEL")) };
-            let Some(layout) = crate::levels::layout_of(word).filter(|l| matches!(l, Layout::Int6 | Layout::Int5 | Layout::Int4) || *l == level) else {
-                return err(format!("{entry:?}: {word:?} is not a level a part can be held at (kestrel, linnet, wren)"));
+            let Some(layout) =
+                crate::levels::layout_of(word).filter(|l| matches!(l, Layout::Tiered | Layout::Int6 | Layout::Int5 | Layout::Int4) || *l == level)
+            else {
+                return err(format!("{entry:?}: {word:?} is not a level a part can be held at (penguin, kestrel, linnet, wren)"));
             };
             let place = match NAMED.iter().position(|x| x.1 == kind) {
                 Some(i) => &mut own[i],
@@ -365,7 +377,8 @@ mod tests {
         );
         for (text, why) in [
             ("layers.3=wren,rest=kestrel", "no kind of part \"layers.3\""),
-            ("mlp=penguin,rest=kestrel", "\"penguin\" is not a level a part can be held at"),
+            ("mlp=hummingbird,rest=kestrel", "\"hummingbird\" is not a level a part can be held at"),
+            ("experts=penguin,rest=kestrel", "the routed experts at penguin in a table of the level wren"),
             ("mlp=wren,mlp=linnet,rest=kestrel", "\"mlp\" is said twice"),
             ("mlp=wren", "no entry \"rest\""),
             ("kestrel", "not KIND=LEVEL"),
@@ -410,7 +423,7 @@ mod tests {
     fn a_save_says_its_table_where_it_is_not_its_familys() {
         let every = || NAMED.iter().map(|x| x.0).chain([Part::Other]);
         let manifest = |parts: &str| glyd_gpu::json::parse(&format!(r#"{{"format": "glyd-v7", "layout": "i4"{parts}}}"#)).unwrap();
-        for text in ["mlp=wren,rest=kestrel", "rest=kestrel", "attention=linnet,head=kestrel,rest=wren"] {
+        for text in ["mlp=wren,rest=kestrel", "rest=kestrel", "attention=linnet,head=kestrel,rest=wren", "mlp=wren,rest=penguin", "head=penguin,rest=kestrel"] {
             let table = Parts::parse(text, Layout::Int4).unwrap();
             let said = table.to_say(Family::Qwen4, true, Layout::Int4).expect(text);
             let back = Parts::of_save(&manifest(&format!(r#", "parts": "{said}""#)), Layout::Int4).unwrap().expect(text);
