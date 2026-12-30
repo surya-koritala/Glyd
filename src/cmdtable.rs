@@ -299,7 +299,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
     Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup").model("off: a model drafts where it can").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "bench", "tune"]),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "render", "batch", "service"]),
-    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
+    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify", "tune"]),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
     Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080").model("none").on(&["serve"]),
@@ -856,6 +856,7 @@ pub const CMDS: &[Cmd] = &[
         own: &[
             Flag::new("for", "WHAT", "what is timed: chat, one person's replies; code, a coding agent's long prompts and edits; many, --users N people at once (chat)"),
             Flag::new("minutes", "N", "about how long it may take (4); the last setups are left out where the time is short"),
+            Flag::new("undo", "", "put the model's section of the config file back as it was before"),
             Flag::new("yes", "", "write the best without asking"),
         ],
     },

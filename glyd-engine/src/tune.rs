@@ -13,6 +13,8 @@ const LEVEL: f64 = 0.05;
 const ENOUGH: usize = 16_384;
 /// A chat longer by this much is worth a line of its own.
 const LONGER: f64 = 1.25;
+/// A setup whose best round is this much under another's worst is not asked again.
+const BEHIND: f64 = 0.10;
 /// The most setups that are tried.
 const MOST: usize = 8;
 
@@ -163,6 +165,20 @@ fn in_time(n: usize, seconds: f64, start: f64, visit: f64) -> usize {
     (2..=n).rev().find(|&k| takes(k) <= seconds).unwrap_or(2).min(n)
 }
 
+/// Whether setup `i` is so far behind one that gives up nothing more than it does that a second round would change nothing: its best round under the other's worst by more than `BEHIND`.
+fn behind(i: usize, all: &[Candidate], came: &[Came]) -> bool {
+    let rounds = |c: &Came| match c {
+        Came::Speeds(x) if !x.is_empty() => Some((x.iter().copied().fold(f64::INFINITY, f64::min), x.iter().copied().fold(0.0, f64::max))),
+        _ => None,
+    };
+    let Some((_, best)) = rounds(&came[i]) else { return false };
+    let as_good = |o: &Held, h: &Held| o.context >= h.context && o.users >= h.users;
+    let leads = |j: usize| {
+        all[j].same_weights(&all[i]) && as_good(&all[j].held, &all[i].held) && rounds(&came[j]).is_some_and(|(worst, _)| best * (1.0 + BEHIND) < worst)
+    };
+    (0..all.len()).any(|j| j != i && leads(j))
+}
+
 /// Every setup of `all` served and timed in turns, for about `seconds`: what came of each that there was time for, and whether something else used the card meanwhile. The time is
 /// known once the first is done, and the last setups are left out where it is short. `say`: a line as each is done.
 fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnMut(String)) -> (Vec<Came>, bool) {
@@ -173,7 +189,7 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
     let mut done = 0;
     while let Some((i, second)) = order.pop_front() {
         done += 1;
-        if matches!(came[i], Came::Failed(_)) {
+        if matches!(came[i], Came::Failed(_)) || second && behind(i, &all[..n], &came[..n]) {
             continue;
         }
         let (mut started, mut went) = (bench.clock(), Ok(()));
@@ -201,7 +217,7 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
             Ok(x) => format!("{x:.0} tokens a second"),
             Err(why) => why.clone(),
         };
-        say(format!("{done} of {}: {}: {told}", 2 * n, named(&all[i], all)));
+        say(format!("{done} of {}: {}: {told}", 2 * n, named(i, all)));
         match (speed, &mut came[i]) {
             (Ok(x), Came::Speeds(of)) => of.push(x),
             (Err(why), c) => {
@@ -276,14 +292,24 @@ pub struct Choice {
     pub best: Option<usize>,
     /// The fastest whose chat is longer than the best's by a quarter or more, where there is one and it is not as fast.
     pub longer: Option<usize>,
+    /// Those that are faster than the best and give up something the person has (`GivesUp`), the fastest first.
+    pub faster_but: Vec<usize>,
     /// Something else used the card: nothing is offered.
     pub busy: bool,
 }
 
 impl Choice {
-    /// Whether there is something to change: a best that is not the setup in use.
+    /// Whether there is something better at no cost: a best that is not the setup in use.
     pub fn changes(&self) -> bool {
         !self.busy && self.best.is_some_and(|b| b != 0)
+    }
+
+    /// The setups that can be taken, in the order of their numbers: the first is number 1.
+    fn takes(&self) -> Vec<usize> {
+        if self.busy {
+            return Vec::new();
+        }
+        self.best.into_iter().chain(self.longer).filter(|i| *i != 0).chain(self.faster_but.iter().copied()).collect()
     }
 }
 
@@ -292,7 +318,7 @@ impl Choice {
 pub fn choose(all: &[Candidate], came: &[Came], set: Option<usize>, busy: bool) -> Choice {
     let ran = ran(came);
     let Some(now) = all.first() else { return Choice { busy, ..Choice::default() } };
-    let may: Vec<&Ran> = ran.iter().filter(|r| all[r.at].same_weights(now) && gives_up(&all[r.at], now, set).is_none()).collect();
+    let (may, costs): (Vec<&Ran>, Vec<&Ran>) = ran.iter().filter(|r| all[r.at].same_weights(now)).partition(|r| gives_up(&all[r.at], now, set).is_none());
     // (those that no other is faster than are level; among them the longest chat, then the one in use, then the faster)
     let top: Vec<&&Ran> = may.iter().filter(|r| !may.iter().any(|o| faster(o, r))).collect();
     let best = top.into_iter().max_by(|a, b| {
@@ -303,7 +329,9 @@ pub fn choose(all: &[Candidate], came: &[Came], set: Option<usize>, busy: bool) 
         let least = all[b.at].held.context as f64 * LONGER;
         may.iter().filter(|r| all[r.at].held.context as f64 >= least).max_by(|a, b| a.speed.total_cmp(&b.speed)).map(|r| r.at)
     });
-    Choice { best: best.map(|r| r.at), longer, busy }
+    let mut costs: Vec<&Ran> = costs.into_iter().filter(|r| best.is_none_or(|b| faster(r, b))).collect();
+    costs.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+    Choice { best: best.map(|r| r.at), longer, faster_but: costs.into_iter().map(|r| r.at).collect(), busy }
 }
 
 /// 17280 as 17,280.
@@ -320,88 +348,232 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// A setup in words: what tells it from the others of `all`, and its chat length always.
-fn named(c: &Candidate, all: &[Candidate]) -> String {
-    let differs = |f: &dyn Fn(&Held) -> String| all.iter().any(|o| f(&o.held) != f(&c.held));
+/// A setup of `all` in words, by what differs among them and from the one in use (`all[0]`): a thing that is the same on every line is on none.
+fn named(i: usize, all: &[Candidate]) -> String {
+    let (h, now) = (&all[i].held, &all[0].held);
+    let differs = |f: &dyn Fn(&Held) -> String| all.iter().any(|o| f(&o.held) != f(h));
     let mut of = Vec::new();
     if differs(&|h| h.drafts.to_string()) {
-        of.push(format!("drafting {}", if c.held.drafts { "on" } else { "off" }));
+        of.push(format!("drafting {}", if h.drafts { "on" } else { "off" }));
     }
-    of.push(format!("chat length {}", thousands(c.held.context)));
-    if differs(&|h| h.users.to_string()) || c.held.users > 1 {
-        of.push(if c.held.users == 1 { "one person at a time".into() } else { format!("{} people at once", c.held.users) });
+    // (a number is said of the setup in use, and of another where it has more or fewer)
+    let people = |n: usize| if n == 1 { "one person at a time".to_string() } else { format!("{n} people at once") };
+    match h.context.cmp(&now.context) {
+        std::cmp::Ordering::Greater => of.push(format!("longer chat ({})", thousands(h.context))),
+        std::cmp::Ordering::Less => of.push(format!("shorter chat ({})", thousands(h.context))),
+        std::cmp::Ordering::Equal if i == 0 && differs(&|h| h.context.to_string()) => of.push(format!("chat length {}", thousands(h.context))),
+        std::cmp::Ordering::Equal => {}
     }
-    if differs(&|h| h.whole.to_string()) {
-        of.push(if c.held.whole { "all of it on the graphics card" } else { "a part of it in the computer's memory" }.into());
+    if h.users != now.users || i == 0 && differs(&|h| h.users.to_string()) {
+        of.push(people(h.users));
+    }
+    if h.whole != now.whole {
+        of.push(if h.whole { "all of it on the graphics card" } else { "a part of it in the computer's memory" }.into());
     }
     if differs(&|h| format!("{}{:?}", h.level, h.form)) {
-        of.push(match &c.held.form {
-            Some(f) => format!("{} ({f})", c.held.level),
-            None => c.held.level.clone(),
+        of.push(match &h.form {
+            Some(f) => format!("{} ({f})", h.level),
+            None => h.level.clone(),
         });
+    }
+    if of.is_empty() {
+        // (one setup alone, or the same but for what is not said)
+        of.push(format!("chat length {}", thousands(h.context)));
     }
     of.join(", ")
 }
 
-/// What is said before the first server starts. `minutes`: what the starts and the rounds are reckoned to take.
+/// What is said before the first server starts. `minutes`: what it is reckoned to take.
 pub fn before(n: usize, card: &str, minutes: f64) -> String {
-    let time = if minutes < 1.0 { "less than a minute".to_string() } else { format!("about {:.0} minutes", minutes.ceil()) }
-        .replace("about 1 minutes", "about a minute");
+    let time = match minutes.ceil() as usize {
+        _ if minutes < 1.0 => "less than a minute".to_string(),
+        1 => "about a minute".into(),
+        m => format!("about {m} minutes"),
+    };
     format!("Trying {n} setups on your {card}, {time}. Ctrl-C stops and changes nothing.")
 }
 
-/// What came of it, for a person: what is offered, what it was measured against, what else ran and why it is not offered, and what did not run.
-pub fn text(all: &[Candidate], came: &[Came], to: For, set: Option<usize>, choice: &Choice) -> String {
+/// What came of it, for a person: what can be taken, each with its number and its speed first; what is in use; then what is faster and gives something up, what has other weights, and
+/// what did not run.
+pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> String {
     let ran = ran(came);
-    let speed = |i: usize| ran.iter().find(|r| r.at == i).map(|r| r.speed);
-    let rate = |x: f64| if x < 10.0 { format!("{x:.1}") } else { format!("{x:.0}") };
+    let takes = choice.takes();
     let unit = if matches!(to, For::Many(_)) { "tokens a second in all" } else { "tokens a second" };
-    let line = |head: &str, i: usize, more: &str| format!("  {head:<30}{:<52}{:>5} {unit}{more}\n", named(&all[i], all), speed(i).map_or("-".into(), rate));
+    let wide = ran.iter().map(|r| named(r.at, all).chars().count()).max().unwrap_or(0);
+    let line = |i: usize, more: &str| {
+        let number = takes.iter().position(|t| *t == i).map_or(if i == 0 { "now".to_string() } else { String::new() }, |n| (n + 1).to_string());
+        let speed =
+            ran.iter().find(|r| r.at == i).map_or("-".to_string(), |r| if r.speed < 10.0 { format!("{:.1}", r.speed) } else { format!("{:.0}", r.speed) });
+        format!("  {number:<3} {speed:>5} {unit}   {:<wide$}   {more}", named(i, all)).trim_end().to_string() + "\n"
+    };
     let mut s = String::new();
-    let mut said = Vec::new();
-    match choice.best {
-        None => s += "None of the setups ran.\n",
-        Some(b) => {
-            let now = match (b, speed(0)) {
-                (0, _) => " (what you have now)".to_string(),
-                (_, Some(x)) => format!(" (now: {})", rate(x)),
-                (_, None) => " (what you have now did not run)".to_string(),
-            };
-            s += &line("Best at the same quality:", b, &now);
-            said.push(b);
-        }
-    }
-    if let Some(l) = choice.longer {
-        s += &line("Longer chat:", l, if l == 0 { " (what you have now)" } else { "" });
-        said.push(l);
-    }
-    let first = all.first();
-    for r in ran.iter().filter(|r| !said.contains(&r.at)) {
-        let c = &all[r.at];
-        let head = match first {
-            Some(now) if !c.same_weights(now) => "Other weights, another quality:",
-            Some(now) => match gives_up(c, now, set) {
-                Some(GivesUp::Chat) => "Shorter chat:",
-                Some(GivesUp::Users) => "Fewer people at once:",
-                None if r.at == 0 => "What you have now:",
-                None => "Also tried:",
-            },
-            None => "Also tried:",
-        };
-        s += &line(head, r.at, "");
-    }
-    for (c, why) in all.iter().zip(came).filter_map(|(c, x)| if let Came::Failed(why) = x { Some((c, why)) } else { None }) {
-        s += &format!("  {:<30}{}: {why}\n", "Did not run:", named(c, all));
-    }
-    if choice.busy {
-        s += "Something else used the graphics card meanwhile, so these figures are not a fair answer: nothing is offered. Close it and try again.\n";
+    if ran.is_empty() {
+        s += "None of the setups ran.\n";
+    } else if choice.busy {
+        s += "Something else used the graphics card meanwhile, so these figures are not a fair answer and nothing is offered. Close it and try again.\n";
     } else if choice.best == Some(0) {
-        s += "Nothing that keeps the quality and the chat length is faster: your settings stay as they are.\n";
+        s += &format!("What you have now is already the best of the {} tried.\n", came.len());
+    }
+    let ran_at = |i: usize| ran.iter().any(|r| r.at == i);
+    for i in choice.best.into_iter().chain(choice.longer).filter(|i| *i != 0) {
+        s += &line(i, if Some(i) == choice.best { "best at the same quality" } else { "" });
+    }
+    if ran_at(0) {
+        s += &line(0, "");
+    }
+    if !choice.faster_but.is_empty() {
+        s += "Faster, but:\n";
+        choice.faster_but.iter().for_each(|i| s += &line(*i, ""));
+    }
+    let other: Vec<usize> = ran.iter().map(|r| r.at).filter(|i| !all[*i].same_weights(&all[0])).collect();
+    if !other.is_empty() {
+        s += "Another quality (other weights):\n";
+        other.iter().for_each(|i| s += &line(*i, ""));
+    }
+    for (i, x) in came.iter().enumerate() {
+        if let Came::Failed(why) = x {
+            s += &format!("Did not run: {}: {why}\n", named(i, all));
+        }
     }
     s
 }
 
+/// The question, where there is something to take: nothing typed takes number 1 where that is better at no cost, and nothing where each has a cost.
+pub fn question(choice: &Choice) -> Option<String> {
+    let n = choice.takes().len();
+    let others: String = (2..=n).map(|i| format!("/{i}")).collect();
+    match (n, choice.changes()) {
+        (0, _) => None,
+        (_, true) => Some(format!("Use 1? [Y/n{others}] ")),
+        (_, false) => Some(format!("Use one of them all the same? [N/1{others}] ")),
+    }
+}
+
+/// "NVIDIA GeForce RTX 4090" as a person says it.
+fn short_card(name: &str) -> String {
+    name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string()
+}
+
+/// The service's models that made way, loaded again when the command ends, however it ends (but for Ctrl-C: a request that names one loads it then).
+struct Freed<'a>(Vec<String>, &'a crate::args::Args);
+
+impl Drop for Freed<'_> {
+    fn drop(&mut self) {
+        crate::service::bring_back(self.1, &self.0);
+    }
+}
+
+/// What the config file had where a setup was written, kept so that it can be put back (`--undo`).
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Record {
+    model: String,
+    file: std::path::PathBuf,
+    section: String,
+    /// Each key that was written, and its value before, None where it had none.
+    before: Vec<(String, Option<String>)>,
+}
+
+impl Record {
+    fn path(model: &str) -> std::path::PathBuf {
+        let slug: String = model.chars().map(|c| if c.is_ascii_alphanumeric() || ".-".contains(c) { c } else { '_' }).collect();
+        crate::service::state_dir().join("tuned").join(format!("{slug}.json"))
+    }
+
+    /// Keeps it; one that is there already stays, as what it has is older: the file as it was before the first of several.
+    fn keep(&self) -> Result<(), String> {
+        let path = Record::path(&self.model);
+        let wrong = |e: std::io::Error| format!("{}: {e}", crate::os::tilde(&path));
+        if path.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new("."))).map_err(wrong)?;
+        std::fs::write(&path, serde_json::to_string(self).unwrap_or_default()).map_err(wrong)
+    }
+}
+
+/// What `file` has for `key` in the model's own section, as `glyd config set` takes it.
+fn had(file: &crate::config::File, model: &str, key: &str) -> Option<String> {
+    let section = *file.sections_for(model, &crate::config::ident).last()?;
+    if key == "level" {
+        return section.level.clone();
+    }
+    let flag = crate::cmdtable::FLAGS.iter().find(|f| f.key() == key)?;
+    let value = section.set.iter().rev().find(|(name, _)| *name == flag.name)?.1.clone();
+    Some(match (flag.kind(), value) {
+        (crate::cmdtable::Kind::Switch, v) => v.is_some().to_string(),
+        (_, v) => v?,
+    })
+}
+
+/// `--undo`: the model's section as it was before `glyd tune` wrote to it.
+fn undo(model: &str) -> Result<(), String> {
+    let path = Record::path(model);
+    let Ok(text) = std::fs::read_to_string(&path) else { return Err(format!("glyd tune has written nothing for {model}: there is nothing to take back")) };
+    let r: Record = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", crate::os::tilde(&path)))?;
+    for (key, value) in &r.before {
+        crate::config::set_in(&r.file, Some(&r.section), key, value.as_deref())?;
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", crate::os::tilde(&path)))?;
+    println!("Taken back: {model} starts as it did before glyd tune ({}).", crate::os::tilde(&r.file));
+    Ok(())
+}
+
+/// What an answer to the question takes: a number, the setup of that number; a yes, number 1; nothing typed, number 1 where that is better at no cost; anything else, nothing.
+fn answer(line: &str, choice: &Choice) -> Option<usize> {
+    let takes = choice.takes();
+    match line.trim().to_ascii_lowercase().as_str() {
+        "" => takes.first().copied().filter(|_| choice.changes()),
+        "y" | "yes" => takes.first().copied(),
+        n => n.parse::<usize>().ok().and_then(|n| takes.get(n.checked_sub(1)?).copied()),
+    }
+}
+
 // ---- the command -----------------------------------------------------------------------------------------------------------------------------------
+
+/// What a setup's server is given of the settings that `glyd serve` would start the model with, besides the setup itself: what its plan and its speed hang on, and what restricts it.
+/// The rest is of other callers than the bench, which is the one there is, with a key made for the run: who may reach the server (addresses, hosts, origins, certificates, the
+/// person's keys), what it writes down (logs, files, events), its other ports and routes, and how much of a crowd it lets in.
+const PASSED: &[&str] = &[
+    // (it asks nothing of the network where the person said so, and fetches from no host they did not name)
+    "offline",
+    "allowed-media-domains",
+    // (where it runs and how much it may take)
+    "device",
+    "devices",
+    "collectives",
+    "host-margin",
+    "host-memory",
+    "kv-host-memory",
+    "load-mode",
+    "media-memory",
+    // (what its replies are, which its guesses are right or wrong by)
+    "chat-template",
+    "chat-template-kwargs",
+    "exact-replies",
+    "frequency-penalty",
+    "min-p",
+    "no-think",
+    "presence-penalty",
+    "reasoning-budget",
+    "reasoning-budget-message",
+    "repetition-penalty",
+    "samplers",
+    "temperature",
+    "top-k",
+    "top-p",
+    // (how its steps are filled)
+    "long-prefill-token-threshold",
+    "long-prefill-token-threshold-adaptive",
+    "max-long-partial-prefills",
+    "max-num-active-seqs",
+    "prefill-schedule-interval",
+];
+
+/// The flags of `merged` (what `glyd serve` would start with) that a setup's server is given (`PASSED`), each by its own name.
+fn passed(merged: &crate::args::Args) -> Vec<(String, Option<String>)> {
+    let own = |k: &str| crate::cmdtable::FLAGS.iter().find(|f| f.is(k) && PASSED.contains(&f.name)).map(|f| f.name.to_string());
+    merged.flags.iter().filter_map(|(k, v)| Some((own(k)?, v.clone()))).collect()
+}
 
 /// The bench's server and loads.
 struct Servers {
@@ -498,6 +670,9 @@ fn tune(a: &crate::args::Args) -> Result<i32, crate::ui::Refusal> {
         ("many", n) => For::Many(if n == 0 { 8 } else { n.min(crate::sched::MAX_USERS) }),
         (other, _) => return Err(bad(format!("--for {other}: chat, code or many (with --users N)"))),
     };
+    if a.has("undo") {
+        return undo(&given).map(|()| 0).map_err(bad);
+    }
     let minutes: f64 = a.num("minutes", 4.0).map_err(|e| bad(e.msg))?;
     if !(minutes > 0.0 && minutes <= 120.0) {
         return Err(bad(format!("--minutes {minutes}: from 1 to 120")));
@@ -512,11 +687,10 @@ fn tune(a: &crate::args::Args) -> Result<i32, crate::ui::Refusal> {
     let number = |f: &str| merged.flag(f).and_then(|v| v.trim().parse::<usize>().ok());
     let set = number("context").or(number("ctx"));
     let now = Setup { context: set, users: Some(number("users").unwrap_or(4)), no_draft: merged.has("no-draft") };
-    let own = |k: &str| {
-        crate::cmdtable::FLAGS.iter().any(|f| f.scope == crate::cmdtable::Scope::Model && f.is(k)) || k == "devices" || k == "host-memory" || k == "host-margin"
-    };
-    let mut base = merged.clone();
-    base.flags.retain(|(k, _)| own(k) && !matches!(k.as_str(), "context" | "ctx" | "users" | "no-draft"));
+    if merged.has("offline") {
+        crate::net::set_offline();
+    }
+    let base = Args { pos: merged.pos.clone(), flags: passed(&merged) };
     // (the model as the planner reads it: a name of the catalog, a file, a quantized release)
     let word = merged.pos[1].clone();
     let mut fit = Args { pos: vec!["fit".into(), word.clone()], flags: base.flags.clone() };
@@ -532,33 +706,33 @@ fn tune(a: &crate::args::Args) -> Result<i32, crate::ui::Refusal> {
     let (model, planner) = (at(&word, &first.level), at(&fit.pos[1], &first.level));
     let all = setups(&now, to, &|s| planned(&planner, &base, s)).map_err(|e| Refusal::unsupported(e, "glyd fit MODEL shows each level"))?;
     if all.len() < 2 {
-        println!("{given} has one setup on this computer ({}): there is nothing to try against it.", named(&all[0], &all));
+        println!("{given} has one setup on this computer ({}): there is nothing to try against it.", named(0, &all));
         return Ok(0);
     }
-    let freed = crate::service::make_way(a);
+    let freed = Freed(crate::service::make_way(a), a);
     let (busy, used) = crate::bench::card_in_use();
     if busy {
-        crate::service::bring_back(a, &freed);
         let why = format!("something else uses the graphics card now ({used:.0} MiB of its memory), so nothing measured would be a fair answer");
         return Err(Refusal::new(why, "Close it (glyd ps and nvidia-smi show what it is), then try again"));
     }
-    let card =
-        crate::dev::Dev::probe(0).map_or("this computer".to_string(), |g| g.name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string());
-    eprintln!("{}", before(all.len(), &card, minutes));
+    let card = crate::dev::Dev::probe(0).map_or("this computer".to_string(), |g| g.name);
+    // (by what the model's last start here took; a visit is about ten seconds. Where it never started here, what it may take)
+    let start = crate::plan::last_start(&fit.pos[1], &first.level, &card);
+    let reckoned = start.map_or(minutes, |s| ((starts(all.len()) as f64 * (s + 2.0) + all.len() as f64 * 20.0) / 60.0).min(minutes));
+    eprintln!("{}", before(all.len(), &short_card(&card), reckoned));
     let mut servers = Servers { model, base: base.flags.clone(), to, up: None, began: std::time::Instant::now() };
     let (came, busy) = run(&all, minutes * 60.0, &mut servers, &mut |l| eprintln!("  {l}"));
     drop(servers);
-    crate::service::bring_back(a, &freed);
     let all = &all[..came.len()];
     let choice = choose(all, &came, set, busy);
     if a.has("json") {
         println!("{}", json(&given, all, &came, set, &choice));
     } else {
-        print!("{}", text(all, &came, to, set, &choice));
+        print!("{}", text(all, &came, to, &choice));
     }
     let took = match question(&choice) {
         None => None,
-        Some(_) if a.has("yes") => choice.best.filter(|_| choice.changes()),
+        Some(_) if a.has("yes") => answer("", &choice),
         Some(_) if a.has("json") || !std::io::IsTerminal::is_terminal(&std::io::stdin()) => None,
         Some(q) => {
             eprint!("{q}");
@@ -567,34 +741,24 @@ fn tune(a: &crate::args::Args) -> Result<i32, crate::ui::Refusal> {
             answer(if read == 0 { "n" } else { &line }, &choice)
         }
     };
-    let Some(c) = took.map(|i| &all[i]) else { return Ok(0) };
+    let Some((i, c)) = took.map(|i| (i, &all[i])) else { return Ok(0) };
     let Some(path) = crate::config::path_of(a.flag("config")) else {
         return Err(Refusal::new("the config file is none (--config, GLYD_CONFIG): there is none to write", "Leave it out, or name a file"));
     };
     // (the section that is the model's already, else one by the name it was given)
     let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
-    for (key, value) in keys(c, &all[0]) {
-        crate::config::set_in(&path, Some(&section), key, Some(&value)).map_err(bad)?;
+    let mine = keys(c, &all[0]);
+    let record =
+        Record { model: given.clone(), file: path.clone(), section, before: mine.iter().map(|(k, _)| (k.to_string(), had(&file, &given, k))).collect() };
+    record.keep().map_err(bad)?;
+    for (key, value) in &mine {
+        crate::config::set_in(&path, Some(&record.section), key, Some(value)).map_err(bad)?;
     }
-    println!("{given} now starts with: {}. ({}, [model.\"{section}\"])", named(c, all), crate::os::tilde(&path));
-    println!("A server that runs already keeps its settings until it is started again.");
+    println!("Written for {given}: {}, in {}. To take it back: glyd tune {given} --undo", named(i, all), crate::os::tilde(&path));
+    if !freed.0.is_empty() {
+        println!("The background service takes it up when it starts again: glyd service restart");
+    }
     Ok(0)
-}
-
-/// What an answer to the question takes: a yes or nothing typed, the best (a yes, the longer chat where that alone is a choice); 2, the longer chat; anything else, nothing.
-fn answer(line: &str, choice: &Choice) -> Option<usize> {
-    match line.trim().to_ascii_lowercase().as_str() {
-        "" | "1" => choice.best.filter(|_| choice.changes()),
-        "y" | "yes" => {
-            if choice.changes() {
-                choice.best
-            } else {
-                choice.longer
-            }
-        }
-        "2" => choice.longer,
-        _ => None,
-    }
 }
 
 /// `--json`: every setup with what it holds, its rounds and what it gives up, and what is offered.
@@ -615,21 +779,7 @@ fn json(model: &str, all: &[Candidate], came: &[Came], set: Option<usize>, choic
             })
         })
         .collect();
-    serde_json::json!({"schema": "glyd-tune/1", "model": model, "setups": rows, "best": choice.best, "longer": choice.longer, "busy": choice.busy, "changes": choice.changes()})
-}
-
-/// The question, where there is something to change: a yes takes the best, 2 the longer chat.
-pub fn question(choice: &Choice) -> Option<&'static str> {
-    if choice.busy {
-        return None;
-    }
-    match (choice.changes(), choice.longer.filter(|l| *l != 0)) {
-        (true, Some(_)) => Some("Use the first one? [Y/n/2] "),
-        (true, None) => Some("Use it? [Y/n] "),
-        // (nothing faster, and a longer chat for a little less: that one alone is a choice)
-        (false, Some(_)) => Some("Use the longer chat? [y/N] "),
-        _ => None,
-    }
+    serde_json::json!({"schema": "glyd-tune/1", "model": model, "setups": rows, "best": choice.best, "longer": choice.longer, "faster_but": choice.faster_but, "busy": choice.busy, "changes": choice.changes()})
 }
 
 #[cfg(test)]
@@ -689,18 +839,20 @@ mod tests {
     fn the_fastest_that_gives_up_nothing_is_offered() {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false))];
         let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), None, false);
-        assert_eq!(c, Choice { best: Some(1), longer: Some(2), busy: false });
-        assert!(c.changes() && question(&c) == Some("Use the first one? [Y/n/2] "));
-        assert_eq!(["\n", "Y\n", "2\n", "n\n", "what?"].map(|l| answer(l, &c)), [Some(1), Some(1), Some(2), None, None]);
+        assert_eq!(c, Choice { best: Some(1), longer: Some(2), ..Choice::default() });
+        assert!(c.changes() && question(&c).as_deref() == Some("Use 1? [Y/n/2] "));
+        assert_eq!(["\n", "Y\n", "1", "2\n", "3", "0", "n\n", "what?"].map(|l| answer(l, &c)), [Some(1), Some(1), Some(1), Some(2), None, None, None, None]);
         assert_eq!(keys(&all[1], &all[0]), [("level", "wren".to_string()), ("context", "17280".into()), ("no_draft", "false".into())]);
         let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c);
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
         // (what is in use is the fastest: nothing to change)
         let slower = choose(&all, &speeds(&[118.0, 96.0, 97.0]), None, false);
-        assert_eq!((slower.best, question(&slower)), (Some(0), Some("Use the longer chat? [y/N] ")));
-        assert_eq!(["\n", "y", "n"].map(|l| answer(l, &slower)), [None, Some(2), None]);
+        assert_eq!((slower.best, question(&slower).as_deref()), (Some(0), Some("Use one of them all the same? [N/1] ")));
+        assert_eq!(["\n", "y", "1", "n"].map(|l| answer(l, &slower)), [None, Some(2), Some(2), None]);
         let c = choose(&all[..2], &speeds(&[118.0, 96.0]), None, false);
         assert!(c.best == Some(0) && !c.changes() && question(&c).is_none());
+        let t = text(&all[..2], &speeds(&[118.0, 96.0]), For::Chat, &c);
+        assert_eq!(t, "What you have now is already the best of the 2 tried.\n  now   118 tokens a second   drafting off\n");
     }
 
     /// Rule 1: other weights are never offered, however fast.
@@ -712,7 +864,9 @@ mod tests {
         let came = speeds(&[96.0, 300.0, 200.0]);
         let c = choose(&all, &came, None, false);
         assert_eq!((c.best, c.longer), (Some(0), None));
-        assert_eq!(text(&all, &came, For::Chat, None, &c).matches("Other weights, another quality:").count(), 2);
+        let t = text(&all, &came, For::Chat, &c);
+        let apart = t.split_once("Another quality (other weights):\n").unwrap().1;
+        assert!(apart.lines().count() == 2 && apart.contains("hummingbird") && apart.contains("wren (the head at 4 bits)") && question(&c).is_none(), "{t}");
     }
 
     /// Rule 2: neither the chat length that the person set nor 16,384 tokens that the setup in use has are given up for speed, nor places for people.
@@ -722,7 +876,10 @@ mod tests {
         let came = speeds(&[96.0, 118.0, 200.0]);
         assert_eq!(choose(&all, &came, None, false).best, Some(1), "16,384 is enough");
         assert_eq!(choose(&all, &came, Some(17_280), false).best, Some(0), "17,280 was set");
-        assert!(text(&all, &came, For::Chat, None, &choose(&all, &came, None, false)).contains("Shorter chat:"));
+        // (what is faster and gives something up has a number too, below the rest)
+        let c = choose(&all, &came, None, false);
+        assert_eq!((c.faster_but.clone(), question(&c).as_deref(), answer("2", &c)), (vec![2], Some("Use 1? [Y/n/2] "), Some(2)));
+        assert!(text(&all, &came, For::Chat, &c).contains("Faster, but:\n  2     200 tokens a second   drafting on, shorter chat (12,288)\n"));
         // (one that has less now keeps what it has)
         let small = [cand(held(8_192, false)), cand(held(4_096, true)), cand(held(8_192, true))];
         assert_eq!(choose(&small, &speeds(&[50.0, 200.0, 60.0]), None, false).best, Some(2));
@@ -750,13 +907,13 @@ mod tests {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false))];
         let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), None, true);
         assert!(!c.changes() && question(&c).is_none());
-        assert!(text(&all, &speeds(&[96.0, 118.0, 97.0]), For::Chat, None, &c).contains("nothing is offered"));
+        assert!(text(&all, &speeds(&[96.0, 118.0, 97.0]), For::Chat, &c).contains("nothing is offered"));
         let mut came = speeds(&[96.0, 118.0, 97.0]);
         came[1] = Came::Failed("the graphics card ran out of memory".into());
         let c = choose(&all, &came, None, false);
         assert_eq!(c.best, Some(2));
-        let t = text(&all, &came, For::Chat, None, &c);
-        assert!(t.contains("Did not run:") && t.contains("ran out of memory"), "{t}");
+        let t = text(&all, &came, For::Chat, &c);
+        assert!(t.contains("Did not run: drafting on: the graphics card ran out of memory"), "{t}");
         came[0] = Came::Failed("it stopped".into());
         assert_eq!(choose(&all, &came, None, false).best, Some(2));
         assert_eq!(choose(&all, &[Came::Failed("a".into()), Came::Speeds(vec![]), Came::Speeds(vec![0.0])], None, false).best, None);
@@ -816,6 +973,66 @@ mod tests {
         assert!(run(&all, 600.0, &mut Fake { busy_at: Some(4), ..fake() }, &mut |_| {}).1);
     }
 
+    /// A setup that is clearly behind one that gives up no more than it does is not started again; a longer chat that is slower is no such one, nor is one that is near.
+    #[test]
+    fn what_is_clearly_behind_is_not_asked_twice() {
+        let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false))];
+        let came = [Came::Speeds(vec![96.0]), Came::Speeds(vec![118.0]), Came::Speeds(vec![90.0])];
+        assert_eq!([0, 1, 2].map(|i| behind(i, &all, &came)), [true, false, false]);
+        assert!(!behind(0, &all, &[Came::Speeds(vec![109.0]), Came::Speeds(vec![118.0]), Came::Speeds(vec![90.0])]));
+        assert!(!behind(0, &all, &[Came::Speeds(vec![96.0]), Came::Failed("x".into()), Came::Speeds(vec![90.0])]));
+        // (a server of 96 is not started a second time beside one of 200)
+        struct Two(Vec<usize>);
+        impl Bench for Two {
+            fn busy(&mut self) -> bool {
+                false
+            }
+            fn serve(&mut self, c: &Candidate) -> Result<(), String> {
+                self.0.push(if c.held.drafts { 200 } else { 96 });
+                Ok(())
+            }
+            fn visit(&mut self, _: bool) -> Result<f64, String> {
+                Ok(self.0[self.0.len() - 1] as f64)
+            }
+            fn clock(&self) -> f64 {
+                0.0
+            }
+        }
+        let mut b = Two(vec![]);
+        let (came, _) = run(&all[..2], 600.0, &mut b, &mut |_| {});
+        assert_eq!((b.0, came), (vec![96, 200], vec![Came::Speeds(vec![96.0]), Came::Speeds(vec![200.0; 2])]));
+    }
+
+    /// A setup's server has what restricts the person's and what its speed hangs on, by the flags' own names, and nothing of who may reach it.
+    #[test]
+    fn a_setups_server_is_given_what_restricts_it() {
+        for name in PASSED {
+            assert!(
+                crate::cmdtable::FLAGS.iter().any(|f| f.name == *name) && crate::cmdtable::cmd("serve").unwrap().takes(name),
+                "--{name} is no flag of glyd serve"
+            );
+        }
+        let env = |k: &str| (k == "GLYD_OFFLINE").then(|| "1".to_string());
+        let toml = "[global]\nallowed_media_domains = \"a.example\"\nhost = \"0.0.0.0\"\ninsecure_no_auth = true\nenable_log_requests = true\n\
+                    [model.\"a/x\"]\ndevices = \"1\"\ntemperature = 0.6\nkv_file_dir = \"/k\"\n";
+        let file = crate::config::File::parse(toml, std::path::Path::new("/c/config.toml")).unwrap();
+        let serve = crate::args::Args::from(["serve", "a/x"].map(String::from));
+        let merged = crate::config::resolve_with(&serve, file, &env, &|m| (m.to_string(), None)).map(|r| r.args).unwrap_or_else(|e| panic!("{e}"));
+        let mut of = passed(&merged);
+        of.sort();
+        let want = [("allowed-media-domains", "a.example"), ("devices", "1"), ("offline", ""), ("temperature", "0.6")];
+        assert_eq!(of.iter().map(|(k, v)| (k.as_str(), v.as_deref().unwrap_or(""))).collect::<Vec<_>>(), want);
+    }
+
+    /// What is written is noted with what was there before, and `--undo`'s values are the file's own.
+    #[test]
+    fn what_the_file_had_is_known() {
+        let p = std::path::Path::new("/c/config.toml");
+        let f = crate::config::File::parse("[model.\"a/x\"]\nlevel = \"wren\"\nno_draft = true\ncontext = 8192\n", p).unwrap();
+        assert_eq!(["level", "no_draft", "context", "users"].map(|k| had(&f, "a/x", k)), [Some("wren".into()), Some("true".into()), Some("8192".into()), None]);
+        assert_eq!(had(&f, "a/y", "level"), None);
+    }
+
     #[test]
     fn what_there_is_no_time_for_is_left_out_and_said() {
         // (three setups take 5 starts and 6 visits, 80 s; two take 3 and 4, 50 s)
@@ -831,10 +1048,17 @@ mod tests {
     fn what_a_person_reads() {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false)), cand(Held { whole: false, ..held(12_288, true) })];
         let came = speeds(&[96.0, 118.0, 97.0, 130.0]);
-        let t = text(&all, &came, For::Chat, None, &choose(&all, &came, None, false));
-        println!("{}\n{t}{}", before(4, "RTX 4090", 3.4), question(&choose(&all, &came, None, false)).unwrap());
-        assert!(t.starts_with("  Best at the same quality:     drafting on, chat length 17,280, all of it on the graphics card"), "{t}");
-        assert!(t.contains("118 tokens a second (now: 96)\n  Longer chat:") && t.contains("What you have now:") && t.contains("Shorter chat:"), "{t}");
+        let c = choose(&all, &came, None, false);
+        let t = text(&all, &came, For::Chat, &c);
+        println!("{}\n{t}{}", before(4, "RTX 4090", 3.4), question(&c).unwrap());
+        assert_eq!(
+            t,
+            "  1     118 tokens a second   drafting on                                                                 best at the same quality\n\
+             \x20 2      97 tokens a second   drafting off, longer chat (31,040)\n\
+             \x20 now    96 tokens a second   drafting off, chat length 17,280\n\
+             Faster, but:\n\
+             \x20 3     130 tokens a second   drafting on, shorter chat (12,288), a part of it in the computer's memory\n"
+        );
         assert_eq!(before(4, "RTX 4090", 3.4), "Trying 4 setups on your RTX 4090, about 4 minutes. Ctrl-C stops and changes nothing.");
         assert!(before(1, "x", 0.3).contains("less than a minute") && before(1, "x", 1.0).contains(", about a minute."));
         assert_eq!([thousands(999), thousands(4096), thousands(1_048_576)], ["999", "4,096", "1,048,576"]);

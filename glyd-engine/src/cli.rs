@@ -3491,6 +3491,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     // (served, the users it holds are said once its step is made: `serve_lossy`)
     let distinct = used.iter().map(|g| g.ordinal).collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct > 1 { format!("{distinct} GPUs") } else { format!("the {}", used.first().map_or(gpu.name.as_str(), |g| g.name.as_str())) };
+    crate::plan::note_start(t0.elapsed().as_secs_f64());
     let line = format!(
         "Ready in {}: {name} on {on}, {}, {} tokens of context{}.",
         fmt_time(t0.elapsed().as_secs_f64()),
@@ -4763,6 +4764,7 @@ fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, words: Words, r: &Read
     let mut defaults = sampler::generation_defaults(dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
+    crate::plan::note_start(r.t0.elapsed().as_secs_f64());
     let line = format!(
         "Ready in {}: {name} on {}, {} of weights, {} tokens of context{}.",
         fmt_time(r.t0.elapsed().as_secs_f64()),

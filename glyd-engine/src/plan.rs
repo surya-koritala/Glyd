@@ -3786,6 +3786,19 @@ pub fn recall_in(root: &std::path::Path, model: &str, level: &str, gpu: &str) ->
     serde_json::from_str(&std::fs::read_to_string(memo_file(root, model, level, gpu)).ok()?).ok()
 }
 
+/// How long the start took that has just ended, kept with the plan that loaded (`watch_in`'s), for `glyd tune` to say how long its starts will take.
+pub fn note_start(seconds: f64) {
+    let Some(file) = WATCH.lock().ok().and_then(|g| g.as_ref().map(|w| w.file.clone())) else { return };
+    let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
+    v["start_s"] = serde_json::json!((seconds * 10.0).round() / 10.0);
+    let _ = std::fs::write(&file, v.to_string());
+}
+
+/// How long the last start of `model` at `level` on the GPU `gpu` took here, in seconds (`note_start`).
+pub fn last_start(model: &str, level: &str, gpu: &str) -> Option<f64> {
+    recall_in(&crate::store::cache_root(), model, level, gpu)?["start_s"].as_f64()
+}
+
 /// The bytes of a GPU's free memory to plan as already taken, from what the last load of `model` at `level` on `gpu` took beyond its plan (`LoadPlan::report`'s
 /// `gpu_used_bytes` over `planned_gpu_used_bytes`): the planner's calibration on this machine, at most 1 GiB (a load that took far more met another program
 /// at the same time) and none where the load said nothing of the GPU's memory.
