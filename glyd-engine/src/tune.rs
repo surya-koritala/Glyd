@@ -895,8 +895,11 @@ fn write_down(
     if std::fs::read_to_string(path).ok().as_deref() != then {
         return Err("Your settings file changed meanwhile; nothing was written. Run it again.".into());
     }
+    // (one change, made of the text that was read at the start)
+    let all: Vec<(&str, Option<&str>)> = mine.iter().map(|(key, value)| (*key, Some(value.as_str()))).collect();
+    let made = crate::config::changed_from(path, then.unwrap_or_default().to_string(), Some(section), &all)?;
     keep()?;
-    mine.iter().try_for_each(|(key, value)| crate::config::set_in(path, Some(section), key, Some(value), by))
+    made.write(by)
 }
 
 /// Set where the background service runs it for a screen (src/service/trying.rs): with `--json`, the person's choice then comes as a line on the input, after the choices went out. Its
@@ -1021,9 +1024,11 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
             (i, keys(&all[i], &all[0], alone.as_ref()))
         })
         .collect();
+    // (the section that is the model's already, else one by the name it was given)
+    let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
     let words = text(all, &came, to, &choice);
     if a.has("json") {
-        println!("{}", json(&given, all, &came, set, &choice, &lists, &words));
+        println!("{}", json(&given, all, &came, set, &choice, (&section, &lists), &words));
     } else {
         print!("{words}");
     }
@@ -1050,8 +1055,6 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let Some(path) = path else {
         return Err(Refusal::new("the config file is none (--config, GLYD_CONFIG): there is none to write", "Leave it out, or name a file"));
     };
-    // (the section that is the model's already, else one by the name it was given)
-    let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
     let record = Record {
         model: given.clone(),
         file: path.clone(),
@@ -1072,8 +1075,16 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
 }
 
 /// `--json`: every setup with what it holds, its rounds and what it gives up, and what is offered.
-/// `lists`: what each choice sets. `words`: what came of it for a person (`text`).
-fn json(model: &str, all: &[Candidate], came: &[Came], set: Option<usize>, choice: &Choice, lists: &[(usize, Keys)], words: &str) -> serde_json::Value {
+/// `section`, `lists`: where each choice writes and what it sets. `words`: what came of it for a person (`text`).
+fn json(
+    model: &str,
+    all: &[Candidate],
+    came: &[Came],
+    set: Option<usize>,
+    choice: &Choice,
+    (section, lists): (&str, &[(usize, Keys)]),
+    words: &str,
+) -> serde_json::Value {
     let choices: Vec<serde_json::Value> = (lists.iter().enumerate())
         .map(|(n, (i, l))| {
             let sets = l.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
@@ -1096,7 +1107,7 @@ fn json(model: &str, all: &[Candidate], came: &[Came], set: Option<usize>, choic
             })
         })
         .collect();
-    serde_json::json!({"schema": "glyd-tune/1", "model": model, "text": words, "choices": choices, "setups": rows, "best": choice.best, "longer": choice.longer, "faster_but": choice.faster_but, "busy": choice.busy, "changes": choice.changes()})
+    serde_json::json!({"schema": "glyd-tune/1", "model": model, "text": words, "section": section, "choices": choices, "setups": rows, "best": choice.best, "longer": choice.longer, "faster_but": choice.faster_but, "busy": choice.busy, "changes": choice.changes()})
 }
 
 #[cfg(test)]
@@ -1186,7 +1197,7 @@ mod tests {
         // (what loads by itself is not written, and so is not held there from then on)
         assert_eq!(keys(&all[1], &all[0], Some(&all[1].held)), std::slice::from_ref(&no_draft));
         assert_eq!(keys(&all[1], &all[0], Some(&held(9_216, true))), [("context", "17280".into()), no_draft]);
-        let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c, &[(1, vec![("no_draft", "false".into())])], "words");
+        let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c, ("a/x", &[(1, vec![("no_draft", "false".into())])]), "words");
         assert!(
             j["text"] == "words" && j["choices"][0]["label"] == "Use 1: drafting on (sets no_draft = false)" && j["choices"][0]["sets"][0][0] == "no_draft",
             "{j}"

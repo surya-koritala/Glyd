@@ -75,6 +75,17 @@ impl Trying {
         json!({"object": "glyd.settings.try", "model": self.model, "running": false, "found": true, "words": [found["text"]], "choices": choices})
     }
 
+    /// The text of the settings file at `place` once the choice `n` is written into `text`.
+    fn would_write(&self, n: u64, place: &Path, text: String) -> Result<String, String> {
+        let found = self.found().unwrap_or_default();
+        let none = || "there is no such choice".to_string();
+        let choice = found["choices"].as_array().into_iter().flatten().find(|c| c["n"] == n).ok_or_else(none)?;
+        let sets: Option<Vec<(&str, Option<&str>)>> =
+            choice["sets"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|s| Some((s[0].as_str()?, Some(s[1].as_str()?)))).collect();
+        let made = crate::config::changed_from(place, text, found["section"].as_str(), &sets.ok_or_else(none)?)?;
+        Ok(made.texts().1.to_string())
+    }
+
     /// The person's choice `n`: written by `glyd tune`, whose words come back. Err: why nothing was.
     fn take(&mut self, n: u64) -> Result<String, String> {
         let there = self.found().is_some_and(|f| f["choices"].as_array().into_iter().flatten().any(|c| c["n"] == n));
@@ -126,11 +137,12 @@ impl Server {
             (Value::String(s), Some(t)) => {
                 let n = s.parse::<u64>().map_err(|_| no(400, "\"answer\": a choice's number, or stop"))?;
                 let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
-                self.the_file_is_known(v)?;
+                let (text, kept) = self.the_file_is_known(v)?;
+                let place = self.models().place.clone().unwrap_or_default();
+                let wrote = t.would_write(n, &place, text)?;
                 let words = t.take(n);
                 *held = None;
-                let words = words?;
-                self.read_again(v, &words)
+                self.read_again(v, &words?, &wrote, kept)
             }
             _ => Err(no(409, "nothing is being tried")),
         }

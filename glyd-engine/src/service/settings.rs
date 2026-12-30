@@ -769,11 +769,12 @@ impl Server {
         Ok(json!({"object": "glyd.settings.loaded", "words": format!("{} is loaded.", spec.name)}))
     }
 
-    /// That the settings file is as the screen's window knows it (`known`).
-    pub(super) fn the_file_is_known(&self, v: &Value) -> Result<(), No> {
+    /// That the settings file is as the screen's window knows it: its text, and whether that window holds the file (`known`).
+    pub(super) fn the_file_is_known(&self, v: &Value) -> Result<(String, bool), No> {
         let models = self.models();
         let text = models.place.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        known(v, &models, &text).map(|_| ())
+        let held = known(v, &models, &text)?;
+        Ok((text, held))
     }
 
     /// The chat length and the requests at once that `spec`'s model is loaded with here, where nothing sets them.
@@ -784,11 +785,15 @@ impl Server {
         json!({"context": context, "users": users})
     }
 
-    /// The settings file read again after `glyd tune` wrote to it at the person's word, whose words are `words`: it holds from the next load on.
-    pub(super) fn read_again(&self, v: &Value, words: &str) -> Result<Value, No> {
+    /// The settings file as `glyd tune` wrote it at the person's word, whose words are `words`: it holds from the next load on. `wrote`: the text it was to write, of the one that the
+    /// person knows; where the file has another, nothing of it is taken, and their window shows them what is new. `held`: their window holds the file.
+    pub(super) fn read_again(&self, v: &Value, words: &str, wrote: &str, held: bool) -> Result<Value, No> {
         let old = self.models();
         let place = old.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let text = std::fs::read_to_string(&place).map_err(|e| format!("{}: {e}", crate::os::tilde(&place)))?;
+        if text != wrote {
+            return Err(No::new(409, "Your settings file has another change beside your choice: say first whether to keep it. It holds once you have."));
+        }
         let mut new = old.with_file(crate::config::File::parse(&text, &place)?);
         if new.agent {
             new.for_an_agent();
@@ -799,7 +804,6 @@ impl Server {
         self.pool.take_settings(&|key| models.own(key, &ident), None);
         let name = v["model"].as_str().unwrap_or("");
         self.pool.events.emit("settings", "tune", name, json!({}));
-        let held = v["of"].is_string();
         Ok(json!({"object": "glyd.settings.saved", "file": held.then_some(text), "again": true, "words": words}))
     }
 
@@ -1241,17 +1245,18 @@ mod tests {
         let (code, v) = told(json!({"do": "try", "model": "a/x", "begin": true}));
         assert!(code == 409 && why(&v).contains("at work"), "{v}");
         sv.pool.release(reply);
-        let stand_in = || {
+        // (`more`: what another program puts into the file meanwhile)
+        let stand_in = |more: &str| {
             let mut c = std::process::Command::new("sh");
-            let run = r#"echo '{"text": "found", "choices": [{"n": 1, "label": "drafting on"}]}'; read n; printf '[model."a/x"]\nno_draft = false\n' > "$1"; echo "Written for a/x""#;
-            c.args(["-c", run, "sh"]).arg(kept.file());
+            let run = r#"echo '{"text": "found", "section": "a/x", "choices": [{"n": 1, "label": "drafting on", "sets": [["no_draft", "false"]]}]}'; read n; printf '[model."a/x"]\nno_draft = false\n%s' "$2" > "$1"; echo "Written for a/x""#;
+            c.args(["-c", run, "sh"]).arg(kept.file()).arg(more);
             *sv.trying.lock().unwrap() = Some(super::super::trying::Trying::start("a/x", c).unwrap());
             (0..200).find(|_| {
                 std::thread::sleep(Duration::from_millis(20));
                 told(json!({"do": "try", "model": "a/x"})).1["found"] == true
             })
         };
-        assert!(stand_in().is_some());
+        assert!(stand_in("").is_some());
         let of = kept.file().display().to_string();
         let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": "another"}));
         assert!(code == 409 && why(&v).contains("not answered for"), "{v}");
@@ -1266,8 +1271,21 @@ mod tests {
         assert!(kept.text().contains("false"));
         let (value, _) = stands(&sv.models(), "a/x", ROWS.iter().find(|r| r.key == "no_draft").unwrap(), None);
         assert_eq!(value.as_deref(), Some("false"));
+        // (a window that names a file it does not hold is told nothing of this one)
+        std::fs::write(kept.file(), "[model.\"a/x\"]\nno_draft = true\n").unwrap();
+        assert!(stand_in("").is_some());
+        let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": "/another/config.toml", "known": "another"}));
+        assert_eq!((code, &v["file"]), (200, &Value::Null), "{v}");
+        // (a change by another program while it ran is not taken along with the choice)
+        std::fs::write(kept.file(), "[model.\"a/x\"]\nno_draft = true\n").unwrap();
+        assert!(stand_in("temperature = 1.5\n").is_some());
+        let known = crate::own_settings::sum_of(&kept.text());
+        let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": known}));
+        assert!(code == 409 && why(&v).contains("another change beside your choice"), "{v}");
+        let row = |key: &str| ROWS.iter().find(|r| r.key == key).unwrap();
+        assert_eq!(stands(&sv.models(), "a/x", row("temperature"), None).0, None);
         // (stopped, nothing is there to answer)
-        assert!(stand_in().is_some());
+        assert!(stand_in("").is_some());
         assert_eq!(told(json!({"do": "try", "model": "a/x", "answer": "stop"})).1["stopped"], true);
         assert_eq!(told(json!({"do": "try", "model": "a/x", "answer": "1"})).0, 409);
     }

@@ -620,20 +620,29 @@ pub struct Changed {
 
 /// `key` of `[global]`, or of `model`'s own section, in the config file at `path` set to `value`, or taken out (None).
 pub fn changed(path: &Path, model: Option<&str>, key: &str, value: Option<&str>) -> Result<Changed, String> {
-    let key = key.replace('-', "_");
     // (a link to the file stays a link)
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let old = match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         r => r.map_err(|e| format!("the config file {}: {e}", path.display()))?,
     };
-    let new = match value {
-        None => with_key(&old, model, &key, None, &path)?,
-        Some(v) => {
-            let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_key(&old, model, &key, Some(v), &path)).collect();
-            tried.iter().find_map(|r| r.clone().ok()).map_or_else(|| tried[0].clone(), Ok)?
-        }
-    };
+    changed_from(&path, old, model, &[(key, value)])
+}
+
+/// The file at `path` with each of `all` changed in its text `old` (`changed`): one change of the file, whatever it has by now.
+pub fn changed_from(path: &Path, old: String, model: Option<&str>, all: &[(&str, Option<&str>)]) -> Result<Changed, String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut new = old.clone();
+    for (key, value) in all {
+        let key = key.replace('-', "_");
+        new = match value {
+            None => with_key(&new, model, &key, None, &path)?,
+            Some(v) => {
+                let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_key(&new, model, &key, Some(v), &path)).collect();
+                tried.iter().find_map(|r| r.clone().ok()).map_or_else(|| tried[0].clone(), Ok)?
+            }
+        };
+    }
     let file = File::parse(&new, &path)?;
     Ok(Changed { path, old, new, file })
 }
