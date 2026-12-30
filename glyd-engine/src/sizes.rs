@@ -130,7 +130,15 @@ impl Table {
             .flat_map(|f| f.tensors.iter().map(|(name, t)| Row { name: name.clone(), dtype: t.dtype.clone(), shape: t.shape.clone(), bytes: t.bytes }))
             .collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Table { rows })
+        let mut table = Table { rows };
+        // (the tables of a GGUF read in place are read by rows in the file, at its bytes)
+        if crate::gguf_served::in_place(dir) {
+            let config = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
+            crate::dynamic::tables::as_stored(&mut table, &config, &|n| {
+                crate::gguf_served::rows_at(&dir.join(crate::gguf_served::WEIGHTS), n).map(|r| r.bytes)
+            });
+        }
+        Ok(table)
     }
 
     /// A GGUF file's tensors (its header's table) as the release's tensors they are (`gguf_arch::plan`: the Hugging Face names the engine loads, the shapes

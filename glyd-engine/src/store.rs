@@ -687,10 +687,15 @@ fn save_experts_in(
     };
     ui.borrow_mut().line(&match earlier {
         true => format!(
-            "The packed copy of {name}'s experts was made by an earlier glyd, whose codes are further from the release's weights: packing them again for this GPU ({level}), once: {}",
+            "The packed copy of {name}'s experts was made by an earlier glyd, whose codes are further from the release's weights: packing them again for this GPU ({level}, about {} on the disk), once: {}",
+            gb(expect),
             crate::os::tilde(&dir)
         ),
-        false => format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)),
+        false => format!(
+            "Packing {name}'s experts for this GPU ({level}, about {} on the disk), once; every later start reads them from there: {}",
+            gb(expect),
+            crate::os::tilde(&dir)
+        ),
     });
     remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));

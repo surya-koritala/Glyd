@@ -1247,9 +1247,11 @@ fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(Strin
     for (l, c) in local.iter().zip(copies) {
         let lic = l.license.as_ref().map_or("-", |x| x.said());
         out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), repo_col(&l.repo, lic)));
-        // (a 16-bit copy decoded from its GGUF file or its quantized weights, which a run reads: by its place in the engine's cache)
+        // (a 16-bit copy decoded from its quantized weights or, by an earlier Glyd, its GGUF file, which a run reads; a GGUF's small files, whose weights are read in the GGUF: by its place in the
+        // engine's cache)
         for (p, n) in c {
-            out.push(format!("{:<w$}  {:<lw$}  {:>10}    {}", "", "decoded", size(*n), copy_name(root, p)));
+            let what = if crate::gguf_served::in_place(p) { "in place" } else { "decoded" };
+            out.push(format!("{:<w$}  {:<lw$}  {:>10}    {}", "", what, size(*n), copy_name(root, p)));
         }
     }
     for (n, r) in missing {

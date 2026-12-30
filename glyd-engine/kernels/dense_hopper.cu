@@ -19,10 +19,15 @@
 namespace dh {
 // A box of a block's shared memory, row behind row, to its place in a matrix by one tensor copy (src/device.rs `tensor_map_out`): what lies past the matrix is not written. The copy is on its way when this returns; `out_is_read` waits until the
 // box may be written again.
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void copy_out(const CUtensorMap*, uint32_t, int, int) {}  // (an AMD GPU never runs this file's kernels)
+__device__ __forceinline__ void out_is_read() {}
+#else
 __device__ __forceinline__ void copy_out(const CUtensorMap* map, uint32_t from, int col, int row) {
     asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];\ncp.async.bulk.commit_group;\n" ::"l"((uint64_t)map), "r"(from), "r"(col), "r"(row) : "memory");
 }
 __device__ __forceinline__ void out_is_read() { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+#endif
 
 // ROWS rows of x by WG * 128 outputs a block (WG warpgroups multiply, two row blocks of 64 outputs each), CL blocks a cluster side by side along the outputs, at most MOST stages in shared memory. EXACT: the layout whose
 // scales have twelve bits of their own form (glib::Int4H); else a scale is a bf16 (glib::Int4, Int5 and Int6, by BITS).

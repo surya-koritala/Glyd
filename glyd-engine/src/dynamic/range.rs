@@ -672,6 +672,8 @@ impl Files {
 /// `GLYD_RANGE_EVERY_FILE=1` (a cluster's `--verify-files`): every file.
 fn files_of(dir: &Path, m: &ModelConfig, (a, b): (usize, usize), nl: usize) -> Result<Files> {
     use std::collections::{BTreeMap, BTreeSet};
+    // (each machine of a cluster reads and verifies the weight files themselves: a GGUF's are written first)
+    crate::gguf_served::whole(dir, "a cluster", &|l| eprintln!("{l}")).map_err(|e| Error(e.what))?;
     let mut on_disk: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| Error(format!("{}: {e}", dir.display())))?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())

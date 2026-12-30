@@ -89,8 +89,10 @@ file is read where it is an embedding model (`attention.causal` false); Ministra
 
 Dory's GGUF runs its recurrent loops as many times as the file says (its maker's file says 4, the release's config 2), as llama.cpp does.
 
-A Qwen 4 GGUF's n-gram table is split back into the release's 128 shards and its hash constants are read from the metadata; the file's draft
-layer is not run (the model runs without its own drafter), and its vision tower is a file of its own that is not read.
+A Qwen 4 GGUF's n-gram table is split back into the release's 128 shards and its hash constants are read from the metadata. Its draft layer, the
+block after the model's last, is read as the release's own draft head and guesses where that one does: at every level but penguin, and where
+the plan has room for it. A separate `mtp-` file holds the same layer again and is not needed. Its vision tower is a file of its own that is
+not read. A copy that an earlier version of Glyd made of such a file has no draft layer, so it is made again once.
 
 An Inkling 2 GGUF holds the floats the converter decoded from the release's FP8 and FP4 experts (in a BF16 file each rounded to bf16), so it runs as
 a bf16 copy of the release does; its draft layers and its vision tower are not in the file.
@@ -167,13 +169,15 @@ rounded to the nearest. What that means:
   does not bring the release's weights back, and no command calls such a model lossless. `run`, `serve` and `fit` say so in a line when
   they read the file, `fit`'s quality lines and `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless`) say it again, and `glyd ls` lists a
   repo of GGUF files as `gguf` with its files' quantizations.
-- Memory and speed are a 16-bit model's at the level it runs at, not the file's: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
-  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. The first run decodes the file into a
-  directory of the cache (`$GLYD_CACHE/gguf/`, 2 bytes a weight), and later runs find it there; `glyd pull REPO:Q4_K_M` (or
-  `glyd pull REPO`, the file a run takes) downloads the file and decodes it there at once, as that first run does. `glyd ls` shows that copy under its
-  repo, and `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your own, which stays) takes it
-  out with its packed copies. The copy records its repo, so `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too;
-  `glyd ls` lists what is left of models that are not downloaded under the name `glyd rm` takes.
+- Memory and speed go by the level it runs at, not by the file's size: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
+  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. An n-gram table in the computer's memory is the file's size, its rows
+  decoded as they are used.
+- No copy of the weights is written: they are decoded from the file as they are loaded, on every start, and the file has to stay where it is. A
+  folder of the cache (`$GLYD_CACHE/gguf/`) has the model's config and tokenizer, a few megabytes. `glyd pull REPO:Q4_K_M` (or `glyd pull REPO`,
+  the file a run takes) downloads the file. `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your
+  own, which stays) takes that folder out with the model's packed copies. Only a cluster still has the 16-bit weights written first, 2 bytes a weight:
+  the size is said, and a disk without the room is refused before anything is written.
+- An earlier Glyd wrote such a 16-bit copy of every file. One that is there is still read; `glyd ls` shows it as `decoded`, and `glyd rm` gives its room back.
 - A file with a type that is not decoded (the ternary ones, NVFP4) is refused, naming the
   types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
