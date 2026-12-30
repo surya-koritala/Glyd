@@ -2576,7 +2576,7 @@ pub struct Dyn {
     /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
     planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
-    split_rows: usize,
+    pub(crate) split_rows: usize,
     pub bytes: usize,
     /// `--prof` (and GLYD_PROF=1, src/dynamic/prof.rs): an event after each stage of an eager pass (`prof_take`); the step graph's own (`gmarks`), captured with it
     /// where it was captured with these on, recorded by each replay. The events of eager passes taken are kept for the next (`spare`).
