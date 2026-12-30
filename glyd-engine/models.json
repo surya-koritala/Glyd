@@ -14,6 +14,14 @@
         {
           "size": "31b", "repo": "google/gemma-4-31B-it", "released": "2026-03-11",
           "license": "apache-2.0", "gated": false, "measured": null
+        },
+        {
+          "size": "e4b", "repo": "google/gemma-4-E4B-it", "released": "2026-03-02",
+          "license": "apache-2.0", "gated": false, "measured": "benchmarks/gpu/l4-gemma4-e4b-e2b-2026-12-30"
+        },
+        {
+          "size": "e2b", "repo": "google/gemma-4-E2B-it", "released": "2026-03-02",
+          "license": "apache-2.0", "gated": false, "measured": "benchmarks/gpu/l4-gemma4-e4b-e2b-2026-12-30"
         }
       ]
     },

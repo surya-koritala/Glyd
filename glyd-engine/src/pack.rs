@@ -963,6 +963,11 @@ pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>,
     run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan, None, None)
 }
 
+/// `run_of` with the model's parts at the levels `table` gives them, where the plan has them at others than the family's (`LoadPlan::rest`).
+pub fn run_by_table(source: &Source, config: &ModelConfig, out: &Path, threads: usize, layout: Layout, table: Option<Parts>) -> Result<()> {
+    run_by(source, Some(config), None, out, threads, layout, true, &|plan| plan, None, table)
+}
+
 /// The bytes a save of the release in `dir` at the block level `level` by its plan `plan` writes for its packs and the tensors it keeps, and the release's files it takes over whole with their bytes.
 fn disk_of(dir: &Path, plan: &str, level: Layout) -> Result<(f64, Vec<std::path::PathBuf>, u64)> {
     let ck = io(Checkpoint::open(dir))?;
@@ -974,11 +979,11 @@ fn disk_of(dir: &Path, plan: &str, level: Layout) -> Result<(f64, Vec<std::path:
 
 /// What a save of the release in `dir` (config.json `c`) at the block level `level` takes on a disk, before one is asked for (`fit`'s note): the bytes it writes, and those of the release's
 /// files that a save on the release's own disk shares with it and one on another disk copies. None where the packer makes no such save.
-pub fn disk_bytes(dir: &Path, c: &ModelConfig, level: Layout) -> Option<(u64, u64)> {
+pub fn disk_bytes(dir: &Path, c: &ModelConfig, level: Layout, table: Option<Parts>) -> Option<(u64, u64)> {
     if !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
         return None;
     }
-    let plan = level_plan(dir, level, Some(c), None).ok()??;
+    let plan = level_plan_by(dir, level, Some(c), None, table).ok()??;
     let (own, files, whole) = disk_of(dir, &plan, level).ok()?;
     // (only a row that is packed where it is asked takes files over: any other save writes all it keeps)
     let link = saves_of(c).is_some_and(|s| s.asked) && !files.is_empty();
@@ -2365,7 +2370,7 @@ mod tests {
                             e["plan"] = Value::String(plan_digest(&format!("{case}-{word}"), &text));
                         }
                         // (what `fit` says beforehand that the save takes: its tensors' bytes)
-                        if let Some((own, _)) = config.as_ref().and_then(|c| disk_bytes(&model, c, layout)) {
+                        if let Some((own, _)) = config.as_ref().and_then(|c| disk_bytes(&model, c, layout, None)) {
                             let held: u64 = Checkpoint::open(&out).unwrap().files.iter().flat_map(|f| &f.tensors).map(|(_, t)| t.bytes).sum();
                             assert!(own.abs_diff(held) * 50 <= held, "{name}: {own} bytes said, {held} saved");
                         }

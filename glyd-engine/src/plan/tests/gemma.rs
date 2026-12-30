@@ -96,3 +96,38 @@ fn the_smallest_gemma4_sizes_fit_small_cards() {
     }
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/// At wren the attention and the embedding are at six bits where the GPU has the room for that beside the context, and at four where it has not; the plan says so, a larger GPU never has fewer
+/// of them at six.
+#[test]
+fn the_attention_and_the_embedding_are_at_six_bits_where_there_is_room() {
+    let (config, table) = recorded_release("gemma-4-E4B-it");
+    let dir = model_dir("gemma-e4b-parts", "gemma-4-E4B-it", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let (c, at) = (mc(&config), dir.to_str().unwrap());
+    let a = args(&["serve", at]);
+    let plan = |gib: u64| sizing::lossy_plan_over(&a, at, Layout::Int4, &c, None, gib << 30, "g", None, None, &[]);
+    let (mut six, mut four) = (0, 0);
+    for gib in 3..=24u64 {
+        let Ok(p) = plan(gib) else { continue };
+        assert!(p.gpu_total() <= gib << 30, "{}", p.text());
+        match p.rest {
+            Some(t) => {
+                use crate::parts::Part;
+                assert_eq!([Part::Attention, Part::Embedding, Part::Mlp].map(|x| t.at(x)), [Layout::Int6, Layout::Int6, Layout::Int4]);
+                six += 1;
+            }
+            None => {
+                assert_eq!(six, 0, "{gib} GiB has the room a smaller GPU had");
+                four += 1;
+            }
+        }
+    }
+    assert!(six > 10, "{six} at six bits, {four} at four");
+    // (`fit` says which parts, and the pack it names is of the same)
+    let f = fit_report(&crate::args::Args::from(["fit".to_string(), format!("{at}:wren"), "--machine".into(), "rtx4080s".into()]))
+        .unwrap_or_else(|r| panic!("{}", r.what));
+    assert!(f.text.contains("note: at this level the attention and the embedding in six bits, everything else in four bits"), "{}", f.text);
+    assert!(f.text.contains(" OUT --level wren --parts attention=kestrel,embedding=kestrel,rest=wren)"), "{}", f.text);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

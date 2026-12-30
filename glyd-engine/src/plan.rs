@@ -5416,13 +5416,21 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }
     // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
     let release = std::path::Path::new(model);
-    if let Some((level, (own, shared))) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|_| f.packed.is_none() && release.is_dir()).and_then(|lp| {
-        let bytes = crate::pack::disk_bytes(release, &*crate::cli::model_config(model).ok()?, lp.layout)?;
-        Some((lp.level, bytes))
-    }) {
+    if let Some((level, table, (own, shared))) =
+        p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|_| f.packed.is_none() && release.is_dir()).and_then(|lp| {
+            let bytes = crate::pack::disk_bytes(release, &*crate::cli::model_config(model).ok()?, lp.layout, lp.rest)?;
+            Some((lp.level, lp.rest, bytes))
+        })
+    {
         v["pack"] = serde_json::json!({"level": level, "disk_bytes": own, "shared_bytes": shared});
         let more = if shared > 0 { format!(", and {} more on another disk than the release's", gb(shared)) } else { String::new() };
-        s += &format!("note: a pack of it at {level} (glyd pack {} OUT --level {level}) takes {} on the disk{more}\n", levels::split_tag(&given).0, gb(own));
+        // (the table of its parts, where this GPU has the room for another than the family's: without it `glyd pack` makes the family's)
+        let parts = table.map_or(String::new(), |t| format!(" --parts {t}"));
+        s += &format!(
+            "note: a pack of it at {level} (glyd pack {} OUT --level {level}{parts}) takes {} on the disk{more}\n",
+            levels::split_tag(&given).0,
+            gb(own)
+        );
     }
     // (what the first start at the level writes by itself: the one copy of its routed experts, against the disk of this computer)
     let copy = p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|_| f.packed.is_none());
@@ -6817,8 +6825,8 @@ pub mod sizing {
     }
 
     /// The plan to load of `all`, those of the tables of `parts::steps` in their order, each with what it was made of: the first that is not short beside the last (`rest_is_short`), with the others that a person
-    /// may have by asking for their context (`LoadPlan::rest_else`). Where none of them loads, what refuses the last.
-    fn step_of<T>(all: Vec<(crate::parts::Parts, Done<(T, LoadPlan)>)>) -> Done<(T, LoadPlan)> {
+    /// may have by asking for their context (`LoadPlan::rest_else`). Where none of them loads, what refuses the last. `own`: the family's table, which the plan does not say (`LoadPlan::rest`).
+    fn step_of<T>(all: Vec<(crate::parts::Parts, Done<(T, LoadPlan)>)>, own: crate::parts::Parts) -> Done<(T, LoadPlan)> {
         let least = all.last().and_then(|(_, r)| r.as_ref().ok()).map(|(_, p)| p.clone());
         let taken = all.iter().position(|(_, r)| r.as_ref().is_ok_and(|(_, p)| least.as_ref().is_none_or(|l| p == l || !rest_is_short(p, l))));
         let at = taken.unwrap_or(all.len() - 1);
@@ -6840,7 +6848,16 @@ pub mod sizing {
         let whole_at = all.iter().filter_map(|(_, r)| r.as_ref().ok().and_then(|(_, o)| o.whole_at)).max();
         let (table, plan) = all.into_iter().nth(at).expect("a table");
         plan.map(|(x, p)| {
-            (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, rest_plain: plain, whole_at: whole_at.filter(|_| p.experts.is_some()), ..p })
+            (
+                x,
+                LoadPlan {
+                    rest: (!table.same_as(&own)).then_some(table),
+                    rest_else: others,
+                    rest_plain: plain,
+                    whole_at: whole_at.filter(|_| p.experts.is_some()),
+                    ..p
+                },
+            )
         })
     }
 
@@ -8360,8 +8377,17 @@ pub mod sizing {
         };
         // (a saved directory holds what it says)
         let own = packed.is_some() || crate::tune!("GLYD_ENGINE_PARTS").is_some();
-        let steps = c.family().filter(|_| !own).map_or(Vec::new(), |f| crate::parts::steps(f, layout));
-        let (lv, p) = if steps.is_empty() { planned(None)? } else { step_of(steps.into_iter().map(|t| (t, planned(Some(t)))).collect())? };
+        let by_token = || crate::runtime::describe::describe_config(c).is_ok_and(|d| d.desc.embed.per_layer.is_some_and(|p| p.own));
+        let by_token = layout == Layout::Int4 && by_token();
+        let steps = c.family().filter(|_| !own).map_or(Vec::new(), |f| crate::parts::steps(f, layout, by_token));
+        let (lv, p) = match steps.first() {
+            None => planned(None)?,
+            // (the family's own table, which a plan does not say: the first of its steps, or of a model with a table by token the last)
+            Some(&first) => {
+                let family = if by_token { crate::parts::Parts::of_config(c, layout) } else { first };
+                step_of(steps.into_iter().map(|t| (t, planned(Some(t)))).collect(), family)?
+            }
+        };
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
         let p = with_layered(p, lv.layered);
