@@ -1,0 +1,342 @@
+Web addresses: `fetch` in a script judges an address as the tool that reads a page does (files/: glyd-web.ts), and is sent to the computer it was judged by. A name that leads to the
+person's own network passes by a rule for that very site or a yes that was kept for it, and the question says where it leads.
+
+diff --git a/packages/core/src/codemode/fetch.ts b/packages/core/src/codemode/fetch.ts
+index de9abe77..490c8919 100644
+--- a/packages/core/src/codemode/fetch.ts
++++ b/packages/core/src/codemode/fetch.ts
+@@ -8,6 +8,7 @@ import path from "path"
+ import { Environment } from "../environment/index.js"
+ import { FileAccess } from "../file-access.js"
+ import { GlydParent } from "../glyd-parent.js"
++import { GlydWeb } from "../glyd-web.js"
+ import { Location } from "../location.js"
+ import { Permission } from "../permission.js"
+ import { Worktree } from "../worktree.js"
+@@ -82,40 +83,37 @@ const fetch = (input: string | URL, given: Init = {}) =>
+       : { ...given, body: yield* resolveBody(given.body) }
+     const execution = yield* CodeModeExecution.Service
+     const permission = yield* Permission.Service
+-    yield* ask(permission, url, {
+-      action: "webfetch",
+-      resources: [url],
+-      save: Permission.site(url),
++    // The same guard as the tool that reads a page: each address is judged before it is asked for, a redirect's too. A "manual"
++    // redirect returns the redirect response itself, as Bun's and Node's fetch do.
++    const guard = GlydWeb.guard({
++      names: yield* GlydWeb.Lookup,
+       metadata: display([input, init]),
+-      ...Permission.invocation(execution),
++      site: Permission.site,
++      timed: (work) => work,
++      ask: (asked) =>
++        ask(permission, asked.resources[0], { action: "webfetch", ...asked, ...Permission.invocation(execution) }),
++      refuse: (asked) =>
++        permission.assertNotDenied({ action: "webfetch", ...asked, ...Permission.invocation(execution) }),
+     })
+-    // Redirects are followed here so each new URL meets the same webfetch deny rules. A "manual"
+-    // redirect returns the redirect response itself, as Bun's and Node's fetch do.
+-    const check = (next: string) =>
+-      permission.assertNotDenied({
+-        action: "webfetch",
+-        resources: [next],
+-        metadata: { ...display([next, init]), redirectedFrom: url },
+-        ...Permission.invocation(execution),
+-      })
++    let step: GlydWeb.Step = yield* guard.begin(url)
+     const signal = AbortSignal.any([execution.signal, init.signal ?? AbortSignal.timeout(TIMEOUT_MS)])
+-    let target = url
++    let target = step.url.href
+     let request = init
+     for (let redirects = 0; ; redirects++) {
+       // Cancel an unlocked stream when fetch rejects before taking it (such as GET/HEAD with a body) so its fiber and
+       // underlying file handle close instead of leaking until GC.
+-      const response = yield* fileBody
++      const { response, answered } = yield* fileBody
+         ? Effect.acquireUseRelease(
+             fileBody.open(),
+             (body) =>
+               Effect.tryPromise({
+-                try: () => globalThis.fetch(target, { ...request, body, redirect: "manual", signal }),
++                try: () => sent(step, { ...request, body, redirect: "manual", signal }, false),
+                 catch: (error) => error,
+               }),
+             (body) => (body.locked ? Effect.void : Effect.tryPromise(() => body.cancel()).pipe(Effect.ignore)),
+           )
+         : Effect.tryPromise({
+-            try: () => globalThis.fetch(target, { ...request, redirect: "manual", signal }),
++            try: () => sent(step, { ...request, redirect: "manual", signal }, true),
+             catch: (error) => error,
+           })
+       const location = response.headers.get("location")
+@@ -126,19 +124,39 @@ const fetch = (input: string | URL, given: Init = {}) =>
+         return yield* Effect.fail(new TypeError(`fetch got a redirect from ${target} with redirect: "error".`))
+       if (redirects >= MAX_REDIRECTS)
+         return yield* Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
+-      const next = new URL(location, target)
+-      if (next.protocol !== "http:" && next.protocol !== "https:")
+-        return yield* Effect.fail(new Error(`fetch cannot follow a redirect to ${next.protocol} URLs.`))
+-      if (next.username || next.password)
+-        return yield* Effect.fail(new Error("fetch cannot follow a redirect with credentials in the URL."))
+-      next.hash = ""
+-      yield* check(next.href)
++      step = yield* guard.next(location, { ...step, answered })
++      const next = step.url
+       if (dropsBody(request.method, response.status)) fileBody = undefined
+       request = redirected(request, response.status, target, next)
+       target = next.href
+     }
+   })
+ 
++// Before a connection stands nothing has been sent, so the next address may be tried whatever the method is.
++const unconnected = /^(?:ConnectionRefused|FailedToOpenSocket|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EADDRNOTAVAIL)$/
++
++/** Sends `init` to the first of the addresses that `step` was judged by which answers. The response says the address by its name. `again`: the body can be sent a second time. */
++const sent = async (step: GlydWeb.Step, init: RequestInit, again: boolean) => {
++  const reads = !init.method || /^(?:GET|HEAD)$/i.test(init.method)
++  const tries = GlydWeb.tries(step)
++  for (const [index, to] of tries.entries())
++    try {
++      const headers = new Headers(init.headers)
++      if (to.host) headers.set("host", to.host)
++      const response = await globalThis.fetch(to.href, {
++        ...init,
++        ...(to.host && { headers }),
++        ...to.init,
++      } as RequestInit)
++      if (to.host) Object.defineProperty(response, "url", { value: step.url.href })
++      return { response, answered: to.ip }
++    } catch (error) {
++      const code = String((error as { code?: unknown })?.code)
++      if (index === tries.length - 1 || init.signal?.aborted || !again || !(reads || unconnected.test(code))) throw error
++    }
++  throw new Error("no address to ask")
++}
++
+ // The feedback is the user talking to the model, so it must reach the program as the error's message.
+ const ask = (permission: Permission.Interface, url: string, request: Parameters<Permission.Interface["assert"]>[0]) =>
+   permission
+diff --git a/packages/core/src/permission.ts b/packages/core/src/permission.ts
+index 310bb132..6b455953 100644
+--- a/packages/core/src/permission.ts
++++ b/packages/core/src/permission.ts
+@@ -13,6 +13,7 @@ import { EnvironmentPath } from "./environment/path.js"
+ import { Flag } from "./flag.js"
+ import { Location } from "./location.js"
+ import { Machines } from "./machine/machines.js"
++import { GlydWeb } from "./glyd-web.js"
+ import { ManagedPolicy } from "./managed-policy.js"
+ import { Agent } from "./agent.js"
+ import type { AbsolutePath } from "./schema.js"
+@@ -374,6 +375,23 @@ const layer = Layer.effect(
+         }
+       }
+       const save = saveDenied ? undefined : input.save
++      // A web name that leads to the person's own network (glyd-web.ts) passes by a rule for that very site or a yes that was kept for it. A wide rule asks, and so does --auto.
++      const led = typeof input.metadata?.leads === "string"
++      const sure = (policy: PermissionPolicy.Policy) =>
++        input.resources.every((resource) => {
++          const rule = PermissionPolicy.evaluate(policy, input.action, resource, evaluationOptions)
++          return rule.effect === "allow" && GlydWeb.names(rule.resource)
++        })
++      if (led && event.effect !== "deny" && !sure(base) && (saveDenied || !sure(yield* savedPolicy()))) {
++        if (unattended === undefined)
++          return { effect: "ask" as const, message: event.message, policy: effective, required: true, save, aliases }
++        if (!sure(PermissionPolicy.fromRules(unattended)))
++          return {
++            effect: "deny" as const,
++            message: `Permission ${input.action} needs approval, and nobody is present to give it`,
++            policy: effective,
++          }
++      }
+       if (event.effect !== "ask" || unattended === undefined)
+         return { effect: event.effect, message: event.message, policy: effective, save, aliases }
+       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
+@@ -417,7 +435,7 @@ const layer = Layer.effect(
+         save: result.save,
+         metadata,
+         source: row(input.source),
+-        message: result.message,
++        message: result.message ?? (typeof input.metadata?.note === "string" ? input.metadata.note : undefined),
+       }
+     }
+ 
+diff --git a/packages/core/test/codemode/fetch.test.ts b/packages/core/test/codemode/fetch.test.ts
+index 7e7bcb8a..facb9a0d 100644
+--- a/packages/core/test/codemode/fetch.test.ts
++++ b/packages/core/test/codemode/fetch.test.ts
+@@ -5,6 +5,7 @@ import { CodeModeBun } from "@opencode/core/codemode/bun"
+ import { CodeModeExecution } from "@opencode/core/codemode/execution"
+ import { CodeModeFetch } from "@opencode/core/codemode/fetch"
+ import { FileAccess } from "@opencode/core/file-access"
++import { GlydWeb } from "@opencode/core/glyd-web"
+ import { Location } from "@opencode/core/location"
+ import { Permission } from "@opencode/core/permission"
+ import { Project } from "@opencode/core/project"
+@@ -50,6 +51,7 @@ const run = async (
+     readonly access?: FileAccess.Interface
+     readonly worktree?: Worktree.Interface
+     readonly arrived?: Promise<void>
++    readonly names?: Record<string, readonly string[]>
+   } = {},
+ ) => {
+   const arrived = options.arrived
+@@ -100,6 +102,7 @@ const run = async (
+   const result = await Effect.runPromise(
+     withWorktree.pipe(
+       Effect.provideService(CodeModeExecution.Service, makeExecution(options.signal)),
++      Effect.provideService(GlydWeb.Lookup, (host) => Effect.succeed(options.names?.[host] ?? (host === "localhost" ? ["127.0.0.1"] : ["93.184.216.34"]))),
+       Effect.provideService(Permission.Service, options.permission ?? allowAll),
+     ),
+   )
+@@ -319,6 +322,74 @@ describe("fetch signal", () => {
+   })
+ })
+ 
++describe("fetch and the guard it shares with the tool that reads a page", () => {
++  const judged = () => {
++    const [asked, refused] = [[] as Permission.AssertInput[], [] as string[]]
++    const permission = permissionService({
++      assert: (input) => Effect.sync(() => void asked.push(input)),
++      assertNotDenied: (input) => Effect.sync(() => void refused.push(...input.resources)),
++    })
++    return { asked, refused, permission }
++  }
++  const answers = (to: Record<string, string>) =>
++    spyOn(globalThis, "fetch").mockImplementation((async (input: string, init: RequestInit) => {
++      const url = new URL(input)
++      url.host = new Headers(init.headers).get("host") ?? url.host
++      return to[url.href] ? new Response(null, { status: 302, headers: { location: to[url.href]! } }) : new Response(`there ${new URL(input).hostname}`)
++    }) as unknown as typeof globalThis.fetch)
++
++  test("asks for another site that a redirect leads to, and always before one leads inward", async () => {
++    const spy = answers({ "https://a.example/": "https://b.example/x", "https://b.example/x": "http://c.example/" })
++    try {
++      const { asked, refused, permission } = judged()
++      const names = { "c.example": ["10.0.0.7"] }
++      expect(await run(`return await (await fetch("https://A.example.:443/#top")).text()`, { permission, names })).toBe("there 10.0.0.7")
++      expect(asked.map((one) => [one.resources[0], one.metadata?.glyd, one.metadata?.note])).toEqual([
++        ["https://a.example/", undefined, undefined],
++        ["https://b.example/x", undefined, undefined],
++        ["http://c.example/", true, "The page sends the reader on from b.example to your own computer or network: 10.0.0.7"],
++      ])
++      expect(refused).toEqual(["https://A.example.:443/", "https://a.example/", "https://b.example/x", "http://c.example/"])
++    } finally {
++      spy.mockRestore()
++    }
++  })
++
++  test("is sent to the computer that was judged, by its name, with no proxy between that was not chosen", async () => {
++    const spy = answers({})
++    try {
++      const { asked, permission } = judged()
++      expect(await run(`return (await fetch("https://wiki.example/a", { method: "POST", headers: { Host: "other.example" }, body: "x" })).url`, { permission, names: { "wiki.example": ["192.168.7.7"] } })).toBe("https://wiki.example/a")
++      expect(asked[0]!.metadata).toMatchObject({ leads: "192.168.7.7", note: "This name leads to your own network: 192.168.7.7" })
++      const [href, init] = spy.mock.calls[0]! as unknown as [string, RequestInit & { proxy: unknown; tls: unknown }]
++      expect([href, new Headers(init.headers).get("host"), init.proxy, init.tls, init.body]).toEqual(["https://192.168.7.7/a", "wiki.example", false, { serverName: "wiki.example" }, "x"])
++    } finally {
++      spy.mockRestore()
++    }
++  })
++
++  test("tries the next computer where one takes no connection, and sends nothing twice", async () => {
++    const asked: string[] = []
++    const failing = (code: string) =>
++      spyOn(globalThis, "fetch").mockImplementation((async (input: string) => {
++        asked.push(new URL(input).hostname)
++        if (asked.length === 1) throw Object.assign(new Error("no"), { code })
++        return new Response("there")
++      }) as unknown as typeof globalThis.fetch)
++    const names = { "two.example": ["93.184.216.1", "93.184.216.2"] }
++    for (const [method, code, times] of [["GET", "ECONNRESET", 2], ["POST", "ConnectionRefused", 2], ["POST", "ECONNRESET", 1]] as const) {
++      asked.length = 0
++      const spy = failing(code)
++      try {
++        await run(caught(`await fetch("https://two.example/", { method: "${method}" })`), { names })
++        expect([method, code, asked.length]).toEqual([method, code, times])
++      } finally {
++        spy.mockRestore()
++      }
++    }
++  })
++})
++
+ describe("fetch opencode:// URLs", () => {
+   test("rejects backslashes in the path, traversal outside /api/, and extra leading slashes before asking permission", async () => {
+     const asked: string[] = []
+diff --git a/packages/core/test/permission.test.ts b/packages/core/test/permission.test.ts
+index 7ffca505..533fc6c9 100644
+--- a/packages/core/test/permission.test.ts
++++ b/packages/core/test/permission.test.ts
+@@ -821,6 +821,50 @@ describe("Permission", () => {
+     }),
+   )
+ 
++  // (Glyd Code: a web name that leads to the person's own network, `leads` in what is said of it: glyd-web.ts)
++  const web = (resource: string, leads?: string, more: Partial<Permission.AssertInput> = {}) =>
++    ({ action: "webfetch", resources: [resource], save: Permission.site(resource), metadata: leads === undefined ? {} : { leads, note: `This name leads to your own network: ${leads}` }, ...more }) satisfies Partial<Permission.AssertInput>
++
++  it.effect("asks for a web name that leads inward where only a wide rule allows it, and not where a rule names it", () =>
++    Effect.gen(function* () {
++      const page = "https://wiki.corp.example/a"
++      for (const [rule, effect] of [
++        ["*", "ask"],
++        ["https://*", "ask"],
++        ["https://*.corp.example/*", "ask"],
++        ["https://wiki.corp.example/*", "allow"],
++        [page, "allow"],
++      ] as const) {
++        yield* setup([{ action: "webfetch", resource: rule, effect: "allow" }])
++        const service = yield* Permission.Service
++        const asked = yield* service.ask(assertion({ id: Permission.ID.create(), ...web(page, "10.1.2.3") }))
++        expect([rule, asked.effect]).toEqual([rule, effect])
++        // (a name that leads outside goes by the rule)
++        expect(yield* service.allows(assertion(web(page)))).toBe(true)
++        const request = (yield* service.list()).find((one) => one.id === asked.id)
++        if (effect === "ask") {
++          // (it says where the name leads, a yes can be kept, and --auto does not answer it)
++          expect(request).toMatchObject({ message: "This name leads to your own network: 10.1.2.3", save: Permission.site(page), metadata: { required: true } })
++          yield* service.reply({ requestID: asked.id, reply: "reject" })
++        } else expect(request).toBeUndefined()
++        expect(yield* service.allows(assertion(web(page, "10.1.2.3"))).pipe(Effect.provideService(Permission.Unattended, []))).toBe(effect === "allow")
++      }
++    }),
++  )
++
++  it.effect("asks once for a web name that leads inward: the yes that is kept is for its site alone", () =>
++    Effect.gen(function* () {
++      yield* setup([{ action: "webfetch", resource: "*", effect: "allow" }])
++      const { service, fiber, request } = yield* waitForRequest(web("https://wiki.corp.example/a", "10.1.2.3"))
++      yield* service.reply({ requestID: request.id, reply: "always" })
++      yield* Fiber.join(fiber)
++      expect(yield* service.allows(assertion(web("https://wiki.corp.example/b", "10.1.2.3")))).toBe(true)
++      expect(yield* service.allows(assertion(web("https://git.corp.example/", "10.1.2.4")))).toBe(false)
++      yield* setRules([{ action: "webfetch", resource: "*", effect: "deny" }])
++      expect((yield* service.ask(assertion({ id: Permission.ID.create(), ...web("https://wiki.corp.example/b", "10.1.2.3") }))).effect).toBe("deny")
++    }),
++  )
++
+   it.effect("resolves an asked permission once", () =>
+     Effect.gen(function* () {
+       yield* setup()
+diff --git a/packages/tui/src/util/permission.ts b/packages/tui/src/util/permission.ts
+index cd0a6a38..805219b8 100644
+--- a/packages/tui/src/util/permission.ts
++++ b/packages/tui/src/util/permission.ts
+@@ -83,11 +83,14 @@ export function permissionPresentation(
+   }
+ 
+   if (action === "webfetch") {
+-    const url = text(input.url) || text(metadata.url)
++    // (the address that is asked for now: a redirect's is another than the tool was given)
++    const url = resources[0] || text(metadata.url) || text(input.url)
++    const from = text(metadata.redirectedFrom)
++    const note = text(metadata.note)
+     return {
+       icon: "%",
+       title: `WebFetch ${url}`,
+-      lines: url ? [`URL: ${url}`] : [],
++      lines: [...(url ? [`URL: ${url}`] : []), ...(from ? [`Sent on from: ${from}`] : []), ...(note ? [note] : [])],
+     }
+   }
+ 

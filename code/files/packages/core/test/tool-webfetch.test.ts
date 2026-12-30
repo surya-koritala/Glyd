@@ -569,7 +569,7 @@ describe("WebFetchTool registration", () => {
             },
           ])
           const target = new URL("/target", server.url).toString()
-          expect(checks).toMatchObject([{ sessionID, action: "webfetch", resources: [target] }])
+          expect(checks).toMatchObject([url, target].map((one) => ({ sessionID, action: "webfetch", resources: [one] })))
           expect(received).toEqual(
             Array.from({ length: 2 }, () => ({
               accept: "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
@@ -596,7 +596,8 @@ describe("WebFetchTool registration", () => {
         status: "error",
         error: { message: "Permission denied: webfetch" },
       })
-      expect(assertions.map((one) => one.resources)).toEqual([[url], [target]])
+      expect(assertions.map((one) => one.resources)).toEqual([[url]])
+      expect(checks.map((one) => one.resources)).toEqual([[url], [target]])
       expect(requests.map((request) => request.url)).toEqual([url])
     }),
   )
@@ -614,7 +615,7 @@ describe("WebFetchTool registration", () => {
       const registry = yield* Tool.Service
       respond = redirects({ "https://example.com/a": "https://example.com/b", "https://example.com/b": "https://other.example/c" })
       expect(yield* executeTool(registry, call({ url: "https://example.com/a", format: "text" }))).toMatchObject({ status: "completed", content: [{ type: "text", text: "there" }] })
-      expect(checks.map((one) => one.resources)).toEqual([["https://example.com/b"]])
+      expect(checks.map((one) => one.resources[0])).toEqual(["https://example.com/a", "https://example.com/b", "https://other.example/c"])
       expect(assertions.map((one) => [one.resources, one.save, one.metadata?.glyd])).toEqual([
         [["https://example.com/a"], ["https://example.com", "https://example.com/*"], undefined],
         [["https://other.example/c"], ["https://other.example", "https://other.example/*"], undefined],
@@ -661,6 +662,74 @@ describe("WebFetchTool registration", () => {
     }),
   )
 
+  it.effect("asks again where a name that was allowed leads inward now, and looks a name up once in a reading", () =>
+    Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      reset()
+      // (the page is asked for twice, as its site wants to know who reads: the first time round, the name led outside)
+      let round = 0
+      names.set("b.example", ["93.184.216.35"])
+      respond = (request) => {
+        const host = request.headers.host
+        if (host === "a.example") {
+          if (++round === 2) names.set("b.example", ["10.0.0.5"])
+          return Effect.succeed(new Response("", { status: 302, headers: { location: "https://b.example/" } }))
+        }
+        return Effect.succeed(round === 1 ? new Response("", { status: 403, headers: { "cf-mitigated": "challenge" } }) : new Response("there", { headers: { "content-type": "text/plain" } }))
+      }
+      yield* executeTool(registry, call({ url: "https://a.example/", format: "text" }))
+      expect(requests.map((one) => [one.url, one.at])).toEqual([
+        ["https://a.example/", "93.184.216.34"],
+        ["https://b.example/", "93.184.216.35"],
+        ["https://a.example/", "93.184.216.34"],
+        ["https://b.example/", "93.184.216.35"],
+      ])
+      expect(assertions.map((one) => one.resources[0])).toEqual(["https://a.example/", "https://b.example/"])
+    }),
+  )
+
+  it.effect("takes a host for an inner one by the computer that answered", () =>
+    Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      reset()
+      names.set("both.example", ["93.184.216.34", "10.0.0.9"])
+      respond = redirects({ "https://both.example/": "http://10.0.0.1/x" })
+      yield* executeTool(registry, call({ url: "https://both.example/", format: "text" }))
+      expect(assertions.map((one) => [one.resources[0], one.metadata?.leads, one.metadata?.glyd])).toEqual([
+        ["https://both.example/", "10.0.0.9", undefined],
+        ["http://10.0.0.1/x", undefined, true],
+      ])
+      // (and goes on at that computer)
+      reset()
+      names.set("both.example", ["93.184.216.34", "10.0.0.9"])
+      respond = redirects({ "https://both.example/": "https://both.example/b" })
+      yield* executeTool(registry, call({ url: "https://both.example/", format: "text" }))
+      expect(requests.map((one) => one.at)).toEqual(["93.184.216.34", "93.184.216.34"])
+    }),
+  )
+
+  it.effect("says in the first question where a name leads, before it is asked for", () =>
+    Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      for (const [ips, leads, note] of [
+        [["10.1.2.3"], "10.1.2.3", "This name leads to your own network: 10.1.2.3"],
+        [["::ffff:192.168.0.4"], "::ffff:192.168.0.4", "This name leads to your own network: ::ffff:192.168.0.4"],
+        [[], "", "This name cannot be looked up here, so where it leads is not known"],
+        [["93.184.216.34"], undefined, undefined],
+      ] as const) {
+        reset()
+        names.set("wiki.corp.example", ips)
+        yield* executeTool(registry, call({ url: "https://wiki.corp.example/a", format: "text" }))
+        expect([assertions[0]!.metadata?.leads, assertions[0]!.metadata?.note, assertions[0]!.save]).toEqual([leads, note, ["https://wiki.corp.example", "https://wiki.corp.example/*"]])
+      }
+      // (an address that says itself where it is)
+      reset()
+      yield* executeTool(registry, call({ url: "http://10.1.2.3/", format: "text" }))
+      yield* executeTool(registry, call({ url: "http://localhost/", format: "text" }))
+      expect(assertions.map((one) => one.metadata?.leads)).toEqual([undefined, undefined])
+    }),
+  )
+
   it.effect("asks a site at the addresses that it was judged by", () =>
     Effect.gen(function* () {
       reset()
@@ -702,7 +771,7 @@ describe("WebFetchTool registration", () => {
 
       yield* executeTool(registry, call({ url: "https://Example.com#top", format: "text" }))
       expect(assertions.map((assertion) => assertion.resources)).toEqual([["https://example.com/"]])
-      expect(checks.map((check) => check.resources)).toEqual([["https://Example.com"]])
+      expect(checks.map((check) => check.resources)).toEqual([["https://Example.com"], ["https://example.com/"]])
 
       reset()
       expect(yield* executeTool(registry, call({ url: "https://user@example.com/", format: "text" }))).toMatchObject({
@@ -722,7 +791,7 @@ describe("WebFetchTool registration", () => {
         status: "error",
         error: { message: "URL must use http:// or https://" },
       })
-      expect(checks).toEqual([])
+      expect(checks.map((one) => one.resources)).toEqual([["https://example.com/a"]])
 
       reset()
       respond = (request) => Effect.succeed(new Response("", { status: 307, headers: { location: `${new URL(request.url).pathname}x` } }))

@@ -264,7 +264,7 @@ index 7e05fdb6..1b6342cd 100644
  
  Delete a session and its child sessions.
 diff --git a/packages/core/test/codemode/fetch.test.ts b/packages/core/test/codemode/fetch.test.ts
-index a121e4a2..2bc0463d 100644
+index a121e4a2..7e7bcb8a 100644
 --- a/packages/core/test/codemode/fetch.test.ts
 +++ b/packages/core/test/codemode/fetch.test.ts
 @@ -66,7 +66,14 @@ const run = async (
@@ -276,7 +276,7 @@ index a121e4a2..2bc0463d 100644
 +  const given = options.api
 +  const own = Response.json({ data: { id: "ses_fetch" } })
 +  const api: CodeModeApi.Interface | undefined = given === undefined || given === CodeModeApi.unavailable ? given : {
-+    fetch: (request) =>
++    fetch: (request): Effect.Effect<Response, Error> =>
 +      request.method === "GET" && new URL(request.url).pathname === "/api/session/ses_fetch" ? Effect.succeed(own.clone()) : given.fetch(request),
 +  }
 +  const withApi = api ? Effect.provideService(base, CodeModeApi.Service, api) : base
@@ -350,7 +350,7 @@ index a121e4a2..2bc0463d 100644
      const before = calls
      for (const bad of ["sub", "~/x"]) {
 diff --git a/packages/server/test/codemode-api.test.ts b/packages/server/test/codemode-api.test.ts
-index 5974f26d..13a54c5b 100644
+index 5974f26d..ba44e078 100644
 --- a/packages/server/test/codemode-api.test.ts
 +++ b/packages/server/test/codemode-api.test.ts
 @@ -59,7 +59,20 @@ it.live("sends Code Mode opencode:// requests to the server's own router with th
@@ -365,7 +365,7 @@ index 5974f26d..13a54c5b 100644
 +          for (const request of yield* permission.forSession(parent.id)) {
 +            asked.push(...request.resources)
 +            expect(request.save).toBeUndefined()
-+            yield* permission.reply({ sessionID: parent.id, requestID: request.id, reply: "once" })
++            yield* permission.reply({ requestID: request.id, reply: "once" })
 +          }
 +          yield* Effect.sleep("20 millis")
 +        }

@@ -66,54 +66,18 @@ const isCloudflareChallenge = (response: HttpClientResponse.HttpClientResponse) 
 export const MAX_REDIRECTS = 10
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
 
-/** Asks for `url` at the first of `ips` that answers, the ones it was judged by; by its name where they are not known or a proxy looks the name up. */
-const send = (http: HttpClient.HttpClient, url: URL, ips: readonly string[], format: Format, userAgent: string) => {
-  const ask = (href: string, more: Record<string, string>, init: object) =>
-    http.execute(HttpClientRequest.get(href).pipe(HttpClientRequest.setHeaders({ ...headers(format, userAgent), ...more }))).pipe(
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual", ...init } as RequestInit),
-    )
-  if (ips.length === 0 || GlydWeb.proxied(url)) return ask(url.href, {}, {})
-  const [first, ...rest] = ips.slice(0, 4).map((ip) => {
-    const to = GlydWeb.at(url, ip)
-    return ask(to.href, { host: to.host }, to.tls ? { tls: to.tls } : {})
-  })
+/** Asks for the page at the first address that answers, of those it was judged by. */
+const send = (http: HttpClient.HttpClient, step: GlydWeb.Step, format: Format, userAgent: string) => {
+  const [first, ...rest] = GlydWeb.tries(step).map((to) =>
+    http
+      .execute(HttpClientRequest.get(to.href).pipe(HttpClientRequest.setHeaders({ ...headers(format, userAgent), ...(to.host && { host: to.host }) })))
+      .pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual", ...to.init } as RequestInit),
+        Effect.map((response) => ({ response, answered: to.ip })),
+      ),
+  )
   return rest.reduce((before, next) => before.pipe(Effect.catchIf(HttpClientError.isHttpClientError, () => next)), first!)
 }
-
-type Way = {
-  readonly http: HttpClient.HttpClient
-  readonly names: GlydWeb.Names
-  readonly format: Format
-  /** the time that a request has: what the person takes to answer is not in it */
-  readonly timed: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E | Error>
-  /** a redirect within a site, which no rule may refuse; one to another site, asked about as a request of its own; and one from the public network inward, which is always asked about */
-  readonly allowed: (next: URL, from: URL, how: "same site" | "another site" | "inward") => Effect.Effect<void, unknown>
-}
-
-/** Follows the redirects from `url` here and not in fetch, so that each address is judged before it is asked: by the rules, and by the computer it leads to. */
-const follow = (way: Way, start: URL, userAgent: string) =>
-  Effect.gen(function* () {
-    let url = start
-    let ips = yield* way.timed(GlydWeb.leads(url, way.names))
-    for (let redirects = 0; ; redirects++) {
-      const response = yield* way.timed(send(way.http, url, ips, way.format, userAgent))
-      const location = response.headers.location
-      if (!redirectStatuses.has(response.status) || !location) return { response, url }
-      if (redirects >= MAX_REDIRECTS) return yield* Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
-      const from = url
-      const next = yield* Effect.try({
-        try: () => GlydWeb.address(new URL(location, from).href),
-        catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-      })
-      // (one host is asked at the addresses it was judged by, however often its name is looked up)
-      const led = next.hostname === from.hostname ? ips : yield* way.timed(GlydWeb.leads(next, way.names))
-      const outside = !ips.some(GlydWeb.isInner)
-      const inward = outside && (led.length === 0 || led.some(GlydWeb.isInner))
-      yield* way.allowed(next, from, inward && next.hostname !== from.hostname ? "inward" : next.origin === from.origin ? "same site" : "another site")
-      url = next
-      ips = led
-    }
-  })
 
 const collectBody = (response: HttpClientResponse.HttpClientResponse) =>
   collectBoundedResponseBody(
@@ -148,42 +112,33 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
-              const start = yield* Effect.try({ try: () => GlydWeb.address(input.url), catch: (error) => error })
-              const url = start.href
-              // (a rule that refuses it as it was written holds as well)
-              const written = input.url.split("#")[0]!
-              if (written !== url)
-                yield* permission.assertNotDenied({ action: name, resources: [written], metadata: input, ...Permission.invocation(context) })
-
-              yield* permission.assert({
-                action: name,
-                resources: [url],
-                save: Permission.site(url),
-                metadata: input,
-                ...Permission.invocation(context),
-              })
-
               const seconds = input.timeout ?? DEFAULT_TIMEOUT_SECONDS
-              const asked = new Set<string>()
-              const way: Way = {
-                http,
+              const timed = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+                work.pipe(Effect.timeoutOrElse({ duration: Duration.seconds(seconds), orElse: () => Effect.fail(new Error("Request timed out")) }))
+              const guard = GlydWeb.guard({
                 names,
-                format: input.format,
-                timed: (work) =>
-                  work.pipe(Effect.timeoutOrElse({ duration: Duration.seconds(seconds), orElse: () => Effect.fail(new Error("Request timed out")) })),
-                allowed: (next, from, how) =>
-                  Effect.suspend(() => {
-                    const request = { action: name, resources: [next.href], ...Permission.invocation(context) }
-                    const metadata = { ...input, url: next.href, redirectedFrom: from.href }
-                    // (asked once in one reading: the page may be asked for a second time under another name of ours)
-                    if (how === "same site" || asked.has(next.href)) return permission.assertNotDenied({ ...request, metadata })
-                    asked.add(next.href)
-                    return permission.assert({ ...request, save: Permission.site(next.href), metadata: how === "inward" ? { ...metadata, glyd: true } : metadata })
-                  }),
-              }
+                metadata: input,
+                site: Permission.site,
+                timed,
+                ask: (request) => permission.assert({ action: name, ...request, ...Permission.invocation(context) }),
+                refuse: (request) => permission.assertNotDenied({ action: name, ...request, ...Permission.invocation(context) }),
+              })
+              const start = yield* guard.begin(input.url)
+              // Redirects are followed here and not in fetch, so that each address is judged before it is asked for.
+              const follow = Effect.fnUntraced(function* (userAgent: string) {
+                let step: GlydWeb.Step = start
+                for (let redirects = 0; ; redirects++) {
+                  const { response, answered } = yield* timed(send(http, step, input.format, userAgent))
+                  const location = response.headers.location
+                  if (!redirectStatuses.has(response.status) || !location) return { response, url: step.url }
+                  if (redirects >= MAX_REDIRECTS)
+                    return yield* Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
+                  step = yield* guard.next(location, { ...step, answered })
+                }
+              })
               const { body, contentType } = yield* Effect.gen(function* () {
-                let got = yield* follow(way, start, openCodeUserAgent)
-                if (isCloudflareChallenge(got.response)) got = yield* follow(way, start, "opencode")
+                let got = yield* follow(openCodeUserAgent)
+                if (isCloudflareChallenge(got.response)) got = yield* follow("opencode")
                 const { response } = got
                 if (response.status < 200 || response.status >= 300)
                   return yield* Effect.fail(new Error(`StatusCode: non 2xx status code (${response.status} GET ${got.url.href})`))
@@ -193,7 +148,7 @@ export const Plugin = {
                   return yield* Effect.fail(new Error(`Unsupported fetched image content type: ${mime}`))
                 if (!Mime.isTextual(mime))
                   return yield* Effect.fail(new Error(`Unsupported fetched file content type: ${mime}`))
-                return { body: yield* way.timed(collectBody(response)), contentType }
+                return { body: yield* timed(collectBody(response)), contentType }
               })
               const content = new TextDecoder().decode(body)
               const output = yield* Effect.try({

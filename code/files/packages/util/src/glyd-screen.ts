@@ -71,4 +71,4 @@ export async function settings(asked: Readonly<Record<string, unknown>>): Promis
   }
 }
 
-export * as GlydScreen from "./glyd-screen"
+export * as GlydScreen from "./glyd-screen.js"
