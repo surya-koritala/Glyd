@@ -1817,8 +1817,9 @@ fn draftable(s: &Seq) -> bool {
 /// on its rows (penalties, a grammar) turns on the tokens before each, so the rows of its drafts would each wait for the draw before; and a sequence that reads
 /// again what it wrote (`Seq::replay`) reads it a step each. `masked`: the step puts masks on its rows (`Sched::masks_rides`), and the masks behind a grammar's guesses are the grammar's to make
 /// before any of them is chosen.
-fn rides(s: &Seq, masked: bool) -> bool {
-    draftable(s) && s.replay.is_empty() && (!s.sampler.changes() || masked && s.sampler.guided())
+/// `counted`: the host chooses the tokens of the rows, each asked for with what the penalties change there (`Sched::counts_ride`), which the guesses before it say (`Sampler::counted_ahead`).
+fn rides(s: &Seq, (masked, counted): (bool, bool)) -> bool {
+    draftable(s) && s.replay.is_empty() && (!s.sampler.changes() || masked && s.sampler.guided() || counted && s.sampler.counted())
 }
 
 /// Whether the draft head's guesses for `s` are checked by what they were drawn from (`Sampler::by_ratio`). Which of them ride is then chosen by nothing that turns on the tokens guessed, not even by how
@@ -6610,8 +6611,9 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// Whether the rows of guesses may be those of a sequence in a grammar: beside a draft head, whose steps choose the tokens of rows with guesses, where they put on the rows what a request changes.
-    fn masks_rides(&self) -> bool {
-        self.heads > 0 && self.lays && self.be.lays_rows()
+    /// And whether they may be those of a sequence with penalties: with no draft head, where the host chooses every row's token in turn.
+    fn masks_rides(&self) -> (bool, bool) {
+        (self.heads > 0 && self.lays && self.be.lays_rows(), self.heads == 0)
     }
 
     /// What a step puts on the rows behind the guesses `toks` of sequence `i`, which is in a grammar, and whether a grammar holds each (`Sampler::procs_ahead`). `first`: what is on the row before them.
@@ -7104,10 +7106,26 @@ impl<B: ModelStep> Sched<B> {
         // (what each sampled row asks of the step beside its token: its candidates (of the row its draw sees where the request changes it: what is put on it, `procs`), and the total
         // of that row's weights a draw with no top-k takes, or the model's row's sum of exponentials for log-probabilities)
         let (mut procs, mut asks) = (Vec::with_capacity(sampled.len()), Vec::with_capacity(sampled.len()));
+        // (what a request with penalties changes on the rows of its guesses, by its sequence: `land` then takes them as they stand)
+        let mut behind: Vec<(usize, std::vec::IntoIter<Option<crate::sampler::Proc>>)> = Vec::new();
+        if self.heads == 0 {
+            for r in plan.rows.iter_mut().filter(|r| r.run > 0) {
+                let Some(i) = at(&self.active, r.id).filter(|&i| self.active[i].sampler.counted()) else { continue };
+                let made = self.active[i].sampler.counted_ahead(r.drafts());
+                r.laid = Some(vec![false; made.len()]);
+                behind.push((i, made.into_iter()));
+            }
+        }
+        let mut last = usize::MAX;
         for &i in &sampled {
             let s = &mut self.active[i];
             let chosen = s.greedy || drawn;
-            let (total, proc) = if chosen { (None, None) } else { s.sampler.gpu_ask() };
+            let (total, mut proc) = if chosen { (None, None) } else { s.sampler.gpu_ask() };
+            // (a sequence's rows stand one after another: past its first those of its guesses)
+            if let Some(b) = behind.iter_mut().find(|b| b.0 == i && last == i && !chosen) {
+                proc = b.1.next().flatten();
+            }
+            last = i;
             asks.push((!(chosen && !reads_lp(s))).then(|| match total {
                 Some(t) => Sum::Total(t),
                 None if reads_lp(s) => Sum::Lse,
@@ -9098,8 +9116,8 @@ pub(crate) mod tests {
     }
 
     /// Several sequences drafted in the same steps: each one's rows carry its guesses beside the others', every reply is the one the model gives a token a step, some
-    /// guesses kept and some not, in fewer steps than tokens. A request that turned drafting off, one that asks for log-probabilities, one with a penalty and one with
-    /// a least length ride beside them with no draft, their replies their own.
+    /// guesses kept and some not, in fewer steps than tokens. A request that turned drafting off, one that asks for log-probabilities, and one with a least length
+    /// ride beside them with no draft; one with a penalty has its own, and every reply is its own.
     #[test]
     fn several_sequences_are_drafted_in_one_pass_and_their_replies_are_their_own() {
         for plain in [false, true] {
@@ -9130,10 +9148,39 @@ pub(crate) mod tests {
             }
             assert!(rounds > 0 && kept > 0 && kept < drafted, "{rounds} rounds, {kept} of {drafted} kept");
             assert_eq!(drafted, s.be.carried.iter().sum::<usize>() as u64);
-            // (two of the six drafted: some steps carry both's guesses)
+            // (three of the six drafted: some steps carry several's guesses)
             assert!(s.be.carried.iter().any(|&c| c > DRAFT_MOST), "{:?}", s.be.carried);
             assert_eq!(s.stats.rows, s.be.steps.iter().sum::<usize>() as u64, "a row that carries drafts is one row of the step's figures");
         }
+    }
+
+    /// A release may set a penalty for every reply (its generation_config.json): a text that repeats itself is guessed ahead under one too, alone and with others beside it, and the words are
+    /// those with no guesses. A bound on how far a penalty looks back, or a least length, has none.
+    #[test]
+    fn a_reply_under_penalties_is_guessed_ahead() {
+        let penalties = [
+            Params { repetition_penalty: 1.1, ..Params::default() },
+            Params { presence_penalty: 0.4, frequency_penalty: 0.2, ..Params::default() },
+            Params { repetition_penalty: 1.1, temperature: 0.7, seed: 5, ..Params::default() },
+        ];
+        for users in [1, 3] {
+            let served = |plain: bool| {
+                let mut s = drafting(riding(users.max(2), 512, 64, 32), users.max(2));
+                let ask = |k: usize| Reply { params: Params { no_draft: plain, ..penalties[k].clone() }, ..reply(60) };
+                let rx: Vec<_> = (0..users).map(|k| add_reply(&mut s, prompt(k as u32 + 31, 14 + 5 * k), ask(k))).collect();
+                run(&mut s);
+                (rx.iter().map(collect).collect::<Vec<_>>(), s.stats.drafts)
+            };
+            let (guessed, plain) = (served(false), served(true));
+            assert_eq!(guessed.0, plain.0, "{users} at once");
+            assert_eq!(plain.1, [0; 3]);
+            assert!(guessed.1[0] > 0 && guessed.1[2] > 0, "{users} at once: {:?} rounds, guesses, kept", guessed.1);
+        }
+        let mut s = drafting(riding(2, 512, 64, 32), 2);
+        let rx =
+            add_reply(&mut s, prompt(31, 14), Reply { params: Params { repetition_penalty: 1.1, repeat_last_n: Some(16), ..Params::default() }, ..reply(60) });
+        run(&mut s);
+        assert!(collect(&rx).0.len() == 60 && s.stats.drafts == [0; 3]);
     }
 
     /// A draft head that follows every sequence of the steps: it reads each row the model kept, once and in order, a prompt's too and a sequence's that takes no drafts; its guesses ride in the next
@@ -9273,7 +9320,7 @@ pub(crate) mod tests {
             for (own, ahead) in [(false, false), (true, false), (true, true)] {
                 let got = served(which, 2, own, ahead, false);
                 assert_eq!(plain.0, got.0, "requests {which:?}, draws made by the step {own}, launched ahead {ahead}");
-                // (a request with a penalty or a grammar carries no guesses: `rides`)
+                // (beside a draft head a request with a penalty carries no guesses: `rides`)
                 assert_eq!(got.1[1] > 0, which.iter().any(|k| ![3, 4].contains(k)), "requests {which:?}: {} guesses", got.1[1]);
                 assert!(which.len() == 1 || got.1[2] > 10 && got.1[2] < got.1[1], "{:?}", got.1);
             }

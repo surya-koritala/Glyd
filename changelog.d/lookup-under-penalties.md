@@ -1,0 +1,1 @@
+- A model whose release sets a repetition penalty, as the LFM3 family does, has its replies guessed ahead by looking back in the text: the start said so, and no guess was made. The words are the same, and a reply that repeats much of what it was given is written faster.
