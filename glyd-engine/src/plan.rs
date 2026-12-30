@@ -3788,9 +3788,23 @@ pub fn recall_in(root: &std::path::Path, model: &str, level: &str, gpu: &str) ->
 
 /// How long the start took that has just ended, kept with the plan that loaded (`watch_in`'s), for `glyd tune` to say how long its starts will take.
 pub fn note_start(seconds: f64) {
+    note("start_s", serde_json::json!((seconds * 10.0).round() / 10.0));
+}
+
+/// The folder `files` the start's model was read from, kept beside it.
+pub(crate) fn note_files(files: &str) {
+    note("files", files.into());
+}
+
+/// The folder of the last start of `model` at `level` on the GPU `gpu` (`note_files`).
+pub(crate) fn last_files(model: &str, level: &str, gpu: &str) -> Option<String> {
+    Some(recall_in(&crate::store::cache_root(), model, level, gpu)?["files"].as_str()?.to_string())
+}
+
+fn note(key: &str, value: serde_json::Value) {
     let Some(file) = WATCH.lock().ok().and_then(|g| g.as_ref().map(|w| w.file.clone())) else { return };
     let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
-    v["start_s"] = serde_json::json!((seconds * 10.0).round() / 10.0);
+    v[key] = value;
     let _ = std::fs::write(&file, v.to_string());
 }
 

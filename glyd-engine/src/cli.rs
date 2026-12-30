@@ -3481,6 +3481,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut *e, &dir, &c, adapters, served, ui)?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
+    crate::tune::started(a, &dir, &gpu.name).iter().for_each(|l| ui.borrow_mut().line(l));
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
     lap(start::TIMED);
@@ -4734,6 +4735,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     // (the weights the engine holds on one GPU; stages and layers across GPUs hold theirs on their own threads and say none: 0)
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);
+    crate::tune::started(a, &dir, &first.name).iter().for_each(|l| ui.borrow_mut().line(l));
     crate::plan::first_use(&mut e, c.num("vocab_size").unwrap_or(0));
     crate::start::lap(crate::start::TIMED);
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();

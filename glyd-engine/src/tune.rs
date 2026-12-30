@@ -496,7 +496,40 @@ impl Drop for Freed<'_> {
     }
 }
 
-/// What the config file had where a setup was written, kept so that it can be put back (`--undo`).
+/// What a setup was measured on: another of one of these, and another setup may be the fastest.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Place {
+    gpu: String,
+    driver: String,
+    glyd: String,
+    /// The model's folder: the revision of a release in the Hub's cache.
+    files: String,
+}
+
+impl Place {
+    fn here(gpu: &str, files: &str) -> Place {
+        let driver = crate::cli::driver_version().unwrap_or_default();
+        Place { gpu: gpu.to_string(), driver, glyd: env!("CARGO_PKG_VERSION").to_string(), files: files.to_string() }
+    }
+
+    /// What is another here than where the settings were found, in words. A thing that one of the two does not know is not said.
+    fn differs(&self, found: &Place) -> Vec<String> {
+        let mut of = Vec::new();
+        for (what, now, was) in
+            [("graphics card", &self.gpu, &found.gpu), ("driver", &self.driver, &found.driver), ("version of Glyd", &self.glyd, &found.glyd)]
+        {
+            if now != was && !now.is_empty() && !was.is_empty() {
+                of.push(format!("another {what} ({}, now {})", short_card(was), short_card(now)));
+            }
+        }
+        if self.files != found.files && !self.files.is_empty() && !found.files.is_empty() {
+            of.push("other files of the model".to_string());
+        }
+        of
+    }
+}
+
+/// What the config file had where a setup was written, kept so that it can be put back (`--undo`), and what was written and where it was measured.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Record {
     model: String,
@@ -504,6 +537,13 @@ struct Record {
     section: String,
     /// Each key that was written, and its value before, None where it had none.
     before: Vec<(String, Option<String>)>,
+    #[serde(default)]
+    wrote: Vec<(String, String)>,
+    /// Where it was measured; and where a start last said that it was measured elsewhere.
+    #[serde(default)]
+    found: Place,
+    #[serde(default)]
+    told: Option<Place>,
 }
 
 impl Record {
@@ -512,16 +552,50 @@ impl Record {
         crate::service::state_dir().join("tuned").join(format!("{slug}.json"))
     }
 
-    /// Keeps it; one that is there already stays, as what it has is older: the file as it was before the first of several.
-    fn keep(&self) -> Result<(), String> {
+    /// Keeps it. What an older one of the same section has from before stays, as that is the file before the first of several.
+    fn keep(mut self) -> Result<Record, String> {
+        let older = std::fs::read_to_string(Record::path(&self.model)).ok().and_then(|t| serde_json::from_str::<Record>(&t).ok());
+        if let Some(older) = older.filter(|o| o.file == self.file && o.section == self.section) {
+            self.before.retain(|(k, _)| older.before.iter().all(|(o, _)| o != k));
+            self.before.extend(older.before);
+        }
+        self.write()?;
+        Ok(self)
+    }
+
+    fn write(&self) -> Result<(), String> {
         let path = Record::path(&self.model);
         let wrong = |e: std::io::Error| format!("{}: {e}", crate::os::tilde(&path));
-        if path.exists() {
-            return Ok(());
-        }
         std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new("."))).map_err(wrong)?;
         std::fs::write(&path, serde_json::to_string(self).unwrap_or_default()).map_err(wrong)
     }
+
+    /// The line of a start at `here` where the settings were measured elsewhere. None: they were measured here, a start here has said it, or the file has others by now (`file`).
+    fn elsewhere(&self, here: &Place, file: &crate::config::File) -> Option<String> {
+        let differs = here.differs(&self.found);
+        let theirs = !self.wrote.is_empty() && self.wrote.iter().all(|(k, v)| had(file, &self.model, k).as_ref() == Some(v));
+        (theirs && !differs.is_empty() && self.told.as_ref() != Some(here))
+            .then(|| format!("Its settings are those glyd tune found with {}: glyd tune {} looks again.", differs.join(" and "), self.model))
+    }
+}
+
+/// What a start of `model` on the GPU `gpu` from the folder `dir` says once where its settings were measured on another GPU, driver, version of Glyd or files. The folder is noted for
+/// `glyd tune`, which is told of it by its own servers' starts.
+pub(crate) fn started(a: &crate::args::Args, dir: &std::path::Path, gpu: &str) -> Option<String> {
+    let files = dir.file_name()?.to_string_lossy().into_owned();
+    crate::plan::note_files(&files);
+    let model = a.pos.get(1).map(|m| crate::plan::given_for(m).unwrap_or_else(|| m.clone()))?;
+    let of = crate::config::ident(&model).0;
+    let records = std::fs::read_dir(crate::service::state_dir().join("tuned")).ok()?;
+    let mut records = records.flatten().filter_map(|f| serde_json::from_str::<Record>(&std::fs::read_to_string(f.path()).ok()?).ok());
+    let mut r = records.find(|r| crate::config::ident(&r.model).0 == of)?;
+    let file = crate::config::File::load(a, &|k| std::env::var(k).ok()).ok().filter(|_| crate::config::path_of(a.flag("config")).as_ref() == Some(&r.file))?;
+    let here = Place::here(gpu, &files);
+    let line = r.elsewhere(&here, &file)?;
+    r.told = Some(here);
+    // (it is said again at the next start where this cannot be written)
+    let _ = r.write();
+    Some(line)
 }
 
 /// What `file` has for `key` in the model's own section, as `glyd config set` takes it.
@@ -837,9 +911,16 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     // (the section that is the model's already, else one by the name it was given)
     let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
     let mine = keys(c, &all[0]);
-    let record =
-        Record { model: given.clone(), file: path.clone(), section, before: mine.iter().map(|(k, _)| (k.to_string(), had(&file, &given, k))).collect() };
-    record.keep().map_err(bad)?;
+    let record = Record {
+        model: given.clone(),
+        file: path.clone(),
+        section,
+        before: mine.iter().map(|(k, _)| (k.to_string(), had(&file, &given, k))).collect(),
+        wrote: mine.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        found: Place::here(&card, &crate::plan::last_files(&fit.pos[1], &first.level, &card).unwrap_or_default()),
+        told: None,
+    };
+    let record = record.keep().map_err(bad)?;
     // (a person's word only where they were shown these lines and said yes to them at a terminal)
     let by = if terminal && !a.has("yes") && Some(i) == first { By::Person } else { By::Asked };
     for (key, value) in &mine {
@@ -1172,6 +1253,24 @@ mod tests {
         of.sort();
         let want = [("allowed-media-domains", "a.example"), ("devices", "1"), ("offline", ""), ("temperature", "0.6")];
         assert_eq!(of.iter().map(|(k, v)| (k.as_str(), v.as_deref().unwrap_or(""))).collect::<Vec<_>>(), want);
+    }
+
+    /// A start says once that the settings were measured on another GPU, driver, Glyd or files, and not where the file has other settings by now.
+    #[test]
+    fn a_start_elsewhere_is_told_once() {
+        let file = |ctx: &str| crate::config::File::parse(&format!("[model.\"a/x\"]\ncontext = {ctx}\n"), std::path::Path::new("/c/config.toml")).unwrap();
+        let found = Place { gpu: "NVIDIA GeForce RTX 4090".into(), driver: "595.1".into(), glyd: "1".into(), files: "abc".into() };
+        let mut r: Record = serde_json::from_str(r#"{"model": "a/x", "file": "/c/config.toml", "section": "a/x", "before": [["context", null]]}"#).unwrap();
+        (r.wrote, r.found) = (vec![("context".into(), "8192".into())], found.clone());
+        assert_eq!(r.elsewhere(&found, &file("8192")), None);
+        assert_eq!(r.elsewhere(&Place { driver: String::new(), ..found.clone() }, &file("8192")), None, "a driver that is not known is not another");
+        let here = Place { gpu: "NVIDIA RTX A6000".into(), files: "def".into(), ..found.clone() };
+        let said = r.elsewhere(&here, &file("8192")).unwrap();
+        assert_eq!(said, "Its settings are those glyd tune found with another graphics card (RTX 4090, now RTX A6000) and other files of the model: glyd tune a/x looks again.");
+        assert_eq!(r.elsewhere(&here, &file("4096")), None, "the person's own by now");
+        r.told = Some(here.clone());
+        assert_eq!(r.elsewhere(&here, &file("8192")), None);
+        assert!(r.elsewhere(&Place { glyd: "2".into(), ..here }, &file("8192")).unwrap().contains("another version of Glyd (1, now 2)"));
     }
 
     /// What is written is noted with what was there before, and `--undo`'s values are the file's own.
