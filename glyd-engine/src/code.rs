@@ -232,6 +232,8 @@ fn kept_apart(files: &[PathBuf], secret: &Path, folder: &Path) -> Vec<String> {
     let state = secret.parent().unwrap_or(Path::new("/"));
     let last = format!("{}/{}", state.parent().map(name).unwrap_or_default(), name(state));
     let mut of: Vec<String> = ["read", "edit", "shell"].map(|tool| format!("{tool}:*{}*", name(secret))).to_vec();
+    // (the key of other computers, which is beside it)
+    of.extend(["read", "edit", "shell"].map(|tool| format!("{tool}:*{}*", name(&service::shared_key_path()))));
     of.extend([format!("edit:{}", text(secret)), format!("edit:{}/*", text(state)), format!("edit:*{last}/*"), format!("shell:*{last}*")]);
     // (a link to the file, and the file)
     for f in files.iter().flat_map(|f| std::iter::once(f.clone()).chain(std::fs::canonicalize(f).ok().filter(|c| c != f))) {
@@ -2151,10 +2153,10 @@ const ROOM: &str = "GLYD_CODE_REPLY_ROOM";
 /// The room for a reply that the person chose, by `--reply-room` (true) or in the settings file, for `model` or for all.
 fn room_chosen(a: &Args, model: Option<&str>) -> Result<Option<(usize, bool)>, Stop> {
     let read = |n: &str| n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--reply-room {n}: not a number of tokens"));
-    if let Some(n) = a.flag("reply-room") {
-        return Ok(Some((read(n)?, true)));
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some(n) = a.flag("reply-room").map(str::to_string).or_else(|| env("GLYD_REPLY_ROOM")) {
+        return Ok(Some((read(&n)?, true)));
     }
-    let env = |k: &str| std::env::var(k).ok();
     let file = crate::config::File::load(&Args::from(["code".to_string()]), &env)?;
     Ok(file.value_of("reply-room", model.unwrap_or(""), &crate::config::ident).map(|n| read(&n)).transpose()?.map(|n| (n, false)))
 }
@@ -2333,7 +2335,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0 };
     takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
 
-    let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
+    let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()).or_else(service::shared_key) };
     let kept = if agent.ours { the_persons_settings(&asker.secret)? } else { None };
     if let Some(k) = &kept {
         let mut ask = |c: &crate::own_settings::Change| ask_at_the_terminal(k, c);

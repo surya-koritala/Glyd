@@ -561,6 +561,22 @@ pub(super) fn ranked<'m>(w: &Wanted, manifest: &'m Manifest, room: Option<u64>) 
     Ok((best, room))
 }
 
+/// How the model `name` that a person asked for runs here, at the level it names or the best one. The inner Err: why it does not.
+pub(super) fn one_named(w: &Wanted, name: &str, room: Option<u64>) -> Result<Result<Fits, String>, Stop> {
+    let (name, whose) = (name.to_string(), w.whose);
+    let again = w.flags.clone();
+    let found = unless_stopped(move || -> Result<Result<Fits, String>, Stop> {
+        let w = Wanted { whose, context: None, flags: again };
+        if let Some(f) = planned_for(whose, &name, None, &mut |name, n| plan_for(&w, name, n, false, room))? {
+            return Ok(Ok(f));
+        }
+        let v = plan_for(&w, &name, None, false, room)?;
+        let why = v.as_ref().and_then(|v| v["degrade"]["refusal"].as_str()).map(str::to_string);
+        Ok(Err(why.unwrap_or_else(|| "Glyd does not know this kind of model, or it needs more memory than there is".into())))
+    })?;
+    found
+}
+
 /// How each of `all` runs here by its `name`, of those that load, a few looked at at once, and the bytes of the graphics card's memory they were planned for. The
 /// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`here`, `room`: as `plan_for`'s.)
 fn planned_side_by_side<'t, T: Sync>(

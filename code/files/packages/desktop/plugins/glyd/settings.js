@@ -9,7 +9,8 @@ const LOOK = 3;
 const TEXT = { size: 13, lineHeight: 20, color: "text-muted", wrap: true };
 
 // `moved`: fires where the model may be another, or is known only now.
-exports.add = (ctx, current, moved) => {
+// `plain`: a model's name in plain words.
+exports.add = (ctx, current, moved, plain) => {
     const I18n = ctx.GetService("I18n");
     const Server = ctx.GetService("Server");
     const Dialog = ctx.GetService("Dialog");
@@ -19,7 +20,8 @@ exports.add = (ctx, current, moved) => {
     let now = null;
     let trouble = "";
     let fits = "";
-    let more = false;
+    // (the groups that are open)
+    const opened = new Set();
     let busy = "";
     let doing = "";
     let asked = null;
@@ -50,8 +52,13 @@ exports.add = (ctx, current, moved) => {
         }
         [now, trouble] = answer.trouble ? [null, answer.trouble] : [answer.said, ""];
         if (now != null) {
-            const first = now.try ? [{ id: "glyd-try", title: now.try.title, description: now.try.text, keywords: "glyd best fastest speed tune" }] : [];
-            entries(first.concat([{ id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }], now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key}` })))));
+            const best = now.try ? [{ id: "glyd-try", title: now.try.title, description: now.try.text, keywords: "glyd best fastest speed tune" }] : [];
+            entries(best.concat([
+                { id: "glyd-model", title: I18n.T("first.model"), description: I18n.T("first.model.text"), keywords: "glyd choose model" },
+                now.share ? { id: "glyd-share", title: now.share.title, description: now.share.text, keywords: "glyd network lan key host other computers" } : null,
+                { id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text"), keywords: "glyd tokens per second tok/s" },
+                { id: "glyd-held", title: I18n.T("held.search"), description: I18n.T("held.search.text"), keywords: "glyd remove delete disk size load unload keep find hugging face own variant adapter lora" },
+                { id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }].filter(Boolean), now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key} ${row.flag || ""} ${part.title}` })))));
         }
         changed.Fire();
         if (now == null || model === "") {
@@ -164,6 +171,77 @@ exports.add = (ctx, current, moved) => {
         await ask("try", { model: name(), answer: "stop" });
     }
 
+    // Everything back to its default: Glyd says what that would change, and the person says yes.
+    async function back() {
+        const model = name();
+        const title = now.back;
+        const asked = await ask("defaults", { model });
+        if (asked.trouble || asked.said.none) {
+            await Dialog.AlertAsync({ title, body: asked.trouble || asked.said.words });
+            return;
+        }
+        if (!(await Dialog.ConfirmAsync({ title, body: asked.said.words, confirmLabel: asked.said.label, cancelLabel: I18n.T("settings.no") }))) {
+            return;
+        }
+        const done = await ask("defaults", { model, yes: true });
+        if (done.trouble) {
+            await Dialog.AlertAsync({ title, body: done.trouble });
+        } else {
+            Toast.Success(title, done.said.words);
+            if (done.said.again) {
+                Toast.Info(I18n.T("settings.loads"));
+                await ask("load", { model });
+            }
+        }
+        await read();
+    }
+
+    // Letting other computers use Glyd: what it does is said, then the key is shown, this once.
+    async function share() {
+        const title = now.share.title;
+        const on = now.share.on;
+        const asked = on ? { said: { words: now.share.text, label: now.share.label } } : await ask("share", {});
+        if (asked.trouble) {
+            await Dialog.AlertAsync({ title, body: asked.trouble });
+            return;
+        }
+        if (!(await Dialog.ConfirmAsync({ title, body: asked.said.words, confirmLabel: asked.said.label, cancelLabel: I18n.T("settings.no") }))) {
+            return;
+        }
+        const done = await ask("share", { on: !on });
+        if (done.trouble) {
+            await Dialog.AlertAsync({ title, body: done.trouble });
+        } else if (done.said.key) {
+            // (in a field, from which it can be copied)
+            await Dialog.PromptAsync({ title, body: done.said.words, initial: done.said.key, confirmLabel: I18n.T("settings.done") });
+        } else {
+            await Dialog.AlertAsync({ title, body: done.said.words });
+        }
+        await read();
+    }
+    const shared = () =>
+        now.share == null
+            ? []
+            : [
+                  ui.settingsRow(
+                      { key: "share", id: "glyd-share", title: now.share.title, description: now.share.text },
+                      ui.button({ key: "share-turn", text: now.share.label, variant: "neutral", size: "small", onPress: () => task.spawn(share) }),
+                  ),
+              ];
+
+    // The model of the next message: one that is here, or the way to more.
+    async function choose() {
+        const list = ctx.GetService("Models").List().filter((one) => one.providerId === "glyd");
+        const options = list.map((one) => ({ value: one.modelId, label: one.name === one.modelId ? one.name : `${one.name} \u00b7 ${one.modelId}` }));
+        options.push({ value: "", label: I18n.T("more.command") });
+        const taken = await Dialog.SelectAsync({ title: I18n.T("first.model"), body: I18n.T("first.model.text"), options, value: name() });
+        if (taken === "") {
+            ctx.GetService("Layout").OpenSettings("settings#glyd-get");
+        } else if (taken) {
+            Composer.SetModel("glyd", taken);
+        }
+    }
+
     async function type(row) {
         const typed = await Dialog.PromptAsync({
             title: row.title,
@@ -232,6 +310,7 @@ exports.add = (ctx, current, moved) => {
                 waited = one.model;
             } else if (waited != null) {
                 if (one != null && one.model === waited && one.state === "done") {
+                    task.spawn(holds);
                     task.spawn(() => use(waited));
                 }
                 waited = null;
@@ -279,6 +358,132 @@ exports.add = (ctx, current, moved) => {
         }
     }
 
+    // The models that are here: what each takes, whether it is in memory, and what can be done with it.
+    let held = null;
+    let holding = false;
+    async function holds() {
+        if (holding) {
+            return;
+        }
+        holding = true;
+        const answer = await ask("models", {});
+        holding = false;
+        held = answer.said || { data: [], size: "" };
+        changed.Fire();
+    }
+    const named = (one) => {
+        const info = ctx.GetService("Models").Get("glyd", one.id);
+        return info != null && info.name ? info.name : one.id;
+    };
+    async function told(title, done) {
+        if (done.trouble) {
+            await Dialog.AlertAsync({ title, body: done.trouble });
+        } else {
+            Toast.Success(title, done.said.words);
+        }
+        await holds();
+    }
+    async function tend(one) {
+        const title = named(one);
+        const loaded = one.status === "loaded";
+        const way = await Dialog.SelectAsync({
+            title,
+            body: [one.id, one.own ? I18n.T("held.own", { from: one.from }) : I18n.T("held.size", { size: one.size })].join("\n"),
+            options: [
+                { value: "use", label: I18n.T("more.take") },
+                loaded ? { value: "unload", label: I18n.T("held.unload") } : { value: "load", label: I18n.T("held.load") },
+                { value: "pin", label: I18n.T(one.pinned ? "held.unpin" : "held.pin") },
+                { value: "remove", label: I18n.T("held.remove") },
+            ],
+            value: "use",
+        });
+        if (way === "use") {
+            await use(one.id);
+        } else if (way === "remove") {
+            const asked = await ask("remove", { model: one.id });
+            if (asked.trouble) {
+                await told(title, asked);
+            } else if (await Dialog.ConfirmAsync({ title, body: asked.said.words, confirmLabel: asked.said.label, cancelLabel: I18n.T("settings.no") })) {
+                await told(title, await ask("remove", { model: one.id, yes: true }));
+            }
+        } else if (way === "pin") {
+            await told(title, await ask("save", { model: one.id, key: "pin", part: "memory.own", value: one.pinned ? null : "true", when: "after" }));
+        } else if (way) {
+            Toast.Info(I18n.T(way === "load" ? "line.loading" : "held.unloads", { model: title }));
+            await told(title, await ask(way, { model: one.id }));
+        }
+    }
+
+    // A model of any name: looked at first, downloaded at the person's yes.
+    async function find() {
+        const title = I18n.T("find.title");
+        let typed = "";
+        let trouble = "";
+        while (!ended) {
+            typed = await Dialog.PromptAsync({ title, body: [I18n.T("find.text"), trouble].filter(Boolean).join("\n\n"), initial: typed, placeholder: "ORG/NAME", confirmLabel: I18n.T("find.look") });
+            if (typed == null || typed.trim() === "") {
+                return;
+            }
+            Toast.Info(I18n.T("find.looks", { model: typed.trim() }));
+            const found = await ask("look", { name: typed });
+            if (found.said) {
+                await get(found.said);
+                offered = null;
+                task.spawn(offers);
+                return;
+            }
+            trouble = found.trouble;
+        }
+    }
+
+    // A model of one's own: another one, with words that it is told each time.
+    async function make() {
+        const title = I18n.T("own.title");
+        const list = (held == null ? [] : held.data).filter((one) => !one.own);
+        const from = await Dialog.SelectAsync({ title, body: I18n.T("own.from"), options: list.map((one) => ({ value: one.id, label: `${named(one)} \u00b7 ${one.id}` })), value: name() });
+        const all = { from };
+        for (const [key, example] of [["name", "my-helper"], ["system", I18n.T("own.system.example")], ["temperature", "0.3"], ["adapter", ""]]) {
+            if (all.from == null) {
+                return;
+            }
+            const typed = await Dialog.PromptAsync({ title, body: I18n.T(`own.${key}`), placeholder: example, confirmLabel: I18n.T("own.next") });
+            if (typed == null || (key === "name" && typed.trim() === "")) {
+                return;
+            }
+            all[key] = typed;
+        }
+        let made = await ask("own", all);
+        if (made.said && !made.said.done && (await Dialog.ConfirmAsync({ title, body: made.said.words, confirmLabel: made.said.label, cancelLabel: I18n.T("settings.no") }))) {
+            made = await ask("own", Object.assign({ yes: true }, all));
+        }
+        if (made.trouble || made.said.done) {
+            await told(title, made);
+        }
+    }
+
+    function mine() {
+        if (held == null) {
+            task.spawn(holds);
+            return ui.loader({ key: "glyd-held", size: 14 });
+        }
+        const state = (one) => (one.status === "loaded" ? I18n.T(one.pinned ? "held.always" : "held.memory") : one.status === "loading" ? I18n.T("state.loading") : "");
+        return ui.col({ key: "glyd-held", w: "full", gap: 12 }, [
+            ui.settingsList(
+                { key: "glyd-held-list", title: held.size ? I18n.T("held.title", { size: held.size }) : I18n.T("held.none") },
+                held.data.map((one, at) =>
+                    ui.settingsRow(
+                        { key: `held-${one.id}`, id: at === 0 ? "glyd-held" : undefined, title: named(one), description: [one.id, one.own ? I18n.T("held.own", { from: one.from }) : one.size, state(one)].filter(Boolean).join(" \u00b7 ") },
+                        ui.button({ key: `held-${one.id}-do`, text: I18n.T("held.do"), label: `${named(one)}: ${I18n.T("held.do")}`, variant: "neutral", size: "small", onPress: () => task.spawn(() => tend(one)) }),
+                    ),
+                ),
+            ),
+            ui.row({ key: "glyd-held-more", gap: 8 }, [
+                ui.button({ key: "find", text: I18n.T("find.title"), variant: "neutral", size: "small", onPress: () => task.spawn(find) }),
+                ui.button({ key: "own", text: I18n.T("own.title"), variant: "neutral", size: "small", onPress: () => task.spawn(make) }),
+            ]),
+        ]);
+    }
+
     function downloads() {
         if (offered == null) {
             task.spawn(offers);
@@ -320,20 +525,42 @@ exports.add = (ctx, current, moved) => {
 
     const anchor = (part, row) => `glyd-${part.id}-${row.key}`;
 
-    const list = (part) =>
+    // What the first screen has beside Glyd's own rows.
+    const first = () => {
+        const model = current();
+        return [
+            ui.settingsRow(
+                { key: "first-model", id: "glyd-model", title: I18n.T("first.model"), description: I18n.T("first.model.text") },
+                ui.button({ key: "first-model-choose", text: model == null ? I18n.T("first.none") : plain(model), variant: "neutral", size: "small", onPress: () => task.spawn(choose) }),
+            ),
+        ];
+    };
+    const speed = () =>
+        ui.settingsRow(
+            { key: "first-speed", id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text") },
+            ui.button({
+                key: "first-speed-open",
+                text: I18n.T("first.speed.open"),
+                variant: "neutral",
+                size: "small",
+                onPress: () => ctx.GetService("Layout").OpenSettings("general#settings-show-tokens-per-second"),
+            }),
+        );
+
+    const list = (part, before = [], after = []) =>
         ui.settingsList(
             { key: `glyd-${part.id}`, title: part.title },
-            part.rows.map((row) =>
+            before.concat(part.rows.map((row) =>
                 ui.settingsRow(
                     {
                         key: `${part.id}.${row.key}`,
                         id: anchor(part, row),
                         title: row.title,
-                        description: [row.text, row.held || over(row), row.key === "context" ? fits : "", row.source === "default" ? "" : I18n.T("settings.source", { source: row.source, usual: row.default })].filter(Boolean).join(" "),
+                        description: [row.text, row.held || over(row), row.key === "context" ? fits : "", row.source === "default" ? "" : I18n.T("settings.source", { source: row.source, usual: row.default }), row.flag ? `(${row.flag})` : ""].filter(Boolean).join(" "),
                     },
                     control(row),
                 ),
-            ),
+            ), after),
         );
 
     // `target`: the row that a search shows; one under More opens that, until it is closed again.
@@ -358,31 +585,44 @@ exports.add = (ctx, current, moved) => {
                 ]),
             );
         }
+        const mine = now.parts.find((part) => part.first) || { id: "first", title: undefined, rows: [] };
+        rows.push(list(mine, first(), [speed()]));
+        rows.push(mine());
+        rows.push(downloads());
+        rows.push(ui.text(now.all || I18n.T("settings.all"), { key: "glyd-all", size: 15, lineHeight: 22, weight: "medium", color: "text-base" }));
         for (const part of now.parts) {
-            if (part.id !== "more") {
-                rows.push(list(part));
+            if (part.first || part.rows.length === 0) {
                 continue;
             }
-            const open = more || (target != null && target !== closed && part.rows.some((row) => anchor(part, row) === target));
+            const shown = target != null && target !== closed && (part.rows.some((row) => anchor(part, row) === target) || (part.id === "network" && target === "glyd-share"));
+            const open = opened.has(part.id) || shown;
+            const set = part.rows.filter((row) => row.source !== "default").length;
             rows.push(
                 ui.collapsible(
                     {
-                        key: "glyd-more",
-                        title: part.title,
+                        key: `glyd-group-${part.id}`,
+                        title: set > 0 ? `${part.title} \u00b7 ${I18n.T("settings.set", { count: set })}` : part.title,
                         open,
                         arrow: "after-title",
                         ghost: true,
                         onToggle: () => {
-                            more = !open;
-                            closed = open ? target : "";
+                            if (open) {
+                                opened.delete(part.id);
+                                closed = shown ? target : closed;
+                            } else {
+                                opened.add(part.id);
+                                closed = "";
+                            }
                             changed.Fire();
                         },
                     },
-                    open ? [list(Object.assign({}, part, { title: undefined }))] : [],
+                    open ? [part.text ? ui.text(part.text, Object.assign({ key: "text" }, TEXT)) : null, list(Object.assign({}, part, { title: undefined }), part.id === "network" ? shared() : [])].filter(Boolean) : [],
                 ),
             );
         }
-        rows.push(downloads());
+        if (now.back) {
+            rows.push(ui.row({ key: "glyd-back" }, [ui.button({ key: "glyd-back-button", text: now.back, variant: "neutral", size: "small", onPress: () => task.spawn(back) })]));
+        }
         if (now.last) {
             rows.push(ui.text(now.last, Object.assign({ key: "last" }, TEXT)));
         }

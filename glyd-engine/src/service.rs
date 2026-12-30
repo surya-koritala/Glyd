@@ -151,6 +151,41 @@ pub(crate) fn api_key() -> Option<String> {
     ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| std::env::var(k).ok()).filter(|k| !k.is_empty())
 }
 
+/// The key that "Let other computers use it" made (src/service/share.rs): the service has it where it listens for others, and this account's programs where they ask it.
+pub(crate) fn shared_key() -> Option<String> {
+    key_kept(&shared_key_path())
+}
+
+pub(crate) fn shared_key_path() -> PathBuf {
+    state_dir().join("network.key")
+}
+
+fn key_kept(at: &Path) -> Option<String> {
+    std::fs::read_to_string(at).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+/// Writes it for this account alone, in the place of another.
+fn keep_key(at: &Path, key: &str) -> std::io::Result<()> {
+    if let Some(d) = at.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let made = at.with_extension(format!("{}.new", random_hex(8)));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let done = o.open(&made).and_then(|mut f| f.write_all(key.as_bytes())).and_then(|()| std::fs::rename(&made, at));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&made);
+    }
+    done
+}
+
+/// The key that this account's programs send to a server of its own: the one of the environment, else the one above.
+pub(crate) fn key_to_send() -> Option<String> {
+    api_key().or_else(shared_key)
+}
+
 fn key_ok(key: &Option<String>, auth: Option<&str>) -> bool {
     use sha2::{Digest, Sha256};
     let Some(key) = key else { return true };
@@ -1477,7 +1512,8 @@ impl Launcher for Processes {
     fn seen(&self, port: u16) -> Option<Seen> {
         let mut s = proved_child(port).ok()?;
         let a = s.peer_addr().ok()?;
-        let (code, body) = send_on(&mut s, a, "GET", "/v1/glyd/status", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(200)).ok()?;
+        let (code, body) =
+            send_on(&mut s, a, "GET", "/v1/glyd/status", None, key_to_send().as_deref(), None, Instant::now() + Duration::from_millis(200)).ok()?;
         seen_of(&serde_json::from_str(&body).ok().filter(|_| code == 200)?)
     }
 
@@ -2656,7 +2692,7 @@ fn model_pressure(port: u16) -> Result<Option<serde_json::Value>, ()> {
     let mut s = proved_child(port).map_err(|_| ())?;
     let a = s.peer_addr().map_err(|_| ())?;
     let (code, body) =
-        send_on(&mut s, a, "GET", "/v1/glyd/info", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(500)).map_err(|_| ())?;
+        send_on(&mut s, a, "GET", "/v1/glyd/info", None, key_to_send().as_deref(), None, Instant::now() + Duration::from_millis(500)).map_err(|_| ())?;
     let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200).ok_or(())?;
     Ok(Some(v["memory"]["pressure"].clone()).filter(|p| p.is_object()))
 }
@@ -3206,7 +3242,9 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod holdings;
 mod settings;
+mod share;
 mod trying;
 pub(crate) use settings::PATH as SETTINGS;
 
@@ -3848,49 +3886,45 @@ impl Server {
     /// directories of its repos and their packed copies, by the names the store knows them by, never a path the request gives). A model that is loaded and idle is
     /// unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409), and none of its copies is loaded while its files go.
     fn delete(&self, s: &mut Stream, req: &Request, ollama: bool) {
-        let fail = |s: &mut Stream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
-        let name = asked_name(&req.body);
+        match self.removed(&asked_name(&req.body)) {
+            // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
+            Ok(_) if ollama => respond(s, 200, "application/json", "{}"),
+            Ok(v) => respond(s, 200, "application/json", &v.to_string()),
+            Err((code, why)) if ollama => ollama_error(s, code, &why),
+            Err((code, why)) => error(s, code, &why),
+        }
+    }
+
+    /// `delete` of the model `name`: what went. Err: the status and why not.
+    fn removed(&self, name: &str) -> Result<serde_json::Value, (u16, String)> {
         // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
         if let Some(dir) = &self.models().variants {
-            if let Some(x) = crate::variant::load_in(dir, &name, &self.manifest) {
+            if let Some(x) = crate::variant::load_in(dir, name, &self.manifest) {
                 self.pool.unload(Some(&x.name));
-                crate::variant::remove_in(dir, &name, &self.manifest);
+                crate::variant::remove_in(dir, name, &self.manifest);
                 self.pool.events.emit("deleted", &x.name, &x.from, serde_json::json!({ "freed_bytes": 0 }));
-                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}).to_string() };
-                return respond(s, 200, "application/json", &body);
+                return Ok(serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}));
             }
         }
-        let (repo, level) = match hub_model(&name, &self.manifest) {
-            Ok(x) => x,
-            Err((code, why)) => return fail(s, code, &why),
-        };
-        let repos = match models::repos_of(&repo, level.as_deref()) {
-            Ok(r) => r,
-            Err(why) => return fail(s, 400, &why),
-        };
+        let (repo, level) = hub_model(name, &self.manifest)?;
+        let repos = models::repos_of(&repo, level.as_deref()).map_err(|why| (400, why))?;
         if !self.claim(&repos) {
-            return fail(s, 409, &format!("{name} is being pulled or deleted now"));
+            return Err((409, format!("{name} is being pulled or deleted now")));
         }
         if let Err(why) = self.pool.hold_out(&repos) {
             self.unclaim(&repos);
-            return fail(s, 409, &why);
+            return Err((409, why));
         }
         let arg = level.as_ref().map_or_else(|| repo.clone(), |l| format!("{repo}:{l}"));
         let result = models::remove_in(&arg, &self.manifest, &self.admin.store.cache, &self.admin.store.packed);
         self.pool.let_in(&repos);
         self.unclaim(&repos);
-        match result {
-            Ok(gone) => {
-                let freed: u64 = gone.iter().map(|g| g.bytes).sum();
-                self.pool.events.emit("deleted", &name, &repo, serde_json::json!({ "freed_bytes": freed }));
-                let removed: Vec<serde_json::Value> =
-                    gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
-                // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
-                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}).to_string() };
-                respond(s, 200, "application/json", &body);
-            }
-            Err(why) => fail(s, 404, &why),
-        }
+        let gone = result.map_err(|why| (404, why))?;
+        let freed: u64 = gone.iter().map(|g| g.bytes).sum();
+        self.pool.events.emit("deleted", name, &repo, serde_json::json!({ "freed_bytes": freed }));
+        let removed: Vec<serde_json::Value> =
+            gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
+        Ok(serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}))
     }
 
     /// `POST /abort_request` passed to every loaded model, and the requests they asked to end added up. An abort of every request (`all`) passed the service's
@@ -4446,6 +4480,10 @@ pub(crate) trait More: Send + Sync {
     fn list(self: Arc<Self>) -> serde_json::Value;
     /// The model that the `POST` of `body` asks for. Err: it is none of the list.
     fn wanted(&self, body: &[u8]) -> Result<String, String>;
+    /// The answer to a `POST` that only has a model of any name looked at (`{"look": NAME}`), which is on the list from then on where it runs here. None: `body` asks for no look.
+    fn looked_at(&self, _body: &[u8]) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
 }
 
 /// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s).
@@ -4626,6 +4664,12 @@ impl Towards {
         if let Some(more) = self.more.as_ref().filter(|_| req.path == MORE) {
             if req.method != "POST" {
                 return respond(&mut client, 200, "application/json", &more.clone().list().to_string());
+            }
+            if let Some(said) = more.looked_at(&req.body) {
+                return match said {
+                    Ok(v) => respond(&mut client, 200, "application/json", &v.to_string()),
+                    Err(why) => error(&mut client, 422, &why),
+                };
             }
             // (the program has not the account's secret, which a request that manages the service is signed with: it is signed here, for a model of the list alone)
             let body = match more.wanted(&req.body) {
@@ -5232,7 +5276,7 @@ pub fn run(a: &Args) -> i32 {
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
     // (the checks of Host and Origin stay on for any address of this computer's own, a loopback one the user names included: an address that is not is the user's word to open it)
     let local_only = crate::server::is_loopback_addr(&host);
-    let key = api_key();
+    let key = api_key().or_else(|| if local_only { None } else { shared_key() });
     if let Some(why) = crate::server::bind_refusal(&host, key.is_some(), a.has("insecure-no-auth")) {
         eprintln!("glyd service: {why}");
         return 1;
@@ -5487,7 +5531,7 @@ fn queue_options(a: &Args) -> Result<(Option<usize>, Option<Duration>), String> 
 
 fn service_key(a: &Args) -> Option<String> {
     let _ = a;
-    api_key()
+    key_to_send()
 }
 
 /// `glyd ps [--port N] [--json]`: what the service holds.
@@ -5770,7 +5814,7 @@ pub fn kv(a: &Args) -> i32 {
         eprintln!("glyd kv: this account has no secret yet (glyd service makes it); the KV files' routes are the account's own");
         return 1;
     };
-    match kv_send(port, &secret, api_key().as_deref(), path, &body) {
+    match kv_send(port, &secret, key_to_send().as_deref(), path, &body) {
         Ok((200, b)) => {
             let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
             let n = |k: &str| v[k].as_u64().unwrap_or(0);
@@ -6763,7 +6807,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
             std::thread::spawn(move || crate::code::open_the_page(&page));
         }
     }
-    let key = api_key();
+    let key = key_to_send();
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let one_shot = a.flag("prompt").map(str::to_string);
     let once = match one_shot.as_ref().map(|_| crate::cli::once_of(a)).transpose() {

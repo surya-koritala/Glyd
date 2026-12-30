@@ -34,6 +34,18 @@ export async function more(at: Where, get: Ask = fetch): Promise<{ looking: bool
   }
 }
 
+/** Has Glyd look at a model of any name before anything of it is downloaded: a name, a Hub id or the address of its page. It is one of `more`'s from then on. */
+export async function look(at: Where, name: string, get: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<More | { trouble: string }> {
+  try {
+    const answer = await get(`${at.base}/v1/glyd/more`, { ...asked(at), method: "POST", body: JSON.stringify({ look: name }), signal: AbortSignal.timeout(300_000), timeout: false } as RequestInit)
+    const said = (await answer.json().catch(() => undefined)) as any
+    if (answer.ok && typeof said?.id === "string") return said
+    return { trouble: said?.error?.message ?? `Glyd answered ${answer.status}` }
+  } catch (error) {
+    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
+  }
+}
+
 /**
  * Has Glyd download the model, one of `more`'s: `shown` is told the bytes that are here and those of the whole as they come. What stands in the way, in Glyd's own
  * words; none where the model is here. What was downloaded before `signal` stays, and the next download goes on from there.
@@ -85,7 +97,7 @@ export const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(
 
 /** What a download is, said before it begins. */
 export const about = (one: More) =>
-  `${one.repo}, released ${one.released}${one.license ? `, license ${one.license}` : ""}. It runs ${one.runs}.\n` +
+  `${one.repo}${one.released ? `, released ${one.released}` : ""}${one.license ? `, license ${one.license}` : ""}. It runs ${one.runs}.\n` +
   `${size(one.bytes)} to download into ${one.into}, which takes about ${one.takes}.`
 
 export * as GlydMore from "./glyd-more.js"

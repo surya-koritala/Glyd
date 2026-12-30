@@ -1159,7 +1159,7 @@ pub fn made_in(root: &Path, packed_root: &Path) -> Vec<Made> {
 // ---- the commands --------------------------------------------------------------------------------------------------------------------------------------------
 
 /// Bytes as a person reads a size on disk: GiB from one GiB, else MiB.
-fn size(n: u64) -> String {
+pub(crate) fn size(n: u64) -> String {
     if n >= 1 << 30 {
         ui::gib(n)
     } else {

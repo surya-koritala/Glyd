@@ -11,21 +11,26 @@ import { GlydScreen } from "@opencode/util/glyd-screen"
 /** The id under which the page asks. */
 export const id = "glyd-settings"
 
-const calls = ["show", "fits", "check", "save", "load", "try", "file", "keep", "back"]
+const calls = ["show", "fits", "check", "save", "load", "unload", "models", "remove", "own", "defaults", "share", "try", "file", "keep", "back"]
 
 /** The download that the page asked for: one at a time, which goes on when the page is closed or read again. */
 type Download = { readonly model: string; readonly stop: AbortController; here: number; all: number; state: "running" | "done" | "stopped" | "failed"; trouble?: string }
 
-/** The models that can be downloaded, and the one that is on its way: `more` lists them, `pull` begins one (`model`) or stops it (`stop`). */
-export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "pull"> = GlydMore) => {
+/** The models that can be downloaded, and the one that is on its way: `more` lists them, `look` finds one of any name (`name`), `pull` begins one (`model`) or stops it (`stop`). */
+export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "pull"> & Partial<Pick<typeof GlydMore, "look">> = GlydMore) => {
   let one: Download | undefined
   const view = () => one && { model: one.model, here: one.here, all: one.all, state: one.state, ...(one.trouble && { trouble: one.trouble }) }
-  return async (method: "more" | "pull", input: { readonly model?: unknown; readonly stop?: unknown }): Promise<GlydScreen.Answer> => {
+  const shown = (one: GlydMore.More) => ({ ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })
+  return async (method: "more" | "look" | "pull", input: { readonly name?: unknown; readonly model?: unknown; readonly stop?: unknown }): Promise<GlydScreen.Answer> => {
     const at = place()
     if (!at) return { trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." }
     if (method === "more") {
       const offered = await from.more({ ...at, model: "" })
-      return { said: { looking: offered?.looking === true, why: offered?.why, models: (offered?.models ?? []).map((one) => ({ ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })), download: view() } }
+      return { said: { looking: offered?.looking === true, why: offered?.why, models: (offered?.models ?? []).map(shown), download: view() } }
+    }
+    if (method === "look") {
+      const found = typeof input.name === "string" && input.name.trim() !== "" && from.look ? await from.look({ ...at, model: "" }, input.name) : { trouble: "No model is named." }
+      return "trouble" in found ? found : { said: shown(found) }
     }
     if (input.stop === true) {
       if (one?.state === "running") {
@@ -64,7 +69,7 @@ export function own(headers: Readonly<Record<string, string | undefined>>) {
 /** The answer to the page's `method`: what Glyd said, or what stands in the way. */
 export async function call(headers: Readonly<Record<string, string | undefined>>, method: string, input: unknown, ask = GlydScreen.settings) {
   if (!own(headers)) return { trouble: "Glyd's settings are changed from Glyd Code's own page alone." }
-  if (method === "more" || method === "pull") return download(method, typeof input === "object" && input !== null ? input : {})
+  if (method === "more" || method === "look" || method === "pull") return download(method, typeof input === "object" && input !== null ? input : {})
   if (!calls.includes(method)) return { trouble: `Glyd's settings have no ${method}.` }
   return ask({ ...(typeof input === "object" ? input : {}), do: method })
 }

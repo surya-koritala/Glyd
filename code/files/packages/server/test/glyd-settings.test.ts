@@ -27,7 +27,7 @@ test("the server's own page alone asks for Glyd's settings", async () => {
     { "x-glyd-page": word, origin: page.origin },
   ])
     expect(await GlydSettings.call(headers, "show", {}, ask)).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
-  expect(await GlydSettings.call(page, "unload", {}, ask)).toEqual({ trouble: "Glyd's settings have no unload." })
+  expect(await GlydSettings.call(page, "shutdown", {}, ask)).toEqual({ trouble: "Glyd's settings have no shutdown." })
   expect(asked).toHaveLength(1)
 })
 

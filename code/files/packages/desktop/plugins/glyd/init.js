@@ -219,5 +219,5 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    settings.add(ctx, current, changed);
+    settings.add(ctx, current, changed, plain);
 });

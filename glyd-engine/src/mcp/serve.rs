@@ -1093,7 +1093,7 @@ fn host_of(a: &Args) -> Result<Host, String> {
     };
     let first = crate::connect::DEFAULT_PORT;
     Ok(Host {
-        asker: Asker { secret: service::ensure_secret()?, key: service::api_key() },
+        asker: Asker { secret: service::ensure_secret()?, key: service::key_to_send() },
         ports: (first..=first + 20).collect(),
         service,
         images,

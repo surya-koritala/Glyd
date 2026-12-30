@@ -304,14 +304,21 @@ The releases up to v0.43.0 do not have it.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it.
-- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, show how Glyd runs the model: its chat length (the context), its
-  level, how many requests it answers at once, drafting, how long it stays loaded, whether it is always loaded, thinking and temperature; below them what holds for
-  all models, and under *More* what matters where several people use one model. Each says what it does, which value holds, where that comes from and what the
-  default is. Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the
-  model has to load again, you are asked first, and it is loaded once the reply that is being written has ended, unless you say now. What you change is kept in
-  Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
-  default* takes it out again. A value that a flag or a variable gave when Glyd was started is shown as such, and cannot be changed there. `glyd config set KEY
-  VALUE`, with `--model NAME` for one model, does the same in a terminal, and has all the other settings too.
+- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best for this computer*,
+  the model, its quality (the level), its chat length (the context), thinking and the token speed. Below them, under *All settings*, is everything else that the config file can
+  say, in groups: answers, memory and graphics cards, several people at once, pictures and sound, network and safety, records and updates, and other programs. A search finds each of
+  them. Each says what it does and when to change it, which value holds, where that comes from, what the default is, and the flag that sets the same.
+  Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the model has to load again, you are
+  asked first, and it is loaded once the reply that is being written has ended, unless you say now. What opens Glyd to others, or keeps what people write, says so and asks. What you
+  change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
+  default* takes one out again, and *All back to the default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
+  cannot be changed there. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
+- **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, taken out of memory, kept there, or
+  removed, which says first how much room that frees and asks. *Find a model by its name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
+  here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
+  freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
+- **Other computers.** *Let other computers use it*, under *Network and safety*, makes a key, shows it once, and says at which address the computers of your network then reach Glyd's
+  background service. The key is kept for your account alone, not in the settings file. Turned off, the key is gone. Glyd Code's own window stays on this computer either way.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
   `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
   be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program

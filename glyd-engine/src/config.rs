@@ -653,6 +653,13 @@ pub fn changed_from(path: &Path, old: String, model: Option<&str>, all: &[(&str,
     Ok(Changed { path, old, new, file })
 }
 
+/// The file at `path` with the text `new` in the place of `old`.
+pub(crate) fn replaced(path: &Path, old: String, new: String) -> Result<Changed, String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let file = File::parse(&new, &path)?;
+    Ok(Changed { path, old, new, file })
+}
+
 impl Changed {
     /// The file's text as it was read, and as it is to be.
     pub(crate) fn texts(&self) -> (&str, &str) {
