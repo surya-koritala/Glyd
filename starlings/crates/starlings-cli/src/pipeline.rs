@@ -671,7 +671,7 @@ const MARK_EVERY: u32 = 16;
 /// goes back to. The chunk that ends there is a pass more, so a new copy is made only a whole
 /// chunk or more past the one before (past the prompt's first token where there is none: a shorter
 /// prompt is read again in one pass).
-fn copy_after(prompt: u32, start: u32, marked: u32, chunk: u32) -> u32 {
+pub fn copy_after(prompt: u32, start: u32, marked: u32, chunk: u32) -> u32 {
     let place = prompt.saturating_sub(MARK_BEFORE_END) / MARK_EVERY * MARK_EVERY;
     match place > start && place - marked.min(place) >= chunk {
         true => place,

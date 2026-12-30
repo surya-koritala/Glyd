@@ -6971,11 +6971,17 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     if again == head["tokens_sha256"] {
         assert_eq!(content, answer.as_str());
     }
-    // (all of the prompt but its last token, or none of it where the model goes on at a session's
-    // end alone)
+    // Where the stages copy the model's recurrent states: as far as the place of the copy in the
+    // first prompt (none of it where it has none). Else all of the prompt but its last token, or
+    // none of it where the model goes on at a session's end alone.
+    let copies = copies_states(&reference_stage);
+    let copied = u64::from(starlings_cli::pipeline::copy_after(prompt_len, 0, 0, chunk));
     let kept = number(&reports[1]["kept_tokens"]);
-    println!("REAL kept={kept} of {prompt_len}");
-    assert!([0, u64::from(prompt_len) - 1].contains(&kept), "{kept}");
+    println!("REAL kept={kept} of {prompt_len}, states copied: {copies}");
+    match copies {
+        true => assert_eq!(kept, copied),
+        false => assert!([0, u64::from(prompt_len) - 1].contains(&kept), "{kept}"),
+    }
     for worker in &cluster.workers {
         let state = stage_state(worker);
         assert_eq!(state["requests"], 2, "{state}");
@@ -7062,6 +7068,9 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     assert_eq!(none, 0, "another salt finds nothing");
     // (a model that can go back inside a conversation, as the same prompt again showed, does here)
     assert!(kept == 0 || found > 0, "{on}");
+    // (with recurrent states: at the first turn's end, or at its copy where the next prompt parts
+    // from its answer)
+    assert!(!copies || [copied, ended].contains(&found), "{on}");
     // Free the GPU before the whole-model reference.
     cluster.stop();
 
@@ -7397,6 +7406,25 @@ fn whole_model_reference(
     whole_model_replies(stage, layers, &asked, new, sampling, stop_tokens).remove(0)
 }
 
+/// Whether the engine of `stage` copies its model's recurrent states aside in a prompt, for a run
+/// that goes back there: by its own description, which loads nothing.
+#[cfg(all(feature = "test-backend", unix))]
+fn copies_states(stage: &starlings_cli::routes::StageRoute) -> bool {
+    use starlings_adapters::partial::glyd;
+    let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
+        &stage.executable,
+        &stage.executable_sha256,
+        &stage.arguments(),
+        &stage.environment,
+        stage.gpu_library_sha256.as_ref(),
+        &std::env::temp_dir().join("starlings-described-engine"),
+    )
+    .unwrap();
+    let described = glyd::describe(&mut stdout, &mut stdin).unwrap();
+    process.stop();
+    described["state"]["marks"] == true
+}
+
 /// The whole model in one process, one request after another: each one's prompt and reply, and
 /// the milliseconds it ran. A
 /// request is its turns and how many of the tokens before it goes on after, as a stage does (0:
@@ -7434,6 +7462,7 @@ fn whole_model_replies(
     )
     .unwrap();
     let d = glyd::describe(&mut stdout, &mut stdin).unwrap();
+    let copies = d["state"]["marks"] == true;
     let workload = ProfileWorkload {
         context_tokens: BoundedU32::new(context).unwrap(),
         prompt_tokens: BoundedU32::new(max_prompt).unwrap(),
@@ -7478,6 +7507,8 @@ fn whole_model_replies(
     .unwrap();
     template.plan_digest = byte_digest(b"whole-model reference run");
     let mut open: Option<String> = None;
+    // The tokens after which the open session's recurrent states were copied (0: none).
+    let mut copied = 0;
     let mut replies = Vec::new();
     for (turns, kept) in asked {
         worker.tokenize_chat(turns).unwrap();
@@ -7528,6 +7559,17 @@ fn whole_model_replies(
                 session
             }
         };
+        // (the states are copied where the stages copy them, and a chunk ends there as theirs do)
+        copied = if (1..=*kept).contains(&copied) {
+            copied
+        } else {
+            0
+        };
+        let mark = match copies {
+            true => starlings_cli::pipeline::copy_after(prompt.len() as u32, *kept, copied, chunk),
+            false => 0,
+        };
+        worker.mark(&session, mark).unwrap();
         let mut step = 0;
         let mut run = |start: u32, ids: &[u32], head: bool| {
             let mut scope = DataScope::from(&template);
@@ -7564,7 +7606,13 @@ fn whole_model_replies(
         let started = Instant::now();
         let mut reply = Vec::new();
         let mut start = *kept as usize;
-        for ids in prompt[start..].chunks(chunk as usize) {
+        let (to_mark, after) = prompt[start..].split_at((mark as usize).saturating_sub(start));
+        let chunks = |ids: &'_ [u32]| {
+            ids.chunks(chunk as usize)
+                .map(<[u32]>::to_vec)
+                .collect::<Vec<_>>()
+        };
+        for ids in chunks(to_mark).iter().chain(&chunks(after)) {
             let head = start + ids.len() == prompt.len();
             if let Some(token) = run(start as u32, ids, head) {
                 reply.push(token);
@@ -7576,6 +7624,7 @@ fn whole_model_replies(
             let token = run(start, &[*reply.last().unwrap()], true).unwrap();
             reply.push(token);
         }
+        copied = copied.max(mark);
         open = Some(session);
         replies.push((prompt, reply, started.elapsed().as_secs_f64() * 1e3));
     }
