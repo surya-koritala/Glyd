@@ -1,0 +1,1 @@
+- The record that Glyd keeps of a checkpoint it reads where it lies is read only in a folder that Glyd made in its cache, and names a whole path on this computer. Glyd's own records are not downloaded with a model or taken along by a packed copy.
