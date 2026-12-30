@@ -1544,6 +1544,42 @@ impl Sampler {
             && p.thinking.as_ref().is_none_or(|t| t.budget.is_none() && t.after.is_empty())
     }
 
+    /// Whether penalties on the tokens so far are all that the request changes on its rows (with a bias or an allowed list, which are the same on every row): what they change on the row
+    /// behind a guess then follows from the guesses before it (`counted_ahead`). Not with a bound on how far they look back, whose oldest token leaves as a new one comes.
+    pub fn counted(&self) -> bool {
+        let p = &self.p;
+        let penalties = p.repetition_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0;
+        penalties
+            && !self.host
+            && p.repeat_last_n.is_none()
+            && self.gram.is_none()
+            && self.gate.is_none()
+            && self.calls.is_none()
+            && p.min_tokens == 0
+            && p.dry.is_none()
+            && p.bad_words.is_empty()
+            && p.thinking.as_ref().is_none_or(|t| t.budget.is_none() && t.after.is_empty())
+    }
+
+    /// What the request's penalties change on the row behind each of the guesses `toks` (`counted`): what `proc` would make of it with those up to there in the reply.
+    pub fn counted_ahead(&mut self, toks: &[u32]) -> Vec<Option<Proc>> {
+        let Some(mut proc) = self.proc().filter(|_| self.counted()) else { return Vec::new() };
+        let (rep, said) = (self.p.repetition_penalty != 1.0, self.p.presence_penalty != 0.0 || self.p.frequency_penalty != 0.0);
+        let own = proc.entries.len();
+        let behind = |&t: &u32| {
+            let new = proc.entries[own..].iter().position(|e| e.token == t).map(|i| own + i);
+            let i = self.entry_at.get(&t).copied().or(new).unwrap_or_else(|| {
+                proc.entries.push(Entry { token: t, bias: None, seen: false, said: 0, rescue: false });
+                proc.entries.len() - 1
+            });
+            let e = &mut proc.entries[i];
+            e.seen |= rep;
+            e.said += said as u32;
+            Some(proc.clone())
+        };
+        toks.iter().map(behind).collect()
+    }
+
     /// What the request changes on the rows of a step behind the guesses `toks` (`guided`), one for each: the row's request as it stands once those up to there are its reply, and whether a grammar holds that
     /// row. Behind a guess that the grammar bars nothing is worth taking, and no row chooses that guess. Behind the one that ends a call the rows are without a grammar again; where another call opens among
     /// the guesses `in_a_grammar` says otherwise than what is told here, and the row behind is not the request's. Fewer than `toks`, or none: the rows behind those are not to be had.
@@ -2378,6 +2414,52 @@ mod tests {
             x ^= x >> 7;
             x ^= x << 17;
             x
+        }
+    }
+
+    /// What a penalty changes on the rows behind guesses is what it changes once they are the reply's: a token said before, one said twice among them and a new one; and a request that
+    /// changes its rows by more than counts has none made ahead.
+    #[test]
+    fn penalties_are_counted_ahead_as_they_are_counted() {
+        let sampler = |p: Params| Sampler::new(p, &[5, 9, 5, 2]);
+        for (rep, pres, freq) in [(1.1, 0.0, 0.0), (1.0, 0.5, 0.0), (1.3, 0.2, 0.4)] {
+            let p = Params { repetition_penalty: rep, presence_penalty: pres, frequency_penalty: freq, logit_bias: vec![(9, 1.5)], ..Params::default() };
+            let (mut ahead, mut one) = (sampler(p.clone()), sampler(p));
+            let guesses = [9, 7, 7, 5, 11, 9];
+            let made = ahead.counted_ahead(&guesses);
+            assert!(ahead.counted() && made.len() == guesses.len());
+            let sorted = |p: &Proc| {
+                let mut r = p.resolve(16);
+                r.entries.sort_by_key(|e| e.token);
+                r
+            };
+            for (t, m) in guesses.iter().zip(&made) {
+                one.note(*t);
+                assert_eq!(sorted(m.as_ref().unwrap()), sorted(&one.proc().unwrap()), "after {t} at {rep}, {pres}, {freq}");
+            }
+            // (and nothing of them is counted yet)
+            assert_eq!(
+                sorted(&ahead.proc().unwrap()),
+                sorted(
+                    &sampler(Params {
+                        logit_bias: vec![(9, 1.5)],
+                        repetition_penalty: rep,
+                        presence_penalty: pres,
+                        frequency_penalty: freq,
+                        ..Params::default()
+                    })
+                    .proc()
+                    .unwrap()
+                )
+            );
+        }
+        for p in [
+            Params::default(),
+            Params { min_tokens: 3, repetition_penalty: 1.1, ..Params::default() },
+            Params { repeat_last_n: Some(8), repetition_penalty: 1.1, ..Params::default() },
+        ] {
+            let mut s = sampler(p);
+            assert!(!s.counted() && s.counted_ahead(&[1, 2]).is_empty());
         }
     }
 
