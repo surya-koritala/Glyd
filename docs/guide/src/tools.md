@@ -283,6 +283,7 @@ The releases up to v0.43.0 do not have it.
 - **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
   the size of its download. Choosing one says its licence, where it runs, where it is kept and about how long it takes, and asks. The screen then shows how far
   the download is, and the model is loaded when it is here. A download that you stop is kept as far as it came, and goes on from there the next time.
+  On the page the same list is under *Get more models for this computer*, at the foot of the list of models, and in *Settings*, *Glyd*.
 - **No room for it.** Where another model of yours holds the memory, `glyd code` says which one, how much it holds and what lets go of it, and offers to work on that
   one instead.
 - **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it

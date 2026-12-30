@@ -13,6 +13,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Server = ctx.GetService("Server");
     const Sessions = ctx.GetService("Sessions");
     const Composer = ctx.GetService("Composer");
+    const Models = ctx.GetService("Models");
     const changed = ctx.CreateSignal();
     let models = [];
     let chosen = "";
@@ -44,7 +45,13 @@ module.exports = plugin.defineWindow((ctx) => {
         return models.find((item) => item.state === "ready") || null;
     }
 
-    // The name without its level, which stands beside it.
+    // The name in plain words, as the list of models has it.
+    function plain(model) {
+        const info = Models.Get("glyd", model.id);
+        return info != null && info.name ? info.name : model.id;
+    }
+
+    // The name that commands take, without its level, which stands beside it.
     function short(model) {
         const end = `:${model.level}`;
         return model.level && model.id.endsWith(end) ? model.id.slice(0, -end.length) : model.id;
@@ -117,8 +124,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (model == null) {
             return null;
         }
+        const name = plain(model);
         const facts = [
-            model.level ? I18n.T("level", { level: model.level }) : null,
+            name !== model.id || model.level ? [name !== model.id ? short(model) : null, model.level ? I18n.T("level", { level: model.level }) : null].filter(Boolean).join(" \u00b7 ") : null,
             I18n.T(model.here ? "here" : "elsewhere"),
             model.window ? I18n.T("context", { tokens: I18n.Number(model.window) }) : null,
             memory(model),
@@ -127,7 +135,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ].filter(Boolean);
         const rows = [
             ui.text(I18n.T("title"), { key: "title", size: 12, lineHeight: 18, weight: "medium", color: "text-base" }),
-            ui.text(short(model), Object.assign({ key: "name" }, FACT)),
+            ui.text(name, Object.assign({ key: "name" }, FACT)),
         ];
         facts.forEach((fact, at) => rows.push(ui.text(fact, Object.assign({ key: `fact-${at}` }, FACT))));
         if (model.state !== "ready") {
@@ -143,6 +151,33 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddSlot({ id: "model", at: "sidebar.footer", render: about });
     ctx.AddSlot({ id: "beside", at: "session.panel.new", render: about });
 
+    // Three things to try, while the box is empty: a press writes the words into it, and the person sends them.
+    const TRIES = ["explain", "build", "check"];
+    let empty = true;
+    function tries() {
+        return ui.row(
+            { key: "glyd-tries", gap: 8, align: "center", wrap: true, role: "group", label: I18n.T("try.title") },
+            TRIES.map((one) =>
+                ui.button({
+                    key: `try-${one}`,
+                    text: I18n.T(`try.${one}`),
+                    variant: "neutral",
+                    size: "small",
+                    onPress: () => {
+                        Composer.SetText(I18n.T(`try.${one}.words`));
+                        Composer.Focus();
+                    },
+                }),
+            ),
+        );
+    }
+    Composer.TextChanged.Connect((text) => {
+        if ((text === "") !== empty) {
+            empty = text === "";
+            changed.Fire();
+        }
+    });
+
     // The first screen's line, under the box.
     ctx.AddSlot({
         id: "line",
@@ -153,12 +188,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 return null;
             }
             const parts = [
-                model.level ? I18n.T("level", { level: model.level }) : null,
-                model.here ? I18n.T("line.here") : null,
+                model.here ? I18n.T("here") : null,
                 memory(model),
                 model.ram ? I18n.T("memory.rest", { held: gib(model.ram) }) : null,
             ].filter(Boolean);
-            return ui.text(parts.join(" \u00b7 "), Object.assign({ key: "glyd-line" }, FACT, { truncate: false, wrap: true }));
+            const line = ui.text(parts.join(" \u00b7 "), Object.assign({ key: "glyd-line" }, FACT, { truncate: false, wrap: true }));
+            return ui.col({ key: "glyd-first", w: "full", gap: 16 }, empty ? [line, tries()] : [line]);
         },
     });
 
@@ -174,7 +209,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 return null;
             }
             const stopped = model.state === "failed" || model.state === "silent";
-            return ui.text(I18n.T(`line.${model.state}`, { model: short(model) }), {
+            return ui.text(I18n.T(`line.${model.state}`, { model: plain(model) }), {
                 key: "glyd-state",
                 size: 13,
                 lineHeight: 20,

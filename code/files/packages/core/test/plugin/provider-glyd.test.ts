@@ -3,7 +3,7 @@ import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
-import { choices, make, Page, replyRoom } from "@opencode/core/plugin/provider/glyd"
+import { choices, make, Page, replyRoom, roomTold } from "@opencode/core/plugin/provider/glyd"
 import { Provider } from "@opencode/core/provider"
 import { Document, Info } from "@opencode/schema/config"
 import { describe, expect } from "bun:test"
@@ -38,7 +38,7 @@ const settings = (origin: string) =>
     }),
   })
 
-type Kept = { status?: string; window: number; images?: boolean; thinks?: boolean; template?: { text: string; enable_thinking: string | null }; more?: object }
+type Kept = { status?: string; room?: number | null; window: number; images?: boolean; thinks?: boolean; template?: { text: string; enable_thinking: string | null }; more?: object }
 const server = Effect.acquireRelease(
   Effect.sync(() => {
     const state = { down: false, asked: [] as string[], models: {} as Record<string, Kept> }
@@ -49,7 +49,7 @@ const server = Effect.acquireRelease(
         if (state.down) return new Response(null, { status: 503 })
         if (request.headers.get("authorization") !== "Bearer the key") return new Response(null, { status: 401 })
         if (url.pathname === "/v1/models")
-          return Response.json({ object: "list", data: Object.entries(state.models).map(([id, kept]) => ({ id, status: kept.status })) })
+          return Response.json({ object: "list", data: Object.entries(state.models).map(([id, kept]) => ({ id, status: kept.status, reply_room: kept.room })) })
         const name = url.searchParams.get("model")!
         state.asked.push(name)
         const kept = state.models[name]!
@@ -68,12 +68,12 @@ const server = Effect.acquireRelease(
   ({ http }) => Effect.promise(() => http.stop(true)),
 )
 
-const begin = Effect.fn(function* (origin: string) {
+const begin = Effect.fn(function* (origin: string, told?: ReturnType<typeof roomTold>) {
   const config = yield* Config.Test
   yield* config.setEntries([settings(origin)])
   const host = yield* PluginHost.make(yield* Plugin.Service, "test")
   yield* ConfigProviderPlugin.Plugin.effect(host)
-  yield* make("5 millis").effect(host)
+  yield* make("5 millis", told).effect(host)
   const models = yield* Model.Service
   return { page: host.rpc(Page), model: (name: string) => models.get(glyd, Model.ID.make(name)) }
 })
@@ -107,7 +107,7 @@ describe("GlydPlugin", () => {
       expect(yield* model("new:8b:linnet")).toBeUndefined()
       state.models["new:8b:linnet"]!.status = "loaded"
       const got = yield* eventually(model("new:8b:linnet"), (item) => item !== undefined)
-      expect(got).toMatchObject({ name: "new:8b:linnet", limit: { context: 40_960 }, capabilities: { tools: true } })
+      expect(got).toMatchObject({ name: "New 8B, good quality", limit: { context: 40_960 }, capabilities: { tools: true } })
       expect(yield* model("plain")).toBeUndefined()
       // out of memory again it stays; a level that the service packed is in its list only while it is loaded, and the next message loads it
       delete state.models["new:8b:linnet"]
@@ -207,6 +207,27 @@ describe("GlydPlugin", () => {
   )
 
   it.live("the room of a reply is what Glyd's own command plans for", () =>
-    Effect.sync(() => expect([8_192, 32_767, 32_768, 131_071, 131_072].map(replyRoom)).toEqual([1_024, 4_095, 16_384, 16_384, 32_000])),
+    Effect.sync(() => expect([8_192, 32_767, 32_768, 131_071, 131_072].map((window) => replyRoom(window))).toEqual([1_024, 4_095, 16_384, 16_384, 32_000])),
+  )
+
+  it.live("a room that the person chose holds from the next look on, as far as the window has it, and a flag's over what is set", () =>
+    Effect.gen(function* () {
+      expect([replyRoom(65_536, 4_096), replyRoom(65_536, 60_000), replyRoom(8_192, 8_192), replyRoom(32_768, 30_000)]).toEqual([4_096, 49_536, 4_096, 16_768])
+      expect(["4096", "4096!", "", undefined, "x"].map(roomTold)).toEqual([{ tokens: 4_096, flag: false }, { tokens: 4_096, flag: true }, undefined, undefined, undefined])
+      for (const [told, first, set, after] of [
+        [undefined, 16_384, 20_000, 20_000],
+        [{ tokens: 5_000, flag: false }, 5_000, 20_000, 20_000],
+        [{ tokens: 5_000, flag: false }, 5_000, null, 16_384],
+        [{ tokens: 5_000, flag: true }, 5_000, 20_000, 5_000],
+      ] as const) {
+        const { state, http } = yield* server
+        state.models = { "one:wren": { status: "loaded", window: 65_536 } }
+        const { model } = yield* begin(http.url.origin, told)
+        yield* eventually(model("one:wren"), (one) => one?.limit.output === first)
+        state.models["one:wren"]!.room = set
+        yield* Effect.sleep("60 millis")
+        yield* eventually(model("one:wren"), (one) => one?.limit.output === after)
+      }
+    }),
   )
 })

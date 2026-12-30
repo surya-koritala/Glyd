@@ -24,7 +24,7 @@ index 8acf6cff..d1d652e4 100644
    DynamicProviderPlugin,
    ConfigObservers.websearch,
 diff --git a/packages/tui/src/component/dialog-model.tsx b/packages/tui/src/component/dialog-model.tsx
-index 2d862c7c..d95a1df3 100644
+index 2d862c7c..473d5437 100644
 --- a/packages/tui/src/component/dialog-model.tsx
 +++ b/packages/tui/src/component/dialog-model.tsx
 @@ -1,10 +1,9 @@
@@ -39,7 +39,7 @@ index 2d862c7c..d95a1df3 100644
  import { DialogVariant } from "./dialog-variant"
  import * as fuzzysort from "fuzzysort"
  import { useConnected } from "./use-connected"
-@@ -12,9 +11,11 @@ import { useData } from "../context/data"
+@@ -12,9 +11,12 @@ import { useData } from "../context/data"
  import { modelPreferenceKey } from "../model-preference"
  import { useLocation } from "../context/location"
  import { useNewDesigns } from "../config"
@@ -48,11 +48,12 @@ index 2d862c7c..d95a1df3 100644
  import { Spinner } from "./spinner"
 +import { DialogGlydLoad } from "./dialog-glyd-load"
 +import { DialogGlydMore, DialogGlydPull } from "./dialog-glyd-more"
++import { GlydName } from "@opencode/util/glyd-name"
 +import { ask, models as glydModels, more, size, where, type More } from "../util/glyd"
  
  const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-helium", variant: "high" }]])
  
-@@ -38,10 +39,50 @@ export function openAfterSignIn(
+@@ -38,10 +40,50 @@ export function openAfterSignIn(
  export function DialogModel(props: { integrationID?: string }) {
    const local = useLocal()
    const dialog = useDialog()
@@ -106,7 +107,7 @@ index 2d862c7c..d95a1df3 100644
      local.model.set({ providerID, modelID }, { recent: true })
      const list = local.model.variant.list()
      const cur = local.model.variant.current()
-@@ -56,27 +97,14 @@ export function DialogModel(props: { integrationID?: string }) {
+@@ -56,27 +98,14 @@ export function DialogModel(props: { integrationID?: string }) {
      dialog.clear()
    }
  
@@ -136,7 +137,7 @@ index 2d862c7c..d95a1df3 100644
  }) {
    const local = useLocal()
    const newDesigns = useNewDesigns()
-@@ -90,7 +118,23 @@ function DialogConnectedModels(props: {
+@@ -90,7 +119,23 @@ function DialogConnectedModels(props: {
      value !== undefined &&
      local.model.favorite().some((item) => item.providerID === value.providerID && item.modelID === value.modelID)
    // Under new designs the detail row shows the price, so the trailing slot only marks favorites.
@@ -160,7 +161,7 @@ index 2d862c7c..d95a1df3 100644
      if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
      return isFreeModel(model) ? "Free" : undefined
    }
-@@ -123,6 +167,28 @@ function DialogConnectedModels(props: {
+@@ -123,6 +168,28 @@ function DialogConnectedModels(props: {
  
    const showExtra = createMemo(() => connected() && !integrationID())
  
@@ -170,16 +171,16 @@ index 2d862c7c..d95a1df3 100644
 +    const needle = query().trim().toLowerCase()
 +    const listed = said.models
 +      .filter((one) => !models().some((model) => model.providerID === "glyd" && model.modelID === one.id))
-+      .filter((one) => one.id.toLowerCase().includes(needle))
-+      .map((one) => ({ title: one.id, footer: size(one.bytes), one: one as More | undefined }))
++      .map((one) => ({ title: GlydName.plain(one.id), id: one.id, footer: size(one.bytes), one: one as More | undefined }))
++      .filter((one) => `${one.title} ${one.id}`.toLowerCase().includes(needle))
 +    const words = said.looking ? "Looking for more that this computer runs…" : said.why && `No more were found: ${said.why}`
-+    if (words && !needle) listed.push({ title: words, footer: "", one: undefined })
++    if (words && !needle) listed.push({ title: words, id: "", footer: "", one: undefined })
 +    return listed.map((item) => ({
-+      key: `more ${item.title}`,
++      key: `more ${item.id || item.title}`,
 +      value: { providerID: "glyd", modelID: item.one?.id ?? "" },
 +      title: item.title,
 +      releaseDate: "",
-+      description: undefined,
++      description: item.id || undefined,
 +      category: "To download",
 +      footer: item.footer,
 +      onSelect: () => item.one && props.onDownload(item.one),
@@ -189,7 +190,32 @@ index 2d862c7c..d95a1df3 100644
    // Built apart from the query so that typing reuses the same options and the list keeps its rows instead of
    // rebuilding one per model on every key.
    const modelOptions = createMemo(() =>
-@@ -240,23 +306,12 @@ function DialogConnectedModels(props: {
+@@ -145,12 +212,13 @@ function DialogConnectedModels(props: {
+             providerName: provider?.name ?? model.providerID,
+             title: model.name,
+             releaseDate: model.time.released,
+-            description: newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
++            // (a model of this computer by its plain name, with the name that commands take beside it)
++            description: model.providerID === "glyd" && model.name !== model.modelID ? model.modelID : newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
+             category: connected() ? (freeGroup(model) ? "Free" : (provider?.name ?? model.providerID)) : undefined,
+             footer: trailing(model, favorite),
+             // Search results name the provider inline. The trailing slot keeps the favorite marker instead of
+             // falling back to the provider name.
+-            searchDescription: newDesigns() ? (provider?.name ?? model.providerID) : undefined,
++            searchDescription: newDesigns() && model.providerID !== "glyd" ? (provider?.name ?? model.providerID) : undefined,
+             searchFooter: newDesigns() ? (trailing(model, favorite) ?? "") : undefined,
+             free: isFreeModel(model),
+             onSelect() {
+@@ -167,7 +235,7 @@ function DialogConnectedModels(props: {
+     if (needle)
+       return prioritizeFavorites(
+         sortModelOptions(
+-          fuzzysort.go(needle, modelOptions(), { keys: ["title", "category"] }).map((item) => item.obj),
++          fuzzysort.go(needle, modelOptions(), { keys: ["title", "description", "category"] }).map((item) => item.obj),
+           false,
+         ),
+         favoritePriority,
+@@ -240,23 +308,12 @@ function DialogConnectedModels(props: {
      <DialogSelect<ReturnType<typeof options>[number]["value"]>
        searchInTitle
        titlePlaceholder="Search models"

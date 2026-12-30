@@ -30,3 +30,39 @@ test("the server's own page alone asks for Glyd's settings", async () => {
   expect(await GlydSettings.call(page, "unload", {}, ask)).toEqual({ trouble: "Glyd's settings have no unload." })
   expect(asked).toHaveLength(1)
 })
+
+test("the page's download is one at a time, goes on by itself and says how far it is", async () => {
+  const one = { id: "qwen4:35b-a3b:wren", repo: "Qwen/Qwen4-35B-A3B", released: "2026-11-01", bytes: 19_500_000_000, into: "~/models", takes: "9 minutes", runs: "on the graphics card" }
+  const begun: { model: string; signal: AbortSignal; shown: (here: number, all: number) => void; end: (said?: { trouble: string }) => void }[] = []
+  const from = {
+    more: async () => ({ looking: false, models: [one] }),
+    pull: (at: { model: string }, signal: AbortSignal, shown: (here: number, all: number) => void) =>
+      new Promise<{ trouble: string } | undefined>((end) => void begun.push({ model: at.model, signal, shown, end })),
+  }
+  const download = GlydSettings.downloads(() => ({ base: "http://127.0.0.1:8000", key: "k" }), from)
+  const listed = async () => ((await download("more", {})) as any).said
+  expect(await listed()).toMatchObject({ looking: false, models: [{ id: one.id, size: "19.5 GB", about: expect.stringContaining("19.5 GB to download into ~/models, which takes about 9 minutes.") }] })
+  expect(begun).toHaveLength(0)
+  await download("pull", { model: one.id })
+  begun[0]!.shown(5, 10)
+  expect((await listed()).download).toEqual({ model: one.id, here: 5, all: 10, state: "running" })
+  // (asked for again it is the same one, and another waits its turn)
+  await download("pull", { model: one.id })
+  expect(await download("pull", { model: "another" })).toEqual({ trouble: `${one.id} is on its way: one model is downloaded at a time.` })
+  expect(begun).toHaveLength(1)
+  await download("pull", { stop: true })
+  expect([begun[0]!.signal.aborted, (await listed()).download.state]).toEqual([true, "stopped"])
+  begun[0]!.end({ trouble: "aborted" })
+  // (it goes on, and what stands in the way is said)
+  await download("pull", { model: one.id })
+  begun[1]!.end({ trouble: "the disk is full" })
+  await Bun.sleep(1)
+  expect((await listed()).download).toMatchObject({ state: "failed", trouble: "the disk is full" })
+  await download("pull", { model: one.id })
+  begun[2]!.end()
+  await Bun.sleep(1)
+  expect((await listed()).download.state).toBe("done")
+  expect(await GlydSettings.downloads(() => undefined, from)("pull", { model: one.id })).toEqual({ trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." })
+  // (no plugin of the page begins one)
+  expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, "pull", { model: one.id })).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
+})

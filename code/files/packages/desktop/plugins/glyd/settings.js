@@ -51,7 +51,7 @@ exports.add = (ctx, current, moved) => {
         [now, trouble] = answer.trouble ? [null, answer.trouble] : [answer.said, ""];
         if (now != null) {
             const first = now.try ? [{ id: "glyd-try", title: now.try.title, description: now.try.text, keywords: "glyd best fastest speed tune" }] : [];
-            entries(first.concat(now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key}` })))));
+            entries(first.concat([{ id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }], now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key}` })))));
         }
         changed.Fire();
         if (now == null || model === "") {
@@ -211,6 +211,113 @@ exports.add = (ctx, current, moved) => {
         return ui.row({ key: `${id}-control`, gap: 8, align: "center" }, parts);
     }
 
+    // The models that are not here: the list as Glyd finds them, and the one that is on its way.
+    let offered = null;
+    let looking = false;
+    async function offers() {
+        if (looking) {
+            return;
+        }
+        looking = true;
+        let waited = null;
+        while (!ended) {
+            const answer = await ask("more", {});
+            const said = answer.said || { models: [], why: answer.trouble };
+            if (JSON.stringify(said) !== JSON.stringify(offered)) {
+                offered = said;
+                changed.Fire();
+            }
+            const one = said.download;
+            if (one != null && one.state === "running") {
+                waited = one.model;
+            } else if (waited != null) {
+                if (one != null && one.model === waited && one.state === "done") {
+                    task.spawn(() => use(waited));
+                }
+                waited = null;
+            }
+            if (!said.looking && waited == null) {
+                break;
+            }
+            await task.wait(1);
+        }
+        looking = false;
+    }
+
+    async function get(one) {
+        const again = offered != null && offered.download != null && offered.download.model === one.id && offered.download.state !== "done";
+        if (!again && !(await Dialog.ConfirmAsync({ title: I18n.T("more.ask", { model: one.title || one.id }), body: one.about, confirmLabel: I18n.T("more.yes"), cancelLabel: I18n.T("settings.no") }))) {
+            return;
+        }
+        const answer = await ask("pull", { model: one.id });
+        if (answer.trouble) {
+            await Dialog.AlertAsync({ title: one.title || one.id, body: answer.trouble });
+        }
+        task.spawn(offers);
+    }
+
+    // The model that came is loaded, and the conversation goes on with it where the person says so.
+    async function use(model) {
+        Toast.Success(I18n.T("more.here", { model }));
+        if (!(await Dialog.ConfirmAsync({ title: I18n.T("more.here", { model }), body: I18n.T("more.use"), confirmLabel: I18n.T("more.take"), cancelLabel: I18n.T("settings.no") }))) {
+            return;
+        }
+        Toast.Info(I18n.T("line.loading", { model }));
+        const loaded = await ask("load", { model });
+        if (loaded.trouble) {
+            await Dialog.AlertAsync({ title: model, body: loaded.trouble });
+            return;
+        }
+        // (the list of models has it some seconds later)
+        for (let n = 0; n < 30 && !ended; n++) {
+            if (ctx.GetService("Models").List().some((one) => one.providerId === "glyd" && one.modelId === model)) {
+                Composer.SetModel("glyd", model);
+                Toast.Success(I18n.T("more.now", { model }));
+                return;
+            }
+            await task.wait(1);
+        }
+    }
+
+    function downloads() {
+        if (offered == null) {
+            task.spawn(offers);
+            return ui.row({ key: "glyd-more-models", gap: 8, align: "center" }, [ui.loader({ size: 14 }), ui.text(I18n.T("more.looking"), TEXT)]);
+        }
+        const way = offered.download;
+        const rows = offered.models.map((one) => {
+            const mine = way != null && way.model === one.id ? way : null;
+            const words = {
+                running: () => (mine.all ? I18n.T("more.come", { here: gigabytes(mine.here), all: gigabytes(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
+                stopped: () => I18n.T("more.stopped"),
+                failed: () => mine.trouble,
+                done: () => I18n.T("more.done"),
+            };
+            const about = `${one.id} \u00b7 ${I18n.T("more.facts", { size: one.size, takes: one.takes, runs: one.runs })}`;
+            const control =
+                mine != null && mine.state === "running"
+                    ? ui.button({ key: `${one.id}-stop`, text: I18n.T("settings.stop"), variant: "ghost", size: "small", onPress: () => task.spawn(() => ask("pull", { stop: true })) })
+                    : mine != null && mine.state === "done"
+                      ? ui.button({ key: `${one.id}-use`, text: I18n.T("more.take"), variant: "neutral", size: "small", onPress: () => task.spawn(() => use(one.id)) })
+                      : ui.button({
+                            key: `${one.id}-get`,
+                            text: I18n.T(mine != null ? "more.again" : "more.get"),
+                            variant: "neutral",
+                            size: "small",
+                            disabled: way != null && way.state === "running",
+                            onPress: () => task.spawn(() => get(one)),
+                        });
+            return ui.settingsRow({ key: `get-${one.id}`, title: one.title || one.id, description: mine != null ? words[mine.state]() : about }, control);
+        });
+        // (a look that stood in the way is begun again when the page is opened anew)
+        const none = offered.looking ? I18n.T("more.looking") : offered.why ? I18n.T("more.none", { why: offered.why }) : rows.length === 0 ? I18n.T("more.all") : "";
+        return ui.col({ key: "glyd-more-models", w: "full", gap: 8 }, [
+            rows.length > 0 ? ui.settingsList({ key: "glyd-get", title: I18n.T("more.title") }, rows) : null,
+            none ? ui.text(none, Object.assign({ key: "none" }, TEXT)) : null,
+        ].filter(Boolean));
+    }
+    const gigabytes = (bytes) => (bytes / 1e9).toFixed(1);
+
     const anchor = (part, row) => `glyd-${part.id}-${row.key}`;
 
     const list = (part) =>
@@ -275,6 +382,7 @@ exports.add = (ctx, current, moved) => {
                 ),
             );
         }
+        rows.push(downloads());
         if (now.last) {
             rows.push(ui.text(now.last, Object.assign({ key: "last" }, TEXT)));
         }
@@ -342,6 +450,15 @@ exports.add = (ctx, current, moved) => {
     entries([]);
     task.spawn(read);
 
+    ctx.AddCommand({
+        id: "models",
+        title: I18n.T("more.command"),
+        slash: { name: "download" },
+        run: () => {
+            offered = null;
+            ctx.GetService("Layout").OpenSettings("settings");
+        },
+    });
     ctx.AddCommand({
         id: "settings",
         title: I18n.T("settings.command"),

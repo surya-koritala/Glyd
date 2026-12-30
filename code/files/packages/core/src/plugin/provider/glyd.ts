@@ -1,5 +1,6 @@
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Document } from "@opencode/schema/config"
+import { GlydName } from "@opencode/util/glyd-name"
 import { GlydSpeed } from "@opencode/util/glyd-speed"
 import { Rpc } from "@opencode/schema/rpc"
 import { type Duration, Effect, Option, Schedule, Schema } from "effect"
@@ -11,7 +12,7 @@ import { configuredAPIKey, foldSettings } from "./configured.js"
 
 const providerID = "glyd"
 
-const List = Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String, status: Schema.optional(Schema.String) })) })
+const List = Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String, status: Schema.optional(Schema.String), reply_room: Schema.optional(Schema.NullOr(Schema.Number)) })) })
 const Info = Schema.Struct({
   limits: Schema.Struct({ context_tokens: Schema.Int }),
   capabilities: Schema.optional(Schema.Array(Schema.String)),
@@ -103,8 +104,24 @@ const own = (base: string) => {
   return host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host)
 }
 
-/** The most tokens of one reply that are asked for; fewer where the conversation leaves fewer. (`reply_room` in Glyd's own code.rs, with the reasons.) */
-export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 16_384 : 32_000)
+/**
+ * The most tokens of one reply that are asked for; fewer where the conversation leaves fewer. `chosen`: the person's own number, as far as it leaves the conversation its part.
+ * (`room_of` and `reply_room` in Glyd's own code.rs, with the reasons.)
+ */
+export const replyRoom = (window: number, chosen?: number) =>
+  chosen !== undefined
+    ? Math.max(1, Math.min(chosen, window < 32_768 ? Math.floor(window / 2) : window - 16_000))
+    : window < 32_768
+      ? Math.floor(window / 8)
+      : window < 131_072
+        ? 16_384
+        : 32_000
+
+/** The person's number as `glyd code` told it at the start: `N!` by its flag, which goes over what is set while this runs, or `N` out of the settings file. */
+export const roomTold = (text: string | undefined) => {
+  const said = /^(\d+)(!?)$/.exec(text ?? "")
+  return said ? { tokens: Number(said[1]), flag: said[2] === "!" } : undefined
+}
 
 /**
  * What can be chosen of a model's thinking, by what its chat template does with a request (`Thinks` in Glyd's own code.rs): how much, whether it does at all, or nothing.
@@ -133,13 +150,17 @@ const planned = (info: typeof Info.Type | undefined) => info && JSON.stringify([
  *
  * It comes after the settings' own plugin, so that a model loaded again with another window is not kept to the one the settings began with.
  */
-export const make = (interval: Duration.Input = "5 seconds") =>
+export const make = (interval: Duration.Input = "5 seconds", told = roomTold(process.env.GLYD_CODE_REPLY_ROOM)) =>
   define({
     id: "glyd.provider",
     effect: Effect.fn(function* (ctx) {
       const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
       const config = yield* Config.Service
       const known = new Map<string, typeof Info.Type>()
+      /** the room for a reply that the person set for each model, as the background service says it now */
+      const rooms = new Map<string, number | undefined>()
+      /** each model's name in plain words, with what its level is to a person */
+      let names = new Map<string, string>()
       /** the models that the settings do not name */
       const later = new Set<string>()
       /** how many looks ago each model that is in memory was asked about */
@@ -170,12 +191,12 @@ export const make = (interval: Duration.Input = "5 seconds") =>
 
       // (the settings' own numbers are laid over the models last of all, in this chain and not in the providers': so these go after them there)
       yield* ctx.model.transform((models) => {
+        for (const [id, name] of names) models.update(providerID, id, (model) => void (model.name = name))
         for (const [id, info] of known)
           models.update(providerID, id, (model) => {
             const window = info.limits.context_tokens
-            if (later.has(id)) model.name = id
             model.modelID = Model.ID.make(id)
-            model.limit = { ...model.limit, context: window, output: replyRoom(window) }
+            model.limit = { ...model.limit, context: window, output: replyRoom(window, rooms.get(id)) }
             model.capabilities = {
               tools: info.capabilities?.includes("tools") ?? model.capabilities.tools,
               input: info.modalities?.input.includes("image") ? ["text", "image"] : ["text"],
@@ -208,6 +229,10 @@ export const make = (interval: Duration.Input = "5 seconds") =>
         for (const item of list.data) {
           const loaded = (item.status ?? "loaded") === "loaded"
           if (!named.has(item.id) && !later.has(item.id) && !(loaded && service)) continue
+          // (a server of one model says nothing of it: what the settings file had at the start holds)
+          const room = told && (told.flag || item.reply_room === undefined) ? told.tokens : (item.reply_room ?? undefined)
+          news ||= known.has(item.id) && rooms.get(item.id) !== room
+          rooms.set(item.id, room)
           if (!loaded) {
             // (what it is loaded with next may be another window; until then the last one is the best guess)
             asked.delete(item.id)
@@ -229,6 +254,9 @@ export const make = (interval: Duration.Input = "5 seconds") =>
           if (!known.has(item.id)) continue
           now.set(item.id, seen(item.id, here, item.status !== undefined, known.get(item.id)!))
         }
+        const plain = GlydName.plainly([...named, ...later].map((id) => ({ id, level: known.get(id)?.level?.effective })))
+        news ||= JSON.stringify([...plain]) !== JSON.stringify([...names])
+        names = plain
         yield* show([...now.values()])
         if (news) yield* ctx.model.reload()
       })
