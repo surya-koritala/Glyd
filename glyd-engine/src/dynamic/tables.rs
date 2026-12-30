@@ -19,7 +19,7 @@ use crate::ffi::{err, Error, Result};
 use crate::mapped::Mapping;
 use crate::runtime::kinds::{Body, TableAt};
 use crate::weights::{Item, ZERO_ROWS};
-use glyd_gpu::safetensors::Checkpoint;
+use glyd_gpu::safetensors::{self, Checkpoint};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -158,10 +158,11 @@ struct Piece {
 }
 
 /// How a member's rows are stored: bf16 as read, at 4 bits (`formats::nf4_row`), or FP8 with its block scales' tensor (its mapping and offset, the blocks' rows
-/// and columns, a row of scales' bytes).
+/// and columns, a row of scales' bytes), or a GGUF's rows as the file stores them, ggml's type (src/gguf_served.rs).
 enum Form {
     Bf16,
     Q4,
+    Gguf(u32),
     Fp8 { map: Arc<Mapping>, off: usize, block: [usize; 2], stride: usize, held: Arc<HeldPart> },
 }
 
@@ -171,6 +172,7 @@ impl Form {
         match self {
             Form::Bf16 => o.copy_from_slice(q),
             Form::Q4 => crate::formats::nf4_row(q, o),
+            Form::Gguf(ty) => crate::gguf_served::row_in_bf16(*ty, q, o),
             Form::Fp8 { block, .. } => {
                 let s: Vec<f32> = sc.iter().map(|&b| crate::formats::e8m0(b)).collect();
                 let mut w = vec![0u16; q.len()];
@@ -220,6 +222,27 @@ impl HostTable {
             };
             let rows = t.shape[0] as usize;
             let two = t.shape.len() == 2 && t.shape[1] as usize == it.cols;
+            // (a GGUF read in place has no such file: the table's rows where they are in the GGUF, or, stored in another order there, made whole in memory)
+            if safetensors::away(&f.path).is_some() && t.dtype == "BF16" && two {
+                let (map, path, off, stride, form, here) = match crate::gguf_served::rows_at(&f.path, name) {
+                    Some(r) => (mapped(&r.path)?, r.path, r.off, r.stride, Form::Gguf(r.ty), false),
+                    None => {
+                        let (map, off, _) = Mapping::tensor(&mut Default::default(), f, t)?;
+                        (map, f.path.clone(), off, row_bytes, Form::Bf16, true)
+                    }
+                };
+                if off + rows * stride > map.len {
+                    return err(format!("{name}: past the end of {}", path.display()));
+                }
+                if !here {
+                    map.random(off, rows * stride);
+                }
+                let locked = here || map.lock_range(off, rows * stride, &format!("the table {name}"));
+                let held = HeldPart::new(&map, &path, off, rows * stride, locked);
+                pieces.push(Piece { map, off, at, stride, form, held });
+                at += rows;
+                continue;
+            }
             let (stride, form) = match &q4 {
                 Some(_) => (
                     crate::formats::q4_row_bytes(&t.dtype, &t.shape, it.cols).ok_or_else(|| {

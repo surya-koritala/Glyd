@@ -4682,6 +4682,7 @@ mod tests {
         let file = dir.join(format!("{arch}-BF16.gguf"));
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        crate::gguf_served::tests::held_to_the_whole(&out);
         // a planning command's directory of the header alone (its first bytes: the data of the tensors the converter writes first, a rotary's table of
         // frequencies, as a Hub's prefix of the file has them): the run's config, and the planner's table of the release's tensors at their shapes
         let bytes = std::fs::read(&file).unwrap();
@@ -5273,6 +5274,7 @@ mod tests {
         let file = dir.join("front.gguf");
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        crate::gguf_served::tests::held_to_the_whole(&out);
         let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
         let read = ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"].map(|n| crate::formats::tensor(&ck, n).unwrap().1);
         for (n, got) in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"].iter().zip(&read) {
@@ -5880,6 +5882,7 @@ mod tests {
         let file = dir.join(format!("{arch}-Q8_0.gguf"));
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        crate::gguf_served::tests::held_to_the_whole(&out);
         assert!(crate::gguf::quantized_of(&out.to_string_lossy()).is_some_and(|q| q.starts_with("Q8_0 (")));
         let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
         assert_eq!(ck.names().collect::<std::collections::BTreeSet<_>>(), ts.keys().map(String::as_str).collect());
