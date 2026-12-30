@@ -73,6 +73,30 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    // How fast the answer is written, asked once a second while the conversation of this window is at work.
+    let speed = {};
+    const rate = (value) => (value < 10 ? value.toFixed(1) : String(Math.round(value)));
+    async function measure() {
+        while (!over) {
+            await task.wait(1);
+            const session = Sessions.Routed();
+            const model = current();
+            let next = {};
+            if (session != null && session.busy && session.providerId === "glyd" && model != null) {
+                const answer = await Server.RpcAsync(RPC, "speed", { model: model.id });
+                next = (answer && answer.ok && answer.json && (answer.json.output != null ? answer.json.output : answer.json.data && answer.json.data.output)) || {};
+            } else if (speed.last != null) {
+                next = { last: speed.last };
+            }
+            if (JSON.stringify(next) !== JSON.stringify(speed)) {
+                speed = next;
+                changed.Fire();
+            }
+        }
+    }
+    const pace = () =>
+        speed.now != null ? I18n.T("speed.now", { speed: rate(speed.now) }) : speed.last != null ? I18n.T("speed.last", { speed: rate(speed.last) }) : null;
+
     ctx.Disposing.Connect(() => {
         over = true;
     });
@@ -85,6 +109,7 @@ module.exports = plugin.defineWindow((ctx) => {
     Composer.PickerChanged.Connect(look);
     Sessions.RoutedChanged.Connect(look);
     task.spawn(read);
+    task.spawn(measure);
 
     // The model and what Glyd says of it, a row each.
     function about() {
@@ -98,6 +123,7 @@ module.exports = plugin.defineWindow((ctx) => {
             model.window ? I18n.T("context", { tokens: I18n.Number(model.window) }) : null,
             memory(model),
             model.ram ? I18n.T("memory.rest", { held: gib(model.ram) }) : null,
+            pace(),
         ].filter(Boolean);
         const rows = [
             ui.text(I18n.T("title"), { key: "title", size: 12, lineHeight: 18, weight: "medium", color: "text-base" }),
@@ -141,6 +167,9 @@ module.exports = plugin.defineWindow((ctx) => {
         at: "composer.before",
         render: () => {
             const model = current();
+            if (model != null && model.state === "ready" && speed.now != null) {
+                return ui.text(I18n.T("speed.now", { speed: rate(speed.now) }), Object.assign({ key: "glyd-speed" }, FACT));
+            }
             if (model == null || model.state === "ready") {
                 return null;
             }

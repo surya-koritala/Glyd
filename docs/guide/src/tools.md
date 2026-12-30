@@ -319,8 +319,9 @@ The releases up to v0.43.0 do not have it.
   asks the same without opening Glyd Code. A session with nobody at a terminal, as in a script, does not ask: it goes on with the file as it is and says so in one
   line. This tells you of a change and does not make one impossible: the agent's commands, and the plugins you add, run as your own account. `glyd serve` and
   `glyd service` read the file as it is.
-- **Tokens per second.** The line under an answer can say how fast it was written. It does so once you turn it on: `/settings`, *Session*, *TPS* in the terminal, and
-  *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
+- **Tokens per second.** While the model writes, its speed runs beside the answer, thinking included; the line under a finished answer keeps it, and the side panel shows the last
+  one. It counts from the first token to the last, without the wait before it and without the time a tool runs. Where it cannot be told, as with several answers at once, there is none.
+  `/settings`, *Session*, *Speed of an answer* turns it off in the terminal, and *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
 - **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set

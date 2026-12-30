@@ -1,13 +1,16 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
-import { ask, here, memory, short, shortens, where, type Said } from "../../util/glyd"
+import { GlydSpeed } from "@opencode/util/glyd-speed"
+import { SessionTurn } from "@opencode/util/session-turn"
+import { useConfig } from "../../config"
+import { ask, here, memory, short, shortens, where, writing, type Said, type Where } from "../../util/glyd"
 
 const EVERY = 15_000
 
-/** What Glyd says of the model that is chosen, asked again every quarter of a minute and when `again` changes; nothing for a model of another provider. */
-function createGlyd(context: Plugin.Context, chosen: Accessor<{ providerID: string; id: string } | undefined>, again: Accessor<unknown>) {
-  const at = createMemo(
+/** Where the model that is chosen is asked; nothing for a model of another provider. */
+function createAt(context: Plugin.Context, chosen: Accessor<{ providerID: string; id: string } | undefined>) {
+  return createMemo(
     () => {
       const ref = chosen()
       if (ref?.providerID !== "glyd") return
@@ -20,6 +23,11 @@ function createGlyd(context: Plugin.Context, chosen: Accessor<{ providerID: stri
     undefined,
     { equals: (a, b) => a?.base === b?.base && a?.model === b?.model && a?.key === b?.key },
   )
+}
+
+/** What Glyd says of the model that is chosen, asked again every quarter of a minute and when `again` changes; nothing for a model of another provider. */
+function createGlyd(context: Plugin.Context, chosen: Accessor<{ providerID: string; id: string } | undefined>, again: Accessor<unknown>) {
+  const at = createAt(context, chosen)
   const [said, setSaid] = createSignal<Said>()
   createEffect(on(at, () => setSaid(undefined)))
   createEffect(
@@ -38,6 +46,43 @@ function createGlyd(context: Plugin.Context, chosen: Accessor<{ providerID: stri
   return { at, said }
 }
 
+/** How fast the model writes the answer of this conversation now; nothing while it does not, or where that cannot be told. */
+function createSpeed(context: Plugin.Context, at: Accessor<Where | undefined>, sessionID: Accessor<string | undefined>) {
+  const [speed, setSpeed] = createSignal<number>()
+  const busy = () => {
+    const id = sessionID()
+    return id !== undefined && context.data.session.status(id) === "running"
+  }
+  createEffect(
+    on([at, busy], ([to, busy]) => {
+      setSpeed(undefined)
+      if (!to || !busy) return
+      const meter = new GlydSpeed.Meter()
+      let over = false
+      let timer: ReturnType<typeof setTimeout>
+      const look = async () => {
+        const status = await writing(to)
+        if (over) return
+        setSpeed(meter.take(GlydSpeed.made(status), performance.now()))
+        timer = setTimeout(look, 1_000)
+      }
+      void look()
+      onCleanup(() => {
+        over = true
+        clearTimeout(timer)
+      })
+    }),
+  )
+  return speed
+}
+
+/** The speed of the last answer in the conversation, as the line under it says it. */
+function lastSpeed(context: Plugin.Context, sessionID: string) {
+  const messages = (context.data.session.message.list(sessionID) ?? []) as readonly SessionTurn.Message[]
+  const last = messages.findLast((message) => message.type === "assistant" && message.time.completed !== undefined)
+  return last && SessionTurn.tokensPerSecond(messages, last)
+}
+
 /** The model the next message goes to. */
 function current(context: Plugin.Context) {
   const model = context.ui.model.current()
@@ -54,6 +99,15 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
     () => current(props.context) ?? session()?.model,
     () => props.context.data.session.status(props.sessionID),
   )
+  const config = useConfig()
+  const now = createSpeed(props.context, at, () => props.sessionID)
+  const speed = createMemo(() => {
+    if (!config.data.session.tps) return
+    const live = now()
+    if (live !== undefined) return `Writes ${GlydSpeed.words(live)}`
+    const last = lastSpeed(props.context, props.sessionID)
+    return last === undefined ? undefined : `Last answer ${GlydSpeed.words(last)}`
+  })
 
   return (
     <Show when={at()}>
@@ -66,6 +120,7 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
           <Show when={level(said())}>{(name) => <text fg={theme.text.muted}>Level {name()}</text>}</Show>
           <text fg={theme.text.muted}>{here(to()) ? "On this computer" : `On ${new URL(to().base).hostname}`}</text>
           <Show when={memory(said() ?? { state: "silent" })}>{(held) => <text fg={theme.text.muted}>{held()}</text>}</Show>
+          <Show when={speed()}>{(words) => <text fg={theme.text.muted}>{words()}</text>}</Show>
           <Show when={shortens(said())}>{(words) => <text fg={theme.text.muted}>{words()}</text>}</Show>
           <Show when={said()?.state === "unloaded"}>
             <text fg={theme.text.muted}>Not in memory: the next message loads it</text>
@@ -83,6 +138,25 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
             <text fg={theme.text.feedback.error.base}>Glyd does not answer</text>
           </Show>
         </box>
+      )}
+    </Show>
+  )
+}
+
+/** The speed beside "esc interrupt", while an answer is written. */
+function PromptGlydSpeed(props: { context: Plugin.Context; sessionID: string | undefined }) {
+  const config = useConfig()
+  const at = createAt(props.context, () => {
+    const model = props.sessionID ? props.context.data.session.get(props.sessionID)?.model : undefined
+    return model ? { providerID: model.providerID, id: model.id } : current(props.context)
+  })
+  const speed = createSpeed(props.context, at, () => props.sessionID)
+  return (
+    <Show when={config.data.session.tps && speed()}>
+      {(value) => (
+        <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={0}>
+          {GlydSpeed.words(value())}
+        </text>
       )}
     </Show>
   )
@@ -119,6 +193,7 @@ export default Plugin.define({
       append: "sidebar.content",
       render: (props) => <SidebarGlyd context={context} sessionID={props.sessionID} />,
     })
+    context.ui.slot({ append: "prompt.footer.status", render: (input) => <PromptGlydSpeed context={context} sessionID={input.sessionID} /> })
     context.ui.slot({ append: "home.footer.status", render: () => <HomeGlyd context={context} /> })
   },
 })

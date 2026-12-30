@@ -1,5 +1,7 @@
 // What Glyd says of the model a conversation runs on: its level, and the memory it holds.
 
+import type { Status } from "@opencode/util/glyd-speed"
+
 /** Where a Glyd server is asked, and for which model. */
 export type Where = { readonly base: string; readonly model: string; readonly key?: string }
 
@@ -92,6 +94,16 @@ export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
     }
   } catch {
     return { state: "silent" }
+  }
+}
+
+/** What the server is writing now, for `GlydSpeed`. A model that is not in memory is not loaded for the question. */
+export async function writing(at: Where, get: Ask = fetch): Promise<Status | undefined> {
+  try {
+    const answer = await get(`${at.base}/v1/glyd/status?model=${encodeURIComponent(at.model)}&autoload=false`, { ...asked(at), signal: AbortSignal.timeout(2_000) })
+    return answer.ok ? ((await answer.json()) as Status) : undefined
+  } catch {
+    return undefined
   }
 }
 

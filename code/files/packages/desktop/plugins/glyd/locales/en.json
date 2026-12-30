@@ -22,6 +22,8 @@
   "settings.title": "Glyd",
   "settings.description": "How Glyd runs the models of this computer.",
   "settings.command": "Glyd's settings: chat length, level, memory",
+  "speed.now": "Writes {{speed}} tok/s",
+  "speed.last": "Last answer {{speed}} tok/s",
   "settings.silent": "Glyd does not answer.",
   "settings.save": "Save",
   "settings.no": "Not now",

@@ -530,28 +530,6 @@ index af26574e..1a49d400 100644
      await run(1000)
      const pictures = new Set<string>()
      let drawn = 0
-diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
-index ea3ed1c1..aa50cf51 100644
---- a/packages/tui/test/config-v2.test.tsx
-+++ b/packages/tui/test/config-v2.test.tsx
-@@ -72,7 +72,7 @@ test("resolves nested config and keybind defaults", () => {
-     indicators: "status",
-   })
-   expect(config.session.new_location).toBe("launch")
--  expect(config.session.tps).toBe(true)
-+  expect(config.session.tps).toBe(false)
-   expect(config.cursor).toEqual({ style: "block", blinking: true })
-   expect(resolve({ cursor: { style: "line" } }, { terminalSuspend: true }).cursor).toEqual({
-     style: "line",
-@@ -122,7 +122,7 @@ test("shows the new session location default in settings", () => {
- test("shows the TPS default in session settings", () => {
-   const setting = settings.find((setting) => setting.path.join(".") === "session.tps")
-   expect(setting?.category).toBe("Session")
--  expect(setting?.default).toBe(true)
-+  expect(setting?.default).toBe(false)
- })
- 
- test("shows transcript verbosity in session settings", () => {
 diff --git a/packages/tui/test/context/program-status.test.ts b/packages/tui/test/context/program-status.test.ts
 index ef6c875b..51748311 100644
 --- a/packages/tui/test/context/program-status.test.ts

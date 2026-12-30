@@ -199,7 +199,7 @@ index 0ef6cbd9..6c577fa6 100644
          name: "opencode.status",
          title: "View status",
 diff --git a/packages/tui/src/component/dialog-config.tsx b/packages/tui/src/component/dialog-config.tsx
-index 3324c50e..c0222e65 100644
+index 38b75f35..69266403 100644
 --- a/packages/tui/src/component/dialog-config.tsx
 +++ b/packages/tui/src/component/dialog-config.tsx
 @@ -5,6 +5,7 @@ import { useThemes } from "../context/theme"

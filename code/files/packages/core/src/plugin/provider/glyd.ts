@@ -1,7 +1,8 @@
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Document } from "@opencode/schema/config"
+import { GlydSpeed } from "@opencode/util/glyd-speed"
 import { Rpc } from "@opencode/schema/rpc"
-import { type Duration, Effect, Schedule, Schema } from "effect"
+import { type Duration, Effect, Option, Schedule, Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Config } from "../../config.js"
 import { Model } from "../../model.js"
@@ -63,8 +64,19 @@ export const Page = Rpc.define({
   id: "glyd",
   methods: {
     models: { input: Schema.toStandardSchemaV1(Schema.Struct({})), output: Schema.toStandardSchemaV1(Schema.Array(Seen)) },
+    /** the tokens a second of the answer that `model` writes now, and of the last stretch it wrote (`GlydSpeed`): asked once a second while a conversation is at work */
+    speed: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({ model: Schema.String })),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ now: Schema.optional(Schema.Number), last: Schema.optional(Schema.Number) })),
+    },
   },
   events: { changed: { schema: Schema.toStandardSchemaV1(Schema.Struct({ models: Schema.Array(Seen) })) } },
+})
+
+/** What `/v1/glyd/status` says of the answer that is being written. */
+const Writing = Schema.Struct({
+  running: Schema.optional(Schema.Number),
+  engine: Schema.optional(Schema.Struct({ state: Schema.optional(Schema.String), made: Schema.optional(Schema.Number) })),
 })
 
 /** What stands in the answer of Glyd, a background `service` or a server of one model, about a model that is in memory. (`ask` in the terminal's util/glyd.ts reads the same.) */
@@ -133,7 +145,22 @@ export const make = (interval: Duration.Input = "5 seconds") =>
       /** how many looks ago each model that is in memory was asked about */
       const asked = new Map<string, number>()
       let shown: Seen[] = []
-      const page = yield* ctx.rpc.register(Page, { models: () => Effect.sync(() => shown) }).pipe(Effect.orDie)
+      const meters = new Map<string, GlydSpeed.Meter>()
+      const read = <A, I>(server: { base: string; key: string | undefined }, path: string, schema: Schema.Codec<A, I>, most: Duration.Input = "10 seconds") =>
+        http
+          .execute(HttpClientRequest.get(server.base + path).pipe(server.key ? HttpClientRequest.bearerToken(server.key) : (request) => request))
+          .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)), Effect.timeout(most))
+      let server: { base: string; key: string | undefined } | undefined
+      const speed = ({ model }: { model: string }) =>
+        Effect.gen(function* () {
+          if (!server || !known.has(model)) return {}
+          const said = yield* read(server, `/v1/glyd/status?model=${encodeURIComponent(model)}&autoload=false`, Writing, "2 seconds").pipe(Effect.option)
+          const meter = meters.get(model) ?? new GlydSpeed.Meter()
+          meters.set(model, meter)
+          const now = meter.take(GlydSpeed.made(Option.getOrUndefined(said)), performance.now())
+          return { ...(now !== undefined && { now }), ...(meter.last !== undefined && { last: meter.last }) }
+        })
+      const page = yield* ctx.rpc.register(Page, { models: () => Effect.sync(() => shown), speed }).pipe(Effect.orDie)
       const show = (models: Seen[]) =>
         Effect.suspend(() => {
           if (JSON.stringify(models) === JSON.stringify(shown)) return Effect.void
@@ -170,13 +197,10 @@ export const make = (interval: Duration.Input = "5 seconds") =>
         if (typeof settings?.baseURL !== "string" || named.size === 0) return
         const base = settings.baseURL.replace(/\/+$/, "").replace(/\/v1$/, "")
         const key = configuredAPIKey(settings)
-        const read = <A, I>(path: string, schema: Schema.Codec<A, I>) =>
-          http
-            .execute(HttpClientRequest.get(base + path).pipe(key ? HttpClientRequest.bearerToken(key) : (request) => request))
-            .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)), Effect.timeout("10 seconds"))
+        const to = (server = { base, key })
         const here = own(base)
         const silent = [...named].map((id): Seen => ({ id, here, state: "silent" }))
-        const list = yield* read("/v1/models", List).pipe(Effect.tapError(() => show(silent)))
+        const list = yield* read(to, "/v1/models", List).pipe(Effect.tapError(() => show(silent)))
         // (the background service lists a level that it packed itself only while that is in memory)
         const service = list.data.some((item) => item.status !== undefined)
         const now = new Map(silent.map((one): [string, Seen] => [one.id, service ? { ...one, state: "unloaded" } : one]))
@@ -193,7 +217,7 @@ export const make = (interval: Duration.Input = "5 seconds") =>
           // (its window stays while it is loaded; the memory it holds may move, and its engine may stop)
           const ago = asked.get(item.id)
           if (ago === undefined || ago >= AGAIN) {
-            const info = yield* read(`/v1/glyd/info?model=${encodeURIComponent(item.id)}`, Info)
+            const info = yield* read(to, `/v1/glyd/info?model=${encodeURIComponent(item.id)}`, Info)
             asked.set(item.id, 0)
             if (!named.has(item.id) && !later.has(item.id)) {
               if (!info.capabilities?.includes("tools")) continue
