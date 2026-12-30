@@ -68,7 +68,7 @@ pub const NAMES: &str =
 
 /// The 16 levels an IQ4_NL or IQ4_XS code stands for, each times the block's or the run's scale: the format's, the same in every file (llama.cpp's
 /// `kvalues_iq4nl`, ggml/src/ggml-common.h).
-const LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+pub(crate) const LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// The values and the bytes of a block of type `ty`, where it is one decoded here.
 pub fn block(ty: u32) -> Option<(usize, usize)> {
@@ -170,7 +170,7 @@ fn q2_0(b: &[u8], out: &mut [f32]) {
 
 /// A 2-bit code of the 64 bytes `q` of a Q2_K or Q3_K block: the 256 values are two halves of 128, a half's 32 bytes each holding four values of it
 /// (value `32 * k + l` of the half in bits `2k` and `2k + 1` of byte `l`).
-fn two(q: &[u8], i: usize) -> u8 {
+pub(crate) fn two(q: &[u8], i: usize) -> u8 {
     let (h, r) = (i / 128, i % 128);
     (q[h * 32 + r % 32] >> (2 * (r / 32))) & 3
 }
@@ -186,15 +186,18 @@ fn q2_k(b: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Q3_K: scale `j` of the sixteen (one a 16 values) has its low four bits in the low (j < 8) or high half of byte `j % 8` of the twelve, and its high
-/// two in byte `8 + j % 4` at bits `2 * (j / 4)`. A value's third bit is bit `i / 32` of byte `i % 32` of the first 32: set, the code is the two bits;
-/// clear, four less.
+/// Q3_K's scale `j` of the sixteen (one a 16 values), -32 to 31, from its 12 bytes `s`: its low four bits are in the low (j < 8) or high half of byte
+/// `j % 8`, and its high two in byte `8 + j % 4` at bits `2 * (j / 4)`.
+pub(crate) fn scale_q3(s: &[u8], j: usize) -> i8 {
+    let low = if j < 8 { s[j] & 15 } else { s[j - 8] >> 4 };
+    (low | ((s[8 + j % 4] >> (2 * (j / 4))) & 3) << 4) as i8 - 32
+}
+
+/// Q3_K: a value's third bit is bit `i / 32` of byte `i % 32` of the first 32: set, the code is the two bits; clear, four less.
 fn q3_k(b: &[u8], out: &mut [f32]) {
     let d = half(b, 108);
-    let s = &b[96..108];
     for (j, run) in out.chunks_exact_mut(16).enumerate() {
-        let low = if j < 8 { s[j] & 15 } else { s[j - 8] >> 4 };
-        let scale = d * ((low | ((s[8 + j % 4] >> (2 * (j / 4))) & 3) << 4) as i32 - 32) as f32;
+        let scale = d * scale_q3(&b[96..108], j) as f32;
         for (i, o) in run.iter_mut().enumerate() {
             let i = 16 * j + i;
             let third = (b[i % 32] >> (i / 32)) & 1;
@@ -301,16 +304,19 @@ fn iq4_nl(b: &[u8], out: &mut [f32]) {
     }
 }
 
-/// IQ4_XS: the 6-bit scale of the 32 values `j` (of eight) has its low four bits in the low (even `j`) or high half of byte `j / 2` of the four after
-/// the two bytes of high bits, and its high two at bits `2 * j` of those two (little-endian); the 32 values' codes are the 16 bytes from `8 + 16 * j`, as a
-/// 32-value block's.
+/// IQ4_XS's 6-bit scale of the 32 values `j` (of eight) of a block, -32 to 31: its low four bits are in the low (even `j`) or high half of byte `j / 2` of
+/// the four after the two bytes of high bits, and its high two at bits `2 * j` of those two (little-endian).
+pub(crate) fn scale_xs(b: &[u8], j: usize) -> i8 {
+    let high = u16::from_le_bytes([b[2], b[3]]);
+    let low = (b[4 + j / 2] >> (4 * (j % 2))) & 15;
+    (low as u16 | ((high >> (2 * j)) & 3) << 4) as i8 - 32
+}
+
+/// IQ4_XS: the 32 values `j`'s codes are the 16 bytes from `8 + 16 * j`, as a 32-value block's, their scale `scale_xs`.
 fn iq4_xs(b: &[u8], out: &mut [f32]) {
     let d = half(b, 0);
-    let high = u16::from_le_bytes([b[2], b[3]]);
     for (j, run) in out.chunks_exact_mut(32).enumerate() {
-        let low = (b[4 + j / 2] >> (4 * (j % 2))) & 15;
-        let scale = (low as u16 | ((high >> (2 * j)) & 3) << 4) as i32 - 32;
-        let dl = d * scale as f32;
+        let dl = d * scale_xs(b, j) as f32;
         for (i, o) in run.iter_mut().enumerate() {
             *o = dl * LEVELS[nibble(&b[8 + 16 * j..], i) as usize] as f32;
         }
@@ -319,7 +325,7 @@ fn iq4_xs(b: &[u8], out: &mut [f32]) {
 
 /// The eight signs a 7-bit field of an IQ3_XXS or IQ2 block stands for, bit `j` value `j`'s (set: minus): the field's seven, and an eighth that makes
 /// the number of minus signs even (the format keeps only such patterns).
-fn signs(field: u32) -> u8 {
+pub(crate) fn signs(field: u32) -> u8 {
     let s = (field & 127) as u8;
     s | ((s.count_ones() & 1) as u8) << 7
 }

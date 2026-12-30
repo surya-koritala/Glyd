@@ -2702,6 +2702,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// What of real files is held at their own size (the same headers): the matrices' bytes in bf16, in the file and on the GPU, and each tensor decoded.
+    #[test]
+    #[ignore = "needs GLYD_TEST_GGUF_HEADERS"]
+    fn what_of_real_headers_is_held() {
+        let dir = PathBuf::from(std::env::var_os("GLYD_TEST_GGUF_HEADERS").expect("set GLYD_TEST_GGUF_HEADERS"));
+        for p in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "head")) {
+            let len: u64 = std::fs::read_to_string(p.with_extension("size")).unwrap().trim().parse().unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            let mut g = Gguf::parse_header(&bytes, len).unwrap();
+            // (a file's second part: `NAME.head2`, `NAME.size2`)
+            if let Ok(more) = std::fs::read(p.with_extension("head2")) {
+                let len = std::fs::read_to_string(p.with_extension("size2")).unwrap().trim().parse().unwrap();
+                g = merge(vec![("1".into(), g), ("2".into(), Gguf::parse_header(&more, len).unwrap())]).unwrap();
+            }
+            // (a small tensor's values past the bytes at hand: ones, which no matrix's size depends on)
+            let data = |t: &Tensor| -> Option<Vec<f32>> {
+                let start = (g.data_offset + t.offset) as usize;
+                let own = bytes.get(start..start + t.bytes? as usize).filter(|_| t.part == 0).and_then(|b| floats(t.ty, b));
+                own.or_else(|| Some(vec![1.0; t.dims.iter().product::<u64>() as usize]))
+            };
+            let outs = read(&g, &data).unwrap_or_else(|e| panic!("{}: {e}", p.display())).2;
+            eprintln!("{}\n{}", p.display(), crate::gguf_held::report(&g, &outs));
+            // (and the matrices the loader packs of it: each held that the plan counts so, at the plan's bytes)
+            let tmp = temp("held-headers");
+            let made = plan_dir(&g, "held.gguf", &tmp, &data).unwrap();
+            crate::gguf_held::note(&made, None, &g, &outs);
+            let held = crate::gguf_held::of(&made).unwrap();
+            let c = crate::runtime::config::ModelConfig::load(&made).unwrap();
+            let d = crate::runtime::describe::describe_config(&c).unwrap();
+            let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap(), 4096).unwrap();
+            let table = crate::sizes::Table::from_dir(&made).unwrap();
+            let items = crate::dynamic::packed_mats(&low, &table);
+            let (mut bytes, mut decoded) = (0, Vec::new());
+            for it in &items {
+                match held.item_bytes(&it.members, it.rows, it.cols) {
+                    Some(b) => bytes += b,
+                    None => decoded.push(format!("{} ({} x {})", it.members.join(" + "), it.rows, it.cols)),
+                }
+            }
+            let own = held.table(&table, &items, false);
+            let changed: Vec<_> = table.rows.iter().zip(&own.rows).filter(|(a, b)| a != b).map(|x| x.1).collect();
+            assert_eq!(changed.iter().map(|r| r.bytes).sum::<u64>(), bytes, "{}", p.display());
+            eprintln!("  the loader's {} matrices but the experts: {bytes} bytes held; decoded: {decoded:?}\n", items.len());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
     #[test]
     fn counts_past_what_the_file_holds_are_refused_before_anything_is_built_over_them() {
         // a small header that says 4 billion layers, or 4 billion experts: refused at once, naming the key (it made the description build every
@@ -2872,27 +2919,27 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A model whose matrices are Q4_K, Q6_K, Q4_0 and Q8_0 blocks (one mixed a product), held at the file's own size (src/gguf_held.rs): each matrix the loader
-    /// packs is, decoded, the decoded directory's bf16 words, and takes the bytes the plan counts; a matrix of another type beside one leaves its group decoded;
-    /// and a level that is not lossless packs the decoded words.
+    /// A model whose matrices are blocks of a real file's types (two a product), held at the file's own size (src/gguf_held.rs): each matrix the loader
+    /// packs is, decoded, the decoded directory's bf16 words, and takes the bytes the plan counts; a matrix of a type no kernel reads leaves those it may be
+    /// stacked with decoded; and a level that is not lossless packs the decoded words.
     #[test]
     fn a_model_held_at_the_files_size_is_the_decoded_one_and_what_the_plan_counts() {
         use crate::gguf_quant as q;
         use crate::weights::{pack_item_as, pack_item_map, Item, Layout};
         let dir = temp("held");
         // (four heads of 64 channels, a feed-forward of 512, 320 tokens: every matrix of 256 rows and columns or more)
-        let file = |ffn_down: u32| {
+        let file = |ffn_gate: u32, ffn_up: u32| {
             sized_model(1, 256, [4, 4, 64, 512, 59, 128], &|name, x| {
                 let ty = match name {
                     n if n.contains("norm") => return (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
                     "token_embd.weight" | "blk.0.attn_v.weight" => q::Q6_K,
-                    "blk.0.ffn_gate.weight" => q::Q4_0,
-                    "blk.0.ffn_up.weight" => q::Q8_0,
-                    "blk.0.ffn_down.weight" => ffn_down,
+                    "blk.0.ffn_gate.weight" => ffn_gate,
+                    "blk.0.ffn_up.weight" => ffn_up,
+                    "blk.0.ffn_down.weight" => q::IQ4_XS,
                     _ => q::Q4_K,
                 };
                 // (a type with no kernel: blocks of zero bytes)
-                if !matches!(ty, q::Q4_0 | q::Q8_0 | q::Q4_K | q::Q6_K) {
+                if ty == q::Q5_1 {
                     let (values, size) = q::block(ty).unwrap();
                     return (ty, vec![0; x.len() / values * size]);
                 }
@@ -2900,9 +2947,11 @@ pub(crate) mod tests {
             })
             .remove(0)
         };
-        for (name, down, whole) in [("held", q::Q6_K, true), ("part", q::Q5_K, false)] {
+        for (name, gate, up, whole) in
+            [("held", q::Q4_0, q::Q8_0, true), ("iq", q::IQ3_XXS, q::IQ3_S, true), ("k", q::Q5_K, q::Q3_K, true), ("part", q::Q4_K, q::Q5_1, false)]
+        {
             let path = dir.join(format!("{name}.gguf"));
-            std::fs::write(&path, file(down)).unwrap();
+            std::fs::write(&path, file(gate, up)).unwrap();
             let made = materialize(&path, &dir.join("cache"), &|_| {}).unwrap_or_else(|r| panic!("{}", r.what));
             let f = File::open(&path).unwrap();
             let (g, (_, _, outs)) = (f.gguf.clone(), read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?)).unwrap());
@@ -2918,10 +2967,10 @@ pub(crate) mod tests {
             let (mut bytes, mut n) = (0, 0);
             for p in crate::pack::described(&d, &low).unwrap().0 {
                 let it = Item { members: p.parts.iter().map(|x| x.0.clone()).collect(), rows: p.rows(), cols: p.cols };
-                let ffn = it.members[0].contains(".mlp.");
+                let stacked = it.members[0].contains(".gate_proj.");
                 let got = pack_item_as(&ck, &it, Layout::Tiered, &Default::default()).unwrap();
                 let words = |b: u32| matches!(got.words, crate::ffi::Words::Tiered { tiers, .. } if tiers[0] >> 24 == b);
-                assert_eq!(words(crate::fold::GGUF_TAG), whole || !ffn, "{:?}", it.members);
+                assert_eq!(words(crate::fold::GGUF_TAG), whole || !stacked, "{:?}", it.members);
                 if words(crate::fold::GGUF_TAG) {
                     let own = (got.data.len() + got.b1.len() + got.b2.len()) as u64;
                     assert_eq!(held.item_bytes(&it.members, it.rows, it.cols), Some(own), "{:?}", it.members);
@@ -2941,8 +2990,10 @@ pub(crate) mod tests {
             assert_eq!(crate::plan::sizing::weights(&with, Layout::Int6), crate::plan::sizing::weights(&before, Layout::Int6));
             // (and the dynamic route's table: each tensor held at its own bytes, the others as they were)
             let table = crate::sizes::Table::from_dir(&made).unwrap();
-            let own = held.table(&table, true);
-            assert!(table.rows.iter().zip(&own.rows).all(|(a, b)| a.name == b.name && (a == b || (b.bytes < a.bytes && b.dtype.starts_with('Q')))));
+            let own = held.table(&table, &crate::dynamic::packed_mats(&low, &table), true);
+            assert!(table.rows.iter().zip(&own.rows).all(|(a, b)| a.name == b.name && (a == b || (b.bytes < a.bytes && b.dtype.contains('Q')))));
+            // (as many as the packs' in all)
+            assert_eq!(table.rows.iter().zip(&own.rows).filter(|(a, b)| a != b).map(|(_, b)| b.bytes).sum::<u64>(), bytes);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
