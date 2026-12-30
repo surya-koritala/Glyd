@@ -348,6 +348,7 @@ fn command(cmd: &str, a: &Args) -> Result<()> {
         "opscheck" => glyd_engine::opscheck::ops(a),
         "listeners" => glyd_engine::opscheck::listeners_cmd(a),
         "kindcheck" => glyd_engine::dynamic::kindcheck::run(&a),
+        "besidecheck" => glyd_engine::logits::beside::check(a),
         "draftcheck" => glyd_engine::dynamic::head::check(&a),
         "headkeep" => glyd_engine::dynamic::head::keep(&a),
         "headcost" => glyd_engine::dynamic::head::cost(&a),

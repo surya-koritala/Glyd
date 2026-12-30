@@ -578,7 +578,7 @@ fn after_scored_prompts(case: &str, e: &mut Dyn, prompts: &[Vec<u32>], k: usize,
 enum Last {
     /// With the others.
     With,
-    /// Two rounds after a trial of plain steps has begun, some 40 rounds after the others at most.
+    /// Two rounds after a trial of plain steps has begun, some 40 rounds after the others at most, or as many as there are requests: more of them take more rounds to read.
     InTrial,
     /// After this many rounds of the others.
     After(usize),
@@ -642,7 +642,7 @@ fn run_late(
         if i + 2 == asks.len() {
             let mut left = match last {
                 Last::With => 0,
-                Last::InTrial => 40,
+                Last::InTrial => asks.len().max(40),
                 Last::After(n) => n,
             };
             let trial = matches!(last, Last::InTrial);
@@ -1009,7 +1009,7 @@ fn behind_by_each(e: &mut Dyn, prompts: &[Vec<u32>], got: &[Vec<u32>], adapters:
 /// Replies that end at the last places of a context, with guesses in the steps' rows up to there (`users_guessed`): the engine `e` of a short context, one sequence and `users` at once, the replies
 /// ending where the last token fills the context and one and two before it, then the same prompts asked for more than the context holds, which the scheduler ends one token after it. Guessed from the
 /// replies themselves, so that the guesses run to the end of each. The replies are those with no guesses: held where the steps' rows are their own passes' (`exact`: of one alone, of all at once), else counted. One sequence alone
-/// whose step has no row for a guess drafts by itself, not from what it is given: its replies are held the same, and no guess has to be kept. How many failed.
+/// whose step has no row for a guess drafts by itself, not from what it is given: its replies are held the same, and no guess has to be kept; nor where a step of all `users` has no row for one. How many failed.
 pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Option<usize>, [one_exact, exact]: [bool; 2]) -> Result<usize> {
     use crate::conv::Gen;
     let (ctx, tokens, vocab) = (crate::sched::ModelStep::window(e), 32, e.desc().vocab as u32);
@@ -1017,7 +1017,9 @@ pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Optio
         return err(format!("{case}: not {users} sequences at once beside its draft head"));
     }
     let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
-    let rides_alone = step.draft_rows(1, false) > 1;
+    // (whether a step of one sequence and one of them all have a row for a guess)
+    let rides_of = |n: usize| step.draft_rows(n, false) > n;
+    let (rides_alone, rides_together) = (rides_of(1), k.is_none() || rides_of(users));
     let mut s = crate::sched::Sched::new(step, slots).keeping(false);
     if k.is_some() {
         s.heads_most(k);
@@ -1050,9 +1052,10 @@ pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Optio
                 (same, of) = (same + got.iter().zip(&plain).filter(|(a, b)| a == b).count(), of + ps.len());
             }
             let kept = s.stats.drafts[2] - before[2];
+            let rides = if n > 1 { rides_together } else { rides_alone };
             // (the guesses are given: none kept is no check, where the replies are held as where they are counted)
             let word = match (same == of, if n == 1 { one_exact } else { exact }) {
-                _ if kept == 0 && (n > 1 || rides_alone) => "FAIL",
+                _ if kept == 0 && rides => "FAIL",
                 (true, _) if kept == 0 => "NOT GUESSED",
                 (true, _) => "PASS",
                 (false, true) => "FAIL",
@@ -1062,7 +1065,11 @@ pub(super) fn guessed_to_the_end(case: &str, e: &mut Dyn, users: usize, k: Optio
             println!(
                 "{word} {case}: guessed {said}, {n} at once in a context of {ctx}: {same} of {of} replies those with no drafts, {kept} of {} drafts kept{}",
                 s.stats.drafts[1] - before[1],
-                if n > 1 || rides_alone { "" } else { " (no places for one row's guesses here: one alone drafts by itself)" }
+                match (rides, n > 1) {
+                    (true, _) => "",
+                    (false, true) => " (a step of all of them has no row for a guess)",
+                    (false, false) => " (no places for one row's guesses here: one alone drafts by itself)",
+                }
             );
         }
     }
@@ -1320,6 +1327,11 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     if headed && !KEYLESS.contains(&case) {
         e.few.way.set(crate::dynamic::read_rows::Way::Whole);
     }
+    // (the model's own replies by whole passes too: where a prompt's likeliest two tokens lie within the last bits of each other, the two ways give two replies, each the model's own)
+    let whole = match headed && !KEYLESS.contains(&case) {
+        true => prompts.iter().map(|p| e.reply(p, &greedy, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?,
+        false => Vec::new(),
+    };
     // (requests whose draws a step can make itself, then those whose draws the host makes, each kind of them apart: one request of the host's among them has the host draw for all. The rows that a penalty or a
     // grammar changes are a step's too, unless GLYD_ENGINE_LAY_ROWS=0)
     let drawing: Vec<Vec<(&str, (Vec<u32>, Reply))>> = match headed {
@@ -1471,7 +1483,8 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let mut ask_after = |ps: &[Vec<u32>], reply: &Reply, wait: usize| ask(&mut s, ps, reply, wait, 0);
     for (i, p) in prompts.iter().enumerate() {
         let got = ask_after(std::slice::from_ref(p), &greedy, 0)?.remove(0);
-        let ok = got == want[i];
+        let by_whole = got != want[i] && whole.get(i) == Some(&got);
+        let ok = got == want[i] || by_whole;
         // (a head's guesses ride beside the row they follow: counted where a step's rows are not held to their own bits)
         let counted = headed && !own_bits;
         fails += (!ok && !counted) as usize;
@@ -1482,7 +1495,11 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
                 (false, true) => "COUNTED",
                 (false, false) => "FAIL",
             },
-            if ok { "the model's own, token for token".into() } else { format!("{got:?} against {:?}", want[i]) }
+            match (ok, by_whole) {
+                (true, false) => "the model's own, token for token".into(),
+                (true, true) => "the model's own by whole passes, token for token, and another by a pass that ends with its last row".into(),
+                _ => format!("{got:?} against {:?}", want[i]),
+            }
         );
     }
     // (at once: every reply the model's own where prompts run one a pass (GLYD_ENGINE_BATCH_PREFILL=0); with prompts together a reply may part from it at a

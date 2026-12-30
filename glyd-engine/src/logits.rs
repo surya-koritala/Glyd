@@ -16,6 +16,7 @@ mod across;
 mod agreeing;
 mod assistant;
 pub mod at_once;
+pub mod beside;
 mod block_end;
 mod busy;
 mod by_reference;

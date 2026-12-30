@@ -1241,13 +1241,14 @@ mod tests {
         }
     }
 
-    /// `--users` (`GLYD_USERS` of tools/serve.sh) is 1 to the most a step runs (64), 4 where none is given: no 8-row bound (the plan holds them or refuses).
+    /// `--users` (`GLYD_USERS` of tools/serve.sh) is 1 to the most a server runs at once (128), 4 where none is given: no 8-row bound (the plan holds them or refuses).
     #[test]
     fn the_users_are_one_to_the_most_a_step_runs() {
         let users = |u: &[&str]| super::users_of(&crate::args::Args::from(["qwenserve", "ckpt", "pack"].iter().chain(u).map(|w| w.to_string())));
         assert_eq!((users(&[]).unwrap(), users(&["--users", "16"]).unwrap(), users(&["--users", "64"]).unwrap()), (4, 16, 64));
-        for bad in ["0", "65"] {
-            assert!(users(&["--users", bad]).unwrap_err().to_string().contains(&format!("--users {bad}: 1 to 64 requests at once")), "{bad}");
+        assert_eq!(users(&["--users", "128"]).unwrap(), 128);
+        for bad in ["0", "257"] {
+            assert!(users(&["--users", bad]).unwrap_err().to_string().contains(&format!("--users {bad}: 1 to 128 requests at once")), "{bad}");
         }
     }
 
@@ -1390,6 +1391,26 @@ mod tests {
         crate::pack::run_in_parts(src.to_str().unwrap(), &own, 2, Layout::Int4, table).unwrap();
         let made = stored(&own).unwrap().unwrap().1;
         assert!(["parts", "packs", "tensors"].iter().all(|k| made.get(k) == manifest.get(k)), "the save of `run_in_parts`");
+        // (a table with a part at penguin: the save has no pack of it, holds its tensors with the release's own values, and the loader packs each lossless)
+        let lossless = dir.join("lossless");
+        crate::pack::run_in_parts(src.to_str().unwrap(), &lossless, 2, Layout::Int4, Parts::parse("mlp=wren,rest=penguin", Layout::Int4).unwrap()).unwrap();
+        glyd_gpu::save::verify(&lossless, 2, &glyd_gpu::save::Decoder::Cpu).unwrap();
+        let of_it = stored(&lossless).unwrap().unwrap().1;
+        assert_eq!(of_it.get("parts").and_then(Value::as_str), Some("experts=wren,mlp=wren,rest=penguin"));
+        let held = Parts::held(&of_it, Layout::Int4, &of).expect("a table");
+        assert_eq!(
+            [Part::Experts, Part::Shared, Part::Attention, Part::Recurrent, Part::Embedding].map(|p| held.at(p)),
+            [Layout::Int4, Layout::Tiered, Layout::Tiered, Layout::Tiered, Layout::Tiered]
+        );
+        let kept = packed_as_loaded(&lossless, &config).unwrap();
+        assert!(kept.len() > n && kept.iter().all(|x| x.1 == Layout::Tiered), "{:?}", kept.iter().map(|x| (&x.0.members, x.1)).collect::<Vec<_>>());
+        let words = kept_words(&lossless).unwrap().unwrap();
+        assert_eq!(words, format!("{0} matrices it keeps in 16 bits are packed as the model loads: {0} at the penguin level", kept.len()));
+        let (ck, release, d) = (Checkpoint::open(&lossless).unwrap(), Checkpoint::open(&src).unwrap(), super::lowered_of(&lossless, &config, 1100).unwrap());
+        for (it, _) in &kept {
+            let words = |c: &Checkpoint| crate::weights::item_words_as(c, it, &d.stored).unwrap();
+            assert!(words(&ck) == words(&release), "{:?}: the release's own values", it.members);
+        }
         // (and the values of the mixes' matrices for the kernels that multiply by them in bf16, which are the release's, bit for bit, whatever level their packs have)
         let (ck, release, d) = (Checkpoint::open(&out).unwrap(), Checkpoint::open(&src).unwrap(), super::lowered_of(&out, &config, 1100).unwrap());
         let values = super::super::mix_values(&ck, &d, true, None).unwrap();

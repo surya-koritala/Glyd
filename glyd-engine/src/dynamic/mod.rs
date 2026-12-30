@@ -2573,12 +2573,10 @@ pub struct Dyn {
     share: f64,
     /// The plan the loader took (`take_plan`): the sequences `serve_rows` holds at most and the bytes of their keys, values and states.
     planned: Option<(usize, u64)>,
-    /// The most sequences a scheduler's step holds here (`rows::HEAD_ROWS`; `seqs_to` for a check of steps that a server fills with guesses).
-    seqs_most: usize,
     /// The most guesses a step the plan has a draft head make beside recurrent states, and whether their rows are held beside those (`take_guesses`; None: the engine's own rule, `page`).
     planned_guesses: Option<(usize, bool)>,
     /// Passes of up to this many rows take the decode step's split attention (1, or a drafted round's k + 1: the same kernel, so drafted = plain).
-    split_rows: usize,
+    pub(crate) split_rows: usize,
     pub bytes: usize,
     /// `--prof` (and GLYD_PROF=1, src/dynamic/prof.rs): an event after each stage of an eager pass (`prof_take`); the step graph's own (`gmarks`), captured with it
     /// where it was captured with these on, recorded by each replay. The events of eager passes taken are kept for the next (`spare`).
@@ -4242,7 +4240,6 @@ impl Dyn {
             one,
             share: 1.0,
             planned: None,
-            seqs_most: rows::HEAD_ROWS.max(crate::sched::most_users()),
             planned_guesses: None,
             ctx,
             split_rows: rows_out,
@@ -7046,7 +7043,7 @@ impl Dyn {
     }
 
     /// Room for the head on the last `rows` rows of a chunk (a last stage that checks drafted tokens: a greedy token a row): the logits, tokens and values
-    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most `rows::head_rows`, of
+    /// that many rows, the LM head's workspace for them, and the graph captured again on the new buffers. At most `rows::BLOCK_ROWS`, of
     /// which the head's product takes `fold::WIDE_ROWS` at a time (`lin_wide`): past those a product decodes its matrix first, and `build` makes no room to decode the head's. Before a session: the
     /// states are zeroed.
     pub fn set_head_rows(&mut self, rows: usize) -> Result<()> {
@@ -7056,7 +7053,7 @@ impl Dyn {
         if self.seqs.len() > 1 {
             return err("set_head_rows before add_seqs (each sequence's graph is captured on the head's buffers)");
         }
-        let most = self.chunk.min(rows::head_rows(self.wide_steps()));
+        let most = self.chunk.min(rows::BLOCK_ROWS);
         if rows > most {
             return err(format!("the head on {rows} rows: at most {most} (the chunk's rows, and those of a step whose logits are read)"));
         }
