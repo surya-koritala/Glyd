@@ -142,45 +142,80 @@ pub fn begin(say: impl Fn(String) + Send + 'static) -> Option<String> {
     ))
 }
 
-/// `begin`'s thread: the blocks of `parts` that are not there brought in while there is room, let go when there is none, until the tables are closed.
-fn hold(parts: &[Weak<HeldPart>], bytes: u64, margin: u64, say: impl Fn(String)) {
-    least_priority();
+/// How a reading of the blocks that are not there ended (`bring_in`).
+enum Brought {
+    /// Every block of the tables that are open is there.
+    All,
+    /// The memory was wanted for something else before all were.
+    Left,
+    /// No table is open any more, or a file cannot be read: the blocks that are there stay, the rest is read as before, through the mapping.
+    Over,
+}
+
+/// The blocks of `parts` that are not there brought in, one after another, while `fit` says that there is room.
+fn bring_in(parts: &[Weak<HeldPart>], fit: &dyn Fn() -> bool) -> Brought {
     let mut room = vec![0u8; 1 << 20];
+    let mut open = false;
+    for part in parts {
+        let Some(blocks) = part.upgrade().map(|p| p.there.len()) else { continue };
+        open = true;
+        let mut file = None;
+        for b in 0..blocks {
+            // (held a block at a time: a model that is closed meanwhile is not kept by its tables)
+            let Some(p) = part.upgrade() else { break };
+            if p.there[b].load(Ordering::Acquire) {
+                continue;
+            }
+            if !fit() {
+                return Brought::Left;
+            }
+            if file.is_none() {
+                file = std::fs::File::open(&p.path).ok();
+            }
+            if !file.as_mut().is_some_and(|f| p.fill(b, f, &mut room)) {
+                return Brought::Over;
+            }
+        }
+    }
+    if open {
+        Brought::All
+    } else {
+        Brought::Over
+    }
+}
+
+/// `begin`'s thread: the blocks of `parts` that are not there brought in while there is room, let go when there is none, until the tables are closed.
+///
+/// The reading is another thread's, of low priority, which ends with it. This one lives as long as the server and keeps its priority: a program ends when its last thread has had the processor once more,
+/// and on a computer whose processors are all busy a thread of the least priority was seen to wait 24 seconds for that.
+fn hold(parts: &[Weak<HeldPart>], bytes: u64, margin: u64, say: impl Fn(String)) {
     let (mut on, mut start, mut told, mut told_off) = (false, Instant::now(), false, false);
     let fit = |on: bool| fits(wanted(), crate::offload::host_memory(), margin, on);
     loop {
         if !on && fit(false) {
             (on, start) = (true, Instant::now());
         }
-        let (mut open, mut left) = (false, false);
-        'parts: for part in parts {
-            let Some(blocks) = part.upgrade().map(|p| p.there.len()) else { continue };
-            open = true;
-            let mut file = None;
-            for b in 0..blocks {
-                // (held a block at a time: a model that is closed meanwhile is not kept by its tables)
-                let Some(p) = part.upgrade() else { break };
-                if p.there[b].load(Ordering::Acquire) {
-                    continue;
-                }
-                on = on && fit(true);
-                if !on {
-                    left = true;
-                    break 'parts;
-                }
-                if file.is_none() {
-                    file = std::fs::File::open(&p.path).ok();
-                }
-                // (a file that is gone or cannot be read: the blocks that are there stay, the rest is read as before, through the mapping)
-                if !file.as_mut().is_some_and(|f| p.fill(b, f, &mut room)) {
-                    return;
-                }
-            }
-        }
-        if !open {
+        let open: Vec<_> = parts.iter().filter_map(Weak::upgrade).collect();
+        if open.is_empty() {
             return;
         }
-        if on && !left && !std::mem::replace(&mut told, true) {
+        let missing = open.iter().any(|p| p.there.iter().any(|b| !b.load(Ordering::Acquire)));
+        drop(open);
+        if on && missing {
+            let read = std::thread::scope(|s| {
+                let low = || {
+                    low_priority();
+                    bring_in(parts, &|| fit(true))
+                };
+                std::thread::Builder::new().name("glyd-tables-in".into()).spawn_scoped(s, low).ok()?.join().ok()
+            });
+            match read {
+                Some(Brought::All) => {}
+                Some(Brought::Left) => on = false,
+                Some(Brought::Over) | None => return,
+            }
+        }
+        if on && !std::mem::replace(&mut told, true) {
             say(format!("Its tables read by rows are in the computer's memory now ({}, read in {:.0} s).", gb(bytes), start.elapsed().as_secs_f64()));
         }
         std::thread::sleep(Duration::from_secs(5));
@@ -196,12 +231,12 @@ fn hold(parts: &[Weak<HeldPart>], bytes: u64, margin: u64, say: impl Fn(String))
     }
 }
 
-/// This thread's work after everyone else's: the processor's and, where the disk's scheduler asks, the disk's.
-fn least_priority() {
+/// This thread's work after everyone else's: the processor's, but not so far that it is never its turn, and, where the disk's scheduler asks, the disk's.
+fn low_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: plain calls about the calling thread (0); a refusal leaves it as it was.
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         // (IOPRIO_WHO_PROCESS, this thread, the last of the best-effort class)
         libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
     }
@@ -218,6 +253,26 @@ mod tests {
         assert!(fits(40 * gib, Some(48 * gib), 8 * gib, false) && !fits(40 * gib, Some(47 * gib), 8 * gib, false));
         assert!(fits(40 * gib, Some(44 * gib), 8 * gib, true) && !fits(40 * gib, Some(43 * gib), 8 * gib, true));
         assert!(!fits(1, None, 0, true) && !fits(u64::MAX, Some(gib), 8 * gib, true));
+    }
+
+    /// The blocks are brought in by a thread that ends with it, as far as there is room, the rest when there is again; a file that is gone or tables that are closed end it.
+    #[test]
+    fn what_is_missing_is_brought_in_while_there_is_room() {
+        let path = std::env::temp_dir().join(format!("glyd-held-in-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 5000]).unwrap();
+        let p = Arc::new(HeldPart::of(&Arc::new(Mapping::open_rows(&path).unwrap()), &path, 0, 5000, 1000));
+        let parts = [Arc::downgrade(&p)];
+        let left = std::cell::Cell::new(2);
+        let two = || left.replace(left.get() - 1) > 0;
+        assert!(matches!(bring_in(&parts, &two), Brought::Left) && p.bytes(0, 2000).is_some() && p.bytes(2000, 1).is_none());
+        assert!(matches!(bring_in(&parts, &|| true), Brought::All) && p.bytes(0, 5000).is_some());
+        // (nothing is missing: nothing is asked)
+        assert!(matches!(bring_in(&parts, &|| unreachable!()), Brought::All));
+        p.let_go();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(bring_in(&parts, &|| true), Brought::Over));
+        drop(p);
+        assert!(matches!(bring_in(&parts, &|| true), Brought::Over));
     }
 
     /// A part's bytes are given from the blocks that are there and from no other, the file's own, a row that lies over two blocks only with both; let go, none is.

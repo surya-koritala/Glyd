@@ -19,7 +19,7 @@ use crate::ffi::{err, Error, Result};
 use crate::mapped::Mapping;
 use crate::runtime::kinds::{Body, TableAt};
 use crate::weights::{Item, ZERO_ROWS};
-use glyd_gpu::safetensors::Checkpoint;
+use glyd_gpu::safetensors::{self, Checkpoint};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -127,6 +127,16 @@ fn mean_names(d: &crate::runtime::describe::Described) -> Vec<String> {
     d.extra.iter().filter(|(r, _)| r == "ngram").flat_map(|(_, s)| s.names()).collect()
 }
 
+/// The tables of the model whose config.json is `config` that the host reads by rows (`host_names`), in `table` at the bytes `stored` says of each: a GGUF's own, where its rows are read in the file. Every other
+/// tensor, and one `stored` says nothing of, stays at the bytes it is held in.
+pub fn as_stored(table: &mut crate::sizes::Table, config: &str, stored: &dyn Fn(&str) -> Option<u64>) {
+    let Ok(c) = crate::runtime::config::ModelConfig::parse(config) else { return };
+    let names: std::collections::HashSet<String> = host_names(&c).into_iter().collect();
+    for r in table.rows.iter_mut().filter(|r| names.contains(&r.name)) {
+        r.bytes = stored(&r.name).unwrap_or(r.bytes);
+    }
+}
+
 /// The tensors of `table` the GPUs hold (the planner's table less the tables the description of `c` holds on the host, `host_names`, in either stored
 /// form: a table at 4 bits stands for its bf16 name, `formats::stands_for`), and the bytes of those in the computer's memory as stored: the checkpoint's
 /// files mapped, the page cache's.
@@ -158,10 +168,11 @@ struct Piece {
 }
 
 /// How a member's rows are stored: bf16 as read, at 4 bits (`formats::nf4_row`), or FP8 with its block scales' tensor (its mapping and offset, the blocks' rows
-/// and columns, a row of scales' bytes).
+/// and columns, a row of scales' bytes), or a GGUF's rows as the file stores them, ggml's type (src/gguf_served.rs).
 enum Form {
     Bf16,
     Q4,
+    Gguf(u32),
     Fp8 { map: Arc<Mapping>, off: usize, block: [usize; 2], stride: usize, held: Arc<HeldPart> },
 }
 
@@ -171,6 +182,7 @@ impl Form {
         match self {
             Form::Bf16 => o.copy_from_slice(q),
             Form::Q4 => crate::formats::nf4_row(q, o),
+            Form::Gguf(ty) => crate::gguf_served::row_in_bf16(*ty, q, o),
             Form::Fp8 { block, .. } => {
                 let s: Vec<f32> = sc.iter().map(|&b| crate::formats::e8m0(b)).collect();
                 let mut w = vec![0u16; q.len()];
@@ -220,6 +232,27 @@ impl HostTable {
             };
             let rows = t.shape[0] as usize;
             let two = t.shape.len() == 2 && t.shape[1] as usize == it.cols;
+            // (a GGUF read in place has no such file: the table's rows where they are in the GGUF, or, stored in another order there, made whole in memory)
+            if safetensors::away(&f.path).is_some() && t.dtype == "BF16" && two {
+                let (map, path, off, stride, form, here) = match crate::gguf_served::rows_at(&f.path, name) {
+                    Some(r) => (mapped(&r.path)?, r.path, r.off, r.stride, Form::Gguf(r.ty), false),
+                    None => {
+                        let (map, off, _) = Mapping::tensor(&mut Default::default(), f, t)?;
+                        (map, f.path.clone(), off, row_bytes, Form::Bf16, true)
+                    }
+                };
+                if off + rows * stride > map.len {
+                    return err(format!("{name}: past the end of {}", path.display()));
+                }
+                if !here {
+                    map.random(off, rows * stride);
+                }
+                let locked = here || map.lock_range(off, rows * stride, &format!("the table {name}"));
+                let held = HeldPart::new(&map, &path, off, rows * stride, locked);
+                pieces.push(Piece { map, off, at, stride, form, held });
+                at += rows;
+                continue;
+            }
             let (stride, form) = match &q4 {
                 Some(_) => (
                     crate::formats::q4_row_bytes(&t.dtype, &t.shape, it.cols).ok_or_else(|| {
@@ -927,6 +960,12 @@ mod tests {
         let (gpu, host) = off_gpu(&table, &c);
         assert_eq!(host, (0..12u64).map(|i| (78 * 131072 + 2 * i + 1) * 256 * 2).sum::<u64>());
         assert_eq!(gpu.rows.len() + 12, table.rows.len());
+        // (of a GGUF whose rows are read in the file: the tables at the file's bytes, but one that is stored in another way, and no other tensor)
+        let mut stored = table.clone();
+        let bytes = |n: &str| if n.contains("embedders.3.") { None } else { Some(1000) };
+        as_stored(&mut stored, h["config"].as_str().unwrap(), &bytes);
+        let (same, less) = off_gpu(&stored, &c);
+        assert_eq!((same, less), (gpu.clone(), 11 * 1000 + (78 * 131072 + 7) * 256 * 2));
         assert!(
             gpu.rows.iter().any(|r| r.name == "model.ngram_embeddings.post_projs.0.weight") && gpu.rows.iter().any(|r| r.name == "model.embed_tokens.weight")
         );

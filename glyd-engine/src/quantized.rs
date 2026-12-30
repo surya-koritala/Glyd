@@ -1576,7 +1576,7 @@ fn said(label: &str, scheme: &Scheme, types: &str, unpacked: u64) -> String {
     format!(
         "glyd: {label} holds quantized weights: {types}. They are unpacked first and need {} as 16-bit weights: each matrix is decoded to the values its \
          format's readers compute from {} and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, \
-         and takes a 16-bit model's memory at the level it runs at",
+         and the memory it takes goes by the level it runs at, not by its files' size",
         crate::ui::gib(unpacked),
         stored(scheme)
     )

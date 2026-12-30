@@ -1,0 +1,1 @@
+- A server of a model with an n-gram table (Qwen 4) stops at once on a computer whose processors are all busy: it could take 20 seconds and more after its last request had ended.

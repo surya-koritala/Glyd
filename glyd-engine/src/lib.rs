@@ -119,6 +119,7 @@ mod gguf_held;
 mod gguf_iq_grids;
 pub mod gguf_pre;
 pub mod gguf_quant;
+pub(crate) mod gguf_served;
 pub mod gguf_tok;
 pub mod ggufmap;
 pub mod glm;

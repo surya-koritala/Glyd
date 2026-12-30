@@ -602,9 +602,8 @@ pub fn save_experts(
     std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
     let mut recs = Vec::new();
     let mut bytes = 0u64;
-    for (i, (ix, moe, roles)) in all.iter().enumerate() {
-        let (ju, jd) = level_packs(moe, roles, &ck, None, level, &PLAIN)?;
-        let file = format!("experts-{:04}.safetensors", ix.moe);
+    // (a layer's file is written while the next layer's experts are packed: at most one waits beside the one that is written)
+    let write = |(file, ju, jd): (String, Joined, DownHost)| -> Result<()> {
         let [dd, ds] = jd.bytes();
         let tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
             ("up.data", "U8", vec![ju.data.len() as u64], &ju.data[..]),
@@ -612,32 +611,51 @@ pub fn save_experts(
             ("down.data", "U8", vec![dd.len() as u64], dd),
             ("down.scales", "U8", vec![ds.len() as u64], ds),
         ];
-        crate::pack::write_safetensors(&out.join(&file), &[("format", "glyd-experts".to_string())], &tensors)?;
-        bytes += (ju.data.len() + ju.scales.len() + dd.len() + ds.len()) as u64;
-        let shape = |s: JoinedShape| {
-            Value::Object(vec![
-                ("tag".into(), Value::from(s.tag as u64)),
-                ("tiers".into(), Value::Array(s.tiers.iter().map(|&t| Value::from(t as u64)).collect())),
-                ("experts".into(), Value::from(s.experts as u64)),
-                ("rows".into(), Value::from(s.rows as u64)),
-                ("cols".into(), Value::from(s.cols as u64)),
-            ])
-        };
-        let up = JoinedShape { tag: ju.tag, tiers: ju.tiers, experts: ju.experts, rows: ju.rows, cols: ju.cols };
-        let (down, rows) = match &jd {
-            DownHost::Block(j) => (JoinedShape { tag: j.tag, tiers: j.tiers, experts: j.experts, rows: j.rows, cols: j.cols }, false),
-            DownHost::Rows(j) => (JoinedShape { tag: j.tag, tiers: [0; 3], experts: j.experts, rows: j.rows, cols: j.cols }, true),
-        };
-        recs.push(Value::Object(vec![
-            ("moe".into(), Value::from(ix.moe as u64)),
-            ("layer".into(), Value::from(ix.layer as u64)),
-            ("file".into(), Value::from(file.as_str())),
-            ("up".into(), shape(up)),
-            ("down".into(), shape(down)),
-            ("down_rows".into(), Value::Bool(rows)),
-        ]));
-        said(i + 1, all.len(), bytes);
-    }
+        crate::pack::write_safetensors(&out.join(&file), &[("format", "glyd-experts".to_string())], &tensors).map(|_| ())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let (to, from) = std::sync::mpsc::sync_channel::<(String, Joined, DownHost)>(0);
+        let writer = scope.spawn(move || from.iter().try_for_each(write));
+        let packed = (|| -> Result<()> {
+            for (i, (ix, moe, roles)) in all.iter().enumerate() {
+                let (ju, jd) = level_packs(moe, roles, &ck, None, level, &PLAIN)?;
+                let file = format!("experts-{:04}.safetensors", ix.moe);
+                let [dd, ds] = jd.bytes().map(<[u8]>::len);
+                bytes += (ju.data.len() + ju.scales.len() + dd + ds) as u64;
+                let shape = |s: JoinedShape| {
+                    Value::Object(vec![
+                        ("tag".into(), Value::from(s.tag as u64)),
+                        ("tiers".into(), Value::Array(s.tiers.iter().map(|&t| Value::from(t as u64)).collect())),
+                        ("experts".into(), Value::from(s.experts as u64)),
+                        ("rows".into(), Value::from(s.rows as u64)),
+                        ("cols".into(), Value::from(s.cols as u64)),
+                    ])
+                };
+                let up = JoinedShape { tag: ju.tag, tiers: ju.tiers, experts: ju.experts, rows: ju.rows, cols: ju.cols };
+                let (down, rows) = match &jd {
+                    DownHost::Block(j) => (JoinedShape { tag: j.tag, tiers: j.tiers, experts: j.experts, rows: j.rows, cols: j.cols }, false),
+                    DownHost::Rows(j) => (JoinedShape { tag: j.tag, tiers: [0; 3], experts: j.experts, rows: j.rows, cols: j.cols }, true),
+                };
+                recs.push(Value::Object(vec![
+                    ("moe".into(), Value::from(ix.moe as u64)),
+                    ("layer".into(), Value::from(ix.layer as u64)),
+                    ("file".into(), Value::from(file.as_str())),
+                    ("up".into(), shape(up)),
+                    ("down".into(), shape(down)),
+                    ("down_rows".into(), Value::Bool(rows)),
+                ]));
+                said(i + 1, all.len(), bytes);
+                // (a writer that is gone says why itself)
+                if to.send((file, ju, jd)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        drop(to);
+        let written = writer.join().unwrap_or_else(|_| err("the thread that writes the experts ended"));
+        written.and(packed)
+    })?;
     let manifest = Value::Object(vec![
         ("format".into(), Value::from(EXPERTS_FORMAT)),
         ("level".into(), Value::from(crate::levels::name_of(level))),

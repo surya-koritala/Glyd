@@ -71,13 +71,22 @@ impl File {
     pub fn open_within(path: &Path, only: Option<&Only>) -> io::Result<File> {
         let mut f = std::fs::File::open(path).map_err(at(path))?;
         // (a file whose tensors are read from elsewhere has only its header here: the whole file's size is the one its reader says)
-        let size = match away(path) {
+        let mut size = match away(path) {
             Some(x) => x.size,
             None => f.metadata().map_err(at(path))?.len(),
         };
         let mut n8 = [0u8; 8];
         f.read_exact(&mut n8).map_err(|_| bad(path, "not a safetensors file"))?;
         let n = u64::from_le_bytes(n8);
+        // (a header with nothing after it, which nobody has told this process of: the program may know from what beside it its tensors are read, `set_finder`)
+        if size == n.saturating_add(8) {
+            if let Some(find) = *FINDER.read().unwrap_or_else(|e| e.into_inner()) {
+                if let Some(x) = find(path)? {
+                    size = x.size;
+                    set_away(path, x)?;
+                }
+            }
+        }
         if n > HEADER_LIMIT || n > size - 8 {
             return Err(bad(path, format!("a header of {n} bytes, past the file's {size} (or 100 MB)")));
         }
@@ -221,11 +230,30 @@ pub struct Away {
 static AWAY: std::sync::RwLock<Option<HashMap<PathBuf, Away>>> = std::sync::RwLock::new(None);
 
 /// From here on the tensors of the file at `path`, which holds a safetensors file's header and nothing after it, are read through `file`. What is told so
-/// is told by this process alone: nothing in a model's directory can say it, and a file of a header alone is refused by every other reader.
+/// is told by this process alone, by hand or by its finder (`set_finder`): a file of a header alone is refused by every other reader.
 pub fn set_away(path: &Path, file: Away) -> io::Result<()> {
     let path = path.canonicalize().map_err(at(path))?;
     AWAY.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path, file);
     Ok(())
+}
+
+/// The file at `path` holds its tensors itself from here on.
+pub fn no_longer_away(path: &Path) -> io::Result<()> {
+    let path = path.canonicalize().map_err(at(path))?;
+    if let Some(all) = AWAY.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        all.remove(&path);
+    }
+    Ok(())
+}
+
+/// Finds what the tensors of a file of a header alone are read from: None where the program knows of nothing, an error where it knows of it and cannot read it.
+pub type Finder = fn(&Path) -> io::Result<Option<Away>>;
+
+static FINDER: std::sync::RwLock<Option<Finder>> = std::sync::RwLock::new(None);
+
+/// Every file of a header alone opened from here on that `set_away` was not told of is asked of `find`.
+pub fn set_finder(find: Finder) {
+    *FINDER.write().unwrap_or_else(|e| e.into_inner()) = Some(find);
 }
 
 /// Where the tensors of the file at `path` are read from, where they are not in it (`set_away`).

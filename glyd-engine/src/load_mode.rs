@@ -215,7 +215,11 @@ pub fn weight_files(dir: &Path) -> Vec<std::path::PathBuf> {
         if p.is_dir() {
             out.extend(list(&p).into_iter().filter(|q| q.is_file() && weights(q)));
         } else if p.is_file() && weights(&p) {
-            out.push(p);
+            // (a GGUF read in place: its own files hold the weights, wherever they are)
+            match crate::gguf_served::files(&p) {
+                Some(own) => out.extend(own),
+                None => out.push(p),
+            }
         }
     }
     out.sort();

@@ -5338,6 +5338,17 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         let more = if shared > 0 { format!(", and {} more on another disk than the release's", gb(shared)) } else { String::new() };
         s += &format!("note: a pack of it at {level} (glyd pack {} OUT --level {level}) takes {} on the disk{more}\n", levels::split_tag(&given).0, gb(own));
     }
+    // (what the first start at the level writes by itself: the one copy of its routed experts, against the disk of this computer)
+    let copy = p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|_| f.packed.is_none());
+    if let Some((level, n)) = copy.and_then(|lp| Some((lp.level, crate::cli::experts_copy_bytes(&*crate::cli::model_config(model).ok()?, lp.layout)?))) {
+        let free = if a.has("machine") { None } else { crate::hub::disk_free(&crate::store::existing_ancestor(&crate::store::packed_root())) };
+        v["experts_copy"] = serde_json::json!({"level": level, "disk_bytes": n, "disk_free_bytes": free});
+        let room = free.map_or(String::new(), |f| format!(", of {} free there", gb(f)));
+        s += &format!(
+            "note: the first start at {level} packs its experts once into the cache, about {} on the disk{room}; without that room every start packs them\n",
+            gb(n)
+        );
+    }
     if let Some(n) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| users_note(a.num("users", 1usize).unwrap_or(1), lp)) {
         s += &format!("note: {n}\n");
     }
