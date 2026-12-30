@@ -1,1 +1,1 @@
-- Steps of 129 to 192 rows are faster on an H100 at four and six bits: their products run in tiles of 192 rows, where they took tiles of 256. The replies are the same to the bit.
+- Steps of 129 to 192 rows are faster on an H100 at four, five and six bits: their products run in tiles of 192 rows, where they took tiles of 256. The replies are the same to the bit.

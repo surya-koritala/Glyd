@@ -59,12 +59,13 @@ const TALL: usize = 3;
 const PAIRS: usize = 4;
 
 /// Those two of 192 rows, in their place for a pass of no more (`cut`): a tile costs its whole time however few rows it holds, and a step of 129 to 192 rows is filled up to 192. Such a pass has the bits it has in the tile of
-/// 256, for as many blocks cut the matrix at the same columns. A step of 192 rows of a model of 30 billion weights, at four and six bits, took 36.0 ms with them and 41.3 without (H100 PCIe, 2026-12-30).
+/// 256, for as many blocks cut the matrix at the same columns. A step of 192 rows of a model of 30 billion weights, at four and six bits, took 36.0 ms with them and 41.3 without,
+/// and at five bits 37.2 and 41.2 (H100 PCIe, 2026-12-30).
 const TALL_192: usize = 5;
 const PAIRS_192: usize = 6;
 
 /// The layouts, as `SHARED`'s, whose passes take them: those that were timed. A development build's GLYD_ENGINE_TILE_192=1: all, 0: none.
-const TIMED_192: [bool; 4] = [true, false, true, false];
+const TIMED_192: [bool; 4] = [true, true, true, false];
 
 /// `TIMED_192`, or what GLYD_ENGINE_TILE_192 names in its place.
 fn cuts(word: Option<&str>) -> [bool; 4] {
@@ -1251,7 +1252,7 @@ mod tests {
                 assert!(!own || TILES[i + 2].cluster == TILES[i].cluster && TILES[i + 2].outputs == TILES[i].outputs);
             }
         }
-        assert_eq!([None, Some("0"), Some("1")].map(cuts), [[true, false, true, false], [false; 4], [true; 4]]);
+        assert_eq!([None, Some("0"), Some("1")].map(cuts), [[true, true, true, false], [false; 4], [true; 4]]);
         for (rows, cols) in [(39_936, 6_656), (6_656, 19_968)] {
             for l in 0..SHARED.len() {
                 assert_eq!([177, 192, 193, 256].map(|m| cut(tile_in(l, rows, cols, m, TILES.len()), m)), [PAIRS_192, PAIRS_192, PAIRS, PAIRS]);
@@ -1500,7 +1501,7 @@ mod tests {
                 .all(|of| !of.is_empty() && of.iter().enumerate().all(|(k, &(me, first, fin))| me == first + k as i64 && fin == first + of.len() as i64 - 1))
     }
 
-    /// The tiles dealt out whole and their rest, and the runs, at every tile, on both of the class's GPUs: 560 products. And which of a prompt's products are dealt out.
+    /// The tiles dealt out whole and their rest, and the runs, at every tile, on both of the class's GPUs: 784 products. And which of a prompt's products are dealt out.
     #[test]
     fn every_stage_of_a_dealt_product_is_done_once() {
         let mut seen = [0; 2];
@@ -1523,7 +1524,7 @@ mod tests {
                 }
             }
         }
-        assert!(seen[0] + seen[1] == 560 && seen[1] > 200, "{seen:?}");
+        assert!(seen[0] + seen[1] == 784 && seen[1] > 200, "{seen:?}");
         // (tiles, groups of rows, clusters) one group; fewer tiles than clusters; a rest of a tenth that joins the only round, so that all of them are cut; one a little larger
         assert_eq!([(240, 1, 114), (48, 6, 57), (62, 2, 57), (64, 2, 57), (960, 4, 114)].map(|(t, b, n)| dealt(t, b, n, 60)), [false, false, true, true, true]);
         assert_eq!([(114, 114), (120, 114), (240, 114), (960, 114)].map(|(t, n)| rounds(t, n)), [1, 0, 2, 8]);
