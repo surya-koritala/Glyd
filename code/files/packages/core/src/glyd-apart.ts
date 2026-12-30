@@ -26,7 +26,7 @@ const apart = read(process.env.GLYD_CODE_ASKS)
 
 type Request = { readonly action: string; readonly resources: readonly string[]; readonly metadata?: Readonly<Record<string, unknown>> }
 
-/** Whether the request is one that changes Glyd's own, or may. */
+/** Whether the request is one that changes Glyd's own, or may; or reads what only the person's own programs are to know. */
 export function asks(request: Request, list: readonly string[] | null = apart) {
   if (!list) return ["edit", "shell", "external_directory"].includes(request.action)
   if (request.metadata?.glyd === true) return true
@@ -68,6 +68,8 @@ export function command(text: string, shell: string, cwd = process.cwd(), list: 
         if ((next === undefined && base.some((one) => one === "xargs" || one === "parallel")) || (next !== undefined && open[next]) || ((config || set) && rest.some((to) => open[to]))) return true
       // what may be Glyd: its name is made as the command runs
       if (open[at] && config && set && (at === 0 || (next !== undefined && base[next] === "config"))) return true
+      // (or where every word after it is made so too, or is one that counts)
+      if (at === 0 && open[0] && words.length > 1 && words.every((_, to) => open[to] || /^(?:config|set|unset|keep)$/.test(base[to]!))) return true
       // a program that runs a text: one that is made as the command runs, or that is not there and comes on its input
       if (/^(?:eval|iex|invoke-expression)$/.test(base[at]!) && next !== undefined && open[next]) return true
       if (RUNS.test(base[at]!) && !open[at] && (at === 0 || words.slice(0, at).every((_, to) => !RUNS.test(base[to]!)))) {

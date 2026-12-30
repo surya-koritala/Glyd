@@ -17,6 +17,7 @@ test("a change of Glyd's settings file is asked about each time", () => {
   expect(asks("edit", "/home/me/.config/glyd/config.toml")).toBe(true)
   expect(asks("edit", "src/main.rs", "/home/me/.config/glyd/other")).toBe(true)
   expect(asks("external_directory", "/home/me/.config/glyd/*")).toBe(true)
+  expect(GlydApart.asks({ action: "read", resources: ["/s/glyd/secret"] }, ["read:/s/glyd/secret"])).toBe(true)
   for (const command of [
     "sed -i s/a/b/ ~/.config/glyd/config.toml",
     "echo x >> /home/me/.config/glyd/config.toml",
@@ -85,6 +86,8 @@ test("glyd config set is asked about however it is written", () => {
     "python3 - < x",
     "python3",
     "glyd config keep",
+    "$(a) $(b) $(c)",
+    "$A config $B x$C",
     "yes keep | glyd \"config\" ke\\ep",
     "cat x | xargs glyd",
     "cat x | parallel /usr/bin/glyd-engine",

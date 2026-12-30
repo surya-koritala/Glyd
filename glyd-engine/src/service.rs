@@ -163,7 +163,7 @@ fn key_ok(key: &Option<String>, auth: Option<&str>) -> bool {
 
 /// Where the service keeps this account's secret (a file only this account can read): the service proves it has it, and a command that would send a key, or stop the service,
 /// first asks for the proof. A program that took the port before the service did cannot give it, and a user of the computer who is not this account cannot ask for a stop.
-fn secret_path() -> PathBuf {
+pub(crate) fn secret_path() -> PathBuf {
     state_dir().join("service.secret")
 }
 
@@ -4426,8 +4426,10 @@ impl Screen {
         Some(match (v["do"].as_str().unwrap_or(""), change) {
             ("file", None) => Ok(serde_json::json!({"object": "glyd.settings.file", "changed": false})),
             ("file", Some(c)) => {
-                let (title, text, back, keep) = c.words(&kept.map_or(String::new(), |k| crate::os::tilde(k.path())));
-                let ways = serde_json::json!([{"when": "back", "label": back}, {"when": "keep", "label": keep}]);
+                let (title, text) = c.words(&kept.map_or(String::new(), |k| crate::os::tilde(k.path())));
+                let keep = serde_json::json!({"when": "keep", "label": "Keep it"});
+                // (with no earlier state there is none to put back)
+                let ways = if c.first { vec![keep] } else { vec![serde_json::json!({"when": "back", "label": "Put it back"}), keep] };
                 Ok(
                     serde_json::json!({"object": "glyd.settings.file", "changed": true, "title": title, "text": text, "lines": c.short(), "sum": c.sum, "ways": ways}),
                 )

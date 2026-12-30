@@ -58,14 +58,30 @@ fn note_in(note: &Path, secret: &str, path: &Path, text: Option<&str>) -> std::i
     write(note, &v.to_string())
 }
 
-/// What `note` says of `path`. None: nothing, or nothing that this account noted.
-fn noted_in(note: &Path, secret: &str, path: &Path) -> Option<Option<String>> {
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(note).ok()?).ok()?;
-    let text = match &v["text"] {
-        serde_json::Value::Null => None,
-        t => Some(t.as_str()?.to_string()),
+/// What a note says of a settings file.
+#[derive(Debug, PartialEq)]
+enum Noted {
+    /// The file as the person last had it (None: there was none).
+    As(Option<String>),
+    /// There is no note, or one of another file.
+    Nothing,
+    /// There is one, and this account did not make it as it is.
+    Spoiled,
+}
+
+fn noted_in(note: &Path, secret: &str, path: &Path) -> Noted {
+    let text = match std::fs::read_to_string(note) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Noted::Nothing,
+        Err(_) => return Noted::Spoiled,
     };
-    (v["path"] == path.display().to_string() && v["mac"] == bound(secret, path, text.as_deref())).then_some(text)
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Noted::Spoiled };
+    let (Some(of), has) = (v["path"].as_str(), v["text"].as_str().map(str::to_string)) else { return Noted::Spoiled };
+    match v["mac"] == bound(secret, Path::new(of), has.as_deref()) {
+        true if of == path.display().to_string() => Noted::As(has),
+        true => Noted::Nothing,
+        false => Noted::Spoiled,
+    }
 }
 
 /// Whether a settings file has nothing in it to ask about: there is none, or it is empty.
@@ -85,8 +101,9 @@ pub(crate) fn said_yes(path: &Path, old: &str, new: &str) {
 
 fn said_yes_in(note: &Path, secret: &str, path: &Path, old: &str, new: &str) {
     let theirs = match noted_in(note, secret, path) {
-        Some(text) => text.unwrap_or_default() == old,
-        None => nothing_in(Some(old)),
+        Noted::As(text) => text.unwrap_or_default() == old,
+        Noted::Nothing => nothing_in(Some(old)),
+        Noted::Spoiled => false,
     };
     if theirs {
         let _ = note_in(note, secret, path, Some(new));
@@ -106,7 +123,7 @@ pub(crate) struct Change {
     pub lines: Vec<String>,
     /// The state of the file that is shown: an answer is for this one.
     pub sum: String,
-    /// Glyd has no note of the file: it has not seen it before.
+    /// Glyd has no note of the file: it has not seen it before, and there is no earlier state to put back.
     pub first: bool,
 }
 
@@ -131,23 +148,19 @@ impl Change {
         out
     }
 
-    /// The heading, what there is to say of it (`at`: the file), and the words of the two answers: put back, and keep.
-    pub(crate) fn words(&self, at: &str) -> (&'static str, String, &'static str, &'static str) {
+    /// The question, and what is to be said beside it (`at`: the file).
+    pub(crate) fn words(&self, at: &str) -> (&'static str, String) {
+        (
+            "Your settings file has values that Glyd Code did not write. Is that you?",
+            format!("This is {at}. Nothing of it is used here until you say so. What is new:"),
+        )
+    }
+
+    /// The line for a session with nobody at a terminal, which goes on with the file as it is.
+    pub(crate) fn told(&self) -> &'static str {
         match self.first {
-            true => (
-                "Glyd has not seen this settings file before",
-                format!(
-                    "{at} has values in it that Glyd has no note of. If they are yours, keep it. Nothing of it is used here until you say so. What is in it:"
-                ),
-                "Set it aside",
-                "Keep it",
-            ),
-            false => (
-                "Your settings file was changed",
-                format!("Another program changed {at}, not you on this screen. Nothing of it is used here until you say so. What is new:"),
-                "Put it back",
-                "Keep it",
-            ),
+            true => "Glyd has not seen this settings file before: look at it with `glyd config keep`",
+            false => "Your settings file has changed since Glyd last had it from you: look at it with `glyd config keep`",
         }
     }
 }
@@ -174,12 +187,13 @@ impl Kept {
         Kept::noted_at(path, note_at(), secret)
     }
 
-    fn noted_at(path: PathBuf, note: PathBuf, secret: &str) -> Result<Kept, String> {
+    pub(crate) fn noted_at(path: PathBuf, note: PathBuf, secret: &str) -> Result<Kept, String> {
         let known = match noted_in(&note, secret, &path) {
-            Some(text) => Known { text, first: false },
-            None => {
+            Noted::As(text) => Known { text, first: false },
+            state => {
                 let now = read(&path)?;
-                let first = !nothing_in(now.as_deref());
+                // (every new person's first start has neither a note nor a file, and is no question; a spoiled note is one, whatever is in the file)
+                let first = state == Noted::Spoiled || !nothing_in(now.as_deref());
                 if !first {
                     note_in(&note, secret, &path, now.as_deref()).map_err(|e| format!("{}: {e}", note.display()))?;
                 }
@@ -205,14 +219,19 @@ impl Kept {
             Ok(now) => now,
             Err(why) => return Some(Change { sum: why.clone(), lines: vec![format!("(it cannot be read) {why}")], first: known.first }),
         };
-        if now == known.text {
+        if now == known.text && !known.first {
             return None;
         }
-        if noted_in(&self.note, &self.secret, &self.path).is_some_and(|n| n == now) {
+        if noted_in(&self.note, &self.secret, &self.path) == Noted::As(now.clone()) {
             *known = Known { text: now, first: false };
             return None;
         }
-        Some(Change { lines: lines_of(known.text.as_deref(), now.as_deref()), sum: self.sum(now.as_deref()), first: known.first })
+        let lines = if known.first && nothing_in(now.as_deref()) {
+            vec!["(there is nothing in it now)".into()]
+        } else {
+            lines_of(known.text.as_deref(), now.as_deref())
+        };
+        Some(Change { lines, sum: self.sum(now.as_deref()), first: known.first })
     }
 
     fn sum(&self, text: Option<&str>) -> String {
@@ -242,18 +261,14 @@ impl Kept {
         Ok(())
     }
 
-    /// The file as the person last had it, put back. One that Glyd had not seen before is set aside under another name, beside its place: it may be all there is of it.
+    /// The file as the person last had it, put back. Err for one that Glyd had not seen before: it knows no earlier state.
     pub(crate) fn put_back(&self) -> Result<(), String> {
-        let mut known = self.known();
+        let known = self.known();
         let wrong = |e: std::io::Error| format!("{}: {e}", self.path.display());
         // (a link to the file stays a link)
         let real = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         if known.first {
-            let aside = real.with_extension(format!("toml.aside-{}", crate::service::now_secs()));
-            std::fs::rename(&real, &aside).map_err(wrong)?;
-            note_in(&self.note, &self.secret, &self.path, None).map_err(|e| format!("{}: {e}", self.note.display()))?;
-            *known = Known { text: None, first: false };
-            return Ok(());
+            return Err("Glyd knows no earlier state of the file".into());
         }
         match known.text.as_deref() {
             Some(text) => write(&real, text).map_err(wrong),
@@ -405,17 +420,30 @@ mod tests {
             assert!(change.first && change.lines.contains(&"+ context = 1".to_string()), "{change:?}");
             assert!(d.open().look().is_some(), "until it is answered");
         }
-        // set aside: nothing of it is lost
-        let window = d.open();
-        window.put_back().unwrap();
-        assert!(!d.file().exists() && window.look().is_none() && d.open().look().is_none());
-        let aside = std::fs::read_dir(&d.0).unwrap().flatten().find(|e| e.file_name().to_string_lossy().contains("aside")).unwrap();
-        assert_eq!(std::fs::read_to_string(aside.path()).unwrap(), MINE.replace("8192", "1"));
+        // (there is no earlier state to put back, and the file stays as it is)
+        assert!(d.open().put_back().is_err());
+        assert_eq!(d.text(), MINE.replace("8192", "1"));
         // no file, and one with nothing in it, are no question
         for nothing in ["", " \n\n"] {
             let d = Dir::new();
             std::fs::write(d.file(), nothing).unwrap();
             assert_eq!(d.open().look(), None);
+        }
+        // but beside a spoiled note they are: what was in the file is gone
+        for gone in [None, Some("")] {
+            let d = Dir::new();
+            let note = d.0.join("note");
+            std::fs::write(&note, good.replace("8192", "1")).unwrap();
+            if let Some(text) = gone {
+                std::fs::write(d.file(), text).unwrap();
+            }
+            for _ in 0..2 {
+                let change = d.open().look().unwrap_or_else(|| panic!("{gone:?}: nobody is asked"));
+                assert_eq!((change.first, change.lines.as_slice()), (true, &["(there is nothing in it now)".to_string()][..]));
+            }
+            let window = d.open();
+            window.keep(&window.look().unwrap().sum).unwrap();
+            assert_eq!((window.look(), d.open().look()), (None, None));
         }
     }
 
