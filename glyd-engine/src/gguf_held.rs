@@ -682,7 +682,7 @@ pub(crate) fn again(family: Option<Family>, level: &str) -> Option<String> {
 pub(crate) const FASTER: &str = "kestrel";
 
 /// What a start and `glyd fit` say beside a file that runs as it is: the faster form of it, by the name `model` it was given by, and what that is. None for a family that has no such level, and none for a
-/// file whose every held matrix the products of a few rows read (`FEW_ROWS`): as it is it was the faster one (Q4_K_M of two models on an L4, 2026-12-30).
+/// file whose every held matrix the products of a few rows read (`FEW_ROWS`): as it is it was the faster one where they run (Q4_K_M of two models on an L4, 2026-12-30), and this is said before the GPU is known.
 pub(crate) fn faster(held: &Held, model: &str, c: &crate::runtime::config::ModelConfig) -> Option<String> {
     if held.few_rows() {
         return None;

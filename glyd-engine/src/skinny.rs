@@ -26,6 +26,9 @@ const INT4H: u32 = 13;
 /// A GGUF file's blocks held as the file has them (`fold::GGUF_TAG`; kernels/gguf_rows.cu): tiers[1] has a bit for each type of block in the matrix.
 const GGUF: u32 = crate::fold::GGUF_TAG;
 
+/// The processors of the Ada GPU that the products by those blocks were measured on: an L4's, whose memory is slow for them (300 GB/s; 2026-12-30). `skinnybench --gguf` reads another.
+const GGUF_SMS: i32 = 58;
+
 /// The most rows of one launch of those.
 const GGUF_ROWS: usize = 16;
 
@@ -409,8 +412,8 @@ fn wide_shape(rows: usize, cols: usize, sms: i32) -> bool {
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
 pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
     if layout == GGUF {
-        // (a GPU class nobody measured keeps the library's)
-        known
+        // (a GPU class nobody measured keeps the product of every type)
+        known && sms == GGUF_SMS
     } else if known {
         faster(layout, rows, cols, sms)
     } else {
@@ -1098,6 +1101,9 @@ mod tests {
     /// Which products are the engine's: a matter of the layout, the whole matrix's shape and the GPU's generation and processors, never of the rows multiplied.
     #[test]
     fn the_products_of_few_rows_are_these_where_they_were_measured_faster() {
+        // (a GGUF file's blocks: of any shape, on the one class that was measured)
+        let held = |known, sms| [(64, 256), (30720, 3840)].map(|shape| ours(GGUF, shape, known, sms, true));
+        assert_eq!((held(true, 58), held(true, 80), held(true, 142), held(false, 58)), ([true; 2], [false; 2], [false; 2], [false; 2]));
         let of = |rows, cols, sms| [INT4H, INT4, INT5, INT6].map(|l| faster(l, rows, cols, sms));
         for sms in [58, 80, 142] {
             assert_eq!([1984, 2560, 3840, 30720].map(|r| of(r, 4096, sms)), [[false; 4], [true; 4], [true; 4], [true; 4]]);
@@ -1337,13 +1343,18 @@ mod bench {
                 // (one row block's bytes for all of them: their time is no matter of the codes)
                 let (one, _) = crate::gguf_held::random_of(64, cols, &[kind], &mut seed);
                 let (blocks, size) = (rows / 64, one.data.len());
-                let mut p = one.clone();
-                p.data = one.data.repeat(blocks);
-                p.b1 = (0..blocks).flat_map(|i| (((i * size / 128) as u32) << 5 | kind).to_le_bytes()).collect();
-                p.rows = rows;
-                let bytes = p.data.len();
+                let made = || crate::weights::Packed {
+                    data: one.data.repeat(blocks),
+                    b1: (0..blocks).flat_map(|i| (((i * size / 128) as u32) << 5 | kind).to_le_bytes()).collect(),
+                    b2: one.b2.clone(),
+                    words: one.words,
+                    rows,
+                    cols,
+                    from: Default::default(),
+                };
+                let bytes = blocks * size;
                 let copies = (cycle / bytes).clamp(1, 1024);
-                let packs = (0..copies).map(|_| crate::weights::upload_packed(p.clone())).collect::<Result<Vec<_>>>()?;
+                let packs = (0..copies).map(|_| crate::weights::upload_packed(made())).collect::<Result<Vec<_>>>()?;
                 for &m in ms.iter().filter(|m| (1..=MOST_ROWS).contains(*m)) {
                     let x = Buf::new(m * cols * 2)?;
                     x.write(0, &(0..m * cols).map(|i| bf16((i * 7919 % 10007) as f32 / 10007.0 - 0.5)).collect::<Vec<u16>>())?;
